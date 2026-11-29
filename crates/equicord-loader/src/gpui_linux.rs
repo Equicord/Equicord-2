@@ -412,19 +412,24 @@ impl Gpui {
         unsafe {
             let new: extern "C" fn(*mut u8, *const u8, usize, bool) = transmute(self.base + 0x132e1ec7);
             new(switch.0.as_mut_ptr(), id.as_ptr(), id.len(), checked);
-            let title = [2usize, 0x18, title.as_ptr() as usize, title.len(), 0];
-            let label: extern "C" fn(*mut Switch, *mut Switch, *const usize) = transmute(self.base + 0x93fd9b3);
-            let mut labelled = Switch([0; 0x248]);
-            label(&mut labelled, &mut switch, title.as_ptr());
-            let description = SharedString::new(description);
-            let describe: extern "C" fn(*mut Switch, *mut Switch, *const SharedString) =
-                transmute(self.base + 0x95ae718);
-            describe(&mut switch, &mut labelled, &description);
             self.callback(switch.0.as_mut_ptr().add(0x230), change as usize, &SWITCH_CALLBACK);
             let into_div: extern "C" fn(*mut u8, *mut u8) = transmute(self.base + 0x946dd6b);
             into_div(out.0.as_mut_ptr(), switch.0.as_mut_ptr());
         }
-        out
+        let text = self.style(
+            self.text_block(&SharedString::new(title), &SharedString::new(description)),
+            |style| {
+                style.px::<1>(0x238, 0.0);
+                style.put(0xf0, (u64::from(1.0f32.to_bits()) << 32) | 1);
+                style.px::<1>(0x1f8, 0.0);
+            },
+        );
+        let row = self.style(self.flex(self.div()), |style| {
+            style.width(1.0);
+            style.put(0x279, 4u8);
+            style.px::<2>(0x1b8, 16.0);
+        });
+        self.child(self.child(row, text), out)
     }
 
     pub fn write_any(&self, mut div: Div, out: *mut u8) {

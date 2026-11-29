@@ -194,7 +194,7 @@ impl Gpui {
 
     pub fn stack(&self, gap: f32) -> Div {
         let div = self.flex_col(self.flex(self.div()));
-        self.gap(div, gap)
+        self.style(self.gap(div, gap), |style| style.width(1.0))
     }
 
     pub fn center(&self, content: Div) -> Div {
@@ -294,7 +294,7 @@ impl Gpui {
     pub fn card_text(&self, text: &'static str, size: f32, bold: bool, dark: bool) -> Div {
         let mut line = self.style(self.div(), |style| {
             style.width(0.80);
-            style.px::<1>(FONT_SIZE, size);
+            style.px::<1>(FONT_SIZE, size + 3.0);
             if bold {
                 style.put(0x30, 1u32);
                 style.put(0x30 + 4, 700.0f32);
@@ -419,11 +419,14 @@ impl Gpui {
         let text = self.style(
             self.text_block(&SharedString::new(title), &SharedString::new(description)),
             |style| {
-                style.px::<1>(0x238, 0.0);
-                style.put(0xf0, (u64::from(1.0f32.to_bits()) << 32) | 1);
+                style.width(1.0);
                 style.px::<1>(0x1f8, 0.0);
             },
         );
+        let out = self.style(out, |style| {
+            style.px::<1>(0x1e8, 66.0);
+            style.put(0xf8, 1u64);
+        });
         let row = self.style(self.flex(self.div()), |style| {
             style.width(1.0);
             style.put(0x279, 4u8);

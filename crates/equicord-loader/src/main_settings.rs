@@ -1,11 +1,22 @@
-use std::ffi::{c_void, OsStr};
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 
+#[cfg(windows)]
 use crate::gpui::{Div, Gpui, SharedString};
-use crate::{artwork, home, log, recognition, relaunch, settings_model};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::gpui_linux::{Div, Gpui, SharedString};
+use crate::{artwork, home, log, recognition, settings_model};
+#[cfg(windows)]
+use crate::relaunch;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::gpui_linux as relaunch;
 
 use crate::settings_model::ANALYTICS;
 
+#[cfg(windows)]
 #[link(name = "shell32")]
 extern "system" {
     fn ShellExecuteW(
@@ -18,6 +29,7 @@ extern "system" {
     ) -> isize;
 }
 
+#[cfg(windows)]
 fn open(target: &OsStr) {
     let target: Vec<u16> = target.encode_wide().chain([0]).collect();
     // ShellExecute can pump window messages. Keep it outside the GPUI callback.
@@ -27,6 +39,19 @@ fn open(target: &OsStr) {
         let result = unsafe { ShellExecuteW(std::ptr::null_mut(), empty, target.as_ptr(), empty, empty, 1) };
         if result <= 32 {
             log(&format!("settings: opening target failed ({result})"));
+        }
+    });
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn open(target: &OsStr) {
+    let target = target.to_owned();
+    std::thread::spawn(move || {
+        match std::process::Command::new("xdg-open").arg(target)
+            .env_remove("LD_PRELOAD").status() {
+            Ok(status) if status.success() => {},
+            Ok(status) => log(&format!("settings: opening target failed ({status})")),
+            Err(error) => log(&format!("settings: opening target failed: {error}")),
         }
     });
 }
@@ -44,7 +69,9 @@ fn open_source() {
 }
 
 fn set_analytics(enabled: bool) {
-    settings_model::set(ANALYTICS.key, enabled);
+    if let Err(error) = settings_model::set(ANALYTICS.key, enabled) {
+        log(&format!("settings: could not save preferences: {error}"));
+    }
 }
 
 fn donate() {

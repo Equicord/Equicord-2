@@ -1,6 +1,8 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::{hook::Hook, image::Image};
+use crate::hook::Hook;
+#[cfg(windows)]
+use crate::image::Image;
 
 pub const DONATIONS: &str = "equicord/settings/donations.svg";
 pub const CONTRIBUTIONS: &str = "equicord/settings/contributions.svg";
@@ -32,6 +34,7 @@ struct Loaded {
     len: usize,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct RuntimeFunction {
     begin: u32,
@@ -39,6 +42,7 @@ struct RuntimeFunction {
     unwind: u32,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn RtlLookupFunctionEntry(ip: u64, base: *mut u64, history: *mut core::ffi::c_void)
@@ -75,6 +79,7 @@ unsafe extern "C" fn load(sret: *mut Loaded, path: *const u8, len: usize) -> *mu
     unsafe { original(sret, path, len) }
 }
 
+#[cfg(windows)]
 pub fn prepare(image: &Image, allocator: usize) -> Result<(), String> {
     const FIRST_ASSET: &[u8] = b"features_ui/active-developer.svg";
     const LOADER_PROLOGUE: &[u8] = &[0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC];
@@ -109,4 +114,12 @@ pub fn prepare(image: &Image, allocator: usize) -> Result<(), String> {
     let hook = unsafe { Hook::install(*loader, load as *const () as usize) }?;
     LOAD.store(hook.trampoline(), Ordering::Release);
     Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn prepare_linux(base: usize) -> Result<Hook, String> {
+    ALLOCATE.store(base + 0x95b523b, Ordering::Relaxed);
+    let hook = unsafe { Hook::install(base + 0x12afb4f2, load as *const () as usize) }?;
+    LOAD.store(hook.trampoline(), Ordering::Release);
+    Ok(hook)
 }

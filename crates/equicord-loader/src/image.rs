@@ -15,7 +15,7 @@ impl Image {
         unsafe { std::slice::from_raw_parts(self.base as *const u8, self.size) }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
     pub fn read(&self, addr: usize, len: usize) -> Option<&[u8]> {
         let start = addr.checked_sub(self.base)?;
         self.bytes().get(start..start.checked_add(len)?)

@@ -1,13 +1,15 @@
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 mod artwork;
 mod gate;
 #[cfg(windows)]
 mod gpui;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod gpui_linux;
 mod hook;
 mod image;
 #[cfg(windows)]
 mod krisp;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 mod main_settings;
 #[cfg(windows)]
 mod plugins;
@@ -15,19 +17,23 @@ mod plugins;
 mod proxy;
 #[cfg(windows)]
 mod relaunch;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 mod recognition;
 #[cfg(windows)]
 mod settings;
-#[cfg(windows)]
-mod settings_model;
-#[cfg(windows)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod settings_linux;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod notrack_linux;
+pub mod settings_model;
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 mod startup_timings;
 mod sys;
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::image::Image;
 
@@ -36,6 +42,8 @@ static GATE_STATUS: Mutex<Option<String>> = Mutex::new(None);
 static DEVTOOLS_STATUS: Mutex<Option<String>> = Mutex::new(None);
 #[cfg(windows)]
 static SETTINGS_STATUS: Mutex<Option<Result<usize, String>>> = Mutex::new(None);
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static LINUX_SETTINGS_STATUS: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
 fn on_attach() {
     let host = Image::host();
@@ -60,6 +68,16 @@ fn on_attach() {
             *status = Some(settings::install(host));
         }
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let status = host.as_ref().map_or_else(
+            || Err("The host image was not found.".to_owned()),
+            settings_linux::install,
+        );
+        if let Ok(mut slot) = LINUX_SETTINGS_STATUS.lock() {
+            *slot = Some(status);
+        }
+    }
     std::thread::spawn(start);
 }
 
@@ -82,6 +100,10 @@ pub extern "system" fn DllMain(
 #[link_section = ".init_array"]
 static CTOR: extern "C" fn() = {
     extern "C" fn ctor() {
+        #[cfg(target_os = "linux")]
+        if !std::env::current_exe().is_ok_and(|path| path.file_name().is_some_and(|name| name == "discord-phoenix")) {
+            return;
+        }
         on_attach();
     }
     ctor
@@ -98,10 +120,15 @@ static CTOR: extern "C" fn() = {
 };
 
 fn start() {
-
     log(&format!(
         "loaded into {}",
         std::env::current_exe().map_or_else(|_| "the host".into(), |p| p.display().to_string())
+    ));
+    log(&format!(
+        "Equicord {} on {} {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
     ));
     if let Some(status) = GATE_STATUS.lock().ok().and_then(|mut s| s.take()) {
         log(&status);
@@ -122,7 +149,31 @@ fn start() {
         }
         None => None,
     };
+    match settings_model::init() {
+        Ok(invalid) => {
+            log(&format!(
+                "settings: preferences loaded (disableAnalytics={})",
+                settings_model::get(settings_model::ANALYTICS.key)
+            ));
+            if invalid != 0 {
+                log(&format!("settings: ignored {invalid} invalid entries without rewriting the file"));
+            }
+        }
+        Err(error) => log(&format!("settings: could not initialize preferences: {error}")),
+    }
     log(&hook::self_test());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(status) = LINUX_SETTINGS_STATUS.lock().ok().and_then(|mut status| status.take()) {
+        match status {
+            Ok(()) => log("settings: Equicord page installed on Linux"),
+            Err(error) => log(&format!("settings: Linux page unavailable: {error}")),
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        log(&notrack_linux::install());
+        recognition::start();
+    }
     #[cfg(windows)]
     log(&krisp::install());
     #[cfg(windows)]
@@ -163,6 +214,11 @@ pub(crate) fn log(message: &str) {
     if let Ok(mut file) =
         std::fs::OpenOptions::new().create(true).append(true).open(dir.join("equicord.log"))
     {
-        let _ = writeln!(file, "[loader] {message} (pid {})", std::process::id());
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let line = format!("[loader] {message} (pid {}, unix_ms {timestamp})\n", std::process::id());
+        let _ = file.write_all(line.as_bytes());
     }
 }

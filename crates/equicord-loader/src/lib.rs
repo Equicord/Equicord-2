@@ -1,6 +1,8 @@
 #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 mod artwork;
 mod gate;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod build_expiry;
 #[cfg(windows)]
 mod gpui;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -173,6 +175,12 @@ fn start() {
     {
         log(&notrack_linux::install());
         recognition::start();
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if settings_model::get("patchBuildExpiry") {
+        if let Some(host) = Image::host() {
+            log(&build_expiry::disable(&host));
+        }
     }
     #[cfg(windows)]
     log(&krisp::install());

@@ -5,16 +5,20 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 
 #[cfg(windows)]
-use crate::gpui::{Div, Gpui, SharedString};
+use crate::components::gpui::{Div, Gpui, SharedString};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::gpui_linux::{Div, Gpui, SharedString};
-use crate::{artwork, home, log, recognition, settings_model};
+use crate::api::{recognition, settings_model};
+use crate::components::artwork;
 #[cfg(windows)]
-use crate::relaunch;
+use crate::patches::relaunch;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::gpui_linux as relaunch;
+use crate::{home, log};
 
-use crate::settings_model::ANALYTICS;
+use crate::api::settings_model::ANALYTICS;
+#[cfg(windows)]
+use crate::api::settings_model::CTRL_Q;
 
 #[cfg(windows)]
 #[link(name = "shell32")]
@@ -68,10 +72,9 @@ fn open_source() {
     open(OsStr::new("https://github.com/Equicord/Equicord-2"));
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn set_analytics(enabled: bool) {
-    if let Err(error) = settings_model::set(ANALYTICS.key, enabled) {
-        log(&format!("settings: could not save preferences: {error}"));
-    }
+    settings_model::set(ANALYTICS.key, enabled);
 }
 
 fn donate() {
@@ -106,16 +109,16 @@ pub fn render(g: &Gpui) -> Div {
             (false, true) => "All Vencord users can see your badge! You can manage your perks by messaging @vending.machine.",
             _ => "All Equicord users can see your badge! You can manage your perks by making a ticket in Equicord's server.",
         };
-        let support = g.child(support, g.card_text("Donations", 11.0, true, vencord_donor));
-        let support = g.child(support, g.card_text("Thank you for donating!", 13.0, true, vencord_donor));
-        g.child(support, g.card_text(description, 11.0, false, vencord_donor))
+        let support = g.child(support, g.card_text("Donations", 13.0, false, vencord_donor));
+        let support = g.child(support, g.card_text("Thank you for donating!", 16.0, true, vencord_donor));
+        g.child(support, g.card_text(description, 13.0, false, vencord_donor))
     } else {
-        let support = g.child(support, g.card_text("Support the Project", 13.0, true, false));
-        g.child(support, g.card_text("Please consider supporting the development of Equicord by donating!", 11.0, false, false))
+        let support = g.child(support, g.card_text("Support the Project", 16.0, true, false));
+        g.child(support, g.card_text("Please consider supporting the development of Equicord by donating!", 13.0, false, false))
     };
     let support = g.child(support, g.action_row(false, None, &[
-        ("\u{2003}\u{2002}Donate", "icons/HeartOutline.svg", 41.0, donate),
-        ("\u{2003}\u{2002}Invite", "icons/LinkExternalSmall.svg", 32.0, invite),
+        ("\u{2003}\u{2002}Donate", "icons/HeartOutline.svg", 47.0, donate),
+        ("Invite\u{2002}\u{2003}", "icons/LinkExternalSmall.svg", 37.0, invite),
     ]));
 
     let actions = g.stack(10.0);
@@ -123,11 +126,11 @@ pub fn render(g: &Gpui) -> Div {
         "Quick Actions",
         "Common actions you might want to perform. These shortcuts give you quick access to frequently used features without navigating through menus.",
     ));
-    let action_card = g.card(0.0, 6.0, [0.65, 0.08, 0.52, 0.05], true);
+    let action_card = g.card(0.0, 3.0, [0.65, 0.08, 0.52, 0.05], true);
     let action_row = g.action_row(true, None, &[
-        ("\u{2003}\u{2002}Relaunch Discord", artwork::RESTART, 99.0, relaunch::request),
-        ("\u{2003}\u{2002}Open Settings Folder", artwork::FOLDER, 118.0, open_settings_folder),
-        ("\u{2003}\u{2002}View Source Code", artwork::GITHUB, 97.0, open_source),
+        ("\u{2003}\u{2002}Relaunch Discord", artwork::RESTART, 109.0, relaunch::request),
+        ("\u{2003}\u{2002}Open Settings Folder", artwork::FOLDER, 129.0, open_settings_folder),
+        ("\u{2003}\u{2002}View Source Code", artwork::GITHUB, 107.0, open_source),
     ]);
     let actions = g.child(actions, g.child(action_card, action_row));
 
@@ -141,17 +144,31 @@ pub fn render(g: &Gpui) -> Div {
         ANALYTICS.label,
         "Block Discord's tracking analytics.",
         settings_model::get(ANALYTICS.key),
+        #[cfg(windows)]
+        settings_model::set,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         set_analytics,
     );
+    #[cfg(windows)]
+    let ctrl_q = g.switch_row(
+        CTRL_Q.key,
+        CTRL_Q.label,
+        "Alternative to Alt+F4.",
+        settings_model::get(CTRL_Q.key),
+        settings_model::set,
+    );
+    #[cfg(windows)]
+    let client = g.child(g.child(client, analytics), ctrl_q);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let client = g.child(client, analytics);
     let content = g.child(g.stack(16.0), support);
     let content = if flags & recognition::CONTRIBUTOR != 0 {
         let card = g.recognition_card(artwork::CONTRIBUTIONS, artwork::CONTRIBUTOR_EMOJI, 138.0, [0.112, 0.74, 0.73, 1.0]);
-        let card = g.child(card, g.card_text("Contributions", 11.0, true, true));
-        let card = g.child(card, g.card_text("Thank you for contributing!", 13.0, true, true));
-        let card = g.child(card, g.card_text("Since you've contributed to Equicord, you have a contributor badge.", 11.0, false, true));
+        let card = g.child(card, g.card_text("Contributions", 13.0, false, true));
+        let card = g.child(card, g.card_text("Thank you for contributing!", 16.0, true, true));
+        let card = g.child(card, g.card_text("Since you've contributed to Equicord, you have a contributor badge.", 13.0, false, true));
         let card = g.child(card, g.action_row(false, Some([0.10, 0.15, 0.10, 0.7]), &[
-            ("\u{2003}\u{2002}View Equicord contributors", artwork::GITHUB, 153.0, contributors),
+            ("\u{2003}\u{2002}View Equicord contributors", artwork::GITHUB, 167.0, contributors),
         ]));
         g.child(content, card)
     } else {

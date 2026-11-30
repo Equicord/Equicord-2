@@ -9,7 +9,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::{gpui_linux::Gpui, hook::Hook, image::Image, sys};
+use crate::gpui_linux::Gpui;
+use crate::utils::{hook::Hook, image::Image, sys};
 
 const PAGE: u8 = 30;
 const TIMINGS_PAGE: u8 = PAGE + 8;
@@ -209,12 +210,12 @@ extern "C" fn render(out: *mut u8, view: *mut u8) -> *mut u8 {
         if !TIMINGS_RENDERED.swap(true, Ordering::Relaxed) {
             crate::log("settings: rendering Startup Timings on Linux");
         }
-        crate::startup_timings::render(&g)
+        crate::components::settings::tabs::startup_timings::render(&g)
     } else if unsafe { *view.add(0x61f) } == PAGE {
         if !PAGE_RENDERED.swap(true, Ordering::Relaxed) {
             crate::log("settings: rendering Equicord page on Linux");
         }
-        crate::main_settings::render(&g)
+        crate::components::settings::tabs::equicord::render(&g)
     } else {
         g.div()
     };
@@ -324,7 +325,7 @@ pub fn install(image: &Image) -> Result<(), String> {
     let mut hooks = Vec::new();
     let mut written = 0;
     let result = (|| {
-        hooks.push(crate::artwork::prepare_linux(base)?);
+        hooks.push(crate::components::artwork::prepare_linux(base)?);
         for (rva, detour, slot) in [
             (
                 0x957f6f0,

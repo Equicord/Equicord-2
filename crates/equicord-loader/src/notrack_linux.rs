@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-use crate::settings_model::{self, ANALYTICS};
+use crate::api::settings_model::{self, ANALYTICS};
 
 type Resolve = unsafe extern "C" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> c_int;
 static RESOLVE: OnceLock<Option<Resolve>> = OnceLock::new();

@@ -1,4 +1,4 @@
-use crate::sys;
+use crate::utils::sys;
 
 pub struct Image {
     pub base: usize,
@@ -38,7 +38,6 @@ impl Image {
         out
     }
 
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     pub fn contains_in(&self, start: usize, end: usize, needle: &[u8]) -> bool {
         if needle.is_empty() || start < self.base || end > self.base.saturating_add(self.size) {
             return false;

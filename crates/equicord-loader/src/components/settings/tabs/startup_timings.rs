@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use serde_json::Value;
 
 #[cfg(windows)]
-use crate::gpui::{Div, Gpui, SharedString};
+use crate::components::gpui::{Div, Gpui, SharedString};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::gpui_linux::{Div, Gpui, SharedString};
 

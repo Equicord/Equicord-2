@@ -251,7 +251,7 @@ impl Gpui {
     }
 
     pub fn recognition_card(&self, pattern: &'static str, mascot: &'static str, height: f32, color: [f32; 4]) -> Div {
-        let donations = pattern == crate::artwork::DONATIONS;
+        let donations = pattern == crate::components::artwork::DONATIONS;
         let card = self.style(self.card(7.0, 18.0, color, !donations), |style| {
             style.px::<1>(0x1f8 + 8, height);
             style.put(0x270, [2u8; 2]);

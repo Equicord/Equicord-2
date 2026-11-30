@@ -32,17 +32,21 @@ grep -Fq "loaded into $test_dir/discord-phoenix " "$log_file"
 grep -Eq 'Equicord [^ ]+ on linux x86_64' "$log_file"
 grep -Fq 'access gate: caller pattern not unique (0 matches)' "$log_file"
 grep -Fq 'hook: self-test ok' "$log_file"
+grep -Fq 'build expiry: locator not unique (0 matches)' "$log_file"
 grep -Fq 'settings: Linux page unavailable: This Phoenix build is not supported' "$log_file"
 grep -Eq '\(pid [0-9]+, unix_ms [0-9]+\)' "$log_file"
 
 
 settings_file="$test_dir/main/settings/native.cfg"
 grep -Fxq 'disableAnalytics=1' "$settings_file"
-sed -i 's/^disableAnalytics=1$/disableAnalytics=0/' "$settings_file"
+grep -Fxq 'patchBuildExpiry=1' "$settings_file"
+sed -i 's/^disableAnalytics=1$/disableAnalytics=0/; s/^patchBuildExpiry=1$/patchBuildExpiry=0/' "$settings_file"
 printf '%s\n' 'Checking that preferences reload in a new process.'
 EQUICORD_HOME="$test_dir/main" ./target/release/equicord-inject \
     "$test_dir/discord-phoenix" -c 'sleep 1; :'
 grep -Fq 'settings: preferences loaded (disableAnalytics=false)' "$log_file"
 grep -Fxq 'disableAnalytics=0' "$settings_file"
+grep -Fxq 'patchBuildExpiry=0' "$settings_file"
+test "$(grep -c 'build expiry:' "$log_file")" -eq 1
 
 printf '%s\n' 'Linux loader checks passed.'

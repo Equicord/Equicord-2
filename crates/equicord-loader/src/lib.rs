@@ -1,7 +1,7 @@
 #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 mod artwork;
 mod gate;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 mod build_expiry;
 #[cfg(windows)]
 mod gpui;
@@ -80,7 +80,16 @@ fn on_attach() {
             *slot = Some(status);
         }
     }
-    std::thread::spawn(start);
+    let preferences = settings_model::init();
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    let expiry_status = if preferences.is_ok() && settings_model::get("patchBuildExpiry") {
+        host.as_ref().map(build_expiry::disable)
+    } else {
+        None
+    };
+    #[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
+    let expiry_status = None;
+    std::thread::spawn(move || start(preferences, expiry_status));
 }
 
 #[cfg(windows)]
@@ -121,7 +130,7 @@ static CTOR: extern "C" fn() = {
     ctor
 };
 
-fn start() {
+fn start(preferences: std::io::Result<usize>, expiry_status: Option<String>) {
     log(&format!(
         "loaded into {}",
         std::env::current_exe().map_or_else(|_| "the host".into(), |p| p.display().to_string())
@@ -151,7 +160,7 @@ fn start() {
         }
         None => None,
     };
-    match settings_model::init() {
+    match preferences {
         Ok(invalid) => {
             log(&format!(
                 "settings: preferences loaded (disableAnalytics={})",
@@ -176,11 +185,8 @@ fn start() {
         log(&notrack_linux::install());
         recognition::start();
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    if settings_model::get("patchBuildExpiry") {
-        if let Some(host) = Image::host() {
-            log(&build_expiry::disable(&host));
-        }
+    if let Some(status) = expiry_status {
+        log(&status);
     }
     #[cfg(windows)]
     log(&krisp::install());

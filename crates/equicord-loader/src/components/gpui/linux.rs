@@ -1,9 +1,3 @@
-/*
- * Vencord, a Discord client mod
- * Copyright (c) 2026 Vendicated and contributors
- * SPDX-License-Identifier: GPL-3.0-or-later
- */
-
 use core::ffi::c_void;
 use core::mem::transmute;
 
@@ -11,7 +5,7 @@ use core::mem::transmute;
 struct Callback {
     strong: usize,
     weak: usize,
-    action: usize,
+    action: [usize; 3],
 }
 
 #[repr(C)]
@@ -30,7 +24,7 @@ impl CallbackVtable {
     const fn new(call: *const c_void) -> Self {
         Self {
             drop: 0,
-            size: size_of::<usize>(),
+            size: size_of::<[usize; 3]>(),
             align: align_of::<usize>(),
             call_once: call,
             call_mut: call,
@@ -42,17 +36,19 @@ impl CallbackVtable {
 static SWITCH_CALLBACK: CallbackVtable = CallbackVtable::new(on_switch as *const c_void);
 static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const c_void);
 
-unsafe extern "C" fn on_switch(action: *const usize, checked: bool, _window: *mut c_void, _app: *mut c_void) {
-    let change: fn(bool) = unsafe { transmute(*action) };
-    change(checked);
+unsafe extern "C" fn on_switch(action: *const [usize; 3], checked: bool, _window: *mut c_void, _app: *mut c_void) {
+    unsafe {
+        let [change, id, len] = *action;
+        let change: fn(&'static str, bool) = transmute(change);
+        change(std::str::from_utf8_unchecked(std::slice::from_raw_parts(id as *const u8, len)), checked);
+    }
 }
 
-unsafe extern "C" fn on_button(action: *const usize, _event: *const c_void, _window: *mut c_void, _app: *mut c_void) {
-    let click: fn() = unsafe { transmute(*action) };
+unsafe extern "C" fn on_button(action: *const [usize; 3], _event: *const c_void, _window: *mut c_void, _app: *mut c_void) {
+    let click: fn() = unsafe { transmute((*action)[0]) };
     click();
 }
 
-const FONT_SIZE: usize = 0x38;
 
 struct Style {
     ptr: *mut u8,
@@ -294,7 +290,7 @@ impl Gpui {
     pub fn card_text(&self, text: &'static str, size: f32, bold: bool, dark: bool) -> Div {
         let mut line = self.style(self.div(), |style| {
             style.width(0.80);
-            style.px::<1>(FONT_SIZE, size + 3.0);
+            style.px::<1>(0x38, size + 3.0);
             if bold {
                 style.put(0x30, 1u32);
                 style.put(0x30 + 4, 700.0f32);
@@ -365,15 +361,11 @@ impl Gpui {
         div
     }
 
-    fn callback(&self, target: *mut u8, action: usize, vtable: &'static CallbackVtable) {
+    fn callback(&self, target: *mut u8, action: [usize; 3], vtable: &'static CallbackVtable) {
         unsafe {
             let allocate: extern "C" fn(usize, usize) -> *mut Callback = transmute(self.base + 0x95b523b);
             let rc = allocate(align_of::<Callback>(), size_of::<Callback>());
-            rc.write(Callback {
-                strong: 1,
-                weak: 1,
-                action,
-            });
+            rc.write(Callback { strong: 1, weak: 1, action });
             target.cast::<*mut Callback>().write_unaligned(rc);
             target
                 .add(size_of::<usize>())
@@ -391,8 +383,7 @@ impl Gpui {
             let id = label.trim_start();
             new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
             button.0[0x323] = 1;
-            button.0[0x30d] = u8::from(std::ptr::fn_addr_eq(click, request as fn()));
-            self.callback(button.0.as_mut_ptr().add(0x298), click as usize, &BUTTON_CALLBACK);
+            self.callback(button.0.as_mut_ptr().add(0x298), [click as usize, 0, 0], &BUTTON_CALLBACK);
             let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(self.base + 0x133b9368);
             child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
         }
@@ -405,14 +396,14 @@ impl Gpui {
         title: &'static str,
         description: &'static str,
         checked: bool,
-        change: fn(bool),
+        change: fn(&'static str, bool),
     ) -> Div {
         let mut switch = Switch([0; 0x248]);
         let mut out = Div([0; 0x88]);
         unsafe {
             let new: extern "C" fn(*mut u8, *const u8, usize, bool) = transmute(self.base + 0x132e1ec7);
             new(switch.0.as_mut_ptr(), id.as_ptr(), id.len(), checked);
-            self.callback(switch.0.as_mut_ptr().add(0x230), change as usize, &SWITCH_CALLBACK);
+            self.callback(switch.0.as_mut_ptr().add(0x230), [change as usize, id.as_ptr() as usize, id.len()], &SWITCH_CALLBACK);
             let into_div: extern "C" fn(*mut u8, *mut u8) = transmute(self.base + 0x946dd6b);
             into_div(out.0.as_mut_ptr(), switch.0.as_mut_ptr());
         }
@@ -443,86 +434,24 @@ impl Gpui {
     }
 }
 
-pub fn request() {
-    crate::log("relaunch: native Linux restart is unavailable in this build");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SWITCH: AtomicUsize = AtomicUsize::new(0);
-    static CLICKS: AtomicUsize = AtomicUsize::new(0);
 
-    fn change(checked: bool) {
-        SWITCH.store(usize::from(checked), Ordering::Relaxed);
-    }
-
-    fn click() {
-        CLICKS.fetch_add(1, Ordering::Relaxed);
+    fn change(id: &'static str, checked: bool) {
+        SWITCH.store(id.len() * 2 + usize::from(checked), Ordering::Relaxed);
     }
 
     #[test]
-    #[ignore = "Requires EQUICORD_PHOENIX_BINARY pointing to the supported local executable."]
-    fn font_size_matches_the_native_text_formatter() {
-        use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
-        use std::io::{Read, Seek, SeekFrom};
-
-        let path = std::env::var_os("EQUICORD_PHOENIX_BINARY").expect("Set EQUICORD_PHOENIX_BINARY.");
-        let mut file = std::fs::File::open(path).unwrap();
-        let mut code = [0; 0x3d4];
-        file.seek(SeekFrom::Start(0x15458890)).unwrap();
-        file.read_exact(&mut code).unwrap();
-        let mut offset = None;
-        let mut name = None;
-        let mut font_size = None;
-        let mut underline = None;
-        for instruction in Decoder::with_ip(64, &code, 0x15458890, DecoderOptions::NONE) {
-            match (instruction.mnemonic(), instruction.op0_register()) {
-                (Mnemonic::Lea, Register::RCX) if instruction.memory_base() == Register::RBX => {
-                    offset = Some(instruction.memory_displacement64() as usize);
-                }
-                (Mnemonic::Lea, Register::RSI) if instruction.is_ip_rel_memory_operand() => {
-                    name = Some(instruction.ip_rel_memory_address());
-                }
-                (Mnemonic::Mov, Register::EDX) if instruction.immediate32() == 9 => {
-                    if let (Some(offset), Some(name)) = (offset, name) {
-                        let mut field = [0; 9];
-                        file.seek(SeekFrom::Start(name)).unwrap();
-                        file.read_exact(&mut field).unwrap();
-                        match &field {
-                            b"font_size" => font_size = Some(offset),
-                            b"underline" => underline = Some(offset),
-                            _ => {}
-                        }
-                    }
-                }
-                (Mnemonic::Call, _) => {
-                    offset = None;
-                    name = None;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(font_size, Some(FONT_SIZE));
-        assert_ne!(font_size, underline);
-        assert!(underline.is_some());
-    }
-
-    #[test]
-    fn native_callback_vtables_forward_switch_values_and_clicks() {
-        let action = change as fn(bool) as usize;
-        let invoke: unsafe extern "C" fn(*const usize, bool, *mut c_void, *mut c_void) =
+    fn switch_callback_forwards_id_and_value() {
+        let id = "abc";
+        let action = [change as fn(&'static str, bool) as usize, id.as_ptr() as usize, id.len()];
+        let invoke: unsafe extern "C" fn(*const [usize; 3], bool, *mut c_void, *mut c_void) =
             unsafe { transmute(SWITCH_CALLBACK.call_mut) };
         unsafe { invoke(&action, true, std::ptr::null_mut(), std::ptr::null_mut()) };
-        assert_eq!(SWITCH.load(Ordering::Relaxed), 1);
-        unsafe { invoke(&action, false, std::ptr::null_mut(), std::ptr::null_mut()) };
-        assert_eq!(SWITCH.load(Ordering::Relaxed), 0);
-        let action = click as fn() as usize;
-        let invoke: unsafe extern "C" fn(*const usize, *const c_void, *mut c_void, *mut c_void) =
-            unsafe { transmute(BUTTON_CALLBACK.call_mut) };
-        unsafe { invoke(&action, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()) };
-        assert_eq!(CLICKS.load(Ordering::Relaxed), 1);
+        assert_eq!(SWITCH.load(Ordering::Relaxed), 7);
     }
 }

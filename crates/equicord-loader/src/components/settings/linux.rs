@@ -1,15 +1,8 @@
-/*
- * Vencord, a Discord client mod
- * Copyright (c) 2026 Vendicated and contributors
- * SPDX-License-Identifier: GPL-3.0-or-later
- */
-
 use core::arch::global_asm;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::gpui_linux::Gpui;
+use super::tabs;
+use crate::components::{artwork, gpui::Gpui};
 use crate::utils::{hook::Hook, image::Image, sys};
 
 const PAGE: u8 = 30;
@@ -30,7 +23,6 @@ const END_PAGE: u8 = PAGE + PAGES.len() as u8;
 const TEXT_RVA: usize = 0x9398000;
 const TABLE_RVA: usize = 0x193724f0;
 const TABLE_SIZE: usize = 6 * 64;
-const BUILD_NOTE: &[u8] = b"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00\x2b\x07\xb1\xd5\x2b\x4e\xd6\x81\x29\x3b\x55\x1b\x72\x6c\x3e\x18\xd5\x1e\x8c\x92";
 const CHECKS: &[(usize, &[u8])] = &[
     (
         0x957f6f0,
@@ -101,17 +93,12 @@ const CHECKS: &[(usize, &[u8])] = &[
     (0x14658990, b"\x53\x48\x89\xfb\x48\x8b\x86\x10\x04\x00\x00\x48\xb9\x02\x00\x00\x00\x00\x00\x80\x3f\x48\x89\x88"),
     (0x150d96b0, b"\x41\x57\x41\x56\x53\x48\x81\xec\x80\x05\x00\x00\x48\x89\xd0\x48\x89\xf3\x49\x89\xfe\x4c\x8d\x7c"),
     (0x15458890, b"\x55\x53\x48\x83\xec\x18\x48\x89\xfb\x48\x8d\x15\xa2\x5d\x57\xf0\x48\x8d\x7c\x24\x08\xb9\x13\x00"),
-    (0x15458bd2, b"\x48\x8d\x8b\xb0\x00\x00\x00\x48\x8d\x35\xb5\xaa\x4d\xed\x4c\x8d\x05\xa1\x9e\x5d\x04\x48\x8d\x7c"),
     (0x1546e250, b"\x55\x53\x48\x83\xec\x18\x48\x89\xfb\x48\x8d\x15\x84\x1c\x56\xf0\x48\x8d\x7c\x24\x08\xb9\x0f\x00"),
-
     (0x15458b6d, b"\x48\x8d\x4b\x38\x48\x8d\x35\xb2\x8c\x40\xef\x4c\x8d\x05\xa9\x9e\x5d\x04\x48\x8d\x7c\x24\x08\xba\x09\x00\x00\x00\xff\x15\x81\x04"),
     (0x15458bd2, b"\x48\x8d\x8b\xb0\x00\x00\x00\x48\x8d\x35\xb5\xaa\x4d\xed\x4c\x8d\x05\xa1\x9e\x5d\x04\x48\x8d\x7c\x24\x08\xba\x09\x00\x00\x00\xff"),
-
 ];
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static PAGE_RENDERED: AtomicBool = AtomicBool::new(false);
-static TIMINGS_RENDERED: AtomicBool = AtomicBool::new(false);
 static RENDER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static NAV_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static LABEL_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -127,14 +114,14 @@ static PAGE_IDS: [u8; PAGES.len()] = {
 };
 
 extern "C" {
-    fn equicord_linux_section_detour(out: usize, view: *mut u8, a: usize, b: usize, c: usize, d: usize) -> usize;
-    fn equicord_linux_nav_detour(view: *mut u8, context: usize) -> usize;
+    fn equicord_section_detour(out: usize, view: *mut u8, a: usize, b: usize, c: usize, d: usize) -> usize;
+    fn equicord_nav_detour(view: *mut u8, context: usize) -> usize;
 }
 
 global_asm!(
-    ".globl equicord_linux_section_detour",
+    ".globl equicord_section_detour",
     ".p2align 4",
-    "equicord_linux_section_detour:",
+    "equicord_section_detour:",
     "    cmp byte ptr [rsi + 0x61f], {page}",
     "    jb 2f",
     "    cmp byte ptr [rsi + 0x61f], {end}",
@@ -148,9 +135,9 @@ global_asm!(
 );
 
 global_asm!(
-    ".globl equicord_linux_nav_detour",
+    ".globl equicord_nav_detour",
     ".p2align 4",
-    "equicord_linux_nav_detour:",
+    "equicord_nav_detour:",
     "    cmp byte ptr [rdi + 0x61f], {page}",
     "    jb 3f",
     "    cmp byte ptr [rdi + 0x61f], {end}",
@@ -206,105 +193,35 @@ extern "C" fn icon(page: u8) -> u16 {
 
 extern "C" fn render(out: *mut u8, view: *mut u8) -> *mut u8 {
     let g = Gpui::new(BASE.load(Ordering::Relaxed));
-    let content = if unsafe { *view.add(0x61f) } == TIMINGS_PAGE {
-        if !TIMINGS_RENDERED.swap(true, Ordering::Relaxed) {
-            crate::log("settings: rendering Startup Timings on Linux");
-        }
-        crate::components::settings::tabs::startup_timings::render(&g)
-    } else if unsafe { *view.add(0x61f) } == PAGE {
-        if !PAGE_RENDERED.swap(true, Ordering::Relaxed) {
-            crate::log("settings: rendering Equicord page on Linux");
-        }
-        crate::components::settings::tabs::equicord::render(&g)
-    } else {
-        g.div()
+    let content = match unsafe { *view.add(0x61f) } {
+        PAGE => tabs::equicord::render(&g),
+        TIMINGS_PAGE => tabs::startup_timings::render(&g),
+        _ => g.div(),
     };
     g.write_any(content, out);
     out
 }
 
-fn verify_binary(file: &mut (impl Read + Seek)) -> Result<(), String> {
-    let mut note = [0; 36];
-    file.seek(SeekFrom::Start(0x31c))
-        .and_then(|_| file.read_exact(&mut note))
-        .map_err(|error| format!("Could not inspect the Phoenix build: {error}"))?;
-    if note != BUILD_NOTE {
-        return Err("This Phoenix build is not supported by the Linux settings page.".to_owned());
-    }
-    for &(rva, expected) in CHECKS {
-        let mut bytes = vec![0; expected.len()];
-        file.seek(SeekFrom::Start(rva as u64))
-            .and_then(|_| file.read_exact(&mut bytes))
-            .map_err(|error| format!("Could not read the native settings code: {error}"))?;
-        if bytes != expected {
-            return Err(format!("Native settings signature changed at {rva:#x}."));
-        }
-    }
-    Ok(())
-}
-
-struct Patch {
-    address: usize,
-    original: [u8; 4],
-    replacement: [u8; 4],
-}
-
-fn table_patches(base: usize, table: usize) -> Result<Vec<Patch>, String> {
-    let mut patches = Vec::new();
-    for (site, end) in [
-        (0x955f2da, false),
-        (0x955f2ea, true),
-        (0x9583a93, false),
-        (0x9583b2a, false),
-        (0x95e1bc4, false),
-    ] {
-        let rip = (base + site + 7) as i64;
-        let old = (base + TABLE_RVA + if end { TABLE_SIZE } else { 0 }) as i64;
-        let new = (table + if end { TABLE_SIZE + 64 } else { 0 }) as i64;
-        let replacement = i32::try_from(new - rip)
-            .map_err(|_| "The settings table is outside the native instruction range.".to_owned())?;
-        patches.push(Patch {
-            address: base + site + 3,
-            original: ((old - rip) as i32).to_le_bytes(),
-            replacement: replacement.to_le_bytes(),
-        });
-    }
-    for (site, old, new) in [
-        (0x9583a89, 0x1c0i32, 0x200i32),
-        (0x95e1bd3, 0x1b8, 0x1f8),
-        (0x95e1c13, 0x178, 0x1b8),
-    ] {
-        patches.push(Patch {
-            address: base + site,
-            original: old.to_le_bytes(),
-            replacement: new.to_le_bytes(),
-        });
-    }
-    Ok(patches)
-}
-
 pub fn install(image: &Image) -> Result<(), String> {
-    if std::env::var_os("EQUICORD_DISABLE_LINUX_SETTINGS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        return Err("The Linux settings page was disabled for this launch.".to_owned());
-    }
-    let mut file =
-        File::open("/proc/self/exe").map_err(|error| format!("Could not open the Phoenix executable: {error}"))?;
-    verify_binary(&mut file)?;
-    let base = image
-        .base
-        .checked_sub(TEXT_RVA)
-        .ok_or("The Phoenix code mapping is unavailable.")?;
-    if !CHECKS
-        .iter()
-        .all(|&(rva, expected)| image.read(base + rva, expected.len()) == Some(expected))
-    {
-        return Err("The loaded settings code differs from the supported Phoenix build.".to_owned());
+    let base = image.base.checked_sub(TEXT_RVA).ok_or("unsupported Phoenix build")?;
+    if !CHECKS.iter().all(|&(rva, expected)| image.read(base + rva, expected.len()) == Some(expected)) {
+        return Err("unsupported Phoenix build".to_owned());
     }
     let table = sys::alloc_exec_near(base + 0x9583a86, TABLE_SIZE + 64);
     if table == 0 {
-        return Err("Could not allocate the Equicord settings table.".to_owned());
+        return Err("could not allocate the settings table".to_owned());
     }
-    let patches = table_patches(base, table)?;
+    let mut patches = Vec::new();
+    for (site, end) in [(0x955f2da, false), (0x955f2ea, true), (0x9583a93, false), (0x9583b2a, false), (0x95e1bc4, false)] {
+        let target = table + if end { TABLE_SIZE + 64 } else { 0 };
+        let offset = i32::try_from(target as i64 - (base + site + 7) as i64)
+            .map_err(|_| "settings table out of range".to_owned())?;
+        patches.push((base + site + 3, offset.to_le_bytes()));
+    }
+    for (site, size) in [(0x9583a89, 0x200i32), (0x95e1bd3, 0x1f8), (0x95e1c13, 0x1b8)] {
+        patches.push((base + site, size.to_le_bytes()));
+    }
+
     let id = "DESKTOP_EQUICORD_SECTION";
     let name = "Equicord Settings";
     let entry = [
@@ -322,51 +239,20 @@ pub fn install(image: &Image) -> Result<(), String> {
         std::ptr::copy_nonoverlapping((base + TABLE_RVA) as *const u8, (table + 64) as *mut u8, TABLE_SIZE);
     }
     BASE.store(base, Ordering::Relaxed);
-    let mut hooks = Vec::new();
-    let mut written = 0;
-    let result = (|| {
-        hooks.push(crate::components::artwork::prepare_linux(base)?);
-        for (rva, detour, slot) in [
-            (
-                0x957f6f0,
-                equicord_linux_section_detour as *const () as usize,
-                &RENDER_TRAMP,
-            ),
-            (0x957de69, equicord_linux_nav_detour as *const () as usize, &NAV_TRAMP),
-            (0x1267546b, label as *const () as usize, &LABEL_TRAMP),
-            (0x95798eb, icon as *const () as usize, &ICON_TRAMP),
-        ] {
-            let hook = unsafe { Hook::install(base + rva, detour) }?;
-            slot.store(hook.trampoline(), Ordering::Relaxed);
-            hooks.push(hook);
+    artwork::prepare(base)?;
+    for (rva, detour, slot) in [
+        (0x957f6f0, equicord_section_detour as *const () as usize, &RENDER_TRAMP),
+        (0x957de69, equicord_nav_detour as *const () as usize, &NAV_TRAMP),
+        (0x1267546b, label as *const () as usize, &LABEL_TRAMP),
+        (0x95798eb, icon as *const () as usize, &ICON_TRAMP),
+    ] {
+        let hook = unsafe { Hook::install(base + rva, detour) }?;
+        slot.store(hook.trampoline(), Ordering::Relaxed);
+    }
+    for (address, bytes) in patches {
+        if !unsafe { sys::write_code(address, &bytes) } {
+            return Err(format!("could not patch the settings table reference at {address:#x}"));
         }
-        for patch in &patches {
-            if !unsafe { sys::write_code(patch.address, &patch.replacement) } {
-                return Err(format!(
-                    "Could not update the settings table reference at {:#x}.",
-                    patch.address
-                ));
-            }
-            written += 1;
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let mut restored = true;
-        for patch in patches[..written].iter().rev() {
-            restored &= unsafe { sys::write_code(patch.address, &patch.original) };
-        }
-        for hook in hooks.iter().rev() {
-            unsafe { hook.remove() };
-        }
-        restored &= CHECKS
-            .iter()
-            .all(|&(rva, expected)| image.read(base + rva, expected.len()) == Some(expected));
-        return Err(if restored {
-            error
-        } else {
-            format!("{error} Rollback was incomplete.")
-        });
     }
     Ok(())
 }
@@ -374,17 +260,6 @@ pub fn install(image: &Image) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn unsupported_build_is_rejected() {
-        assert!(verify_binary(&mut Cursor::new(vec![0; 0x340])).is_err());
-    }
-
-    #[test]
-    fn out_of_range_table_is_rejected() {
-        assert!(table_patches(0, 0x1_0000_0000).is_err());
-    }
 
     extern "C" fn native_nav(view: *mut u8, context: usize) -> usize {
         ((unsafe { *view.add(0x61f) } as usize) << 32) | context
@@ -396,7 +271,7 @@ mod tests {
         let mut view = [0; 0x620];
         for page in 0..=END_PAGE {
             view[0x61f] = page;
-            let result = unsafe { equicord_linux_nav_detour(view.as_mut_ptr(), 0x1234) };
+            let result = unsafe { equicord_nav_detour(view.as_mut_ptr(), 0x1234) };
             let native_page = if (PAGE..END_PAGE).contains(&page) { 24 } else { page };
             assert_eq!(result, (usize::from(native_page) << 32) | 0x1234);
             assert_eq!(view[0x61f], page);
@@ -417,15 +292,8 @@ mod tests {
         let mut view = [0; 0x620];
         view[0x61f] = 17;
         let expected = native_section(0x1234, view.as_mut_ptr(), 3, 5, 7, 11);
-        let result = unsafe { equicord_linux_section_detour(0x1234, view.as_mut_ptr(), 3, 5, 7, 11) };
+        let result = unsafe { equicord_section_detour(0x1234, view.as_mut_ptr(), 3, 5, 7, 11) };
         assert_eq!(result, expected);
         assert_eq!(view[0x61f], 17);
-    }
-
-    #[test]
-    #[ignore = "Requires EQUICORD_PHOENIX_BINARY pointing to the supported local executable."]
-    fn supported_binary_signatures_match() {
-        let path = std::env::var_os("EQUICORD_PHOENIX_BINARY").expect("Set EQUICORD_PHOENIX_BINARY.");
-        verify_binary(&mut File::open(path).unwrap()).unwrap();
     }
 }

@@ -6,10 +6,7 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-#[cfg(windows)]
 use crate::components::gpui::{Div, Gpui, SharedString};
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::gpui_linux::{Div, Gpui, SharedString};
 
 #[derive(Default)]
 struct Trace {
@@ -98,7 +95,7 @@ fn load() -> io::Result<Trace> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))?;
         PathBuf::from(local).join("DiscordPhoenix/logs/discord-desktop.log")
     };
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     let path = {
         let state = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty())
             .map(PathBuf::from)

@@ -1,7 +1,6 @@
 pub mod build_expiry;
 #[cfg(windows)]
 pub mod devtools;
-#[cfg(windows)]
 pub mod notrack;
 
 #[cfg_attr(not(windows), allow(dead_code))]

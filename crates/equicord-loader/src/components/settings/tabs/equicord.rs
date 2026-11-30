@@ -4,16 +4,11 @@ use std::ffi::c_void;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 
-#[cfg(windows)]
 use crate::components::gpui::{Div, Gpui, SharedString};
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::gpui_linux::{Div, Gpui, SharedString};
 use crate::api::{recognition, settings_model};
 use crate::components::artwork;
 #[cfg(windows)]
 use crate::patches::relaunch;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::gpui_linux as relaunch;
 use crate::{home, log};
 
 use crate::api::settings_model::ANALYTICS;
@@ -47,15 +42,13 @@ fn open(target: &OsStr) {
     });
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 fn open(target: &OsStr) {
-    let target = target.to_owned();
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(target).env_remove("LD_PRELOAD");
     std::thread::spawn(move || {
-        match std::process::Command::new("xdg-open").arg(target)
-            .env_remove("LD_PRELOAD").status() {
-            Ok(status) if status.success() => {},
-            Ok(status) => log(&format!("settings: opening target failed ({status})")),
-            Err(error) => log(&format!("settings: opening target failed: {error}")),
+        if let Err(error) = command.status() {
+            log(&format!("settings: opening target failed: {error}"));
         }
     });
 }
@@ -70,11 +63,6 @@ fn open_settings_folder() {
 
 fn open_source() {
     open(OsStr::new("https://github.com/Equicord/Equicord-2"));
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn set_analytics(enabled: bool) {
-    settings_model::set(ANALYTICS.key, enabled);
 }
 
 fn donate() {
@@ -128,6 +116,7 @@ pub fn render(g: &Gpui) -> Div {
     ));
     let action_card = g.card(0.0, 3.0, [0.65, 0.08, 0.52, 0.05], true);
     let action_row = g.action_row(true, None, &[
+        #[cfg(windows)]
         ("\u{2003}\u{2002}Relaunch Discord", artwork::RESTART, 109.0, relaunch::request),
         ("\u{2003}\u{2002}Open Settings Folder", artwork::FOLDER, 129.0, open_settings_folder),
         ("\u{2003}\u{2002}View Source Code", artwork::GITHUB, 107.0, open_source),
@@ -144,23 +133,17 @@ pub fn render(g: &Gpui) -> Div {
         ANALYTICS.label,
         "Block Discord's tracking analytics.",
         settings_model::get(ANALYTICS.key),
-        #[cfg(windows)]
         settings_model::set,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        set_analytics,
     );
+    let client = g.child(client, analytics);
     #[cfg(windows)]
-    let ctrl_q = g.switch_row(
+    let client = g.child(client, g.switch_row(
         CTRL_Q.key,
         CTRL_Q.label,
         "Alternative to Alt+F4.",
         settings_model::get(CTRL_Q.key),
         settings_model::set,
-    );
-    #[cfg(windows)]
-    let client = g.child(g.child(client, analytics), ctrl_q);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let client = g.child(client, analytics);
+    ));
     let content = g.child(g.stack(16.0), support);
     let content = if flags & recognition::CONTRIBUTOR != 0 {
         let card = g.recognition_card(artwork::CONTRIBUTIONS, artwork::CONTRIBUTOR_EMOJI, 138.0, [0.112, 0.74, 0.73, 1.0]);

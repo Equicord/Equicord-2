@@ -1,77 +1,71 @@
 mod api;
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(windows, target_os = "linux"))]
 mod components;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod gpui_linux;
 mod patches;
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(windows, target_os = "linux"))]
 mod plugins;
 #[cfg(windows)]
 mod proxy;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod settings_linux;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod notrack_linux;
 mod utils;
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::utils::image::Image;
 
-static GATE_STATUS: Mutex<Option<String>> = Mutex::new(None);
-#[cfg(windows)]
-static DEVTOOLS_STATUS: Mutex<Option<String>> = Mutex::new(None);
-#[cfg(windows)]
-static SETTINGS_STATUS: Mutex<Option<Result<usize, String>>> = Mutex::new(None);
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-static LINUX_SETTINGS_STATUS: Mutex<Option<Result<(), String>>> = Mutex::new(None);
-
 fn on_attach() {
     let host = Image::host();
-    let status =
-        host.as_ref().map_or_else(|| "gate: host image not found".to_owned(), patches::gate::open);
-    if let Ok(mut slot) = GATE_STATUS.lock() {
-        *slot = Some(status);
-    }
+    let mut status =
+        vec![host.as_ref().map_or_else(|| "gate: host image not found".to_owned(), patches::gate::open)];
     #[cfg(windows)]
-    {
-        let status = host
-            .as_ref()
-            .map_or_else(|| "devtools: host image not found".to_owned(), plugins::devtools::enable);
-        if let Ok(mut slot) = DEVTOOLS_STATUS.lock() {
-            *slot = Some(status);
-        }
+    status.push(host.as_ref().map_or_else(|| "devtools: host image not found".to_owned(), plugins::devtools::enable));
+    // Install the sidebar before Phoenix can open settings.
+    #[cfg(any(windows, target_os = "linux"))]
+    let settings = host.as_ref().map(components::settings::install);
+    #[cfg(any(windows, target_os = "linux"))]
+    if let (Some(host), true) = (&host, plugins::build_expiry::PLUGIN.enabled()) {
+        status.push(plugins::build_expiry::disable(host));
     }
-    #[cfg(windows)]
-    if let Some(host) = &host {
-        // Install the sidebar before Phoenix can open settings.
-        if let Ok(mut status) = SETTINGS_STATUS.lock() {
-            *status = Some(components::settings::install(host));
+    std::thread::spawn(move || {
+        log(&format!(
+            "loaded into {}",
+            std::env::current_exe().map_or_else(|_| "the host".into(), |p| p.display().to_string())
+        ));
+        log(&format!(
+            "Equicord {} on {} {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        for line in status {
+            log(&line);
         }
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        let status = host.as_ref().map_or_else(
-            || Err("The host image was not found.".to_owned()),
-            settings_linux::install,
-        );
-        if let Ok(mut slot) = LINUX_SETTINGS_STATUS.lock() {
-            *slot = Some(status);
+        log(&utils::hook::self_test());
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            match &settings {
+                Some(Ok(_)) => {
+                    log("settings: Equicord section installed");
+                    api::recognition::start();
+                }
+                Some(Err(err)) => log(&format!("settings: {err}")),
+                None => {}
+            }
+            log(&plugins::notrack::install());
         }
-    }
-    let preferences = api::settings_model::init();
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
-    let expiry_status = if plugins::build_expiry::PLUGIN.enabled() {
-        host.as_ref().map(plugins::build_expiry::disable)
-    } else {
-        None
-    };
-    #[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
-    let expiry_status = None;
-    std::thread::spawn(move || start(preferences, expiry_status));
+        #[cfg(windows)]
+        {
+            log(&patches::krisp::install());
+            patches::relaunch::install();
+            patches::ctrl_q::install();
+            if let (Some(host), Some(Ok(developer_mode))) = (host, settings) {
+                if let Err(err) = components::gpui::prepare(&host, developer_mode) {
+                    log(&format!("settings: GPUI controls unavailable: {err}"));
+                }
+            }
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -111,81 +105,6 @@ static CTOR: extern "C" fn() = {
     }
     ctor
 };
-
-fn start(preferences: std::io::Result<usize>, expiry_status: Option<String>) {
-    log(&format!(
-        "loaded into {}",
-        std::env::current_exe().map_or_else(|_| "the host".into(), |p| p.display().to_string())
-    ));
-    log(&format!(
-        "Equicord {} on {} {}",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    ));
-    if let Some(status) = GATE_STATUS.lock().ok().and_then(|mut s| s.take()) {
-        log(&status);
-    }
-    #[cfg(windows)]
-    if let Some(status) = DEVTOOLS_STATUS.lock().ok().and_then(|mut s| s.take()) {
-        log(&status);
-    }
-    #[cfg(windows)]
-    let developer_mode = match SETTINGS_STATUS.lock().ok().and_then(|mut status| status.take()) {
-        Some(Ok(developer_mode)) => {
-            log("settings: Equicord section installed");
-            Some(developer_mode)
-        }
-        Some(Err(err)) => {
-            log(&format!("settings: {err}"));
-            None
-        }
-        None => None,
-    };
-    match preferences {
-        Ok(invalid) => {
-            log(&format!(
-                "settings: preferences loaded (disableAnalytics={})",
-                api::settings_model::get(api::settings_model::ANALYTICS.key)
-            ));
-            if invalid != 0 {
-                log(&format!("settings: ignored {invalid} invalid entries without rewriting the file"));
-            }
-        }
-        Err(error) => log(&format!("settings: could not initialize preferences: {error}")),
-    }
-    log(&utils::hook::self_test());
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if let Some(status) = LINUX_SETTINGS_STATUS.lock().ok().and_then(|mut status| status.take()) {
-        match status {
-            Ok(()) => log("settings: Equicord page installed on Linux"),
-            Err(error) => log(&format!("settings: Linux page unavailable: {error}")),
-        }
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        log(&notrack_linux::install());
-        api::recognition::start();
-    }
-    if let Some(status) = expiry_status {
-        log(&status);
-    }
-    #[cfg(windows)]
-    log(&patches::krisp::install());
-    #[cfg(windows)]
-    log(&plugins::notrack::install());
-    #[cfg(windows)]
-    patches::relaunch::install();
-    #[cfg(windows)]
-    patches::ctrl_q::install();
-    #[cfg(windows)]
-    if let (Some(host), Some(developer_mode)) = (Image::host(), developer_mode) {
-        api::recognition::start();
-        if let Err(err) = components::gpui::prepare(&host, developer_mode) {
-            log(&format!("settings: GPUI controls unavailable: {err}"));
-        }
-    }
-}
 
 pub(crate) fn home() -> PathBuf {
     if let Some(dir) = std::env::var_os("EQUICORD_HOME") {

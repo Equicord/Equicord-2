@@ -259,12 +259,14 @@ fn notify(key: &str) {
 
 // Accepts a backup ({"settings": ...}) or a raw Equicord settings.json. Keys are
 // JSON paths, so only the given keys are read. The store takes the values only
-// once they are on disk, a failed write leaves it as it was.
+// once they are on disk, a failed write leaves it as it was. Returns how many
+// settings the file holds. Only the ones whose value changes are saved and announced.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn import<K: AsRef<str>>(json: &Value, keys: impl IntoIterator<Item = (K, Literal)>) -> std::io::Result<usize> {
     let settings = json.get("settings").unwrap_or(json);
     let keys: Vec<(K, Literal)> = keys.into_iter().collect();
     let mut changed = Vec::new();
+    let mut fitting = 0;
     let writer = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut values = store()
         .read()
@@ -281,11 +283,14 @@ pub fn import<K: AsRef<str>>(json: &Value, keys: impl IntoIterator<Item = (K, Li
             ));
             continue;
         }
-        values.insert(key.as_ref().to_owned(), found.clone());
-        changed.push(key);
+        fitting += 1;
+        if values.get(key.as_ref()) != Some(found) {
+            values.insert(key.as_ref().to_owned(), found.clone());
+            changed.push(key);
+        }
     }
     if changed.is_empty() {
-        return Ok(0);
+        return Ok(fitting);
     }
     save(&text_of(&values))?;
     if let Ok(mut stored) = store().write() {
@@ -295,7 +300,7 @@ pub fn import<K: AsRef<str>>(json: &Value, keys: impl IntoIterator<Item = (K, Li
     for key in &changed {
         notify(key.as_ref());
     }
-    Ok(changed.len())
+    Ok(fitting)
 }
 
 // No quickCss key, so desktop Equicord rejects the file instead of wiping its CSS.
@@ -392,6 +397,39 @@ pub(crate) mod tests {
         let json = serde_json::json!({ "enableReactDevtools": true });
         assert!(import(&json, [("enableReactDevtools", Literal::Bool(false))]).is_err());
         assert!(!get("enableReactDevtools"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_import_announces_only_the_settings_it_changes() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
+        std::env::set_var("EQUICORD_HOME", &tmp);
+        on_change(|key| {
+            if key.starts_with("plugins.TestImport.") {
+                CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let keys = || {
+            [
+                ("plugins.TestImport.kept", Literal::Text("")),
+                ("plugins.TestImport.moved", Literal::Number(0.0)),
+            ]
+        };
+        let first = serde_json::json!({ "plugins": { "TestImport": { "kept": "a", "moved": 1 } } });
+        assert_eq!(import(&first, keys()).unwrap(), 2);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let second = serde_json::json!({ "plugins": { "TestImport": { "kept": "a", "moved": 2 } } });
+        assert_eq!(import(&second, keys()).unwrap(), 2);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let saved = fs::metadata(dir().join("settings.json")).unwrap().modified().unwrap();
+        assert_eq!(import(&second, keys()).unwrap(), 2);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(
+            fs::metadata(dir().join("settings.json")).unwrap().modified().unwrap(),
+            saved
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 

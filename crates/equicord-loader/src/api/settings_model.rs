@@ -125,13 +125,17 @@ fn dir() -> PathBuf {
 }
 
 fn load() -> BTreeMap<String, Value> {
-    match fs::read_to_string(dir().join("settings.json")) {
-        Ok(text) => match serde_json::from_str(&text) {
+    match fs::read(dir().join("settings.json")) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(values) => return values,
             Err(err) => {
                 // The next save replaces the unreadable file.
-                let _ = fs::copy(dir().join("settings.json"), dir().join("settings.json.bad"));
                 crate::log(&format!("settings: settings.json could not be read: {err}"));
+                if let Err(err) = fs::write(dir().join("settings.json.bad"), &bytes) {
+                    crate::log(&format!(
+                        "settings: no copy of the unreadable settings.json was kept: {err}"
+                    ));
+                }
                 return BTreeMap::new();
             }
         },
@@ -313,6 +317,11 @@ pub(crate) mod tests {
         fs::write(dir().join("settings.json"), "{broken").unwrap();
         assert!(load().is_empty());
         assert_eq!(fs::read_to_string(dir().join("settings.json.bad")).unwrap(), "{broken");
+
+        let utf16 = [0xFF, 0xFE, b'{', 0, b'}', 0];
+        fs::write(dir().join("settings.json"), utf16).unwrap();
+        assert!(load().is_empty());
+        assert_eq!(fs::read(dir().join("settings.json.bad")).unwrap(), utf16);
         let _ = fs::remove_dir_all(&tmp);
     }
 

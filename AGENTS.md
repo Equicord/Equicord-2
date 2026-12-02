@@ -36,4 +36,4 @@ Test Linux and macOS changes on a real machine, not only with a cross `cargo che
 
 ## Plugins
 
-Run `pnpm install` and `pnpm run bundle` in `plugins/` before the Rust build. RE notes are in `docs/re/`.
+Run `bun install` and `bun run bundle` in `plugins/` before the Rust build. RE notes are in `docs/re/`.

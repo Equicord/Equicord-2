@@ -2,12 +2,14 @@
     "name": "equicord-plugins",
     "private": true,
     "type": "module",
+    "packageManager": "bun@1.4.4",
     "scripts": {
         "check": "tsc -p .",
-        "bundle": "node bundle.ts"
+        "bundle": "bun bundle.ts"
     },
+    "trustedDependencies": [],
     "devDependencies": {
-        "esbuild": "^0.28.2",
+        "@types/bun": "^1.4.5",
         "typescript": "^7.0.2"
     }
 }

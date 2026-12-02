@@ -6,7 +6,7 @@ dir=${MAC_DIR:-oxide-port-1c}
 name=equicord-macos-arm64
 
 cd "$(dirname "$0")/.."
-(cd plugins && pnpm install --frozen-lockfile && pnpm run bundle)
+(cd plugins && bun install --frozen-lockfile && bun run bundle)
 
 ssh -o BatchMode=yes "$host" "rm -rf ~/$dir/src ~/$dir/$name ~/$dir/$name.zip && mkdir -p ~/$dir/src"
 tree=$(git stash create)

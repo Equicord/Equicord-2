@@ -6,7 +6,7 @@ fn main() {
     let bundles = Path::new(&root).join("../../dist/plugins");
     println!("cargo:rerun-if-changed={}", bundles.display());
     let mut files: Vec<_> = fs::read_dir(&bundles)
-        .unwrap_or_else(|_| panic!("dist/plugins is missing, run `pnpm install` and `pnpm run bundle` in plugins/"))
+        .unwrap_or_else(|_| panic!("dist/plugins is missing, run `bun install` and `bun run bundle` in plugins/"))
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "js"))
         .collect();

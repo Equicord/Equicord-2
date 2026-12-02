@@ -1,4 +1,5 @@
-import { build } from "esbuild";
+/// <reference types="bun" />
+/// <reference path="../crates/equicord-loader/equicord.d.ts" />
 import { existsSync } from "fs";
 import { mkdir, readdir, rm, writeFile } from "fs/promises";
 import { join } from "path";
@@ -13,7 +14,7 @@ const names = entries.filter(entry => entry.isDirectory() && existsSync(join(roo
 function metadata(dir: string, code: string): Equicord.Manifest {
     let found: Equicord.Manifest | undefined;
     const noop = () => noop;
-    const stub = new Proxy({
+    const stub: Record<string, unknown> = new Proxy({
         OptionType: { STRING: "string", NUMBER: "number", BOOLEAN: "boolean", SELECT: "select", SLIDER: "slider" },
         definePlugin: (plugin: Equicord.Manifest) => found = plugin,
         definePluginSettings: (def: object) => ({ def, store: {} }),
@@ -29,16 +30,8 @@ await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });
 
 await Promise.all(names.map(async dir => {
-    const result = await build({
-        entryPoints: [join(root, dir, "index.ts")],
-        bundle: true,
-        write: false,
-        format: "iife",
-        target: "es2023",
-        charset: "utf8",
-        logLevel: "warning",
-    });
-    const code = result.outputFiles[0].text;
+    const result = await Bun.build({ entrypoints: [join(root, dir, "index.ts")], format: "iife", target: "browser", banner: '"use strict";' });
+    const code = await result.outputs[0].text();
     const plugin = metadata(dir, code);
     const header = [
         ["name", plugin.name],

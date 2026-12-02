@@ -20,6 +20,13 @@ struct Patched {
 static PATCHED: Mutex<Vec<Patched>> = Mutex::new(Vec::new());
 
 const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
+// A match needs this many fixed bytes in a row. With fewer, close to every
+// address in the code is a candidate.
+const FIXED_RUN: usize = 4;
+
+fn anchored(mask: &[bool]) -> bool {
+    mask.split(|&fixed| !fixed).any(|run| run.len() >= FIXED_RUN)
+}
 
 fn hex(text: &str) -> Option<(Vec<u8>, Vec<bool>)> {
     let bytes: Option<Vec<(u8, bool)>> = text
@@ -96,6 +103,9 @@ fn locate(image: &Image, patch: &Value) -> Result<Site, String> {
     }
     let pattern = patch["match"][PLATFORM].as_str().ok_or("match is not a string")?;
     let (needle, mask) = hex(pattern).ok_or("match is not hex bytes")?;
+    if !anchored(&mask) {
+        return Err(format!("match needs {FIXED_RUN} fixed bytes in a row"));
+    }
     let replace = hex(patch["replace"].as_str().unwrap_or_default())
         .filter(|(_, mask)| mask.iter().all(|&known| known))
         .ok_or("replace is not hex bytes")?
@@ -196,6 +206,28 @@ pub fn toggle(plugin: &str, enabled: bool) {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    use super::{anchored, hex, locate};
+    use crate::utils::image::Image;
+
+    // Nothing is mapped in this image, so a search would fault.
+    #[test]
+    fn a_match_without_a_run_of_fixed_bytes_is_refused_before_any_search() {
+        let image = Image::new(0, 0);
+        for weak in ["??", "E8 ?? ?? ?? ??", "48 8B ?? 05 ?? 90 90 90"] {
+            let patch = json!({ "match": { "windows": weak, "linux": weak }, "replace": "90" });
+            let refused = locate(&image, &patch).err().unwrap();
+            assert_eq!(refused, "match needs 4 fixed bytes in a row", "{weak}");
+        }
+    }
+
+    #[test]
+    fn four_fixed_bytes_in_a_row_anchor_a_match() {
+        let mask = |text| hex(text).unwrap().1;
+        assert!(anchored(&mask("?? 48 8B 05 90 ??")));
+        assert!(anchored(&mask("48 8B 05 90")));
+        assert!(!anchored(&mask("48 8B 05 ?? 90 90 90")));
+    }
 
     // The branch before the gate screen's load; a new branch in between would be
     // picked silently, so the sites are pinned here.

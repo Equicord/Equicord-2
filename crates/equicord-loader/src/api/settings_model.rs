@@ -56,13 +56,35 @@ pub struct Choice {
     pub value: Literal,
 }
 
+// What a setting offers to pick from.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Choices {
+    // Nothing, any value of the default's type fits.
+    Free,
+    // One of these values and no other.
+    Options(&'static [Choice]),
+    // Marks on a scale. Any value of the default's type fits.
+    Marks(&'static [Choice]),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Choices {
+    pub fn list(self) -> &'static [Choice] {
+        match self {
+            Choices::Free => &[],
+            Choices::Options(list) | Choices::Marks(list) => list,
+        }
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct Setting {
     pub key: &'static str,
     pub label: &'static str,
     pub description: &'static str,
     pub default: Literal,
-    pub choices: &'static [Choice],
+    pub choices: Choices,
     pub restart_needed: bool,
     pub hidden: bool,
 }
@@ -76,10 +98,10 @@ impl Setting {
     }
 
     pub fn accepts(&self, value: &Value) -> bool {
-        if self.choices.is_empty() {
-            return self.default.accepts(value);
+        match self.choices {
+            Choices::Free | Choices::Marks(_) => self.default.accepts(value),
+            Choices::Options(list) => list.iter().any(|choice| choice.value.is(value)),
         }
-        self.choices.iter().any(|choice| choice.value.is(value))
     }
 }
 
@@ -456,7 +478,7 @@ pub(crate) mod tests {
             label: "Mode",
             description: "",
             default: Literal::Text("a"),
-            choices: &[
+            choices: Choices::Options(&[
                 Choice {
                     label: "A",
                     value: Literal::Text("a"),
@@ -465,7 +487,7 @@ pub(crate) mod tests {
                     label: "One",
                     value: Literal::Number(1.0),
                 },
-            ],
+            ]),
             restart_needed: false,
             hidden: false,
         };

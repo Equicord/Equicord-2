@@ -1,4 +1,5 @@
 use std::ffi::{c_void, OsString};
+use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -111,13 +112,21 @@ fn report(status: String) {
     }
 }
 
+// Parsed JSON takes many times the file's size in memory.
+const IMPORT_LIMIT: u64 = 8 << 20;
+
 // The dialogs pump messages, so they run off the GPUI thread.
 fn import_settings() {
     std::thread::spawn(|| {
         let Some(path) = pick(false) else { return };
-        let json = std::fs::read_to_string(&path)
+        let mut bytes = Vec::new();
+        let json = std::fs::File::open(&path)
+            .and_then(|file| file.take(IMPORT_LIMIT + 1).read_to_end(&mut bytes))
             .map_err(|err| err.to_string())
-            .and_then(|text| serde_json::from_str(&text).map_err(|err| err.to_string()));
+            .and_then(|read| match read as u64 > IMPORT_LIMIT {
+                true => Err("that file is too large to be a settings backup".to_owned()),
+                false => serde_json::from_slice(&bytes).map_err(|err| err.to_string()),
+            });
         let keys = TOGGLES
             .iter()
             .map(|t| (t.key.to_owned(), Literal::Bool(t.default)))

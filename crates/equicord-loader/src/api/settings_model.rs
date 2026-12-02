@@ -11,6 +11,10 @@ use serde_json::Value;
 
 use crate::home;
 
+// The longest text a setting holds. Every save rewrites the whole file and the
+// settings UI copies each value on every render.
+pub const TEXT_LIMIT: usize = 64 << 10;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Literal {
     Bool(bool),
@@ -31,7 +35,7 @@ impl Literal {
         match self {
             Literal::Bool(_) => value.is_boolean(),
             Literal::Number(_) => value.is_number(),
-            Literal::Text(_) => value.is_string(),
+            Literal::Text(_) => value.as_str().is_some_and(|text| text.len() <= TEXT_LIMIT),
         }
     }
 
@@ -366,6 +370,19 @@ pub(crate) mod tests {
         let json = serde_json::json!({ "enableReactDevtools": true });
         assert!(import(&json, [("enableReactDevtools", Literal::Bool(false))]).is_err());
         assert!(!get("enableReactDevtools"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn text_over_the_limit_is_not_a_setting_value() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
+        std::env::set_var("EQUICORD_HOME", &tmp);
+        let keys = || [("plugins.Test.note", Literal::Text(""))];
+        let long = serde_json::json!({ "plugins": { "Test": { "note": "x".repeat(TEXT_LIMIT + 1) } } });
+        assert_eq!(import(&long, keys()).unwrap(), 0);
+        let fits = serde_json::json!({ "plugins": { "Test": { "note": "x".repeat(TEXT_LIMIT) } } });
+        assert_eq!(import(&fits, keys()).unwrap(), 1);
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -254,13 +254,26 @@ pub fn import<K: AsRef<str>>(json: &Value, keys: impl IntoIterator<Item = (K, Li
 }
 
 // No quickCss key, so desktop Equicord rejects the file instead of wiping its CSS.
+// A key that runs through another key's value, or ends on another key's object,
+// has no place in the tree and is left out.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn export<K: AsRef<str>>(keys: impl IntoIterator<Item = (K, Literal)>) -> Value {
-    let mut settings = Value::Null;
+    let mut settings = Value::Object(Default::default());
     for (key, default) in keys {
         let key = key.as_ref();
-        let node = key.split('.').fold(&mut settings, |node, part| &mut node[part]);
-        *node = value(key).unwrap_or_else(|| default.value());
+        let node = key.split('.').try_fold(&mut settings, |node, part| {
+            if node.is_null() {
+                *node = Value::Object(Default::default());
+            }
+            Some(node.as_object_mut()?.entry(part).or_insert(Value::Null))
+        });
+        match node {
+            None => crate::log(&format!("settings: {key} is left out, it sits under another setting")),
+            Some(node) if node.is_object() => {
+                crate::log(&format!("settings: {key} is left out, other settings sit under it"))
+            }
+            Some(node) => *node = value(key).unwrap_or_else(|| default.value()),
+        }
     }
     serde_json::json!({ "settings": settings })
 }
@@ -300,6 +313,25 @@ pub(crate) mod tests {
         assert!(exported.get("quickCss").is_none());
         assert_eq!(import(&exported, keys()), TOGGLES.len());
         assert_eq!(load()["enableReactDevtools"], true);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn export_leaves_out_a_key_that_collides_with_another() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
+        std::env::set_var("EQUICORD_HOME", &tmp);
+        let flag = Literal::Bool(true);
+        let under = export([("plugins.Test.a", flag), ("plugins.Test.a.b", Literal::Text("x"))]);
+        assert_eq!(
+            under["settings"],
+            serde_json::json!({ "plugins": { "Test": { "a": true } } })
+        );
+        let over = export([("plugins.Test.a.b", Literal::Text("x")), ("plugins.Test.a", flag)]);
+        assert_eq!(
+            over["settings"],
+            serde_json::json!({ "plugins": { "Test": { "a": { "b": "x" } } } })
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 

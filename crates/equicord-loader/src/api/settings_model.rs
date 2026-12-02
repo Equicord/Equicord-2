@@ -191,8 +191,13 @@ pub fn set(key: &str, value: bool) {
     put(key, Value::Bool(value));
 }
 
+// Storing the value a key already has does nothing, so a change handler that
+// writes its own setting back comes to rest.
 pub fn put(key: &str, value: Value) {
     if let Ok(mut values) = store().write() {
+        if values.get(key) == Some(&value) {
+            return;
+        }
         values.insert(key.to_owned(), value);
         save(&values);
     }
@@ -322,6 +327,25 @@ pub(crate) mod tests {
         fs::write(dir().join("settings.json"), utf16).unwrap();
         assert!(load().is_empty());
         assert_eq!(fs::read(dir().join("settings.json.bad")).unwrap(), utf16);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn storing_the_same_value_again_tells_nobody() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
+        std::env::set_var("EQUICORD_HOME", &tmp);
+        on_change(|key| {
+            if key == "plugins.Test.same" {
+                CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        put("plugins.Test.same", Value::from("a"));
+        put("plugins.Test.same", Value::from("a"));
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        put("plugins.Test.same", Value::from("b"));
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 2);
         let _ = fs::remove_dir_all(&tmp);
     }
 

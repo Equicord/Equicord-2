@@ -26,7 +26,7 @@ fn real(name: &[u8]) -> *const c_void {
 }
 
 macro_rules! forward {
-    ($name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty) => {
+    ($name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty) => {
         #[no_mangle]
         pub extern "system" fn $name($($arg: $ty),*) -> $ret {
             // SAFETY: forwarding the exact ABI to the real export.

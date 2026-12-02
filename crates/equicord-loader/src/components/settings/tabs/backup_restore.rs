@@ -122,10 +122,11 @@ fn import_settings() {
             .iter()
             .map(|t| (t.key.to_owned(), Literal::Bool(t.default)))
             .chain(plugins::setting_keys());
-        report(match json.map(|json| settings_model::import(&json, keys)) {
+        let imported = json.and_then(|json| settings_model::import(&json, keys).map_err(|err| err.to_string()));
+        report(match imported {
             Ok(0) => "That file has no Equicord settings.".to_owned(),
             Ok(count) => format!("Imported {count} settings."),
-            Err(err) => format!("Import failed: {err}"),
+            Err(err) => format!("Import failed: {err}."),
         });
     });
 }

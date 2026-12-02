@@ -155,7 +155,7 @@ fn load() -> BTreeMap<String, Value> {
         .map(|(k, v)| (k.trim().to_owned(), Value::Bool(v.trim() == "1")))
         .collect();
     if !values.is_empty() {
-        save(&text_of(&values));
+        save_logged(&text_of(&values));
     }
     values
 }
@@ -168,11 +168,16 @@ fn text_of(values: &BTreeMap<String, Value>) -> String {
     serde_json::to_string_pretty(values).unwrap_or_default()
 }
 
-fn save(text: &str) {
+fn save(text: &str) -> std::io::Result<()> {
     let d = dir();
-    let _ = fs::create_dir_all(&d);
+    fs::create_dir_all(&d)?;
     let tmp = d.join("settings.json.tmp");
-    if let Err(err) = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, d.join("settings.json"))) {
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, d.join("settings.json"))
+}
+
+fn save_logged(text: &str) {
+    if let Err(err) = save(text) {
         crate::log(&format!("settings: settings.json could not be saved: {err}"));
     }
 }
@@ -208,7 +213,7 @@ pub fn put(key: &str, value: Value) {
     values.insert(key.to_owned(), value);
     let text = text_of(&values);
     drop(values);
-    save(&text);
+    save_logged(&text);
     drop(writer);
     notify(key);
 }
@@ -227,30 +232,44 @@ fn notify(key: &str) {
 }
 
 // Accepts a backup ({"settings": ...}) or a raw Equicord settings.json. Keys are
-// JSON paths, so only the given keys are read.
+// JSON paths, so only the given keys are read. The store takes the values only
+// once they are on disk, a failed write leaves it as it was.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn import<K: AsRef<str>>(json: &Value, keys: impl IntoIterator<Item = (K, Literal)>) -> usize {
+pub fn import<K: AsRef<str>>(json: &Value, keys: impl IntoIterator<Item = (K, Literal)>) -> std::io::Result<usize> {
     let settings = json.get("settings").unwrap_or(json);
     let keys: Vec<(K, Literal)> = keys.into_iter().collect();
     let mut changed = Vec::new();
     let writer = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Ok(mut values) = store().write() {
-        for (key, default) in keys {
-            let found = key.as_ref().split('.').try_fold(settings, |node, part| node.get(part));
-            if let Some(found) = found.filter(|found| default.accepts(found)) {
-                values.insert(key.as_ref().to_owned(), found.clone());
-                changed.push(key);
-            }
+    let mut values = store()
+        .read()
+        .map_err(|_| std::io::Error::other("the settings store is unusable"))?
+        .clone();
+    for (key, default) in keys {
+        let Some(found) = key.as_ref().split('.').try_fold(settings, |node, part| node.get(part)) else {
+            continue;
+        };
+        if !default.accepts(found) {
+            crate::log(&format!(
+                "settings: {} in the import is left out, its value does not fit the setting",
+                key.as_ref()
+            ));
+            continue;
         }
-        let text = text_of(&values);
-        drop(values);
-        save(&text);
+        values.insert(key.as_ref().to_owned(), found.clone());
+        changed.push(key);
+    }
+    if changed.is_empty() {
+        return Ok(0);
+    }
+    save(&text_of(&values))?;
+    if let Ok(mut stored) = store().write() {
+        *stored = values;
     }
     drop(writer);
     for key in &changed {
         notify(key.as_ref());
     }
-    changed.len()
+    Ok(changed.len())
 }
 
 // No quickCss key, so desktop Equicord rejects the file instead of wiping its CSS.
@@ -304,14 +323,14 @@ pub(crate) mod tests {
             "plugins": { "NoTrack": { "enabled": true, "disableAnalytics": false } },
         });
         let keys = || TOGGLES.iter().map(|t| (t.key, Literal::Bool(t.default)));
-        assert_eq!(import(&json, keys()), 2);
+        assert_eq!(import(&json, keys()).unwrap(), 2);
         assert!(get("enableReactDevtools"));
         assert!(!get(ANALYTICS.key));
 
         let exported = export(keys());
         assert_eq!(exported["settings"]["plugins"]["NoTrack"]["disableAnalytics"], false);
         assert!(exported.get("quickCss").is_none());
-        assert_eq!(import(&exported, keys()), TOGGLES.len());
+        assert_eq!(import(&exported, keys()).unwrap(), TOGGLES.len());
         assert_eq!(load()["enableReactDevtools"], true);
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -332,6 +351,21 @@ pub(crate) mod tests {
             over["settings"],
             serde_json::json!({ "plugins": { "Test": { "a": { "b": "x" } } } })
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_import_that_cannot_be_saved_changes_nothing() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
+        std::env::set_var("EQUICORD_HOME", &tmp);
+        let _ = fs::remove_dir_all(&tmp);
+        set("enableReactDevtools", false);
+        fs::create_dir_all(dir().join("settings.json.tmp")).unwrap();
+
+        let json = serde_json::json!({ "enableReactDevtools": true });
+        assert!(import(&json, [("enableReactDevtools", Literal::Bool(false))]).is_err());
+        assert!(!get("enableReactDevtools"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use serde_json::Value;
 
@@ -119,6 +119,9 @@ pub static TOGGLES: [Toggle; 5] = [
 
 static STORE: OnceLock<RwLock<BTreeMap<String, Value>>> = OnceLock::new();
 static LISTENERS: RwLock<Vec<fn(&str)>> = RwLock::new(Vec::new());
+// Held by a writer from its change to the end of its file write, so files land
+// in the order of the changes. Readers never take it.
+static WRITER: Mutex<()> = Mutex::new(());
 
 fn dir() -> PathBuf {
     home().join("settings")
@@ -152,7 +155,7 @@ fn load() -> BTreeMap<String, Value> {
         .map(|(k, v)| (k.trim().to_owned(), Value::Bool(v.trim() == "1")))
         .collect();
     if !values.is_empty() {
-        save(&values);
+        save(&text_of(&values));
     }
     values
 }
@@ -161,10 +164,13 @@ fn store() -> &'static RwLock<BTreeMap<String, Value>> {
     STORE.get_or_init(|| RwLock::new(load()))
 }
 
-fn save(values: &BTreeMap<String, Value>) {
+fn text_of(values: &BTreeMap<String, Value>) -> String {
+    serde_json::to_string_pretty(values).unwrap_or_default()
+}
+
+fn save(text: &str) {
     let d = dir();
     let _ = fs::create_dir_all(&d);
-    let text = serde_json::to_string_pretty(values).unwrap_or_default();
     let tmp = d.join("settings.json.tmp");
     if let Err(err) = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, d.join("settings.json"))) {
         crate::log(&format!("settings: settings.json could not be saved: {err}"));
@@ -194,13 +200,16 @@ pub fn set(key: &str, value: bool) {
 // Storing the value a key already has does nothing, so a change handler that
 // writes its own setting back comes to rest.
 pub fn put(key: &str, value: Value) {
-    if let Ok(mut values) = store().write() {
-        if values.get(key) == Some(&value) {
-            return;
-        }
-        values.insert(key.to_owned(), value);
-        save(&values);
+    let writer = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ok(mut values) = store().write() else { return };
+    if values.get(key) == Some(&value) {
+        return;
     }
+    values.insert(key.to_owned(), value);
+    let text = text_of(&values);
+    drop(values);
+    save(&text);
+    drop(writer);
     notify(key);
 }
 
@@ -222,7 +231,9 @@ fn notify(key: &str) {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn import<K: AsRef<str>>(json: &Value, keys: impl IntoIterator<Item = (K, Literal)>) -> usize {
     let settings = json.get("settings").unwrap_or(json);
+    let keys: Vec<(K, Literal)> = keys.into_iter().collect();
     let mut changed = Vec::new();
+    let writer = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Ok(mut values) = store().write() {
         for (key, default) in keys {
             let found = key.as_ref().split('.').try_fold(settings, |node, part| node.get(part));
@@ -231,8 +242,11 @@ pub fn import<K: AsRef<str>>(json: &Value, keys: impl IntoIterator<Item = (K, Li
                 changed.push(key);
             }
         }
-        save(&values);
+        let text = text_of(&values);
+        drop(values);
+        save(&text);
     }
+    drop(writer);
     for key in &changed {
         notify(key.as_ref());
     }

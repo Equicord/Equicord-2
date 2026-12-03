@@ -76,6 +76,13 @@ mod native {
         pub(crate) static_bytes: usize,
         pub(crate) options: usize,
         pub(crate) token: TokenField,
+        pub(crate) spawn_args: SpawnArgs,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum SpawnArgs {
+        LocationFifth,
+        ZeroThenLocation,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -302,6 +309,40 @@ mod native {
         }
     }
 
+    // ASM: right after its lea the Location goes to [rsp+0x20], or to [rsp+0x28] with a 0 stored at [rsp+0x20].
+    pub(super) fn spawn_args(image: &Image) -> Result<SpawnArgs, String> {
+        let sites = located(image, b"typing.rs", 81, 14);
+        let [site] = sites[..] else {
+            return Err(format!("spawn caller not unique ({} matches)", sites.len()));
+        };
+        let (_, end) = image.function_bounds(site).ok_or("spawn caller has no unwind info")?;
+        let code = decoded(image, site, end.min(site + 0x40));
+        let call = code
+            .iter()
+            .position(|ins| ins.code() == Code::Call_rel32_64)
+            .ok_or("spawn call not found")?;
+        let stack = |ins: &Instruction, at: u64| {
+            ins.op0_kind() == OpKind::Memory
+                && ins.memory_base() == Register::RSP
+                && ins.memory_index() == Register::None
+                && ins.memory_displacement64() == at
+        };
+        let location = match &code[..call] {
+            [lea, store, ..] if lea.code() == Code::Lea_r64_m && store.code() == Code::Mov_rm64_r64 => {
+                (store.op1_register() == lea.op0_register()).then(|| store.memory_displacement64())
+            }
+            _ => None,
+        };
+        let zero_first = code[..call]
+            .iter()
+            .any(|ins| ins.code() == Code::Mov_rm64_imm32 && stack(ins, 0x20) && ins.immediate32() == 0);
+        match location {
+            Some(0x20) => Ok(SpawnArgs::LocationFifth),
+            Some(0x28) if zero_first => Ok(SpawnArgs::ZeroThenLocation),
+            _ => Err("spawn Location argument not found".to_owned()),
+        }
+    }
+
     pub(super) fn resolve(image: &Image) -> Result<Native, String> {
         let code = image.code().ok_or("executable code range missing")?;
         let word = |at: usize| {
@@ -441,6 +482,7 @@ mod native {
             static_bytes,
             options,
             token: token_field(image)?,
+            spawn_args: spawn_args(image)?,
         })
     }
 
@@ -702,17 +744,29 @@ mod native {
             future: None,
             done: Some(done),
         }));
-        // SAFETY: spawn takes a Box<dyn Future> as data and vtable. CORE holds a strong count.
+        // SAFETY: spawn takes a Box<dyn Future> as data and vtable, and its stack arguments are the
+        // ones Phoenix's typing.rs caller passes. CORE holds a strong count.
         unsafe {
-            let spawn: extern "C-unwind" fn(*const AtomicUsize, usize, usize, usize, *const Location) -> usize =
-                std::mem::transmute(SPAWN_TRAMP.load(Ordering::Acquire));
-            let handle = spawn(
-                &CORE,
-                0,
-                request as usize,
-                &FUTURE_VTABLE as *const FutureVtable as usize,
-                &LOCATION,
-            );
+            let (core, data, vtable) = (&CORE, request as usize, &FUTURE_VTABLE as *const FutureVtable as usize);
+            let tramp = SPAWN_TRAMP.load(Ordering::Acquire);
+            let handle = match native.spawn_args {
+                SpawnArgs::LocationFifth => {
+                    let spawn: extern "C-unwind" fn(*const AtomicUsize, usize, usize, usize, *const Location) -> usize =
+                        std::mem::transmute(tramp);
+                    spawn(core, 0, data, vtable, &LOCATION)
+                }
+                SpawnArgs::ZeroThenLocation => {
+                    let spawn: extern "C-unwind" fn(
+                        *const AtomicUsize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        *const Location,
+                    ) -> usize = std::mem::transmute(tramp);
+                    spawn(core, 0, data, vtable, 0, &LOCATION)
+                }
+            };
             let join_drop: extern "C-unwind" fn(*const usize) = std::mem::transmute(native.join_drop);
             join_drop(&handle);
         }
@@ -788,6 +842,7 @@ mod tests {
                 no_token: 0xf0
             })
         );
+        assert_eq!(native.spawn_args, super::native::SpawnArgs::ZeroThenLocation);
     }
 
     #[test]

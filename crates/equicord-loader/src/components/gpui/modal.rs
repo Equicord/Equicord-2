@@ -1,7 +1,7 @@
 use core::ffi::c_void;
 use core::mem::transmute;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
@@ -109,6 +109,28 @@ struct Avatars {
     size: usize,
 }
 static AVATARS: OnceLock<Avatars> = OnceLock::new();
+#[derive(Clone, Copy)]
+enum AvatarOutcome {
+    Unprepared,
+    NoScope,
+    OutsideRender,
+    NoSession,
+    NotCached,
+    Built,
+}
+impl AvatarOutcome {
+    fn describe(self) -> &'static str {
+        match self {
+            AvatarOutcome::Unprepared => "refused, the avatar calls were not found",
+            AvatarOutcome::NoScope => "refused, the account scope was not found",
+            AvatarOutcome::OutsideRender => "refused, no app or workspace while rendering",
+            AvatarOutcome::NoSession => "refused, no session for the workspace account",
+            AvatarOutcome::NotCached => "refused, the user is not cached and has no member entry",
+            AvatarOutcome::Built => "built from the user store",
+        }
+    }
+}
+static AVATAR_OUTCOMES: AtomicU8 = AtomicU8::new(0);
 // Mana's text input: a FieldState entity that owns the text and a TextInput element
 // built from it on every render. See docs/re/text-input.md.
 struct Inputs {
@@ -1489,16 +1511,27 @@ impl Gpui {
     // Phoenix's own avatar for a user it has cached, at a Mana size index (1 = 20px).
     // Only inside our modal's render, which provides the app.
     pub fn native_avatar(&self, user: u64, name: &'static str, size: u8) -> Option<Div> {
+        let built = self.build_native_avatar(user, name, size);
+        let outcome = built.as_ref().map_or_else(|&outcome| outcome, |_| AvatarOutcome::Built);
+        let bit = 1u8 << outcome as u8;
+        if AVATAR_OUTCOMES.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            crate::log(&format!("settings: native avatar for {user} {}", outcome.describe()));
+        }
+        built.ok()
+    }
+
+    fn build_native_avatar(&self, user: u64, name: &'static str, size: u8) -> Result<Div, AvatarOutcome> {
         #[repr(C)]
         struct Options {
             px: u32,
             scale: f32,
             flags: u16,
         }
-        let (avatars, &scope) = (AVATARS.get()?, SCOPE.get()?);
+        let avatars = AVATARS.get().ok_or(AvatarOutcome::Unprepared)?;
+        let &scope = SCOPE.get().ok_or(AvatarOutcome::NoScope)?;
         let (app, id) = (RENDER_APP.load(Ordering::Relaxed), WORKSPACE.load(Ordering::Relaxed));
         if app == 0 || id == 0 {
-            return None;
+            return Err(AvatarOutcome::OutsideRender);
         }
         let basics = BASICS.get().unwrap();
         let mut div = self.div();
@@ -1510,7 +1543,7 @@ impl Gpui {
             let session: extern "C" fn(u64, u64, usize) -> usize = transmute(avatars.session);
             let entry = session(key[0], key[1], app);
             if entry == 0 {
-                return None;
+                return Err(AvatarOutcome::NoSession);
             }
             let mut url = [0u64; 3];
             let options = Options {
@@ -1521,7 +1554,7 @@ impl Gpui {
             let avatar_url: extern "C" fn(*mut u64, u64, u64, u64, usize, *const Options) = transmute(avatars.url);
             avatar_url(url.as_mut_ptr(), user, 0, 0, entry + 0x20, &options);
             if url[0] == u64::MAX {
-                return None;
+                return Err(AvatarOutcome::NotCached);
             }
             let image: extern "C" fn(*mut u64) -> usize = transmute(avatars.image);
             let flag: extern "C" fn(usize, u8) -> usize = transmute(avatars.image_flag);
@@ -1538,7 +1571,7 @@ impl Gpui {
             let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
             push(div.0.as_mut_ptr().add(basics.children), element.as_mut_ptr());
         }
-        Some(div)
+        Ok(div)
     }
 
     // A Mana text input showing value. edited gets the text after each change the

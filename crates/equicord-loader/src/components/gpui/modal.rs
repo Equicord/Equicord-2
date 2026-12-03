@@ -2082,7 +2082,7 @@ mod tests {
             modal_size: 0,
             on_close: 0,
         });
-        assert!(MODALS.get().is_none());
+        modals_without_an_entity_read();
         assert!(Gpui
             .modal_button(Div([0; 0x88]), "settings", "Plugin", content)
             .is_none());
@@ -2094,8 +2094,22 @@ mod tests {
             ("Plugin", "About.")
         }
         CONFIRM.get_or_init(|| Confirm::Records { cancel_drop: 0 });
-        assert!(MODALS.get().is_none());
+        modals_without_an_entity_read();
         assert!(Gpui.info_button(Div([0; 0x88]), "info", "Plugin", content).is_none());
+    }
+
+    fn modals_without_an_entity_read() {
+        let modals = MODALS.get_or_init(|| Modals {
+            settings: 0,
+            entity: Err("no entity read".to_owned()),
+            update: 0,
+            api: 0,
+            confirm: 0,
+            builder: 0,
+            wrapper: 0,
+            body: 0,
+        });
+        assert_eq!(modals.entity, Err("no entity read".to_owned()));
     }
 
     const WINDOWS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];

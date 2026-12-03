@@ -8,7 +8,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 
 use super::locate::abi;
 use super::{anchor, direct_calls, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
-use crate::utils::image::Image;
+use crate::utils::image::{choose, Image, Survivors};
 
 struct Modals {
     settings: usize,
@@ -467,26 +467,104 @@ fn located(image: &Image, file: &[u8], line: u32, col: u32) -> Result<usize, Str
     }
 }
 
-// The DM panel's View Full Profile computes the account window's host key with the
-// call right before a wrapper around an app API slot.
-fn prepare_scope(image: &Image, api: usize) -> Result<usize, String> {
-    // The string has several leas; this one leads to the wrapper.
-    let scopes: Vec<usize> = image
-        .find(b"dm-profile-view-full")
+// ASM: the host key thunk is `call reader; mov rcx, rax; add rsp; jmp leaf`, the leaf loads two Workspace fields and jumps to the rax:rdx key helper.
+fn prepare_scope(image: &Image) -> Result<usize, String> {
+    let (args, _) = abi(image);
+    let mut readers: Vec<usize> = image
+        .find(WORKSPACE_TYPE.as_bytes())
         .into_iter()
-        .flat_map(|string| image.lea_refs(string))
-        .filter_map(|site| {
-            let calls = direct_calls(image, site, 0x100, false).ok()?;
-            let at = calls.iter().position(|&call| {
-                direct_calls(image, call, 0x80, false).is_ok_and(|calls| calls.first() == Some(&api))
-            })?;
-            calls.get(at.checked_sub(1)?).copied()
-        })
+        .flat_map(|name| image.lea_refs(name))
+        .filter_map(|site| image.function_start(site))
         .collect();
-    let [scope] = scopes[..] else {
-        return Err(format!("profile host key fn not unique ({} matches)", scopes.len()));
+    readers.sort_unstable();
+    readers.dedup();
+    choose(readers, Survivors::One, |reader| {
+        let lookup = *direct_calls(image, reader, 0x10, false)?
+            .first()
+            .ok_or("no entity lookup")?;
+        let loads = |at: u64| {
+            move |ins: &Instruction| {
+                ins.mnemonic() == Mnemonic::Mov
+                    && ins.memory_base() == args[0]
+                    && ins.memory_index() == Register::None
+                    && ins.memory_displacement64() == at
+                    && ins.memory_size() == MemorySize::UInt64
+            }
+        };
+        let head: Vec<_> = code(image, lookup, 0x20)?
+            .into_iter()
+            .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
+            .collect();
+        if !head.iter().any(loads(0)) || !head.iter().any(loads(8)) {
+            return Err(format!("{lookup:#x} does not read an app and an entity id"));
+        }
+        choose(callers(image, reader), Survivors::One, |site| {
+            host_key_thunk(image, site, args)
+        })
+        .named("host key thunk")
+    })
+    .named("workspace host key fn")
+}
+
+fn host_key_thunk(image: &Image, site: usize, args: [Register; 4]) -> Result<usize, String> {
+    let start = image.function_start(site).ok_or("thunk outside a function")?;
+    let thunk = code(image, start, site + 0x20 - start)?;
+    let call = thunk
+        .iter()
+        .position(|ins| ins.ip() as usize == site)
+        .ok_or("thunk call not decoded")?;
+    let leaf = match &thunk[call..] {
+        [_, mov, _, jmp, ..]
+            if call <= 1
+                && mov.mnemonic() == Mnemonic::Mov
+                && mov.op0_register() == args[0]
+                && mov.op1_register() == Register::RAX
+                && jmp.mnemonic() == Mnemonic::Jmp
+                && jmp.op0_kind() == OpKind::NearBranch64 =>
+        {
+            jmp.near_branch_target() as usize
+        }
+        _ => return Err(format!("{site:#x} is not a read then jump thunk")),
     };
-    Ok(scope)
+    let helper = match code(image, leaf, 0x20)?.as_slice() {
+        [load, field, mov, jmp, ..]
+            if load.mnemonic() == Mnemonic::Mov
+                && load.op0_register() == Register::RAX
+                && load.memory_base() == args[0]
+                && field.mnemonic() == Mnemonic::Lea
+                && field.op0_register() == args[1]
+                && field.memory_base() == args[0]
+                && mov.op0_register() == args[0]
+                && mov.op1_register() == Register::RAX
+                && jmp.mnemonic() == Mnemonic::Jmp
+                && jmp.op0_kind() == OpKind::NearBranch64 =>
+        {
+            jmp.near_branch_target() as usize
+        }
+        _ => return Err(format!("{leaf:#x} is not a Workspace field leaf")),
+    };
+    let pair = code(image, helper, 0x20)?
+        .into_iter()
+        .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+        .any(|ins| {
+            ins.mnemonic() == Mnemonic::Mov
+                && ins.op0_register() == Register::RDX
+                && ins.op1_register() == Register::RAX
+        });
+    if !pair {
+        return Err(format!("{helper:#x} does not return a pair"));
+    }
+    let used = callers(image, start).into_iter().any(|caller| {
+        code(image, caller, 0x20).is_ok_and(|after| {
+            after.iter().skip(1).take(4).any(|ins| {
+                ins.op_count() > 1 && ins.op1_kind() == OpKind::Register && ins.op1_register() == Register::RDX
+            })
+        })
+    });
+    if !used {
+        return Err(format!("no caller of {start:#x} reads the second word of the key"));
+    }
+    Ok(start)
 }
 
 fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
@@ -1100,7 +1178,7 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
         }
         Err(err) => crate::log(&format!("settings: info modals unavailable: {err}")),
     }
-    match prepare_scope(image, api) {
+    match prepare_scope(image) {
         Ok(scope) => {
             let _ = SCOPE.set(scope);
         }
@@ -1453,7 +1531,7 @@ mod tests {
             confirm.as_ref().map_err(String::as_str),
             expected.confirm.as_ref().map_err(|e| *e)
         );
-        let scope = prepare_scope(&image, m.api).map(rva);
+        let scope = prepare_scope(&image).map(rva);
         assert_eq!(
             scope.as_ref().map_err(String::as_str),
             expected.scope.as_ref().map_err(|e| *e)
@@ -1498,7 +1576,7 @@ mod tests {
                 tooltip: (0x250, 0x319),
                 views: [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
                 confirm: Err("confirm body is 0xf0 bytes, expected 0x68 for SharedString labels"),
-                scope: Err("profile host key fn not unique (0 matches)"),
+                scope: Ok(0x9146ec7),
                 avatars: Err("Avatar layout changed"),
                 profile: Err("render.rs:2208:47 not unique (0 leas)"),
                 inputs: Err("GPUI anchor \"ti-helper\" is missing"),

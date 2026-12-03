@@ -941,7 +941,12 @@ mod tests {
     use super::*;
     use crate::utils::image::testing::load;
 
-    fn located(variable: &str, buffers: [usize; 3]) -> Option<(Vec<u64>, Image, Basics, Builders, Sidebar, usize)> {
+    fn located(
+        variable: &str,
+        buffers: [usize; 3],
+        widgets: [usize; 6],
+        page_at: usize,
+    ) -> Option<(Vec<u64>, Image, Basics, Builders, Sidebar, usize)> {
         let (memory, image) = load(variable)?;
         let developer_mode = anchor(&image, b"set-devmode").unwrap();
         let basics = basics(&image, developer_mode).unwrap();
@@ -995,7 +1000,7 @@ mod tests {
                 builders.button_size,
                 builders.button_variant
             ],
-            [0x40, 0x230, 0x248, 0x298, 0x328, 0x323],
+            widgets,
         );
         assert_eq!([builders.svg.style_box, builders.raster.style_box], [0x410, 0x410]);
         let sidebar = sidebar(
@@ -1004,20 +1009,23 @@ mod tests {
             &["icons/Settings.svg", "icons/Clock.svg", "icons/QrCode.svg"],
         )
         .unwrap();
-        assert_eq!((sidebar.page_at, &sidebar.icons[..]), (0x61f, &[547, 136, 510][..]));
+        assert_eq!((sidebar.page_at, &sidebar.icons[..]), (page_at, &[547, 136, 510][..]));
         let loader = asset_loader(&image).unwrap();
         Some((memory, image, basics, builders, sidebar, loader))
     }
 
     #[test]
     fn locates_windows_builders() {
-        let Some((_memory, image, basics, builders, sidebar, loader)) =
-            located("EQUICORD_TEST_PE", [0x258, 0x400, 0x600])
-        else {
+        let Some((_memory, image, basics, builders, sidebar, loader)) = located(
+            "EQUICORD_TEST_PE",
+            [0x258, 0x400, 0x600],
+            [0x40, 0x240, 0x258, 0x2b0, 0x320, 0x31c],
+            0x5bc,
+        ) else {
             return;
         };
         let rva = |addr: usize| addr - image.base;
-        let thunk = decode(&image, image.base + 0x8460650, 5).unwrap().decode();
+        let thunk = decode(&image, image.base + 0x351210, 5).unwrap().decode();
         assert_eq!(
             (thunk.mnemonic(), thunk.near_branch_target() as usize),
             (Mnemonic::Jmp, basics.into_any)
@@ -1033,7 +1041,7 @@ mod tests {
                 basics.div_child
             ]
             .map(rva),
-            [0x8457500, 0x132e51d0, 0x84600f0, 0x8460490, 0x845b430, 0x14b98b, 0x842bc60],
+            [0x350730, 0x12b03678, 0x4d8070, 0x4d8100, 0x350e90, 0xfab70f, 0x35a180],
         );
         assert_eq!(
             [
@@ -1046,7 +1054,7 @@ mod tests {
                 builders.button_new
             ]
             .map(rva),
-            [0x8cf0198, 0x842bcf0, 0x8b3aec0, 0xc4447, 0x8b8d766, 0x15c1f1, 0x9139375],
+            [0x8c236a6, 0x6eeac0, 0xa1d78b0, 0x10b6a34, 0x8f689ce, 0xfc122d, 0x92a9e7a],
         );
         assert_eq!(
             [
@@ -1057,7 +1065,7 @@ mod tests {
                 builders.raster.add
             ]
             .map(rva),
-            [0x8457710, 0x62ad0e0, 0x6342bf0, 0x8c6aaf0, 0x6427f60],
+            [0x59ca20, 0x59cad0, 0x59d6c0, 0x9e746b0, 0xa113d70],
         );
         let s = &sidebar;
         assert_eq!(
@@ -1073,25 +1081,28 @@ mod tests {
                 loader
             ]
             .map(rva),
-            [0x10e06a, 0x10a711, 0x8b77abe, 0x89b0190, 0x8b77a96, 0x8b78255, 0x132e4e90, 0x132e8aee, 0x5e96e86],
+            [0xeb0184, 0xe90c0e, 0xea1083, 0x202e10, 0xe9be58, 0xeaebef, 0x12b03338, 0x12b17690, 0xd49ab4],
         );
         assert_eq!(
             [&s.table_starts, &s.table_ends, &s.bounds, &s.icon_sites]
                 .map(|sites| sites.iter().map(|&site| rva(site)).collect::<Vec<_>>()),
             [
-                vec![0x10d625, 0x1139eb, 0x113ab9],
-                vec![0x10d634],
-                vec![0x1139da],
-                vec![0x113d16]
+                vec![0x105d8b3, 0x10ad2cd, 0x10ad39a],
+                vec![0x105d8c2],
+                vec![0x10ad2bc],
+                vec![0x10ad8ce]
             ],
         );
     }
 
     #[test]
     fn locates_linux_builders() {
-        let Some((_memory, image, basics, builders, sidebar, loader)) =
-            located("EQUICORD_TEST_ELF", [0x248, 0x328, 0x558])
-        else {
+        let Some((_memory, image, basics, builders, sidebar, loader)) = located(
+            "EQUICORD_TEST_ELF",
+            [0x248, 0x328, 0x558],
+            [0x40, 0x230, 0x248, 0x298, 0x328, 0x323],
+            0x61f,
+        ) else {
             return;
         };
         let rva = |addr: usize| addr - image.base;

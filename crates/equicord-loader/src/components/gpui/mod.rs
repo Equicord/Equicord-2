@@ -934,7 +934,10 @@ mod tests {
 
     #[test]
     fn locates_controls() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for (variable, expected) in [
+            ("EQUICORD_TEST_PE", [0x98, 0xb0, 0x315]),
+            ("EQUICORD_TEST_ELF", [0x98, 0xb0, 0x31d]),
+        ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -947,7 +950,7 @@ mod tests {
                     controls.switch_description,
                     controls.button_scale
                 ],
-                [0x98, 0xb0, 0x31d],
+                expected,
             );
         }
     }

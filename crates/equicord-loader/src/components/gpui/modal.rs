@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use super::locate::abi;
+use super::locate::{abi, branch_target, call_target};
 use super::{anchor, direct_calls, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
 use crate::utils::image::{choose, Image, Survivors};
 
@@ -437,7 +437,7 @@ fn update_workspace(app: *mut c_void, data: *mut c_void, vtable: &'static Callba
 }
 
 // Direct calls of target and, on Linux, calls through its GOT slot.
-fn callers(image: &Image, target: usize) -> Vec<usize> {
+pub(super) fn callers(image: &Image, target: usize) -> Vec<usize> {
     let slots = image.pointer_refs(target);
     let mut callers = image.call_refs(target);
     if let Some(code) = image.code().filter(|_| !slots.is_empty()) {
@@ -613,13 +613,13 @@ fn host_key_thunk(image: &Image, site: usize, args: [Register; 4]) -> Result<usi
                 && mov.mnemonic() == Mnemonic::Mov
                 && mov.op0_register() == args[0]
                 && mov.op1_register() == Register::RAX
-                && jmp.mnemonic() == Mnemonic::Jmp
-                && jmp.op0_kind() == OpKind::NearBranch64 =>
+                && jmp.mnemonic() == Mnemonic::Jmp =>
         {
-            jmp.near_branch_target() as usize
+            branch_target(image, jmp)
         }
-        _ => return Err(format!("{site:#x} is not a read then jump thunk")),
-    };
+        _ => None,
+    }
+    .ok_or_else(|| format!("{site:#x} is not a read then jump thunk"))?;
     let helper = match code(image, leaf, 0x20)?.as_slice() {
         [load, field, mov, jmp, ..]
             if load.mnemonic() == Mnemonic::Mov
@@ -630,13 +630,13 @@ fn host_key_thunk(image: &Image, site: usize, args: [Register; 4]) -> Result<usi
                 && field.memory_base() == args[0]
                 && mov.op0_register() == args[0]
                 && mov.op1_register() == Register::RAX
-                && jmp.mnemonic() == Mnemonic::Jmp
-                && jmp.op0_kind() == OpKind::NearBranch64 =>
+                && jmp.mnemonic() == Mnemonic::Jmp =>
         {
-            jmp.near_branch_target() as usize
+            branch_target(image, jmp)
         }
-        _ => return Err(format!("{leaf:#x} is not a Workspace field leaf")),
-    };
+        _ => None,
+    }
+    .ok_or_else(|| format!("{leaf:#x} is not a Workspace field leaf"))?;
     let pair = code(image, helper, 0x20)?
         .into_iter()
         .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
@@ -729,7 +729,7 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
             size_of::<AvatarBuffer>()
         ));
     }
-    let url = avatar_url_builder(image)?;
+    let url = crate::api::users::avatar_url_builder(image)?;
     let options = callers(image, url).into_iter().any(|site| {
         let Some(start) = image.function_start(site) else {
             return false;
@@ -774,16 +774,6 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         into_any,
         size,
     })
-}
-
-fn avatar_url_builder(image: &Image) -> Result<usize, String> {
-    #[cfg(windows)]
-    return crate::api::users::avatar_url_builder(image);
-    #[cfg(not(windows))]
-    return {
-        let _ = image;
-        Err("avatar url builder is only located in the Windows build".to_owned())
-    };
 }
 
 // The profile card's View Full Profile calls an app API slot through a wrapper that
@@ -890,7 +880,8 @@ fn profile_slot(image: &Image, api: usize, wrapper: usize, args: [Register; 4]) 
     let mut slots: Vec<u64> = instructions[getter..call]
         .iter()
         .filter(|ins| {
-            ins.op0_kind() == OpKind::Memory
+            ins.mnemonic() != Mnemonic::Push
+                && ins.op0_kind() == OpKind::Memory
                 && ins.memory_base() == Register::RSP
                 && ins.memory_index() == Register::None
                 && (stack..stack + 0x40).contains(&ins.memory_displacement64())
@@ -899,10 +890,14 @@ fn profile_slot(image: &Image, api: usize, wrapper: usize, args: [Register; 4]) 
         .collect();
     slots.sort_unstable();
     slots.dedup();
-    if registers + slots.len() != 9 {
+    let pushed = instructions[getter..call]
+        .iter()
+        .filter(|ins| ins.mnemonic() == Mnemonic::Push)
+        .count();
+    if registers + slots.len() + pushed != 9 {
         return Err(format!(
             "profile slot takes {} arguments, expected 9",
-            registers + slots.len()
+            registers + slots.len() + pushed
         ));
     }
     Ok((wrapper, slot))
@@ -1339,7 +1334,7 @@ fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<Enti
     let bytes = image.read(read, end - read).ok_or("modal code outside image")?;
     let read_code = Decoder::with_ip(64, bytes, read as u64, DecoderOptions::NONE);
     let (call, entities) = app_entities(read_code, args).map_err(|err| format!("entity read {read:#x}: {err}"))?;
-    let function = call.near_branch_target() as usize;
+    let function = call_target(image, &call).unwrap_or_default();
     let code = image.code().ok_or("the image has no code section")?;
     if !(code.base..code.base + code.size).contains(&function) {
         return Err(format!(
@@ -1380,7 +1375,8 @@ fn app_entities(
         let to = ins.op0_register();
         let value = match (ins.mnemonic(), ins.op0_kind(), ins.op1_kind()) {
             (Mnemonic::Call, ..) => {
-                if ins.op0_kind() != OpKind::NearBranch64 {
+                let got = args[0] == Register::RDI && ins.is_ip_rel_memory_operand();
+                if ins.op0_kind() != OpKind::NearBranch64 && !got {
                     return Err("the first call is not a direct near call");
                 }
                 let Held::AppPlus(entities) = at(&held, args[0]) else {
@@ -2563,13 +2559,9 @@ mod tests {
                 views: [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
                 confirm: Ok(Confirm::Records { cancel_drop: 0xf6a7d0 }),
                 scope: Ok(0x9146ec7),
-                avatars: if cfg!(windows) {
-                    Ok([
-                        0x91ede92, 0x9262575, 0x88029de, 0xaddcd0, 0x8f601e5, 0x96e5b20, 0x6eb160, 0x179,
-                    ])
-                } else {
-                    Err("avatar url builder is only located in the Windows build")
-                },
+                avatars: Ok([
+                    0x91ede92, 0x9262575, 0x88029de, 0xaddcd0, 0x8f601e5, 0x96e5b20, 0x6eb160, 0x179,
+                ]),
                 profile: Ok([0xab0, 0x8fd6130, 0x51, 0x902f12e, 0xf68b30]),
                 inputs: Err("GPUI anchor \"ti-helper\" is missing"),
             },
@@ -2592,12 +2584,10 @@ mod tests {
                     cancel: 0x48,
                     variant: 0x60,
                 }),
-                scope: Ok(0xa1ada02),
-                avatars: if cfg!(windows) {
-                    Err("avatar url builder not found (")
-                } else {
-                    Err("avatar url builder is only located in the Windows build")
-                },
+                scope: Ok(0x126f73e3),
+                avatars: Ok([
+                    0x13534f28, 0x1354cbfc, 0x1270ae5f, 0x14353eb0, 0x132dbb37, 0x13621fa0, 0x14651cc0, 0x176,
+                ]),
                 profile: Ok([0x928, 0x1268bc47, 0x51, 0x126d77a6, 0x9dea0b2]),
                 inputs: Ok([0x1539f570, 0x133ab2e6, 0x132e52d5, 0x144489d0, 0x133b80d5]),
             },

@@ -10,7 +10,7 @@ use crate::components::artwork;
 use crate::utils::image::Image;
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind};
 use locate::direct_calls;
-pub use locate::{anchor, asset_loader, install, readiness, sidebar, SharedString, Sidebar};
+pub use locate::{abi, anchor, asset_loader, call_target, install, readiness, sidebar, SharedString, Sidebar};
 use locate::{Basics, Builders, RasterArg, Style, BASICS, PREPARED};
 pub use modal::{prepare_modals, remember_workspace};
 

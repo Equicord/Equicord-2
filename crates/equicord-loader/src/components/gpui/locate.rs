@@ -332,7 +332,7 @@ impl Layout {
     }
 }
 
-pub(super) fn abi(image: &Image) -> ([Register; 4], [Register; 4]) {
+pub fn abi(image: &Image) -> ([Register; 4], [Register; 4]) {
     if image.read(image.base, 4) == Some(&b"\x7fELF"[..]) {
         (
             [Register::RDI, Register::RSI, Register::RDX, Register::RCX],
@@ -351,10 +351,14 @@ fn decode<'a>(image: &'a Image, start: usize, len: usize) -> Result<Decoder<'a>,
     Ok(Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE))
 }
 
-pub(super) fn call_target(image: &Image, ins: &Instruction) -> Option<usize> {
+pub fn call_target(image: &Image, ins: &Instruction) -> Option<usize> {
     if ins.mnemonic() != Mnemonic::Call {
         return None;
     }
+    branch_target(image, ins)
+}
+
+pub(super) fn branch_target(image: &Image, ins: &Instruction) -> Option<usize> {
     match ins.op0_kind() {
         OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
         OpKind::Memory if ins.is_ip_rel_memory_operand() => {
@@ -503,8 +507,7 @@ pub(super) fn basics(image: &Image, developer_mode: usize) -> Result<Basics, Str
         }
     }
     let children = children.ok_or("Div child storage field missing")?;
-    let mut texts: Vec<usize> = image
-        .call_refs(*push)
+    let mut texts: Vec<usize> = super::modal::callers(image, *push)
         .into_iter()
         .filter_map(|site| image.function_start(site))
         .filter(|function| function != div_child)

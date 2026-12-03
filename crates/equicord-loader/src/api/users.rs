@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use serde_json::{json, Value};
 
+use crate::components::gpui::{abi, call_target};
 use crate::utils::image::{choose, Image, Survivors};
 
 #[derive(PartialEq)]
@@ -67,6 +68,7 @@ pub fn avatar_url_builder(image: &Image) -> Result<usize, String> {
 const MAX_FIELD: usize = 0x10000;
 
 fn store_at(image: &Image, site: usize) -> Result<Store, String> {
+    let (args, _) = abi(image);
     let (start, end) = image.function_bounds(site).ok_or("avatar url builder missing")?;
     let code: Vec<Instruction> = Decoder::with_ip(
         64,
@@ -80,33 +82,34 @@ fn store_at(image: &Image, site: usize) -> Result<Store, String> {
     .collect();
     if !code
         .iter()
-        .any(|ins| ins.ip() as usize == site && ins.op0_register() == Register::R8)
+        .any(|ins| ins.ip() as usize == site && ins.op0_register() == args[2])
     {
         return Err("location is not passed to the store read".to_owned());
     }
+    let target = |ins: &Instruction| call_target(image, ins).unwrap_or_default();
     let calls: Vec<usize> = code
         .iter()
         .enumerate()
-        .filter(|(_, ins)| ins.mnemonic() == Mnemonic::Call && ins.op0_kind() == OpKind::NearBranch64)
+        .filter(|(_, ins)| target(ins) != 0)
         .map(|(at, _)| at)
         .collect();
     let addresses: Vec<usize> = calls.iter().map(|&at| code[at].ip() as usize).collect();
     let (first, second) = store_calls(&addresses, site).ok_or("store calls missing")?;
     let (read, lookup) = (calls[first], calls[second]);
-    // ASM: `lea reg, [rbp+d]`, `mov rcx, reg`, read, then `mov store, [reg]`, and the release takes `lea rcx, [rbp+d]`.
-    let (slot, guard) = code[..read]
+    // ASM: `lea reg, [frame+d]`, `mov arg0, reg`, read, then `mov store, [reg]`, and the release takes `lea arg0, [frame+d]`. The frame is rbp on Windows and rsp on Linux.
+    let (slot, frame, guard) = code[..read]
         .iter()
         .rev()
-        .find(|ins| ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == Register::RBP)
-        .map(|ins| (ins.op0_register(), ins.memory_displacement64()))
+        .find(|ins| ins.mnemonic() == Mnemonic::Lea && matches!(ins.memory_base(), Register::RBP | Register::RSP))
+        .map(|ins| (ins.op0_register(), ins.memory_base(), ins.memory_displacement64()))
         .ok_or("store guard missing")?;
     let release = calls
         .iter()
         .find(|&&at| {
             at > lookup
                 && code[at - 1].mnemonic() == Mnemonic::Lea
-                && code[at - 1].op0_register() == Register::RCX
-                && code[at - 1].memory_base() == Register::RBP
+                && code[at - 1].op0_register() == args[0]
+                && code[at - 1].memory_base() == frame
                 && code[at - 1].memory_displacement64() == guard
         })
         .ok_or("store release missing")?;
@@ -117,14 +120,14 @@ fn store_at(image: &Image, site: usize) -> Result<Store, String> {
                 && ins.op1_kind() == OpKind::Memory
                 && ins.memory_index() == Register::None
                 && (ins.memory_base() == slot && ins.memory_displacement64() == 0
-                    || ins.memory_base() == Register::RBP && ins.memory_displacement64() == guard)
+                    || ins.memory_base() == frame && ins.memory_displacement64() == guard)
         })
         .map(|ins| ins.op0_register());
     let field = |ins: &Instruction| (ins.memory_displacement64() as usize) < MAX_FIELD;
     let users = code[..lookup]
         .iter()
         .rev()
-        .find(|ins| ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == Register::RCX)
+        .find(|ins| ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == args[0])
         .filter(|ins| Some(ins.memory_base()) == store && ins.memory_index() == Register::None && field(ins))
         .map(|ins| ins.memory_displacement64() as usize)
         .ok_or("users map missing")?;
@@ -141,9 +144,9 @@ fn store_at(image: &Image, site: usize) -> Result<Store, String> {
         .map(|ins| ins.memory_displacement64() as usize)
         .ok_or("signed in user missing")?;
     Ok(Store {
-        read: code[read].near_branch_target() as usize,
-        release: code[*release].near_branch_target() as usize,
-        lookup: code[lookup].near_branch_target() as usize,
+        read: target(&code[read]),
+        release: target(&code[*release]),
+        lookup: target(&code[lookup]),
         users,
         current,
     })
@@ -233,6 +236,26 @@ mod tests {
         assert_eq!(
             super::store_at(&image, image.base + 0xab0a07).err().as_deref(),
             Some("users map missing")
+        );
+    }
+
+    #[test]
+    fn locates_the_linux_store_calls_of_the_avatar_url_builder() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_ELF") else {
+            return;
+        };
+        let (builder, store) = super::locate(&image).unwrap();
+        let rva = |address: usize| address - image.base;
+        assert_eq!(rva(builder), 0x1354cbfc);
+        assert_eq!(
+            (
+                rva(store.read),
+                rva(store.lookup),
+                rva(store.release),
+                store.users,
+                store.current
+            ),
+            (0x169a39b0, 0x1879d5d0, 0x134ad288, 0x3cc0, 0x8e98)
         );
     }
 }

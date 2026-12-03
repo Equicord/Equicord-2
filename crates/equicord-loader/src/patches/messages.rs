@@ -335,16 +335,29 @@ fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
 // and nonce in rcx, rdx and r8, loaded from the future in that order.
 fn outbox(image: &Image) -> Result<(usize, usize, u8, usize, usize), String> {
     let mut polls: Vec<(usize, usize)> = image
-        .location(b"outbox.rs", 1301, 40)
+        .locations_at_column(b"outbox.rs", 40)
         .into_iter()
         .flat_map(|at| image.lea_refs(at))
         .filter_map(|lea| image.function_bounds(lea))
         .collect();
+    polls.sort_unstable();
     polls.dedup();
-    let [(start, end)] = polls[..] else {
-        return Err(format!("messages: outbox poll not unique ({} matches)", polls.len()));
-    };
     let names = image.find(b"send_fail_100");
+    let found: Vec<_> = polls
+        .into_iter()
+        .filter_map(|bounds| post_poll(image, bounds, &names).ok())
+        .collect();
+    let [found] = found[..] else {
+        return Err(format!("messages: outbox poll not unique ({} matches)", found.len()));
+    };
+    Ok(found)
+}
+
+fn post_poll(
+    image: &Image,
+    (start, end): (usize, usize),
+    names: &[usize],
+) -> Result<(usize, usize, u8, usize, usize), String> {
     let code: Vec<_> = decode(image, start, end).into_iter().collect();
     let loads = |ins: &Instruction, register: Register| {
         ins.code() == Code::Mov_r64_rm64
@@ -463,7 +476,7 @@ mod tests {
                 channel,
                 nonce
             )),
-            Ok((0x73284f0, 0x6d6c7f0, 1, 0x50, 0x58))
+            Ok((0xb4d2000, 0xad9d40, 1, 0x50, 0x58))
         );
     }
 }

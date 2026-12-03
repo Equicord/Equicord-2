@@ -235,8 +235,6 @@ mod native {
             return Err(format!("static Bytes vtable not unique ({} matches)", vtables.len()));
         };
 
-        // A saved-messages route calls send_bytes, which boxes its future with `lea rdx, [vtable]`,
-        // and the vtable's poll at +0x18 loads a client.rs column 22 Location.
         let poll_sites = image.locations_at_column(b"client.rs", 22);
         let poll_sites: Vec<usize> = poll_sites.into_iter().flat_map(|at| image.lea_refs(at)).collect();
         let mut boxed = Vec::new();
@@ -281,8 +279,7 @@ mod native {
             ref found => return Err(format!("Box drop not found ({} calls)", found.len())),
         };
 
-        // The send poll logs captcha retries. Of its callees only the Error drop opens by matching
-        // its tag as `sub reg, 2` and then `cmp reg, 7`.
+        // ASM: only the Error drop opens with `sub rcx, 2` and then `cmp rax, 7`, two registers.
         let send_poll = image
             .find(b"captcha: retry answered")
             .into_iter()

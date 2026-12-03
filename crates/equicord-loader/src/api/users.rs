@@ -51,7 +51,6 @@ fn store_calls(addresses: &[usize], site: usize) -> Option<(usize, usize)> {
     (read + 1 < addresses.len()).then_some((read, read + 1))
 }
 
-// Of the media.rs column 24 functions, every one that reads the store this way must read the same one.
 fn locate(image: &Image) -> Result<Store, String> {
     let sites: Vec<usize> = image
         .locations_at_column(b"media.rs", 24)

@@ -124,9 +124,6 @@ pub fn render_with_app<R>(app: *mut c_void, render: impl FnOnce() -> R) -> R {
     rendered
 }
 
-// Phoenix's text input pastes from a future whose spawner first reads the clipboard
-// through App, then hands the item to a paste fn that starts with ClipboardItem::text.
-// Builds without that log line read it the same way where a paste reports "the clipboard holds no text".
 fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize; 2]), String> {
     let calls = |function: usize| -> Vec<usize> {
         image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {

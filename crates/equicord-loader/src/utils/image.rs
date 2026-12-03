@@ -754,7 +754,6 @@ impl Image {
             .collect()
     }
 
-    // The same structs at column `col` on any line, for an anchor whose line moves between builds.
     #[allow(dead_code)]
     pub fn locations_at_column(&self, file: &[u8], col: u32) -> Vec<usize> {
         let search = || {

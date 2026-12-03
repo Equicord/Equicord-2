@@ -304,7 +304,6 @@ fn channel_offset(image: &Image, (start, end): (usize, usize)) -> Result<usize, 
         .ok_or_else(|| "messages: channel id offset missing".to_owned())
 }
 
-// The send poll is the messages.rs column 79 function whose callees build a CreateMessage.
 fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
     let mut polls: Vec<(usize, usize)> = image
         .locations_at_column(b"messages.rs", 79)

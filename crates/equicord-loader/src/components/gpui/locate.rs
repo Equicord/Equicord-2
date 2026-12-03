@@ -566,8 +566,12 @@ fn page_read(image: &Image, function: usize, arg: Register) -> Option<usize> {
                 copies.push(ins.op0_register());
             }
         }
-        (ins.mnemonic() == Mnemonic::Mov
-            && ins.op1_kind() == OpKind::Memory
+        let reads = match ins.mnemonic() {
+            Mnemonic::Mov => ins.op1_kind() == OpKind::Memory,
+            Mnemonic::Cmp => ins.op0_kind() == OpKind::Memory,
+            _ => false,
+        };
+        (reads
             && ins.memory_size() == MemorySize::UInt8
             && ins.memory_index() == Register::None
             && copies.contains(&ins.memory_base()))
@@ -591,10 +595,8 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
     let page_at = page_read(image, render, args[1]).ok_or("settings active page field missing")?;
 
     // The settings view stores a new page byte, then calls the nav bridge.
-    let around = render.saturating_sub(0x8000);
-    let view = image.read(around, 0x10000).ok_or("settings view code outside image")?;
     let mut navs = Vec::new();
-    for hit in memchr::memmem::find_iter(view, &(page_at as u32).to_le_bytes()).map(|offset| around + offset) {
+    for hit in image.find_code(&(page_at as u32).to_le_bytes()).unwrap_or_default() {
         for store in [hit.wrapping_sub(2), hit.wrapping_sub(3)] {
             let Ok(mut code) = decode(image, store, 0x30) else {
                 continue;
@@ -603,6 +605,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
             if ins.mnemonic() == Mnemonic::Mov
                 && ins.op0_kind() == OpKind::Memory
                 && ins.memory_size() == MemorySize::UInt8
+                && !matches!(ins.memory_base(), Register::RBP | Register::RSP)
                 && ins.memory_displacement64() as usize == page_at
                 && ins.next_ip() as usize == hit + 4
             {

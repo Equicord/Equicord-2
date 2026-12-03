@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::utils::image::Image;
 
+#[derive(PartialEq)]
 struct Store {
     read: usize,
     release: usize,
@@ -50,15 +51,22 @@ fn store_calls(addresses: &[usize], site: usize) -> Option<(usize, usize)> {
     (read + 1 < addresses.len()).then_some((read, read + 1))
 }
 
+// Of the media.rs column 24 functions, every one that reads the store this way must read the same one.
 fn locate(image: &Image) -> Result<Store, String> {
     let sites: Vec<usize> = image
-        .location(b"media.rs", 2512, 24)
+        .locations_at_column(b"media.rs", 24)
         .into_iter()
         .flat_map(|location| image.lea_refs(location))
         .collect();
-    let [site] = sites[..] else {
-        return Err(format!("avatar url builder found {} times", sites.len()));
-    };
+    let mut found: Vec<Store> = sites.iter().filter_map(|&site| store_at(image, site).ok()).collect();
+    match found.pop() {
+        Some(store) if found.iter().all(|other| *other == store) => Ok(store),
+        Some(_) => Err(format!("avatar url builders disagree ({} stores)", found.len() + 1)),
+        None => Err(format!("avatar url builder not found ({} sites)", sites.len())),
+    }
+}
+
+fn store_at(image: &Image, site: usize) -> Result<Store, String> {
     let (start, end) = image.function_bounds(site).ok_or("avatar url builder missing")?;
     let code: Vec<Instruction> = Decoder::with_ip(
         64,
@@ -70,6 +78,12 @@ fn locate(image: &Image) -> Result<Store, String> {
     )
     .into_iter()
     .collect();
+    if !code
+        .iter()
+        .any(|ins| ins.ip() as usize == site && ins.op0_register() == Register::R8)
+    {
+        return Err("location is not passed to the store read".to_owned());
+    }
     let calls: Vec<usize> = code
         .iter()
         .enumerate()
@@ -195,7 +209,7 @@ mod tests {
                 store.users,
                 store.current
             ),
-            (0x6e09090, 0x7ac7000, 0x4023, 0x3cc0, 0x8e98)
+            (0xb1c40, 0xc790610, 0xf05243, 0x43e0, 0x8d68)
         );
     }
 }

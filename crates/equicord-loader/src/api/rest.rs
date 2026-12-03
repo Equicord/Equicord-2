@@ -111,6 +111,7 @@ mod native {
     // Pointer to the shared client state Arc, kept alive by one strong count.
     static CORE: AtomicUsize = AtomicUsize::new(0);
     static REFUSAL_LOGGED: OnceLock<()> = OnceLock::new();
+    static FIRST_ANSWER: OnceLock<()> = OnceLock::new();
 
     pub fn core() -> usize {
         CORE.load(Ordering::Acquire)
@@ -635,6 +636,16 @@ mod native {
             return 1;
         }
         let result = finish(native, &mut out);
+        if FIRST_ANSWER.set(()).is_ok() {
+            log(&match &result {
+                Ok(response) => format!(
+                    "rest: first answer {} with {} bytes",
+                    response.status,
+                    response.text.len()
+                ),
+                Err(err) => format!("rest: first answer failed: {err}"),
+            });
+        }
         drop_future(request);
         if let Some(done) = request.done.take() {
             done(result);

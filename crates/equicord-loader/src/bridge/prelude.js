@@ -31,7 +31,7 @@
     const listen = kind => (event, handler) => {
         if (typeof event !== "string" || typeof handler !== "function") throw new TypeError("expected an event name and a function");
         const map = handlers[kind];
-        const entry = { handler };
+        const entry = { handler, warned: false };
         if (!map.has(event)) {
             map.set(event, new Set());
             host.subscribe(kind, event);
@@ -128,6 +128,7 @@
             choices: def.type === OptionType.SLIDER
                 ? (def.markers ?? []).map(value => ({ label: String(value), value }))
                 : def.options?.map(({ label, value }) => ({ label, value })) ?? [],
+            marks: def.type === OptionType.SLIDER,
             restartNeeded: !!def.restartNeeded,
             hidden: !!def.hidden,
         }));
@@ -207,10 +208,13 @@
             let value = JSON.parse(json);
             let changed = false;
             const wildcard = event.startsWith("equicord:") ? [] : handlers.before.get("*") ?? [];
-            for (const { handler } of [...handlers.before.get(event) ?? [], ...wildcard]) {
-                const result = guard(event, () => handler(value, event));
+            for (const entry of [...handlers.before.get(event) ?? [], ...wildcard]) {
+                const result = guard(event, () => entry.handler(value, event));
                 if (result === false) return false;
-                if (result !== undefined && !(result instanceof Promise)) {
+                if (result instanceof Promise) {
+                    if (!entry.warned) log.warn(`${event}: a before handler returned a promise, its answer is ignored`);
+                    entry.warned = true;
+                } else if (result !== undefined) {
                     value = result;
                     changed = true;
                 }

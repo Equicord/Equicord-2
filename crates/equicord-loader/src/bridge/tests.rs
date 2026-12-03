@@ -117,6 +117,33 @@ fn before_handlers_chain_across_plugins_and_stop_when_disabled() {
 }
 
 #[test]
+fn a_plugin_that_is_off_gets_no_events_and_no_replies() {
+    let mut rig = Rig::new();
+    let off = "// @name TestOff
+equicord.gateway.before('TEST_OFF', () => false); equicord.definePlugin({})";
+    rig.engine.load(parse(off, true).unwrap());
+    assert!(matches!(rig.before("TEST_OFF", "{}"), Some(Verdict::Pass)));
+
+    rig.load(
+        "TestReply",
+        r#"equicord.definePlugin({ start() {
+            equicord.RestAPI.get("/users/@me").catch(() => equicord.gateway.before("TEST_OFF", () => false));
+        } })"#,
+    );
+    settings_model::set("plugins.TestReply.enabled", false);
+    rig.engine.handle(Task::Setting("plugins.TestReply.enabled".to_owned()));
+    rig.pump();
+    assert!(matches!(rig.before("TEST_OFF", "{}"), Some(Verdict::Pass)));
+
+    assert_eq!(crate::api::gateway::registered("TEST_OFF"), 1);
+    rig.engine.handle(Task::Reload {
+        name: "TestOff".to_owned(),
+        source: None,
+    });
+    assert_eq!(crate::api::gateway::registered("TEST_OFF"), 0);
+}
+
+#[test]
 fn returning_nothing_passes_and_false_drops() {
     let mut rig = Rig::new();
     rig.load("TestDrop", "equicord.definePlugin({ gatewayBefore: { A: d => { d.x = 1 }, B: () => false, C: () => { throw new Error('no') } } })");
@@ -182,6 +209,63 @@ fn an_endless_loop_is_interrupted_and_stopped_after_three_strikes() {
 }
 
 #[test]
+fn work_left_in_promise_jobs_counts_against_the_time_limit() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestJobs",
+        "equicord.definePlugin({ gatewayBefore: { TEST: async () => { await null; for (;;); } } })",
+    );
+    for _ in 0..3 {
+        let started = Instant::now();
+        assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Pass)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+    let started = Instant::now();
+    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Pass)));
+    assert!(started.elapsed() < Duration::from_millis(50));
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(log.matches("a before handler returned a promise").count(), 1);
+    assert_eq!(log.matches("TestJobs: stopped until the next restart").count(), 1);
+}
+
+#[test]
+fn jobs_that_queue_themselves_again_end_with_the_time_limit() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestChain",
+        "equicord.definePlugin({ gatewayBefore: { TEST: () => { const again = () => Promise.resolve().then(again); again(); } } })",
+    );
+    let started = Instant::now();
+    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Pass)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(log.matches("TestChain: took too long and was interrupted").count(), 1);
+}
+
+#[test]
+fn jobs_a_plugin_queues_while_loading_run_inside_its_own_load() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestTop",
+        "for (const _ of [1, 2, 3]) Promise.resolve().then(() => { for (;;); }); equicord.definePlugin({})",
+    );
+    rig.load(
+        "TestNext",
+        "equicord.definePlugin({ gatewayBefore: { TEST: () => false } })",
+    );
+    let started = Instant::now();
+    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Drop)));
+    assert!(started.elapsed() < Duration::from_millis(50));
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(
+        log.matches("TestTop: failed to load: the work it queued while loading took too long")
+            .count(),
+        1
+    );
+    assert_eq!(log.matches("TestNext: took too long").count(), 0);
+}
+
+#[test]
 fn a_late_request_is_skipped() {
     let mut rig = Rig::new();
     rig.load(
@@ -221,7 +305,7 @@ fn settings_have_types_defaults_and_change_handlers() {
         .unwrap();
     assert_eq!(plugin.settings[0].label, "Some Flag");
     assert_eq!(plugin.settings[0].key, "plugins.TestSettings.someFlag");
-    assert_eq!(plugin.settings[2].choices.len(), 2);
+    assert_eq!(plugin.settings[2].choices.list().len(), 2);
     assert!(plugin.settings[3].hidden);
     assert_eq!(
         rig.storage("TestSettings")["store"],
@@ -233,6 +317,45 @@ fn settings_have_types_defaults_and_change_handlers() {
     rig.engine
         .handle(Task::Setting("plugins.TestSettings.someFlag".to_owned()));
     assert_eq!(rig.storage("TestSettings")["changed"], false);
+}
+
+#[test]
+fn a_plugin_reads_and_writes_only_values_its_setting_accepts() {
+    let mut rig = Rig::new();
+    settings_model::put("plugins.TestValid.flag", json!(0));
+    settings_model::put("plugins.TestValid.mode", json!("gone"));
+    settings_model::put("plugins.TestValid.odd", json!(0.3));
+    rig.load(
+        "TestValid",
+        r#"
+        const { OptionType: T } = equicord;
+        const settings = equicord.definePluginSettings({
+            flag: { type: T.BOOLEAN, default: true },
+            mode: { type: T.SELECT, options: [{ label: "A", value: "a", default: true }, { label: "B", value: "b" }] },
+            level: { type: T.SLIDER, markers: [0, 50, 100], default: 50 },
+            size: { type: T.SELECT, options: [{ label: "Small", value: 16, default: true }, { label: "Large", value: 32 }] },
+            odd: { type: T.SLIDER, markers: [0, 1], default: 0.8 },
+        });
+        equicord.definePlugin({ settings, start() {
+            const read = { ...settings.store };
+            let refused = 0;
+            try { settings.store.mode = "c" } catch { refused++ }
+            try { settings.store.size = 20 } catch { refused++ }
+            settings.store.size = 32;
+            settings.store.flag = false;
+            settings.store.level = 30;
+            equicord.storage.set("out", { read, refused, after: { ...settings.store } });
+        } });
+        "#,
+    );
+    assert_eq!(
+        rig.storage("TestValid")["out"],
+        json!({
+            "read": { "flag": true, "mode": "a", "level": 50, "size": 16, "odd": 0.3 },
+            "refused": 2,
+            "after": { "flag": false, "mode": "a", "level": 30, "size": 32, "odd": 0.3 },
+        })
+    );
 }
 
 #[test]
@@ -323,6 +446,16 @@ fn after_handlers_see_every_event_they_asked_for() {
 }
 
 #[test]
+fn a_dropped_engine_takes_its_gateway_handlers_with_it() {
+    const FRAME: &[u8] = br#"{"t":"TEST_LEFTOVER","s":1,"op":0,"d":{}}"#;
+    let mut rig = Rig::new();
+    rig.load("TestLeftover", r#"equicord.definePlugin({ gateway: { "*"() {} } })"#);
+    assert!(crate::api::gateway::inbound(FRAME).is_some());
+    drop(std::mem::replace(&mut rig.engine, Engine::new().unwrap()));
+    assert!(crate::api::gateway::inbound(FRAME).is_none());
+}
+
+#[test]
 fn a_frame_goes_through_the_bus_into_js_and_back() {
     let rig = Rig::new();
     let (sender, tasks) = channel();
@@ -343,6 +476,36 @@ fn a_frame_goes_through_the_bus_into_js_and_back() {
     }
     let out: Value = serde_json::from_slice(&out.unwrap()).unwrap();
     assert_eq!(out["d"], json!({ "a": 1, "seen": true }));
+    *TASKS.lock().unwrap() = None;
+    engine.join().unwrap();
+    drop(rig);
+}
+
+#[test]
+fn a_named_and_a_wildcard_handler_each_run_once_per_frame() {
+    let rig = Rig::new();
+    let (sender, tasks) = channel();
+    *TASKS.lock().unwrap() = Some(sender);
+    let engine = std::thread::spawn(move || {
+        let mut engine = Engine::new().unwrap();
+        engine.load(parse("// @name TestOnce\n// @enabled true\nequicord.definePlugin({ gatewayBefore: { TEST_ONCE: d => ({ n: d.n + 1 }), '*': d => ({ n: d.n * 10 }) } })", true).unwrap());
+        engine.run(&tasks);
+    });
+    let frame = br#"{"t":"TEST_ONCE","s":1,"op":0,"d":{"n":1}}"#;
+    let mut out = None;
+    for _ in 0..100 {
+        out = crate::api::gateway::inbound(frame).and_then(|dispatch| dispatch.frame);
+        if out.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out: Value = serde_json::from_slice(&out.unwrap()).unwrap();
+    assert_eq!(out["d"], json!({ "n": 20 }));
+    send(Task::Reload {
+        name: "TestOnce".to_owned(),
+        source: None,
+    });
     *TASKS.lock().unwrap() = None;
     engine.join().unwrap();
     drop(rig);

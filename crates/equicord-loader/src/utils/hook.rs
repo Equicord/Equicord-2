@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 #[cfg(target_arch = "x86_64")]
 use iced_x86::{BlockEncoder, BlockEncoderOptions, Decoder, DecoderOptions, InstructionBlock, Mnemonic};
 
@@ -135,18 +137,6 @@ mod aarch64 {
     }
 }
 
-// For hooks installed while other threads run: one of them can enter the detour
-// between patching the entry and publishing the trampoline.
-pub fn trampoline(slot: &std::sync::atomic::AtomicUsize) -> usize {
-    loop {
-        let trampoline = slot.load(std::sync::atomic::Ordering::Acquire);
-        if trampoline != 0 {
-            return trampoline;
-        }
-        std::hint::spin_loop();
-    }
-}
-
 pub struct Hook {
     target: usize,
     stolen: Vec<u8>,
@@ -157,9 +147,10 @@ impl Hook {
     /// # Safety
     ///
     /// `target` must begin a function with enough relocatable instructions
-    /// for the entry jump, and `detour` must share its ABI.
+    /// for the entry jump, and `detour` must share its ABI. `slot` is where the
+    /// detour reads the trampoline, and it is set before the entry is patched.
     #[cfg(target_arch = "x86_64")]
-    pub unsafe fn install(target: usize, detour: usize) -> Result<Hook, String> {
+    pub unsafe fn install(target: usize, detour: usize, slot: &AtomicUsize) -> Result<Hook, String> {
         let trampoline = sys::alloc_exec_near(target, TRAMPOLINE_CAP);
         if trampoline == 0 {
             return Err("trampoline allocation failed".to_owned());
@@ -179,8 +170,15 @@ impl Hook {
             }
             taken += insn.len();
             instrs.push(insn);
-            if taken < patch_len && matches!(insn.mnemonic(), Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Int3 | Mnemonic::Ud2) {
-                return Err(format!("function at {target:#x} is shorter than the {patch_len} byte entry jump"));
+            if taken < patch_len
+                && matches!(
+                    insn.mnemonic(),
+                    Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Int3 | Mnemonic::Ud2
+                )
+            {
+                return Err(format!(
+                    "function at {target:#x} is shorter than the {patch_len} byte entry jump"
+                ));
             }
         }
 
@@ -202,7 +200,9 @@ impl Hook {
             None => abs_jmp(detour).to_vec(),
         };
         patch.resize(taken, 0x90);
+        let before = slot.swap(trampoline, Ordering::Release);
         if !sys::write_code(target, &patch) {
+            slot.store(before, Ordering::Release);
             return Err(format!("could not patch entry at {target:#x}"));
         }
 
@@ -216,9 +216,10 @@ impl Hook {
     /// # Safety
     ///
     /// `target` must begin a function with 16 bytes of relocatable
-    /// instructions, and `detour` must share its ABI.
+    /// instructions, and `detour` must share its ABI. `slot` is where the
+    /// detour reads the trampoline, and it is set before the entry is patched.
     #[cfg(target_arch = "aarch64")]
-    pub unsafe fn install(target: usize, detour: usize) -> Result<Hook, String> {
+    pub unsafe fn install(target: usize, detour: usize, slot: &AtomicUsize) -> Result<Hook, String> {
         const PATCH_WORDS: usize = 4;
         const SCAN_WORDS: usize = 256;
         if target & 3 != 0 {
@@ -249,7 +250,9 @@ impl Hook {
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
+        let before = slot.swap(trampoline, Ordering::Release);
         if !sys::write_code(target, &patch) {
+            slot.store(before, Ordering::Release);
             return Err(format!("could not patch entry at {target:#x}"));
         }
 
@@ -258,6 +261,27 @@ impl Hook {
             stolen,
             trampoline,
         })
+    }
+
+    /// # Safety
+    ///
+    /// Every target and detour must meet `install`, and no other thread may run a target
+    /// before this returns. An error names the position of the hook that failed.
+    pub unsafe fn install_all(hooks: &[(usize, usize, &AtomicUsize)]) -> Result<(), (usize, String)> {
+        let mut installed: Vec<Hook> = Vec::new();
+        for (position, &(target, detour, slot)) in hooks.iter().enumerate() {
+            match Hook::install(target, detour, slot) {
+                Ok(hook) => installed.push(hook),
+                Err(err) => {
+                    installed.iter().rev().for_each(|hook| hook.remove());
+                    return Err((
+                        position,
+                        format!("hook at {target:#x} failed, the earlier ones were removed: {err}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn trampoline(&self) -> usize {
@@ -296,7 +320,8 @@ pub fn self_test() -> String {
         }
         sys::write_code(stub, &STUB);
 
-        let hook = match Hook::install(stub, selftest_detour as *const () as usize) {
+        let slot = AtomicUsize::new(0);
+        let hook = match Hook::install(stub, selftest_detour as *const () as usize, &slot) {
             Ok(hook) => hook,
             Err(err) => return format!("hook: self-test install failed: {err}"),
         };
@@ -318,6 +343,34 @@ pub fn self_test() -> String {
 #[cfg(test)]
 mod tests {
     use super::aarch64::{abs_jmp, branch_into, relocate};
+    #[cfg(target_arch = "x86_64")]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_failed_hook_takes_the_earlier_ones_of_its_group_with_it() {
+        extern "sysv64" fn detour() -> u32 {
+            7
+        }
+        const HOOKABLE: [u8; 16] = [
+            0xB8, 0x34, 0x12, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3, 0x90,
+        ];
+        const TOO_SHORT: [u8; 6] = [0x6A, 0x01, 0x58, 0xC3, 0x31, 0xC0];
+        static SLOTS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        // SAFETY: the code is ours, in memory allocated executable, and nothing else runs it.
+        unsafe {
+            let (first, second) = (crate::utils::sys::alloc_exec(64), crate::utils::sys::alloc_exec(64));
+            assert!(crate::utils::sys::write_code(first, &HOOKABLE));
+            assert!(crate::utils::sys::write_code(second, &TOO_SHORT));
+            let detour = detour as *const () as usize;
+            let (position, err) =
+                super::Hook::install_all(&[(first, detour, &SLOTS[0]), (second, detour, &SLOTS[1])]).unwrap_err();
+            assert_eq!(position, 1);
+            assert!(err.starts_with(&format!("hook at {second:#x} failed")), "{err}");
+            assert_eq!(std::slice::from_raw_parts(first as *const u8, 16), &HOOKABLE);
+            assert_eq!(std::slice::from_raw_parts(second as *const u8, 6), &TOO_SHORT);
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -334,7 +387,9 @@ mod tests {
         unsafe {
             let code = crate::utils::sys::alloc_exec(64);
             assert!(crate::utils::sys::write_code(code, &CODE));
-            let hook = super::Hook::install(code, detour as *const () as usize).unwrap();
+            let slot = AtomicUsize::new(0);
+            let hook = super::Hook::install(code, detour as *const () as usize, &slot).unwrap();
+            assert_eq!(slot.load(Ordering::Acquire), hook.trampoline());
             assert_eq!(std::slice::from_raw_parts((code + 13) as *const u8, 6), &CODE[13..]);
             let hooked: extern "sysv64" fn(u32) -> u32 = std::mem::transmute(code);
             let original: extern "sysv64" fn(u32) -> u32 = std::mem::transmute(hook.trampoline());
@@ -342,9 +397,16 @@ mod tests {
             hook.remove();
 
             let short = crate::utils::sys::alloc_exec(64);
-            assert!(crate::utils::sys::write_code(short, &[0x6A, 0x01, 0x58, 0xC3, 0x31, 0xC0]));
-            assert!(super::Hook::install(short, detour as *const () as usize).is_err());
-            assert_eq!(std::slice::from_raw_parts(short as *const u8, 6), &[0x6A, 0x01, 0x58, 0xC3, 0x31, 0xC0]);
+            assert!(crate::utils::sys::write_code(
+                short,
+                &[0x6A, 0x01, 0x58, 0xC3, 0x31, 0xC0]
+            ));
+            assert!(super::Hook::install(short, detour as *const () as usize, &slot).is_err());
+            assert_eq!(slot.load(Ordering::Acquire), hook.trampoline());
+            assert_eq!(
+                std::slice::from_raw_parts(short as *const u8, 6),
+                &[0x6A, 0x01, 0x58, 0xC3, 0x31, 0xC0]
+            );
         }
     }
 

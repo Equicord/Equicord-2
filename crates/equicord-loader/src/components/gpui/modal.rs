@@ -2439,6 +2439,46 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_spill_off_the_stack() {
+        // ASM: mov [rcx+8] rbx, lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x48, 0x89, 0x59, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8,
+            0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+    }
+
+    #[test]
+    fn refuses_a_spill_through_an_index() {
+        // ASM: mov [rsp+rbx+8] rbx, lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x48, 0x89, 0x5c, 0x1c, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1,
+            0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+    }
+
+    #[test]
+    fn refuses_a_spill_through_a_segment() {
+        // ASM: mov gs:[rsp+8] rbx, lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x65, 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89,
+            0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+    }
+
+    #[test]
+    fn refuses_a_32_bit_spill() {
+        // ASM: mov [rsp+8] ebx, lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x89, 0x5c, 0x24, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8,
+            0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+    }
+
+    #[test]
     fn refuses_a_sub_from_the_map() {
         // ASM: lea rax [rdx+0x28], sub rax 8, mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
         let read = [

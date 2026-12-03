@@ -2,14 +2,17 @@
 // read-lock the store through the client handle, look the id up in the users map,
 // fall back to the signed in user, release the lock. See docs/re/avatars.md.
 
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+#[cfg(windows)]
 use serde_json::{json, Value};
 
 use crate::components::gpui::{abi, call_target};
 use crate::utils::image::{choose, Image, Survivors};
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(PartialEq)]
 struct Store {
     read: usize,
@@ -19,8 +22,10 @@ struct Store {
     current: usize,
 }
 
+#[cfg(windows)]
 static STORE: OnceLock<Option<Store>> = OnceLock::new();
 
+#[cfg(windows)]
 #[repr(C)]
 struct Location {
     file: *const u8,
@@ -30,8 +35,10 @@ struct Location {
 }
 
 // SAFETY: points at a static string.
+#[cfg(windows)]
 unsafe impl Sync for Location {}
 
+#[cfg(windows)]
 static LOCATION: Location = Location {
     file: "equicord".as_ptr(),
     len: 8,
@@ -40,9 +47,13 @@ static LOCATION: Location = Location {
 };
 
 // User record fields, from the avatar URL builder and the display name helper.
+#[cfg(windows)]
 const ID: usize = 0x40;
+#[cfg(windows)]
 const USERNAME: usize = 0x30;
+#[cfg(windows)]
 const GLOBAL_NAME: usize = 0x48;
+#[cfg(windows)]
 const AVATAR: usize = 0x58;
 
 // The store read is the first call after the instruction that loads the
@@ -152,6 +163,7 @@ fn store_at(image: &Image, site: usize) -> Result<Store, String> {
     })
 }
 
+#[cfg(windows)]
 unsafe fn text(field: *const u8) -> Option<String> {
     let inner = field.cast::<usize>().read_unaligned();
     let len = field.add(8).cast::<usize>().read_unaligned();
@@ -160,6 +172,7 @@ unsafe fn text(field: *const u8) -> Option<String> {
 }
 
 // None before Phoenix has a client, or when the user is not cached.
+#[cfg(windows)]
 pub fn get(id: u64) -> Option<Value> {
     let store = STORE
         .get_or_init(|| {

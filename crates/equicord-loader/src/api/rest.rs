@@ -653,7 +653,7 @@ mod tests {
         assert!(super::native::install(&image).starts_with("rest: spawn hooked"));
         assert_eq!(
             crate::patches::typing::install(&image),
-            format!("typing: hooked at {:#x}", image.base + 0x7061400)
+            format!("typing: hooked at {:#x}", image.base + 0xac0830)
         );
         let native = super::native::resolve(&image).unwrap();
         let found = [
@@ -666,15 +666,15 @@ mod tests {
         ];
         assert_eq!(
             found.map(|va| va - image.base),
-            [0x790be0f, 0x7a63ef0, 0x1010, 0xfe18010, 0x790b82a, 0x16cbd6d0]
+            [0x516663, 0xc2ad620, 0xf67f60, 0xbc57cd9, 0x51cd13, 0x17b6d828]
         );
-        let site = image.base + 0x58d4c56;
+        let site = image.base + 0x3d7c16;
         assert_eq!(
             crate::bridge::patch_builtins(&image),
             [format!("NoAccountGate: patch 0 at {site:#x}")]
         );
-        assert_eq!(image.read(site, 2), Some(&[0x90, 0x90][..]));
+        assert_eq!(image.read(site, 2), Some(&[0xeb, 0x0f][..]));
         crate::patches::declared::toggle("NoAccountGate", false);
-        assert_eq!(image.read(site, 2), Some(&[0x74, 0x06][..]));
+        assert_eq!(image.read(site, 2), Some(&[0x75, 0x0f][..]));
     }
 }

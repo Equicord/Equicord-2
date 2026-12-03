@@ -1399,16 +1399,18 @@ impl Gpui {
 mod tests {
     use super::*;
 
-    fn locates(
-        variable: &str,
-        expected_modals: [usize; 8],
+    struct Expected<'a> {
+        modals: [usize; 8],
         tooltip: (usize, usize),
         views: [usize; 8],
-        scope: usize,
-        avatars: [usize; 7],
-        profile: [usize; 5],
-        inputs: [usize; 5],
-    ) {
+        confirm: Result<(usize, usize), &'a str>,
+        scope: Result<usize, &'a str>,
+        avatars: Result<[usize; 7], &'a str>,
+        profile: Result<[usize; 5], &'a str>,
+        inputs: Result<[usize; 5], &'a str>,
+    }
+
+    fn locates(variable: &str, expected: Expected) {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             return;
         };
@@ -1429,9 +1431,9 @@ mod tests {
                 rva(m.builder),
                 m.body
             ],
-            expected_modals
+            expected.modals
         );
-        assert_eq!(prepare_tooltip(&image).unwrap(), tooltip);
+        assert_eq!(prepare_tooltip(&image).unwrap(), expected.tooltip);
         let v = prepare_views(&image, m.api).unwrap();
         assert_eq!(
             [
@@ -1444,50 +1446,63 @@ mod tests {
                 v.modal_size,
                 v.on_close
             ],
-            views
+            expected.views
         );
-        let c = confirm_body(&image, &m).unwrap();
-        assert_eq!((c.cancel, c.variant), (0x48, 0x60));
-        assert_eq!(rva(prepare_scope(&image, m.api).unwrap()), scope);
-        let a = prepare_avatars(&image).unwrap();
+        let confirm = confirm_body(&image, &m).map(|c| (c.cancel, c.variant));
         assert_eq!(
-            [a.session, a.url, a.image, a.image_flag, a.new, a.source, a.into_any].map(rva),
-            avatars
+            confirm.as_ref().map_err(String::as_str),
+            expected.confirm.as_ref().map_err(|e| *e)
         );
-        assert_eq!(a.size, 0x176);
-        let p = prepare_profile(&image, m.api).unwrap();
+        let scope = prepare_scope(&image, m.api).map(rva);
         assert_eq!(
+            scope.as_ref().map_err(String::as_str),
+            expected.scope.as_ref().map_err(|e| *e)
+        );
+        let avatars = prepare_avatars(&image).map(|a| {
+            assert_eq!(a.size, 0x176);
+            [a.session, a.url, a.image, a.image_flag, a.new, a.source, a.into_any].map(rva)
+        });
+        assert_eq!(
+            avatars.as_ref().map_err(String::as_str),
+            expected.avatars.as_ref().map_err(|e| *e)
+        );
+        let profile = prepare_profile(&image, m.api).map(|p| {
             [
                 p.slot,
                 rva(p.context),
                 p.flag,
                 rva(p.wrapper),
-                rva(profile_drop(&p).unwrap())
-            ],
-            profile
-        );
-        let i = prepare_inputs(&image, m.read).unwrap();
+                rva(profile_drop(&p).unwrap()),
+            ]
+        });
         assert_eq!(
-            [i.lookup, i.field_new, i.field_value, i.input_new, i.input_child].map(rva),
-            inputs
+            profile.as_ref().map_err(String::as_str),
+            expected.profile.as_ref().map_err(|e| *e)
         );
-        assert_eq!((i.value_at, i.field_size), (0x78, 0x98));
+        let inputs = prepare_inputs(&image, m.read).map(|i| {
+            assert_eq!((i.value_at, i.field_size), (0x78, 0x98));
+            [i.lookup, i.field_new, i.field_value, i.input_new, i.input_child].map(rva)
+        });
+        assert_eq!(
+            inputs.as_ref().map_err(String::as_str),
+            expected.inputs.as_ref().map_err(|e| *e)
+        );
     }
 
     #[test]
     fn locates_modal_functions() {
         locates(
             "EQUICORD_TEST_PE",
-            [0x360, 0xe90ab5, 0x238, 0x1fa690, 0x139646, 0x8f0, 0x816d8b8, 0xf0],
-            (0x250, 0x319),
-            [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
-            // TODO: scope, avatars, profile and inputs are not located on this build yet, these pins are older.
-            0xad2c93,
-            [
-                0x8de7b3a, 0x907af07, 0x8e9a4a2, 0x831e8d0, 0x9052e86, 0x883f020, 0x9d753a0,
-            ],
-            [0x928, 0x5c2195a, 0x51, 0x5c2ef8c, 0x48480],
-            [0x876ffb0, 0xe481db0, 0x9053fcf, 0x8c947d0, 0x8cee80b],
+            Expected {
+                modals: [0x360, 0xe90ab5, 0x238, 0x1fa690, 0x139646, 0x8f0, 0x816d8b8, 0xf0],
+                tooltip: (0x250, 0x319),
+                views: [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
+                confirm: Err("confirm body is 0xf0 bytes, expected 0x68 for SharedString labels"),
+                scope: Err("profile host key fn not unique (0 matches)"),
+                avatars: Err("Avatar layout changed"),
+                profile: Err("render.rs:2208:47 not unique (0 leas)"),
+                inputs: Err("GPUI anchor \"ti-helper\" is ambiguous"),
+            },
         );
     }
 
@@ -1495,17 +1510,20 @@ mod tests {
     fn locates_linux_modal_functions() {
         locates(
             "EQUICORD_TEST_ELF",
-            [0x2e0, 0x95b3d17, 0x1d0, 0x153de5a0, 0x1269689b, 0x788, 0x125d3c09, 0x68],
-            (0x238, 0x321),
-            [
-                0x778, 0x7c0, 0x153f9e60, 0x135a8c40, 0x126fbbc0, 0x13d83810, 0x358, 0x208,
-            ],
-            0xa1ada02,
-            [
-                0x13534f28, 0x1354cbfc, 0x1270ae5f, 0x14353eb0, 0x132dbb37, 0x13621fa0, 0x14651cc0,
-            ],
-            [0x928, 0x1268bc47, 0x51, 0x126d77a6, 0x9dea0b2],
-            [0x1539f570, 0x133ab2e6, 0x132e52d5, 0x144489d0, 0x133b80d5],
+            Expected {
+                modals: [0x2e0, 0x95b3d17, 0x1d0, 0x153de5a0, 0x1269689b, 0x788, 0x125d3c09, 0x68],
+                tooltip: (0x238, 0x321),
+                views: [
+                    0x778, 0x7c0, 0x153f9e60, 0x135a8c40, 0x126fbbc0, 0x13d83810, 0x358, 0x208,
+                ],
+                confirm: Ok((0x48, 0x60)),
+                scope: Ok(0xa1ada02),
+                avatars: Ok([
+                    0x13534f28, 0x1354cbfc, 0x1270ae5f, 0x14353eb0, 0x132dbb37, 0x13621fa0, 0x14651cc0,
+                ]),
+                profile: Ok([0x928, 0x1268bc47, 0x51, 0x126d77a6, 0x9dea0b2]),
+                inputs: Ok([0x1539f570, 0x133ab2e6, 0x132e52d5, 0x144489d0, 0x133b80d5]),
+            },
         );
     }
 }

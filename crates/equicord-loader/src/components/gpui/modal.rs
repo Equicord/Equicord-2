@@ -591,8 +591,13 @@ fn prepare_scope(image: &Image) -> Result<usize, String> {
     .named("workspace host key fn")
 }
 
+const MAX_INSTRUCTION: usize = 15;
+
 fn host_key_thunk(image: &Image, site: usize, args: [Register; 4]) -> Result<usize, String> {
     let start = image.function_start(site).ok_or("thunk outside a function")?;
+    if site - start > MAX_INSTRUCTION {
+        return Err(format!("{site:#x} is not a read then jump thunk"));
+    }
     let thunk = code(image, start, site + 0x20 - start)?;
     let call = thunk
         .iter()

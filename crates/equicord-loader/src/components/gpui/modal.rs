@@ -706,7 +706,7 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
             size_of::<AvatarBuffer>()
         ));
     }
-    let url = crate::api::users::avatar_url_builder(image)?;
+    let url = avatar_url_builder(image)?;
     let options = callers(image, url).into_iter().any(|site| {
         let Some(start) = image.function_start(site) else {
             return false;
@@ -751,6 +751,14 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         into_any,
         size,
     })
+}
+
+fn avatar_url_builder(image: &Image) -> Result<usize, String> {
+    match image.read(image.base, 2) {
+        #[cfg(windows)]
+        Some(b"MZ") => crate::api::users::avatar_url_builder(image),
+        _ => Err("avatar url builder is only located in the Windows build".to_owned()),
+    }
 }
 
 // The profile card's View Full Profile calls an app API slot through a wrapper that
@@ -1905,9 +1913,7 @@ mod tests {
                     variant: 0x60,
                 }),
                 scope: Ok(0xa1ada02),
-                avatars: Ok([
-                    0x13534f28, 0x1354cbfc, 0x1270ae5f, 0x14353eb0, 0x132dbb37, 0x13621fa0, 0x14651cc0, 0x176,
-                ]),
+                avatars: Err("avatar url builder is only located in the Windows build"),
                 profile: Ok([0x928, 0x1268bc47, 0x51, 0x126d77a6, 0x9dea0b2]),
                 inputs: Ok([0x1539f570, 0x133ab2e6, 0x132e52d5, 0x144489d0, 0x133b80d5]),
             },

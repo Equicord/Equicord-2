@@ -10,10 +10,18 @@ use super::locate::abi;
 use super::{anchor, direct_calls, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
 use crate::utils::image::{choose, Image, Survivors};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EntityLookup {
+    function: usize,
+    entities: usize,
+}
+
+const ENTITY_MAP_MAX: usize = 0x1000;
+
 struct Modals {
     settings: usize,
     read: usize,
-    lookup: usize,
+    lookup: Result<EntityLookup, String>,
     workspace: usize,
     update: usize,
     api: usize,
@@ -76,6 +84,7 @@ struct ModalBuffer([u8; 0x400]);
 type Content = fn(&Gpui, &'static str) -> Div;
 
 static MODALS: OnceLock<Modals> = OnceLock::new();
+static LOOKUP: OnceLock<EntityLookup> = OnceLock::new();
 static CONFIRM: OnceLock<Confirm> = OnceLock::new();
 static VIEWS: OnceLock<Views> = OnceLock::new();
 // Mana Button tooltip text (Option<SharedString>) and position (Option<u8>) offsets.
@@ -135,7 +144,7 @@ static AVATAR_OUTCOMES: AtomicU8 = AtomicU8::new(0);
 // Mana's text input: a FieldState entity that owns the text and a TextInput element
 // built from it on every render. See docs/re/text-input.md.
 struct Inputs {
-    lookup: usize,
+    lookup: EntityLookup,
     field_new: usize,
     field_value: usize,
     value_at: usize,
@@ -487,13 +496,13 @@ unsafe extern "C" fn on_open_view(
 
 unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_void, _app: *mut c_void) -> *mut u8 {
     let views = VIEWS.get().unwrap();
-    if let Some(modals) = MODALS.get() {
+    if let Some(entity) = LOOKUP.get() {
         // SAFETY: the AnyView starts with its entity id, which Entity::read passes to this
         // lookup the same way. Reading the entity in render lets its notify redraw the modal.
         unsafe {
             let [generation, slot] = view.cast::<[u32; 2]>().read_unaligned();
-            let lookup: extern "C" fn(usize, u32, u32) -> *const u8 = transmute(modals.lookup);
-            lookup(_app as usize + 0x28, generation, slot);
+            let lookup: extern "C" fn(usize, u32, u32) -> *const u8 = transmute(entity.function);
+            lookup(_app as usize + entity.entities, generation, slot);
         }
     }
     let (name, content) = SHOWN
@@ -912,7 +921,7 @@ fn prepare_tooltip(image: &Image) -> Result<(usize, usize), String> {
     }
 }
 
-fn prepare_inputs(image: &Image, lookup: usize) -> Result<Inputs, String> {
+fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String> {
     let (_, args32) = abi(image);
     // The platform picker creates its FieldState right before this string, then sets
     // its value and drops its Context's weak handle.
@@ -1205,9 +1214,7 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
             (jump.mnemonic() == Mnemonic::Jmp).then_some((pair[0].1, add(offset)?))
         })
         .ok_or("settings workspace handle missing")?;
-    let lookup = *direct_calls(image, read, 0x20, false)?
-        .first()
-        .ok_or("entity lookup missing")?;
+    let lookup = entity_lookup(image, read, args);
     let updates: Vec<usize> = calls
         .iter()
         .filter(|&&(at, _)| {
@@ -1305,6 +1312,31 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         wrapper,
         body,
     })
+}
+
+fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<EntityLookup, String> {
+    let function = *direct_calls(image, read, 0x20, false)?
+        .first()
+        .ok_or("entity lookup missing")?;
+    let entities = app_entities(&code(image, read, 0x20)?, args)
+        .ok_or_else(|| format!("{read:#x} does not pass an app entity map below 0x{ENTITY_MAP_MAX:x} to the lookup"))?;
+    Ok(EntityLookup { function, entities })
+}
+
+fn app_entities(read: &[Instruction], args: [Register; 4]) -> Option<usize> {
+    let head = &read[..read.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?];
+    let at = head.iter().position(|ins| {
+        ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == args[1] && ins.memory_index() == Register::None
+    })?;
+    let (map, entities) = (head[at].op0_register(), head[at].memory_displacement64() as usize);
+    let passed = map == args[0]
+        || head[at + 1..].iter().any(|ins| {
+            ins.mnemonic() == Mnemonic::Mov
+                && ins.op0_register() == args[0]
+                && ins.op1_kind() == OpKind::Register
+                && ins.op1_register() == map
+        });
+    (passed && entities < ENTITY_MAP_MAX).then_some(entities)
 }
 
 fn confirm_body(image: &Image, modals: &Modals) -> Result<Confirm, String> {
@@ -1464,7 +1496,7 @@ fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
 
 pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), String> {
     let modals = modals(image, settings_section)?;
-    let (api, lookup) = (modals.api, modals.lookup);
+    let api = modals.api;
     match confirm_body(image, &modals) {
         Ok(confirm) => {
             let _ = CONFIRM.set(confirm);
@@ -1495,11 +1527,19 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
         }
         Err(err) => crate::log(&format!("settings: tooltips unavailable: {err}")),
     }
-    match prepare_inputs(image, lookup) {
-        Ok(inputs) => {
-            let _ = INPUTS.set(inputs);
+    match &modals.lookup {
+        Ok(lookup) => {
+            let _ = LOOKUP.set(*lookup);
+            match prepare_inputs(image, *lookup) {
+                Ok(inputs) => {
+                    let _ = INPUTS.set(inputs);
+                }
+                Err(err) => crate::log(&format!("settings: text inputs unavailable: {err}")),
+            }
         }
-        Err(err) => crate::log(&format!("settings: text inputs unavailable: {err}")),
+        Err(err) => crate::log(&format!(
+            "settings: plugin modal redraw and text inputs unavailable: {err}"
+        )),
     }
     match prepare_views(image, api) {
         Ok(views) => {
@@ -1616,10 +1656,10 @@ impl Gpui {
         // after the FieldState is inserted. FieldState::new defers moving the value into
         // its editor, so it still shows. Nothing leases the entity during our render.
         unsafe {
-            let lookup: extern "C" fn(usize, u32, u32) -> *mut u8 = transmute(inputs.lookup);
+            let lookup: extern "C" fn(usize, u32, u32) -> *mut u8 = transmute(inputs.lookup.function);
             let state = |handle: &[u8; 0x20]| {
                 let [generation, slot] = [0, 4].map(|at| u32::from_le_bytes(handle[at..at + 4].try_into().unwrap()));
-                lookup(app + 0x28, generation, slot)
+                lookup(app + inputs.lookup.entities, generation, slot)
             };
             if let Some(field) = fields.get_mut(id) {
                 let state = state(&field.handle);
@@ -1779,7 +1819,7 @@ mod tests {
     use super::*;
 
     struct Expected<'a> {
-        modals: [usize; 9],
+        modals: [usize; 10],
         tooltip: (usize, usize),
         views: [usize; 8],
         confirm: Result<Confirm, &'a str>,
@@ -1799,11 +1839,13 @@ mod tests {
             image.function_start(anchor(&image, b"set-devmode").unwrap()).unwrap(),
         )
         .unwrap();
+        let lookup = m.lookup.clone().unwrap();
         assert_eq!(
             [
                 m.settings,
                 rva(m.read),
-                rva(m.lookup),
+                rva(lookup.function),
+                lookup.entities,
                 m.workspace,
                 rva(m.update),
                 rva(m.api),
@@ -1865,9 +1907,16 @@ mod tests {
             profile.as_ref().map_err(String::as_str),
             expected.profile.as_ref().map_err(|e| *e)
         );
-        let inputs = prepare_inputs(&image, m.lookup).map(|i| {
+        let inputs = prepare_inputs(&image, lookup).map(|i| {
             assert_eq!((i.value_at, i.field_size), (0x78, 0x98));
-            [i.lookup, i.field_new, i.field_value, i.input_new, i.input_child].map(rva)
+            [
+                i.lookup.function,
+                i.field_new,
+                i.field_value,
+                i.input_new,
+                i.input_child,
+            ]
+            .map(rva)
         });
         assert_eq!(
             inputs.as_ref().map_err(String::as_str),
@@ -1876,12 +1925,36 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_entity_map_offset_from_entity_read() {
+        let decode = |bytes: &[u8]| -> Vec<Instruction> {
+            Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE)
+                .into_iter()
+                .collect()
+        };
+        let windows = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+        // ASM: push rsi, push rdi, sub rsp 0x48, lea rax [rdx+0x30], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = decode(&[
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x48, 0x8d, 0x42, 0x30, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89,
+            0xc1, 0xe8, 0, 0, 0, 0,
+        ]);
+        assert_eq!(app_entities(&read, windows), Some(0x30));
+        // ASM: lea rax [rdx+0x1000], mov rcx rax, call.
+        let far = decode(&[
+            0x48, 0x8d, 0x82, 0x00, 0x10, 0x00, 0x00, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ]);
+        assert_eq!(app_entities(&far, windows), None);
+        // ASM: lea rax [rdx+0x30], mov r8 rax, call.
+        let elsewhere = decode(&[0x48, 0x8d, 0x42, 0x30, 0x49, 0x89, 0xc0, 0xe8, 0, 0, 0, 0]);
+        assert_eq!(app_entities(&elsewhere, windows), None);
+    }
+
+    #[test]
     fn locates_modal_functions() {
         locates(
             "EQUICORD_TEST_PE",
             Expected {
                 modals: [
-                    0x360, 0xe90ab5, 0x1fb0d0, 0x238, 0x1fa690, 0x139646, 0x8f0, 0x816d8b8, 0xf0,
+                    0x360, 0xe90ab5, 0x1fb0d0, 0x28, 0x238, 0x1fa690, 0x139646, 0x8f0, 0x816d8b8, 0xf0,
                 ],
                 tooltip: (0x250, 0x319),
                 views: [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
@@ -1902,7 +1975,7 @@ mod tests {
             "EQUICORD_TEST_ELF",
             Expected {
                 modals: [
-                    0x2e0, 0x95b3d17, 0x1539f570, 0x1d0, 0x153de5a0, 0x1269689b, 0x788, 0x125d3c09, 0x68,
+                    0x2e0, 0x95b3d17, 0x1539f570, 0x28, 0x1d0, 0x153de5a0, 0x1269689b, 0x788, 0x125d3c09, 0x68,
                 ],
                 tooltip: (0x238, 0x321),
                 views: [

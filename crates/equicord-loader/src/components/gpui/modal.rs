@@ -1618,9 +1618,7 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
             }
             Err(err) => crate::log(&format!("settings: text inputs unavailable: {err}")),
         },
-        Err(err) => crate::log(&format!(
-            "settings: workspace read skipped, info modals, view modals, native avatars, profile opening, plugin modal redraw and text inputs unavailable: {err}"
-        )),
+        Err(err) => crate::log(&format!("settings: {err}, so {NEEDS_ENTITY_READ} are off")),
     }
     match prepare_views(image, api) {
         Ok(views) => {
@@ -1630,6 +1628,9 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
     }
     MODALS.set(modals).map_err(|_| "modals already prepared".to_owned())
 }
+
+const NEEDS_ENTITY_READ: &str =
+    "the plugin info and settings modals, with the native avatars, profile opening and text inputs inside them";
 
 fn entity_read() -> Option<&'static EntityRead> {
     MODALS.get()?.entity.as_ref().ok()
@@ -1848,6 +1849,7 @@ impl Gpui {
     // Opens Phoenix's modal with content(name) as its body.
     pub fn modal_button(&self, mut parent: Div, id: &'static str, name: &'static str, content: Content) -> Option<Div> {
         VIEWS.get()?;
+        entity_read()?;
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
         let mut button = Button([0; 0x400]);
@@ -1878,6 +1880,7 @@ impl Gpui {
         content: fn(&'static str) -> (&'static str, &'static str),
     ) -> Option<Div> {
         CONFIRM.get()?;
+        entity_read()?;
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
         let mut button = Button([0; 0x400]);

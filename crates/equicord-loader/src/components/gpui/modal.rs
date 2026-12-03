@@ -773,11 +773,13 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
 }
 
 fn avatar_url_builder(image: &Image) -> Result<usize, String> {
-    match image.read(image.base, 2) {
-        #[cfg(windows)]
-        Some(b"MZ") => crate::api::users::avatar_url_builder(image),
-        _ => Err("avatar url builder is only located in the Windows build".to_owned()),
-    }
+    #[cfg(windows)]
+    return crate::api::users::avatar_url_builder(image);
+    #[cfg(not(windows))]
+    return {
+        let _ = image;
+        Err("avatar url builder is only located in the Windows build".to_owned())
+    };
 }
 
 // The profile card's View Full Profile calls an app API slot through a wrapper that
@@ -2141,9 +2143,13 @@ mod tests {
                 views: [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
                 confirm: Ok(Confirm::Records { cancel_drop: 0xf6a7d0 }),
                 scope: Ok(0x9146ec7),
-                avatars: Ok([
-                    0x91ede92, 0x9262575, 0x88029de, 0xaddcd0, 0x8f601e5, 0x96e5b20, 0x6eb160, 0x179,
-                ]),
+                avatars: if cfg!(windows) {
+                    Ok([
+                        0x91ede92, 0x9262575, 0x88029de, 0xaddcd0, 0x8f601e5, 0x96e5b20, 0x6eb160, 0x179,
+                    ])
+                } else {
+                    Err("avatar url builder is only located in the Windows build")
+                },
                 profile: Ok([0xab0, 0x8fd6130, 0x51, 0x902f12e, 0xf68b30]),
                 inputs: Err("GPUI anchor \"ti-helper\" is missing"),
             },
@@ -2167,7 +2173,13 @@ mod tests {
                     variant: 0x60,
                 }),
                 scope: Ok(0xa1ada02),
-                avatars: Err("avatar url builder is only located in the Windows build"),
+                avatars: if cfg!(windows) {
+                    Ok([
+                        0x13534f28, 0x1354cbfc, 0x1270ae5f, 0x14353eb0, 0x132dbb37, 0x13621fa0, 0x14651cc0, 0x176,
+                    ])
+                } else {
+                    Err("avatar url builder is only located in the Windows build")
+                },
                 profile: Ok([0x928, 0x1268bc47, 0x51, 0x126d77a6, 0x9dea0b2]),
                 inputs: Ok([0x1539f570, 0x133ab2e6, 0x132e52d5, 0x144489d0, 0x133b80d5]),
             },

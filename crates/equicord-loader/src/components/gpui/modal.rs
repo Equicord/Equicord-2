@@ -2028,11 +2028,10 @@ mod tests {
                 [a.session, a.url, a.image, a.image_flag, a.new, a.source, a.into_any].map(rva);
             [session, url, from_string, flag, new, source, into_any, a.size]
         });
-        let avatars = avatars.as_ref().map_err(|err| match expected.avatars {
-            Err(start) if err.starts_with(start) && err.contains(" candidates, last: ") => start,
-            _ => err.as_str(),
-        });
-        assert_eq!(avatars, expected.avatars.as_ref().map_err(|e| *e));
+        assert_eq!(
+            avatars.as_ref().map_err(String::as_str),
+            expected.avatars.as_ref().map_err(|e| *e)
+        );
         let profile = prepare_profile(&image, m.api).map(|p| {
             [
                 p.slot,
@@ -2209,6 +2208,15 @@ mod tests {
         // ASM: mov eax [rdi], mov edx [rdi+4], lea rdi [rsi+0x28], mov esi eax, call.
         let read = [
             0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x89, 0xc6, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&read, SYSV), Ok((0x100b, 0x28)));
+    }
+
+    #[test]
+    fn reads_the_sysv_entity_read_through_a_got_slot() {
+        // ASM: mov eax [rdi], mov edx [rdi+4], lea rdi [rsi+0x28], mov esi eax, call [rip+0].
+        let read = [
+            0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x89, 0xc6, 0xff, 0x15, 0, 0, 0, 0,
         ];
         assert_eq!(entities(&read, SYSV), Ok((0x100b, 0x28)));
     }

@@ -78,6 +78,21 @@ mod native {
         pub(crate) error_drop: usize,
         pub(crate) body: usize,
         pub(crate) static_bytes: usize,
+        pub(crate) options: usize,
+    }
+
+    impl Native {
+        pub(crate) fn options_fit(&self) -> Result<(), String> {
+            if self.options == OPTIONS * 8 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "request options are {:#x} bytes, expected {:#x}",
+                    self.options,
+                    OPTIONS * 8
+                ))
+            }
+        }
     }
 
     static NATIVE: OnceLock<Result<Native, String>> = OnceLock::new();
@@ -85,6 +100,7 @@ mod native {
     static SPAWN_TRAMP: AtomicUsize = AtomicUsize::new(0);
     // Pointer to the shared client state Arc, kept alive by one strong count.
     static CORE: AtomicUsize = AtomicUsize::new(0);
+    static REFUSAL_LOGGED: OnceLock<()> = OnceLock::new();
 
     pub fn core() -> usize {
         CORE.load(Ordering::Acquire)
@@ -238,11 +254,12 @@ mod native {
         let poll_sites = image.locations_at_column(b"client.rs", 22);
         let poll_sites: Vec<usize> = poll_sites.into_iter().flat_map(|at| image.lea_refs(at)).collect();
         let mut boxed = Vec::new();
-        for route in image
+        let routes: Vec<usize> = image
             .find(b"/users/@me/saved-messages")
             .into_iter()
             .flat_map(|at| image.lea_refs(at))
-        {
+            .collect();
+        for &route in &routes {
             for send_bytes in callees(image, route) {
                 for boxer in callees(image, send_bytes) {
                     let Some((start, end)) = image.function_bounds(boxer).filter(|&(start, _)| start == boxer) else {
@@ -271,6 +288,35 @@ mod native {
         boxed.dedup();
         let [(send_bytes, vtable)] = boxed[..] else {
             return Err(format!("send_bytes not unique ({} matches)", boxed.len()));
+        };
+        let mut sizes: Vec<usize> = routes
+            .iter()
+            .filter_map(|&route| image.function_bounds(route))
+            .flat_map(|(start, end)| {
+                let code: Vec<_> = Decoder::with_ip(
+                    64,
+                    image.read(start, end - start).unwrap_or_default(),
+                    start as u64,
+                    DecoderOptions::NONE,
+                )
+                .into_iter()
+                .collect();
+                code.windows(4)
+                    .filter(|window| {
+                        window[0].code() == Code::Mov_r32_imm32
+                            && window[0].op0_register() == Register::ECX
+                            && window[1..]
+                                .iter()
+                                .any(|ins| ins.has_rep_prefix() && ins.mnemonic() == Mnemonic::Movsb)
+                    })
+                    .map(|window| window[0].immediate32() as usize)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        let [options] = sizes[..] else {
+            return Err(format!("request options size not unique ({} sizes)", sizes.len()));
         };
 
         // The future's drop frees the boxed send future, then the arguments.
@@ -316,6 +362,7 @@ mod native {
             error_drop,
             body: function(image, "body builder", body)?,
             static_bytes,
+            options,
         })
     }
 
@@ -497,6 +544,12 @@ mod native {
             Ok(native) => native,
             Err(_) => return done(Err("RestAPI is not available on this Discord build".to_owned())),
         };
+        if let Err(err) = native.options_fit() {
+            if REFUSAL_LOGGED.set(()).is_ok() {
+                log(&format!("rest: {err}"));
+            }
+            return done(Err("RestAPI is not available on this Discord build".to_owned()));
+        }
         let core = CORE.load(Ordering::Acquire);
         if core == 0 {
             return done(Err("Discord is not ready yet".to_owned()));
@@ -645,6 +698,10 @@ mod tests {
         assert_eq!(
             found.map(|va| va - image.base),
             [0xad07e30, 0xc2ad620, 0x516663, 0xf67f60, 0xbc57cd9, 0x51cd13, 0x17b6d828]
+        );
+        assert_eq!(
+            native.options_fit(),
+            Err("request options are 0x258 bytes, expected 0x218".to_owned())
         );
     }
 

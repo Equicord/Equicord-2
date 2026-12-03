@@ -430,21 +430,29 @@ pub fn install(image: &Image) -> String {
     POST_NONCE.store(post_nonce, Ordering::Relaxed);
     BODY.store(native.body, Ordering::Relaxed);
     STATIC_BYTES.store(native.static_bytes, Ordering::Relaxed);
-    let hooks = [
+    let mut hooks = vec![
         (create_at, create as *const () as usize, &CREATE),
         (poll_at, poll as *const () as usize, &POLL),
         (flag_at, flag as *const () as usize, &FLAG),
         (post_at, post as *const () as usize, &OUTBOX),
-        (native.send_bytes, eq_send_bytes as *const () as usize, &SEND_BYTES),
     ];
+    let edits = native.options_fit();
+    if edits.is_ok() {
+        hooks.push((native.send_bytes, eq_send_bytes as *const () as usize, &SEND_BYTES));
+    }
     // SAFETY: each target starts a function with the ABI of its detour, and this runs before Phoenix has a thread.
     if let Err((_, err)) = unsafe { Hook::install_all(&hooks) } {
         return format!("messages: {err}");
     }
-    format!(
-        "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x}, {flag_at:#x} and {:#x}",
-        native.send_bytes
-    )
+    match edits {
+        Ok(()) => format!(
+            "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x}, {flag_at:#x} and {:#x}",
+            native.send_bytes
+        ),
+        Err(err) => format!(
+            "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x} and {flag_at:#x}, edits not seen: {err}"
+        ),
+    }
 }
 
 #[cfg(test)]

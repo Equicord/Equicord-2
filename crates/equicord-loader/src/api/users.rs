@@ -65,6 +65,8 @@ fn locate(image: &Image) -> Result<Store, String> {
     }
 }
 
+const MAX_FIELD: usize = 0x10000;
+
 fn store_at(image: &Image, site: usize) -> Result<Store, String> {
     let (start, end) = image.function_bounds(site).ok_or("avatar url builder missing")?;
     let code: Vec<Instruction> = Decoder::with_ip(
@@ -92,13 +94,12 @@ fn store_at(image: &Image, site: usize) -> Result<Store, String> {
     let addresses: Vec<usize> = calls.iter().map(|&at| code[at].ip() as usize).collect();
     let (first, second) = store_calls(&addresses, site).ok_or("store calls missing")?;
     let (read, lookup) = (calls[first], calls[second]);
-    // The read guard is a stack slot: `lea reg, [rbp+d]` then `mov rcx, reg`, and the
-    // release is the later call taking `lea rcx, [rbp+d]`.
-    let guard = code[..read]
+    // ASM: `lea reg, [rbp+d]`, `mov rcx, reg`, read, then `mov store, [reg]`, and the release takes `lea rcx, [rbp+d]`.
+    let (slot, guard) = code[..read]
         .iter()
         .rev()
         .find(|ins| ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == Register::RBP)
-        .map(|ins| ins.memory_displacement64())
+        .map(|ins| (ins.op0_register(), ins.memory_displacement64()))
         .ok_or("store guard missing")?;
     let release = calls
         .iter()
@@ -110,15 +111,34 @@ fn store_at(image: &Image, site: usize) -> Result<Store, String> {
                 && code[at - 1].memory_displacement64() == guard
         })
         .ok_or("store release missing")?;
+    let store = code[read + 1..lookup]
+        .iter()
+        .find(|ins| {
+            ins.code() == Code::Mov_r64_rm64
+                && ins.op1_kind() == OpKind::Memory
+                && ins.memory_index() == Register::None
+                && (ins.memory_base() == slot && ins.memory_displacement64() == 0
+                    || ins.memory_base() == Register::RBP && ins.memory_displacement64() == guard)
+        })
+        .map(|ins| ins.op0_register());
+    let field = |ins: &Instruction| (ins.memory_displacement64() as usize) < MAX_FIELD;
     let users = code[..lookup]
         .iter()
         .rev()
         .find(|ins| ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == Register::RCX)
+        .filter(|ins| Some(ins.memory_base()) == store && ins.memory_index() == Register::None && field(ins))
         .map(|ins| ins.memory_displacement64() as usize)
         .ok_or("users map missing")?;
     let current = code[lookup..]
         .iter()
-        .find(|ins| ins.code() == Code::Cmp_rm32_imm8 && ins.op0_kind() == OpKind::Memory && ins.immediate8() == 2)
+        .find(|ins| {
+            ins.code() == Code::Cmp_rm32_imm8
+                && ins.op0_kind() == OpKind::Memory
+                && ins.immediate8() == 2
+                && Some(ins.memory_base()) == store
+                && ins.memory_index() == Register::None
+                && field(ins)
+        })
         .map(|ins| ins.memory_displacement64() as usize)
         .ok_or("signed in user missing")?;
     Ok(Store {
@@ -209,6 +229,10 @@ mod tests {
                 store.current
             ),
             (0xb1c40, 0xc790610, 0xf05243, 0x43e0, 0x8d68)
+        );
+        assert_eq!(
+            super::store_at(&image, image.base + 0xab0a07).err().as_deref(),
+            Some("users map missing")
         );
     }
 }

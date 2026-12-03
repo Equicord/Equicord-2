@@ -18,6 +18,10 @@ struct Modals {
     api: usize,
     confirm: usize,
     builder: usize,
+    body: usize,
+}
+
+struct Confirm {
     cancel: usize,
     variant: usize,
 }
@@ -41,6 +45,7 @@ struct ModalBuffer([u8; 0x400]);
 type Content = fn(&Gpui, &'static str) -> Div;
 
 static MODALS: OnceLock<Modals> = OnceLock::new();
+static CONFIRM: OnceLock<Confirm> = OnceLock::new();
 static VIEWS: OnceLock<Views> = OnceLock::new();
 // Mana Button tooltip text (Option<SharedString>) and position (Option<u8>) offsets.
 static TOOLTIP: OnceLock<(usize, usize)> = OnceLock::new();
@@ -151,7 +156,9 @@ unsafe extern "C" fn on_workspace(
     _vtable: *const c_void,
     app: *mut c_void,
 ) {
-    let modals = MODALS.get().unwrap();
+    let (Some(modals), Some(layout)) = (MODALS.get(), CONFIRM.get()) else {
+        return;
+    };
     let mut body = [0u8; 0x100];
     let mut close = [0usize; 2];
     // SAFETY: the confirm body builder and the app API slot take these buffers and the leased workspace.
@@ -160,8 +167,8 @@ unsafe extern "C" fn on_workspace(
         let builder: extern "C" fn(*mut u8, *const SharedString, *const SharedString, *const SharedString) =
             transmute(modals.builder);
         builder(body.as_mut_ptr(), &title, &message, &SharedString::new("Close"));
-        body[modals.cancel] = 0xff; // None hides the cancel button.
-        body[modals.variant] = 0;
+        body[layout.cancel] = 0xff; // None hides the cancel button.
+        body[layout.variant] = 0;
         let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(modals.api);
         let table = api(app);
         if table.is_null() {
@@ -978,7 +985,23 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
 
     // Reset Voice and Video Settings builds a confirm body, then hands it to
     // the app API's confirm modal slot from its wrapper.
-    let reset = anchor(image, b"RESET_VOICE_AND_VIDEO_SETTINGS")?;
+    let body_key = b"RESET_VOICE_SETTINGS_BODY";
+    let resets: Vec<usize> = image
+        .find(b"RESET_VOICE_AND_VIDEO_SETTINGS")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .chain(
+            image
+                .find(body_key)
+                .into_iter()
+                .flat_map(|at| image.pointer_refs(at))
+                .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
+                .flat_map(|record| image.lea_refs(record)),
+        )
+        .collect();
+    let [reset] = resets[..] else {
+        return Err(format!("reset voice settings not unique ({} matches)", resets.len()));
+    };
     let (builder, api, confirm, body) = direct_calls(image, reset, 0x100, false)?
         .into_iter()
         .find_map(|opener| {
@@ -1000,16 +1023,47 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
                         && ins.memory_base() == Register::RAX
                 })?
                 .memory_displacement64() as usize;
-            let body = rest.windows(2).find(|pair| {
-                pair[0].mnemonic() == Mnemonic::Push
-                    && pair[1].mnemonic() == Mnemonic::Pop
-                    && pair[1].op0_register() == Register::RCX
-            })?[0]
-                .immediate8to64() as usize;
+            let body = rest
+                .windows(2)
+                .find_map(|pair| match (pair[0].mnemonic(), pair[1].mnemonic()) {
+                    (Mnemonic::Push, Mnemonic::Pop) if pair[1].op0_register() == Register::RCX => {
+                        Some(pair[0].immediate8to64() as usize)
+                    }
+                    (Mnemonic::Mov, _)
+                        if pair[0].op0_register() == Register::ECX && pair[0].op1_kind() == OpKind::Immediate32 =>
+                    {
+                        Some(pair[0].immediate32() as usize)
+                    }
+                    _ => None,
+                })?;
             Some((*builder, api, confirm, body))
         })
         .ok_or("confirm modal API missing")?;
-    let builder_code = code(image, builder, 0x100)?;
+    if body > 0x100 || confirm > 0x4000 {
+        return Err("confirm modal API layout changed".to_owned());
+    }
+    Ok(Modals {
+        settings,
+        read,
+        workspace,
+        update,
+        api,
+        confirm,
+        builder,
+        body,
+    })
+}
+
+fn confirm_body(image: &Image, modals: &Modals) -> Result<Confirm, String> {
+    let labels = 4 * size_of::<SharedString>();
+    if modals.body != labels + 8 {
+        return Err(format!(
+            "confirm body is 0x{:x} bytes, expected 0x{:x} for SharedString labels",
+            modals.body,
+            labels + 8
+        ));
+    }
+    let builder_code = code(image, modals.builder, 0x100)?;
     let at = builder_code
         .iter()
         .position(|ins| {
@@ -1031,25 +1085,21 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         .map(|ins| ins.memory_displacement64() as usize)
         .max()
         .ok_or("confirm body cancel missing")?;
-    if cancel + size_of::<SharedString>() > variant || variant >= body || body > 0x100 || confirm > 0x4000 {
+    if cancel + size_of::<SharedString>() != variant || variant != labels {
         return Err("confirm modal layout changed".to_owned());
     }
-    Ok(Modals {
-        settings,
-        read,
-        workspace,
-        update,
-        api,
-        confirm,
-        builder,
-        cancel,
-        variant,
-    })
+    Ok(Confirm { cancel, variant })
 }
 
 pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), String> {
     let modals = modals(image, settings_section)?;
     let (api, read) = (modals.api, modals.read);
+    match confirm_body(image, &modals) {
+        Ok(confirm) => {
+            let _ = CONFIRM.set(confirm);
+        }
+        Err(err) => crate::log(&format!("settings: info modals unavailable: {err}")),
+    }
     match prepare_scope(image, api) {
         Ok(scope) => {
             let _ = SCOPE.set(scope);
@@ -1321,7 +1371,7 @@ impl Gpui {
         name: &'static str,
         content: fn(&'static str) -> (&'static str, &'static str),
     ) -> Option<Div> {
-        MODALS.get()?;
+        CONFIRM.get()?;
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
         let mut button = Button([0; 0x400]);
@@ -1351,12 +1401,13 @@ mod tests {
 
     fn locates(
         variable: &str,
-        expected_modals: [usize; 9],
+        expected_modals: [usize; 8],
+        tooltip: (usize, usize),
+        views: [usize; 8],
         scope: usize,
         avatars: [usize; 7],
         profile: [usize; 5],
         inputs: [usize; 5],
-        views: [usize; 8],
     ) {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             return;
@@ -1376,11 +1427,27 @@ mod tests {
                 rva(m.api),
                 m.confirm,
                 rva(m.builder),
-                m.cancel,
-                m.variant
+                m.body
             ],
             expected_modals
         );
+        assert_eq!(prepare_tooltip(&image).unwrap(), tooltip);
+        let v = prepare_views(&image, m.api).unwrap();
+        assert_eq!(
+            [
+                v.open,
+                v.close,
+                rva(v.upgrade),
+                rva(v.modal_new),
+                rva(v.modal_child),
+                rva(v.modal_any),
+                v.modal_size,
+                v.on_close
+            ],
+            views
+        );
+        let c = confirm_body(&image, &m).unwrap();
+        assert_eq!((c.cancel, c.variant), (0x48, 0x60));
         assert_eq!(rva(prepare_scope(&image, m.api).unwrap()), scope);
         let a = prepare_avatars(&image).unwrap();
         assert_eq!(
@@ -1399,43 +1466,28 @@ mod tests {
             ],
             profile
         );
-        assert_eq!(prepare_tooltip(&image).unwrap(), (0x238, 0x321));
         let i = prepare_inputs(&image, m.read).unwrap();
         assert_eq!(
             [i.lookup, i.field_new, i.field_value, i.input_new, i.input_child].map(rva),
             inputs
         );
         assert_eq!((i.value_at, i.field_size), (0x78, 0x98));
-        let v = prepare_views(&image, m.api).unwrap();
-        assert_eq!(
-            [
-                v.open,
-                v.close,
-                rva(v.upgrade),
-                rva(v.modal_new),
-                rva(v.modal_child),
-                rva(v.modal_any),
-                v.modal_size,
-                v.on_close
-            ],
-            views
-        );
     }
 
     #[test]
     fn locates_modal_functions() {
         locates(
             "EQUICORD_TEST_PE",
-            [
-                0x2e0, 0x120902, 0x1d0, 0x8784dd0, 0x5c5df1d, 0x788, 0x87a1784, 0x48, 0x60,
-            ],
+            [0x360, 0xe90ab5, 0x238, 0x1fa690, 0x139646, 0x8f0, 0x816d8b8, 0xf0],
+            (0x250, 0x319),
+            [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
+            // TODO: scope, avatars, profile and inputs are not located on this build yet, these pins are older.
             0xad2c93,
             [
                 0x8de7b3a, 0x907af07, 0x8e9a4a2, 0x831e8d0, 0x9052e86, 0x883f020, 0x9d753a0,
             ],
             [0x928, 0x5c2195a, 0x51, 0x5c2ef8c, 0x48480],
             [0x876ffb0, 0xe481db0, 0x9053fcf, 0x8c947d0, 0x8cee80b],
-            [0x778, 0x7c0, 0x8788c10, 0x9883b90, 0x5dc314d, 0x99724a0, 0x358, 0x208],
         );
     }
 
@@ -1443,8 +1495,10 @@ mod tests {
     fn locates_linux_modal_functions() {
         locates(
             "EQUICORD_TEST_ELF",
+            [0x2e0, 0x95b3d17, 0x1d0, 0x153de5a0, 0x1269689b, 0x788, 0x125d3c09, 0x68],
+            (0x238, 0x321),
             [
-                0x2e0, 0x95b3d17, 0x1d0, 0x153de5a0, 0x1269689b, 0x788, 0x125d3c09, 0x48, 0x60,
+                0x778, 0x7c0, 0x153f9e60, 0x135a8c40, 0x126fbbc0, 0x13d83810, 0x358, 0x208,
             ],
             0xa1ada02,
             [
@@ -1452,9 +1506,6 @@ mod tests {
             ],
             [0x928, 0x1268bc47, 0x51, 0x126d77a6, 0x9dea0b2],
             [0x1539f570, 0x133ab2e6, 0x132e52d5, 0x144489d0, 0x133b80d5],
-            [
-                0x778, 0x7c0, 0x153f9e60, 0x135a8c40, 0x126fbbc0, 0x13d83810, 0x358, 0x208,
-            ],
         );
     }
 }

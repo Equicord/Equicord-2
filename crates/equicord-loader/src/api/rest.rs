@@ -319,7 +319,14 @@ mod native {
         })
     }
 
-    extern "C-unwind" fn spawn_detour(core: *const usize, flag: usize, data: usize, vtable: usize, at: usize) -> usize {
+    extern "C-unwind" fn spawn_detour(
+        core: *const usize,
+        flag: usize,
+        data: usize,
+        vtable: usize,
+        fifth: usize,
+        sixth: usize,
+    ) -> usize {
         // SAFETY: spawn reads the Arc pointer from its first argument too.
         let arc = unsafe { *core };
         if CORE.load(Ordering::Relaxed) != arc {
@@ -327,10 +334,11 @@ mod native {
             unsafe { (*(arc as *const AtomicUsize)).fetch_add(1, Ordering::Relaxed) };
             CORE.store(arc, Ordering::Release);
         }
-        // SAFETY: the trampoline is set before the entry is patched.
-        let original: extern "C-unwind" fn(*const usize, usize, usize, usize, usize) -> usize =
+        // SAFETY: the trampoline is set before the entry is patched. Newer spawns take a sixth
+        // stack argument, and where spawn takes five the extra slot is the caller's and goes unread.
+        let original: extern "C-unwind" fn(*const usize, usize, usize, usize, usize, usize) -> usize =
             unsafe { std::mem::transmute(SPAWN_TRAMP.load(Ordering::Acquire)) };
-        original(core, flag, data, vtable, at)
+        original(core, flag, data, vtable, fifth, sixth)
     }
 
     // Only the spawn hook has to be in place before Phoenix starts. The rest is

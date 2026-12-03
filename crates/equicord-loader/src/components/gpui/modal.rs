@@ -953,7 +953,17 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
     let updates: Vec<usize> = calls
         .iter()
         .filter(|&&(at, _)| {
-            section[at.saturating_sub(3)..at].windows(2).any(|pair| {
+            let moves = section[..at]
+                .iter()
+                .rev()
+                .take_while(|ins| {
+                    ins.mnemonic() == Mnemonic::Mov
+                        && ins.op0_kind() == OpKind::Register
+                        && ins.op1_kind() == OpKind::Register
+                        && ins.op0_register() != args[3]
+                })
+                .count();
+            section[..at - moves].windows(2).last().is_some_and(|pair| {
                 pair[0].mnemonic() == Mnemonic::Push
                     && pair[1].mnemonic() == Mnemonic::Pop
                     && pair[1].op0_register() == args[3]

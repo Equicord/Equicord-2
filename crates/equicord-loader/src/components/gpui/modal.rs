@@ -2398,6 +2398,129 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_sub_from_the_map() {
+        // ASM: lea rax [rdx+0x28], sub rax 8, mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x48, 0x8d, 0x42, 0x28, 0x48, 0x83, 0xe8, 0x08, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8,
+            0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+    }
+
+    #[test]
+    fn refuses_an_8_bit_id_load() {
+        // ASM: lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov dl [rcx+4], mov rcx rax, call.
+        let read = [
+            0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x8a, 0x51, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0,
+            0, 0,
+        ];
+        assert_eq!(
+            entities(&read, WINDOWS),
+            Err("a load before the call is not a 32-bit read")
+        );
+    }
+
+    #[test]
+    fn refuses_an_id_load_through_an_index() {
+        // ASM: lea rax [rdx+0x28], mov edx [rcx+rbx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x48, 0x8d, 0x42, 0x28, 0x8b, 0x14, 0x19, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&read, WINDOWS),
+            Err("a load before the call reads from somewhere other than the entity")
+        );
+    }
+
+    #[test]
+    fn refuses_an_id_load_through_a_segment() {
+        // ASM: lea rax [rdx+0x28], mov edx gs:[rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x48, 0x8d, 0x42, 0x28, 0x65, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&read, WINDOWS),
+            Err("a load before the call reads from somewhere other than the entity")
+        );
+    }
+
+    #[test]
+    fn refuses_an_id_load_through_a_32_bit_base() {
+        // ASM: lea rax [rdx+0x28], mov edx [ecx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x48, 0x8d, 0x42, 0x28, 0x67, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&read, WINDOWS),
+            Err("a load before the call reads from somewhere other than the entity")
+        );
+    }
+
+    #[test]
+    fn refuses_a_32_bit_lea() {
+        // ASM: lea eax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+    }
+
+    #[test]
+    fn refuses_a_lea_through_an_index() {
+        // ASM: lea rax [rdx+rbx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x48, 0x8d, 0x44, 0x1a, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&read, WINDOWS),
+            Err("a lea before the call reads from somewhere other than the app or the stack")
+        );
+    }
+
+    #[test]
+    fn refuses_a_lea_through_a_32_bit_base() {
+        // ASM: lea rax [edx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x67, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&read, WINDOWS),
+            Err("a lea before the call reads from somewhere other than the app or the stack")
+        );
+    }
+
+    #[test]
+    fn reads_a_lookup_call_past_0x20_bytes_into_the_function() {
+        let mut memory = vec![0u8; 0x3000];
+        let mut put = |at: usize, bytes: &[u8]| memory[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0x3c, &0x80u32.to_le_bytes());
+        put(0x80, b"PE\0\0");
+        put(0x9c, &0x1000u32.to_le_bytes());
+        put(0xac, &0x1000u32.to_le_bytes());
+        put(0x120, &0x2000u32.to_le_bytes());
+        put(0x124, &12u32.to_le_bytes());
+        put(0x2000, &[0x1000u32, 0x1040, 0x2100].map(u32::to_le_bytes).concat());
+        // ASM: endbr64, push rbp, sub rsp 0x30, lea rbp [rsp+0x30], mov [rsp+8] rbx, lea rax [rdx+0x28],
+        // ASM: mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call +0.
+        put(
+            0x1000,
+            &[
+                0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0x89, 0x5c,
+                0x24, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0,
+                0, 0,
+            ],
+        );
+        let image = Image::loaded(memory.as_ptr() as usize, memory.len());
+        assert_eq!(
+            entity_lookup(&image, image.base + 0x1000, WINDOWS),
+            Ok(EntityLookup {
+                function: image.base + 0x1025,
+                entities: 0x28
+            })
+        );
+    }
+
+    #[test]
     fn locates_modal_functions() {
         locates(
             "EQUICORD_TEST_PE",

@@ -54,6 +54,7 @@ static SCOPE: OnceLock<usize> = OnceLock::new();
 // The profile card's View Full Profile: the app API slot that opens a user's full
 // profile, the builder of its context argument and the context's "not from a popout"
 // flag, and the wrapper Phoenix calls the slot through. See docs/re/user-profile.md.
+#[derive(PartialEq)]
 struct Profile {
     slot: usize,
     context: usize,
@@ -453,22 +454,6 @@ unsafe extern "C" fn on_close_view(
     close(workspace, app);
 }
 
-fn located(image: &Image, file: &[u8], line: u32, col: u32) -> Result<usize, String> {
-    let sites: Vec<usize> = image
-        .location(file, line, col)
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .collect();
-    match sites.as_slice() {
-        [site] => Ok(*site),
-        _ => Err(format!(
-            "{}:{line}:{col} not unique ({} leas)",
-            String::from_utf8_lossy(file),
-            sites.len()
-        )),
-    }
-}
-
 // ASM: the host key thunk is `call reader; mov rcx, rax; add rsp; jmp leaf`, the leaf loads two Workspace fields and jumps to the rax:rdx key helper.
 fn prepare_scope(image: &Image) -> Result<usize, String> {
     let (args, _) = abi(image);
@@ -687,24 +672,85 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
 // The profile card's View Full Profile calls an app API slot through a wrapper that
 // reads it right after the getter.
 fn prepare_profile(image: &Image, api: usize) -> Result<Profile, String> {
-    // The card builds the slot's context argument in the second call after this Location.
-    let calls = direct_calls(image, located(image, b"render.rs", 2208, 47)?, 0x40, false)?;
+    let sites = image.column_refs(b"nav/profile/render.rs", 47);
+    choose(sites, Survivors::One, |site| profile_at(image, api, site)).named("profile card")
+}
+
+fn profile_at(image: &Image, api: usize, site: usize) -> Result<Profile, String> {
+    let calls = direct_calls(image, site, 0x50, false)?;
     let [_, card, ..] = calls.as_slice() else {
         return Err("profile card calls missing".to_owned());
     };
     let [context] = direct_calls(image, *card, 0x80, true)?[..] else {
         return Err("profile context missing".to_owned());
     };
-    // The click handler calls the wrapper right after the context builder.
-    let wrappers: Vec<usize> = callers(image, context)
+    let (args, _) = abi(image);
+    let body = code(image, context, 0x300)?;
+    let store = |ins: &Instruction| {
+        ins.op0_kind() == OpKind::Memory && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
+    };
+    let clears = |ins: &Instruction| {
+        store(ins)
+            && match ins.mnemonic() {
+                Mnemonic::Mov => ins.op1_kind() == OpKind::Immediate8,
+                Mnemonic::And => ins.op1_kind() == OpKind::Immediate8to16 && ins.immediate8to16() == 0,
+                _ => false,
+            }
+    };
+    let flag = body
+        .windows(2)
+        .find(|pair| {
+            pair[0].mnemonic() == Mnemonic::Mov
+                && store(&pair[0])
+                && pair[0].op1_kind() == OpKind::Register
+                && pair[0].memory_size() == MemorySize::UInt8
+                && clears(&pair[1])
+                && pair[1].memory_base() == pair[0].memory_base()
+        })
+        .ok_or("profile context flag missing")?[1]
+        .memory_displacement64() as usize;
+    let tests_context = |wrapper: usize| {
+        code(image, wrapper, 0x40).is_ok_and(|head| {
+            head.iter()
+                .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
+                .any(|ins| {
+                    ins.mnemonic() == Mnemonic::Cmp
+                        && ins.memory_base() == args[1]
+                        && ins.memory_size() == MemorySize::UInt8
+                        && ins.memory_displacement64() as usize == flag + 1
+                })
+        })
+    };
+    let mut wrappers: Vec<usize> = callers(image, context)
         .into_iter()
         .filter_map(|at| direct_calls(image, at, 0x40, true).ok()?.get(1).copied())
-        .filter(|&call| direct_calls(image, call, 0x80, false).is_ok_and(|calls| calls.first() == Some(&api)))
+        .chain(
+            callers(image, api)
+                .into_iter()
+                .filter_map(|at| image.function_start(at))
+                .filter(|&wrapper| tests_context(wrapper)),
+        )
         .collect();
-    let [wrapper] = wrappers[..] else {
-        return Err(format!("profile card wrapper not unique ({} matches)", wrappers.len()));
-    };
-    let instructions = code(image, wrapper, 0x80)?;
+    wrappers.sort_unstable();
+    wrappers.dedup();
+    let (wrapper, slot) = choose(wrappers, Survivors::One, |wrapper| {
+        profile_slot(image, api, wrapper, args)
+    })
+    .named("profile card wrapper")?;
+    if slot > 0x4000 || flag >= 0x58 {
+        return Err("profile layout changed".to_owned());
+    }
+    Ok(Profile {
+        slot,
+        context,
+        flag,
+        wrapper,
+        image: (image.base, image.size),
+    })
+}
+
+fn profile_slot(image: &Image, api: usize, wrapper: usize, args: [Register; 4]) -> Result<(usize, usize), String> {
+    let instructions = code(image, wrapper, 0x100)?;
     let getter = instructions
         .iter()
         .position(|ins| direct_calls(image, ins.ip() as usize, ins.len(), false).is_ok_and(|calls| calls == [api]))
@@ -717,35 +763,32 @@ fn prepare_profile(image: &Image, api: usize) -> Result<Profile, String> {
         })
         .ok_or("profile slot missing")?
         .memory_displacement64() as usize;
-    // The context builder stores its has-context argument into out, then clears the flag.
-    let body = code(image, context, 0x300)?;
-    let store = |ins: &Instruction| {
-        ins.mnemonic() == Mnemonic::Mov
-            && ins.op0_kind() == OpKind::Memory
-            && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
-    };
-    let flag = body
-        .windows(2)
-        .find(|pair| {
-            store(&pair[0])
-                && pair[0].op1_kind() == OpKind::Register
-                && pair[0].memory_size() == MemorySize::UInt8
-                && store(&pair[1])
-                && pair[1].memory_base() == pair[0].memory_base()
-                && pair[1].op1_kind() == OpKind::Immediate8
+    let call = getter
+        + 1
+        + instructions[getter + 1..]
+            .iter()
+            .position(|ins| ins.mnemonic() == Mnemonic::Call)
+            .ok_or("profile slot call missing")?;
+    let (registers, stack) = if args[0] == Register::RDI { (6, 0) } else { (4, 0x20) };
+    let mut slots: Vec<u64> = instructions[getter..call]
+        .iter()
+        .filter(|ins| {
+            ins.op0_kind() == OpKind::Memory
+                && ins.memory_base() == Register::RSP
+                && ins.memory_index() == Register::None
+                && (stack..stack + 0x40).contains(&ins.memory_displacement64())
         })
-        .ok_or("profile context flag missing")?[1]
-        .memory_displacement64() as usize;
-    if slot > 0x4000 || flag >= 0x58 {
-        return Err("profile layout changed".to_owned());
+        .map(|ins| ins.memory_displacement64())
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    if registers + slots.len() != 9 {
+        return Err(format!(
+            "profile slot takes {} arguments, expected 9",
+            registers + slots.len()
+        ));
     }
-    Ok(Profile {
-        slot,
-        context,
-        flag,
-        wrapper,
-        image: (image.base, image.size),
-    })
+    Ok((wrapper, slot))
 }
 
 // Discord sets a tooltip on the devtools "Already subscribed" button with
@@ -1617,7 +1660,7 @@ mod tests {
                 avatars: Ok([
                     0x91ede92, 0x9262575, 0x88029de, 0xaddcd0, 0x8f601e5, 0x96e5b20, 0x6eb160, 0x179,
                 ]),
-                profile: Err("render.rs:2208:47 not unique (0 leas)"),
+                profile: Ok([0xab0, 0x8fd6130, 0x51, 0x902f12e, 0xf68b30]),
                 inputs: Err("GPUI anchor \"ti-helper\" is missing"),
             },
         );

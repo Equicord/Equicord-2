@@ -15,7 +15,7 @@ pub struct Response {
 type Done = Box<dyn FnOnce(Result<Response, String>) + Send>;
 
 #[cfg(windows)]
-pub use native::{core, defaults, install, resolved, take_bytes, Layout};
+pub use native::{core, defaults, install, put_body, resolved, take_bytes, Layout};
 
 // request is {"method", "path", "body"?, "headers"?}.
 pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
@@ -681,8 +681,15 @@ mod native {
         }
     }
 
-    fn put_words(options: &mut Options, at: usize, words: &[u64]) {
+    fn put_words(options: &mut [u64], at: usize, words: &[u64]) {
         options[at / 8..at / 8 + words.len()].copy_from_slice(words);
+    }
+
+    pub fn put_body(options: &mut [u64], layout: &Layout, content_type: &str, body: &[u8], static_bytes: usize) {
+        let text = [0, content_type.as_ptr() as usize, content_type.len()];
+        put_words(options, layout.content_type, &text.map(|word| word as u64));
+        let bytes = [static_bytes, body.as_ptr() as usize, body.len(), 0];
+        put_words(options, layout.body, &bytes.map(|word| word as u64));
     }
 
     pub fn defaults(layout: &Layout) -> Options {
@@ -712,10 +719,7 @@ mod native {
             put_bytes(&mut options, layout.flags, &[1, 0, 0, 0, 1, 1]);
         }
         if let Some((body, static_bytes)) = body {
-            let text = [content_type.len(), content_type.as_ptr() as usize, content_type.len()];
-            put_words(&mut options, layout.content_type, &text.map(|word| word as u64));
-            let bytes = [static_bytes, body.as_ptr() as usize, body.len(), 0];
-            put_words(&mut options, layout.body, &bytes.map(|word| word as u64));
+            put_body(&mut options, layout, content_type, body, static_bytes);
         }
         if !headers.is_empty() {
             let list = [headers.len(), headers.as_ptr() as usize, headers.len()];
@@ -1058,7 +1062,7 @@ mod tests {
         for at in [0xd8, 0x120, 0x138, 0x188] {
             expected[at / 8] = u64::MAX;
         }
-        expected[0x150 / 8..0x168 / 8].copy_from_slice(&[16, text, 16]);
+        expected[0x150 / 8..0x168 / 8].copy_from_slice(&[0, text, 16]);
         expected[0x168 / 8..0x188 / 8].copy_from_slice(&[0x5150, body, 2, 0]);
         expected[0x1a0 / 8..0x1b8 / 8].copy_from_slice(&[1, headers, 1]);
         for at in [0x1c0, 0x1d0, 0x1e0] {
@@ -1078,7 +1082,7 @@ mod tests {
         for at in [0xf8, 0x140, 0x158, 0x1a8] {
             expected[at / 8] = u64::MAX;
         }
-        expected[0x170 / 8..0x188 / 8].copy_from_slice(&[16, text, 16]);
+        expected[0x170 / 8..0x188 / 8].copy_from_slice(&[0, text, 16]);
         expected[0x188 / 8..0x1a8 / 8].copy_from_slice(&[0x5150, body, 2, 0]);
         expected[0x1c0 / 8..0x1d8 / 8].copy_from_slice(&[1, headers, 1]);
         for at in [0x1e0, 0x1f0, 0x200, 0x210] {

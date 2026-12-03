@@ -197,7 +197,7 @@ extern "C" fn edit(
     out: *mut [usize; 2],
 ) -> bool {
     // SAFETY: send_bytes gets a Method, a borrowed route, an optional &Value and
-    // options that live in the caller's future.
+    // options of the checked layout's size that live in the caller's future.
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(layout) = LAYOUT.get() else {
             return false;
@@ -243,15 +243,8 @@ extern "C" fn edit(
                     json["content"] = next.into();
                     // Phoenix's static Bytes vtable needs data that lives forever.
                     let body: &'static [u8] = Vec::leak(json.to_string().into_bytes());
-                    options.add(layout.content_type / 8).cast::<[u64; 7]>().write([
-                        0,
-                        JSON_TYPE.as_ptr() as u64,
-                        JSON_TYPE.len() as u64,
-                        STATIC_BYTES.load(Ordering::Relaxed) as u64,
-                        body.as_ptr() as u64,
-                        body.len() as u64,
-                        0,
-                    ]);
+                    let options = std::slice::from_raw_parts_mut(options, layout.size / 8);
+                    rest::put_body(options, layout, JSON_TYPE, body, STATIC_BYTES.load(Ordering::Relaxed));
                 }
                 false
             }

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use crate::utils::image::Image;
+use crate::utils::image::{choose, Image, Survivors};
 
 pub static BASICS: OnceLock<Basics> = OnceLock::new();
 pub static PREPARED: OnceLock<bool> = OnceLock::new();
@@ -107,6 +107,7 @@ pub enum RasterArg {
     App,
 }
 
+#[derive(PartialEq)]
 pub struct Raster {
     pub construct: usize,
     pub add: usize,
@@ -119,45 +120,42 @@ impl Raster {
         // This use of the balance card's PNG constructs an embedded GPUI Img,
         // sets its width and height, then adds it directly to a Div.
         let (args, args32) = abi(image);
-        let mut matches = Vec::new();
-        for literal in image.find(b"features_ui/orbs/balance_widget_card_asset.png") {
-            for site in image.lea_refs(literal) {
-                let Ok(code) = decode(image, site, 0x20) else {
-                    continue;
-                };
-                let fourth = code
-                    .into_iter()
-                    .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
-                    .filter(|ins| ins.op0_register() == args[3] && ins.op1_kind() == OpKind::Memory)
-                    .find_map(|ins| match ins.mnemonic() {
-                        Mnemonic::Lea if ins.is_ip_rel_memory_operand() => Some(RasterArg::Location),
-                        Mnemonic::Mov if !ins.is_ip_rel_memory_operand() => Some(RasterArg::App),
-                        _ => None,
-                    });
-                let Some(fourth) = fourth else { continue };
-                let calls = direct_calls(image, site, 0x85, false)?;
-                if let [construct, width, height, add] = calls.as_slice() {
-                    if fourth == RasterArg::App && !reads_before_call(image, *construct, args[3])? {
-                        continue;
-                    }
-                    let style_box = load(image, *width, args[1])?;
-                    let secondary = load(image, *height, args[1])?;
-                    let extent = immediate(image, *add, args32[2])?;
-                    if secondary == style_box && style_box + 8 <= extent && extent <= limit {
-                        matches.push(Self {
-                            construct: *construct,
-                            add: *add,
-                            style_box,
-                            fourth,
-                        });
-                    }
-                }
+        let sites = image
+            .find(b"features_ui/orbs/balance_widget_card_asset.png")
+            .into_iter()
+            .flat_map(|literal| image.lea_refs(literal));
+        choose(sites, Survivors::One, |site| {
+            let fourth = decode(image, site, 0x20)?
+                .into_iter()
+                .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
+                .filter(|ins| ins.op0_register() == args[3] && ins.op1_kind() == OpKind::Memory)
+                .find_map(|ins| match ins.mnemonic() {
+                    Mnemonic::Lea if ins.is_ip_rel_memory_operand() => Some(RasterArg::Location),
+                    Mnemonic::Mov if !ins.is_ip_rel_memory_operand() => Some(RasterArg::App),
+                    _ => None,
+                })
+                .ok_or("fourth argument not set")?;
+            let calls = direct_calls(image, site, 0x85, false)?;
+            let [construct, width, height, add] = calls[..] else {
+                return Err(format!("{} calls after the asset, not 4", calls.len()));
+            };
+            if fourth == RasterArg::App && !reads_before_call(image, construct, args[3])? {
+                return Err("constructor ignores the app".to_owned());
             }
-        }
-        match matches.pop() {
-            Some(raster) if matches.is_empty() => Ok(raster),
-            _ => Err("native raster image builders not unique".to_owned()),
-        }
+            let style_box = load(image, width, args[1])?;
+            let secondary = load(image, height, args[1])?;
+            let extent = immediate(image, add, args32[2])?;
+            if secondary != style_box || style_box + 8 > extent || extent > limit {
+                return Err("unsupported image layout".to_owned());
+            }
+            Ok(Self {
+                construct,
+                add,
+                style_box,
+                fourth,
+            })
+        })
+        .named("native raster image builders")
     }
 }
 
@@ -616,37 +614,35 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
     let page_at = page_read(image, render, args[1]).ok_or("settings active page field missing")?;
 
     // The settings view stores a new page byte, then calls the nav bridge.
-    let mut navs = Vec::new();
-    for hit in image.find_code(&(page_at as u32).to_le_bytes()).unwrap_or_default() {
-        for store in [hit.wrapping_sub(2), hit.wrapping_sub(3)] {
-            let Ok(mut code) = decode(image, store, 0x30) else {
-                continue;
-            };
-            let ins = code.decode();
-            if ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_kind() == OpKind::Memory
-                && ins.memory_size() == MemorySize::UInt8
-                && !matches!(ins.memory_base(), Register::RBP | Register::RSP)
-                && ins.memory_displacement64() as usize == page_at
-                && ins.next_ip() as usize == hit + 4
-            {
-                navs.extend(
-                    code.into_iter()
-                        .take(4)
-                        .find(|ins| ins.mnemonic() == Mnemonic::Call)
-                        .and_then(|ins| call_target(image, &ins)),
-                );
-            }
+    let stores = image
+        .find_code(&(page_at as u32).to_le_bytes())
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|hit| [(hit, hit.wrapping_sub(2)), (hit, hit.wrapping_sub(3))]);
+    let nav = choose(stores, Survivors::Agree, |(hit, store)| {
+        let mut code = decode(image, store, 0x30)?;
+        let ins = code.decode();
+        if ins.mnemonic() != Mnemonic::Mov
+            || ins.op0_kind() != OpKind::Memory
+            || ins.memory_size() != MemorySize::UInt8
+            || matches!(ins.memory_base(), Register::RBP | Register::RSP)
+            || ins.memory_displacement64() as usize != page_at
+            || ins.next_ip() as usize != hit + 4
+        {
+            return Err(format!("no page store at {store:#x}"));
         }
-    }
-    navs.sort_unstable();
-    navs.dedup();
-    let [nav] = navs[..] else {
-        return Err(format!("settings nav bridge not unique ({} matches)", navs.len()));
-    };
-    if page_read(image, nav, args[0]) != Some(page_at) {
-        return Err("settings nav bridge reads another page field".to_owned());
-    }
+        let nav = code
+            .into_iter()
+            .take(4)
+            .find(|ins| ins.mnemonic() == Mnemonic::Call)
+            .and_then(|ins| call_target(image, &ins))
+            .ok_or_else(|| format!("no call after the page store at {store:#x}"))?;
+        if page_read(image, nav, args[0]) != Some(page_at) {
+            return Err(format!("{nav:#x} reads another page field"));
+        }
+        Ok(nav)
+    })
+    .named("settings nav bridge")?;
 
     // The row builder indexes the section table right after loading it.
     let mut loops = Vec::new();

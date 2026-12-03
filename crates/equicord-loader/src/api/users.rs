@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use serde_json::{json, Value};
 
-use crate::utils::image::Image;
+use crate::utils::image::{choose, Image, Survivors};
 
 #[derive(PartialEq)]
 struct Store {
@@ -52,17 +52,8 @@ fn store_calls(addresses: &[usize], site: usize) -> Option<(usize, usize)> {
 }
 
 fn locate(image: &Image) -> Result<Store, String> {
-    let sites: Vec<usize> = image
-        .locations_at_column(b"discord-desktop-shared/src/media.rs", 24)
-        .into_iter()
-        .flat_map(|location| image.lea_refs(location))
-        .collect();
-    let mut found: Vec<Store> = sites.iter().filter_map(|&site| store_at(image, site).ok()).collect();
-    match found.pop() {
-        Some(store) if found.iter().all(|other| *other == store) => Ok(store),
-        Some(_) => Err(format!("avatar url builders disagree ({} stores)", found.len() + 1)),
-        None => Err(format!("avatar url builder not found ({} sites)", sites.len())),
-    }
+    let sites = image.column_refs(b"discord-desktop-shared/src/media.rs", 24);
+    choose(sites, Survivors::Agree, |site| store_at(image, site)).named("avatar url builder")
 }
 
 const MAX_FIELD: usize = 0x10000;

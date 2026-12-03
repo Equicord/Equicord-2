@@ -15,7 +15,7 @@ use crate::api::gateway::{self, Verdict};
 use crate::api::rest;
 use crate::log;
 use crate::utils::hook::Hook;
-use crate::utils::image::Image;
+use crate::utils::image::{choose, Image, Survivors};
 
 static POLL: AtomicUsize = AtomicUsize::new(0);
 static CREATE: AtomicUsize = AtomicUsize::new(0);
@@ -309,51 +309,23 @@ fn channel_offset(image: &Image, (start, end): (usize, usize)) -> Result<usize, 
 }
 
 fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
-    let mut polls: Vec<(usize, usize)> = image
-        .locations_at_column(b"messages.rs", 79)
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .filter_map(|lea| image.function_bounds(lea))
-        .collect();
-    polls.sort_unstable();
-    polls.dedup();
-    let found: Vec<(usize, usize, usize)> = polls
-        .into_iter()
-        .filter_map(|bounds| {
-            Some((
-                bounds.0,
-                create_fn(image, bounds).ok()?,
-                channel_offset(image, bounds).ok()?,
-            ))
-        })
-        .collect();
-    let [found] = found[..] else {
-        return Err(format!("messages: send poll not unique ({} matches)", found.len()));
-    };
-    Ok(found)
+    choose(
+        image.functions_at_column(b"messages.rs", 79),
+        Survivors::One,
+        |bounds| Ok((bounds.0, create_fn(image, bounds)?, channel_offset(image, bounds)?)),
+    )
+    .named("messages: send poll")
 }
 
 // The POST poll calls the fault flag lookup as `mov rcx, [fut+client]; mov dl, index`, and the
 // lookup's name table has "send_fail_100" at that index. It later passes the client, channel id
 // and nonce in rcx, rdx and r8, loaded from the future in that order.
 fn outbox(image: &Image) -> Result<(usize, usize, u8, usize, usize), String> {
-    let mut polls: Vec<(usize, usize)> = image
-        .locations_at_column(b"outbox.rs", 40)
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .filter_map(|lea| image.function_bounds(lea))
-        .collect();
-    polls.sort_unstable();
-    polls.dedup();
     let names = image.find(b"send_fail_100");
-    let found: Vec<_> = polls
-        .into_iter()
-        .filter_map(|bounds| post_poll(image, bounds, &names).ok())
-        .collect();
-    let [found] = found[..] else {
-        return Err(format!("messages: outbox poll not unique ({} matches)", found.len()));
-    };
-    Ok(found)
+    choose(image.functions_at_column(b"outbox.rs", 40), Survivors::One, |bounds| {
+        post_poll(image, bounds, &names)
+    })
+    .named("messages: outbox poll")
 }
 
 fn post_poll(
@@ -489,6 +461,27 @@ mod tests {
                 nonce
             )),
             Ok((0xb4d2000, 0xad9d40, 1, 0x50, 0x58))
+        );
+    }
+
+    #[test]
+    fn a_missing_fault_flag_name_is_named_in_the_outbox_error() {
+        let Some((mut memory, image)) = load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let names = image.find(b"send_fail_100");
+        assert!(!names.is_empty());
+        let start = memory.as_ptr() as usize;
+        // SAFETY: the image was loaded into `memory`, which stays alive and is only written here.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(memory.as_mut_ptr().cast::<u8>(), memory.len() * 8) };
+        for at in names {
+            bytes[at - start..at - start + 13].fill(0);
+        }
+        let err = super::outbox(&image).unwrap_err();
+        assert!(err.starts_with("messages: outbox poll not found ("), "{err}");
+        assert!(
+            err.ends_with("last: messages: send_fail_100 lookup not found)"),
+            "{err}"
         );
     }
 }

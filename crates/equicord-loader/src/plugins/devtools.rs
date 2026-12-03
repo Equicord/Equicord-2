@@ -12,7 +12,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 use crate::plugins::{Dev, Plugin};
 use crate::utils::hook::Hook;
-use crate::utils::image::Image;
+use crate::utils::image::{choose, Image, Survivors};
 
 pub static PLUGIN: Plugin = define_plugin! {
     name: "DevTools",
@@ -77,52 +77,39 @@ fn locate(image: &Image) -> Result<(usize, usize, Vec<usize>, Option<usize>), St
     let Some((getter, getter_end)) = image.function_bounds(*lea) else {
         return Err(format!("devtools: no function around {lea:#x}"));
     };
-    let mut functions: Vec<(usize, usize)> = image
-        .locations_at_column(b"ui/devtools.rs", 17)
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .filter_map(|lea| image.function_bounds(lea))
-        .collect();
-    functions.sort_unstable();
-    functions.dedup();
-
     // Render gate: call readiness; test al,al; je; ...; call getter.
-    let gates: Vec<_> = functions
-        .into_iter()
-        .filter_map(|(start, end)| {
-            let calls = image.calls_in(start, end);
-            let mut chain = Vec::new();
-            for &(_, render) in &calls {
-                let Some((from, to)) = image.function_bounds(render).filter(|&(from, _)| from == render) else {
+    let functions = image.functions_at_column(b"ui/devtools.rs", 17);
+    let (je, readiness, calls) = choose(functions, Survivors::One, |(start, end)| {
+        let calls = image.calls_in(start, end);
+        let mut chain = Vec::new();
+        for &(_, render) in &calls {
+            let Some((from, to)) = image.function_bounds(render).filter(|&(from, _)| from == render) else {
+                continue;
+            };
+            for pair in image.calls_in(from, to).windows(2) {
+                if pair[1].1 != getter {
                     continue;
-                };
-                for pair in image.calls_in(from, to).windows(2) {
-                    if pair[1].1 != getter {
-                        continue;
-                    }
-                    let code = image.read(pair[0].0, 0x20).unwrap_or_default();
-                    let mut decoder = Decoder::with_ip(64, code, pair[0].0 as u64, DecoderOptions::NONE);
-                    let [_, test, je] = [decoder.decode(), decoder.decode(), decoder.decode()];
-                    if test.mnemonic() == Mnemonic::Test
-                        && test.op0_register() == Register::AL
-                        && test.op1_register() == Register::AL
-                        && je.mnemonic() == Mnemonic::Je
-                    {
-                        chain.push((je.ip() as usize, pair[0].1));
-                    }
+                }
+                let code = image.read(pair[0].0, 0x20).unwrap_or_default();
+                let mut decoder = Decoder::with_ip(64, code, pair[0].0 as u64, DecoderOptions::NONE);
+                let [_, test, je] = [decoder.decode(), decoder.decode(), decoder.decode()];
+                if test.mnemonic() == Mnemonic::Test
+                    && test.op0_register() == Register::AL
+                    && test.op1_register() == Register::AL
+                    && je.mnemonic() == Mnemonic::Je
+                {
+                    chain.push((je.ip() as usize, pair[0].1));
                 }
             }
-            chain.sort_unstable();
-            chain.dedup();
-            match chain[..] {
-                [(je, readiness)] => Some((je, readiness, calls)),
-                _ => None,
-            }
-        })
-        .collect();
-    let [(je, readiness, ref calls)] = gates[..] else {
-        return Err(format!("devtools: popout fn not unique ({} matches)", gates.len()));
-    };
+        }
+        chain.sort_unstable();
+        chain.dedup();
+        match chain[..] {
+            [(je, readiness)] => Ok((je, readiness, calls)),
+            _ => Err(format!("render gate not unique ({} matches)", chain.len())),
+        }
+    })
+    .named("devtools: popout fn")?;
 
     let mut popout = Vec::new();
     for &(call, _) in calls.iter().filter(|&&(_, target)| target == readiness) {

@@ -99,6 +99,8 @@ struct Field {
 static FIELDS: Mutex<BTreeMap<&'static str, Field>> = Mutex::new(BTreeMap::new());
 #[repr(C, align(16))]
 struct InputBuffer([u8; 0x200]);
+#[repr(C, align(16))]
+struct AvatarBuffer([u8; 0x200]);
 // The app and window while our modal renders, for content that reads Phoenix state.
 static RENDER_APP: AtomicUsize = AtomicUsize::new(0);
 static RENDER_WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -568,6 +570,7 @@ fn host_key_thunk(image: &Image, site: usize, args: [Register; 4]) -> Result<usi
 }
 
 fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
+    let (_, args32) = abi(image);
     // Avatar::new(&str) is called right before this lea, then the image calls.
     let site = anchor(image, b"a11y-preview-status")?;
     let (start, end) = image.function_bounds(site).ok_or("avatar preview function missing")?;
@@ -618,8 +621,46 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         ));
     };
     let into_any = *into_any;
-    if size >= 0x178 {
-        return Err("Avatar layout changed".to_owned());
+    let avatar_len = code(image, *source, 0x100)?
+        .windows(3)
+        .find(|copy| {
+            copy[0].mnemonic() == Mnemonic::Mov
+                && copy[0].op0_register() == args32[2]
+                && copy[0].op1_kind() == OpKind::Immediate32
+                && copy[1..].iter().any(|ins| ins.mnemonic() == Mnemonic::Call)
+        })
+        .map(|copy| copy[0].immediate32() as usize)
+        .ok_or("Avatar size missing from its source setter")?;
+    if size >= avatar_len || avatar_len > size_of::<AvatarBuffer>() {
+        return Err(format!(
+            "Avatar is 0x{avatar_len:x} bytes with its size index at 0x{size:x}, expected at most 0x{:x}",
+            size_of::<AvatarBuffer>()
+        ));
+    }
+    let url = crate::api::users::avatar_url_builder(image)?;
+    let options = callers(image, url).into_iter().any(|site| {
+        let Some(start) = image.function_start(site) else {
+            return false;
+        };
+        code(image, start, site - start).is_ok_and(|before| {
+            let near = &before[before.len().saturating_sub(16)..];
+            near.iter().any(|scale| {
+                scale.mnemonic() == Mnemonic::Mov
+                    && scale.memory_size() == MemorySize::UInt32
+                    && scale.memory_displacement64() == 4
+                    && scale.op1_kind() == OpKind::Immediate32
+                    && scale.immediate32() == 1.0f32.to_bits()
+                    && near.iter().any(|flags| {
+                        flags.op0_kind() == OpKind::Memory
+                            && flags.memory_size() == MemorySize::UInt16
+                            && flags.memory_base() == scale.memory_base()
+                            && flags.memory_displacement64() == 8
+                    })
+            })
+        })
+    });
+    if !options {
+        return Err("avatar url options changed".to_owned());
     }
     let mut sessions: Vec<usize> = image
         .find(b"call for an ended sign-in; using its connection")
@@ -633,9 +674,7 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
     };
     Ok(Avatars {
         session,
-        url: image
-            .function_start(located(image, b"media.rs", 2512, 24)?)
-            .ok_or("avatar_url missing")?,
+        url,
         image: *from_string,
         image_flag: *flag,
         new,
@@ -1242,9 +1281,6 @@ impl Gpui {
             scale: f32,
             flags: u16,
         }
-        #[repr(C, align(16))]
-        struct AvatarBuffer([u8; 0x200]);
-
         let (avatars, &scope) = (AVATARS.get()?, SCOPE.get()?);
         let (app, id) = (RENDER_APP.load(Ordering::Relaxed), WORKSPACE.load(Ordering::Relaxed));
         if app == 0 || id == 0 {
@@ -1483,7 +1519,7 @@ mod tests {
         views: [usize; 8],
         confirm: Result<(usize, usize), &'a str>,
         scope: Result<usize, &'a str>,
-        avatars: Result<[usize; 7], &'a str>,
+        avatars: Result<[usize; 8], &'a str>,
         profile: Result<[usize; 5], &'a str>,
         inputs: Result<[usize; 5], &'a str>,
     }
@@ -1537,8 +1573,9 @@ mod tests {
             expected.scope.as_ref().map_err(|e| *e)
         );
         let avatars = prepare_avatars(&image).map(|a| {
-            assert_eq!(a.size, 0x176);
-            [a.session, a.url, a.image, a.image_flag, a.new, a.source, a.into_any].map(rva)
+            let [session, url, from_string, flag, new, source, into_any] =
+                [a.session, a.url, a.image, a.image_flag, a.new, a.source, a.into_any].map(rva);
+            [session, url, from_string, flag, new, source, into_any, a.size]
         });
         assert_eq!(
             avatars.as_ref().map_err(String::as_str),
@@ -1577,7 +1614,9 @@ mod tests {
                 views: [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
                 confirm: Err("confirm body is 0xf0 bytes, expected 0x68 for SharedString labels"),
                 scope: Ok(0x9146ec7),
-                avatars: Err("Avatar layout changed"),
+                avatars: Ok([
+                    0x91ede92, 0x9262575, 0x88029de, 0xaddcd0, 0x8f601e5, 0x96e5b20, 0x6eb160, 0x179,
+                ]),
                 profile: Err("render.rs:2208:47 not unique (0 leas)"),
                 inputs: Err("GPUI anchor \"ti-helper\" is missing"),
             },
@@ -1597,7 +1636,7 @@ mod tests {
                 confirm: Ok((0x48, 0x60)),
                 scope: Ok(0xa1ada02),
                 avatars: Ok([
-                    0x13534f28, 0x1354cbfc, 0x1270ae5f, 0x14353eb0, 0x132dbb37, 0x13621fa0, 0x14651cc0,
+                    0x13534f28, 0x1354cbfc, 0x1270ae5f, 0x14353eb0, 0x132dbb37, 0x13621fa0, 0x14651cc0, 0x176,
                 ]),
                 profile: Ok([0x928, 0x1268bc47, 0x51, 0x126d77a6, 0x9dea0b2]),
                 inputs: Ok([0x1539f570, 0x133ab2e6, 0x132e52d5, 0x144489d0, 0x133b80d5]),

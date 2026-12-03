@@ -51,9 +51,17 @@ fn store_calls(addresses: &[usize], site: usize) -> Option<(usize, usize)> {
     (read + 1 < addresses.len()).then_some((read, read + 1))
 }
 
-fn locate(image: &Image) -> Result<Store, String> {
+fn locate(image: &Image) -> Result<(usize, Store), String> {
     let sites = image.column_refs(b"discord-desktop-shared/src/media.rs", 24);
-    choose(sites, Survivors::Agree, |site| store_at(image, site)).named("avatar url builder")
+    choose(sites, Survivors::Agree, |site| {
+        let builder = image.function_start(site).ok_or("avatar url builder missing")?;
+        Ok((builder, store_at(image, site)?))
+    })
+    .named("avatar url builder")
+}
+
+pub fn avatar_url_builder(image: &Image) -> Result<usize, String> {
+    locate(image).map(|(builder, _)| builder)
 }
 
 const MAX_FIELD: usize = 0x10000;
@@ -154,7 +162,7 @@ pub fn get(id: u64) -> Option<Value> {
         .get_or_init(|| {
             let store = Image::host()
                 .ok_or("host image not found".to_owned())
-                .and_then(|image| locate(&image));
+                .and_then(|image| locate(&image).map(|(_, store)| store));
             if let Err(err) = &store {
                 crate::log(&format!("users: store unavailable: {err}"));
             }
@@ -209,8 +217,9 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
-        let store = super::locate(&image).unwrap();
+        let (builder, store) = super::locate(&image).unwrap();
         let rva = |address: usize| address - image.base;
+        assert_eq!(rva(builder), 0x9262575);
         assert_eq!(
             (
                 rva(store.read),

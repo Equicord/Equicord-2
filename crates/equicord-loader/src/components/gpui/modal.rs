@@ -1336,8 +1336,9 @@ fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<Enti
     let (_, end) = image
         .function_bounds(read)
         .ok_or_else(|| format!("entity read {read:#x} has no function bounds"))?;
-    let read_code = code(image, read, end - read)?;
-    let (call, entities) = app_entities(&read_code, args).map_err(|err| format!("entity read {read:#x}: {err}"))?;
+    let bytes = image.read(read, end - read).ok_or("modal code outside image")?;
+    let read_code = Decoder::with_ip(64, bytes, read as u64, DecoderOptions::NONE);
+    let (call, entities) = app_entities(read_code, args).map_err(|err| format!("entity read {read:#x}: {err}"))?;
     let function = call.near_branch_target() as usize;
     let code = image.code().ok_or("the image has no code section")?;
     if !(code.base..code.base + code.size).contains(&function) {
@@ -1359,7 +1360,10 @@ enum Held {
     Unknown,
 }
 
-fn app_entities(read: &[Instruction], args: [Register; 4]) -> Result<(&Instruction, usize), &'static str> {
+fn app_entities(
+    read: impl IntoIterator<Item = Instruction>,
+    args: [Register; 4],
+) -> Result<(Instruction, usize), &'static str> {
     let family = |register: Register| match register {
         wide if wide.is_gpr64() => Some(wide as usize - Register::RAX as usize),
         low if low.is_gpr32() => Some(low as usize - Register::EAX as usize),
@@ -1393,9 +1397,18 @@ fn app_entities(read: &[Instruction], args: [Register; 4]) -> Result<(&Instructi
                 }
                 return Ok((ins, entities));
             }
+            (Mnemonic::Endbr64, ..) => continue,
             (Mnemonic::Push, OpKind::Register, _) if to.is_gpr64() => continue,
             (Mnemonic::Sub, OpKind::Register, OpKind::Immediate8to64 | OpKind::Immediate32to64)
                 if to == Register::RSP =>
+            {
+                continue
+            }
+            (Mnemonic::Mov, OpKind::Memory, OpKind::Register)
+                if ins.memory_base() == Register::RSP
+                    && ins.memory_index() == Register::None
+                    && ins.segment_prefix() == Register::None
+                    && ins.op1_register().is_gpr64() =>
             {
                 continue
             }
@@ -1429,21 +1442,26 @@ fn app_entities(read: &[Instruction], args: [Register; 4]) -> Result<(&Instructi
                     _ => return Err("a load before the call reads an entity field other than the id words"),
                 }
             }
-            (Mnemonic::Lea, OpKind::Register, _) if to.is_gpr64() => {
-                if ins.memory_index() != Register::None
-                    || !ins.memory_base().is_gpr64()
-                    || at(&held, ins.memory_base()) != Held::App
-                {
-                    return Err("a lea before the call reads from somewhere other than the app");
+            (Mnemonic::Lea, OpKind::Register, _) if to.is_gpr64() => match (ins.memory_index(), ins.memory_base()) {
+                (Register::None, Register::RSP) => Held::Unknown,
+                (Register::None, base) if base.is_gpr64() && at(&held, base) == Held::App => {
+                    Held::AppPlus(ins.memory_displacement64() as usize)
                 }
-                Held::AppPlus(ins.memory_displacement64() as usize)
-            }
+                _ => return Err("a lea before the call reads from somewhere other than the app or the stack"),
+            },
             _ => {
-                return Err("an instruction other than a push, a stack reservation, a register move, an id load or a lea from the app sits before the call")
+                return Err("an instruction other than a push, a stack reservation or spill, a register move, an id load or a lea from the app or the stack sits before the call")
             }
         };
-        if let Some(index) = family(to) {
-            held[index] = value;
+        match family(to) {
+            Some(index) if Some(index) == family(Register::RSP) => {
+                return Err("the stack pointer is written other than by a push or a stack reservation")
+            }
+            Some(index) if Some(index) == family(args[3]) => {
+                return Err("an argument register past the third is written before the call")
+            }
+            Some(index) => held[index] = value,
+            None => {}
         }
     }
     Err("no call before the function ends")
@@ -2055,13 +2073,11 @@ mod tests {
 
     const WINDOWS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
     const SYSV: [Register; 4] = [Register::RDI, Register::RSI, Register::RDX, Register::RCX];
-    const OTHER: &str = "an instruction other than a push, a stack reservation, a register move, an id load or a lea from the app sits before the call";
+    const OTHER: &str = "an instruction other than a push, a stack reservation or spill, a register move, an id load or a lea from the app or the stack sits before the call";
 
     fn entities(bytes: &[u8], args: [Register; 4]) -> Result<(u64, usize), &'static str> {
-        let read: Vec<Instruction> = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE)
-            .into_iter()
-            .collect();
-        app_entities(&read, args).map(|(call, entities)| (call.ip(), entities))
+        let read = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
+        app_entities(read, args).map(|(call, entities)| (call.ip(), entities))
     }
 
     #[test]
@@ -2214,7 +2230,7 @@ mod tests {
         ];
         assert_eq!(
             entities(&read, WINDOWS),
-            Err("a lea before the call reads from somewhere other than the app")
+            Err("a lea before the call reads from somewhere other than the app or the stack")
         );
     }
 
@@ -2330,6 +2346,55 @@ mod tests {
             0, 0, 0,
         ];
         assert_eq!(entities(&read, WINDOWS), Err(OTHER));
+    }
+
+    #[test]
+    fn refuses_a_move_into_the_stack_pointer() {
+        // ASM: mov rsp rdx, sub rsp 8, mov edx [rcx], mov r8d [rcx+4], lea rcx [rsp+0x30], call.
+        let read = [
+            0x48, 0x89, 0xd4, 0x48, 0x83, 0xec, 0x08, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x8d, 0x4c, 0x24, 0x30,
+            0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&read, WINDOWS),
+            Err("the stack pointer is written other than by a push or a stack reservation")
+        );
+    }
+
+    #[test]
+    fn refuses_a_write_to_the_fourth_windows_argument() {
+        // ASM: lea rax [rdx+0x28], mov r9 rdx, mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x48, 0x8d, 0x42, 0x28, 0x49, 0x89, 0xd1, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0,
+            0, 0,
+        ];
+        assert_eq!(
+            entities(&read, WINDOWS),
+            Err("an argument register past the third is written before the call")
+        );
+    }
+
+    #[test]
+    fn refuses_a_write_to_the_fourth_sysv_argument() {
+        // ASM: lea rax [rsi+0x28], mov rcx rsi, mov esi [rdi], mov edx [rdi+4], mov rdi rax, call.
+        let read = [
+            0x48, 0x8d, 0x46, 0x28, 0x48, 0x89, 0xf1, 0x8b, 0x37, 0x8b, 0x57, 0x04, 0x48, 0x89, 0xc7, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&read, SYSV),
+            Err("an argument register past the third is written before the call")
+        );
+    }
+
+    #[test]
+    fn reads_past_a_frame_setup_and_a_spill() {
+        // ASM: endbr64, push rbp, sub rsp 0x30, lea rbp [rsp+0x30], mov [rsp+8] rbx, lea rax [rdx+0x28],
+        // ASM: mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0x89, 0x5c, 0x24,
+            0x08, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&read, WINDOWS), Ok((0x1020, 0x28)));
     }
 
     #[test]

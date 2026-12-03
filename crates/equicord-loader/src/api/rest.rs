@@ -55,17 +55,13 @@ mod native {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::OnceLock;
 
-    use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, Register};
+    use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
     use serde_json::Value;
 
     use super::{Done, Response};
     use crate::log;
     use crate::utils::hook::Hook;
     use crate::utils::image::Image;
-
-    // Offsets from the shared client state Arc.
-    const CLIENT: usize = 0x690;
-    const NO_TOKEN: usize = 0x100;
 
     const OPTIONS: usize = 0x218 / 8;
     const PENDING: u64 = -2i64 as u64;
@@ -79,6 +75,13 @@ mod native {
         pub(crate) body: usize,
         pub(crate) static_bytes: usize,
         pub(crate) options: usize,
+        pub(crate) token: TokenField,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct TokenField {
+        pub(crate) client: usize,
+        pub(crate) no_token: usize,
     }
 
     impl Native {
@@ -206,6 +209,80 @@ mod native {
             .into_iter()
             .flat_map(|at| image.lea_refs(at))
             .collect()
+    }
+
+    fn decoded(image: &Image, start: usize, end: usize) -> Vec<Instruction> {
+        let code = image.read(start, end - start).unwrap_or_default();
+        Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+            .into_iter()
+            .collect()
+    }
+
+    // ASM: has_token opens with the lock, then `cmp byte ptr [inner+no_token], 0xff` and `setne`.
+    fn no_token_check(image: &Image, target: usize) -> Option<usize> {
+        let (start, end) = image.function_bounds(target).filter(|&(start, _)| start == target)?;
+        decoded(image, start, end.min(start + 0x80))
+            .windows(2)
+            .find(|pair| {
+                pair[0].code() == Code::Cmp_rm8_imm8
+                    && pair[0].op0_kind() == OpKind::Memory
+                    && pair[0].immediate8() == 0xff
+                    && pair[0].memory_index() == Register::None
+                    && !pair[0].is_ip_rel_memory_operand()
+                    && pair[1].mnemonic() == Mnemonic::Setne
+            })
+            .map(|pair| pair[0].memory_displacement64() as usize)
+    }
+
+    // ASM: the fingerprint op asks has_token before it spawns: `lea reg, [core+client]`, `mov rcx, reg`, call.
+    pub(super) fn token_field(image: &Image) -> Result<TokenField, String> {
+        let mut found = Vec::new();
+        for site in image
+            .locations_at_column(b"ops/fingerprint.rs", 14)
+            .into_iter()
+            .flat_map(|at| image.lea_refs(at))
+        {
+            let Some((start, end)) = image.function_bounds(site) else {
+                continue;
+            };
+            let code = decoded(image, start, end);
+            for (at, ins) in code.iter().enumerate() {
+                if ins.code() != Code::Call_rel32_64 {
+                    continue;
+                }
+                let Some(no_token) = no_token_check(image, ins.near_branch_target() as usize) else {
+                    continue;
+                };
+                let window = &code[at.saturating_sub(3)..at];
+                let argument = window
+                    .iter()
+                    .rev()
+                    .find(|ins| {
+                        matches!(ins.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+                            && ins.op0_register() == Register::RCX
+                            && ins.op1_kind() == OpKind::Register
+                    })
+                    .map_or(Register::RCX, |ins| ins.op1_register());
+                let client = window.iter().rev().find(|ins| {
+                    ins.code() == Code::Lea_r64_m
+                        && ins.op0_register() == argument
+                        && !ins.is_ip_rel_memory_operand()
+                        && ins.memory_index() == Register::None
+                });
+                if let Some(client) = client {
+                    found.push(TokenField {
+                        client: client.memory_displacement64() as usize,
+                        no_token,
+                    });
+                }
+            }
+        }
+        found.sort_unstable_by_key(|field| (field.client, field.no_token));
+        found.dedup();
+        match found[..] {
+            [field] => Ok(field),
+            _ => Err(format!("client token field not unique ({} matches)", found.len())),
+        }
     }
 
     // typing.rs:81 passes its Location to spawn, then drops the JoinHandle.
@@ -363,6 +440,7 @@ mod native {
             body: function(image, "body builder", body)?,
             static_bytes,
             options,
+            token: token_field(image)?,
         })
     }
 
@@ -485,8 +563,8 @@ mod native {
             Some(future) => future,
             None => {
                 let core = CORE.load(Ordering::Acquire);
-                let client = core + CLIENT;
-                if *((*(client as *const usize) + NO_TOKEN) as *const u8) == 0xff {
+                let client = core + native.token.client;
+                if *((*(client as *const usize) + native.token.no_token) as *const u8) == 0xff {
                     if let Some(done) = request.done.take() {
                         done(Err("not signed in".to_owned()));
                     }
@@ -702,6 +780,13 @@ mod tests {
         assert_eq!(
             native.options_fit(),
             Err("request options are 0x258 bytes, expected 0x218".to_owned())
+        );
+        assert_eq!(
+            super::native::token_field(&image),
+            Ok(super::native::TokenField {
+                client: 0x6e8,
+                no_token: 0xf0
+            })
         );
     }
 

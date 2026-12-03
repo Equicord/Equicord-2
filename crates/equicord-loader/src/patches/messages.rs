@@ -257,20 +257,6 @@ extern "C" fn edit(
     .unwrap_or(false)
 }
 
-fn poll_fn(image: &Image) -> Result<(usize, usize), String> {
-    let mut found: Vec<(usize, usize)> = image
-        .location(b"messages.rs", 566, 79)
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .filter_map(|lea| image.function_bounds(lea))
-        .collect();
-    found.dedup();
-    let [bounds] = found[..] else {
-        return Err(format!("messages: send poll not unique ({} matches)", found.len()));
-    };
-    Ok(bounds)
-}
-
 fn decode(image: &Image, start: usize, end: usize) -> Decoder<'_> {
     let bytes = image.read(start, end - start).unwrap_or_default();
     Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
@@ -318,9 +304,30 @@ fn channel_offset(image: &Image, (start, end): (usize, usize)) -> Result<usize, 
         .ok_or_else(|| "messages: channel id offset missing".to_owned())
 }
 
+// The send poll is the messages.rs column 79 function whose callees build a CreateMessage.
 fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
-    let bounds = poll_fn(image)?;
-    Ok((bounds.0, create_fn(image, bounds)?, channel_offset(image, bounds)?))
+    let mut polls: Vec<(usize, usize)> = image
+        .locations_at_column(b"messages.rs", 79)
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|lea| image.function_bounds(lea))
+        .collect();
+    polls.sort_unstable();
+    polls.dedup();
+    let found: Vec<(usize, usize, usize)> = polls
+        .into_iter()
+        .filter_map(|bounds| {
+            Some((
+                bounds.0,
+                create_fn(image, bounds).ok()?,
+                channel_offset(image, bounds).ok()?,
+            ))
+        })
+        .collect();
+    let [found] = found[..] else {
+        return Err(format!("messages: send poll not unique ({} matches)", found.len()));
+    };
+    Ok(found)
 }
 
 // The POST poll calls the fault flag lookup as `mov rcx, [fut+client]; mov dl, index`, and the
@@ -439,7 +446,7 @@ mod tests {
         };
         assert_eq!(
             super::locate(&image).map(|(poll, create, channel)| (poll - image.base, create - image.base, channel)),
-            Ok((0x6c9c240, 0x74f89e0, 0x2a0))
+            Ok((0xaef8140, 0xb75fd80, 0x2a0))
         );
     }
 

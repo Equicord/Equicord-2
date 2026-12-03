@@ -1548,7 +1548,7 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
             }
         }
         Err(err) => crate::log(&format!(
-            "settings: plugin modal redraw and text inputs unavailable: {err}"
+            "settings: workspace read skipped, info modals, view modals, native avatars, profile opening, plugin modal redraw and text inputs unavailable: {err}"
         )),
     }
     match prepare_views(image, api) {
@@ -1560,8 +1560,14 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
     MODALS.set(modals).map_err(|_| "modals already prepared".to_owned())
 }
 
+fn workspace_readable(lookup: &Result<EntityLookup, String>) -> bool {
+    lookup.is_ok()
+}
+
 pub fn remember_workspace(view: *const u8, app: *mut c_void) {
-    let Some(modals) = MODALS.get() else { return };
+    let Some(modals) = MODALS.get().filter(|modals| workspace_readable(&modals.lookup)) else {
+        return;
+    };
     // SAFETY: the settings section reads this entity field and its workspace handle the same way.
     unsafe {
         let entity = view.add(modals.settings);
@@ -1944,6 +1950,15 @@ mod tests {
         expected[..8].fill(0);
         expected[0xe8] = 0;
         assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn the_workspace_read_runs_only_after_the_lookup_decoded() {
+        assert!(!workspace_readable(&Err("entity lookup missing".to_owned())));
+        assert!(workspace_readable(&Ok(EntityLookup {
+            function: 0x1000,
+            entities: 0x28,
+        })));
     }
 
     #[test]

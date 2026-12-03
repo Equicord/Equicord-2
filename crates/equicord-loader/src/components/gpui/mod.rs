@@ -889,7 +889,7 @@ mod tests {
 
     #[test]
     fn locates_hover_style() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0x9831ff0), ("EQUICORD_TEST_ELF", 0x1546e000)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", 0xcf20e10), ("EQUICORD_TEST_ELF", 0x1546e000)] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };

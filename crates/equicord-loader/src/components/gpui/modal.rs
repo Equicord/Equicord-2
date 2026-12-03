@@ -1501,7 +1501,7 @@ mod tests {
                 scope: Err("profile host key fn not unique (0 matches)"),
                 avatars: Err("Avatar layout changed"),
                 profile: Err("render.rs:2208:47 not unique (0 leas)"),
-                inputs: Err("GPUI anchor \"ti-helper\" is ambiguous"),
+                inputs: Err("GPUI anchor \"ti-helper\" is missing"),
             },
         );
     }

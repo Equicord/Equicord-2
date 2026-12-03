@@ -384,8 +384,13 @@ pub fn anchor(image: &Image, key: &[u8]) -> Result<usize, String> {
         .flat_map(|addr| image.lea_refs(addr))
         .collect();
     match sites.as_slice() {
+        [] => Err(format!("GPUI anchor {:?} is missing", String::from_utf8_lossy(key))),
         [site] => Ok(*site),
-        _ => Err(format!("GPUI anchor {:?} is ambiguous", String::from_utf8_lossy(key))),
+        sites => Err(format!(
+            "GPUI anchor {:?} is ambiguous ({} leas)",
+            String::from_utf8_lossy(key),
+            sites.len()
+        )),
     }
 }
 

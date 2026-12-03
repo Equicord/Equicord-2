@@ -76,7 +76,7 @@ mod native {
         pub content_type: usize,
         body: usize,
         headers: usize,
-        flags: usize,
+        pub(crate) flags: usize,
     }
 
     pub(crate) const OPTIONS_218: Layout = Layout {
@@ -105,6 +105,41 @@ mod native {
 
     static LAYOUTS: [&Layout; 2] = [&OPTIONS_218, &OPTIONS_258];
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct Shape {
+        pub(crate) size: usize,
+        pub(crate) content_type: Option<usize>,
+        pub(crate) flags: Option<usize>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub enum LayoutError {
+        Size(usize),
+        ContentTypeUnread,
+        FlagsUnread,
+        ContentTypeMoved { layout: usize, code: usize },
+        FlagsMoved { layout: usize, code: usize },
+    }
+
+    impl std::fmt::Display for LayoutError {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            match self {
+                LayoutError::Size(size) => write!(f, "request options are {size:#x} bytes, no layout has that size"),
+                LayoutError::ContentTypeUnread => write!(f, "the body builder's content type check was not found"),
+                LayoutError::FlagsUnread => write!(f, "the request builder's token flag check was not found"),
+                LayoutError::ContentTypeMoved { layout, code } => {
+                    write!(f, "content type is at {code:#x} in Phoenix, the layout has {layout:#x}")
+                }
+                LayoutError::FlagsMoved { layout, code } => {
+                    write!(
+                        f,
+                        "request flags are at {code:#x} in Phoenix, the layout has {layout:#x}"
+                    )
+                }
+            }
+        }
+    }
+
     const _: () = assert!(OPTIONS_218.size <= OPTIONS_WORDS * 8 && OPTIONS_258.size <= OPTIONS_WORDS * 8);
 
     const PENDING: u64 = -2i64 as u64;
@@ -117,7 +152,7 @@ mod native {
         pub(crate) error_drop: usize,
         pub(crate) body: usize,
         pub(crate) static_bytes: usize,
-        pub(crate) options: usize,
+        pub(crate) options: Shape,
         pub(crate) token: TokenField,
         pub(crate) spawn_args: SpawnArgs,
     }
@@ -135,11 +170,31 @@ mod native {
     }
 
     impl Native {
-        pub(crate) fn layout(&self) -> Result<&'static Layout, String> {
-            LAYOUTS
+        pub(crate) fn layout(&self) -> Result<&'static Layout, LayoutError> {
+            let Shape {
+                size,
+                content_type,
+                flags,
+            } = self.options;
+            let layout = LAYOUTS
                 .into_iter()
-                .find(|layout| layout.size == self.options)
-                .ok_or_else(|| format!("request options are {:#x} bytes, no layout has that size", self.options))
+                .find(|layout| layout.size == size)
+                .ok_or(LayoutError::Size(size))?;
+            let content_type = content_type.ok_or(LayoutError::ContentTypeUnread)?;
+            if content_type != layout.content_type {
+                return Err(LayoutError::ContentTypeMoved {
+                    layout: layout.content_type,
+                    code: content_type,
+                });
+            }
+            let flags = flags.ok_or(LayoutError::FlagsUnread)?;
+            if flags != layout.flags {
+                return Err(LayoutError::FlagsMoved {
+                    layout: layout.flags,
+                    code: flags,
+                });
+            }
+            Ok(layout)
         }
     }
 
@@ -383,6 +438,56 @@ mod native {
         }
     }
 
+    fn content_type_offset(image: &Image, body: usize) -> Option<usize> {
+        let (start, end) = image.function_bounds(body).filter(|&(start, _)| start == body)?;
+        decoded(image, start, end.min(start + 0x40))
+            .iter()
+            .find(|ins| {
+                ins.code() == Code::Cmp_rm64_imm8
+                    && ins.immediate8to64() == -1
+                    && ins.memory_base() == Register::R8
+                    && ins.memory_index() == Register::None
+            })
+            .map(|ins| ins.memory_displacement64() as usize)
+    }
+
+    fn flags_offset(image: &Image, body: usize) -> Option<usize> {
+        let mfa: Vec<usize> = image
+            .find(b"x-discord-mfa-authorization")
+            .into_iter()
+            .flat_map(|at| image.lea_refs(at))
+            .filter_map(|site| image.function_start(site))
+            .collect();
+        let mut builders: Vec<usize> = image
+            .call_refs(body)
+            .into_iter()
+            .filter_map(|site| image.function_start(site))
+            .flat_map(|caller| callees(image, caller))
+            .filter(|callee| mfa.contains(callee))
+            .collect();
+        builders.sort_unstable();
+        builders.dedup();
+        let [builder] = builders[..] else {
+            return None;
+        };
+        let (start, end) = image.function_bounds(builder)?;
+        let code = decoded(image, start, end.min(start + 0x80));
+        let options = code.iter().find_map(|ins| {
+            let from_r8 = ins.op0_kind() == OpKind::Register
+                && ins.op1_kind() == OpKind::Register
+                && ins.op1_register() == Register::R8;
+            (matches!(ins.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64) && from_r8).then(|| ins.op0_register())
+        })?;
+        code.iter()
+            .find(|ins| {
+                ins.code() == Code::Cmp_rm8_imm8
+                    && ins.immediate8() == 0
+                    && ins.memory_base() == options
+                    && ins.memory_index() == Register::None
+            })
+            .map(|ins| ins.memory_displacement64() as usize)
+    }
+
     pub(super) fn resolve(image: &Image) -> Result<Native, String> {
         let code = image.code().ok_or("executable code range missing")?;
         let word = |at: usize| {
@@ -513,14 +618,19 @@ mod native {
             .into_iter()
             .flat_map(|at| image.lea_refs(at))
             .collect();
+        let body = function(image, "body builder", body)?;
         Ok(Native {
             send_bytes,
             join_drop: spawn(image)?[1],
             box_drop,
             error_drop,
-            body: function(image, "body builder", body)?,
+            body,
             static_bytes,
-            options,
+            options: Shape {
+                size: options,
+                content_type: content_type_offset(image, body),
+                flags: flags_offset(image, body),
+            },
             token: token_field(image)?,
             spawn_args: spawn_args(image)?,
         })
@@ -903,6 +1013,21 @@ mod tests {
         );
         assert_eq!(native.layout(), Ok(&super::native::OPTIONS_258));
         assert_eq!(
+            native.options,
+            super::native::Shape {
+                size: 0x258,
+                content_type: Some(0x170),
+                flags: Some(0x240)
+            }
+        );
+        assert_eq!(
+            [native.options.content_type, native.options.flags],
+            [
+                Some(super::native::OPTIONS_258.content_type),
+                Some(super::native::OPTIONS_258.flags)
+            ]
+        );
+        assert_eq!(
             super::native::token_field(&image),
             Ok(super::native::TokenField {
                 client: 0x6e8,
@@ -978,24 +1103,142 @@ mod tests {
     }
 
     #[test]
-    fn refuses_an_options_size_without_a_layout() {
-        let native = super::native::Native {
+    fn defaults_match_the_saved_messages_options() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let (start, end) = (image.base + 0xbd2593d, image.base + 0xbd25a09);
+        let code = image.read(start, end - start).unwrap();
+        let widest = |register: Register| match register {
+            Register::AL | Register::EAX => Register::RAX,
+            other => other,
+        };
+        let mut registers: std::collections::HashMap<Register, u128> = std::collections::HashMap::new();
+        let mut pushed = 0u64;
+        let mut written = std::collections::BTreeMap::new();
+        for ins in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
+            match ins.mnemonic() {
+                Mnemonic::Xor | Mnemonic::Xorps => {
+                    registers.insert(widest(ins.op0_register()), 0u128);
+                }
+                Mnemonic::Push => pushed = ins.try_immediate(0).unwrap(),
+                Mnemonic::Pop => {
+                    registers.insert(widest(ins.op0_register()), u128::from(pushed));
+                }
+                _ if ins.op0_kind() == OpKind::Memory && ins.memory_base() == Register::RDX => {
+                    let value = match ins.op1_kind() {
+                        OpKind::Register => registers[&widest(ins.op1_register())],
+                        _ => u128::from(ins.try_immediate(1).unwrap()),
+                    };
+                    let value = match ins.mnemonic() {
+                        Mnemonic::And if value == 0 => 0,
+                        Mnemonic::Or if value == u128::from(u64::MAX) => u128::MAX,
+                        Mnemonic::Mov | Mnemonic::Movups => value,
+                        other => panic!("unexpected store {other:?} at {:#x}", ins.ip()),
+                    };
+                    let at = ins.memory_displacement64() as usize;
+                    for byte in 0..ins.memory_size().size() {
+                        written.insert(at + byte, (value >> (8 * byte)) as u8);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(written.len(), 169);
+        assert_eq!(written.get(&0x250), Some(&2));
+        let defaults = super::native::defaults(&super::native::OPTIONS_258);
+        let defaults: Vec<u8> = defaults.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let differing: Vec<usize> = written
+            .iter()
+            .filter(|&(&at, &byte)| at != 0x250 && defaults[at] != byte)
+            .map(|(&at, _)| at)
+            .collect();
+        assert_eq!(differing, Vec::<usize>::new());
+        let unwritten: Vec<usize> = (0..0x258)
+            .filter(|at| defaults[*at] != 0 && !written.contains_key(at))
+            .collect();
+        assert_eq!(unwritten, Vec::<usize>::new());
+    }
+
+    fn native(options: super::native::Shape) -> super::native::Native {
+        super::native::Native {
             send_bytes: 0,
             join_drop: 0,
             box_drop: 0,
             error_drop: 0,
             body: 0,
             static_bytes: 0,
-            options: 0x238,
+            options,
             token: super::native::TokenField {
                 client: 0x6e8,
                 no_token: 0xf0,
             },
             spawn_args: super::native::SpawnArgs::ZeroThenLocation,
-        };
+        }
+    }
+
+    fn shape(size: usize, content_type: Option<usize>, flags: Option<usize>) -> super::native::Shape {
+        super::native::Shape {
+            size,
+            content_type,
+            flags,
+        }
+    }
+
+    #[test]
+    fn refuses_an_options_size_without_a_layout() {
+        let refused = native(shape(0x238, Some(0x170), Some(0x240))).layout();
+        assert_eq!(refused, Err(super::native::LayoutError::Size(0x238)));
         assert_eq!(
-            native.layout(),
-            Err("request options are 0x238 bytes, no layout has that size".to_owned())
+            refused.unwrap_err().to_string(),
+            "request options are 0x238 bytes, no layout has that size"
+        );
+    }
+
+    #[test]
+    fn refuses_a_moved_flag_block() {
+        assert_eq!(
+            native(shape(0x258, Some(0x170), Some(0x248))).layout(),
+            Err(super::native::LayoutError::FlagsMoved {
+                layout: 0x240,
+                code: 0x248
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_a_moved_content_type() {
+        assert_eq!(
+            native(shape(0x258, Some(0x150), Some(0x240))).layout(),
+            Err(super::native::LayoutError::ContentTypeMoved {
+                layout: 0x170,
+                code: 0x150
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_offsets_it_could_not_read() {
+        assert_eq!(
+            native(shape(0x258, None, Some(0x240))).layout(),
+            Err(super::native::LayoutError::ContentTypeUnread)
+        );
+        assert_eq!(
+            native(shape(0x218, Some(0x150), None)).layout(),
+            Err(super::native::LayoutError::FlagsUnread)
+        );
+    }
+
+    #[test]
+    fn accepts_each_layout_its_code_agrees_with() {
+        assert_eq!(
+            native(shape(0x218, Some(0x150), Some(0x208))).layout(),
+            Ok(&super::native::OPTIONS_218)
+        );
+        assert_eq!(
+            native(shape(0x258, Some(0x170), Some(0x240))).layout(),
+            Ok(&super::native::OPTIONS_258)
         );
     }
 

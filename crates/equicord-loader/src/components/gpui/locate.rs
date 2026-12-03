@@ -115,13 +115,19 @@ impl Raster {
         let mut matches = Vec::new();
         for literal in image.find(b"features_ui/orbs/balance_widget_card_asset.png") {
             for site in image.lea_refs(literal) {
-                let Some(location) = decode(image, site, 0x20).ok().and_then(|code| code.into_iter().nth(1)) else {
+                let Ok(code) = decode(image, site, 0x20) else {
                     continue;
                 };
-                if location.mnemonic() != Mnemonic::Lea
-                    || location.op0_register() != args[3]
-                    || !location.is_ip_rel_memory_operand()
-                {
+                let passes_location = code
+                    .into_iter()
+                    .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
+                    .any(|ins| {
+                        ins.op0_register() == args[3]
+                            && ins.op1_kind() == OpKind::Memory
+                            && (ins.mnemonic() == Mnemonic::Mov
+                                || (ins.mnemonic() == Mnemonic::Lea && ins.is_ip_rel_memory_operand()))
+                    });
+                if !passes_location {
                     continue;
                 }
                 let calls = direct_calls(image, site, 0x85, false)?;

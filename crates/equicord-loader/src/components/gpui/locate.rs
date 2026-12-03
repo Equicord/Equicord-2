@@ -478,29 +478,41 @@ pub(super) fn basics(image: &Image, developer_mode: usize) -> Result<Basics, Str
         }
     }
     let children = children.ok_or("Div child storage field missing")?;
-    let div_child_text = decode(image, *div_child, 0x260)?
+    let mut texts: Vec<usize> = image
+        .call_refs(*push)
         .into_iter()
-        .map(|ins| ins.ip() as usize)
-        .filter(|&function| function != *div_child && image.function_start(function) == Some(function))
-        .find_map(|function| {
-            let calls = direct_calls(image, function, 0xd0, true).ok()?;
-            let [convert, sibling, ..] = calls.as_slice() else {
-                return None;
-            };
-            let compares: Vec<u8> = decode(image, *convert, 0xe0)
-                .ok()?
-                .into_iter()
-                .filter(|ins| {
-                    ins.mnemonic() == Mnemonic::Cmp
-                        && ins.op0_register() == Register::CL
-                        && ins.op1_kind() == OpKind::Immediate8
-                })
-                .map(|ins| ins.immediate8())
-                .collect();
-            let checks = compares.contains(&0xFF) && compares.contains(&0x19);
-            (checks && sibling == push).then_some(function)
-        })
-        .ok_or("Div SharedString child builder missing")?;
+        .filter_map(|site| image.function_start(site))
+        .filter(|function| function != div_child)
+        .collect();
+    texts.sort_unstable();
+    texts.dedup();
+    texts.retain(|&function| {
+        let Ok(calls) = direct_calls(image, function, 0xd0, true) else {
+            return false;
+        };
+        let [convert, sibling, ..] = calls.as_slice() else {
+            return false;
+        };
+        let Ok(convert) = decode(image, *convert, 0xe0) else {
+            return false;
+        };
+        let compares: Vec<u8> = convert
+            .into_iter()
+            .filter(|ins| {
+                ins.mnemonic() == Mnemonic::Cmp
+                    && ins.op0_register() == Register::CL
+                    && ins.op1_kind() == OpKind::Immediate8
+            })
+            .map(|ins| ins.immediate8())
+            .collect();
+        compares.contains(&0xFF) && compares.contains(&0x19) && sibling == push
+    });
+    let [div_child_text] = texts[..] else {
+        return Err(format!(
+            "Div SharedString child builder not unique ({} matches)",
+            texts.len()
+        ));
+    };
 
     Ok(Basics {
         sign_in,

@@ -97,16 +97,14 @@ fn store_at(image: &Image, site: usize) -> Result<Store, String> {
     {
         return Err("location is not passed to the store read".to_owned());
     }
-    let target = |ins: &Instruction| call_target(image, ins).unwrap_or_default();
-    let calls: Vec<usize> = code
+    let calls: Vec<(usize, usize)> = code
         .iter()
         .enumerate()
-        .filter(|(_, ins)| target(ins) != 0)
-        .map(|(at, _)| at)
+        .filter_map(|(at, ins)| Some((at, call_target(image, ins)?)))
         .collect();
-    let addresses: Vec<usize> = calls.iter().map(|&at| code[at].ip() as usize).collect();
+    let addresses: Vec<usize> = calls.iter().map(|&(at, _)| code[at].ip() as usize).collect();
     let (first, second) = store_calls(&addresses, site).ok_or("store calls missing")?;
-    let (read, lookup) = (calls[first], calls[second]);
+    let ((read, read_target), (lookup, lookup_target)) = (calls[first], calls[second]);
     // ASM: `lea reg, [frame+d]`, `mov arg0, reg`, read, then `mov store, [reg]`, and the release takes `lea arg0, [frame+d]`. The frame is rbp on Windows and rsp on Linux.
     let (slot, frame, guard) = code[..read]
         .iter()
@@ -114,15 +112,16 @@ fn store_at(image: &Image, site: usize) -> Result<Store, String> {
         .find(|ins| ins.mnemonic() == Mnemonic::Lea && matches!(ins.memory_base(), Register::RBP | Register::RSP))
         .map(|ins| (ins.op0_register(), ins.memory_base(), ins.memory_displacement64()))
         .ok_or("store guard missing")?;
-    let release = calls
+    let (_, release) = calls
         .iter()
-        .find(|&&at| {
+        .find(|&&(at, _)| {
             at > lookup
                 && code[at - 1].mnemonic() == Mnemonic::Lea
                 && code[at - 1].op0_register() == args[0]
                 && code[at - 1].memory_base() == frame
                 && code[at - 1].memory_displacement64() == guard
         })
+        .copied()
         .ok_or("store release missing")?;
     let store = code[read + 1..lookup]
         .iter()
@@ -155,9 +154,9 @@ fn store_at(image: &Image, site: usize) -> Result<Store, String> {
         .map(|ins| ins.memory_displacement64() as usize)
         .ok_or("signed in user missing")?;
     Ok(Store {
-        read: target(&code[read]),
-        release: target(&code[*release]),
-        lookup: target(&code[lookup]),
+        read: read_target,
+        release,
+        lookup: lookup_target,
         users,
         current,
     })

@@ -1342,7 +1342,17 @@ fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<Enti
     let bytes = image.read(read, end - read).ok_or("modal code outside image")?;
     let read_code = Decoder::with_ip(64, bytes, read as u64, DecoderOptions::NONE);
     let (call, entities) = app_entities(read_code, args).map_err(|err| format!("entity read {read:#x}: {err}"))?;
-    let function = call_target(image, &call).unwrap_or_default();
+    let function = lookup_function(image, read, &call)?;
+    Ok(EntityLookup { function, entities })
+}
+
+fn lookup_function(image: &Image, read: usize, call: &Instruction) -> Result<usize, String> {
+    let function = call_target(image, call).ok_or_else(|| {
+        format!(
+            "entity read {read:#x}: the lookup call at {:#x} goes through an unresolved slot",
+            call.ip()
+        )
+    })?;
     let code = image.code().ok_or("the image has no code section")?;
     if !(code.base..code.base + code.size).contains(&function) {
         return Err(format!(
@@ -1350,7 +1360,7 @@ fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<Enti
             call.ip()
         ));
     }
-    Ok(EntityLookup { function, entities })
+    Ok(function)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2219,6 +2229,26 @@ mod tests {
             0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x89, 0xc6, 0xff, 0x15, 0, 0, 0, 0,
         ];
         assert_eq!(entities(&read, SYSV), Ok((0x100b, 0x28)));
+    }
+
+    #[test]
+    fn names_a_sysv_lookup_through_a_slot_holding_zero() {
+        // ASM: mov eax [rdi], mov edx [rdi+4], lea rdi [rsi+0x28], mov esi eax, call [rip+0x1f].
+        let mut memory = [0u8; 0x40];
+        memory[..0x11].copy_from_slice(&[
+            0x8b, 0x07, 0x8b, 0x57, 0x04, 0x48, 0x8d, 0x7e, 0x28, 0x89, 0xc6, 0xff, 0x15, 0x1f, 0, 0, 0,
+        ]);
+        let image = Image::new(memory.as_ptr() as usize, memory.len());
+        let read = Decoder::with_ip(64, &memory, image.base as u64, DecoderOptions::NONE);
+        let (call, _) = app_entities(read, SYSV).unwrap();
+        assert_eq!(
+            lookup_function(&image, image.base, &call),
+            Err(format!(
+                "entity read {:#x}: the lookup call at {:#x} goes through an unresolved slot",
+                image.base,
+                image.base + 0xb
+            ))
+        );
     }
 
     #[test]

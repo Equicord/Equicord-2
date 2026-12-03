@@ -117,6 +117,7 @@ static CLICK_APP: AtomicUsize = AtomicUsize::new(0);
 
 // Phoenix's text input pastes from a future whose spawner first reads the clipboard
 // through App, then hands the item to a paste fn that starts with ClipboardItem::text.
+// Builds without that log line read it the same way where a paste reports "the clipboard holds no text".
 fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize; 2]), String> {
     let calls = |function: usize| -> Vec<usize> {
         image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {
@@ -142,6 +143,76 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
         }
         None
     };
+    let decode = |function: usize| -> Vec<Instruction> {
+        image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {
+            image.read(start, end - start).map_or_else(Vec::new, |code| {
+                Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+                    .into_iter()
+                    .collect()
+            })
+        })
+    };
+    let glue = |mut ip: usize| -> Option<[usize; 2]> {
+        let mut drop = None;
+        for _ in 0..16 {
+            let ins = Decoder::with_ip(64, image.read(ip, 16)?, ip as u64, DecoderOptions::NONE).decode();
+            match ins.mnemonic() {
+                Mnemonic::Call if drop.is_none() => {
+                    drop = Some(*direct_calls(image, ip, ins.len(), false).ok()?.first()?)
+                }
+                Mnemonic::Jmp if ins.op0_kind() == OpKind::NearBranch64 => {
+                    return Some([drop?, ins.near_branch_target() as usize])
+                }
+                Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Ret | Mnemonic::Ud2 => return None,
+                _ if ins.op0_kind() == OpKind::NearBranch64 => return None,
+                _ => {}
+            }
+            ip = ins.next_ip() as usize;
+        }
+        None
+    };
+    let is_none = |ins: &Instruction, store: bool| {
+        ins.memory_size() == MemorySize::UInt64
+            && matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+            && ins.immediate(1) == u64::MAX
+            && ins.mnemonic() == if store { Mnemonic::Mov } else { Mnemonic::Cmp }
+    };
+    let text_drops = |text: usize| -> Option<[usize; 2]> {
+        let stores: Vec<usize> = decode(text)
+            .iter()
+            .filter(|ins| ins.op0_kind() == OpKind::Memory && is_none(ins, true))
+            .map(|ins| ins.next_ip() as usize)
+            .collect();
+        let [after] = stores[..] else { return None };
+        follow(after, 2)?.try_into().ok()
+    };
+    let from_paste_error = image
+        .find(b"the clipboard holds no text")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .flat_map(|function| {
+            let code: Vec<Instruction> = decode(function)
+                .into_iter()
+                .filter(|ins| ins.mnemonic() != Mnemonic::Nop)
+                .collect();
+            code.windows(3)
+                .filter_map(|window| {
+                    let [read, none, je] = window else { return None };
+                    if read.mnemonic() != Mnemonic::Call || !is_none(none, false) || je.mnemonic() != Mnemonic::Je {
+                        return None;
+                    }
+                    let read = *direct_calls(image, read.ip() as usize, read.len(), false)
+                        .ok()?
+                        .first()?;
+                    let [text, item] = follow(je.next_ip() as usize, 2)?[..] else {
+                        return None;
+                    };
+                    Some((read, text, glue(item)?, text_drops(text)?))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     let mut found: Vec<(usize, usize, [usize; 2], [usize; 2])> = image
         .find(b"failed to read the clipboard for paste: ")
         .into_iter()
@@ -170,6 +241,7 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
                 [both[0], both[1]],
             ))
         })
+        .chain(from_paste_error)
         .collect();
     found.sort_unstable();
     found.dedup();
@@ -904,7 +976,7 @@ mod tests {
         for (variable, expected) in [
             (
                 "EQUICORD_TEST_PE",
-                (0x8784d90, 0x9816210, [0x873c770, 0x5c60aa0], [0x45600, 0x5c60ac0]),
+                (0xa206630, 0xceea010, [0xa241500, 0x8acfee0], [0x14df0, 0x8acfe20]),
             ),
             (
                 "EQUICORD_TEST_ELF",

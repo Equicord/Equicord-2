@@ -18,11 +18,16 @@ struct EntityLookup {
 
 const ENTITY_MAP_MAX: usize = 0x1000;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EntityRead {
+    read: usize,
+    workspace: usize,
+    lookup: EntityLookup,
+}
+
 struct Modals {
     settings: usize,
-    read: usize,
-    lookup: Result<EntityLookup, String>,
-    workspace: usize,
+    entity: Result<EntityRead, String>,
     update: usize,
     api: usize,
     confirm: usize,
@@ -84,7 +89,6 @@ struct ModalBuffer([u8; 0x400]);
 type Content = fn(&Gpui, &'static str) -> Div;
 
 static MODALS: OnceLock<Modals> = OnceLock::new();
-static LOOKUP: OnceLock<EntityLookup> = OnceLock::new();
 static CONFIRM: OnceLock<Confirm> = OnceLock::new();
 static VIEWS: OnceLock<Views> = OnceLock::new();
 // Mana Button tooltip text (Option<SharedString>) and position (Option<u8>) offsets.
@@ -501,7 +505,7 @@ unsafe extern "C" fn on_open_view(
 
 unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_void, _app: *mut c_void) -> *mut u8 {
     let views = VIEWS.get().unwrap();
-    if let Some(entity) = LOOKUP.get() {
+    if let Some(entity) = entity_read().map(|entity| entity.lookup) {
         // SAFETY: the AnyView starts with its entity id, which Entity::read passes to this
         // lookup the same way. Reading the entity in render lets its notify redraw the modal.
         unsafe {
@@ -1226,7 +1230,11 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
             (jump.mnemonic() == Mnemonic::Jmp).then_some((pair[0].1, add(offset)?))
         })
         .ok_or("settings workspace handle missing")?;
-    let lookup = entity_lookup(image, read, args);
+    let entity = entity_lookup(image, read, args).map(|lookup| EntityRead {
+        read,
+        workspace,
+        lookup,
+    });
     let updates: Vec<usize> = calls
         .iter()
         .filter(|&&(at, _)| {
@@ -1314,9 +1322,7 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
     }
     Ok(Modals {
         settings,
-        read,
-        lookup,
-        workspace,
+        entity,
         update,
         api,
         confirm,
@@ -1605,16 +1611,13 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
         }
         Err(err) => crate::log(&format!("settings: tooltips unavailable: {err}")),
     }
-    match &modals.lookup {
-        Ok(lookup) => {
-            let _ = LOOKUP.set(*lookup);
-            match prepare_inputs(image, *lookup) {
-                Ok(inputs) => {
-                    let _ = INPUTS.set(inputs);
-                }
-                Err(err) => crate::log(&format!("settings: text inputs unavailable: {err}")),
+    match &modals.entity {
+        Ok(entity) => match prepare_inputs(image, entity.lookup) {
+            Ok(inputs) => {
+                let _ = INPUTS.set(inputs);
             }
-        }
+            Err(err) => crate::log(&format!("settings: text inputs unavailable: {err}")),
+        },
         Err(err) => crate::log(&format!(
             "settings: workspace read skipped, info modals, view modals, native avatars, profile opening, plugin modal redraw and text inputs unavailable: {err}"
         )),
@@ -1628,22 +1631,22 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
     MODALS.set(modals).map_err(|_| "modals already prepared".to_owned())
 }
 
-fn workspace_readable(lookup: &Result<EntityLookup, String>) -> bool {
-    lookup.is_ok()
+fn entity_read() -> Option<&'static EntityRead> {
+    MODALS.get()?.entity.as_ref().ok()
 }
 
 pub fn remember_workspace(view: *const u8, app: *mut c_void) {
-    let Some(modals) = MODALS.get().filter(|modals| workspace_readable(&modals.lookup)) else {
+    let Some((settings, Ok(entity_read))) = MODALS.get().map(|modals| (modals.settings, &modals.entity)) else {
         return;
     };
     // SAFETY: the settings section reads this entity field and its workspace handle the same way.
     unsafe {
-        let entity = view.add(modals.settings);
+        let entity = view.add(settings);
         if entity.cast::<u32>().read_unaligned() == 0 {
             return;
         }
-        let read: extern "C" fn(*const u8, *mut c_void) -> *const u8 = transmute(modals.read);
-        let handle = read(entity, app).add(modals.workspace);
+        let read: extern "C" fn(*const u8, *mut c_void) -> *const u8 = transmute(entity_read.read);
+        let handle = read(entity, app).add(entity_read.workspace);
         WORKSPACE.store(handle.cast::<u64>().read_unaligned(), Ordering::Relaxed);
         *WEAK.lock().unwrap_or_else(|err| err.into_inner()) = handle.cast::<[u8; 0x20]>().read_unaligned();
     }
@@ -1923,14 +1926,14 @@ mod tests {
             image.function_start(anchor(&image, b"set-devmode").unwrap()).unwrap(),
         )
         .unwrap();
-        let lookup = m.lookup.clone().unwrap();
+        let entity = m.entity.clone().unwrap();
         assert_eq!(
             [
                 m.settings,
-                rva(m.read),
-                rva(lookup.function),
-                lookup.entities,
-                m.workspace,
+                rva(entity.read),
+                rva(entity.lookup.function),
+                entity.lookup.entities,
+                entity.workspace,
                 rva(m.update),
                 rva(m.api),
                 m.confirm,
@@ -1991,7 +1994,7 @@ mod tests {
             profile.as_ref().map_err(String::as_str),
             expected.profile.as_ref().map_err(|e| *e)
         );
-        let inputs = prepare_inputs(&image, lookup).map(|i| {
+        let inputs = prepare_inputs(&image, entity.lookup).map(|i| {
             assert_eq!((i.value_at, i.field_size), (0x78, 0x98));
             [
                 i.lookup.function,
@@ -2018,15 +2021,6 @@ mod tests {
         expected[..8].fill(0);
         expected[0xe8] = 0;
         assert_eq!(body, expected);
-    }
-
-    #[test]
-    fn the_workspace_read_runs_only_after_the_lookup_decoded() {
-        assert!(!workspace_readable(&Err("entity lookup missing".to_owned())));
-        assert!(workspace_readable(&Ok(EntityLookup {
-            function: 0x1000,
-            entities: 0x28,
-        })));
     }
 
     #[test]

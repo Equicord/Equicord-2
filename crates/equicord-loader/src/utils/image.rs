@@ -787,11 +787,16 @@ impl Image {
                 .is_some_and(|(start, end)| (self.base + start..self.base + end).contains(&at))
             && self.read(at + 20, 4) == Some(&col.to_le_bytes()[..])
             && int(at).zip(int(at + 8)).is_some_and(|(ptr, len)| {
-                len >= file.len()
-                    && ptr
-                        .checked_add(len)
-                        .and_then(|end| self.read(end - file.len(), file.len()))
-                        == Some(file)
+                let separator = |byte: u8| byte == b'/' || byte == b'\\';
+                let Some(path) = self.read(ptr, len).filter(|path| path.len() >= file.len()) else {
+                    return false;
+                };
+                let (before, name) = path.split_at(path.len() - file.len());
+                before.last().is_none_or(|&byte| separator(byte))
+                    && name
+                        .iter()
+                        .zip(file)
+                        .all(|(&have, &want)| have == want || separator(have) && separator(want))
             })
     }
 
@@ -1040,10 +1045,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(at_column(b"ops\\messages.rs", 79), [0x170f3ce0]);
-        assert_eq!(
-            at_column(b"messages.rs", 79),
-            [0x1703be98, 0x1709dfc8, 0x170f3ce0, 0x17c85a10]
-        );
+        assert_eq!(at_column(b"messages.rs", 79), [0x170f3ce0]);
+        assert_eq!(at_column(b"ops/messages.rs", 79), [0x170f3ce0]);
         assert!(at_column(b"ops\\messages.rs", 78).is_empty());
         assert_eq!(image.location(b"messages.rs", 574, 79), [image.base + 0x170f3ce0]);
     }

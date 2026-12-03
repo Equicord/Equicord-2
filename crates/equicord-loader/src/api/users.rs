@@ -53,7 +53,7 @@ fn store_calls(addresses: &[usize], site: usize) -> Option<(usize, usize)> {
 
 fn locate(image: &Image) -> Result<Store, String> {
     let sites: Vec<usize> = image
-        .locations_at_column(b"media.rs", 24)
+        .locations_at_column(b"discord-desktop-shared/src/media.rs", 24)
         .into_iter()
         .flat_map(|location| image.lea_refs(location))
         .collect();

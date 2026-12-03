@@ -78,7 +78,7 @@ fn locate(image: &Image) -> Result<(usize, usize, Vec<usize>, Option<usize>), St
         return Err(format!("devtools: no function around {lea:#x}"));
     };
     let mut functions: Vec<(usize, usize)> = image
-        .locations_at_column(b"devtools.rs", 17)
+        .locations_at_column(b"ui/devtools.rs", 17)
         .into_iter()
         .flat_map(|at| image.lea_refs(at))
         .filter_map(|lea| image.function_bounds(lea))

@@ -251,7 +251,7 @@ mod native {
             return Err(format!("static Bytes vtable not unique ({} matches)", vtables.len()));
         };
 
-        let poll_sites = image.locations_at_column(b"client.rs", 22);
+        let poll_sites = image.locations_at_column(b"http/src/client.rs", 22);
         let poll_sites: Vec<usize> = poll_sites.into_iter().flat_map(|at| image.lea_refs(at)).collect();
         let mut boxed = Vec::new();
         let routes: Vec<usize> = image

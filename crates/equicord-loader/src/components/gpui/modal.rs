@@ -13,6 +13,7 @@ use crate::utils::image::{choose, Image, Survivors};
 struct Modals {
     settings: usize,
     read: usize,
+    lookup: usize,
     workspace: usize,
     update: usize,
     api: usize,
@@ -484,8 +485,17 @@ unsafe extern "C" fn on_open_view(
     }
 }
 
-unsafe extern "C" fn render_view(sret: *mut u8, _view: *const u8, window: *mut c_void, _app: *mut c_void) -> *mut u8 {
+unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_void, _app: *mut c_void) -> *mut u8 {
     let views = VIEWS.get().unwrap();
+    if let Some(modals) = MODALS.get() {
+        // SAFETY: the AnyView starts with its entity id, which Entity::read passes to this
+        // lookup the same way. Reading the entity in render lets its notify redraw the modal.
+        unsafe {
+            let [generation, slot] = view.cast::<[u32; 2]>().read_unaligned();
+            let lookup: extern "C" fn(usize, u32, u32) -> *const u8 = transmute(modals.lookup);
+            lookup(_app as usize + 0x28, generation, slot);
+        }
+    }
     let (name, content) = SHOWN
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -894,12 +904,8 @@ fn prepare_tooltip(image: &Image) -> Result<(usize, usize), String> {
     }
 }
 
-fn prepare_inputs(image: &Image, read: usize) -> Result<Inputs, String> {
+fn prepare_inputs(image: &Image, lookup: usize) -> Result<Inputs, String> {
     let (_, args32) = abi(image);
-    // Entity::read looks the entity up before it checks the type.
-    let lookup = *direct_calls(image, read, 0x20, false)?
-        .first()
-        .ok_or("entity lookup missing")?;
     // The platform picker creates its FieldState right before this string, then sets
     // its value and drops its Context's weak handle.
     let picker = anchor(image, b"8080")?;
@@ -1191,6 +1197,9 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
             (jump.mnemonic() == Mnemonic::Jmp).then_some((pair[0].1, add(offset)?))
         })
         .ok_or("settings workspace handle missing")?;
+    let lookup = *direct_calls(image, read, 0x20, false)?
+        .first()
+        .ok_or("entity lookup missing")?;
     let updates: Vec<usize> = calls
         .iter()
         .filter(|&&(at, _)| {
@@ -1279,6 +1288,7 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
     Ok(Modals {
         settings,
         read,
+        lookup,
         workspace,
         update,
         api,
@@ -1446,7 +1456,7 @@ fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
 
 pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), String> {
     let modals = modals(image, settings_section)?;
-    let (api, read) = (modals.api, modals.read);
+    let (api, lookup) = (modals.api, modals.lookup);
     match confirm_body(image, &modals) {
         Ok(confirm) => {
             let _ = CONFIRM.set(confirm);
@@ -1477,7 +1487,7 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
         }
         Err(err) => crate::log(&format!("settings: tooltips unavailable: {err}")),
     }
-    match prepare_inputs(image, read) {
+    match prepare_inputs(image, lookup) {
         Ok(inputs) => {
             let _ = INPUTS.set(inputs);
         }
@@ -1761,7 +1771,7 @@ mod tests {
     use super::*;
 
     struct Expected<'a> {
-        modals: [usize; 8],
+        modals: [usize; 9],
         tooltip: (usize, usize),
         views: [usize; 8],
         confirm: Result<Confirm, &'a str>,
@@ -1785,6 +1795,7 @@ mod tests {
             [
                 m.settings,
                 rva(m.read),
+                rva(m.lookup),
                 m.workspace,
                 rva(m.update),
                 rva(m.api),
@@ -1846,7 +1857,7 @@ mod tests {
             profile.as_ref().map_err(String::as_str),
             expected.profile.as_ref().map_err(|e| *e)
         );
-        let inputs = prepare_inputs(&image, m.read).map(|i| {
+        let inputs = prepare_inputs(&image, m.lookup).map(|i| {
             assert_eq!((i.value_at, i.field_size), (0x78, 0x98));
             [i.lookup, i.field_new, i.field_value, i.input_new, i.input_child].map(rva)
         });
@@ -1861,7 +1872,9 @@ mod tests {
         locates(
             "EQUICORD_TEST_PE",
             Expected {
-                modals: [0x360, 0xe90ab5, 0x238, 0x1fa690, 0x139646, 0x8f0, 0x816d8b8, 0xf0],
+                modals: [
+                    0x360, 0xe90ab5, 0x1fb0d0, 0x238, 0x1fa690, 0x139646, 0x8f0, 0x816d8b8, 0xf0,
+                ],
                 tooltip: (0x250, 0x319),
                 views: [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
                 confirm: Ok(Confirm::Records { cancel_drop: 0xf6a7d0 }),
@@ -1880,7 +1893,9 @@ mod tests {
         locates(
             "EQUICORD_TEST_ELF",
             Expected {
-                modals: [0x2e0, 0x95b3d17, 0x1d0, 0x153de5a0, 0x1269689b, 0x788, 0x125d3c09, 0x68],
+                modals: [
+                    0x2e0, 0x95b3d17, 0x1539f570, 0x1d0, 0x153de5a0, 0x1269689b, 0x788, 0x125d3c09, 0x68,
+                ],
                 tooltip: (0x238, 0x321),
                 views: [
                     0x778, 0x7c0, 0x153f9e60, 0x135a8c40, 0x126fbbc0, 0x13d83810, 0x358, 0x208,

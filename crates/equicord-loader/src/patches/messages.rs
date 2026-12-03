@@ -244,7 +244,13 @@ extern "C" fn edit(
                     // Phoenix's static Bytes vtable needs data that lives forever.
                     let body: &'static [u8] = Vec::leak(json.to_string().into_bytes());
                     let options = std::slice::from_raw_parts_mut(options, layout.size / 8);
-                    rest::put_body(options, layout, JSON_TYPE, body, STATIC_BYTES.load(Ordering::Relaxed));
+                    rest::put_body(
+                        options,
+                        layout,
+                        JSON_TYPE,
+                        body,
+                        rest::StaticBytesVtable(STATIC_BYTES.load(Ordering::Relaxed)),
+                    );
                 }
                 false
             }
@@ -398,7 +404,7 @@ pub fn install(image: &Image) -> String {
     POST_CHANNEL.store(post_channel, Ordering::Relaxed);
     POST_NONCE.store(post_nonce, Ordering::Relaxed);
     BODY.store(native.body, Ordering::Relaxed);
-    STATIC_BYTES.store(native.static_bytes, Ordering::Relaxed);
+    STATIC_BYTES.store(native.static_bytes.0, Ordering::Relaxed);
     let mut hooks = vec![
         (create_at, create as *const () as usize, &CREATE),
         (poll_at, poll as *const () as usize, &POLL),

@@ -15,7 +15,7 @@ pub struct Response {
 type Done = Box<dyn FnOnce(Result<Response, String>) + Send>;
 
 #[cfg(windows)]
-pub use native::{core, defaults, install, put_body, resolved, take_bytes, Layout};
+pub use native::{core, defaults, install, put_body, resolved, take_bytes, Layout, StaticBytesVtable};
 
 // request is {"method", "path", "body"?, "headers"?}.
 pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
@@ -145,13 +145,16 @@ mod native {
     const PENDING: u64 = -2i64 as u64;
     const OK: u64 = -1i64 as u64;
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct StaticBytesVtable(pub usize);
+
     pub(crate) struct Native {
         pub(crate) send_bytes: usize,
         pub(crate) join_drop: usize,
         pub(crate) box_drop: usize,
         pub(crate) error_drop: usize,
         pub(crate) body: usize,
-        pub(crate) static_bytes: usize,
+        pub(crate) static_bytes: StaticBytesVtable,
         pub(crate) options: Shape,
         pub(crate) token: TokenField,
         pub(crate) spawn_args: SpawnArgs,
@@ -625,7 +628,7 @@ mod native {
             box_drop,
             error_drop,
             body,
-            static_bytes,
+            static_bytes: StaticBytesVtable(static_bytes),
             options: Shape {
                 size: options,
                 content_type: content_type_offset(image, body),
@@ -685,10 +688,16 @@ mod native {
         options[at / 8..at / 8 + words.len()].copy_from_slice(words);
     }
 
-    pub fn put_body(options: &mut [u64], layout: &Layout, content_type: &str, body: &[u8], static_bytes: usize) {
+    pub fn put_body(
+        options: &mut [u64],
+        layout: &Layout,
+        content_type: &'static str,
+        body: &'static [u8],
+        static_bytes: StaticBytesVtable,
+    ) {
         let text = [0, content_type.as_ptr() as usize, content_type.len()];
         put_words(options, layout.content_type, &text.map(|word| word as u64));
-        let bytes = [static_bytes, body.as_ptr() as usize, body.len(), 0];
+        let bytes = [static_bytes.0, body.as_ptr() as usize, body.len(), 0];
         put_words(options, layout.body, &bytes.map(|word| word as u64));
     }
 
@@ -710,8 +719,8 @@ mod native {
     pub(crate) fn fill(
         layout: &Layout,
         anonymous: bool,
-        content_type: &str,
-        body: Option<(&[u8], usize)>,
+        content_type: &'static str,
+        body: Option<(&'static [u8], StaticBytesVtable)>,
         headers: &[[usize; 6]],
     ) -> Options {
         let mut options = defaults(layout);
@@ -1008,7 +1017,7 @@ mod tests {
             native.box_drop,
             native.error_drop,
             native.body,
-            native.static_bytes,
+            native.static_bytes.0,
         ];
         assert_eq!(native.join_drop, join_drop);
         assert_eq!(
@@ -1048,7 +1057,13 @@ mod tests {
         static CONTENT_TYPE: &str = "application/json";
         static BODY: &[u8] = b"{}";
         let headers = vec![[1, 2, 3, 4, 5, 6]];
-        let options = super::native::fill(layout, true, CONTENT_TYPE, Some((BODY, 0x5150)), &headers);
+        let options = super::native::fill(
+            layout,
+            true,
+            CONTENT_TYPE,
+            Some((BODY, super::native::StaticBytesVtable(0x5150))),
+            &headers,
+        );
         let pointers = [CONTENT_TYPE.as_ptr(), BODY.as_ptr(), headers.as_ptr().cast()].map(|at| at as u64);
         (options, pointers)
     }
@@ -1172,7 +1187,7 @@ mod tests {
             box_drop: 0,
             error_drop: 0,
             body: 0,
-            static_bytes: 0,
+            static_bytes: super::native::StaticBytesVtable(0),
             options,
             token: super::native::TokenField {
                 client: 0x6e8,
@@ -1265,7 +1280,7 @@ mod tests {
             native.box_drop,
             native.error_drop,
             native.body,
-            native.static_bytes,
+            native.static_bytes.0,
         ];
         assert_eq!(
             found.map(|va| va - image.base),

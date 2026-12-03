@@ -18,13 +18,43 @@ struct Modals {
     api: usize,
     confirm: usize,
     builder: usize,
+    wrapper: usize,
     body: usize,
 }
 
-struct Confirm {
-    cancel: usize,
-    variant: usize,
+#[derive(Debug, PartialEq)]
+enum Confirm {
+    Labels { cancel: usize, variant: usize },
+    Records { cancel_drop: usize },
 }
+
+#[repr(C)]
+struct IntlRecord {
+    key: *const u8,
+    key_len: usize,
+    text: *const u8,
+    text_len: usize,
+    hash: u64,
+}
+
+impl IntlRecord {
+    const fn new(key: &'static str, text: &'static str) -> IntlRecord {
+        let (bytes, mut hash, mut at) = (key.as_bytes(), 0xcbf2_9ce4_8422_2325u64, 0);
+        while at < bytes.len() {
+            hash = (hash ^ bytes[at] as u64).wrapping_mul(0x0100_0000_01b3);
+            at += 1;
+        }
+        IntlRecord {
+            key: key.as_ptr(),
+            key_len: key.len(),
+            text: text.as_ptr(),
+            text_len: text.len(),
+            hash,
+        }
+    }
+}
+
+const CONFIRM_RECORDS_BODY: usize = 0xf0;
 
 // A view modal: our own AnyView whose render fn wraps our Div in Phoenix's Modal.
 // See docs/re/view-modal.md.
@@ -136,11 +166,11 @@ unsafe extern "C" fn on_info(action: *const [usize; 3], _event: *const c_void, _
     if id == 0 {
         return;
     }
-    let mut strings = [SharedString::new(title), SharedString::new(message)];
+    let mut strings = [title, message];
     let name = "discord_desktop_app_api::workspace::Workspace";
     // SAFETY: update_entity leases the workspace and calls our closure with it and the app.
     unsafe {
-        let update: extern "C" fn(*mut c_void, *const u64, *const u8, usize, *mut SharedString, *const CallbackVtable) =
+        let update: extern "C" fn(*mut c_void, *const u64, *const u8, usize, *mut &'static str, *const CallbackVtable) =
             transmute(modals.update);
         update(
             app,
@@ -154,7 +184,7 @@ unsafe extern "C" fn on_info(action: *const [usize; 3], _event: *const c_void, _
 }
 
 unsafe extern "C" fn on_workspace(
-    strings: *const [SharedString; 2],
+    strings: *const [&'static str; 2],
     workspace: *mut c_void,
     _vtable: *const c_void,
     app: *mut c_void,
@@ -167,11 +197,33 @@ unsafe extern "C" fn on_workspace(
     // SAFETY: the confirm body builder and the app API slot take these buffers and the leased workspace.
     unsafe {
         let [title, message] = *strings;
-        let builder: extern "C" fn(*mut u8, *const SharedString, *const SharedString, *const SharedString) =
-            transmute(modals.builder);
-        builder(body.as_mut_ptr(), &title, &message, &SharedString::new("Close"));
-        body[layout.cancel] = 0xff; // None hides the cancel button.
-        body[layout.variant] = 0;
+        match *layout {
+            Confirm::Labels { cancel, variant } => {
+                let builder: extern "C" fn(*mut u8, *const SharedString, *const SharedString, *const SharedString) =
+                    transmute(modals.builder);
+                builder(
+                    body.as_mut_ptr(),
+                    &SharedString::new(title),
+                    &SharedString::new(message),
+                    &SharedString::new("Close"),
+                );
+                body[cancel] = 0xff;
+                body[variant] = 0;
+            }
+            Confirm::Records { cancel_drop } => {
+                let records = [
+                    IntlRecord::new("EQUICORD_INFO_TITLE", title),
+                    IntlRecord::new("EQUICORD_INFO_BODY", message),
+                    IntlRecord::new("EQUICORD_INFO_CLOSE", "Close"),
+                ];
+                let builder: extern "C" fn(*mut u8, *const IntlRecord, *const IntlRecord, *const IntlRecord) =
+                    transmute(modals.builder);
+                builder(body.as_mut_ptr(), &records[0], &records[1], &records[2]);
+                let drop: extern "C" fn(*mut u8) = transmute(cancel_drop);
+                drop(body.as_mut_ptr());
+                body.as_mut_ptr().cast::<u64>().write_unaligned(0);
+            }
+        }
         let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(modals.api);
         let table = api(app);
         if table.is_null() {
@@ -1162,7 +1214,7 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
     let [reset] = resets[..] else {
         return Err(format!("reset voice settings not unique ({} matches)", resets.len()));
     };
-    let (builder, api, confirm, body) = direct_calls(image, reset, 0x100, false)?
+    let (builder, wrapper, api, confirm, body) = direct_calls(image, reset, 0x100, false)?
         .into_iter()
         .find_map(|opener| {
             let calls = direct_calls(image, opener, 0x80, false).ok()?;
@@ -1196,7 +1248,7 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
                     }
                     _ => None,
                 })?;
-            Some((*builder, api, confirm, body))
+            Some((*builder, *wrapper, api, confirm, body))
         })
         .ok_or("confirm modal API missing")?;
     if body > 0x100 || confirm > 0x4000 {
@@ -1210,19 +1262,24 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         api,
         confirm,
         builder,
+        wrapper,
         body,
     })
 }
 
 fn confirm_body(image: &Image, modals: &Modals) -> Result<Confirm, String> {
     let labels = 4 * size_of::<SharedString>();
-    if modals.body != labels + 8 {
-        return Err(format!(
-            "confirm body is 0x{:x} bytes, expected 0x{:x} for SharedString labels",
-            modals.body,
+    match modals.body {
+        body if body == labels + 8 => confirm_labels(image, modals, labels),
+        CONFIRM_RECORDS_BODY => confirm_records(image, modals),
+        body => Err(format!(
+            "confirm body is 0x{body:x} bytes, expected 0x{:x} for SharedString labels or 0x{CONFIRM_RECORDS_BODY:x} for intl records",
             labels + 8
-        ));
+        )),
     }
+}
+
+fn confirm_labels(image: &Image, modals: &Modals, labels: usize) -> Result<Confirm, String> {
     let builder_code = code(image, modals.builder, 0x100)?;
     let at = builder_code
         .iter()
@@ -1248,7 +1305,121 @@ fn confirm_body(image: &Image, modals: &Modals) -> Result<Confirm, String> {
     if cancel + size_of::<SharedString>() != variant || variant != labels {
         return Err("confirm modal layout changed".to_owned());
     }
-    Ok(Confirm { cancel, variant })
+    Ok(Confirm::Labels { cancel, variant })
+}
+
+// ASM: the body is Option<Message> at 0, three Messages, then the variant byte. The wrapper drops a body it cannot open with a tail jump to the body drop, which drops each Message, then tail jumps to the Option drop.
+fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
+    let (args, _) = abi(image);
+    let variant = CONFIRM_RECORDS_BODY - 8;
+    let heap = |ins: &Instruction| {
+        ins.op0_kind() == OpKind::Memory
+            && ins.memory_index() == Register::None
+            && !matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+    };
+    let builder: Vec<_> = code(image, modals.builder, 0x200)?
+        .into_iter()
+        .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+        .collect();
+    let some = builder.iter().any(|ins| {
+        ins.mnemonic() == Mnemonic::Mov
+            && heap(ins)
+            && ins.memory_displacement64() == 0
+            && ins.memory_size() == MemorySize::UInt64
+            && ins.op1_kind() == OpKind::Immediate32to64
+            && ins.immediate32to64() == 1
+    });
+    let style = builder.iter().any(|ins| {
+        ins.mnemonic() == Mnemonic::Mov
+            && heap(ins)
+            && ins.memory_displacement64() as usize == variant
+            && ins.op1_kind() == OpKind::Immediate8
+            && ins.immediate8() == 2
+    });
+    if !some || !style {
+        return Err("confirm builder does not set a cancel and the variant".to_owned());
+    }
+    let mut makers: Vec<usize> = builder
+        .iter()
+        .filter(|ins| ins.mnemonic() == Mnemonic::Call && ins.op0_kind() == OpKind::NearBranch64)
+        .map(|ins| ins.near_branch_target() as usize)
+        .collect();
+    let calls = makers.len();
+    makers.dedup();
+    let [maker] = makers[..] else {
+        return Err(format!(
+            "confirm builder calls {calls} functions, expected one Message maker four times"
+        ));
+    };
+    let reads_hash = code(image, maker, 0x60)?.iter().any(|ins| {
+        ins.mnemonic() == Mnemonic::Mov
+            && ins.op1_kind() == OpKind::Memory
+            && ins.memory_size() == MemorySize::UInt64
+            && ins.memory_displacement64() as usize == size_of::<IntlRecord>() - 8
+            && !matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+    });
+    if calls != 4 || !reads_hash {
+        return Err("confirm Message maker does not take an intl record".to_owned());
+    }
+    let tail = |function: usize, len: usize| -> Result<usize, String> {
+        let (start, end) = image.function_bounds(function).unwrap_or((function, function + len));
+        code(image, function, (end - function).min(len))?
+            .into_iter()
+            .filter(|ins| ins.mnemonic() == Mnemonic::Jmp && ins.op0_kind() == OpKind::NearBranch64)
+            .map(|ins| ins.near_branch_target() as usize)
+            .rfind(|target| !(start..end).contains(target))
+            .ok_or_else(|| format!("no tail jump in {function:#x}"))
+    };
+    let body_drop = tail(modals.wrapper, 0x200)?;
+    let (_, drop_end) = image
+        .function_bounds(body_drop)
+        .filter(|&(start, _)| start == body_drop)
+        .ok_or("confirm body drop has no unwind info")?;
+    let drop_code = code(image, body_drop, drop_end - body_drop)?;
+    let mut fields = Vec::new();
+    let mut message_drop = None;
+    for pair in drop_code.windows(2) {
+        let [set, call] = pair else { continue };
+        if call.mnemonic() != Mnemonic::Call || call.op0_kind() != OpKind::NearBranch64 {
+            continue;
+        }
+        let field = match set.mnemonic() {
+            Mnemonic::Add if set.op0_register() == args[0] => set.immediate32to64() as usize,
+            Mnemonic::Lea if set.op0_register() == args[0] => set.memory_displacement64() as usize,
+            _ => return Err(format!("confirm body drop at {:#x} has an unknown call", call.ip())),
+        };
+        if *message_drop.get_or_insert(call.near_branch_target()) != call.near_branch_target() {
+            return Err("confirm body drop calls two drops".to_owned());
+        }
+        fields.push(field);
+    }
+    let message_drop = message_drop.ok_or("confirm body drop calls nothing")? as usize;
+    let cancel_drop = tail(body_drop, 0x80)?;
+    let option = match code(image, cancel_drop, 0x10)?.as_slice() {
+        [test, skip, step, jmp, ..]
+            if test.mnemonic() == Mnemonic::Cmp
+                && test.memory_base() == args[0]
+                && test.memory_displacement64() == 0
+                && test.memory_size() == MemorySize::UInt8
+                && test.immediate8() == 0
+                && skip.mnemonic() == Mnemonic::Je
+                && step.mnemonic() == Mnemonic::Add
+                && step.op0_register() == args[0]
+                && jmp.mnemonic() == Mnemonic::Jmp
+                && jmp.near_branch_target() as usize == message_drop =>
+        {
+            step.immediate32to64() as usize
+        }
+        _ => return Err(format!("{cancel_drop:#x} is not the cancel Option drop")),
+    };
+    let message = fields.first().map_or(0, |first| first - option);
+    if option != 8
+        || fields != [option + message, option + 2 * message, option + 3 * message]
+        || option + 4 * message != variant
+    {
+        return Err(format!("confirm body fields {fields:x?} with the cancel at 0x{option:x} do not fit 0x{CONFIRM_RECORDS_BODY:x} bytes"));
+    }
+    Ok(Confirm::Records { cancel_drop })
 }
 
 pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), String> {
@@ -1560,7 +1731,7 @@ mod tests {
         modals: [usize; 8],
         tooltip: (usize, usize),
         views: [usize; 8],
-        confirm: Result<(usize, usize), &'a str>,
+        confirm: Result<Confirm, &'a str>,
         scope: Result<usize, &'a str>,
         avatars: Result<[usize; 8], &'a str>,
         profile: Result<[usize; 5], &'a str>,
@@ -1605,7 +1776,12 @@ mod tests {
             ],
             expected.views
         );
-        let confirm = confirm_body(&image, &m).map(|c| (c.cancel, c.variant));
+        let confirm = confirm_body(&image, &m).map(|confirm| match confirm {
+            Confirm::Records { cancel_drop } => Confirm::Records {
+                cancel_drop: rva(cancel_drop),
+            },
+            labels @ Confirm::Labels { .. } => labels,
+        });
         assert_eq!(
             confirm.as_ref().map_err(String::as_str),
             expected.confirm.as_ref().map_err(|e| *e)
@@ -1655,7 +1831,7 @@ mod tests {
                 modals: [0x360, 0xe90ab5, 0x238, 0x1fa690, 0x139646, 0x8f0, 0x816d8b8, 0xf0],
                 tooltip: (0x250, 0x319),
                 views: [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
-                confirm: Err("confirm body is 0xf0 bytes, expected 0x68 for SharedString labels"),
+                confirm: Ok(Confirm::Records { cancel_drop: 0xf6a7d0 }),
                 scope: Ok(0x9146ec7),
                 avatars: Ok([
                     0x91ede92, 0x9262575, 0x88029de, 0xaddcd0, 0x8f601e5, 0x96e5b20, 0x6eb160, 0x179,
@@ -1676,7 +1852,10 @@ mod tests {
                 views: [
                     0x778, 0x7c0, 0x153f9e60, 0x135a8c40, 0x126fbbc0, 0x13d83810, 0x358, 0x208,
                 ],
-                confirm: Ok((0x48, 0x60)),
+                confirm: Ok(Confirm::Labels {
+                    cancel: 0x48,
+                    variant: 0x60,
+                }),
                 scope: Ok(0xa1ada02),
                 avatars: Ok([
                     0x13534f28, 0x1354cbfc, 0x1270ae5f, 0x14353eb0, 0x132dbb37, 0x13621fa0, 0x14651cc0, 0x176,

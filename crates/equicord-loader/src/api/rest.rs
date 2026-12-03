@@ -55,7 +55,7 @@ mod native {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::OnceLock;
 
-    use iced_x86::{Code, Decoder, DecoderOptions};
+    use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, Register};
     use serde_json::Value;
 
     use super::{Done, Response};
@@ -235,14 +235,45 @@ mod native {
             return Err(format!("static Bytes vtable not unique ({} matches)", vtables.len()));
         };
 
-        let send_bytes_poll = function(image, "send_bytes poll", located(image, b"client.rs", 2550, 22))?;
-        let slots = image.pointer_refs(send_bytes_poll);
-        let [slot] = slots[..] else {
-            return Err(format!("send_bytes vtable not unique ({} matches)", slots.len()));
+        // A saved-messages route calls send_bytes, which boxes its future with `lea rdx, [vtable]`,
+        // and the vtable's poll at +0x18 loads a client.rs column 22 Location.
+        let poll_sites = image.locations_at_column(b"client.rs", 22);
+        let poll_sites: Vec<usize> = poll_sites.into_iter().flat_map(|at| image.lea_refs(at)).collect();
+        let mut boxed = Vec::new();
+        for route in image
+            .find(b"/users/@me/saved-messages")
+            .into_iter()
+            .flat_map(|at| image.lea_refs(at))
+        {
+            for send_bytes in callees(image, route) {
+                for boxer in callees(image, send_bytes) {
+                    let Some((start, end)) = image.function_bounds(boxer).filter(|&(start, _)| start == boxer) else {
+                        continue;
+                    };
+                    let code = image.read(start, end - start).unwrap_or_default();
+                    for ins in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
+                        if ins.code() != Code::Lea_r64_m
+                            || ins.op0_register() != Register::RDX
+                            || !ins.is_ip_rel_memory_operand()
+                        {
+                            continue;
+                        }
+                        let vtable = ins.ip_rel_memory_address() as usize;
+                        let polls_column = word(vtable + 0x18)
+                            .and_then(|poll| image.function_bounds(poll).filter(|&(from, _)| from == poll))
+                            .is_some_and(|(from, to)| poll_sites.iter().any(|site| (from..to).contains(site)));
+                        if polls_column {
+                            boxed.push((send_bytes, vtable));
+                        }
+                    }
+                }
+            }
+        }
+        boxed.sort_unstable();
+        boxed.dedup();
+        let [(send_bytes, vtable)] = boxed[..] else {
+            return Err(format!("send_bytes not unique ({} matches)", boxed.len()));
         };
-        let vtable = slot - 0x18;
-        let boxer = function(image, "send_bytes boxer", image.lea_refs(vtable))?;
-        let send_bytes = function(image, "send_bytes", image.call_refs(boxer))?;
 
         // The future's drop frees the boxed send future, then the arguments.
         let box_drop = match callees(image, word(vtable).unwrap_or_default())[..] {
@@ -250,22 +281,28 @@ mod native {
             ref found => return Err(format!("Box drop not found ({} calls)", found.len())),
         };
 
-        // Dropped by send and discovery but not send_bytes. The Error drop calls the Value drop, keep the outer.
-        let send_poll = function(image, "send poll", located(image, b"client.rs", 2052, 22))?;
-        let discovery = callees(
-            image,
-            function(image, "discovery poll", located(image, b"discovery.rs", 72, 18))?,
-        );
-        let skip = callees(image, send_bytes_poll);
-        let mut shared: Vec<_> = callees(image, send_poll);
-        shared.retain(|target| discovery.contains(target) && !skip.contains(target));
-        shared.sort_unstable();
-        shared.dedup();
-        let errors: Vec<_> = shared
-            .iter()
-            .copied()
-            .filter(|target| !shared.iter().any(|&other| callees(image, other).contains(target)))
+        // The send poll logs captcha retries. Of its callees only the Error drop opens by matching
+        // its tag as `sub reg, 2` and then `cmp reg, 7`.
+        let send_poll = image
+            .find(b"captcha: retry answered")
+            .into_iter()
+            .flat_map(|at| image.lea_refs(at))
             .collect();
+        let send_poll = function(image, "send poll", send_poll)?;
+        let mut errors: Vec<usize> = callees(image, send_poll)
+            .into_iter()
+            .filter(|&target| {
+                let Some((start, end)) = image.function_bounds(target).filter(|&(start, _)| start == target) else {
+                    return false;
+                };
+                let code = image.read(start, (end - start).min(0x40)).unwrap_or_default();
+                let mut code = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE).into_iter();
+                code.any(|ins| ins.mnemonic() == Mnemonic::Sub && ins.try_immediate(1).ok() == Some(2))
+                    && code.any(|ins| ins.mnemonic() == Mnemonic::Cmp && ins.try_immediate(1).ok() == Some(7))
+            })
+            .collect();
+        errors.sort_unstable();
+        errors.dedup();
         let [error_drop] = errors[..] else {
             return Err(format!("Error drop not unique ({} matches)", errors.len()));
         };
@@ -602,7 +639,7 @@ mod tests {
         assert_eq!(native.join_drop, join_drop);
         assert_eq!(
             found.map(|va| va - image.base),
-            [0x6a8ae80, 0x7a63ef0, 0x790be0f, 0x1010, 0xfe18010, 0x790b82a, 0x16cbd6d0]
+            [0xad07e30, 0xc2ad620, 0x516663, 0xf67f60, 0xbc57cd9, 0x51cd13, 0x17b6d828]
         );
     }
 

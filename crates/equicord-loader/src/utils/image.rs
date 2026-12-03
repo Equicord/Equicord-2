@@ -989,7 +989,7 @@ mod tests {
     #[test]
     fn locates_typing_entry_through_its_location() {
         for (variable, expected) in [
-            ("EQUICORD_TEST_PE", Some([0x15ffbcb8, 0x706172b, 0x7061400])),
+            ("EQUICORD_TEST_PE", Some([0x17117788, 0xac0b3b, 0xac0830])),
             ("EQUICORD_TEST_ELF", None),
             ("EQUICORD_TEST_MACHO", Some([0x14bbcc50, 0x964286c, 0x96425a0])),
         ] {

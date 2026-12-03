@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use super::locate::abi;
+use super::locate::{abi, call_target};
 use super::{anchor, direct_calls, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
 use crate::utils::image::{choose, Image, Survivors};
 
@@ -1325,28 +1325,94 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
 }
 
 fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<EntityLookup, String> {
-    let function = *direct_calls(image, read, 0x20, false)?
-        .first()
-        .ok_or("entity lookup missing")?;
-    let entities = app_entities(&code(image, read, 0x20)?, args)
-        .ok_or_else(|| format!("{read:#x} does not pass an app entity map below 0x{ENTITY_MAP_MAX:x} to the lookup"))?;
+    let read_code = code(image, read, 0x20)?;
+    let (call, entities) = app_entities(&read_code, args).map_err(|err| format!("entity read {read:#x}: {err}"))?;
+    let function = call_target(image, call).ok_or_else(|| {
+        format!(
+            "entity read {read:#x}: the lookup call at {:#x} leaves the code",
+            call.ip()
+        )
+    })?;
     Ok(EntityLookup { function, entities })
 }
 
-fn app_entities(read: &[Instruction], args: [Register; 4]) -> Option<usize> {
-    let head = &read[..read.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?];
-    let at = head.iter().position(|ins| {
-        ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == args[1] && ins.memory_index() == Register::None
-    })?;
+fn gpr64(register: Register) -> Register {
+    let [al, ah, spl, ax, r15] =
+        [Register::AL, Register::AH, Register::SPL, Register::AX, Register::R15].map(|r| r as usize);
+    let gpr = match register as usize {
+        index if (al..ah).contains(&index) => index - al,
+        index if (ah..spl).contains(&index) => index - ah,
+        index if (spl..ax).contains(&index) => index - spl + 4,
+        index if (ax..=r15).contains(&index) => (index - ax) % 16,
+        _ => return register,
+    };
+    Register::try_from(Register::RAX as usize + gpr).unwrap_or(register)
+}
+
+fn writes(ins: &Instruction, register: Register) -> bool {
+    let implicit = match ins.mnemonic() {
+        Mnemonic::Cdq | Mnemonic::Cqo | Mnemonic::Mul | Mnemonic::Div | Mnemonic::Idiv => register == Register::RDX,
+        Mnemonic::Imul => ins.op_count() == 1 && register == Register::RDX,
+        Mnemonic::Xchg => ins.op1_kind() == OpKind::Register && gpr64(ins.op1_register()) == register,
+        _ => false,
+    };
+    implicit
+        || (ins.op0_kind() == OpKind::Register
+            && gpr64(ins.op0_register()) == register
+            && !matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push))
+}
+
+fn app_entities(read: &[Instruction], args: [Register; 4]) -> Result<(&Instruction, usize), &'static str> {
+    let call_at = read
+        .iter()
+        .position(|ins| ins.mnemonic() == Mnemonic::Call)
+        .ok_or("no call")?;
+    let call = &read[call_at];
+    if call.op0_kind() != OpKind::NearBranch64 && !call.is_ip_rel_memory_operand() {
+        return Err("the first call goes through a register");
+    }
+    let head = &read[..call_at];
+    let at = head
+        .iter()
+        .position(|ins| {
+            ins.mnemonic() == Mnemonic::Lea
+                && ins.memory_base() == args[1]
+                && ins.memory_index() == Register::None
+                && gpr64(ins.op0_register()) == ins.op0_register()
+        })
+        .ok_or("no lea from the app before the first call")?;
+    if head[..at].iter().any(|ins| writes(ins, args[1])) {
+        return Err("the app register is written before the lea");
+    }
     let (map, entities) = (head[at].op0_register(), head[at].memory_displacement64() as usize);
-    let passed = map == args[0]
-        || head[at + 1..].iter().any(|ins| {
-            ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_register() == args[0]
-                && ins.op1_kind() == OpKind::Register
-                && ins.op1_register() == map
-        });
-    (passed && entities < ENTITY_MAP_MAX).then_some(entities)
+    if entities >= ENTITY_MAP_MAX {
+        return Err("the entity map offset is not below the map limit");
+    }
+    let mut passed = map == args[0];
+    for ins in &head[at + 1..] {
+        if ins.mnemonic() != Mnemonic::Mov {
+            return Err("an instruction other than a mov sits between the lea and the call");
+        }
+        let id_load =
+            ins.op1_kind() == OpKind::Memory && ins.memory_base() == args[0] && ins.memory_index() == Register::None;
+        let map_move = ins.op1_kind() == OpKind::Register && ins.op1_register() == map;
+        if writes(ins, args[1]) && !(id_load && !passed) {
+            return Err("the second argument register is written between the lea and the call");
+        }
+        if map != args[0] && writes(ins, map) {
+            return Err("the entity map temporary is overwritten before the call");
+        }
+        if writes(ins, args[0]) {
+            if passed || !map_move || ins.op0_register() != args[0] {
+                return Err("the first argument register is written other than by the entity map move");
+            }
+            passed = true;
+        }
+    }
+    if !passed {
+        return Err("the entity map does not reach the first argument register");
+    }
+    Ok((call, entities))
 }
 
 fn confirm_body(image: &Image, modals: &Modals) -> Result<Confirm, String> {
@@ -1962,6 +2028,34 @@ mod tests {
     }
 
     #[test]
+    fn widens_a_register_to_its_64_bit_gpr() {
+        let widened = [
+            Register::EDX,
+            Register::R8D,
+            Register::AH,
+            Register::SIL,
+            Register::R15L,
+            Register::CX,
+            Register::RCX,
+            Register::XMM0,
+        ]
+        .map(gpr64);
+        assert_eq!(
+            widened,
+            [
+                Register::RDX,
+                Register::R8,
+                Register::RAX,
+                Register::RSI,
+                Register::R15,
+                Register::RCX,
+                Register::RCX,
+                Register::XMM0
+            ]
+        );
+    }
+
+    #[test]
     fn reads_the_entity_map_offset_from_entity_read() {
         let decode = |bytes: &[u8]| -> Vec<Instruction> {
             Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE)
@@ -1969,20 +2063,70 @@ mod tests {
                 .collect()
         };
         let windows = [Register::RCX, Register::RDX, Register::R8, Register::R9];
-        // ASM: push rsi, push rdi, sub rsp 0x48, lea rax [rdx+0x30], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
-        let read = decode(&[
-            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x48, 0x8d, 0x42, 0x30, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89,
+        let entities =
+            |bytes: &[u8]| app_entities(&decode(bytes), windows).map(|(call, entities)| (call.ip(), entities));
+        // ASM: push rsi, push rdi, sub rsp 0x48, lea rax [rdx+0x28], mov edx [rcx], mov r8d [rcx+4], mov rcx rax, call.
+        let read = [
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x48, 0x8d, 0x42, 0x28, 0x8b, 0x11, 0x44, 0x8b, 0x41, 0x04, 0x48, 0x89,
             0xc1, 0xe8, 0, 0, 0, 0,
-        ]);
-        assert_eq!(app_entities(&read, windows), Some(0x30));
+        ];
+        assert_eq!(entities(&read), Ok((0x1013, 0x28)));
+        // ASM: lea rax [rsp+0x20], lea rax [rdx+0x28], mov rcx rax, call.
+        let stack_first = [
+            0x48, 0x8d, 0x44, 0x24, 0x20, 0x48, 0x8d, 0x42, 0x28, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&stack_first), Ok((0x100c, 0x28)));
+        // ASM: lea rax [rdx+0x28], mov rcx rax, mov rcx [rcx], call.
+        let reloaded = [
+            0x48, 0x8d, 0x42, 0x28, 0x48, 0x89, 0xc1, 0x48, 0x8b, 0x09, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&reloaded),
+            Err("the first argument register is written other than by the entity map move")
+        );
+        // ASM: mov rdx [rdx+8], lea rax [rdx+0x28], mov rcx rax, call.
+        let moved_app = [
+            0x48, 0x8b, 0x52, 0x08, 0x48, 0x8d, 0x42, 0x28, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&moved_app), Err("the app register is written before the lea"));
+        // ASM: lea rcx [rdx+0x10], call rax, lea rax [rdx+0x28], mov rcx rax, call.
+        let indirect_first = [
+            0x48, 0x8d, 0x4a, 0x10, 0xff, 0xd0, 0x48, 0x8d, 0x42, 0x28, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(entities(&indirect_first), Err("the first call goes through a register"));
+        // ASM: lea rax [rdx+0x28], mov rcx rax, mov edx [rcx], call.
+        let late_id = [0x48, 0x8d, 0x42, 0x28, 0x48, 0x89, 0xc1, 0x8b, 0x11, 0xe8, 0, 0, 0, 0];
+        assert_eq!(
+            entities(&late_id),
+            Err("the second argument register is written between the lea and the call")
+        );
+        // ASM: lea rax [rdx+0x28], mov rax [rcx], mov rcx rax, call.
+        let lost_map = [
+            0x48, 0x8d, 0x42, 0x28, 0x48, 0x8b, 0x01, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&lost_map),
+            Err("the entity map temporary is overwritten before the call")
+        );
+        // ASM: lea rax [rdx+0x28], add rax 8, mov rcx rax, call.
+        let stepped = [
+            0x48, 0x8d, 0x42, 0x28, 0x48, 0x83, 0xc0, 0x08, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            entities(&stepped),
+            Err("an instruction other than a mov sits between the lea and the call")
+        );
         // ASM: lea rax [rdx+0x1000], mov rcx rax, call.
-        let far = decode(&[
+        let far = [
             0x48, 0x8d, 0x82, 0x00, 0x10, 0x00, 0x00, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
-        ]);
-        assert_eq!(app_entities(&far, windows), None);
-        // ASM: lea rax [rdx+0x30], mov r8 rax, call.
-        let elsewhere = decode(&[0x48, 0x8d, 0x42, 0x30, 0x49, 0x89, 0xc0, 0xe8, 0, 0, 0, 0]);
-        assert_eq!(app_entities(&elsewhere, windows), None);
+        ];
+        assert_eq!(entities(&far), Err("the entity map offset is not below the map limit"));
+        // ASM: lea rax [rdx+0x28], mov r8 rax, call.
+        let elsewhere = [0x48, 0x8d, 0x42, 0x28, 0x49, 0x89, 0xc0, 0xe8, 0, 0, 0, 0];
+        assert_eq!(
+            entities(&elsewhere),
+            Err("the entity map does not reach the first argument register")
+        );
     }
 
     #[test]

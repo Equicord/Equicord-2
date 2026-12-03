@@ -351,7 +351,7 @@ fn decode<'a>(image: &'a Image, start: usize, len: usize) -> Result<Decoder<'a>,
     Ok(Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE))
 }
 
-fn call_target(image: &Image, ins: &Instruction) -> Option<usize> {
+pub(super) fn call_target(image: &Image, ins: &Instruction) -> Option<usize> {
     if ins.mnemonic() != Mnemonic::Call {
         return None;
     }

@@ -1003,7 +1003,7 @@ mod tests {
     #[test]
     fn locates_windows_builders() {
         let Some((_memory, image, basics, builders, sidebar, loader)) =
-            located("EQUICORD_TEST_PE", [0x248, 0x400, 0x600])
+            located("EQUICORD_TEST_PE", [0x258, 0x400, 0x600])
         else {
             return;
         };

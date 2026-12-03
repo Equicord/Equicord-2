@@ -18,7 +18,7 @@ pub use modal::{prepare_modals, remember_workspace};
 pub struct Div([u8; 0x88]);
 
 #[repr(C, align(16))]
-struct Switch([u8; 0x248]);
+struct Switch([u8; 0x258]);
 
 #[repr(C, align(16))]
 struct Button([u8; 0x400]);
@@ -770,7 +770,7 @@ impl Gpui {
         change: fn(&'static str, bool),
     ) -> Div {
         let controls = CONTROLS.get().unwrap();
-        let mut switch = Switch([0; 0x248]);
+        let mut switch = Switch([0; 0x258]);
         let mut out = Div([0; 0x88]);
         let ptr = switch.0.as_mut_ptr();
         // SAFETY: the identified optional strings and callback are empty in Switch::new.

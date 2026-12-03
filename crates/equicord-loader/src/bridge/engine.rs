@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::{Source, Task};
 use crate::api::gateway::{self, Verdict};
-use crate::api::settings_model::{Choice, Literal, Setting};
+use crate::api::settings_model::{Choice, Choices, Literal, Setting};
 use crate::api::{rest, settings_model};
 use crate::patches::declared;
 use crate::plugins::{self, Plugin};
@@ -20,6 +20,8 @@ use crate::{home, log};
 
 const PRELUDE: &str = include_str!("prelude.js");
 const TASK_LIMIT: Duration = Duration::from_secs(2);
+// How long past a time limit the jobs still queued keep being run.
+const FLUSH_LIMIT: Duration = Duration::from_millis(50);
 const MEMORY_LIMIT: usize = 256 << 20;
 const STACK_LIMIT: usize = 1 << 20;
 // A plugin that keeps hitting the time limit is stopped.
@@ -27,6 +29,7 @@ const MAX_STRIKES: u32 = 3;
 
 #[derive(Default)]
 struct Shared {
+    owner: gateway::Owner,
     deadline: Cell<Option<Instant>>,
     interrupted: Cell<bool>,
     next_timer: Cell<u32>,
@@ -70,7 +73,7 @@ fn settings(name: &str, defined: &Value) -> &'static [Setting] {
             log(&format!("{name}: setting {} has no usable default", def["key"]));
             continue;
         };
-        let choices: Vec<Choice> = def["choices"]
+        let list: Vec<Choice> = def["choices"]
             .as_array()
             .into_iter()
             .flatten()
@@ -81,17 +84,37 @@ fn settings(name: &str, defined: &Value) -> &'static [Setting] {
                 })
             })
             .collect();
+        let choices = match (list.is_empty(), def["marks"] == true) {
+            (true, _) => Choices::Free,
+            (false, true) => Choices::Marks(Vec::leak(list)),
+            (false, false) => Choices::Options(Vec::leak(list)),
+        };
         out.push(Setting {
             key: leak(&format!("plugins.{name}.{key}")),
             label: leak(def["label"].as_str().unwrap_or(key)),
             description: leak(def["description"].as_str().unwrap_or("")),
             default,
-            choices: Vec::leak(choices),
+            choices,
             restart_needed: def["restartNeeded"] == true,
             hidden: def["hidden"] == true,
         });
     }
     Vec::leak(out)
+}
+
+// Whether a plugin may read or store this value under this key. A key the
+// plugin has not declared, or not yet, takes any scalar.
+fn fits(owner: &str, key: &str, value: &Value) -> bool {
+    let declared = plugins::all()
+        .into_iter()
+        .find(|plugin| plugin.name == owner)
+        .and_then(|plugin| plugin.settings.iter().find(|setting| setting.key == key));
+    match (declared, value) {
+        (Some(setting), _) => setting.accepts(value),
+        (None, Value::Bool(_) | Value::Number(_)) => true,
+        (None, Value::String(text)) => text.len() <= settings_model::TEXT_LIMIT,
+        (None, Value::Null | Value::Array(_) | Value::Object(_)) => false,
+    }
 }
 
 fn storage_path(name: &str) -> PathBuf {
@@ -138,7 +161,10 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     host.set(
         "getSetting",
         Function::new(ctx.clone(), move |key: String| {
-            settings_model::value(&format!("plugins.{owner}.{key}")).map(|value| value.to_string())
+            let key = format!("plugins.{owner}.{key}");
+            settings_model::value(&key)
+                .filter(|value| fits(&owner, &key, value))
+                .map(|value| value.to_string())
         })?,
     )?;
     let owner = name.to_owned();
@@ -148,7 +174,11 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             let Ok(value) = serde_json::from_str(&json) else {
                 return false;
             };
-            settings_model::put(&format!("plugins.{owner}.{key}"), value);
+            let key = format!("plugins.{owner}.{key}");
+            if !fits(&owner, &key, &value) {
+                return false;
+            }
+            settings_model::put(&key, value);
             true
         })?,
     )?;
@@ -167,9 +197,9 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             let mut subscriptions = state.subscriptions.borrow_mut();
             let entry = subscriptions.entry((kind.clone(), event.clone())).or_insert_with(|| {
                 let id = if kind == "before" {
-                    gateway::before(&event, super::ask)
+                    gateway::before(state.owner, &event, super::ask)
                 } else {
-                    gateway::after(&event, |event, data| {
+                    gateway::after(state.owner, &event, |event, data| {
                         super::send(Task::After {
                             event: event.to_owned(),
                             data: data.to_owned(),
@@ -285,6 +315,14 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     Ok(host)
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for (id, _) in self.shared.subscriptions.borrow().values() {
+            gateway::remove(*id);
+        }
+    }
+}
+
 impl Engine {
     pub fn new() -> Result<Engine, String> {
         let runtime = Runtime::new().map_err(|err| err.to_string())?;
@@ -333,7 +371,7 @@ impl Engine {
 
     fn try_load(&mut self, source: Source) -> Result<(), String> {
         let context = Context::full(&self.runtime).map_err(|err| err.to_string())?;
-        self.arm(TASK_LIMIT);
+        let deadline = self.arm(TASK_LIMIT);
         let bridge = context.with(|ctx| {
             let run = || -> rquickjs::Result<(bool, Persistent<Object<'static>>)> {
                 let setup: Function = ctx.eval(PRELUDE)?;
@@ -347,8 +385,12 @@ impl Engine {
             };
             run().catch(&ctx).map_err(|err| err.to_string())
         });
+        self.drain(&context, deadline);
         self.disarm();
         let (ready, bridge) = bridge?;
+        if self.shared.interrupted.get() {
+            return Err("the work it queued while loading took too long".to_owned());
+        }
         if !ready {
             return Err("it never called definePlugin".to_owned());
         }
@@ -382,45 +424,60 @@ impl Engine {
         Ok(())
     }
 
-    fn arm(&self, limit: Duration) {
+    fn arm(&self, limit: Duration) -> Instant {
+        let deadline = Instant::now() + limit;
         self.shared.interrupted.set(false);
-        self.shared.deadline.set(Some(Instant::now() + limit));
+        self.shared.deadline.set(Some(deadline));
+        deadline
     }
 
     fn disarm(&self) {
         self.shared.deadline.set(None);
     }
 
-    // Runs one bridge function, then whatever promise jobs it queued.
+    // Runs the queued promise jobs under the armed time limit. A job that throws
+    // does not stop the rest. Past the limit a job runs until an interrupt check
+    // lands in it, short ones finish. The run goes on a moment past the limit to
+    // get through the jobs still waiting.
+    // TODO: jobs still queued after that, such as ones that queue themselves
+    // again, run in the next call and count against its plugin. All plugins
+    // share one runtime and so one job queue.
+    fn drain(&self, context: &Context, deadline: Instant) {
+        context.with(|ctx| while ctx.drain_jobs().is_err() && Instant::now() < deadline + FLUSH_LIMIT {});
+    }
+
+    // Runs one bridge function, then whatever promise jobs it queued. The jobs
+    // share the function's time limit, and running past it in either is a strike.
     fn call<T>(
         &mut self,
         index: usize,
         limit: Duration,
         run: impl for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> rquickjs::Result<T>,
     ) -> Option<T> {
-        self.arm(limit);
+        let deadline = self.arm(limit);
         let loaded = &self.loaded[index];
         let result = loaded.context.with(|ctx| {
             let run = || run(&ctx, &loaded.bridge.clone().restore(&ctx)?);
             run().catch(&ctx).map_err(|err| err.to_string())
         });
+        let stopped = self.shared.interrupted.get();
+        self.drain(&loaded.context, deadline);
         let interrupted = self.shared.interrupted.get();
-        self.arm(TASK_LIMIT);
-        loaded.context.with(|ctx| while ctx.drain_jobs().is_err() {});
         self.disarm();
+        let loaded = &mut self.loaded[index];
+        if interrupted {
+            loaded.strikes += 1;
+            log(&format!("{}: took too long and was interrupted", loaded.plugin.name));
+            if loaded.strikes == MAX_STRIKES {
+                log(&format!("{}: stopped until the next restart", loaded.plugin.name));
+                self.stop(index);
+            }
+        }
         match result {
             Ok(value) => Some(value),
             Err(err) => {
-                let loaded = &mut self.loaded[index];
-                if !interrupted {
-                    log(&format!("{}: {err}", loaded.plugin.name));
-                    return None;
-                }
-                loaded.strikes += 1;
-                log(&format!("{}: took too long and was interrupted", loaded.plugin.name));
-                if loaded.strikes == MAX_STRIKES {
-                    log(&format!("{}: stopped until the next restart", loaded.plugin.name));
-                    self.stop(index);
+                if !stopped {
+                    log(&format!("{}: {err}", self.loaded[index].plugin.name));
                 }
                 None
             }
@@ -473,11 +530,12 @@ impl Engine {
             .iter()
             .enumerate()
             .filter(|(_, loaded)| {
-                [event, "*"]
-                    .into_iter()
-                    .filter_map(listed)
-                    .flatten()
-                    .any(|name| name == loaded.plugin.name)
+                loaded.running
+                    && [event, "*"]
+                        .into_iter()
+                        .filter_map(listed)
+                        .flatten()
+                        .any(|name| name == loaded.plugin.name)
             })
             .map(|(index, _)| index)
             .collect()
@@ -566,6 +624,7 @@ impl Engine {
                     if self.loaded[index].running {
                         self.stop(index);
                     }
+                    self.release(&name);
                     self.loaded.remove(index);
                     plugins::unregister(&name);
                 }
@@ -588,7 +647,8 @@ impl Engine {
                 }
             }
             Task::Settled { plugin, id, json } => {
-                if let Some(index) = self.loaded.iter().position(|loaded| loaded.plugin.name == plugin) {
+                let running = |loaded: &Loaded| loaded.plugin.name == plugin && loaded.running;
+                if let Some(index) = self.loaded.iter().position(running) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge.get::<_, Function>("settled")?.call::<_, ()>((id, json.as_str()))
                     });

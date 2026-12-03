@@ -2025,7 +2025,7 @@ mod tests {
             [session, url, from_string, flag, new, source, into_any, a.size]
         });
         let avatars = avatars.as_ref().map_err(|err| match expected.avatars {
-            Err(start) if err.starts_with(start) => start,
+            Err(start) if err.starts_with(start) && err.contains(" candidates, last: ") => start,
             _ => err.as_str(),
         });
         assert_eq!(avatars, expected.avatars.as_ref().map_err(|e| *e));
@@ -2069,6 +2069,37 @@ mod tests {
         expected[..8].fill(0);
         expected[0xe8] = 0;
         assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn hides_the_settings_button_without_an_entity_read() {
+        fn content(_: &Gpui, _: &'static str) -> Div {
+            Div([0; 0x88])
+        }
+        VIEWS.get_or_init(|| Views {
+            open: 0,
+            close: 0,
+            upgrade: 0,
+            modal_new: 0,
+            modal_child: 0,
+            modal_any: 0,
+            modal_size: 0,
+            on_close: 0,
+        });
+        assert!(MODALS.get().is_none());
+        assert!(Gpui
+            .modal_button(Div([0; 0x88]), "settings", "Plugin", content)
+            .is_none());
+    }
+
+    #[test]
+    fn hides_the_info_button_without_an_entity_read() {
+        fn content(_: &'static str) -> (&'static str, &'static str) {
+            ("Plugin", "About.")
+        }
+        CONFIRM.get_or_init(|| Confirm::Records { cancel_drop: 0 });
+        assert!(MODALS.get().is_none());
+        assert!(Gpui.info_button(Div([0; 0x88]), "info", "Plugin", content).is_none());
     }
 
     const WINDOWS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];

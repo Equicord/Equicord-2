@@ -27,7 +27,7 @@ static POST_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static POST_NONCE: AtomicUsize = AtomicUsize::new(0);
 static SEND_BYTES: AtomicUsize = AtomicUsize::new(0);
 static BODY: AtomicUsize = AtomicUsize::new(0);
-static STATIC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
 static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
 static CANCELLED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
@@ -199,7 +199,7 @@ extern "C" fn edit(
     // SAFETY: send_bytes gets a Method, a borrowed route, an optional &Value and
     // options of the checked layout's size that live in the caller's future.
     catch_unwind(AssertUnwindSafe(|| unsafe {
-        let Some(layout) = LAYOUT.get() else {
+        let (Some(layout), Some(&static_bytes)) = (LAYOUT.get(), STATIC_BYTES.get()) else {
             return false;
         };
         if body.is_null() || *method != PATCH || *options.add(layout.content_type / 8) != u64::MAX {
@@ -244,13 +244,7 @@ extern "C" fn edit(
                     // Phoenix's static Bytes vtable needs data that lives forever.
                     let body: &'static [u8] = Vec::leak(json.to_string().into_bytes());
                     let options = std::slice::from_raw_parts_mut(options, layout.size / 8);
-                    rest::put_body(
-                        options,
-                        layout,
-                        JSON_TYPE,
-                        body,
-                        rest::StaticBytesVtable(STATIC_BYTES.load(Ordering::Relaxed)),
-                    );
+                    rest::put_body(options, layout, JSON_TYPE, body, static_bytes);
                 }
                 false
             }
@@ -404,7 +398,7 @@ pub fn install(image: &Image) -> String {
     POST_CHANNEL.store(post_channel, Ordering::Relaxed);
     POST_NONCE.store(post_nonce, Ordering::Relaxed);
     BODY.store(native.body, Ordering::Relaxed);
-    STATIC_BYTES.store(native.static_bytes.0, Ordering::Relaxed);
+    let _ = STATIC_BYTES.set(native.static_bytes);
     let mut hooks = vec![
         (create_at, create as *const () as usize, &CREATE),
         (poll_at, poll as *const () as usize, &POLL),

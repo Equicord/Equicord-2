@@ -146,7 +146,18 @@ mod native {
     const OK: u64 = -1i64 as u64;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
-    pub struct StaticBytesVtable(pub usize);
+    pub struct StaticBytesVtable(usize);
+
+    #[cfg(test)]
+    impl StaticBytesVtable {
+        pub(super) const fn new(address: usize) -> StaticBytesVtable {
+            StaticBytesVtable(address)
+        }
+
+        pub(super) const fn address(self) -> usize {
+            self.0
+        }
+    }
 
     pub(crate) struct Native {
         pub(crate) send_bytes: usize,
@@ -1017,7 +1028,7 @@ mod tests {
             native.box_drop,
             native.error_drop,
             native.body,
-            native.static_bytes.0,
+            native.static_bytes.address(),
         ];
         assert_eq!(native.join_drop, join_drop);
         assert_eq!(
@@ -1061,7 +1072,7 @@ mod tests {
             layout,
             true,
             CONTENT_TYPE,
-            Some((BODY, super::native::StaticBytesVtable(0x5150))),
+            Some((BODY, super::native::StaticBytesVtable::new(0x5150))),
             &headers,
         );
         let pointers = [CONTENT_TYPE.as_ptr(), BODY.as_ptr(), headers.as_ptr().cast()].map(|at| at as u64);
@@ -1187,7 +1198,7 @@ mod tests {
             box_drop: 0,
             error_drop: 0,
             body: 0,
-            static_bytes: super::native::StaticBytesVtable(0),
+            static_bytes: super::native::StaticBytesVtable::new(0),
             options,
             token: super::native::TokenField {
                 client: 0x6e8,
@@ -1280,7 +1291,7 @@ mod tests {
             native.box_drop,
             native.error_drop,
             native.body,
-            native.static_bytes.0,
+            native.static_bytes.address(),
         ];
         assert_eq!(
             found.map(|va| va - image.base),

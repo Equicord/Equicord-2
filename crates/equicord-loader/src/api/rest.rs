@@ -15,7 +15,7 @@ pub struct Response {
 type Done = Box<dyn FnOnce(Result<Response, String>) + Send>;
 
 #[cfg(windows)]
-pub use native::{core, defaults, install, resolved, take_bytes};
+pub use native::{core, defaults, install, resolved, take_bytes, Layout};
 
 // request is {"method", "path", "body"?, "headers"?}.
 pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
@@ -63,7 +63,50 @@ mod native {
     use crate::utils::hook::Hook;
     use crate::utils::image::Image;
 
-    const OPTIONS: usize = 0x218 / 8;
+    const OPTIONS_WORDS: usize = 0x258 / 8;
+    pub type Options = [u64; OPTIONS_WORDS];
+
+    #[derive(Debug, PartialEq)]
+    pub struct Layout {
+        pub size: usize,
+        tag: usize,
+        empty_lists: &'static [usize],
+        none: &'static [usize],
+        none_dwords: &'static [usize],
+        pub content_type: usize,
+        body: usize,
+        headers: usize,
+        flags: usize,
+    }
+
+    pub(crate) const OPTIONS_218: Layout = Layout {
+        size: 0x218,
+        tag: 0x10,
+        empty_lists: &[0xc8],
+        none: &[0xd8, 0x120, 0x138, 0x150, 0x188, 0x1a0],
+        none_dwords: &[0x1c0, 0x1d0, 0x1e0],
+        content_type: 0x150,
+        body: 0x168,
+        headers: 0x1a0,
+        flags: 0x208,
+    };
+
+    pub(crate) const OPTIONS_258: Layout = Layout {
+        size: 0x258,
+        tag: 0,
+        empty_lists: &[0xd0, 0xe8],
+        none: &[0xf8, 0x140, 0x158, 0x170, 0x1a8, 0x1c0],
+        none_dwords: &[0x1e0, 0x1f0, 0x200, 0x210],
+        content_type: 0x170,
+        body: 0x188,
+        headers: 0x1c0,
+        flags: 0x240,
+    };
+
+    static LAYOUTS: [&Layout; 2] = [&OPTIONS_218, &OPTIONS_258];
+
+    const _: () = assert!(OPTIONS_218.size <= OPTIONS_WORDS * 8 && OPTIONS_258.size <= OPTIONS_WORDS * 8);
+
     const PENDING: u64 = -2i64 as u64;
     const OK: u64 = -1i64 as u64;
 
@@ -92,16 +135,11 @@ mod native {
     }
 
     impl Native {
-        pub(crate) fn options_fit(&self) -> Result<(), String> {
-            if self.options == OPTIONS * 8 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "request options are {:#x} bytes, expected {:#x}",
-                    self.options,
-                    OPTIONS * 8
-                ))
-            }
+        pub(crate) fn layout(&self) -> Result<&'static Layout, String> {
+            LAYOUTS
+                .into_iter()
+                .find(|layout| layout.size == self.options)
+                .ok_or_else(|| format!("request options are {:#x} bytes, no layout has that size", self.options))
         }
     }
 
@@ -182,7 +220,8 @@ mod native {
     struct Request {
         method: [u64; 3],
         route: String,
-        options: [u64; OPTIONS],
+        options: Options,
+        layout: &'static Layout,
         _content_type: &'static str,
         _headers: Vec<[usize; 6]>,
         _header_text: Vec<String>,
@@ -524,17 +563,53 @@ mod native {
         }
     }
 
-    pub fn defaults() -> [u64; OPTIONS] {
-        let mut options = [0u64; OPTIONS];
-        options[0x10 / 8] = 2;
-        options[0xc8 / 8] = 8;
-        for at in [0xd8, 0x120, 0x138, 0x150, 0x188, 0x1a0] {
+    fn put_bytes(options: &mut Options, at: usize, bytes: &[u8]) {
+        for (at, &byte) in (at..).zip(bytes) {
+            let shift = at % 8 * 8;
+            let word = &mut options[at / 8];
+            *word = *word & !(0xff << shift) | u64::from(byte) << shift;
+        }
+    }
+
+    fn put_words(options: &mut Options, at: usize, words: &[u64]) {
+        options[at / 8..at / 8 + words.len()].copy_from_slice(words);
+    }
+
+    pub fn defaults(layout: &Layout) -> Options {
+        let mut options = [0u64; OPTIONS_WORDS];
+        options[layout.tag / 8] = 2;
+        for &at in layout.empty_lists {
+            options[at / 8] = 8;
+        }
+        for &at in layout.none {
             options[at / 8] = u64::MAX;
         }
-        let words = options.as_mut_ptr().cast::<u32>();
-        for at in [0x1c0, 0x1d0, 0x1e0] {
-            // SAFETY: each offset is inside the buffer and u32 aligned.
-            unsafe { *words.add(at / 4) = u32::MAX };
+        for &at in layout.none_dwords {
+            put_bytes(&mut options, at, &u32::MAX.to_le_bytes());
+        }
+        options
+    }
+
+    pub(crate) fn fill(
+        layout: &Layout,
+        anonymous: bool,
+        content_type: &str,
+        body: Option<(&[u8], usize)>,
+        headers: &[[usize; 6]],
+    ) -> Options {
+        let mut options = defaults(layout);
+        if anonymous {
+            put_bytes(&mut options, layout.flags, &[1, 0, 0, 0, 1, 1]);
+        }
+        if let Some((body, static_bytes)) = body {
+            let text = [content_type.len(), content_type.as_ptr() as usize, content_type.len()];
+            put_words(&mut options, layout.content_type, &text.map(|word| word as u64));
+            let bytes = [static_bytes, body.as_ptr() as usize, body.len(), 0];
+            put_words(&mut options, layout.body, &bytes.map(|word| word as u64));
+        }
+        if !headers.is_empty() {
+            let list = [headers.len(), headers.as_ptr() as usize, headers.len()];
+            put_words(&mut options, layout.headers, &list.map(|word| word as u64));
         }
         options
     }
@@ -550,7 +625,7 @@ mod native {
     }
 
     // send_bytes output: -1 Ok (Bytes +0x30, status +0x50), else an Error.
-    unsafe fn finish(native: &Native, out: &mut [u64; 16]) -> Result<Response, String> {
+    unsafe fn finish(native: &Native, layout: &Layout, out: &mut [u64; 16]) -> Result<Response, String> {
         let words = out.as_mut_ptr();
         if out[0] == OK {
             let status = *words.cast::<u8>().add(0x50).cast::<u16>();
@@ -572,7 +647,7 @@ mod native {
         let mut text = String::new();
         if tag <= 1 {
             let mut body = [0u64; 13];
-            let options = defaults();
+            let options = defaults(layout);
             let build: extern "C-unwind" fn(*mut u64, *const u64, *const u64) = std::mem::transmute(native.body);
             build(body.as_mut_ptr(), words.add(5), options.as_ptr());
             if body[0] == OK && body[1] == 1 {
@@ -635,7 +710,7 @@ mod native {
         if out[0] == PENDING {
             return 1;
         }
-        let result = finish(native, &mut out);
+        let result = finish(native, request.layout, &mut out);
         if FIRST_ANSWER.set(()).is_ok() {
             log(&match &result {
                 Ok(response) => format!(
@@ -675,12 +750,15 @@ mod native {
             Ok(native) => native,
             Err(_) => return done(Err("RestAPI is not available on this Discord build".to_owned())),
         };
-        if let Err(err) = native.options_fit() {
-            if REFUSAL_LOGGED.set(()).is_ok() {
-                log(&format!("rest: {err}"));
+        let layout = match native.layout() {
+            Ok(layout) => layout,
+            Err(err) => {
+                if REFUSAL_LOGGED.set(()).is_ok() {
+                    log(&format!("rest: {err}"));
+                }
+                return done(Err("RestAPI is not available on this Discord build".to_owned()));
             }
-            return done(Err("RestAPI is not available on this Discord build".to_owned()));
-        }
+        };
         let core = CORE.load(Ordering::Acquire);
         if core == 0 {
             return done(Err("Discord is not ready yet".to_owned()));
@@ -694,27 +772,13 @@ mod native {
             _ => return done(Err("unsupported method".to_owned())),
         };
 
-        let mut options = defaults();
-        if anonymous {
-            // +0x208 no token, +0x20c no shared rate limiter, +0x20d no error observer.
-            options[0x208 / 8] = u64::from_le_bytes([1, 0, 0, 0, 1, 1, 0, 0]);
-        }
         let mut content_type = "";
+        let mut body = None;
         if !request["body"].is_null() {
             content_type = "application/json";
             // Phoenix's static Bytes vtable needs data that lives forever.
-            let body: &'static [u8] = Vec::leak(request["body"].to_string().into_bytes());
-            options[0x150 / 8..0x168 / 8].copy_from_slice(&[
-                content_type.len() as u64,
-                content_type.as_ptr() as u64,
-                content_type.len() as u64,
-            ]);
-            options[0x168 / 8..0x188 / 8].copy_from_slice(&[
-                native.static_bytes as u64,
-                body.as_ptr() as u64,
-                body.len() as u64,
-                0,
-            ]);
+            let bytes: &'static [u8] = Vec::leak(request["body"].to_string().into_bytes());
+            body = Some((bytes, native.static_bytes));
         }
         let header_text: Vec<String> = request["headers"]
             .as_object()
@@ -737,18 +801,13 @@ mod native {
                 ]
             })
             .collect();
-        if !headers.is_empty() {
-            options[0x1a0 / 8..0x1b8 / 8].copy_from_slice(&[
-                headers.len() as u64,
-                headers.as_ptr() as u64,
-                headers.len() as u64,
-            ]);
-        }
+        let options = fill(layout, anonymous, content_type, body, &headers);
 
         let request = Box::into_raw(Box::new(Request {
             method: [method, 0, 0],
             route: request["path"].as_str().unwrap_or_default().to_owned(),
             options,
+            layout,
             _content_type: content_type,
             _headers: headers,
             _header_text: header_text,
@@ -842,10 +901,7 @@ mod tests {
             found.map(|va| va - image.base),
             [0xad07e30, 0xc2ad620, 0x516663, 0xf67f60, 0xbc57cd9, 0x51cd13, 0x17b6d828]
         );
-        assert_eq!(
-            native.options_fit(),
-            Err("request options are 0x258 bytes, expected 0x218".to_owned())
-        );
+        assert_eq!(native.layout(), Ok(&super::native::OPTIONS_258));
         assert_eq!(
             super::native::token_field(&image),
             Ok(super::native::TokenField {
@@ -854,6 +910,93 @@ mod tests {
             })
         );
         assert_eq!(native.spawn_args, super::native::SpawnArgs::ZeroThenLocation);
+    }
+
+    const NO_TOKEN_FLAGS: u64 = 0x0000_0101_0000_0001;
+    const LOW_DWORD: u64 = 0xffff_ffff;
+
+    fn filled(layout: &super::native::Layout) -> ([u64; 75], [u64; 3]) {
+        static CONTENT_TYPE: &str = "application/json";
+        static BODY: &[u8] = b"{}";
+        let headers = vec![[1, 2, 3, 4, 5, 6]];
+        let options = super::native::fill(layout, true, CONTENT_TYPE, Some((BODY, 0x5150)), &headers);
+        let pointers = [CONTENT_TYPE.as_ptr(), BODY.as_ptr(), headers.as_ptr().cast()].map(|at| at as u64);
+        (options, pointers)
+    }
+
+    #[test]
+    fn fills_the_218_byte_options() {
+        let (options, [text, body, headers]) = filled(&super::native::OPTIONS_218);
+        let mut expected = [0u64; 75];
+        expected[0x10 / 8] = 2;
+        expected[0xc8 / 8] = 8;
+        for at in [0xd8, 0x120, 0x138, 0x188] {
+            expected[at / 8] = u64::MAX;
+        }
+        expected[0x150 / 8..0x168 / 8].copy_from_slice(&[16, text, 16]);
+        expected[0x168 / 8..0x188 / 8].copy_from_slice(&[0x5150, body, 2, 0]);
+        expected[0x1a0 / 8..0x1b8 / 8].copy_from_slice(&[1, headers, 1]);
+        for at in [0x1c0, 0x1d0, 0x1e0] {
+            expected[at / 8] = LOW_DWORD;
+        }
+        expected[0x208 / 8] = NO_TOKEN_FLAGS;
+        assert_eq!(options, expected);
+    }
+
+    #[test]
+    fn fills_the_258_byte_options() {
+        let (options, [text, body, headers]) = filled(&super::native::OPTIONS_258);
+        let mut expected = [0u64; 75];
+        expected[0] = 2;
+        expected[0xd0 / 8] = 8;
+        expected[0xe8 / 8] = 8;
+        for at in [0xf8, 0x140, 0x158, 0x1a8] {
+            expected[at / 8] = u64::MAX;
+        }
+        expected[0x170 / 8..0x188 / 8].copy_from_slice(&[16, text, 16]);
+        expected[0x188 / 8..0x1a8 / 8].copy_from_slice(&[0x5150, body, 2, 0]);
+        expected[0x1c0 / 8..0x1d8 / 8].copy_from_slice(&[1, headers, 1]);
+        for at in [0x1e0, 0x1f0, 0x200, 0x210] {
+            expected[at / 8] = LOW_DWORD;
+        }
+        expected[0x240 / 8] = NO_TOKEN_FLAGS;
+        assert_eq!(options, expected);
+    }
+
+    #[test]
+    fn leaves_content_type_and_headers_unset_without_them() {
+        let options = super::native::fill(&super::native::OPTIONS_258, false, "", None, &[]);
+        assert_eq!(
+            [0x170, 0x188, 0x1c0, 0x240].map(|at| options[at / 8]),
+            [u64::MAX, 0, u64::MAX, 0]
+        );
+        let options = super::native::fill(&super::native::OPTIONS_218, false, "", None, &[]);
+        assert_eq!(
+            [0x150, 0x168, 0x1a0, 0x208].map(|at| options[at / 8]),
+            [u64::MAX, 0, u64::MAX, 0]
+        );
+    }
+
+    #[test]
+    fn refuses_an_options_size_without_a_layout() {
+        let native = super::native::Native {
+            send_bytes: 0,
+            join_drop: 0,
+            box_drop: 0,
+            error_drop: 0,
+            body: 0,
+            static_bytes: 0,
+            options: 0x238,
+            token: super::native::TokenField {
+                client: 0x6e8,
+                no_token: 0xf0,
+            },
+            spawn_args: super::native::SpawnArgs::ZeroThenLocation,
+        };
+        assert_eq!(
+            native.layout(),
+            Err("request options are 0x238 bytes, no layout has that size".to_owned())
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread::LocalKey;
 
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
@@ -28,6 +28,7 @@ static POST_NONCE: AtomicUsize = AtomicUsize::new(0);
 static SEND_BYTES: AtomicUsize = AtomicUsize::new(0);
 static BODY: AtomicUsize = AtomicUsize::new(0);
 static STATIC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
 static CANCELLED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 thread_local! {
@@ -198,7 +199,10 @@ extern "C" fn edit(
     // SAFETY: send_bytes gets a Method, a borrowed route, an optional &Value and
     // options that live in the caller's future.
     catch_unwind(AssertUnwindSafe(|| unsafe {
-        if body.is_null() || *method != PATCH || *options.add(0x150 / 8) != u64::MAX {
+        let Some(layout) = LAYOUT.get() else {
+            return false;
+        };
+        if body.is_null() || *method != PATCH || *options.add(layout.content_type / 8) != u64::MAX {
             return false;
         }
         let route = std::str::from_utf8(std::slice::from_raw_parts(route, len)).unwrap_or_default();
@@ -215,7 +219,7 @@ extern "C" fn edit(
             return false;
         }
         let mut built = [0u64; 13];
-        let defaults = rest::defaults();
+        let defaults = rest::defaults(layout);
         let build: extern "C-unwind" fn(*mut u64, *const u64, *const u64) =
             std::mem::transmute(BODY.load(Ordering::Relaxed));
         build(built.as_mut_ptr(), body, defaults.as_ptr());
@@ -239,7 +243,7 @@ extern "C" fn edit(
                     json["content"] = next.into();
                     // Phoenix's static Bytes vtable needs data that lives forever.
                     let body: &'static [u8] = Vec::leak(json.to_string().into_bytes());
-                    options.add(0x150 / 8).cast::<[u64; 7]>().write([
+                    options.add(layout.content_type / 8).cast::<[u64; 7]>().write([
                         0,
                         JSON_TYPE.as_ptr() as u64,
                         JSON_TYPE.len() as u64,
@@ -436,8 +440,9 @@ pub fn install(image: &Image) -> String {
         (flag_at, flag as *const () as usize, &FLAG),
         (post_at, post as *const () as usize, &OUTBOX),
     ];
-    let edits = native.options_fit();
-    if edits.is_ok() {
+    let edits = native.layout();
+    if let Ok(layout) = edits {
+        let _ = LAYOUT.set(layout);
         hooks.push((native.send_bytes, eq_send_bytes as *const () as usize, &SEND_BYTES));
     }
     // SAFETY: each target starts a function with the ABI of its detour, and this runs before Phoenix has a thread.
@@ -445,7 +450,7 @@ pub fn install(image: &Image) -> String {
         return format!("messages: {err}");
     }
     match edits {
-        Ok(()) => format!(
+        Ok(_) => format!(
             "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x}, {flag_at:#x} and {:#x}",
             native.send_bytes
         ),

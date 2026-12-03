@@ -417,7 +417,7 @@ unsafe extern "C" fn render_view(sret: *mut u8, _view: *const u8, window: *mut c
     let mut built = ModalBuffer([0; 0x400]);
     RENDER_APP.store(_app as usize, Ordering::Relaxed);
     RENDER_WINDOW.store(window as usize, Ordering::Relaxed);
-    let mut body = content(&Gpui, name);
+    let mut body = super::render_with_app(_app, || content(&Gpui, name));
     RENDER_APP.store(0, Ordering::Relaxed);
     RENDER_WINDOW.store(0, Ordering::Relaxed);
     // SAFETY: the Modal builders move their inputs; both buffers fit the Modal.

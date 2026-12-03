@@ -101,10 +101,17 @@ pub struct Builders {
     pub raster: Raster,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasterArg {
+    Location,
+    App,
+}
+
 pub struct Raster {
     pub construct: usize,
     pub add: usize,
     pub style_box: usize,
+    pub fourth: RasterArg,
 }
 
 impl Raster {
@@ -118,20 +125,21 @@ impl Raster {
                 let Ok(code) = decode(image, site, 0x20) else {
                     continue;
                 };
-                let passes_location = code
+                let fourth = code
                     .into_iter()
                     .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
-                    .any(|ins| {
-                        ins.op0_register() == args[3]
-                            && ins.op1_kind() == OpKind::Memory
-                            && (ins.mnemonic() == Mnemonic::Mov
-                                || (ins.mnemonic() == Mnemonic::Lea && ins.is_ip_rel_memory_operand()))
+                    .filter(|ins| ins.op0_register() == args[3] && ins.op1_kind() == OpKind::Memory)
+                    .find_map(|ins| match ins.mnemonic() {
+                        Mnemonic::Lea if ins.is_ip_rel_memory_operand() => Some(RasterArg::Location),
+                        Mnemonic::Mov if !ins.is_ip_rel_memory_operand() => Some(RasterArg::App),
+                        _ => None,
                     });
-                if !passes_location {
-                    continue;
-                }
+                let Some(fourth) = fourth else { continue };
                 let calls = direct_calls(image, site, 0x85, false)?;
                 if let [construct, width, height, add] = calls.as_slice() {
+                    if fourth == RasterArg::App && !reads_before_call(image, *construct, args[3])? {
+                        continue;
+                    }
                     let style_box = load(image, *width, args[1])?;
                     let secondary = load(image, *height, args[1])?;
                     let extent = immediate(image, *add, args32[2])?;
@@ -140,6 +148,7 @@ impl Raster {
                             construct: *construct,
                             add: *add,
                             style_box,
+                            fourth,
                         });
                     }
                 }
@@ -150,6 +159,13 @@ impl Raster {
             _ => Err("native raster image builders not unique".to_owned()),
         }
     }
+}
+
+fn reads_before_call(image: &Image, function: usize, register: Register) -> Result<bool, String> {
+    Ok(decode(image, function, 0x60)?
+        .into_iter()
+        .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
+        .any(|ins| ins.op_count() > 1 && ins.op1_kind() == OpKind::Register && ins.op1_register() == register))
 }
 
 pub struct SvgBuilders {
@@ -1067,6 +1083,7 @@ mod tests {
             .map(rva),
             [0x59ca20, 0x59cad0, 0x59d6c0, 0x9e746b0, 0xa113d70],
         );
+        assert_eq!(builders.raster.fourth, RasterArg::App);
         let s = &sidebar;
         assert_eq!(
             [

@@ -11,7 +11,7 @@ use crate::utils::image::Image;
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind};
 use locate::direct_calls;
 pub use locate::{anchor, asset_loader, install, readiness, sidebar, SharedString, Sidebar};
-use locate::{Basics, Builders, Style, BASICS, PREPARED};
+use locate::{Basics, Builders, RasterArg, Style, BASICS, PREPARED};
 pub use modal::{prepare_modals, remember_workspace};
 
 #[repr(C, align(16))]
@@ -114,6 +114,15 @@ const STYLE_REFINEMENT_SIZE: usize = 0x280;
 // App's clipboard read, ClipboardItem::text and the drops of the item and the text.
 static CLIPBOARD: OnceLock<(usize, usize, [usize; 2], [usize; 2])> = OnceLock::new();
 static CLICK_APP: AtomicUsize = AtomicUsize::new(0);
+static IMAGE_APP: AtomicUsize = AtomicUsize::new(0);
+static IMAGE_SKIP_LOGGED: OnceLock<()> = OnceLock::new();
+
+pub fn render_with_app<R>(app: *mut c_void, render: impl FnOnce() -> R) -> R {
+    IMAGE_APP.store(app as usize, Ordering::Relaxed);
+    let rendered = render();
+    IMAGE_APP.store(0, Ordering::Relaxed);
+    rendered
+}
 
 // Phoenix's text input pastes from a future whose spawner first reads the clipboard
 // through App, then hands the item to a paste fn that starts with ClipboardItem::text.
@@ -699,18 +708,24 @@ impl Gpui {
         let mut layer = self.style(self.div(), |style| style.px::<2>(style.layout.size, size));
         let controls = &CONTROLS.get().unwrap().builders;
         let raster = &controls.raster;
+        let fourth = match raster.fourth {
+            RasterArg::Location => BASICS.get().unwrap().location,
+            RasterArg::App => IMAGE_APP.load(Ordering::Relaxed),
+        };
+        if fourth == 0 {
+            if IMAGE_SKIP_LOGGED.set(()).is_ok() {
+                crate::log("settings: images skipped, no app outside a native render");
+            }
+            return layer;
+        }
         let mut img = Svg([0; 0x600]);
         let mut out = Div([0; 0x88]);
-        // SAFETY: the decoded builders construct and consume the host Img.
+        // SAFETY: the decoded builders construct and consume the host Img. The last
+        // argument is what the balance card passes there: its Location, or the App.
         unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, *const u8) = transmute(raster.construct);
+            let new: extern "C" fn(*mut u8, *const u8, usize, usize) = transmute(raster.construct);
             let add: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(raster.add);
-            new(
-                img.0.as_mut_ptr(),
-                asset.as_ptr(),
-                asset.len(),
-                BASICS.get().unwrap().location as *const u8,
-            );
+            new(img.0.as_mut_ptr(), asset.as_ptr(), asset.len(), fourth);
             let ptr = img.0.as_ptr().add(raster.style_box).cast::<*mut u8>().read_unaligned();
             let style = Style {
                 ptr,

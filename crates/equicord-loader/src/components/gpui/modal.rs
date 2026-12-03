@@ -253,7 +253,7 @@ unsafe extern "C" fn on_workspace(
                 builder(body.as_mut_ptr(), &records[0], &records[1], &records[2]);
                 let drop: extern "C" fn(*mut u8) = transmute(cancel_drop);
                 drop(body.as_mut_ptr());
-                body.as_mut_ptr().cast::<u64>().write_unaligned(0);
+                info_records(&mut body);
             }
         }
         let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(modals.api);
@@ -272,6 +272,11 @@ unsafe extern "C" fn on_workspace(
             app,
         );
     }
+}
+
+fn info_records(body: &mut [u8; 0x100]) {
+    body[..8].fill(0);
+    body[CONFIRM_RECORDS_BODY - 8] = 0;
 }
 
 unsafe extern "C" fn on_close(_action: *const usize, _window: *mut c_void, _app: *mut c_void) {}
@@ -1922,6 +1927,18 @@ mod tests {
             inputs.as_ref().map_err(String::as_str),
             expected.inputs.as_ref().map_err(|e| *e)
         );
+    }
+
+    #[test]
+    fn an_info_records_body_has_no_cancel_and_the_neutral_style() {
+        let mut body = [0x5a; 0x100];
+        body[..8].copy_from_slice(&1u64.to_le_bytes());
+        body[0xe8] = 2;
+        info_records(&mut body);
+        let mut expected = [0x5a; 0x100];
+        expected[..8].fill(0);
+        expected[0xe8] = 0;
+        assert_eq!(body, expected);
     }
 
     #[test]

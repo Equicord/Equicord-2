@@ -234,7 +234,7 @@ mod tests {
         };
         let (builder, store) = super::locate(&image).unwrap();
         let rva = |address: usize| address - image.base;
-        assert_eq!(rva(builder), 0x9262575);
+        assert_eq!(rva(builder), 0x8740983);
         assert_eq!(
             (
                 rva(store.read),
@@ -243,10 +243,10 @@ mod tests {
                 store.users,
                 store.current
             ),
-            (0xb1c40, 0xc790610, 0xf05243, 0x43e0, 0x8d68)
+            (0xaa417c0, 0xbc26850, 0x3330, 0x2fe0, 0x89b8)
         );
         assert_eq!(
-            super::store_at(&image, image.base + 0xab0a07).err().as_deref(),
+            super::store_at(&image, image.base + 0x873fe54).err().as_deref(),
             Some("users map missing")
         );
     }

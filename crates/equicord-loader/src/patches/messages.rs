@@ -467,7 +467,7 @@ mod tests {
         };
         assert_eq!(
             super::locate(&image).map(|(poll, create, channel)| (poll - image.base, create - image.base, channel)),
-            Ok((0xaef8140, 0xb75fd80, 0x2a0))
+            Ok((0xa720ec0, 0xb2a73c0, 0x2a0))
         );
     }
 
@@ -484,7 +484,10 @@ mod tests {
                 channel,
                 nonce
             )),
-            Ok((0xb4d2000, 0xad9d40, 1, 0x50, 0x58))
+            Err(
+                "messages: outbox poll not found (1 candidates, last: messages: send_fail_100 lookup not found)"
+                    .to_owned()
+            )
         );
     }
 

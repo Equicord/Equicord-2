@@ -1262,7 +1262,7 @@ mod tests {
 
     #[test]
     fn locates_overlay() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0x9dda2d0), ("EQUICORD_TEST_ELF", 0x1675ce90)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", 0x9c9e3c0), ("EQUICORD_TEST_ELF", 0x1675ce90)] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1277,7 +1277,7 @@ mod tests {
         for (variable, expected) in [
             (
                 "EQUICORD_TEST_PE",
-                (0xa206630, 0xceea010, [0xa241500, 0x8acfee0], [0x14df0, 0x8acfe20]),
+                (0x9debb10, 0xcad7c70, [0x9e8a080, 0x10aa460], [0x28670, 0x1f07da0]),
             ),
             (
                 "EQUICORD_TEST_ELF",
@@ -1303,7 +1303,7 @@ mod tests {
     #[test]
     fn locates_controls() {
         for (variable, expected) in [
-            ("EQUICORD_TEST_PE", [0x98, 0xb0, 0x315, 0x30b]),
+            ("EQUICORD_TEST_PE", [0x98, 0xb0, 0x325, 0x31b]),
             ("EQUICORD_TEST_ELF", [0x98, 0xb0, 0x315, 0x30b]),
         ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
@@ -1326,7 +1326,10 @@ mod tests {
 
     #[test]
     fn locates_button_and_switch_fields() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for (variable, fields) in [
+            ("EQUICORD_TEST_PE", (0x312, 0x315)),
+            ("EQUICORD_TEST_ELF", (0x302, 0x305)),
+        ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1334,7 +1337,7 @@ mod tests {
             let basics = locate::basics(&image, developer_mode).unwrap();
             let controls = controls(&image, developer_mode, &basics).unwrap();
             let builders = &controls.builders;
-            assert_eq!(prepare_button_fields(&image, builders.button_size), Ok((0x302, 0x305)));
+            assert_eq!(prepare_button_fields(&image, builders.button_size), Ok(fields));
             assert_eq!(
                 prepare_switch_disabled(&image, builders.switch_new, builders.switch_size),
                 Ok(0x251)

@@ -253,7 +253,7 @@ mod tests {
                 popout.into_iter().map(rva).collect::<Vec<_>>(),
                 resolver.map(rva)
             ),
-            (0x522d5f, 0x4d8670, vec![0x54d019], Some(0x4d88fe))
+            (0x6448a0f, 0x6448723, vec![0x648605d], Some(0x5f1e23a))
         );
     }
 }

@@ -1118,11 +1118,11 @@ mod tests {
                 .map(|at| at - image.base)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(at_column(b"ops\\messages.rs", 79), [0x170f3ce0]);
-        assert_eq!(at_column(b"messages.rs", 79), [0x170f3ce0]);
-        assert_eq!(at_column(b"ops/messages.rs", 79), [0x170f3ce0]);
+        assert_eq!(at_column(b"ops\\messages.rs", 79), [0x175a28d0]);
+        assert_eq!(at_column(b"messages.rs", 79), [0x175a28d0]);
+        assert_eq!(at_column(b"ops/messages.rs", 79), [0x175a28d0]);
         assert!(at_column(b"ops\\messages.rs", 78).is_empty());
-        assert_eq!(image.location(b"messages.rs", 574, 79), [image.base + 0x170f3ce0]);
+        assert_eq!(image.location(b"messages.rs", 590, 79), [image.base + 0x175a28d0]);
     }
 
     #[test]

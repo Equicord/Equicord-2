@@ -1080,8 +1080,7 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
             let input_new = *direct_calls(image, start, label - start, false)?
                 .last()
                 .ok_or("TextInput::new missing")?;
-            let into_any: Vec<usize> = image
-                .find(b"mana_html::hosted::text_input::TextInput")
+            let into_any: Vec<usize> = hosted_type(image, "text_input::TextInput")
                 .into_iter()
                 .flat_map(|name| image.lea_refs(name))
                 .filter_map(|site| image.function_start(site))
@@ -1278,8 +1277,7 @@ fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
         .first()
         .ok_or("upgrade missing")?;
     // Modal into AnyElement first copies the Modal into the element, then names its type.
-    let mut converts: Vec<usize> = image
-        .find(b"mana_html::hosted::modal::Modal")
+    let mut converts: Vec<usize> = hosted_type(image, "modal::Modal")
         .into_iter()
         .flat_map(|string| image.lea_refs(string))
         .filter_map(|site| {
@@ -1320,6 +1318,13 @@ fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
         return Err("view modal layout changed".to_owned());
     }
     Ok(views)
+}
+
+fn hosted_type(image: &Image, path: &str) -> Vec<usize> {
+    ["leyline", "mana_html"]
+        .into_iter()
+        .flat_map(|krate| image.find(format!("{krate}::hosted::{path}").as_bytes()))
+        .collect()
 }
 
 fn code(image: &Image, start: usize, len: usize) -> Result<Vec<Instruction>, String> {

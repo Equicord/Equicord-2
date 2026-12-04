@@ -722,15 +722,20 @@ mod native {
         };
 
         // The transport turns this message into its error with a helper that only calls str::to_owned.
-        let sites: Vec<usize> = image
+        let mut messages: Vec<usize> = image
             .find(b"a host file body needs the host's transport")
             .into_iter()
             .flat_map(|at| image.lea_refs(at))
+            .filter_map(first_call)
             .collect();
-        let [site] = sites[..] else {
-            return Err(format!("transport error site not unique ({} matches)", sites.len()));
+        messages.sort_unstable();
+        messages.dedup();
+        let [message] = messages[..] else {
+            return Err(format!(
+                "transport error helper not unique ({} matches)",
+                messages.len()
+            ));
         };
-        let message = first_call(site).ok_or("transport error helper not found")?;
         let to_owned = match callees(image, message)[..] {
             [to_owned] => to_owned,
             ref found => return Err(format!("str::to_owned not found ({} calls)", found.len())),

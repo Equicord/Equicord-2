@@ -1421,7 +1421,7 @@ mod tests {
                 continue;
             };
             println!("{variable}: load {:?}", started.elapsed());
-            let location = image.location(b"typing.rs", 81, 14)[0];
+            let location = image.locations_at_column(b"ops/typing.rs", 14)[0];
             for _ in 0..2 {
                 let started = std::time::Instant::now();
                 let function = image.function_start(image.lea_refs(location)[0]).unwrap();

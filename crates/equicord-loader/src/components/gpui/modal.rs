@@ -474,7 +474,10 @@ fn profile_drop(profile: &Profile) -> Option<usize> {
             let sret = instructions[..call].iter().rev().find_map(slot)?;
             let after = &instructions[call + 1..];
             let next = after.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?;
-            if next == 0 || slot(&after[next - 1]) != Some(sret) {
+            if next == 0
+                || slot(&after[next - 1]) != Some(sret)
+                || after[..next].iter().any(Instruction::is_jcc_short_or_near)
+            {
                 return None;
             }
             direct_calls(&image, after[next].ip() as usize, after[next].len(), false)
@@ -2931,17 +2934,17 @@ mod tests {
             "EQUICORD_TEST_PE",
             Expected {
                 modals: [
-                    0x360, 0xe90ab5, 0x1fb0d0, 0x28, 0x238, 0x1fa690, 0x139646, 0x8f0, 0x816d8b8, 0xf0,
+                    0x360, 0x1c0a58, 0x9db9750, 0x28, 0x250, 0x9debb40, 0x85b845e, 0x8e8, 0x74310c7, 0xf0,
                 ],
-                tooltip: (0x250, 0x319),
-                views: [0x8e0, 0x938, 0x33c000, 0x96cf830, 0x8f57767, 0x9b72db0, 0x368, 0x218],
-                confirm: Ok(Confirm::Records { cancel_drop: 0xf6a7d0 }),
-                scope: Ok(0x9146ec7),
+                tooltip: (0x260, 0x329),
+                views: [0x8d8, 0x930, 0x9df2b00, 0x8f3c2d0, 0x854321f, 0x9622af0, 0x3b0, 0x240],
+                confirm: Ok(Confirm::Records { cancel_drop: 0x861a7 }),
+                scope: Ok(0x85f999e),
                 avatars: Ok([
-                    0x91ede92, 0x9262575, 0x88029de, 0xaddcd0, 0x8f601e5, 0x96e5b20, 0x6eb160, 0x179,
+                    0x87337f7, 0x8740983, 0x798c85b, 0x97ca0a0, 0xd408444, 0x888a330, 0x9945390, 0x17a,
                 ]),
-                profile: Ok([0xab0, 0x8fd6130, 0x51, 0x902f12e, 0xf68b30]),
-                inputs: Ok([0x1fb0d0, 0x7c4a56d, 0x88162dd, 0x9520f40, 0x2a950ca, 0x98, 0xe8]),
+                profile: Ok([0xaa8, 0x864cafe, 0x51, 0x8670605, 0x833d0]),
+                inputs: Ok([0x9db9750, 0xd7e5163, 0xd40ee9d, 0x8b824c0, 0xd44ee15, 0x98, 0xe8]),
             },
         );
     }
@@ -2971,7 +2974,7 @@ mod tests {
 
     #[test]
     fn locates_the_placeholder_setter() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0x8815f26), ("EQUICORD_TEST_ELF", 0x1513ec92)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", 0xd40e93c), ("EQUICORD_TEST_ELF", 0x1513ec92)] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };

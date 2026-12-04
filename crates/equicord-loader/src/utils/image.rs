@@ -1128,14 +1128,14 @@ mod tests {
     #[test]
     fn locates_typing_entry_through_its_location() {
         for (variable, expected) in [
-            ("EQUICORD_TEST_PE", Some([0x17117788, 0xac0b3b, 0xac0830])),
+            ("EQUICORD_TEST_PE", Some([0x175c6ba0, 0xab3c520, 0xab3c120])),
             ("EQUICORD_TEST_ELF", None),
             ("EQUICORD_TEST_MACHO", Some([0x14bbcc50, 0x964286c, 0x96425a0])),
         ] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
-            let locations = image.location(b"typing.rs", 81, 14);
+            let locations = image.locations_at_column(b"ops/typing.rs", 14);
             assert_eq!(locations.len(), 1);
             let refs = image.lea_refs(locations[0]);
             assert_eq!(refs.len(), 1);

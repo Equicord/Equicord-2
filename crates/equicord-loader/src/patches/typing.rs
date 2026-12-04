@@ -12,29 +12,23 @@ use crate::utils::image::Image;
 static SILENT: AtomicBool = AtomicBool::new(false);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 
-type Entry = extern "C-unwind" fn(usize, u64, *const u8, usize, usize);
+type Entry = extern "C-unwind" fn(usize, usize, usize, usize, usize, usize);
 
-extern "C-unwind" fn detour(handle: usize, channel: u64, text: *const u8, len: usize, flag: usize) {
+extern "C-unwind" fn detour(handle: usize, arg1: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usize) {
     if SILENT.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: set before the entry is patched.
     let original: Entry = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
-    original(handle, channel, text, len, flag);
+    original(handle, arg1, arg2, arg3, arg4, arg5);
 }
 
 fn entry(image: &Image) -> Result<usize, String> {
-    let found: Vec<usize> = image
-        .location(b"typing.rs", 81, 14)
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .collect();
-    let [lea] = found.as_slice() else {
+    let found = image.functions_at_column(b"ops/typing.rs", 14);
+    let [(start, _)] = found[..] else {
         return Err(format!("typing: entry not unique ({} matches)", found.len()));
     };
-    image
-        .function_start(*lea)
-        .ok_or_else(|| format!("typing: no function around {lea:#x}"))
+    Ok(start)
 }
 
 pub fn install(image: &Image) -> String {
@@ -42,8 +36,8 @@ pub fn install(image: &Image) -> String {
         Ok(target) => target,
         Err(error) => return error,
     };
-    // SAFETY: target starts the function that spawns the typing.rs:81 task, and
-    // the detour matches its ABI.
+    // SAFETY: target starts the function that spawns the ops/typing.rs column 14 task,
+    // and the detour forwards every argument it takes.
     match unsafe { Hook::install(target, detour as *const () as usize, &TRAMPOLINE) } {
         Ok(_) => {
             natives::register("setSilentTyping", |args| {
@@ -63,7 +57,7 @@ mod tests {
 
     #[test]
     fn locates_the_entry() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0xac0830), ("EQUICORD_TEST_ELF", 0xbb84530)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", 0xab3c120), ("EQUICORD_TEST_ELF", 0xbb84530)] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };

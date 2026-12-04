@@ -1394,7 +1394,9 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
                 .take_while(|ins| {
                     ins.mnemonic() == Mnemonic::Mov
                         && ins.op0_kind() == OpKind::Register
-                        && ins.op1_kind() == OpKind::Register
+                        && (ins.op1_kind() == OpKind::Register
+                            || (ins.op1_kind() == OpKind::Memory
+                                && matches!(ins.memory_base(), Register::RSP | Register::RBP)))
                         && ins.op0_register() != args[3]
                 })
                 .count();

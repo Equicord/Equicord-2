@@ -817,11 +817,15 @@ mod native {
             .collect();
         messages.sort_unstable();
         messages.dedup();
-        let [message] = messages[..] else {
-            return Err(format!(
-                "transport error helper not unique ({} matches)",
-                messages.len()
-            ));
+        let message = match messages[..] {
+            [message] => message,
+            [] => return Err("transport error helper not found".to_owned()),
+            _ => {
+                return Err(format!(
+                    "transport error helper not unique ({} matches)",
+                    messages.len()
+                ))
+            }
         };
         let to_owned = match callees(image, message)[..] {
             [to_owned] => to_owned,

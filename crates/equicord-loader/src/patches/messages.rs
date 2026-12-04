@@ -213,7 +213,12 @@ extern "C" fn edit(
             return false;
         };
         let sending = *method == POST_METHOD;
-        if body.is_null() || !sending && *method != PATCH || *options.add(layout.content_type / 8) != u64::MAX {
+        let typed = |at: usize| *options.add(at / 8) != u64::MAX;
+        if body.is_null()
+            || !sending && *method != PATCH
+            || typed(layout.content_type)
+            || layout.parts_content_type.is_some_and(typed)
+        {
             return false;
         }
         if sending && FLAGGED.lock().map_or(true, |flagged| flagged.is_empty()) {
@@ -341,15 +346,37 @@ fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
     .named("messages: send poll")
 }
 
-// The POST poll calls the fault flag lookup as `mov rcx, [fut+client]; mov dl, index`, and the
-// lookup's name table has "send_fail_100" at that index. It later passes the client, channel id
-// and nonce in rcx, rdx and r8, loaded from the future in that order.
+// The fault flag lookups load a name table with "send_fail_100" at some index, the nearest table start
+// below the name's slot that code loads. The POST poll is the caller that passes that index as
+// `mov rcx, [fut+client]; mov dl, index`. It later passes the client, channel id and nonce in rcx,
+// rdx and r8, loaded from the future in that order.
 fn outbox(image: &Image) -> Result<(usize, usize, u8, usize, usize), String> {
     let names = image.find(b"send_fail_100");
-    choose(image.functions_at_column(b"outbox.rs", 40), Survivors::One, |bounds| {
-        post_poll(image, bounds, &names)
-    })
-    .named("messages: outbox poll")
+    if names.is_empty() {
+        return Err("messages: send_fail_100 not found".to_owned());
+    }
+    let mut lookups: Vec<usize> = names
+        .iter()
+        .flat_map(|&name| image.pointer_refs(name))
+        .filter_map(|slot| {
+            (0..=usize::from(u8::MAX))
+                .map_while(|index| slot.checked_sub(8 * index))
+                .map(|table| image.lea_refs(table))
+                .find(|loads| !loads.is_empty())
+        })
+        .flatten()
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    lookups.sort_unstable();
+    lookups.dedup();
+    let mut callers: Vec<(usize, usize)> = lookups
+        .into_iter()
+        .flat_map(|lookup| image.call_refs(lookup))
+        .filter_map(|site| image.function_bounds(site))
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    choose(callers, Survivors::One, |bounds| post_poll(image, bounds, &names)).named("messages: outbox poll")
 }
 
 fn post_poll(
@@ -484,10 +511,7 @@ mod tests {
                 channel,
                 nonce
             )),
-            Err(
-                "messages: outbox poll not found (1 candidates, last: messages: send_fail_100 lookup not found)"
-                    .to_owned()
-            )
+            Ok((0xae00be0, 0xa817a50, 1, 0x50, 0x58))
         );
     }
 
@@ -504,11 +528,29 @@ mod tests {
         for at in names {
             bytes[at - start..at - start + 13].fill(0);
         }
-        let err = super::outbox(&image).unwrap_err();
-        assert!(err.starts_with("messages: outbox poll not found ("), "{err}");
-        assert!(
-            err.ends_with("last: messages: send_fail_100 lookup not found)"),
-            "{err}"
+        assert_eq!(
+            super::outbox(&image),
+            Err("messages: send_fail_100 not found".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_lookup_call_with_another_index_is_not_the_outbox_poll() {
+        let Some((mut memory, image)) = load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let index = image.base + 0xae01132;
+        assert_eq!(image.read(index - 1, 2), Some(&[0xb2, 1][..]));
+        let start = memory.as_ptr() as usize;
+        // SAFETY: the image was loaded into `memory`, which stays alive and is only written here.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(memory.as_mut_ptr().cast::<u8>(), memory.len() * 8) };
+        bytes[index - start] = 2;
+        assert_eq!(
+            super::outbox(&image),
+            Err(
+                "messages: outbox poll not found (11 candidates, last: messages: send_fail_100 lookup not found)"
+                    .to_owned()
+            )
         );
     }
 }

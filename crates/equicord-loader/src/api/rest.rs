@@ -78,7 +78,7 @@ mod native {
         empty_lists: &'static [usize],
         none: &'static [usize],
         none_dwords: &'static [usize],
-        parts_content_type: Option<usize>,
+        pub parts_content_type: Option<usize>,
         pub content_type: usize,
         body: usize,
         headers: usize,

@@ -3006,6 +3006,37 @@ mod tests {
     }
 
     #[test]
+    fn names_the_referenced_hosted_types_of_the_real_image() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        for (path, crate_starts, referenced) in [
+            (
+                "modal::Modal",
+                &[0x1704017d, 0x170504b0, 0x170893f0][..],
+                &[0x170504b0, 0x170893f0][..],
+            ),
+            (
+                "text_input::TextInput",
+                &[0x1703f7b9, 0x1704a948][..],
+                &[0x1704a948][..],
+            ),
+        ] {
+            let found: Vec<usize> = hosted_type(&image, path)
+                .unwrap()
+                .into_iter()
+                .map(|at| at - image.base)
+                .collect();
+            assert!(crate_starts.iter().all(|at| found.contains(at)), "{path}");
+            let refs: Vec<usize> = found
+                .into_iter()
+                .filter(|&at| !image.lea_refs(image.base + at).is_empty())
+                .collect();
+            assert_eq!(refs, referenced, "{path}");
+        }
+    }
+
+    #[test]
     fn locates_the_placeholder_setter() {
         for (variable, expected) in [("EQUICORD_TEST_PE", 0xd40e93c), ("EQUICORD_TEST_ELF", 0x1513ec92)] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {

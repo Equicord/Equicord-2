@@ -444,9 +444,9 @@ mod native {
         }
     }
 
-    // typing.rs:81 passes its Location to spawn, then drops the JoinHandle.
+    // ops/typing.rs column 14 passes its Location to spawn, then drops the JoinHandle.
     pub(super) fn spawn(image: &Image) -> Result<[usize; 2], String> {
-        let sites = located(image, b"typing.rs", 81, 14);
+        let sites = image.column_refs(b"ops/typing.rs", 14);
         let [site] = sites[..] else {
             return Err(format!("spawn caller not unique ({} matches)", sites.len()));
         };
@@ -463,7 +463,7 @@ mod native {
 
     // ASM: right after its lea the Location goes to [rsp+0x20], or to [rsp+0x28] with a 0 stored at [rsp+0x20].
     pub(super) fn spawn_args(image: &Image) -> Result<SpawnArgs, String> {
-        let sites = located(image, b"typing.rs", 81, 14);
+        let sites = image.column_refs(b"ops/typing.rs", 14);
         let [site] = sites[..] else {
             return Err(format!("spawn caller not unique ({} matches)", sites.len()));
         };

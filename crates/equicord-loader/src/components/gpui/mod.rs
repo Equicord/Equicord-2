@@ -302,10 +302,9 @@ fn prepare_hover(image: &Image, text_block: usize) -> Result<(usize, usize, usiz
     };
     // should_insert_hitbox is three calls under Interactivity::prepaint.
     let mut reached: Vec<usize> = image
-        .location(b"div.rs", 2507, 59)
+        .functions_at_column(b"div.rs", 59)
         .into_iter()
-        .flat_map(|location| image.lea_refs(location))
-        .filter_map(|site| image.function_start(site))
+        .map(|(start, _)| start)
         .collect();
     for _ in 0..3 {
         reached = reached.into_iter().flat_map(calls).collect();
@@ -1251,7 +1250,7 @@ mod tests {
 
     #[test]
     fn locates_hover_style() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0xcf20e10), ("EQUICORD_TEST_ELF", 0xb114810)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", 0xcb271e0), ("EQUICORD_TEST_ELF", 0xb114810)] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };

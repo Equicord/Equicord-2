@@ -1086,7 +1086,7 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
             let input_new = *direct_calls(image, start, label - start, false)?
                 .last()
                 .ok_or("TextInput::new missing")?;
-            let into_any: Vec<usize> = hosted_type(image, "text_input::TextInput")
+            let into_any: Vec<usize> = hosted_type(image, "text_input::TextInput")?
                 .into_iter()
                 .flat_map(|name| image.lea_refs(name))
                 .filter_map(|site| image.function_start(site))
@@ -1283,7 +1283,7 @@ fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
         .first()
         .ok_or("upgrade missing")?;
     // Modal into AnyElement first copies the Modal into the element, then names its type.
-    let mut converts: Vec<usize> = hosted_type(image, "modal::Modal")
+    let mut converts: Vec<usize> = hosted_type(image, "modal::Modal")?
         .into_iter()
         .flat_map(|string| image.lea_refs(string))
         .filter_map(|site| {
@@ -1326,11 +1326,24 @@ fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
     Ok(views)
 }
 
-fn hosted_type(image: &Image, path: &str) -> Vec<usize> {
-    ["leyline", "mana_html"]
+fn hosted_type(image: &Image, path: &str) -> Result<Vec<usize>, String> {
+    const CRATE_NAME: usize = 64;
+    let found = image.find(format!("::hosted::{path}").as_bytes());
+    if found.is_empty() {
+        return Err(format!("hosted type {path} not found"));
+    }
+    Ok(found
         .into_iter()
-        .flat_map(|krate| image.find(format!("{krate}::hosted::{path}").as_bytes()))
-        .collect()
+        .flat_map(|at| {
+            let before = image.read(at - CRATE_NAME, CRATE_NAME).unwrap_or_default();
+            let name = before
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                .count();
+            at - name..at
+        })
+        .collect())
 }
 
 fn code(image: &Image, start: usize, len: usize) -> Result<Vec<Instruction>, String> {
@@ -2969,6 +2982,26 @@ mod tests {
                 profile: Ok([0xab0, 0x1568cb5f, 0x51, 0x156f2886, 0xcc1232f]),
                 inputs: Ok([0xaf77e20, 0x108b0432, 0x1513ef4c, 0x15f9e2a0, 0xd13b3ec, 0x98, 0xe8]),
             },
+        );
+    }
+
+    #[test]
+    fn names_a_hosted_type_under_any_crate() {
+        let mut memory = vec![0u8; 0x300];
+        memory[0x200..0x222].copy_from_slice(b"Inputleyline::hosted::modal::Modal");
+        let image = Image::new(memory.as_ptr() as usize, memory.len());
+        let starts: Vec<usize> = (0x200..0x20c).map(|at| image.base + at).collect();
+        assert_eq!(hosted_type(&image, "modal::Modal"), Ok(starts));
+    }
+
+    #[test]
+    fn a_missing_hosted_type_has_its_own_reason() {
+        let mut memory = vec![0u8; 0x300];
+        memory[0x200..0x21f].copy_from_slice(b"leyline::hosted::text::TextView");
+        let image = Image::new(memory.as_ptr() as usize, memory.len());
+        assert_eq!(
+            hosted_type(&image, "modal::Modal"),
+            Err("hosted type modal::Modal not found".to_owned())
         );
     }
 

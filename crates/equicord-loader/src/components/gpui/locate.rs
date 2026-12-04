@@ -459,15 +459,16 @@ pub fn install(image: &Image, developer_mode: usize) -> Result<(), String> {
 
 pub(super) fn basics(image: &Image, developer_mode: usize) -> Result<Basics, String> {
     let (args, _) = abi(image);
-    let sign_in = anchor(image, b"tester-updates-sign-in")?;
-    let buttons = direct_calls(image, sign_in, 0x1b0, false)?;
-    let [_, _, _, _, _, row, ..] = buttons.as_slice() else {
-        return Err("Tester Updates button builders missing".to_owned());
+    let sign_in = anchor(image, b"phoenix-updates-sign-in")?;
+    let test = anchor(image, b"phoenix-external-test")?;
+    let buttons = direct_calls(image, test, 0x1b0, false)?;
+    let [_, _, _, _, _, _, _, row, ..] = buttons.as_slice() else {
+        return Err("External token row builders missing".to_owned());
     };
     let calls = direct_calls(image, *row, 0x300, true)?;
     let [div_new, _, pad_axes, div_flex, _, _, _, _, text_block, .., div_child_button, div_child] = calls.as_slice()
     else {
-        return Err("Tester Updates row builders missing".to_owned());
+        return Err("Settings row builders missing".to_owned());
     };
     let style_mut = *direct_calls(image, *pad_axes, 0x60, true)?
         .first()
@@ -974,12 +975,12 @@ pub fn builders(
         .ok_or("GPUI callback allocator missing")?;
 
     let buttons = direct_calls(image, basics.sign_in, 0x1b0, false)?;
-    let [button_new, _, _, _, on_click, ..] = buttons.as_slice() else {
-        return Err("Tester Updates button builders missing".to_owned());
+    let [button_new, on_click, ..] = buttons.as_slice() else {
+        return Err("Updates sign-in button builders missing".to_owned());
     };
     let (button_click, button_size) = callback_layout(image, *on_click)?;
     if button_size > button {
-        return Err("Tester Updates button exceeds its buffer".to_owned());
+        return Err("Updates sign-in button exceeds its buffer".to_owned());
     }
     let button_variant = decode(image, basics.sign_in, 0x50)?
         .into_iter()
@@ -990,10 +991,10 @@ pub fn builders(
                 && ins.op1_kind() == OpKind::Immediate8
                 && ins.immediate8() == 0
         })
-        .ok_or("Tester Updates button variant missing")?
+        .ok_or("Updates sign-in button variant missing")?
         .memory_displacement64() as usize;
     if button_variant >= button_size {
-        return Err("Tester Updates button variant outside its buffer".to_owned());
+        return Err("Updates sign-in button variant outside its buffer".to_owned());
     }
     Ok(Builders {
         allocate,

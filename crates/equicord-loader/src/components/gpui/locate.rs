@@ -837,7 +837,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
             let [lea, load] = pair else { return None };
             (lea.mnemonic() == Mnemonic::Lea
                 && lea.is_ip_rel_memory_operand()
-                && load.mnemonic() == Mnemonic::Movzx
+                && matches!(load.mnemonic(), Mnemonic::Movzx | Mnemonic::Mov)
                 && load.memory_size() == MemorySize::UInt16
                 && load.memory_base() == lea.op0_register()
                 && load.memory_index_scale() == 2)
@@ -1095,13 +1095,13 @@ mod tests {
         let Some((_memory, image, basics, builders, sidebar, loader)) = located(
             "EQUICORD_TEST_PE",
             [0x258, 0x400, 0x600],
-            [0x40, 0x240, 0x258, 0x2b0, 0x320, 0x31c],
+            [0x40, 0x240, 0x258, 0x2c0, 0x330, 0x32c],
             0x5bc,
         ) else {
             return;
         };
         let rva = |addr: usize| addr - image.base;
-        let thunk = decode(&image, image.base + 0x351210, 5).unwrap().decode();
+        let thunk = decode(&image, image.base + 0xcb33200, 5).unwrap().decode();
         assert_eq!(
             (thunk.mnemonic(), thunk.near_branch_target() as usize),
             (Mnemonic::Jmp, basics.into_any)
@@ -1117,7 +1117,7 @@ mod tests {
                 basics.div_child
             ]
             .map(rva),
-            [0x350730, 0x12b03678, 0x4d8070, 0x4d8100, 0x350e90, 0xfab70f, 0x35a180],
+            [0xcb0d590, 0x1390ae20, 0xcb32ca0, 0xcb33040, 0xcb1f4d0, 0xa505e, 0xca7cef0],
         );
         assert_eq!(
             [
@@ -1130,7 +1130,7 @@ mod tests {
                 builders.button_new
             ]
             .map(rva),
-            [0x8c236a6, 0x6eeac0, 0xa1d78b0, 0x10b6a34, 0x8f689ce, 0xfc122d, 0x92a9e7a],
+            [0x7a619e9, 0xca7cf80, 0xca78cf0, 0x1c11a2, 0xd6f917d, 0xaf811, 0x8816c4f],
         );
         assert_eq!(
             [
@@ -1141,7 +1141,7 @@ mod tests {
                 builders.raster.add
             ]
             .map(rva),
-            [0x59ca20, 0x59cad0, 0x59d6c0, 0x9e746b0, 0xa113d70],
+            [0xcb0d790, 0x9952880, 0x9c9e250, 0x99dc5c0, 0x9cb1fa0],
         );
         assert_eq!(builders.raster.fourth, RasterArg::App);
         let s = &sidebar;
@@ -1158,16 +1158,16 @@ mod tests {
                 loader
             ]
             .map(rva),
-            [0xeb0184, 0xe90c0e, 0xea1083, 0x202e10, 0xe9be58, 0xeaebef, 0x12b03338, 0x12b17690, 0xd49ab4],
+            [0x1836ea, 0x180b21, 0x8641aca, 0x9862ff0, 0x8641aa2, 0x8642311, 0x1390aae0, 0x1392bcd8, 0x7dba5ae],
         );
         assert_eq!(
             [&s.table_starts, &s.table_ends, &s.bounds, &s.icon_sites]
                 .map(|sites| sites.iter().map(|&site| rva(site)).collect::<Vec<_>>()),
             [
-                vec![0x105d8b3, 0x10ad2cd, 0x10ad39a],
-                vec![0x105d8c2],
-                vec![0x10ad2bc],
-                vec![0x10ad8ce]
+                vec![0x182e09, 0x1b721c, 0x1b72e8],
+                vec![0x182e18],
+                vec![0x182e38, 0x1b720b],
+                vec![0x1b77c2]
             ],
         );
     }

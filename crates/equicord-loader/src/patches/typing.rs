@@ -31,6 +31,7 @@ const FIRST_STACK_ARGUMENT: i64 = 0x28;
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     NotUnique(usize),
+    NoFunction(usize),
     Unreadable,
     UnknownFrame(usize),
     TooFewArguments(usize),
@@ -41,6 +42,7 @@ impl Refusal {
     fn describe(&self) -> String {
         match self {
             Refusal::NotUnique(found) => format!("typing: entry not unique ({found} matches)"),
+            Refusal::NoFunction(site) => format!("typing: no function around {site:#x}"),
             Refusal::Unreadable => "typing: entry code outside the image".to_owned(),
             Refusal::UnknownFrame(at) => format!("typing: entry stack frame not understood at {at:#x}"),
             Refusal::TooFewArguments(found) => {
@@ -54,7 +56,13 @@ impl Refusal {
 }
 
 fn locate(image: &Image) -> Result<(usize, usize), Refusal> {
-    let found = image.functions_at_column(b"ops/typing.rs", 14);
+    let mut found = image
+        .column_refs(b"ops/typing.rs", 14)
+        .into_iter()
+        .map(|site| image.function_bounds(site).ok_or(Refusal::NoFunction(site)))
+        .collect::<Result<Vec<_>, _>>()?;
+    found.sort_unstable();
+    found.dedup();
     let [bounds] = found[..] else {
         return Err(Refusal::NotUnique(found.len()));
     };

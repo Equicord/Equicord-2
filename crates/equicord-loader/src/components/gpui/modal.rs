@@ -756,7 +756,7 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         })
         .filter(|&(_, target)| !(start..end).contains(&target))
         .partition(|&(at, _)| at < site);
-    let (Some(&(_, new)), [_, (_, from_string), (_, flag), (_, source), ..]) = (before.last(), after.as_slice()) else {
+    let (Some(&(_, new)), [_, (_, from_string), setters @ ..]) = (before.last(), after.as_slice()) else {
         return Err("avatar preview calls missing".to_owned());
     };
     // Avatar::new sets the ring (none) and the size index (3, 32px) with one word
@@ -792,15 +792,18 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         ));
     };
     let into_any = *into_any;
-    let avatar_len = code(image, *source, 0x100)?
-        .windows(4)
-        .find(|copy| {
-            copy[0].mnemonic() == Mnemonic::Mov
+    let copied_len = |setter: usize| {
+        code(image, setter, 0x100).ok()?.windows(4).find_map(|copy| {
+            (copy[0].mnemonic() == Mnemonic::Mov
                 && copy[0].op0_register() == args32[2]
                 && copy[0].op1_kind() == OpKind::Immediate32
-                && copy[1..].iter().any(|ins| ins.mnemonic() == Mnemonic::Call)
+                && copy[1..].iter().any(|ins| ins.mnemonic() == Mnemonic::Call))
+            .then(|| copy[0].immediate32() as usize)
         })
-        .map(|copy| copy[0].immediate32() as usize)
+    };
+    let (flag, source, avatar_len) = setters
+        .windows(2)
+        .find_map(|pair| Some((pair[0].1, pair[1].1, copied_len(pair[1].1)?)))
         .ok_or("Avatar size missing from its source setter")?;
     if size >= avatar_len || avatar_len > size_of::<AvatarBuffer>() {
         return Err(format!(
@@ -847,9 +850,9 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         session,
         url,
         image: *from_string,
-        image_flag: *flag,
+        image_flag: flag,
         new,
-        source: *source,
+        source,
         into_any,
         size,
     })

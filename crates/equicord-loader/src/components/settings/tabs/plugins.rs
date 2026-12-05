@@ -94,19 +94,18 @@ fn avatar(id: u64) -> Option<&'static str> {
     }
     avatars.insert(id, None);
     drop(avatars);
-    let request = serde_json::json!({ "method": "GET", "path": format!("/users/{id}/profile") }).to_string();
+    let route = format!("/users/{id}/profile");
+    let request = serde_json::json!({ "method": "GET", "path": route }).to_string();
     rest::send(&request, move |result| {
-        // Discord refuses profiles of users you share no server with; those get the default avatar.
-        let user = match result {
-            Ok(response) if response.status == 200 => serde_json::from_str::<Value>(&response.text).unwrap_or_default(),
-            failed => {
-                let reason = failed.map_or_else(|err| err, |response| refusal(&response));
-                crate::log(&format!("plugins: avatar {id} lookup failed: {reason}"));
+        let hash = match lookup(result) {
+            Lookup::Avatar(hash) => Some(hash),
+            Lookup::NoAvatar => None,
+            Lookup::Refused(reason) => {
+                crate::log(&format!("plugins: avatar lookup GET {route} failed: {reason}"));
                 REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
-                Value::Null
+                None
             }
         };
-        let hash = user["user"]["avatar"].as_str().map(str::to_owned);
         std::thread::spawn(move || {
             let url = match hash {
                 Some(hash) => format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"),
@@ -124,6 +123,38 @@ fn avatar(id: u64) -> Option<&'static str> {
         });
     });
     None
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq)]
+enum Lookup {
+    Avatar(String),
+    NoAvatar,
+    Refused(String),
+}
+
+#[cfg(windows)]
+fn lookup(result: Result<rest::Response, String>) -> Lookup {
+    let response = match result {
+        Ok(response) if response.status == 200 => response,
+        Ok(response) => return Lookup::Refused(refusal(&response)),
+        Err(err) => return Lookup::Refused(err),
+    };
+    let profile: Value = serde_json::from_str(&response.text).unwrap_or_default();
+    let user = &profile["user"];
+    if !user["id"].is_string() {
+        return Lookup::Refused(format!("status 200 with no user in {} bytes", response.text.len()));
+    }
+    match &user["avatar"] {
+        Value::Null => Lookup::NoAvatar,
+        Value::String(hash)
+            if (1..=64).contains(&hash.len())
+                && hash.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+        {
+            Lookup::Avatar(hash.clone())
+        }
+        _ => Lookup::Refused("status 200 with an avatar that is not a hash".to_owned()),
+    }
 }
 
 #[cfg(windows)]
@@ -714,14 +745,50 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn refusal_names_discords_error_code() {
-        let response = |text: &str| rest::Response {
-            status: 404,
+    fn answer(status: u16, text: &str) -> rest::Response {
+        rest::Response {
+            status,
             headers: Default::default(),
             text: text.to_owned(),
             bytes: Vec::new(),
-        };
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lookup_reads_the_avatar_of_a_profile() {
+        let profile = r#"{"user":{"id":"390884143749136386","username":"prism","avatar":"a_0123abcd"},"badges":[]}"#;
+        assert_eq!(
+            lookup(Ok(answer(200, profile))),
+            Lookup::Avatar("a_0123abcd".to_owned())
+        );
+        let bare = r#"{"user":{"id":"1","username":"nobody","avatar":null}}"#;
+        assert_eq!(lookup(Ok(answer(200, bare))), Lookup::NoAvatar);
+        let user = r#"{"id":"1","username":"nobody","avatar":"abc"}"#;
+        assert_eq!(
+            lookup(Ok(answer(200, user))),
+            Lookup::Refused("status 200 with no user in 45 bytes".to_owned())
+        );
+        let hostile = r#"{"user":{"id":"1","avatar":"../x?y"}}"#;
+        assert_eq!(
+            lookup(Ok(answer(200, hostile))),
+            Lookup::Refused("status 200 with an avatar that is not a hash".to_owned())
+        );
+        let refused = r#"{"message":"Unknown User","code":10013}"#;
+        assert_eq!(
+            lookup(Ok(answer(404, refused))),
+            Lookup::Refused("status 404, code 10013: Unknown User".to_owned())
+        );
+        assert_eq!(
+            lookup(Err("not signed in".to_owned())),
+            Lookup::Refused("not signed in".to_owned())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refusal_names_discords_error_code() {
+        let response = |text: &str| answer(404, text);
         assert_eq!(
             refusal(&response(r#"{"message":"Unknown User","code":10013}"#)),
             "status 404, code 10013: Unknown User"

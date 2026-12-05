@@ -571,7 +571,8 @@ pub struct Sidebar {
     pub page_name: usize,
     pub write_str: usize,
     pub table: usize,
-    pub sections: usize,
+    pub table_end: usize,
+    pub entry: usize,
     pub table_starts: Vec<usize>,
     pub table_ends: Vec<usize>,
     pub bounds: Vec<usize>,
@@ -691,6 +692,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
     if sections != SECTIONS {
         return Err(format!("settings has {sections} native sections, not {SECTIONS}"));
     }
+    let table_end = table + sections * ENTRY;
 
     // Each loader of the table may bound a loop by the table size, or point at its end.
     let table_starts = image.lea_refs(table);
@@ -705,7 +707,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
                 && ip < site + 0x60
                 && ins.mnemonic() == Mnemonic::Cmp
                 && ins.op1_kind() == OpKind::Immediate32to64
-                && ((SECTIONS - 1) * ENTRY..=(SECTIONS + 1) * ENTRY).contains(&(ins.immediate32to64() as usize))
+                && ((sections - 1) * ENTRY..=(sections + 1) * ENTRY).contains(&(ins.immediate32to64() as usize))
                 && ins.immediate32to64() % 8 == 0
             {
                 bounds.push(ins.next_ip() as usize - 4);
@@ -713,7 +715,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
             if (site..site + 0x20).contains(&ip)
                 && ins.mnemonic() == Mnemonic::Lea
                 && ins.is_ip_rel_memory_operand()
-                && ins.ip_rel_memory_address() as usize == table + SECTIONS * ENTRY
+                && ins.ip_rel_memory_address() as usize == table_end
             {
                 table_ends.push(ip);
             }
@@ -898,7 +900,8 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         page_name,
         write_str,
         table,
-        sections,
+        table_end,
+        entry: ENTRY,
         table_starts,
         table_ends,
         bounds,

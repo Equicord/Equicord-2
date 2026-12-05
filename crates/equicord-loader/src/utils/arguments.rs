@@ -68,6 +68,7 @@ pub enum Refusal {
     FrameDiffersAtBranch(usize),
     MixedFramePointer(usize),
     UnsettledFramePointer(usize),
+    UnfollowedFramePointerWrite(usize),
     FrameUnderflow(usize),
     StackReadAfterRestore(usize),
     BranchAfterRestore(usize),
@@ -110,6 +111,9 @@ impl Refusal {
             Refusal::UnsettledFramePointer(at) => {
                 format!("{what} branches back to {at:#x} with an rbp the argument check could not settle.")
             }
+            Refusal::UnfollowedFramePointerWrite(at) => format!(
+                "{what} changes rbp at {at:#x}, while rbp points into its frame, in a way the argument check does not follow."
+            ),
             Refusal::FrameUnderflow(at) => format!("{what} releases more stack at {at:#x} than it reserved."),
             Refusal::StackReadAfterRestore(at) => {
                 format!("{what} reads the stack at {at:#x} after restoring the stack pointer from rbp.")
@@ -181,14 +185,33 @@ fn branches_conditionally(ins: &Instruction) -> bool {
     ins.is_jcc_short_or_near() || ins.is_jcx_short() || ins.is_loop() || ins.is_loopcc()
 }
 
-fn writes_rbp(info: &mut InstructionInfoFactory, ins: &Instruction) -> bool {
-    info.info(ins).used_registers().iter().any(|used| {
-        used.register().full_register() == Register::RBP
-            && matches!(
-                used.access(),
-                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-            )
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RbpWrite {
+    Untouched,
+    Replaced,
+    Unfollowed,
+}
+
+fn rbp_write(info: &mut InstructionInfoFactory, ins: &Instruction) -> RbpWrite {
+    if ins.mnemonic() == Mnemonic::Leave {
+        return RbpWrite::Replaced;
+    }
+    let (mut read, mut written) = (false, false);
+    for used in info.info(ins).used_registers() {
+        if used.register().full_register() != Register::RBP {
+            continue;
+        }
+        match used.access() {
+            OpAccess::Write => written = true,
+            OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite => return RbpWrite::Unfollowed,
+            _ => read = true,
+        }
+    }
+    match (written, read) {
+        (false, _) => RbpWrite::Untouched,
+        (true, false) => RbpWrite::Replaced,
+        (true, true) => RbpWrite::Unfollowed,
+    }
 }
 
 struct Reserved {
@@ -554,8 +577,11 @@ impl Reader<'_> {
             Phase::Body { entry } | Phase::Restored { entry } => self.arrive(at, entry)?,
         }
         let base_before = self.frame.base;
-        if writes_rbp(&mut self.info, ins) {
-            self.frame.base = FramePointer::Absent;
+        match rbp_write(&mut self.info, ins) {
+            RbpWrite::Untouched => {}
+            RbpWrite::Replaced => self.frame.base = FramePointer::Absent,
+            RbpWrite::Unfollowed if base_before == FramePointer::Absent => {}
+            RbpWrite::Unfollowed => return Err(Refusal::UnfollowedFramePointerWrite(at).into()),
         }
         let after = match self.phase {
             Phase::Prologue => self.prologue_step(effect(ins), at, base_before)?,
@@ -946,6 +972,35 @@ mod tests {
             0x55, 0x48, 0x89, 0xE5, 0x48, 0x89, 0xFD, 0x48, 0x8B, 0x45, 0x10, 0x5D, 0xC3,
         ];
         assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(6));
+    }
+
+    #[test]
+    fn refuses_a_conditional_or_self_relative_write_to_the_frame_pointer() {
+        let conditional = [
+            0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x85, 0xFF, 0x48, 0x0F, 0x44, 0xEE, 0x75, 0x02, 0x5D, 0xC3, 0x48, 0x8B,
+            0x45, 0x10, 0x5D, 0xC3,
+        ];
+        assert_eq!(
+            read(&conditional, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::UnfollowedFramePointerWrite(0x1008))
+        );
+        for write in [&[0x48, 0x8D, 0x6D, 0x08][..], &[0x48, 0x83, 0xC5, 0x08]] {
+            let code = [
+                &[0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0][..],
+                write,
+                &[0x48, 0x8B, 0x45, 0x10, 0x5D, 0xC3],
+            ]
+            .concat();
+            assert_eq!(
+                read(&code, 0x1000, Abi::SysV, no_probe),
+                Err(Refusal::UnfollowedFramePointerWrite(0x1006)),
+                "{write:02X?}"
+            );
+        }
+        let unframed = [
+            0x48, 0x89, 0xF8, 0x85, 0xFF, 0x48, 0x0F, 0x44, 0xEE, 0x48, 0x8D, 0x6D, 0x08, 0xC3,
+        ];
+        assert_eq!(read(&unframed, 0x1000, Abi::SysV, no_probe), Ok(6));
     }
 
     #[test]

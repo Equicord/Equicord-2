@@ -9,7 +9,7 @@ mod unpack;
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -22,6 +22,7 @@ use unpack::UnpackError;
 
 const IMAGES_DIR: &str = "phoenix-images";
 const TEST_VARIABLE_PREFIX: &str = "EQUICORD_TEST_";
+const LOCK_FILE: &str = ".lock";
 const USAGE: &str = "\
 Usage: equicord-images [--env] [--repo <path>] [<target>...] [-- <test args>...]
 
@@ -82,6 +83,7 @@ enum ImageError {
     Package(FetchError),
     Unpack(UnpackError),
     Io { what: PathBuf, err: io::Error },
+    Busy { dir: PathBuf },
     NoBinary { candidates: &'static [&'static str] },
 }
 
@@ -93,6 +95,13 @@ impl fmt::Display for ImageError {
             ImageError::Package(err) => write!(f, "no package, {err}"),
             ImageError::Unpack(err) => write!(f, "could not unpack, {err}"),
             ImageError::Io { what, err } => write!(f, "{}: {err}", what.display()),
+            ImageError::Busy { dir } => {
+                write!(
+                    f,
+                    "another run is fetching into {}, try again when it is done",
+                    dir.display()
+                )
+            }
             ImageError::NoBinary { candidates } => {
                 write!(f, "the package has none of {}", candidates.join(", "))
             }
@@ -277,6 +286,7 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
     let version = package.version.to_string();
     let dir = root.join(target.to_string());
     fs::create_dir_all(&dir).map_err(|err| ImageError::Io { what: dir.clone(), err })?;
+    let _lock = lock_target(&dir)?;
     let tree = dir.join(&version);
     if tree.is_dir() {
         println!("{target}: {version} is already unpacked");
@@ -323,6 +333,24 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
         version: package.version,
         binary,
     })
+}
+
+fn lock_target(dir: &Path) -> Result<File, ImageError> {
+    let path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|err| ImageError::Io {
+            what: path.clone(),
+            err,
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(ImageError::Busy { dir: dir.to_path_buf() }),
+        Err(TryLockError::Error(err)) => Err(ImageError::Io { what: path, err }),
+    }
 }
 
 fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<TestRun, String> {
@@ -488,6 +516,22 @@ mod tests {
         .unwrap();
         assert_eq!((summary.passed, summary.failed, summary.ignored), (180, 41, 4));
         assert!(parse_result_line("test gpui::locate::tests::finds_root ... ok").is_none());
+    }
+
+    #[test]
+    fn a_second_fetch_of_one_target_is_refused_while_the_first_runs() {
+        let dir = std::env::temp_dir().join(format!("equicord-images-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = lock_target(&dir).unwrap();
+        let second = lock_target(&dir);
+        assert!(
+            matches!(&second, Err(ImageError::Busy { dir: busy }) if *busy == dir),
+            "{second:?}"
+        );
+        drop(first);
+        drop(lock_target(&dir).unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -83,43 +83,142 @@ pub(super) fn intern(text: String) -> &'static str {
 // Users whose profile Discord refuses, so Phoenix's profile view would show only the ID.
 static REFUSED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
-// The asset path once the avatar is downloaded. The first call starts the
-// download: GET /users/<id>/profile for the hash, then the CDN, or Discord's default avatar.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Picture {
+    Own(u64),
+    Default(u8),
+}
+
+#[cfg(windows)]
+impl Picture {
+    fn source(id: u64, lookup: &Lookup) -> (Picture, String) {
+        match lookup {
+            Lookup::Avatar(hash) => (
+                Picture::Own(id),
+                format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"),
+            ),
+            Lookup::NoAvatar | Lookup::Refused(_) => {
+                let index = ((id >> 22) % 6) as u8;
+                (
+                    Picture::Default(index),
+                    format!("https://cdn.discordapp.com/embed/avatars/{index}.png"),
+                )
+            }
+        }
+    }
+
+    fn path(self) -> String {
+        match self {
+            Picture::Own(id) => format!("equicord/avatars/{id}.png"),
+            Picture::Default(index) => format!("equicord/avatars/default-{index}.png"),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Author {
+    Asking,
+    Shows(Picture),
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fetch {
+    Downloading,
+    Ready(&'static str),
+    Failed,
+}
+
+#[cfg(windows)]
+struct Avatars {
+    authors: BTreeMap<u64, Author>,
+    pictures: BTreeMap<Picture, Fetch>,
+}
+
+#[cfg(windows)]
+impl Avatars {
+    const fn new() -> Avatars {
+        Avatars {
+            authors: BTreeMap::new(),
+            pictures: BTreeMap::new(),
+        }
+    }
+
+    fn shown(&self, id: u64) -> Option<&'static str> {
+        let Some(Author::Shows(picture)) = self.authors.get(&id) else {
+            return None;
+        };
+        match self.pictures.get(picture) {
+            Some(Fetch::Ready(path)) => Some(path),
+            Some(Fetch::Downloading | Fetch::Failed) | None => None,
+        }
+    }
+
+    fn ask(&mut self, id: u64) -> bool {
+        if self.authors.contains_key(&id) {
+            return false;
+        }
+        self.authors.insert(id, Author::Asking);
+        true
+    }
+
+    fn answer(&mut self, id: u64, picture: Picture) -> bool {
+        self.authors.insert(id, Author::Shows(picture));
+        if self.pictures.contains_key(&picture) {
+            return false;
+        }
+        self.pictures.insert(picture, Fetch::Downloading);
+        true
+    }
+
+    fn fetched(&mut self, picture: Picture, path: Option<&'static str>) {
+        self.pictures.insert(picture, path.map_or(Fetch::Failed, Fetch::Ready));
+    }
+}
+
+#[cfg(windows)]
+static AVATARS: Mutex<Avatars> = Mutex::new(Avatars::new());
+
+// The asset path once the avatar is downloaded. The first call starts the download:
+// GET /users/<id>/profile for the hash, then the CDN, or Discord's default avatar once per color.
 #[cfg(windows)]
 fn avatar(id: u64) -> Option<&'static str> {
-    static AVATARS: Mutex<BTreeMap<u64, Option<&'static str>>> = Mutex::new(BTreeMap::new());
     let mut avatars = AVATARS.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(path) = avatars.get(&id) {
-        return *path;
+    if !avatars.ask(id) {
+        return avatars.shown(id);
     }
-    avatars.insert(id, None);
     drop(avatars);
     let route = format!("/users/{id}/profile");
     let request = serde_json::json!({ "method": "GET", "path": route }).to_string();
     rest::send(&request, move |result| {
-        let hash = match lookup(result) {
-            Lookup::Avatar(hash) => Some(hash),
-            Lookup::NoAvatar => None,
-            Lookup::Refused(reason) => {
-                crate::log(&format!("plugins: avatar lookup GET {route} failed: {reason}"));
-                REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
-                None
-            }
-        };
+        let lookup = lookup(result);
+        if let Lookup::Refused(reason) = &lookup {
+            crate::log(&format!("plugins: avatar lookup GET {route} failed: {reason}"));
+            REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
+        }
+        let (picture, url) = Picture::source(id, &lookup);
+        let download = AVATARS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .answer(id, picture);
+        if !download {
+            return notifications::on_app(gpui::redraw_modal);
+        }
         std::thread::spawn(move || {
-            let url = match hash {
-                Some(hash) => format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"),
-                None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (id >> 22) % 6),
-            };
-            let Some(bytes) = recognition::download(&url) else {
-                return crate::log(&format!("plugins: avatar {id} could not be downloaded"));
-            };
-            let path = intern(format!("equicord/avatars/{id}.png"));
-            artwork::add(path, Vec::leak(bytes));
+            let path = recognition::download(&url).map(|bytes| {
+                let path = intern(picture.path());
+                artwork::add(path, Vec::leak(bytes));
+                path
+            });
+            if path.is_none() {
+                crate::log(&format!("plugins: avatar {id} could not be downloaded"));
+            }
             AVATARS
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
-                .insert(id, Some(path));
+                .fetched(picture, path);
             notifications::on_app(gpui::redraw_modal);
         });
     });
@@ -784,6 +883,64 @@ mod tests {
             lookup(Err("not signed in".to_owned())),
             Lookup::Refused("not signed in".to_owned())
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sources_an_own_avatar_or_the_default_color() {
+        assert_eq!(
+            Picture::source(390884143749136386, &Lookup::Avatar("a_0123abcd".to_owned())),
+            (
+                Picture::Own(390884143749136386),
+                "https://cdn.discordapp.com/avatars/390884143749136386/a_0123abcd.png?size=64".to_owned()
+            )
+        );
+        assert_eq!(
+            Picture::source(390884143749136386, &Lookup::Refused("status 404".to_owned())),
+            (
+                Picture::Default(4),
+                "https://cdn.discordapp.com/embed/avatars/4.png".to_owned()
+            )
+        );
+        assert_eq!(
+            Picture::source(1, &Lookup::NoAvatar),
+            (
+                Picture::Default(0),
+                "https://cdn.discordapp.com/embed/avatars/0.png".to_owned()
+            )
+        );
+        assert_eq!(Picture::Own(1).path(), "equicord/avatars/1.png");
+        assert_eq!(Picture::Default(4).path(), "equicord/avatars/default-4.png");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn avatars_go_from_asking_to_ready_and_share_a_default() {
+        const OWNER: u64 = 390884143749136386;
+        const SAME_COLOR: u64 = 4 << 22;
+        let mut avatars = Avatars::new();
+        assert!(avatars.ask(OWNER));
+        assert!(!avatars.ask(OWNER));
+        assert_eq!(avatars.authors.get(&OWNER), Some(&Author::Asking));
+        assert_eq!(avatars.shown(OWNER), None);
+
+        assert!(avatars.answer(OWNER, Picture::Default(4)));
+        assert_eq!(avatars.shown(OWNER), None);
+        assert!(avatars.ask(SAME_COLOR));
+        assert!(!avatars.answer(SAME_COLOR, Picture::Default(4)));
+        assert_eq!(avatars.pictures.get(&Picture::Default(4)), Some(&Fetch::Downloading));
+
+        avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png"));
+        assert_eq!(avatars.shown(OWNER), Some("equicord/avatars/default-4.png"));
+        assert_eq!(avatars.shown(SAME_COLOR), Some("equicord/avatars/default-4.png"));
+
+        assert!(avatars.ask(1));
+        assert!(avatars.answer(1, Picture::Own(1)));
+        avatars.fetched(Picture::Own(1), None);
+        assert_eq!(avatars.pictures.get(&Picture::Own(1)), Some(&Fetch::Failed));
+        assert_eq!(avatars.shown(1), None);
+        assert!(!avatars.ask(1));
+        assert!(!avatars.answer(1, Picture::Own(1)));
     }
 
     #[cfg(windows)]

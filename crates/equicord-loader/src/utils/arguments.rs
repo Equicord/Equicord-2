@@ -56,6 +56,7 @@ pub enum Refusal {
     Unreadable,
     UnknownFrame(usize),
     TailJump { at: usize, target: usize },
+    NotStackProbe { at: usize, target: usize },
     Fewer(usize),
     More(usize),
 }
@@ -67,6 +68,9 @@ impl Refusal {
             Refusal::NoFunction(at) => format!("{what} at {at:#x} does not start a function"),
             Refusal::Unreadable => format!("{what} code outside the image"),
             Refusal::UnknownFrame(at) => format!("{what} stack frame not understood at {at:#x}"),
+            Refusal::NotStackProbe { at, target } => {
+                format!("{what} reserves its frame by a call at {at:#x} to {target:#x}, which is not the stack probe")
+            }
             Refusal::TailJump { at, target } => {
                 format!("{what} jumps out of the function at {at:#x} to {target:#x}, past the argument check")
             }
@@ -106,18 +110,28 @@ fn reserves_rsp_by_immediate(ins: &Instruction) -> bool {
         && matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
 }
 
-fn reserved(next: &[Instruction], targets: &HashSet<u64>, probe: &dyn Fn(usize) -> bool) -> Option<(i64, usize)> {
+fn reserved(
+    next: &[Instruction],
+    targets: &HashSet<u64>,
+    probe: &dyn Fn(usize) -> bool,
+) -> Result<Option<(i64, usize)>, Refusal> {
     let (size, taken) = match next {
         [mov, call, sub, ..]
             if mov.code() == Code::Mov_r32_imm32
                 && mov.op0_register() == Register::EAX
                 && call.code() == Code::Call_rel32_64
-                && probe(call.near_branch_target() as usize)
                 && sub.code() == Code::Sub_rm64_r64
                 && sub.op0_kind() == OpKind::Register
                 && sub.op0_register() == Register::RSP
                 && sub.op1_register() == Register::RAX =>
         {
+            let target = call.near_branch_target() as usize;
+            if !probe(target) {
+                return Err(Refusal::NotStackProbe {
+                    at: call.ip() as usize,
+                    target,
+                });
+            }
             (i64::from(mov.immediate32()), 3)
         }
         [sub, store, then, ..]
@@ -132,12 +146,12 @@ fn reserved(next: &[Instruction], targets: &HashSet<u64>, probe: &dyn Fn(usize) 
         {
             (PAGE, 2)
         }
-        _ => return None,
+        _ => return Ok(None),
     };
-    next[1..taken]
+    Ok(next[1..taken]
         .iter()
         .all(|ins| !targets.contains(&ins.ip()))
-        .then_some((size, taken))
+        .then_some((size, taken)))
 }
 
 pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) -> Result<usize, Refusal> {
@@ -191,7 +205,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
         let immediate = |operand: OpKind| matches!(operand, OpKind::Immediate8to64 | OpKind::Immediate32to64);
         let target = (ins.op0_kind() == OpKind::Register).then(|| ins.op0_register());
         if prologue {
-            if let Some((size, taken)) = reserved(&instructions[index..], &targets, &probe) {
+            if let Some((size, taken)) = reserved(&instructions[index..], &targets, &probe)? {
                 frame += size;
                 skipped = taken - 1;
                 continue;
@@ -490,7 +504,10 @@ mod tests {
         ];
         assert_eq!(
             read(&code, 0x1000, Abi::Win64, |at| at == 0x2000),
-            Err(Refusal::UnknownFrame(0x100B))
+            Err(Refusal::NotStackProbe {
+                at: 0x1006,
+                target: 0x100B
+            })
         );
         assert_eq!(read(&code, 0x1000, Abi::Win64, |at| at == 0x100B), Ok(4));
     }

@@ -106,7 +106,11 @@ mod tests {
             return;
         };
         let (start, end) = super::locate(&image).unwrap();
-        assert_eq!(arguments::read(image.read(start, end - start).unwrap(), start), Ok(6));
+        let abi = arguments::abi(&image).unwrap();
+        assert_eq!(
+            arguments::read(image.read(start, end - start).unwrap(), start, abi),
+            Ok(6)
+        );
         assert_eq!(super::entry(&image), Ok(start));
     }
 }

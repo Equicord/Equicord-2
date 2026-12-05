@@ -369,15 +369,18 @@ mod tests {
 
     #[test]
     fn the_section_render_reads_the_six_arguments_its_detour_forwards() {
-        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let developer_mode = gpui::anchor(&image, b"set-devmode").unwrap();
-        let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
-        assert_eq!(
-            arguments::forwards(&image, sidebar.render, SECTION_ARGUMENTS),
-            Ok(arguments::Checked::Forwarded)
-        );
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let developer_mode = gpui::anchor(&image, b"set-devmode").unwrap();
+            let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
+            assert_eq!(
+                arguments::forwards(&image, sidebar.render, SECTION_ARGUMENTS),
+                Ok(()),
+                "{variable}"
+            );
+        }
     }
 
     static SEEN: AtomicUsize = AtomicUsize::new(0);

@@ -1516,16 +1516,13 @@ mod tests {
 
     #[test]
     fn spawn_reads_no_argument_past_the_six_its_detour_forwards() {
-        use crate::utils::arguments::{forwards, Checked, Refusal};
+        use crate::utils::arguments::{forwards, Refusal};
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
         let [spawn, _] = super::native::spawn(&image).unwrap();
         let checked = forwards(&image, spawn, 6);
-        assert!(
-            matches!(checked, Ok(Checked::Forwarded) | Err(Refusal::Fewer(_))),
-            "{checked:?}"
-        );
+        assert!(matches!(checked, Ok(()) | Err(Refusal::Fewer(_))), "{checked:?}");
     }
 
     #[test]

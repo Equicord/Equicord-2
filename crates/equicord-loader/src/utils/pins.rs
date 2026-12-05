@@ -1,9 +1,10 @@
 // What the locators found on one image build, kept in tests/pins/<platform>-<build>.txt as one
 // `name = value` line per value. A value that changes between builds belongs in that file, a value
-// every build shares is asserted inline in its test. Run the tests with EQUICORD_UPDATE_PINS=1 to
-// write the file for a new build, then review the diff. A few values are inputs a test cannot
-// locate itself. Their lines end in `# by hand`, an update keeps them as they are, and a test
-// that needs one fails by name until it is added. Addresses are relative to the image base, the
+// every build shares is asserted inline in its test. To write the file for a new build, run
+// `EQUICORD_UPDATE_PINS=1 cargo test -p equicord-loader -- --test-threads=1` with the image
+// variables set, then review the diff. A few values are inputs a test cannot locate itself.
+// Their lines end in `# by hand`, an update keeps them as they are, and a test that needs one
+// fails by name until it is added. Addresses are relative to the image base, the
 // other hex values are offsets and sizes inside a struct or frame, and a name says which it holds.
 
 use std::collections::BTreeMap;
@@ -20,6 +21,7 @@ const ABSENT: &str = "none";
 const BY_HAND: &str = " # by hand";
 const UPDATE: &str = "EQUICORD_UPDATE_PINS";
 const CI: &str = "CI";
+const UPDATE_COMMAND: &str = "EQUICORD_UPDATE_PINS=1 cargo test -p equicord-loader -- --test-threads=1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address(pub usize);
@@ -663,8 +665,7 @@ impl Pins {
             (Ok(stored), Run::Update) => Mode::Update(stored),
             (Err(PinError::NoFile { .. }), Run::Update) => Mode::Update(Snapshot::default()),
             (Err(PinError::NoFile { path }), Run::Check) => panic!(
-                "There are no pins for {}. Run `{UPDATE}=1 cargo test -p equicord-loader --features dev -- \
-                 --test-threads=1` with {} set, then review the new {}.",
+                "There are no pins for {}. Run `{UPDATE_COMMAND}` with {} set, then review the new {}.",
                 target.label,
                 target.variable,
                 path.display()
@@ -847,6 +848,17 @@ mod tests {
             label: "made-up build 1".to_owned(),
             variable: "EQUICORD_TEST_PE",
         }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "There are no pins for made-up build 1. Run `EQUICORD_UPDATE_PINS=1 cargo test -p equicord-loader -- --test-threads=1` with EQUICORD_TEST_PE set"
+    )]
+    fn a_build_without_pins_names_the_command_that_writes_them() {
+        let mut target = scratch("no_file", "");
+        std::fs::remove_file(&target.path).unwrap();
+        target.path.set_extension("absent");
+        Pins::begin(target, 0, "a", Run::Check);
     }
 
     #[test]

@@ -367,7 +367,6 @@ mod tests {
     // The branch before the gate screen's load; a new branch in between would be
     // picked silently, so the sites are pinned here.
     #[test]
-    #[ignore = "Maps the local Phoenix binaries."]
     fn skip_finds_the_gate_branch() {
         let patch = json!({ "find": "This app isn't available for your account", "skip": "load" });
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {

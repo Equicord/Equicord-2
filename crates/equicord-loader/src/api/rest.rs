@@ -1760,17 +1760,17 @@ mod tests {
         }
         pins.pin("store.written_bytes", Count(written.len()));
         let layout = super::native::resolve(&image).unwrap().layout().unwrap();
-        let unset = match layout.size {
+        let idempotent_retries = match layout.size {
             0x290 => 0x28d,
             0x298 => 0x295,
-            size => panic!("no unset byte known for {size:#x} byte options"),
+            size => panic!("no idempotent retry limit offset known for {size:#x} byte options"),
         };
-        assert_eq!(written.get(&unset), Some(&2));
+        assert_eq!(written.get(&idempotent_retries), Some(&2));
         let defaults = super::native::defaults(layout);
         let defaults: Vec<u8> = defaults.iter().flat_map(|word| word.to_le_bytes()).collect();
         let differing: Vec<usize> = written
             .iter()
-            .filter(|&(&at, &byte)| at != unset && defaults[at] != byte)
+            .filter(|&(&at, &byte)| at != idempotent_retries && defaults[at] != byte)
             .map(|(&at, _)| at)
             .collect();
         assert_eq!(differing, Vec::<usize>::new());

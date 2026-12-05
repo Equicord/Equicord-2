@@ -10,13 +10,13 @@ mod unpack;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use download::{Client, FetchError};
-use manifest::{parse_update, ManifestError, Version};
-use target::{Target, DEFAULT_TARGETS};
+use manifest::{parse_update, ManifestError, Sha256, Version};
+use target::{Os, Target, DEFAULT_TARGETS};
 use template::{ManifestTemplate, ENV_VAR, LOCAL_FILE};
 use unpack::UnpackError;
 
@@ -288,51 +288,89 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
     fs::create_dir_all(&dir).map_err(|err| ImageError::Io { what: dir.clone(), err })?;
     let _lock = lock_target(&dir)?;
     let tree = dir.join(&version);
-    if tree.is_dir() {
-        println!("{target}: {version} is already unpacked");
-    } else {
-        let file = dir.join(format!("{version}.distro"));
-        if download::file_matches(&file, package.size, package.sha256).map_err(ImageError::Package)? {
-            println!("{target}: {version} is already downloaded");
-        } else {
-            println!(
-                "{target}: downloading {version} ({} MiB)",
-                package.size.div_ceil(1 << 20)
-            );
-            client
-                .package(&package, &dir.join(format!("{version}.part")), &file)
-                .map_err(ImageError::Package)?;
+    let file = dir.join(format!("{version}.distro"));
+    let binary = match cached_binary(&tree, package.sha256, target.os) {
+        Some(binary) => {
+            println!("{target}: {version} is already unpacked");
+            remove_file_if_present(&file)?;
+            binary
         }
-        println!("{target}: unpacking {version}");
-        let reader = File::open(&file).map_err(|err| ImageError::Io {
-            what: file.clone(),
-            err,
-        })?;
-        let tar = brotli_decompressor::Decompressor::new(BufReader::new(reader), 64 * 1024);
-        let staging = dir.join(format!("{version}.unpacking"));
-        let manifest = unpack::install(tar, &staging, &tree).map_err(ImageError::Unpack)?;
-        println!(
-            "{target}: {version} has {} files, every hash matches",
-            manifest.files.len()
-        );
-        let _ = fs::remove_file(&file);
-    }
-    let files = tree.join(unpack::FILES_DIR);
-    let candidates = target.os.binary_candidates();
-    let binary = candidates
-        .iter()
-        .map(|path| {
-            path.split('/')
-                .fold(files.clone(), |path, component| path.join(component))
-        })
-        .find(|path| path.is_file())
-        .ok_or(ImageError::NoBinary { candidates })?;
+        None => {
+            if tree.exists() {
+                println!("{target}: {version} is not a finished install, fetching it again");
+                fs::remove_dir_all(&tree).map_err(|err| ImageError::Io {
+                    what: tree.clone(),
+                    err,
+                })?;
+            }
+            if download::file_matches(&file, package.size, package.sha256).map_err(ImageError::Package)? {
+                println!("{target}: {version} is already downloaded");
+            } else {
+                println!(
+                    "{target}: downloading {version} ({} MiB)",
+                    package.size.div_ceil(1 << 20)
+                );
+                client
+                    .package(&package, &dir.join(format!("{version}.part")), &file)
+                    .map_err(ImageError::Package)?;
+            }
+            println!("{target}: unpacking {version}");
+            let reader = File::open(&file).map_err(|err| ImageError::Io {
+                what: file.clone(),
+                err,
+            })?;
+            let tar = brotli_decompressor::Decompressor::new(BufReader::new(reader), 64 * 1024);
+            let staging = dir.join(format!("{version}.unpacking"));
+            let manifest = unpack::install(tar, &staging, &tree, package.sha256).map_err(ImageError::Unpack)?;
+            println!(
+                "{target}: {version} has {} files, every hash matches",
+                manifest.files.len()
+            );
+            remove_file_if_present(&file)?;
+            let candidates = target.os.binary_candidates();
+            find_binary(&tree, target.os).ok_or(ImageError::NoBinary { candidates })?
+        }
+    };
     let binary = std::path::absolute(&binary).map_err(|err| ImageError::Io { what: binary, err })?;
     Ok(Image {
         target,
         version: package.version,
         binary,
     })
+}
+
+fn cached_binary(tree: &Path, sha256: Sha256, os: Os) -> Option<PathBuf> {
+    let mut marker = String::new();
+    File::open(tree.join(unpack::MARKER))
+        .ok()?
+        .take(128)
+        .read_to_string(&mut marker)
+        .ok()?;
+    if Sha256::parse_hex(marker.trim()) != Some(sha256) {
+        return None;
+    }
+    find_binary(tree, os)
+}
+
+fn find_binary(tree: &Path, os: Os) -> Option<PathBuf> {
+    os.binary_candidates()
+        .iter()
+        .map(|path| {
+            let mut binary = tree.join(unpack::FILES_DIR);
+            binary.extend(path.split('/'));
+            binary
+        })
+        .find(|path| path.is_file())
+}
+
+fn remove_file_if_present(path: &Path) -> Result<(), ImageError> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(ImageError::Io {
+            what: path.to_path_buf(),
+            err,
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn lock_target(dir: &Path) -> Result<File, ImageError> {
@@ -441,7 +479,7 @@ fn assignment(name: &str, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use target::{Arch, Os};
+    use target::Arch;
 
     fn args(list: &[&str]) -> impl Iterator<Item = OsString> {
         list.iter().map(OsString::from).collect::<Vec<_>>().into_iter()
@@ -516,6 +554,30 @@ mod tests {
         .unwrap();
         assert_eq!((summary.passed, summary.failed, summary.ignored), (180, 41, 4));
         assert!(parse_result_line("test gpui::locate::tests::finds_root ... ok").is_none());
+    }
+
+    #[test]
+    fn a_version_folder_counts_only_with_its_marker_and_binary() {
+        let abc = Sha256::parse_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").unwrap();
+        let other = Sha256::parse_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap();
+        let tree = std::env::temp_dir().join(format!("equicord-images-cached-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tree);
+        let bin = tree.join("files").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        assert_eq!(cached_binary(&tree, abc, Os::Linux), None);
+        fs::write(bin.join("DiscordDevelopment"), b"elf").unwrap();
+        assert_eq!(cached_binary(&tree, abc, Os::Linux), None);
+        fs::write(tree.join(unpack::MARKER), other.to_string()).unwrap();
+        assert_eq!(cached_binary(&tree, abc, Os::Linux), None);
+        fs::write(tree.join(unpack::MARKER), abc.to_string()).unwrap();
+        assert_eq!(
+            cached_binary(&tree, abc, Os::Linux),
+            Some(bin.join("DiscordDevelopment"))
+        );
+        assert_eq!(cached_binary(&tree, abc, Os::Windows), None);
+        fs::remove_file(bin.join("DiscordDevelopment")).unwrap();
+        assert_eq!(cached_binary(&tree, abc, Os::Linux), None);
+        fs::remove_dir_all(tree).unwrap();
     }
 
     #[test]

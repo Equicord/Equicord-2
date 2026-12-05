@@ -11,6 +11,7 @@ use crate::manifest::{parse_delta, DeltaManifest, ManifestError, Sha256};
 pub const MAX_UNPACKED: u64 = 3 << 30;
 pub const MANIFEST_NAME: &str = "delta_manifest.json";
 pub const FILES_DIR: &str = "files";
+pub const MARKER: &str = "package.sha256";
 const MAX_ENTRIES: usize = 100_000;
 const MAX_MANIFEST: u64 = 16 << 20;
 const MAX_NAME_BYTES: usize = 1024;
@@ -127,13 +128,11 @@ fn kind(entry_type: tar::EntryType) -> Result<Kind, Refusal> {
     }
 }
 
-pub fn install(tar: impl Read, staging: &Path, tree: &Path) -> Result<DeltaManifest, UnpackError> {
-    install_with_limit(tar, staging, tree, MAX_UNPACKED)
-}
-
-fn install_with_limit(tar: impl Read, staging: &Path, tree: &Path, limit: u64) -> Result<DeltaManifest, UnpackError> {
+pub fn install(tar: impl Read, staging: &Path, tree: &Path, package: Sha256) -> Result<DeltaManifest, UnpackError> {
     remove_dir_if_present(staging)?;
-    let result = unpack(tar, staging, limit).and_then(|manifest| {
+    let result = unpack(tar, staging, MAX_UNPACKED).and_then(|manifest| {
+        let marker = staging.join(MARKER);
+        fs::write(&marker, package.to_string()).map_err(|err| UnpackError::Io { what: marker, err })?;
         fs::rename(staging, tree).map_err(|err| UnpackError::Io {
             what: tree.to_path_buf(),
             err,
@@ -425,7 +424,9 @@ mod tests {
             (b"files/empty file", b'0', b""),
         ]);
         let tree = dir.join("2.0.4242");
-        let result = install(tar.as_slice(), &dir.join("staging"), &tree).unwrap();
+        let package = Sha256::parse_hex(EMPTY).unwrap();
+        let result = install(tar.as_slice(), &dir.join("staging"), &tree, package).unwrap();
+        assert_eq!(fs::read_to_string(tree.join(MARKER)).unwrap(), EMPTY);
         assert_eq!(result.files.len(), 2);
         assert_eq!(
             fs::read(tree.join("files").join("bin").join("DiscordDevelopment")).unwrap(),
@@ -449,7 +450,8 @@ mod tests {
             (b"files/empty file", b'0', b""),
         ]);
         let tree = dir.join("2.0.4242");
-        assert!(install(tar.as_slice(), &staging, &tree).is_err());
+        let package = Sha256::parse_hex(EMPTY).unwrap();
+        assert!(install(tar.as_slice(), &staging, &tree, package).is_err());
         assert!(!tree.exists());
         assert!(!staging.exists());
         fs::remove_dir_all(dir).unwrap();

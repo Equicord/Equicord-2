@@ -5,6 +5,7 @@ use iced_x86::{Code, Decoder, DecoderOptions};
 
 use super::BADGES;
 use crate::api::settings_model::{self, ANALYTICS};
+use crate::utils::arguments;
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 
@@ -17,6 +18,8 @@ thread_local! {
 
 type Gate = extern "C-unwind" fn(usize, *const u8, usize) -> bool;
 type Track = extern "C-unwind" fn(usize, usize, usize, *const u8, usize, *const u64, usize, usize, usize) -> usize;
+const GATE_ARGUMENTS: usize = 3;
+const TRACK_ARGUMENTS: usize = 9;
 
 // The properties are a serde_json Value with preserve_order. An Object keeps its entries
 // Vec at +0, the other variants store 1 << 63 | variant there. An entry is 0x68 bytes:
@@ -142,6 +145,13 @@ fn locate(image: &Image) -> Result<[usize; 2], String> {
             .filter(|&target| target != gate && calls(target).contains(&gate))
             .collect(),
     )?;
+    for (what, target, forwarded) in [
+        ("event gate", gate, GATE_ARGUMENTS),
+        ("event tracker", track, TRACK_ARGUMENTS),
+    ] {
+        arguments::forwards(image, target, forwarded)
+            .map_err(|refusal| refusal.describe(&format!("notrack: {what}"), forwarded))?;
+    }
     Ok([gate, track])
 }
 

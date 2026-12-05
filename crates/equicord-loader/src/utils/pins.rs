@@ -819,6 +819,63 @@ a.items.1 = 0x20
         pins.list("items", [Address(0x10)]);
     }
 
+    fn opened_scopes(folder: &Path, scopes: &mut Vec<String>) {
+        const OPEN: &str = "Pins::open(&image, \"";
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                opened_scopes(&path, scopes);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in text.match_indices(OPEN) {
+                    let rest = &text[at + OPEN.len()..];
+                    scopes.push(rest[..rest.find('"').unwrap()].to_owned());
+                }
+            }
+        }
+    }
+
+    fn orphans<'a>(snapshot: &'a Snapshot, scopes: &[String]) -> Vec<&'a String> {
+        snapshot
+            .values
+            .keys()
+            .filter(|name| {
+                !scopes.iter().any(|scope| {
+                    name.strip_prefix(scope.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_name_outside_every_opened_scope_is_an_orphan() {
+        let snapshot = Snapshot::parse("a.b.c = 0x1\na.bc = 0x2\nd.e = 0x3\n").unwrap();
+        let scopes = ["a.b".to_owned(), "d".to_owned()];
+        assert_eq!(orphans(&snapshot, &scopes), vec!["a.bc"]);
+    }
+
+    #[test]
+    fn every_pinned_name_belongs_to_a_scope_a_test_opens() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut scopes = Vec::new();
+        opened_scopes(&root.join("src"), &mut scopes);
+        assert!(scopes.iter().any(|scope| scope == "gpui.builders"), "{scopes:?}");
+        for entry in std::fs::read_dir(root.join("tests/pins")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "txt") {
+                continue;
+            }
+            let snapshot = Snapshot::load(&path).unwrap();
+            let orphans = orphans(&snapshot, &scopes);
+            assert!(
+                orphans.is_empty(),
+                "{} pins {orphans:?}, which no test opens a scope for.",
+                path.display()
+            );
+        }
+    }
+
     const HOW: &str = "It is the made-up store.";
 
     #[test]

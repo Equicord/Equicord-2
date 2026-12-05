@@ -143,14 +143,8 @@ fn main() -> ExitCode {
     }
     match options.mode {
         Mode::PrintEnv => {
-            for image in &images {
-                println!(
-                    "{}",
-                    assignment(Shell::host(), image.target.os.test_variable(), &image.binary)
-                );
-            }
-            for (target, _) in &missing {
-                println!("{}", unset(Shell::host(), target.os.test_variable()));
+            for line in env_lines(Shell::host(), &images) {
+                println!("{line}");
             }
             report_images(&mut io::stderr(), &images, &missing);
             if missing.is_empty() {
@@ -601,6 +595,20 @@ fn assignment(shell: Shell, name: &str, path: &Path) -> String {
     }
 }
 
+fn env_lines(shell: Shell, images: &[Image]) -> Vec<String> {
+    let mut lines: Vec<String> = images
+        .iter()
+        .map(|image| assignment(shell, image.target.os.test_variable(), &image.binary))
+        .collect();
+    lines.extend(
+        DEFAULT_TARGETS
+            .iter()
+            .filter(|target| !images.iter().any(|image| image.target.os == target.os))
+            .map(|target| unset(shell, target.os.test_variable())),
+    );
+    lines
+}
+
 fn unset(shell: Shell, name: &str) -> String {
     match shell {
         Shell::PowerShell => format!("Remove-Item Env:{name} -ErrorAction SilentlyContinue"),
@@ -857,6 +865,38 @@ mod tests {
         assert_eq!(
             assignment(Shell::Sh, "EQUICORD_TEST_MACHO", path),
             "export EQUICORD_TEST_MACHO='/work/it'\\''s \u{2018}a\u{2019}/Discord Development'"
+        );
+    }
+
+    #[test]
+    fn env_mode_unsets_every_variable_it_did_not_set() {
+        let image = Image {
+            target: Target {
+                os: Os::Windows,
+                arch: Arch::X64,
+            },
+            version: manifest::parse_update(
+                br#"{"full":{"host_version":[2,0,7],"package_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","package_size":1,"url":"https://example.invalid/p"}}"#,
+            )
+            .unwrap()
+            .version,
+            binary: PathBuf::from("/images/DiscordDevelopment.exe"),
+        };
+        assert_eq!(
+            env_lines(Shell::Sh, &[image]),
+            [
+                "export EQUICORD_TEST_PE='/images/DiscordDevelopment.exe'",
+                "unset EQUICORD_TEST_ELF",
+                "unset EQUICORD_TEST_MACHO",
+            ]
+        );
+        assert_eq!(
+            env_lines(Shell::PowerShell, &[]),
+            [
+                "Remove-Item Env:EQUICORD_TEST_PE -ErrorAction SilentlyContinue",
+                "Remove-Item Env:EQUICORD_TEST_ELF -ErrorAction SilentlyContinue",
+                "Remove-Item Env:EQUICORD_TEST_MACHO -ErrorAction SilentlyContinue",
+            ]
         );
     }
 

@@ -445,12 +445,15 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
                 .flat_map(|read| std::iter::once(read.start).chain(read.ends.iter().copied())),
         )
         .collect();
+    let native = match &s.native_starts[..] {
+        [] => "no read left native".to_owned(),
+        found => format!("reads at {} left native (use unknown)", addresses(found)),
+    };
     Ok(format!(
-        "settings: Equicord section installed, reads at {} redirected, bounds at {} moved, last section tests at {} moved, reads at {} left native",
+        "settings: Equicord section installed, reads at {} redirected, bounds at {} moved, last section tests at {} moved, {native}",
         addresses(&reads),
         addresses(&s.bounds.iter().map(|bound| bound.at).collect::<Vec<_>>()),
-        addresses(&s.last_section_tests),
-        addresses(&s.native_starts)
+        addresses(&s.last_section_tests)
     ))
 }
 

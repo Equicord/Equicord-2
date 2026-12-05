@@ -98,7 +98,7 @@ impl Picture {
                 Picture::Own(id),
                 format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"),
             ),
-            Lookup::NoAvatar | Lookup::Refused(_) => {
+            Lookup::NoAvatar | Lookup::Refused(_) | Lookup::Unanswered(_) | Lookup::Malformed(_) => {
                 let index = ((id >> 22) % 6) as u8;
                 (
                     Picture::Default(index),
@@ -121,6 +121,7 @@ impl Picture {
 enum Author {
     Asking,
     Shows(Picture),
+    Unsure { picture: Picture, open: u64 },
 }
 
 #[cfg(windows)]
@@ -147,8 +148,9 @@ impl Avatars {
     }
 
     fn shown(&self, id: u64) -> Option<&'static str> {
-        let Some(Author::Shows(picture)) = self.authors.get(&id) else {
-            return None;
+        let picture = match self.authors.get(&id) {
+            Some(Author::Shows(picture) | Author::Unsure { picture, .. }) => picture,
+            Some(Author::Asking) | None => return None,
         };
         match self.pictures.get(picture) {
             Some(Fetch::Ready(path)) => Some(path),
@@ -156,16 +158,26 @@ impl Avatars {
         }
     }
 
-    fn ask(&mut self, id: u64) -> bool {
-        if self.authors.contains_key(&id) {
-            return false;
+    fn ask(&mut self, id: u64, open: u64) -> bool {
+        match self.authors.get(&id) {
+            None => {
+                self.authors.insert(id, Author::Asking);
+                true
+            }
+            Some(&Author::Unsure { picture, open: seen }) if seen < open => {
+                self.authors.insert(id, Author::Unsure { picture, open });
+                true
+            }
+            Some(Author::Asking | Author::Shows(_) | Author::Unsure { .. }) => false,
         }
-        self.authors.insert(id, Author::Asking);
-        true
     }
 
-    fn answer(&mut self, id: u64, picture: Picture) -> bool {
-        self.authors.insert(id, Author::Shows(picture));
+    fn answer(&mut self, id: u64, author: Author) -> bool {
+        let picture = match author {
+            Author::Shows(picture) | Author::Unsure { picture, .. } => picture,
+            Author::Asking => return false,
+        };
+        self.authors.insert(id, author);
         if self.pictures.contains_key(&picture) {
             return false;
         }
@@ -185,24 +197,35 @@ static AVATARS: Mutex<Avatars> = Mutex::new(Avatars::new());
 // GET /users/<id>/profile for the hash, then the CDN, or Discord's default avatar once per color.
 #[cfg(windows)]
 fn avatar(id: u64) -> Option<&'static str> {
+    let open = gpui::opens();
     let mut avatars = AVATARS.lock().unwrap_or_else(|err| err.into_inner());
-    if !avatars.ask(id) {
+    if !avatars.ask(id, open) {
         return avatars.shown(id);
     }
+    let shown = avatars.shown(id);
     drop(avatars);
     let route = format!("/users/{id}/profile");
     let request = serde_json::json!({ "method": "GET", "path": route }).to_string();
     rest::send(&request, move |result| {
-        let lookup = lookup(result);
-        if let Lookup::Refused(reason) = &lookup {
-            crate::log(&format!("plugins: avatar lookup GET {route} failed: {reason}"));
-            REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
-        }
+        let lookup = lookup(id, result);
         let (picture, url) = Picture::source(id, &lookup);
-        let download = AVATARS
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .answer(id, picture);
+        let author = match &lookup {
+            Lookup::Avatar(_) | Lookup::NoAvatar => Author::Shows(picture),
+            Lookup::Refused(reason) => {
+                crate::log(&format!("plugins: avatar lookup GET {route} refused: {reason}"));
+                REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
+                Author::Shows(picture)
+            }
+            Lookup::Unanswered(reason) => {
+                crate::log(&format!("plugins: avatar lookup GET {route} got no answer: {reason}"));
+                Author::Unsure { picture, open }
+            }
+            Lookup::Malformed(reason) => {
+                crate::log(&format!("plugins: avatar lookup GET {route} answered oddly: {reason}"));
+                Author::Shows(picture)
+            }
+        };
+        let download = AVATARS.lock().unwrap_or_else(|err| err.into_inner()).answer(id, author);
         if !download {
             return notifications::on_app(gpui::redraw_modal);
         }
@@ -222,7 +245,7 @@ fn avatar(id: u64) -> Option<&'static str> {
             notifications::on_app(gpui::redraw_modal);
         });
     });
-    None
+    shown
 }
 
 #[cfg(windows)]
@@ -231,19 +254,26 @@ enum Lookup {
     Avatar(String),
     NoAvatar,
     Refused(String),
+    Unanswered(String),
+    Malformed(String),
 }
 
 #[cfg(windows)]
-fn lookup(result: Result<rest::Response, String>) -> Lookup {
+fn lookup(id: u64, result: Result<rest::Response, String>) -> Lookup {
     let response = match result {
         Ok(response) if response.status == 200 => response,
+        Ok(response) if response.status == 429 || response.status >= 500 => {
+            return Lookup::Unanswered(refusal(&response))
+        }
         Ok(response) => return Lookup::Refused(refusal(&response)),
-        Err(err) => return Lookup::Refused(err),
+        Err(err) => return Lookup::Unanswered(err),
     };
     let profile: Value = serde_json::from_str(&response.text).unwrap_or_default();
     let user = &profile["user"];
-    if !user["id"].is_string() {
-        return Lookup::Refused(format!("status 200 with no user in {} bytes", response.text.len()));
+    match user["id"].as_str() {
+        Some(answered) if answered == id.to_string() => {}
+        Some(_) => return Lookup::Malformed("status 200 with another user".to_owned()),
+        None => return Lookup::Malformed(format!("status 200 with no user in {} bytes", response.text.len())),
     }
     match &user["avatar"] {
         Value::Null => Lookup::NoAvatar,
@@ -253,7 +283,7 @@ fn lookup(result: Result<rest::Response, String>) -> Lookup {
         {
             Lookup::Avatar(hash.clone())
         }
-        _ => Lookup::Refused("status 200 with an avatar that is not a hash".to_owned()),
+        _ => Lookup::Malformed("status 200 with an avatar that is not a hash".to_owned()),
     }
 }
 
@@ -857,32 +887,60 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn lookup_reads_the_avatar_of_a_profile() {
+        const OWNER: u64 = 390884143749136386;
         let profile = r#"{"user":{"id":"390884143749136386","username":"prism","avatar":"a_0123abcd"},"badges":[]}"#;
         assert_eq!(
-            lookup(Ok(answer(200, profile))),
+            lookup(OWNER, Ok(answer(200, profile))),
             Lookup::Avatar("a_0123abcd".to_owned())
         );
         let bare = r#"{"user":{"id":"1","username":"nobody","avatar":null}}"#;
-        assert_eq!(lookup(Ok(answer(200, bare))), Lookup::NoAvatar);
+        assert_eq!(lookup(1, Ok(answer(200, bare))), Lookup::NoAvatar);
+        assert_eq!(
+            lookup(OWNER, Ok(answer(200, bare))),
+            Lookup::Malformed("status 200 with another user".to_owned())
+        );
         let user = r#"{"id":"1","username":"nobody","avatar":"abc"}"#;
         assert_eq!(
-            lookup(Ok(answer(200, user))),
-            Lookup::Refused("status 200 with no user in 45 bytes".to_owned())
+            lookup(1, Ok(answer(200, user))),
+            Lookup::Malformed("status 200 with no user in 45 bytes".to_owned())
         );
         let hostile = r#"{"user":{"id":"1","avatar":"../x?y"}}"#;
         assert_eq!(
-            lookup(Ok(answer(200, hostile))),
-            Lookup::Refused("status 200 with an avatar that is not a hash".to_owned())
+            lookup(1, Ok(answer(200, hostile))),
+            Lookup::Malformed("status 200 with an avatar that is not a hash".to_owned())
         );
         let refused = r#"{"message":"Unknown User","code":10013}"#;
         assert_eq!(
-            lookup(Ok(answer(404, refused))),
+            lookup(OWNER, Ok(answer(404, refused))),
             Lookup::Refused("status 404, code 10013: Unknown User".to_owned())
         );
+        let limited = r#"{"message":"You are being rate limited.","retry_after":1.5,"global":false,"code":0}"#;
         assert_eq!(
-            lookup(Err("not signed in".to_owned())),
-            Lookup::Refused("not signed in".to_owned())
+            lookup(OWNER, Ok(answer(429, limited))),
+            Lookup::Unanswered("status 429, code 0: You are being rate limited.".to_owned())
         );
+        assert_eq!(
+            lookup(OWNER, Err("not signed in".to_owned())),
+            Lookup::Unanswered("not signed in".to_owned())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lookup_takes_a_hash_of_1_to_64_characters() {
+        let profile = |hash: &str| format!(r#"{{"user":{{"id":"1","avatar":"{hash}"}}}}"#);
+        let longest = "a".repeat(64);
+        assert_eq!(
+            lookup(1, Ok(answer(200, &profile(&longest)))),
+            Lookup::Avatar(longest.clone())
+        );
+        for hash in [String::new(), "a".repeat(65)] {
+            assert_eq!(
+                lookup(1, Ok(answer(200, &profile(&hash)))),
+                Lookup::Malformed("status 200 with an avatar that is not a hash".to_owned()),
+                "{hash}"
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -919,28 +977,48 @@ mod tests {
         const OWNER: u64 = 390884143749136386;
         const SAME_COLOR: u64 = 4 << 22;
         let mut avatars = Avatars::new();
-        assert!(avatars.ask(OWNER));
-        assert!(!avatars.ask(OWNER));
+        assert!(avatars.ask(OWNER, 1));
+        assert!(!avatars.ask(OWNER, 1));
         assert_eq!(avatars.authors.get(&OWNER), Some(&Author::Asking));
         assert_eq!(avatars.shown(OWNER), None);
 
-        assert!(avatars.answer(OWNER, Picture::Default(4)));
+        assert!(avatars.answer(OWNER, Author::Shows(Picture::Default(4))));
         assert_eq!(avatars.shown(OWNER), None);
-        assert!(avatars.ask(SAME_COLOR));
-        assert!(!avatars.answer(SAME_COLOR, Picture::Default(4)));
+        assert!(avatars.ask(SAME_COLOR, 1));
+        assert!(!avatars.answer(SAME_COLOR, Author::Shows(Picture::Default(4))));
         assert_eq!(avatars.pictures.get(&Picture::Default(4)), Some(&Fetch::Downloading));
 
         avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png"));
         assert_eq!(avatars.shown(OWNER), Some("equicord/avatars/default-4.png"));
         assert_eq!(avatars.shown(SAME_COLOR), Some("equicord/avatars/default-4.png"));
 
-        assert!(avatars.ask(1));
-        assert!(avatars.answer(1, Picture::Own(1)));
+        assert!(avatars.ask(1, 1));
+        assert!(avatars.answer(1, Author::Shows(Picture::Own(1))));
         avatars.fetched(Picture::Own(1), None);
         assert_eq!(avatars.pictures.get(&Picture::Own(1)), Some(&Fetch::Failed));
         assert_eq!(avatars.shown(1), None);
-        assert!(!avatars.ask(1));
-        assert!(!avatars.answer(1, Picture::Own(1)));
+        assert!(!avatars.ask(1, 1));
+        assert!(!avatars.answer(1, Author::Shows(Picture::Own(1))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unanswered_author_is_asked_again_once_per_modal_open() {
+        const OWNER: u64 = 390884143749136386;
+        let mut avatars = Avatars::new();
+        assert!(avatars.ask(OWNER, 1));
+        let unsure = Author::Unsure {
+            picture: Picture::Default(4),
+            open: 1,
+        };
+        assert!(avatars.answer(OWNER, unsure));
+        avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png"));
+        assert!(!avatars.ask(OWNER, 1));
+        assert!(avatars.ask(OWNER, 2));
+        assert_eq!(avatars.shown(OWNER), Some("equicord/avatars/default-4.png"));
+        assert!(!avatars.ask(OWNER, 2));
+        assert!(!avatars.answer(OWNER, Author::Shows(Picture::Default(4))));
+        assert!(!avatars.ask(OWNER, 3));
     }
 
     #[cfg(windows)]

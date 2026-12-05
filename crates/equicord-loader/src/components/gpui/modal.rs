@@ -545,6 +545,12 @@ fn api_slot(app: *mut c_void, slot: usize) -> Option<usize> {
     }
 }
 
+static OPENS: AtomicU64 = AtomicU64::new(0);
+
+pub fn opens() -> u64 {
+    OPENS.load(Ordering::Relaxed)
+}
+
 unsafe extern "C" fn on_view(action: *const [usize; 3], _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
     // SAFETY: our GPUI closure captures a content builder and the &'static str it is called with.
     unsafe {
@@ -552,6 +558,7 @@ unsafe extern "C" fn on_view(action: *const [usize; 3], _event: *const c_void, _
         let name = std::str::from_utf8_unchecked(std::slice::from_raw_parts(name as *const u8, len));
         *SHOWN.lock().unwrap_or_else(|err| err.into_inner()) = Some((name, transmute::<usize, Content>(content)));
     }
+    OPENS.fetch_add(1, Ordering::Relaxed);
     update_workspace(app, std::ptr::null_mut(), &OPEN_VIEW_CALLBACK);
 }
 

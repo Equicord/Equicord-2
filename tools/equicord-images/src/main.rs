@@ -10,7 +10,7 @@ mod unpack;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
@@ -144,9 +144,15 @@ fn main() -> ExitCode {
     match options.mode {
         Mode::PrintEnv => {
             for image in &images {
-                println!("{}", assignment(image.target.os.test_variable(), &image.binary));
+                println!(
+                    "{}",
+                    assignment(Shell::host(), image.target.os.test_variable(), &image.binary)
+                );
             }
-            report_images(&images, &missing);
+            for (target, _) in &missing {
+                println!("{}", unset(Shell::host(), target.os.test_variable()));
+            }
+            report_images(&mut io::stderr(), &images, &missing);
             if missing.is_empty() {
                 ExitCode::SUCCESS
             } else {
@@ -155,7 +161,7 @@ fn main() -> ExitCode {
         }
         Mode::Test { repo, test_args } => {
             if images.is_empty() {
-                report_images(&images, &missing);
+                report_images(&mut io::stdout(), &images, &missing);
                 println!("No image was fetched, so no test ran.");
                 return ExitCode::FAILURE;
             }
@@ -163,12 +169,12 @@ fn main() -> ExitCode {
             let verdict = match run_tests(&repo, &images, &test_args) {
                 Ok(run) => judge(run.summary, run.status.success()),
                 Err(reason) => {
-                    report_images(&images, &missing);
+                    report_images(&mut io::stdout(), &images, &missing);
                     println!("The loader tests did not run: {reason}.");
                     return ExitCode::FAILURE;
                 }
             };
-            report_images(&images, &missing);
+            report_images(&mut io::stdout(), &images, &missing);
             println!("{}", describe(verdict, &repo));
             if run_succeeded(verdict, missing.len()) {
                 ExitCode::SUCCESS
@@ -291,22 +297,22 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
     let file = dir.join(format!("{version}.distro"));
     let binary = match cached_binary(&tree, package.sha256, target.os) {
         Some(binary) => {
-            println!("{target}: {version} is already unpacked");
+            eprintln!("{target}: {version} is already unpacked");
             remove_file_if_present(&file)?;
             binary
         }
         None => {
             if tree.exists() {
-                println!("{target}: {version} is not a finished install, fetching it again");
+                eprintln!("{target}: {version} is not a finished install, fetching it again");
                 fs::remove_dir_all(&tree).map_err(|err| ImageError::Io {
                     what: tree.clone(),
                     err,
                 })?;
             }
             if download::file_matches(&file, package.size, package.sha256).map_err(ImageError::Package)? {
-                println!("{target}: {version} is already downloaded");
+                eprintln!("{target}: {version} is already downloaded");
             } else {
-                println!(
+                eprintln!(
                     "{target}: downloading {version} ({} MiB)",
                     package.size.div_ceil(1 << 20)
                 );
@@ -314,7 +320,7 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
                     .package(&package, &dir.join(format!("{version}.part")), &file)
                     .map_err(ImageError::Package)?;
             }
-            println!("{target}: unpacking {version}");
+            eprintln!("{target}: unpacking {version}");
             let reader = File::open(&file).map_err(|err| ImageError::Io {
                 what: file.clone(),
                 err,
@@ -322,7 +328,7 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
             let tar = brotli_decompressor::Decompressor::new(BufReader::new(reader), 64 * 1024);
             let staging = dir.join(format!("{version}.unpacking"));
             let manifest = unpack::install(tar, &staging, &tree, package.sha256).map_err(ImageError::Unpack)?;
-            println!(
+            eprintln!(
                 "{target}: {version} has {} files, every hash matches",
                 manifest.files.len()
             );
@@ -451,10 +457,11 @@ fn parse_result_line(line: &str) -> Option<Summary> {
     })
 }
 
-fn report_images(images: &[Image], missing: &[(Target, String)]) {
-    println!();
+fn report_images(out: &mut impl Write, images: &[Image], missing: &[(Target, String)]) {
+    let _ = writeln!(out);
     for image in images {
-        println!(
+        let _ = writeln!(
+            out,
             "{:<11} {}: {} was set to {}",
             image.target.to_string(),
             image.version,
@@ -463,16 +470,47 @@ fn report_images(images: &[Image], missing: &[(Target, String)]) {
         );
     }
     for (target, reason) in missing {
-        println!("{:<11} not fetched, {reason}", target.to_string());
+        let _ = writeln!(out, "{:<11} not fetched, {reason}", target.to_string());
     }
 }
 
-fn assignment(name: &str, path: &Path) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shell {
+    PowerShell,
+    Sh,
+}
+
+impl Shell {
+    fn host() -> Shell {
+        if cfg!(windows) {
+            Shell::PowerShell
+        } else {
+            Shell::Sh
+        }
+    }
+}
+
+fn assignment(shell: Shell, name: &str, path: &Path) -> String {
     let path = path.display().to_string();
-    if cfg!(windows) {
-        format!("$env:{name} = '{}'", path.replace('\'', "''"))
-    } else {
-        format!("export {name}='{}'", path.replace('\'', r"'\''"))
+    match shell {
+        Shell::PowerShell => {
+            let mut quoted = String::with_capacity(path.len());
+            for c in path.chars() {
+                if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                    quoted.push(c);
+                }
+                quoted.push(c);
+            }
+            format!("$env:{name} = '{quoted}'")
+        }
+        Shell::Sh => format!("export {name}='{}'", path.replace('\'', r"'\''")),
+    }
+}
+
+fn unset(shell: Shell, name: &str) -> String {
+    match shell {
+        Shell::PowerShell => format!("Remove-Item Env:{name} -ErrorAction SilentlyContinue"),
+        Shell::Sh => format!("unset {name}"),
     }
 }
 
@@ -651,13 +689,29 @@ mod tests {
     }
 
     #[test]
-    fn quotes_the_path_for_the_shell() {
-        let path = Path::new("/work/it's/Discord Development");
-        let line = assignment("EQUICORD_TEST_MACHO", path);
-        if cfg!(windows) {
-            assert_eq!(line, "$env:EQUICORD_TEST_MACHO = '/work/it''s/Discord Development'");
-        } else {
-            assert_eq!(line, r"export EQUICORD_TEST_MACHO='/work/it'\''s/Discord Development'");
-        }
+    fn quotes_the_path_for_powershell() {
+        let path = Path::new("C:/work/it's \u{2018}a\u{2019} \u{201A}b\u{201B}/Discord Development");
+        assert_eq!(
+            assignment(Shell::PowerShell, "EQUICORD_TEST_MACHO", path),
+            "$env:EQUICORD_TEST_MACHO = 'C:/work/it''s \u{2018}\u{2018}a\u{2019}\u{2019} \u{201A}\u{201A}b\u{201B}\u{201B}/Discord Development'"
+        );
+    }
+
+    #[test]
+    fn quotes_the_path_for_sh() {
+        let path = Path::new("/work/it's \u{2018}a\u{2019}/Discord Development");
+        assert_eq!(
+            assignment(Shell::Sh, "EQUICORD_TEST_MACHO", path),
+            "export EQUICORD_TEST_MACHO='/work/it'\\''s \u{2018}a\u{2019}/Discord Development'"
+        );
+    }
+
+    #[test]
+    fn unsets_a_variable_for_each_shell() {
+        assert_eq!(
+            unset(Shell::PowerShell, "EQUICORD_TEST_ELF"),
+            "Remove-Item Env:EQUICORD_TEST_ELF -ErrorAction SilentlyContinue"
+        );
+        assert_eq!(unset(Shell::Sh, "EQUICORD_TEST_ELF"), "unset EQUICORD_TEST_ELF");
     }
 }

@@ -47,6 +47,8 @@ failure.
   another checkout with the same images.
 - `cargo run --release -- --env` only fetches and prints the three variable
   assignments (PowerShell on Windows, sh elsewhere) to paste into your shell.
+  Only those lines go to stdout, with an unset line for a target that was not
+  fetched. Progress and the summary go to stderr.
 
 ## What it checks
 

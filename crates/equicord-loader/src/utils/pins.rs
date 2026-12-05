@@ -1,6 +1,8 @@
 // What the locators found on each known Windows build. The locator tests first check the properties
-// the loader relies on, then compare here. A build missing from BUILDS skips these comparisons and
-// fails only this_build_has_pins. Run the tests on it with --nocapture and copy the pin lines.
+// the loader relies on and assert inline the values every Windows build shares, so a new build can
+// fail there before any pin line prints. The rest is compared here. A build missing from BUILDS skips
+// these comparisons and fails this_build_has_pins. Run the tests on it with --nocapture and copy the
+// pin lines.
 
 use std::fmt::Debug;
 
@@ -75,8 +77,8 @@ enum Pin {
     Value(&'static str),
 }
 
-fn lookup(id: &str, name: &str) -> Pin {
-    let Some(build) = BUILDS.iter().find(|build| build.id == id) else {
+fn lookup(builds: &[Build], id: &str, name: &str) -> Pin {
+    let Some(build) = builds.iter().find(|build| build.id == id) else {
         return Pin::UnknownBuild;
     };
     match build.pins.iter().find(|(pinned, _)| *pinned == name) {
@@ -88,7 +90,7 @@ fn lookup(id: &str, name: &str) -> Pin {
 pub fn address(image: &Image, name: &str) -> Option<usize> {
     assert!(INPUTS.contains(&name), "{name} is not in INPUTS");
     let id = id(image).unwrap_or_else(|| panic!("{name}: an image without a build id has no input pins"));
-    match lookup(&id, name) {
+    match lookup(BUILDS, &id, name) {
         Pin::UnknownBuild => {
             println!("pin ({name:?}, \"?\"), (an input, find it by hand)");
             None
@@ -109,7 +111,7 @@ pub fn check<T: Debug + PartialEq>(image: &Image, name: &str, found: T, pinned_i
     let Some(id) = id(image) else {
         panic!("{name}: an image without a build id needs an inline pin");
     };
-    match lookup(&id, name) {
+    match lookup(BUILDS, &id, name) {
         Pin::UnknownBuild => {}
         Pin::Value(value) => assert_eq!(found, value, "{name} on build {id}"),
     }
@@ -117,7 +119,7 @@ pub fn check<T: Debug + PartialEq>(image: &Image, name: &str, found: T, pinned_i
 
 #[cfg(test)]
 mod tests {
-    use super::{id, lookup, Pin, BUILDS, INPUTS};
+    use super::{id, lookup, Build, Pin, BUILDS, INPUTS};
     use crate::utils::image::testing::load;
 
     #[test]
@@ -125,7 +127,7 @@ mod tests {
         for build in BUILDS {
             for name in INPUTS {
                 assert!(
-                    matches!(lookup(build.id, name), Pin::Value(_)),
+                    matches!(lookup(BUILDS, build.id, name), Pin::Value(_)),
                     "{name} on {}",
                     build.id
                 );
@@ -134,15 +136,23 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "rest options default store stat is not pinned for build 41f1b87f-21045000-2100ed98")]
+    #[should_panic(expected = "rest options default store stat is not pinned for build 1-2-3")]
     fn a_misspelled_name_on_a_known_build_fails() {
-        lookup("41f1b87f-21045000-2100ed98", "rest options default store stat");
+        let builds = [Build {
+            id: "1-2-3",
+            pins: &[("rest options default store start", "1")],
+        }];
+        assert!(matches!(
+            lookup(&builds, "1-2-3", "rest options default store start"),
+            Pin::Value("1")
+        ));
+        lookup(&builds, "1-2-3", "rest options default store stat");
     }
 
     #[test]
     fn an_unknown_build_has_no_pins() {
         assert!(matches!(
-            lookup("0-0-0", "rest options default store start"),
+            lookup(BUILDS, "0-0-0", "rest options default store start"),
             Pin::UnknownBuild
         ));
     }

@@ -671,6 +671,25 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
     let [(table, row_loop)] = loops[..] else {
         return Err(format!("settings section table not unique ({} matches)", loops.len()));
     };
+    let is_section = |entry: usize| {
+        let word = |i: usize| {
+            image
+                .read(entry + i * 8, 8)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(usize::from_le_bytes)
+        };
+        let text = |i: usize| {
+            word(i)
+                .zip(word(i + 1).filter(|len| (1..0x100).contains(len)))
+                .and_then(|(ptr, len)| image.read(ptr, len))
+                .is_some_and(|text| text.iter().all(|byte| (0x20..0x7f).contains(byte)))
+        };
+        word(0).is_some_and(|flag| flag <= 1) && text(1) && text(3)
+    };
+    let sections = (0..=SECTIONS).take_while(|&i| is_section(table + i * ENTRY)).count();
+    if sections != SECTIONS {
+        return Err(format!("settings has {sections} native sections, not {SECTIONS}"));
+    }
 
     // Each loader of the table may bound a loop by the table size, or point at its end.
     let table_starts = image.lea_refs(table);

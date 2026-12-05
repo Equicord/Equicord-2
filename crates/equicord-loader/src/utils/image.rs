@@ -746,15 +746,6 @@ impl Image {
 
     // `core::panic::Location` structs whose file path ends with `file`.
     #[allow(dead_code)]
-    pub fn location(&self, file: &[u8], line: u32, col: u32) -> Vec<usize> {
-        self.find(&[line.to_le_bytes(), col.to_le_bytes()].concat())
-            .into_iter()
-            .filter_map(|at| at.checked_sub(16))
-            .filter(|&at| self.is_location(at, file, col))
-            .collect()
-    }
-
-    #[allow(dead_code)]
     pub fn locations_at_column(&self, file: &[u8], col: u32) -> Vec<usize> {
         let search = || {
             let mut out = Vec::new();
@@ -1122,7 +1113,6 @@ mod tests {
         assert_eq!(at_column(b"messages.rs", 79), [0x176d97d0]);
         assert_eq!(at_column(b"ops/messages.rs", 79), [0x176d97d0]);
         assert!(at_column(b"ops\\messages.rs", 78).is_empty());
-        assert_eq!(image.location(b"messages.rs", 612, 79), [image.base + 0x176d97d0]);
     }
 
     #[test]

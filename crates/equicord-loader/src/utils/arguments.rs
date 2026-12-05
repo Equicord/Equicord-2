@@ -61,11 +61,13 @@ pub enum Refusal {
     Undecodable(usize),
     TailJump { at: usize, target: usize },
     CallInsideFunction { at: usize, target: usize },
+    BranchOutsideBody { at: usize, target: usize },
     NotStackProbe { at: usize, target: usize },
     UnknownStackChange(usize),
     PushInPrologue(usize),
     FrameDiffersAtBranch(usize),
     MixedFramePointer(usize),
+    UnsettledFramePointer(usize),
     FrameUnderflow(usize),
     StackReadAfterRestore(usize),
     BranchAfterRestore(usize),
@@ -87,6 +89,9 @@ impl Refusal {
             Refusal::CallInsideFunction { at, target } => format!(
                 "{what} calls into its own body at {at:#x}, to {target:#x}, where the argument check cannot follow."
             ),
+            Refusal::BranchOutsideBody { at, target } => format!(
+                "{what} branches at {at:#x} to {target:#x}, which is not the start of an instruction in its body."
+            ),
             Refusal::NotStackProbe { at, target } => format!(
                 "{what} reserves its stack at {at:#x} through a call to {target:#x}, which is not the stack probe."
             ),
@@ -101,6 +106,9 @@ impl Refusal {
             }
             Refusal::MixedFramePointer(at) => {
                 format!("{what} reads through rbp at {at:#x}, where its paths disagree on what rbp points at.")
+            }
+            Refusal::UnsettledFramePointer(at) => {
+                format!("{what} branches back to {at:#x} with an rbp the argument check could not settle.")
             }
             Refusal::FrameUnderflow(at) => format!("{what} releases more stack at {at:#x} than it reserved."),
             Refusal::StackReadAfterRestore(at) => {
@@ -349,11 +357,13 @@ struct Reader<'a> {
     abi: Abi,
     function: Range<usize>,
     targets: &'a HashSet<u64>,
+    starts: &'a HashSet<u64>,
     mixed: &'a HashSet<u64>,
     probe: &'a dyn Fn(usize) -> bool,
     info: InstructionInfoFactory,
     phase: Phase,
     frame: Frame,
+    body_start: u64,
     arriving: HashMap<u64, FramePointer>,
     reachable: bool,
     highest: usize,
@@ -380,6 +390,13 @@ impl Reader<'_> {
     }
 
     fn reach(&mut self, target: u64, at: usize) -> Result<(), Stop> {
+        if target < self.body_start || !self.starts.contains(&target) {
+            return Err(Refusal::BranchOutsideBody {
+                at,
+                target: target as usize,
+            }
+            .into());
+        }
         match self.arriving.entry(target) {
             Entry::Occupied(mut known) => {
                 let merged = known.get().merge(self.frame.base);
@@ -532,6 +549,7 @@ impl Reader<'_> {
                     self.frame.depth += reserved.size;
                     return Ok(reserved.instructions);
                 }
+                self.body_start = ins.next_ip();
             }
             Phase::Body { entry } | Phase::Restored { entry } => self.arrive(at, entry)?,
         }
@@ -561,12 +579,14 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
         .filter(|ins| ins.op0_kind() == OpKind::NearBranch64 && ins.mnemonic() != Mnemonic::Call)
         .map(|ins| ins.near_branch_target())
         .collect();
+    let starts = instructions.iter().map(Instruction::ip).collect();
     let mut mixed = HashSet::new();
     loop {
         let mut reader = Reader {
             abi,
             function: start..start + code.len(),
             targets: &targets,
+            starts: &starts,
             mixed: &mixed,
             probe: &probe,
             info: InstructionInfoFactory::new(),
@@ -575,6 +595,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
                 depth: 0,
                 base: FramePointer::Absent,
             },
+            body_start: start as u64,
             arriving: HashMap::new(),
             reachable: true,
             highest: abi.registers(),
@@ -591,8 +612,12 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
         };
         match stop {
             Stop::Refused(refusal) => return Err(refusal),
-            Stop::Mixed(target) => mixed.insert(target),
-        };
+            Stop::Mixed(target) => {
+                if !mixed.insert(target) {
+                    return Err(Refusal::UnsettledFramePointer(target as usize));
+                }
+            }
+        }
     }
 }
 
@@ -1145,6 +1170,92 @@ mod tests {
             read(&fallen, 0x1000, Abi::SysV, no_probe),
             Err(Refusal::BranchAfterRestore(0x100B))
         );
+    }
+
+    #[test]
+    fn refuses_a_branch_back_to_the_instruction_that_ends_the_prologue() {
+        let code = [
+            0x55, 0x31, 0xC0, 0x85, 0xFF, 0x74, 0xFA, 0x48, 0x89, 0xE5, 0x75, 0xF5, 0x5D, 0xC3,
+        ];
+        for abi in [Abi::SysV, Abi::Win64] {
+            assert_eq!(
+                read(&code, 0x1000, abi, no_probe),
+                Err(Refusal::BranchOutsideBody {
+                    at: 0x1005,
+                    target: 0x1001
+                }),
+                "{abi:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_a_branch_back_to_the_load_that_ends_a_reserved_prologue() {
+        let code = [
+            0x55, 0x53, 0x48, 0x83, 0xEC, 0x18, 0x48, 0x8B, 0x07, 0x48, 0x85, 0xC0, 0x74, 0x0C, 0x48, 0x8D, 0x6C, 0x24,
+            0x08, 0x75, 0xF1, 0x48, 0x89, 0xC5, 0xEB, 0xEC, 0x48, 0x83, 0xC4, 0x18, 0x5B, 0x5D, 0xC3,
+        ];
+        for abi in [Abi::SysV, Abi::Win64] {
+            assert_eq!(
+                read(&code, 0x1000, abi, no_probe),
+                Err(Refusal::BranchOutsideBody {
+                    at: 0x1013,
+                    target: 0x1006
+                }),
+                "{abi:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_a_sysv_branch_back_to_a_stack_read_before_rbp_is_set() {
+        let code = [
+            0x55, 0x48, 0x8B, 0x45, 0x10, 0x48, 0x89, 0xE5, 0x85, 0xFF, 0x75, 0xF5, 0x5D, 0xC3,
+        ];
+        assert_eq!(
+            read(&code, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::BranchOutsideBody {
+                at: 0x100A,
+                target: 0x1001
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_a_win64_branch_back_to_a_stack_read_before_rbp_is_set() {
+        let code = [
+            0x55, 0x48, 0x8B, 0x45, 0x30, 0x48, 0x89, 0xE5, 0x85, 0xC9, 0x75, 0xF5, 0x5D, 0xC3,
+        ];
+        assert_eq!(
+            read(&code, 0x1000, Abi::Win64, no_probe),
+            Err(Refusal::BranchOutsideBody {
+                at: 0x100A,
+                target: 0x1001
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_a_branch_into_the_prologue_or_inside_an_instruction() {
+        for (code, at, target) in [
+            (
+                &[0x55, 0x53, 0x31, 0xC0, 0x85, 0xFF, 0x75, 0xF9, 0x5B, 0x5D, 0xC3][..],
+                0x1006,
+                0x1001,
+            ),
+            (&[0x31, 0xC0, 0x85, 0xFF, 0x75, 0xFD, 0xC3], 0x1004, 0x1003),
+            (
+                &[0x31, 0xC0, 0x85, 0xFF, 0x74, 0x01, 0x48, 0x8B, 0x45, 0x10, 0xC3],
+                0x1004,
+                0x1007,
+            ),
+        ] {
+            assert_eq!(
+                read(code, 0x1000, Abi::SysV, no_probe),
+                Err(Refusal::BranchOutsideBody { at, target }),
+                "{code:02X?}"
+            );
+        }
     }
 
     #[test]

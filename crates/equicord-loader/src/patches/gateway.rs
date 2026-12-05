@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::api::gateway;
 use crate::log;
+use crate::utils::arguments;
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 
 type Handle = extern "C-unwind" fn(*mut u8, *mut u8, *const [usize; 2], u64, u8, *mut u8) -> *mut u8;
+const ARGUMENTS: usize = 6;
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static ETF_SEEN: AtomicBool = AtomicBool::new(false);
@@ -85,6 +87,8 @@ fn frame(image: &Image) -> Result<usize, String> {
     let [target] = found[..] else {
         return Err(format!("gateway: frame handler not unique ({} matches)", found.len()));
     };
+    arguments::forwards(image, target, ARGUMENTS)
+        .map_err(|refusal| refusal.describe("gateway: frame handler", ARGUMENTS))?;
     Ok(target)
 }
 

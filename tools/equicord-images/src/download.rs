@@ -137,10 +137,28 @@ pub fn copy_verified(
     Ok(())
 }
 
+fn describe_http(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::StatusCode(code) => format!("the server answered {code}"),
+        ureq::Error::Timeout(timeout) => format!("it ran out of time ({timeout})"),
+        ureq::Error::HostNotFound => "the host was not found".to_owned(),
+        ureq::Error::ConnectionFailed => "the connection failed".to_owned(),
+        ureq::Error::TooManyRedirects => "it redirected too often".to_owned(),
+        ureq::Error::RedirectFailed => "a redirect failed".to_owned(),
+        ureq::Error::RequireHttpsOnly(_) => "an address or a redirect was not https".to_owned(),
+        ureq::Error::BadUri(_) => "an address did not parse".to_owned(),
+        ureq::Error::BodyExceedsLimit(limit) => format!("the answer is over {limit} bytes"),
+        ureq::Error::BodyStalled => "the download stalled".to_owned(),
+        ureq::Error::Io(err) => format!("the connection broke ({})", err.kind()),
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "the TLS handshake failed (certificate or protocol)".to_owned(),
+        _ => "the request failed (details hidden, they can carry the server address)".to_owned(),
+    }
+}
+
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FetchError::Http(err) => write!(f, "the request failed: {err}"),
+            FetchError::Http(err) => write!(f, "the request failed, {}", describe_http(err)),
             FetchError::Io { what, err } => write!(f, "{}: {err}", what.display()),
             FetchError::Verify(err) => write!(f, "{err}"),
             FetchError::ContentLength { expected, announced } => {
@@ -176,6 +194,21 @@ mod tests {
 
     fn hash(text: &str) -> Sha256 {
         Sha256::parse_hex(text).unwrap()
+    }
+
+    #[test]
+    fn a_refused_address_is_not_shown() {
+        let err = Client::new().manifest("http://example.invalid/x").unwrap_err();
+        assert!(
+            matches!(err, FetchError::Http(ureq::Error::RequireHttpsOnly(_))),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "the request failed, an address or a redirect was not https"
+        );
+        let bad = FetchError::Http(ureq::Error::BadUri("https://example.invalid:x/".to_owned()));
+        assert!(!bad.to_string().contains("example.invalid"), "{bad}");
     }
 
     #[test]

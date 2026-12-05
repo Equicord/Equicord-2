@@ -1,8 +1,13 @@
 # equicord-images
 
 Fetches the newest Discord Phoenix image of each platform and runs the loader's
-locator tests against all of them, so a change can be checked on Windows, Linux
-and macOS images with one command, from any of the three.
+locator tests with all three set, in one command.
+
+The images are read on any host, but the tests are not all built on every host.
+Some loader modules and their tests only build on Windows, fewer build on Linux
+and fewer again on macOS. A full run over all three images needs a Windows host.
+On Linux or macOS the tool still sets all three variables, but only the tests
+that build there read them.
 
 It is a standalone crate (its own workspace), so its download and TLS deps stay
 out of the loader builds. Nothing it downloads is ever run, the tests only read
@@ -30,9 +35,11 @@ That fetches Windows x64, Linux x64 and macOS arm64, then runs
 `cargo test -p equicord-loader -- --test-threads=1` in the repository root with
 `EQUICORD_TEST_PE`, `EQUICORD_TEST_ELF` and `EQUICORD_TEST_MACHO` set to the
 three binaries. Any `EQUICORD_TEST_*` already in your shell is cleared for that
-run, so an image the tool could not fetch is reported as not tested instead of
+run, so an image the tool could not fetch is reported as not fetched instead of
 quietly testing whatever your shell pointed at. The last lines say which
-version each platform had and the pass, fail and ignore counts.
+version went into each variable and the pass, fail and ignore counts. A run
+where no test passed or failed (a filter that matched nothing) counts as a
+failure.
 
 - `cargo run --release -- win-x64 osx-x64` picks the targets (one per platform).
 - `cargo run --release -- -- gpui` passes a name filter to the test binary.

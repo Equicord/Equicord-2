@@ -55,6 +55,7 @@ struct Image {
     binary: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Summary {
     passed: u64,
     failed: u64,
@@ -64,6 +65,14 @@ struct Summary {
 struct TestRun {
     summary: Option<Summary>,
     status: ExitStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunVerdict {
+    NoResults,
+    NothingRan(Summary),
+    Failed(Summary),
+    Passed(Summary),
 }
 
 #[derive(Debug)]
@@ -89,13 +98,6 @@ impl fmt::Display for ImageError {
             }
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum Verdict<'a> {
-    Fetched,
-    Tested,
-    NotTested(&'a str),
 }
 
 fn main() -> ExitCode {
@@ -135,7 +137,7 @@ fn main() -> ExitCode {
             for image in &images {
                 println!("{}", assignment(image.target.os.test_variable(), &image.binary));
             }
-            report_images(&images, &missing, Verdict::Fetched);
+            report_images(&images, &missing);
             if missing.is_empty() {
                 ExitCode::SUCCESS
             } else {
@@ -144,40 +146,76 @@ fn main() -> ExitCode {
         }
         Mode::Test { repo, test_args } => {
             if images.is_empty() {
-                report_images(&images, &missing, Verdict::Tested);
-                println!("No image was fetched, nothing was tested.");
+                report_images(&images, &missing);
+                println!("No image was fetched, so no test ran.");
                 return ExitCode::FAILURE;
             }
             let repo = repo.unwrap_or_else(this_repo);
-            let TestRun { summary, status } = match run_tests(&repo, &images, &test_args) {
-                Ok(run) => run,
+            let verdict = match run_tests(&repo, &images, &test_args) {
+                Ok(run) => judge(run.summary, run.status.success()),
                 Err(reason) => {
-                    report_images(&images, &missing, Verdict::NotTested(&reason));
+                    report_images(&images, &missing);
+                    println!("The loader tests did not run: {reason}.");
                     return ExitCode::FAILURE;
                 }
             };
-            let Some(summary) = summary else {
-                report_images(
-                    &images,
-                    &missing,
-                    Verdict::NotTested("the loader tests did not build or run"),
-                );
-                return ExitCode::FAILURE;
-            };
-            report_images(&images, &missing, Verdict::Tested);
-            println!(
-                "Loader tests in {}: {} passed, {} failed, {} ignored.",
-                repo.display(),
-                summary.passed,
-                summary.failed,
-                summary.ignored
-            );
-            if status.success() && missing.is_empty() {
+            report_images(&images, &missing);
+            println!("{}", describe(verdict, &repo));
+            if run_succeeded(verdict, missing.len()) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+fn judge(summary: Option<Summary>, cargo_succeeded: bool) -> RunVerdict {
+    match summary {
+        None => RunVerdict::NoResults,
+        Some(summary) if summary.passed == 0 && summary.failed == 0 => RunVerdict::NothingRan(summary),
+        Some(summary) if cargo_succeeded && summary.failed == 0 => RunVerdict::Passed(summary),
+        Some(summary) => RunVerdict::Failed(summary),
+    }
+}
+
+fn run_succeeded(verdict: RunVerdict, missing: usize) -> bool {
+    match verdict {
+        RunVerdict::Passed(_) => missing == 0,
+        RunVerdict::NoResults | RunVerdict::NothingRan(_) | RunVerdict::Failed(_) => false,
+    }
+}
+
+fn describe(verdict: RunVerdict, repo: &Path) -> String {
+    let counts = |summary: Summary| {
+        format!(
+            "{} passed, {} failed, {} ignored",
+            summary.passed, summary.failed, summary.ignored
+        )
+    };
+    match verdict {
+        RunVerdict::NoResults => "The loader tests did not build or run, so nothing was checked.".to_owned(),
+        RunVerdict::NothingRan(summary) => format!(
+            "No test ran in {} ({}), so nothing was checked. Look at the filter.",
+            repo.display(),
+            counts(summary)
+        ),
+        RunVerdict::Failed(summary) | RunVerdict::Passed(summary) => {
+            format!("Loader tests in {}: {}.", repo.display(), counts(summary))
+        }
+    }
+}
+
+fn add_result(total: &mut Option<Summary>, line: &str) {
+    if let Some(result) = parse_result_line(line) {
+        let total = total.get_or_insert(Summary {
+            passed: 0,
+            failed: 0,
+            ignored: 0,
+        });
+        total.passed += result.passed;
+        total.failed += result.failed;
+        total.ignored += result.ignored;
     }
 }
 
@@ -322,16 +360,7 @@ fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<Te
             let line = String::from_utf8_lossy(&raw);
             let line = line.trim_end();
             println!("{line}");
-            if let Some(result) = parse_result_line(line) {
-                let total = summary.get_or_insert(Summary {
-                    passed: 0,
-                    failed: 0,
-                    ignored: 0,
-                });
-                total.passed += result.passed;
-                total.failed += result.failed;
-                total.ignored += result.ignored;
-            }
+            add_result(&mut summary, line);
         }
     }
     let status = child.wait().map_err(|err| format!("cargo did not finish: {err}"))?;
@@ -356,23 +385,19 @@ fn parse_result_line(line: &str) -> Option<Summary> {
     })
 }
 
-fn report_images(images: &[Image], missing: &[(Target, String)], verdict: Verdict) {
+fn report_images(images: &[Image], missing: &[(Target, String)]) {
     println!();
     for image in images {
-        let done = match verdict {
-            Verdict::Fetched => "fetched".to_owned(),
-            Verdict::Tested => "tested".to_owned(),
-            Verdict::NotTested(reason) => format!("not tested, {reason}"),
-        };
         println!(
-            "{:<11} {} {done}, {}",
+            "{:<11} {}: {} was set to {}",
             image.target.to_string(),
             image.version,
+            image.target.os.test_variable(),
             image.binary.display()
         );
     }
     for (target, reason) in missing {
-        println!("{:<11} not tested, {reason}", target.to_string());
+        println!("{:<11} not fetched, {reason}", target.to_string());
     }
 }
 
@@ -463,6 +488,60 @@ mod tests {
         .unwrap();
         assert_eq!((summary.passed, summary.failed, summary.ignored), (180, 41, 4));
         assert!(parse_result_line("test gpui::locate::tests::finds_root ... ok").is_none());
+    }
+
+    #[test]
+    fn a_run_where_no_test_ran_is_a_failure() {
+        let mut summary = None;
+        add_result(
+            &mut summary,
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out",
+        );
+        let verdict = judge(summary, true);
+        assert_eq!(
+            verdict,
+            RunVerdict::NothingRan(Summary {
+                passed: 0,
+                failed: 0,
+                ignored: 0
+            })
+        );
+        assert!(!run_succeeded(verdict, 0));
+        assert_eq!(
+            describe(verdict, Path::new("repo")),
+            "No test ran in repo (0 passed, 0 failed, 0 ignored), so nothing was checked. Look at the filter."
+        );
+    }
+
+    #[test]
+    fn a_run_without_result_lines_is_a_failure() {
+        assert_eq!(judge(None, false), RunVerdict::NoResults);
+        assert!(!run_succeeded(RunVerdict::NoResults, 0));
+    }
+
+    #[test]
+    fn a_failing_test_or_cargo_fails_the_run() {
+        let ran = Summary {
+            passed: 3,
+            failed: 0,
+            ignored: 1,
+        };
+        assert_eq!(judge(Some(ran), false), RunVerdict::Failed(ran));
+        let failed = Summary { failed: 2, ..ran };
+        assert_eq!(judge(Some(failed), true), RunVerdict::Failed(failed));
+        assert!(!run_succeeded(RunVerdict::Failed(failed), 0));
+    }
+
+    #[test]
+    fn a_passing_run_succeeds_only_with_every_image() {
+        let ran = Summary {
+            passed: 3,
+            failed: 0,
+            ignored: 1,
+        };
+        assert_eq!(judge(Some(ran), true), RunVerdict::Passed(ran));
+        assert!(run_succeeded(RunVerdict::Passed(ran), 0));
+        assert!(!run_succeeded(RunVerdict::Passed(ran), 1));
     }
 
     #[test]

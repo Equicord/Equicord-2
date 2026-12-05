@@ -214,25 +214,22 @@ fn render_when_ready(g: &gpui::Gpui, title: &'static str, render: fn(&gpui::Gpui
     }
 }
 
-fn table_patches(
-    image: &Image,
-    s: &gpui::Sidebar,
-    reloc: usize,
-    icon_table: usize,
-) -> Result<Vec<(usize, i32, i32)>, String> {
+fn table_patches(s: &gpui::Sidebar, reloc: usize, icon_table: usize) -> Result<Vec<(usize, u32, u32)>, String> {
     let relocated_end = reloc + s.entry + (s.table_end - s.table);
     let mut patches: Vec<_> = s
         .icon_sites
         .iter()
-        .map(|&site| (site, Some(s.icon_table), icon_table))
-        .chain(s.table_starts.iter().map(|&site| (site, Some(s.table), reloc)))
-        .chain(s.table_ends.iter().map(|&site| (site, None, relocated_end)))
+        .map(|&site| (site, s.icon_table, icon_table))
+        .chain(s.table_starts.iter().map(|&site| (site, s.table, reloc)))
+        .chain(s.table_ends.iter().map(|&site| (site, s.table_end, relocated_end)))
         .map(|(site, previous, next)| {
             let rip = (site + 7) as i64;
-            let disp = i32::try_from(next as i64 - rip)
-                .map_err(|_| format!("relocated table out of rel32 range of {site:#x}"))?;
-            let original = previous.map_or_else(|| image.read_i32(site + 3), |previous| (previous as i64 - rip) as i32);
-            Ok::<_, String>((site + 3, disp, original))
+            let disp = |target: usize| {
+                i32::try_from(target as i64 - rip)
+                    .map(|disp| disp as u32)
+                    .map_err(|_| format!("table at {target:#x} out of rel32 range of {site:#x}"))
+            };
+            Ok::<_, String>((site + 3, disp(next)?, disp(previous)?))
         })
         .collect::<Result<_, _>>()?;
     // Restore the native table if any write fails. The prepended row would
@@ -240,35 +237,21 @@ fn table_patches(
     patches.extend(
         s.bounds
             .iter()
-            .map(|&bound| (bound, image.read_i32(bound) + s.entry as i32, image.read_i32(bound))),
+            .map(|bound| (bound.at, bound.limit + s.entry as u32, bound.limit)),
     );
     Ok(patches)
 }
 
-fn last_section_patches(image: &Image, s: &gpui::Sidebar) -> Result<Vec<(usize, u8, u8)>, String> {
-    s.last_section_tests
-        .iter()
-        .map(|&at| {
-            let last = image
-                .read(at, 1)
-                .and_then(|bytes| bytes.first().copied())
-                .ok_or("last section test outside image")?;
-            Ok((at, last + 1, last))
-        })
-        .collect()
-}
-
 type Write = (usize, Vec<u8>, Vec<u8>);
 
-fn section_writes(image: &Image, s: &gpui::Sidebar, reloc: usize, icon_table: usize) -> Result<Vec<Write>, String> {
-    let tests = last_section_patches(image, s)?;
-    Ok(table_patches(image, s, reloc, icon_table)?
+fn section_writes(s: &gpui::Sidebar, reloc: usize, icon_table: usize) -> Result<Vec<Write>, String> {
+    Ok(table_patches(s, reloc, icon_table)?
         .into_iter()
         .map(|(at, value, original)| (at, value.to_le_bytes().to_vec(), original.to_le_bytes().to_vec()))
         .chain(
-            tests
-                .into_iter()
-                .map(|(at, value, original)| (at, vec![value], vec![original])),
+            s.last_section_tests
+                .iter()
+                .map(|&at| (at, vec![s.last_section + 1], vec![s.last_section])),
         )
         .collect())
 }
@@ -299,7 +282,7 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
     }
 
     let icon_table = reloc + section_size;
-    let writes = section_writes(image, s, reloc, icon_table)?;
+    let writes = section_writes(s, reloc, icon_table)?;
     let entry = [
         0,
         EQ_ID.as_ptr() as usize,
@@ -327,8 +310,8 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
                 format!("section table write at {at:#x} refused, the bytes there are not the ones located"),
             ));
         }
-        // SAFETY: each address points to a located lea displacement or cmp immediate that still holds
-        // the located bytes.
+        // SAFETY: each address is a lea displacement or cmp immediate the locator decoded, and its bytes
+        // were just compared with the displacement or immediate the locator decoded there.
         if !unsafe { sys::write_code(*at, value) } {
             return Err(roll_back(
                 &writes[..i],
@@ -346,7 +329,7 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
     Ok(format!(
         "settings: Equicord section installed, reads at {} redirected, bounds at {} moved, last section tests at {} moved, reads at {} left native",
         addresses(&reads),
-        addresses(&s.bounds),
+        addresses(&s.bounds.iter().map(|bound| bound.at).collect::<Vec<_>>()),
         addresses(&s.last_section_tests),
         addresses(&s.native_starts)
     ))
@@ -450,22 +433,22 @@ mod tests {
             assert_eq!(sidebar.table_end, sidebar.table + 0x180, "{variable}");
             assert!(!sidebar.table_ends.is_empty(), "{variable}");
             let reloc = sidebar.table + 0x10_0000;
-            let patches = super::table_patches(&image, &sidebar, reloc, reloc + 0x1c0).unwrap();
+            let patches = super::table_patches(&sidebar, reloc, reloc + 0x1c0).unwrap();
             for &site in &sidebar.table_ends {
                 let &(_, moved, original) = patches.iter().find(|&&(at, _, _)| at == site + 3).unwrap();
                 let rip = site as i64 + 7;
                 assert_eq!(
-                    (rip + i64::from(original)) as usize,
+                    (rip + i64::from(original as i32)) as usize,
                     sidebar.table + 0x180,
                     "{variable} at {site:#x}"
                 );
                 assert_eq!(
-                    (rip + i64::from(moved)) as usize,
+                    (rip + i64::from(moved as i32)) as usize,
                     reloc + 0x1c0,
                     "{variable} at {site:#x}"
                 );
             }
-            for &bound in &sidebar.bounds {
+            for bound in sidebar.bounds.iter().map(|bound| bound.at) {
                 let &(_, moved, original) = patches.iter().find(|&&(at, _, _)| at == bound).unwrap();
                 assert_eq!(moved, original + 0x40, "{variable} at {bound:#x}");
             }
@@ -482,7 +465,7 @@ mod tests {
             let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
             assert_eq!(sidebar.native_starts, Vec::<usize>::new(), "{variable}");
             let reloc = sidebar.table + 0x10_0000;
-            let writes = super::section_writes(&image, &sidebar, reloc, reloc + 0x1c0).unwrap();
+            let writes = super::section_writes(&sidebar, reloc, reloc + 0x1c0).unwrap();
             let tests: Vec<&super::Write> = writes.iter().filter(|(_, value, _)| value.len() == 1).collect();
             for (at, value, original) in &tests {
                 assert_eq!(

@@ -563,6 +563,12 @@ pub(super) fn basics(image: &Image, developer_mode: usize) -> Result<Basics, Str
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Bound {
+    pub at: usize,
+    pub limit: u32,
+}
+
 pub struct Sidebar {
     pub render: usize,
     pub nav: usize,
@@ -579,7 +585,8 @@ pub struct Sidebar {
     pub table_starts: Vec<usize>,
     pub native_starts: Vec<usize>,
     pub table_ends: Vec<usize>,
-    pub bounds: Vec<usize>,
+    pub bounds: Vec<Bound>,
+    pub last_section: u8,
     pub last_section_tests: Vec<usize>,
     pub icon_table: usize,
     pub icon_sites: Vec<usize>,
@@ -877,7 +884,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
             .function_bounds(site)
             .ok_or("settings table loader outside a function")?;
         let code: Vec<_> = decode(image, function, end - function)?.into_iter().collect();
-        let site_bounds: Vec<usize> = code
+        let site_bounds: Vec<Bound> = code
             .iter()
             .filter(|ins| {
                 let ip = ins.ip() as usize;
@@ -888,8 +895,12 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
                     && ((sections - 1) * ENTRY..=(sections + 1) * ENTRY).contains(&(ins.immediate32to64() as usize))
                     && ins.immediate32to64() % 8 == 0
             })
-            .map(|ins| ins.next_ip() as usize - 4)
+            .map(|ins| Bound {
+                at: ins.next_ip() as usize - 4,
+                limit: ins.immediate32(),
+            })
             .collect();
+        let bound_sites: Vec<usize> = site_bounds.iter().map(|bound| bound.at).collect();
         let site_ends: Vec<usize> = code
             .iter()
             .filter(|ins| {
@@ -900,10 +911,10 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
             })
             .map(|ins| ins.ip() as usize)
             .collect();
-        match table_use(&code, site, function == rows, !site_ends.is_empty(), &site_bounds) {
+        match table_use(&code, site, function == rows, !site_ends.is_empty(), &bound_sites) {
             TableUse::Rows | TableUse::End => {}
             TableUse::LogOut(LogOut::Index(test)) => last_section_tests.push(test),
-            TableUse::LogOut(LogOut::Offset(test)) if site_bounds.contains(&test) => {}
+            TableUse::LogOut(LogOut::Offset(test)) if bound_sites.contains(&test) => {}
             TableUse::LogOut(LogOut::Offset(test)) => {
                 return Err(format!(
                     "settings gear menu Log Out test at {test:#x} is not a loop bound"
@@ -937,7 +948,10 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
     last_section_tests.sort_unstable();
     bounds.sort_unstable();
     bounds.dedup();
-    if !bounds.iter().any(|&bound| bound < row_loop && bound + 0x20 > row_loop) {
+    if !bounds
+        .iter()
+        .any(|bound| bound.at < row_loop && bound.at + 0x20 > row_loop)
+    {
         return Err("settings row loop bound missing".to_owned());
     }
 
@@ -1120,6 +1134,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         native_starts,
         table_ends,
         bounds,
+        last_section: SECTIONS as u8 - 1,
         last_section_tests,
         icon_table,
         icon_sites,
@@ -1619,7 +1634,7 @@ mod tests {
         pins.addresses("table_starts", s.table_starts.iter().copied());
         pins.addresses("native_starts", s.native_starts.iter().copied());
         pins.addresses("table_ends", s.table_ends.iter().copied());
-        pins.addresses("bounds", s.bounds.iter().copied());
+        pins.addresses("bounds", s.bounds.iter().map(|bound| bound.at));
         pins.addresses("last_section_tests", s.last_section_tests.iter().copied());
         pins.addresses("icon_sites", s.icon_sites.iter().copied());
         drop(pins);

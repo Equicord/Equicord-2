@@ -20,6 +20,8 @@ EQUICORD_TEST_PE=<PE> EQUICORD_TEST_ELF=<ELF> EQUICORD_TEST_MACHO=<Mach-O> cargo
 
 What the locators find on one build is kept in `crates/equicord-loader/tests/pins/<platform>-<build>.txt`. After a Discord update, point the vars at the new binaries and run the same command with `EQUICORD_UPDATE_PINS=1`. It writes the new build's file and prints every pin it adds, changes or drops, so review the diff before you commit it. Lines that end in `# by hand` are inputs no test can locate. A test that needs one fails by name and says how to find it. A broken locator fails by name.
 
+`tools/equicord-images` fetches the newest Windows, Linux and macOS images and runs these tests against all three in one go, see its README.
+
 ## Never kill normal Discord
 
 Normal Discord and Phoenix both run as `Discord.exe`. `taskkill //IM Discord.exe` closes normal Discord too. Kill only by path:

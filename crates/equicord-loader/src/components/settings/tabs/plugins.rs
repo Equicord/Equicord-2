@@ -118,10 +118,25 @@ impl Picture {
 
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+enum Retry {
+    Never,
+    AfterOpen(u64),
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Author {
     Asking,
-    Shows(Picture),
-    Unsure { picture: Picture, open: u64 },
+    Answered { picture: Picture, retry: Retry },
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    Ready,
+    Wait,
+    Download,
+    Failed,
 }
 
 #[cfg(windows)]
@@ -149,7 +164,7 @@ impl Avatars {
 
     fn shown(&self, id: u64) -> Option<&'static str> {
         let picture = match self.authors.get(&id) {
-            Some(Author::Shows(picture) | Author::Unsure { picture, .. }) => picture,
+            Some(Author::Answered { picture, .. }) => picture,
             Some(Author::Asking) | None => return None,
         };
         match self.pictures.get(picture) {
@@ -164,29 +179,34 @@ impl Avatars {
                 self.authors.insert(id, Author::Asking);
                 true
             }
-            Some(&Author::Unsure { picture, open: seen }) if seen < open => {
-                self.authors.insert(id, Author::Unsure { picture, open });
+            Some(&Author::Answered {
+                picture,
+                retry: Retry::AfterOpen(seen),
+            }) if seen < open => {
+                let retry = Retry::AfterOpen(open);
+                self.authors.insert(id, Author::Answered { picture, retry });
                 true
             }
-            Some(Author::Asking | Author::Shows(_) | Author::Unsure { .. }) => false,
+            Some(Author::Asking | Author::Answered { .. }) => false,
         }
     }
 
-    fn answer(&mut self, id: u64, author: Author) -> bool {
-        let picture = match author {
-            Author::Shows(picture) | Author::Unsure { picture, .. } => picture,
-            Author::Asking => return false,
-        };
-        self.authors.insert(id, author);
-        if self.pictures.contains_key(&picture) {
-            return false;
+    fn answer(&mut self, id: u64, picture: Picture, retry: Retry) -> Answer {
+        self.authors.insert(id, Author::Answered { picture, retry });
+        match self.pictures.get(&picture) {
+            Some(Fetch::Ready(_)) => Answer::Ready,
+            Some(Fetch::Downloading) => Answer::Wait,
+            Some(Fetch::Failed) => Answer::Failed,
+            None => {
+                self.pictures.insert(picture, Fetch::Downloading);
+                Answer::Download
+            }
         }
-        self.pictures.insert(picture, Fetch::Downloading);
-        true
     }
 
-    fn fetched(&mut self, picture: Picture, path: Option<&'static str>) {
+    fn fetched(&mut self, picture: Picture, path: Option<&'static str>) -> bool {
         self.pictures.insert(picture, path.map_or(Fetch::Failed, Fetch::Ready));
+        path.is_some()
     }
 }
 
@@ -209,25 +229,30 @@ fn avatar(id: u64) -> Option<&'static str> {
     rest::send(&request, move |result| {
         let lookup = lookup(id, result);
         let (picture, url) = Picture::source(id, &lookup);
-        let author = match &lookup {
-            Lookup::Avatar(_) | Lookup::NoAvatar => Author::Shows(picture),
+        let retry = match &lookup {
+            Lookup::Avatar(_) | Lookup::NoAvatar => Retry::Never,
             Lookup::Refused(reason) => {
                 crate::log(&format!("plugins: avatar lookup GET {route} refused: {reason}"));
                 REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
-                Author::Shows(picture)
+                Retry::Never
             }
             Lookup::Unanswered(reason) => {
                 crate::log(&format!("plugins: avatar lookup GET {route} got no answer: {reason}"));
-                Author::Unsure { picture, open }
+                Retry::AfterOpen(open)
             }
             Lookup::Malformed(reason) => {
                 crate::log(&format!("plugins: avatar lookup GET {route} answered oddly: {reason}"));
-                Author::Shows(picture)
+                Retry::Never
             }
         };
-        let download = AVATARS.lock().unwrap_or_else(|err| err.into_inner()).answer(id, author);
-        if !download {
-            return notifications::on_app(gpui::redraw_modal);
+        let answer = AVATARS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .answer(id, picture, retry);
+        match answer {
+            Answer::Ready => return notifications::on_app(gpui::redraw_modal),
+            Answer::Wait | Answer::Failed => return,
+            Answer::Download => {}
         }
         std::thread::spawn(move || {
             let path = recognition::download(&url).map(|bytes| {
@@ -238,11 +263,13 @@ fn avatar(id: u64) -> Option<&'static str> {
             if path.is_none() {
                 crate::log(&format!("plugins: avatar {id} could not be downloaded"));
             }
-            AVATARS
+            let ready = AVATARS
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .fetched(picture, path);
-            notifications::on_app(gpui::redraw_modal);
+            if ready {
+                notifications::on_app(gpui::redraw_modal);
+            }
         });
     });
     shown
@@ -982,23 +1009,34 @@ mod tests {
         assert_eq!(avatars.authors.get(&OWNER), Some(&Author::Asking));
         assert_eq!(avatars.shown(OWNER), None);
 
-        assert!(avatars.answer(OWNER, Author::Shows(Picture::Default(4))));
+        assert_eq!(
+            avatars.answer(OWNER, Picture::Default(4), Retry::Never),
+            Answer::Download
+        );
         assert_eq!(avatars.shown(OWNER), None);
         assert!(avatars.ask(SAME_COLOR, 1));
-        assert!(!avatars.answer(SAME_COLOR, Author::Shows(Picture::Default(4))));
+        assert_eq!(
+            avatars.answer(SAME_COLOR, Picture::Default(4), Retry::Never),
+            Answer::Wait
+        );
         assert_eq!(avatars.pictures.get(&Picture::Default(4)), Some(&Fetch::Downloading));
 
-        avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png"));
+        assert!(avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png")));
         assert_eq!(avatars.shown(OWNER), Some("equicord/avatars/default-4.png"));
         assert_eq!(avatars.shown(SAME_COLOR), Some("equicord/avatars/default-4.png"));
+        assert!(avatars.ask(16 << 22, 1));
+        assert_eq!(
+            avatars.answer(16 << 22, Picture::Default(4), Retry::Never),
+            Answer::Ready
+        );
 
         assert!(avatars.ask(1, 1));
-        assert!(avatars.answer(1, Author::Shows(Picture::Own(1))));
-        avatars.fetched(Picture::Own(1), None);
+        assert_eq!(avatars.answer(1, Picture::Own(1), Retry::Never), Answer::Download);
+        assert!(!avatars.fetched(Picture::Own(1), None));
         assert_eq!(avatars.pictures.get(&Picture::Own(1)), Some(&Fetch::Failed));
         assert_eq!(avatars.shown(1), None);
         assert!(!avatars.ask(1, 1));
-        assert!(!avatars.answer(1, Author::Shows(Picture::Own(1))));
+        assert_eq!(avatars.answer(1, Picture::Own(1), Retry::Never), Answer::Failed);
     }
 
     #[cfg(windows)]
@@ -1007,17 +1045,16 @@ mod tests {
         const OWNER: u64 = 390884143749136386;
         let mut avatars = Avatars::new();
         assert!(avatars.ask(OWNER, 1));
-        let unsure = Author::Unsure {
-            picture: Picture::Default(4),
-            open: 1,
-        };
-        assert!(avatars.answer(OWNER, unsure));
-        avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png"));
+        assert_eq!(
+            avatars.answer(OWNER, Picture::Default(4), Retry::AfterOpen(1)),
+            Answer::Download
+        );
+        assert!(avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png")));
         assert!(!avatars.ask(OWNER, 1));
         assert!(avatars.ask(OWNER, 2));
         assert_eq!(avatars.shown(OWNER), Some("equicord/avatars/default-4.png"));
         assert!(!avatars.ask(OWNER, 2));
-        assert!(!avatars.answer(OWNER, Author::Shows(Picture::Default(4))));
+        assert_eq!(avatars.answer(OWNER, Picture::Default(4), Retry::Never), Answer::Ready);
         assert!(!avatars.ask(OWNER, 3));
     }
 

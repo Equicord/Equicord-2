@@ -1049,17 +1049,25 @@ mod tests {
         icons: [u16; 3],
     }
 
-    fn shapes() -> Shapes {
-        Shapes {
-            layout: [
-                0x1e8, 0x208, 0x198, 0x1b8, 0x279, 0x27c, 0x130, 0x110, 0x250, 0x150, 0x275, 0x1c8, 0x88, 0x38, 0x30,
-                0x58, 0x1f8, 0x270, 0x100, 0x276, 0x238, 0xf0, 0xf8,
-            ],
-            style_boxes: [0x410, 0x410],
-            page_at: 0x5bc,
-            icons: [547, 136, 510],
-        }
-    }
+    const WINDOWS_SHAPES: Shapes = Shapes {
+        layout: [
+            0x1e8, 0x208, 0x198, 0x1b8, 0x279, 0x27c, 0x130, 0x110, 0x250, 0x150, 0x275, 0x1c8, 0x88, 0x38, 0x30, 0x58,
+            0x1f8, 0x270, 0x100, 0x276, 0x238, 0xf0, 0xf8,
+        ],
+        style_boxes: [0x410, 0x410],
+        page_at: 0x5bc,
+        icons: [547, 136, 510],
+    };
+
+    const LINUX_SHAPES: Shapes = Shapes {
+        layout: [
+            0x1e8, 0x208, 0x198, 0x1b8, 0x279, 0x27c, 0x130, 0x110, 0x250, 0x150, 0x275, 0x1c8, 0x88, 0x38, 0x30, 0x58,
+            0x1f8, 0x270, 0x100, 0x276, 0x238, 0xf0, 0xf8,
+        ],
+        style_boxes: [0x410, 0x410],
+        page_at: 0x5bc,
+        icons: [547, 136, 510],
+    };
 
     fn located(
         variable: &str,
@@ -1129,7 +1137,7 @@ mod tests {
     #[test]
     fn locates_windows_builders() {
         let Some((_memory, image, basics, builders, sidebar, loader)) =
-            located("EQUICORD_TEST_PE", [0x258, 0x400, 0x600], shapes(), None)
+            located("EQUICORD_TEST_PE", [0x258, 0x400, 0x600], WINDOWS_SHAPES, None)
         else {
             return;
         };
@@ -1210,7 +1218,7 @@ mod tests {
     fn locates_linux_builders() {
         let widgets = [0x40, 0x240, 0x258, 0x2b0, 0x320, 0x31c];
         let Some((_memory, image, basics, builders, sidebar, loader)) =
-            located("EQUICORD_TEST_ELF", [0x258, 0x400, 0x600], shapes(), Some(widgets))
+            located("EQUICORD_TEST_ELF", [0x258, 0x400, 0x600], LINUX_SHAPES, Some(widgets))
         else {
             return;
         };

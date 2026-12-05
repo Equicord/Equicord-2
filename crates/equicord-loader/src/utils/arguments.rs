@@ -284,16 +284,17 @@ fn effect(ins: &Instruction) -> Effect {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Prologue,
-    Body,
-}
-
 #[derive(Clone, Copy)]
 struct Frame {
     depth: i64,
     base: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Prologue,
+    Body { entry: Frame },
+    Restored { entry: Frame },
 }
 
 struct Reader<'a> {
@@ -304,27 +305,26 @@ struct Reader<'a> {
     info: InstructionInfoFactory,
     phase: Phase,
     frame: Frame,
-    body: Frame,
-    restored: bool,
     highest: usize,
 }
 
 impl Reader<'_> {
     fn start_body(&mut self, base: Option<i64>) {
-        self.phase = Phase::Body;
-        self.body = Frame {
-            depth: self.frame.depth,
-            base,
+        self.phase = Phase::Body {
+            entry: Frame {
+                depth: self.frame.depth,
+                base,
+            },
         };
     }
 
-    fn back_to_body(&mut self) {
-        self.frame = self.body;
-        self.restored = false;
+    fn back_to_body(&mut self, entry: Frame) {
+        self.frame = entry;
+        self.phase = Phase::Body { entry };
     }
 
-    fn branch(&self, at: usize) -> Result<(), Refusal> {
-        if self.frame.depth == self.body.depth {
+    fn branch(&self, entry: Frame, at: usize) -> Result<(), Refusal> {
+        if self.frame.depth == entry.depth {
             Ok(())
         } else {
             Err(Refusal::FrameDiffersAtBranch(at))
@@ -353,7 +353,7 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn body_step(&mut self, effect: Effect, at: usize) -> Result<i64, Refusal> {
+    fn body_step(&mut self, effect: Effect, at: usize, entry: Frame) -> Result<i64, Refusal> {
         let mut after = 0;
         match effect {
             Effect::PushRegister | Effect::PushValue => after = 8,
@@ -362,14 +362,14 @@ impl Reader<'_> {
             Effect::Release(size) => self.frame.depth -= size,
             Effect::FramePointerAt(displacement) => self.frame.base = Some(self.frame.depth - displacement),
             Effect::FramePointerCopy => self.frame.base = Some(self.frame.depth),
-            Effect::RestoreFromFramePointer => self.restored = true,
+            Effect::RestoreFromFramePointer => self.phase = Phase::Restored { entry },
             Effect::OtherStackChange => return Err(Refusal::UnknownStackChange(at)),
             Effect::Jump => {
-                self.branch(at)?;
-                self.back_to_body();
+                self.branch(entry, at)?;
+                self.back_to_body(entry);
             }
-            Effect::Exit => self.back_to_body(),
-            Effect::ConditionalJump => self.branch(at)?,
+            Effect::Exit => self.back_to_body(entry),
+            Effect::ConditionalJump => self.branch(entry, at)?,
             Effect::Other => {}
         }
         Ok(after)
@@ -380,7 +380,9 @@ impl Reader<'_> {
             return Ok(());
         }
         let below = match ins.memory_base() {
-            Register::RSP if self.restored => return Err(Refusal::StackReadAfterRestore(at)),
+            Register::RSP if matches!(self.phase, Phase::Restored { .. }) => {
+                return Err(Refusal::StackReadAfterRestore(at))
+            }
             Register::RSP => self.frame.depth,
             Register::RBP => match base_before {
                 Some(base) => base,
@@ -410,22 +412,24 @@ impl Reader<'_> {
         if let Some(target) = leaves_function(ins, &self.function) {
             return Err(Refusal::TailJump { at, target });
         }
-        if self.phase == Phase::Body && self.targets.contains(&ins.ip()) {
-            self.branch(at)?;
-            self.back_to_body();
-        }
-        if self.phase == Phase::Body {
-            if let Some(pop) = constant_move(next, &self.targets) {
-                if writes_rbp(&mut self.info, pop) {
-                    self.frame.base = None;
+        match self.phase {
+            Phase::Prologue => {
+                if let Some(reserved) = reserved_frame(next, &self.targets, self.probe)? {
+                    self.frame.depth += reserved.size;
+                    return Ok(reserved.instructions);
                 }
-                return Ok(2);
             }
-        }
-        if self.phase == Phase::Prologue {
-            if let Some(reserved) = reserved_frame(next, &self.targets, self.probe)? {
-                self.frame.depth += reserved.size;
-                return Ok(reserved.instructions);
+            Phase::Body { entry } | Phase::Restored { entry } => {
+                if self.targets.contains(&ins.ip()) {
+                    self.branch(entry, at)?;
+                    self.back_to_body(entry);
+                }
+                if let Some(pop) = constant_move(next, &self.targets) {
+                    if writes_rbp(&mut self.info, pop) {
+                        self.frame.base = None;
+                    }
+                    return Ok(2);
+                }
             }
         }
         let base_before = self.frame.base;
@@ -434,7 +438,7 @@ impl Reader<'_> {
         }
         let after = match self.phase {
             Phase::Prologue => self.prologue_step(effect(ins), at, base_before).map(|()| 0)?,
-            Phase::Body => self.body_step(effect(ins), at)?,
+            Phase::Body { entry } | Phase::Restored { entry } => self.body_step(effect(ins), at, entry)?,
         };
         if self.frame.depth < 0 {
             return Err(Refusal::FrameUnderflow(at));
@@ -454,7 +458,6 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
         .filter(|ins| ins.op0_kind() == OpKind::NearBranch64 && ins.mnemonic() != Mnemonic::Call)
         .map(|ins| ins.near_branch_target())
         .collect();
-    let empty = Frame { depth: 0, base: None };
     let mut reader = Reader {
         abi,
         function: start..start + code.len(),
@@ -462,9 +465,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
         probe: &probe,
         info: InstructionInfoFactory::new(),
         phase: Phase::Prologue,
-        frame: empty,
-        body: empty,
-        restored: false,
+        frame: Frame { depth: 0, base: None },
         highest: abi.registers(),
     };
     let mut index = 0;

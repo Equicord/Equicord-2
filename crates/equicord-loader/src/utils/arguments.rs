@@ -161,19 +161,6 @@ fn writes_rbp(info: &mut InstructionInfoFactory, ins: &Instruction) -> bool {
     })
 }
 
-fn constant_move<'a>(next: &'a [Instruction], targets: &HashSet<u64>) -> Option<&'a Instruction> {
-    let [push, pop, ..] = next else {
-        return None;
-    };
-    (push.mnemonic() == Mnemonic::Push
-        && immediate(push, 0).is_some()
-        && pop.mnemonic() == Mnemonic::Pop
-        && pop.op0_kind() == OpKind::Register
-        && pop.op0_register() != Register::RSP
-        && !targets.contains(&pop.ip()))
-    .then_some(pop)
-}
-
 struct Reserved {
     size: i64,
     instructions: usize,
@@ -423,12 +410,6 @@ impl Reader<'_> {
                 if self.targets.contains(&ins.ip()) {
                     self.branch(entry, at)?;
                     self.back_to_body(entry);
-                }
-                if let Some(pop) = constant_move(next, &self.targets) {
-                    if writes_rbp(&mut self.info, pop) {
-                        self.frame.base = None;
-                    }
-                    return Ok(2);
                 }
             }
         }
@@ -883,6 +864,23 @@ mod tests {
         assert_eq!(
             read(&[0x48, 0x89, 0xF8, 0x06, 0xC3], 0x1000, Abi::SysV, no_probe),
             Err(Refusal::Undecodable(0x1003))
+        );
+    }
+
+    #[test]
+    fn a_constant_popped_into_rbp_ends_the_frame_pointer() {
+        let code = [
+            0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x6A, 0x00, 0x5D, 0x48, 0x8B, 0x45, 0x40, 0xC3,
+        ];
+        assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(6));
+    }
+
+    #[test]
+    fn a_constant_pushed_below_the_entry_stack_underflows() {
+        let code = [0x48, 0x89, 0xF8, 0x48, 0x83, 0xEC, 0xF8, 0x6A, 0x0B, 0x5B, 0xC3];
+        assert_eq!(
+            read(&code, 0x1000, Abi::Win64, no_probe),
+            Err(Refusal::FrameUnderflow(0x1007))
         );
     }
 

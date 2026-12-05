@@ -1039,16 +1039,28 @@ mod tests {
 
     struct Shapes {
         layout: [usize; 23],
-        widgets: [usize; 6],
         style_boxes: [usize; 2],
         page_at: usize,
         icons: [u16; 3],
     }
 
+    fn shapes() -> Shapes {
+        Shapes {
+            layout: [
+                0x1e8, 0x208, 0x198, 0x1b8, 0x279, 0x27c, 0x130, 0x110, 0x250, 0x150, 0x275, 0x1c8, 0x88, 0x38, 0x30,
+                0x58, 0x1f8, 0x270, 0x100, 0x276, 0x238, 0xf0, 0xf8,
+            ],
+            style_boxes: [0x410, 0x410],
+            page_at: 0x5bc,
+            icons: [547, 136, 510],
+        }
+    }
+
     fn located(
         variable: &str,
         buffers: [usize; 3],
-        inline: Option<Shapes>,
+        shapes: Shapes,
+        widgets_pinned_in_test: Option<[usize; 6]>,
     ) -> Option<(Vec<u64>, Image, Basics, Builders, Sidebar, usize)> {
         let (memory, image) = load(variable)?;
         let developer_mode = anchor(&image, b"set-devmode").unwrap();
@@ -1096,36 +1108,15 @@ mod tests {
         )
         .unwrap();
         let icons: [u16; 3] = sidebar.icons[..].try_into().unwrap();
-        pins::check(
-            &image,
-            "gpui style offsets",
-            layout,
-            inline.as_ref().map(|shapes| shapes.layout),
-        );
-        pins::check(
-            &image,
-            "gpui widget offsets",
-            widgets,
-            inline.as_ref().map(|shapes| shapes.widgets),
-        );
-        pins::check(
-            &image,
-            "gpui svg and raster style boxes",
+        assert_eq!(layout, shapes.layout, "{variable}");
+        assert_eq!(
             [builders.svg.style_box, builders.raster.style_box],
-            inline.as_ref().map(|shapes| shapes.style_boxes),
+            shapes.style_boxes,
+            "{variable}"
         );
-        pins::check(
-            &image,
-            "settings page offset",
-            sidebar.page_at,
-            inline.as_ref().map(|shapes| shapes.page_at),
-        );
-        pins::check(
-            &image,
-            "settings sidebar icons",
-            icons,
-            inline.as_ref().map(|shapes| shapes.icons),
-        );
+        assert_eq!(sidebar.page_at, shapes.page_at, "{variable}");
+        assert_eq!(icons, shapes.icons, "{variable}");
+        pins::check(&image, "gpui widget offsets", widgets, widgets_pinned_in_test);
         let loader = asset_loader(&image).unwrap();
         Some((memory, image, basics, builders, sidebar, loader))
     }
@@ -1133,7 +1124,7 @@ mod tests {
     #[test]
     fn locates_windows_builders() {
         let Some((_memory, image, basics, builders, sidebar, loader)) =
-            located("EQUICORD_TEST_PE", [0x258, 0x400, 0x600], None)
+            located("EQUICORD_TEST_PE", [0x258, 0x400, 0x600], shapes(), None)
         else {
             return;
         };
@@ -1182,7 +1173,7 @@ mod tests {
             .map(rva),
             None,
         );
-        pins::check(&image, "gpui raster fourth argument", builders.raster.fourth, None);
+        assert_eq!(builders.raster.fourth, RasterArg::App);
         let s = &sidebar;
         pins::check(
             &image,
@@ -1212,18 +1203,9 @@ mod tests {
 
     #[test]
     fn locates_linux_builders() {
-        let shapes = Shapes {
-            layout: [
-                0x1e8, 0x208, 0x198, 0x1b8, 0x279, 0x27c, 0x130, 0x110, 0x250, 0x150, 0x275, 0x1c8, 0x88, 0x38, 0x30,
-                0x58, 0x1f8, 0x270, 0x100, 0x276, 0x238, 0xf0, 0xf8,
-            ],
-            widgets: [0x40, 0x240, 0x258, 0x2b0, 0x320, 0x31c],
-            style_boxes: [0x410, 0x410],
-            page_at: 0x5bc,
-            icons: [547, 136, 510],
-        };
+        let widgets = [0x40, 0x240, 0x258, 0x2b0, 0x320, 0x31c];
         let Some((_memory, image, basics, builders, sidebar, loader)) =
-            located("EQUICORD_TEST_ELF", [0x258, 0x400, 0x600], Some(shapes))
+            located("EQUICORD_TEST_ELF", [0x258, 0x400, 0x600], shapes(), Some(widgets))
         else {
             return;
         };

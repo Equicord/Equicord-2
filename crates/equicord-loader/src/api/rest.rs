@@ -1550,13 +1550,14 @@ mod tests {
             None,
         );
         pins::check(&image, "rest options shape", native.options, None);
-        pins::check(
-            &image,
-            "rest token field",
-            super::native::token_field(&image).unwrap(),
-            None,
+        assert_eq!(
+            super::native::token_field(&image),
+            Ok(super::native::TokenField {
+                client: 0x6e8,
+                no_token: 0xf0
+            })
         );
-        pins::check(&image, "rest spawn arguments", native.spawn_args, None);
+        assert_eq!(native.spawn_args, super::native::SpawnArgs::ZeroThenLocation);
     }
 
     #[test]

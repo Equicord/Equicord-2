@@ -27,9 +27,6 @@ const BUILDS: &[Build] = &[Build {
         ("gateway frame handler", "eedd290"),
         ("gpui div child button, div child text, push, allocate, switch new, switch into div, button new", "[7d875f0, c584360, c57fe80, 1d112d, d9c8992, c2b27, 885677f]"),
         ("gpui div new, location, div flex, flex col, style mut, text block, div child, into any", "[c60be70, 13982100, c634480, c634820, c620750, b837c, c5842d0, c4f1400]"),
-        ("gpui raster fourth argument", "App"),
-        ("gpui style offsets", "[1e8, 208, 198, 1b8, 279, 27c, 130, 110, 250, 150, 275, 1c8, 88, 38, 30, 58, 1f8, 270, 100, 276, 238, f0, f8]"),
-        ("gpui svg and raster style boxes", "[410, 410]"),
         ("gpui svg new, svg path, svg into any, raster construct, raster add", "[c60c070, 99708f0, 9cff250, 975b6a0, 9d13d60]"),
         ("gpui widget offsets", "[40, 240, 258, 2c0, 330, 32c]"),
         ("hover default style, style offset, behaviour offset, scroll offset", "(c627d80, 460, 4df, Some(438))"),
@@ -51,13 +48,9 @@ const BUILDS: &[Build] = &[Build {
         ("rest options default store end", "b5280f7"),
         ("rest options default store start", "b52801d"),
         ("rest options shape", "Shape { size: 290, parts_content_type: Some(1c8), content_type: Some(190), flags: Some(280) }"),
-        ("rest spawn arguments", "ZeroThenLocation"),
         ("rest spawn, join drop, send bytes, box drop, error drop, body, static bytes", "[a56cfb0, b9cb666, b620262, 2e9d0, b45764a, b61fe01, 188759c8]"),
-        ("rest token field", "TokenField { client: 6e8, no_token: f0 }"),
         ("send poll, create message, channel offset", "(a7e2b30, af3ddf0, 2a0)"),
-        ("settings page offset", "5bc"),
         ("settings render, nav, label, label ctor, normalize, parent, table, icon table, asset loader", "[190091, 18d4c9, 86791f3, 9890690, 86791cb, 8679a15, 13981dc0, 139a0298, 7e36792]"),
-        ("settings sidebar icons", "[223, 88, 1fe]"),
         ("settings table starts, table ends, bounds, icon sites", "[[18f7b0, 1c721a, 1c72e6], [18f7bf], [18f7df, 1c7209], [1c781f]]"),
         ("switch label, switch description, button scale, button wide offsets", "[98, b0, 325, 31b]"),
         ("tooltip offsets", "(260, 329)"),
@@ -71,19 +64,39 @@ fn id(image: &Image) -> Option<String> {
     image.build()?.split_once('-').map(|(_, id)| id.to_owned())
 }
 
-fn pinned(image: &Image, name: &str) -> Option<&'static str> {
-    let id = id(image)?;
-    let build = BUILDS.iter().find(|build| build.id == id)?;
-    build
-        .pins
-        .iter()
-        .find(|(pinned, _)| *pinned == name)
-        .map(|&(_, value)| value)
+const INPUTS: &[&str] = &[
+    "rest options default store end",
+    "rest options default store start",
+    "users store without a users map",
+];
+
+enum Pin {
+    UnknownBuild,
+    Value(&'static str),
+}
+
+fn lookup(id: &str, name: &str) -> Pin {
+    let Some(build) = BUILDS.iter().find(|build| build.id == id) else {
+        return Pin::UnknownBuild;
+    };
+    match build.pins.iter().find(|(pinned, _)| *pinned == name) {
+        Some(&(_, value)) => Pin::Value(value),
+        None => panic!("{name} is not pinned for build {id}"),
+    }
 }
 
 pub fn address(image: &Image, name: &str) -> Option<usize> {
-    let value = pinned(image, name)?;
-    Some(usize::from_str_radix(value, 16).unwrap_or_else(|_| panic!("{name} is pinned to {value}, not an address")))
+    assert!(INPUTS.contains(&name), "{name} is not in INPUTS");
+    let id = id(image).unwrap_or_else(|| panic!("{name}: an image without a build id has no input pins"));
+    match lookup(&id, name) {
+        Pin::UnknownBuild => {
+            println!("pin ({name:?}, \"?\"), (an input, find it by hand)");
+            None
+        }
+        Pin::Value(value) => Some(
+            usize::from_str_radix(value, 16).unwrap_or_else(|_| panic!("{name} is pinned to {value}, not an address")),
+        ),
+    }
 }
 
 pub fn check<T: Debug + PartialEq>(image: &Image, name: &str, found: T, pinned_in_test: Option<T>) {
@@ -96,15 +109,43 @@ pub fn check<T: Debug + PartialEq>(image: &Image, name: &str, found: T, pinned_i
     let Some(id) = id(image) else {
         panic!("{name}: an image without a build id needs an inline pin");
     };
-    if BUILDS.iter().any(|build| build.id == id) {
-        assert_eq!(Some(found.as_str()), pinned(image, name), "{name} on build {id}");
+    match lookup(&id, name) {
+        Pin::UnknownBuild => {}
+        Pin::Value(value) => assert_eq!(found, value, "{name} on build {id}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{id, BUILDS};
+    use super::{id, lookup, Pin, BUILDS, INPUTS};
     use crate::utils::image::testing::load;
+
+    #[test]
+    fn every_build_pins_every_input() {
+        for build in BUILDS {
+            for name in INPUTS {
+                assert!(
+                    matches!(lookup(build.id, name), Pin::Value(_)),
+                    "{name} on {}",
+                    build.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "rest options default store stat is not pinned for build 41f1b87f-21045000-2100ed98")]
+    fn a_misspelled_name_on_a_known_build_fails() {
+        lookup("41f1b87f-21045000-2100ed98", "rest options default store stat");
+    }
+
+    #[test]
+    fn an_unknown_build_has_no_pins() {
+        assert!(matches!(
+            lookup("0-0-0", "rest options default store start"),
+            Pin::UnknownBuild
+        ));
+    }
 
     #[test]
     fn this_build_has_pins() {

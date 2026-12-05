@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, MemorySize, Mnemonic, OpAccess, OpKind,
+    Register,
+};
 
 use crate::utils::image::{choose, Image, Survivors};
 
@@ -612,11 +615,17 @@ const SECTIONS: usize = 6;
 const ENTRY: usize = 0x40;
 
 #[derive(Debug, PartialEq)]
+enum LogOut {
+    Index(usize),
+    Offset(usize),
+}
+
+#[derive(Debug, PartialEq)]
 enum TableUse {
     Rows,
     End,
-    LogOutIndex(usize),
-    LogOutOffset(usize),
+    LogOut(LogOut),
+    Unmoved(LogOut),
     Unknown,
 }
 
@@ -627,38 +636,92 @@ fn last_section_index(ins: &Instruction) -> Option<usize> {
         .then(|| ins.next_ip() as usize - 1)
 }
 
-// ASM: the gear menu adds the Log Out page to the last section with `cmp reg, last` and then
-// `mov byte ptr [list+len], 0xff`. Linux compares the byte offset of the section, Windows its index.
-fn table_use(code: &[Instruction], site: usize, rows: bool, ends: bool) -> TableUse {
-    if rows {
-        return TableUse::Rows;
-    }
-    if ends {
-        return TableUse::End;
-    }
-    let log_out = code.iter().enumerate().find(|&(at, ins)| {
-        ins.ip() as usize >= site
-            && ins.mnemonic() == Mnemonic::Cmp
-            && ins.op0_kind() == OpKind::Register
-            && code[at + 1..].iter().take(12).any(|next| {
-                next.code() == Code::Mov_rm8_imm8 && next.immediate8() == 0xff && next.memory_index() != Register::None
-            })
-    });
-    let Some((_, test)) = log_out else {
-        return TableUse::Unknown;
-    };
-    let offset = (SECTIONS - 1) * ENTRY..SECTIONS * ENTRY;
-    match last_section_index(test) {
-        Some(at) => TableUse::LogOutIndex(at),
-        None if test.code() == Code::Cmp_rm64_imm32 && offset.contains(&(test.immediate32to64() as usize)) => {
-            TableUse::LogOutOffset(test.next_ip() as usize - 4)
+fn steps(ins: &Instruction, register: Register, stride: u64) -> bool {
+    ins.op0_kind() == OpKind::Register
+        && ins.op0_register() == register
+        && match ins.mnemonic() {
+            Mnemonic::Inc => stride == 1,
+            Mnemonic::Add => {
+                matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64) && ins.immediate(1) == stride
+            }
+            _ => false,
         }
-        None => TableUse::Unknown,
+}
+
+fn counts(info: &mut InstructionInfoFactory, body: &[Instruction], register: Register, stride: u64) -> bool {
+    let mut writes = body.iter().filter(|&ins| {
+        info.info(ins).used_registers().iter().any(|used| {
+            used.register().full_register() == register
+                && matches!(
+                    used.access(),
+                    OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                )
+        })
+    });
+    matches!((writes.next(), writes.next()), (Some(step), None) if steps(step, register, stride))
+}
+
+fn pushes_log_out(ins: &Instruction) -> bool {
+    ins.code() == Code::Mov_rm8_imm8 && ins.immediate8() == 0xff && ins.memory_index() != Register::None
+}
+
+fn log_out_test(code: &[Instruction], site: usize, bounds: &[usize]) -> Option<LogOut> {
+    code.iter().enumerate().find_map(|(at, head)| {
+        if (head.ip() as usize) < site
+            || head.code() != Code::Cmp_rm64_imm32
+            || head.op0_kind() != OpKind::Register
+            || !bounds.contains(&(head.next_ip() as usize - 4))
+        {
+            return None;
+        }
+        let entries = head.op0_register();
+        let back = at
+            + 1
+            + code[at + 1..].iter().position(|ins| {
+                ins.mnemonic() == Mnemonic::Jmp
+                    && ins.op0_kind() == OpKind::NearBranch64
+                    && ins.near_branch_target() == head.ip()
+            })?;
+        let body = &code[at + 1..=back];
+        let mut info = InstructionInfoFactory::new();
+        if !counts(&mut info, body, entries, ENTRY as u64) {
+            return None;
+        }
+        body.windows(2).enumerate().find_map(|(index, pair)| {
+            let [test, branch] = pair else { return None };
+            let skip = branch.near_branch_target() as usize;
+            let selected = branch.mnemonic() == Mnemonic::Jne
+                && skip > branch.ip() as usize
+                && body[index + 2..]
+                    .iter()
+                    .take_while(|ins| (ins.ip() as usize) < skip)
+                    .any(pushes_log_out);
+            if !selected || test.op0_kind() != OpKind::Register {
+                return None;
+            }
+            let register = test.op0_register();
+            let offset = (SECTIONS - 1) * ENTRY..SECTIONS * ENTRY;
+            match last_section_index(test) {
+                Some(at) => counts(&mut info, body, register, 1).then_some(LogOut::Index(at)),
+                None => (test.code() == Code::Cmp_rm64_imm32
+                    && register == entries
+                    && offset.contains(&(test.immediate32to64() as usize)))
+                .then(|| LogOut::Offset(test.next_ip() as usize - 4)),
+            }
+        })
+    })
+}
+
+fn table_use(code: &[Instruction], site: usize, rows: bool, ends: bool, bounds: &[usize]) -> TableUse {
+    match (rows || ends, log_out_test(code, site, bounds)) {
+        (true, Some(test)) => TableUse::Unmoved(test),
+        (false, Some(test)) => TableUse::LogOut(test),
+        (true, None) if rows => TableUse::Rows,
+        (true, None) => TableUse::End,
+        (false, None) => TableUse::Unknown,
     }
 }
 
-// ASM: after its loop the row builder tests the last section shown with `cmp reg, last`, and
-// otherwise adds a divider (`mov dword ptr [element], 7`) and a second Other header before Log Out.
 fn row_last_section_tests(code: &[Instruction]) -> Vec<usize> {
     code.iter()
         .enumerate()
@@ -757,19 +820,18 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
     }
     let table_end = table + sections * ENTRY;
 
-    // Each loader of the table may bound a loop by the table size, or point at its end. A loader
-    // the loader does not know keeps reading the native table.
     let (rows, rows_end) = image
         .function_bounds(row_loop)
         .ok_or("settings row builder outside a function")?;
-    let (mut table_starts, mut native_starts) = (Vec::new(), Vec::new());
+    let (mut table_starts, mut native) = (Vec::new(), Vec::new());
     let (mut table_ends, mut bounds) = (Vec::new(), Vec::new());
     let mut last_section_tests = Vec::new();
+    let mut moved = HashSet::from([rows]);
     for site in image.lea_refs(table) {
-        let function = image
-            .function_start(site)
+        let (function, end) = image
+            .function_bounds(site)
             .ok_or("settings table loader outside a function")?;
-        let code: Vec<_> = decode(image, function, site + 0x80 - function)?.into_iter().collect();
+        let code: Vec<_> = decode(image, function, end - function)?.into_iter().collect();
         let site_bounds: Vec<usize> = code
             .iter()
             .filter(|ins| {
@@ -793,27 +855,43 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
             })
             .map(|ins| ins.ip() as usize)
             .collect();
-        match table_use(&code, site, function == rows, !site_ends.is_empty()) {
+        match table_use(&code, site, function == rows, !site_ends.is_empty(), &site_bounds) {
             TableUse::Rows | TableUse::End => {}
-            TableUse::LogOutIndex(test) => last_section_tests.push(test),
-            TableUse::LogOutOffset(test) if site_bounds.contains(&test) => {}
-            TableUse::LogOutOffset(test) => {
+            TableUse::LogOut(LogOut::Index(test)) => last_section_tests.push(test),
+            TableUse::LogOut(LogOut::Offset(test)) if site_bounds.contains(&test) => {}
+            TableUse::LogOut(LogOut::Offset(test)) => {
                 return Err(format!(
                     "settings gear menu Log Out test at {test:#x} is not a loop bound"
                 ));
             }
+            TableUse::Unmoved(LogOut::Index(test) | LogOut::Offset(test)) => {
+                return Err(format!(
+                    "settings section table read at {site:#x} has a Log Out test at {test:#x} the loader does not move"
+                ));
+            }
             TableUse::Unknown => {
-                native_starts.push(site);
+                native.push((site, function));
                 continue;
             }
         }
+        moved.insert(function);
         table_starts.push(site);
         table_ends.extend(site_ends);
         bounds.extend(site_bounds);
     }
+    if let Some(&(site, function)) = native.iter().find(|(_, function)| moved.contains(function)) {
+        return Err(format!(
+            "settings section table read at {site:#x} is unknown and shares the function at {function:#x} with a moved read"
+        ));
+    }
+    let native_starts = native.into_iter().map(|(site, _)| site).collect();
     let rows_code: Vec<_> = decode(image, rows, rows_end - rows)?.into_iter().collect();
-    let [row_test] = row_last_section_tests(&rows_code)[..] else {
-        return Err("settings row builder last section test not unique".to_owned());
+    let row_tests = row_last_section_tests(&rows_code);
+    let [row_test] = row_tests[..] else {
+        return Err(format!(
+            "settings row builder has {} last section tests, not one",
+            row_tests.len()
+        ));
     };
     last_section_tests.push(row_test);
     last_section_tests.sort_unstable();
@@ -1148,38 +1226,136 @@ mod tests {
             .collect()
     }
 
-    // ASM: the Windows gear menu from its table lea to the Log Out push, `cmp rdi, 5` at +0x4e.
-    const WINDOWS_GEAR_MENU: [u8; 114] = [
+    // ASM: the Windows gear menu loop from its table lea to the back edge, `cmp r12, 0x180` at +0x11,
+    // `cmp rdi, 5` at +0x4e, `add r12, 0x40` and `inc rdi` before the jmp.
+    const WINDOWS_GEAR_MENU: [u8; 313] = [
         0x4c, 0x8d, 0x2d, 0xbf, 0x9b, 0x86, 0x13, 0x48, 0x8d, 0x5d, 0x58, 0x4c, 0x8d, 0x75, 0x18, 0x31, 0xff, 0x49,
         0x81, 0xfc, 0x80, 0x01, 0x00, 0x00, 0x0f, 0x84, 0x1b, 0x01, 0x00, 0x00, 0x4b, 0x8b, 0x44, 0x2c, 0x30, 0x4b,
         0x8b, 0x4c, 0x2c, 0x38, 0x48, 0x01, 0xc1, 0x48, 0x89, 0x45, 0x18, 0x48, 0x89, 0x4d, 0x20, 0x48, 0x8d, 0x85,
         0x98, 0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0x28, 0x48, 0x89, 0xd9, 0x4c, 0x89, 0xf2, 0xe8, 0xfe, 0x6a, 0x00,
         0x00, 0x90, 0x48, 0x8b, 0x75, 0x68, 0x48, 0x83, 0xff, 0x05, 0x75, 0x25, 0x48, 0x3b, 0x75, 0x58, 0x75, 0x10,
         0xc6, 0x85, 0xaf, 0x00, 0x00, 0x00, 0x01, 0x48, 0x89, 0xd9, 0xe8, 0xc5, 0x05, 0xf8, 0xff, 0x90, 0x48, 0x8b,
-        0x45, 0x60, 0xc6, 0x04, 0x30, 0xff,
+        0x45, 0x60, 0xc6, 0x04, 0x30, 0xff, 0x48, 0xff, 0xc6, 0x48, 0x89, 0x75, 0x68, 0x48, 0x85, 0xf6, 0x74, 0x0d,
+        0x4b, 0x8d, 0x0c, 0x2c, 0xf6, 0x01, 0x01, 0x74, 0x12, 0x31, 0xc0, 0xeb, 0x22, 0x48, 0x89, 0xd9, 0xe8, 0xfb,
+        0x79, 0x06, 0x00, 0x90, 0xe9, 0x94, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x41, 0x08, 0x0f, 0x10, 0x41, 0x20, 0x0f,
+        0x29, 0x45, 0xc0, 0x0f, 0x10, 0x41, 0x10, 0x0f, 0x29, 0x45, 0xb0, 0x48, 0x8b, 0x4d, 0x68, 0x48, 0x8d, 0x55,
+        0x40, 0x48, 0x89, 0x4a, 0x10, 0x0f, 0x10, 0x45, 0x58, 0x0f, 0x11, 0x02, 0x48, 0x89, 0x45, 0x18, 0x0f, 0x28,
+        0x45, 0xb0, 0x0f, 0x28, 0x4d, 0xc0, 0x41, 0x0f, 0x11, 0x4f, 0x10, 0x41, 0x0f, 0x11, 0x07, 0x48, 0x8b, 0xb5,
+        0x90, 0x00, 0x00, 0x00, 0x48, 0x3b, 0xb5, 0x80, 0x00, 0x00, 0x00, 0x75, 0x0d, 0x48, 0x8d, 0x8d, 0x80, 0x00,
+        0x00, 0x00, 0xe8, 0x3d, 0x06, 0xf8, 0xff, 0x90, 0x48, 0x8b, 0x85, 0x88, 0x00, 0x00, 0x00, 0x48, 0x89, 0xf1,
+        0x48, 0xc1, 0xe1, 0x06, 0x0f, 0x10, 0x45, 0x18, 0x0f, 0x10, 0x4d, 0x28, 0x0f, 0x10, 0x55, 0x38, 0x0f, 0x10,
+        0x5d, 0x48, 0x0f, 0x11, 0x5c, 0x08, 0x30, 0x0f, 0x11, 0x54, 0x08, 0x20, 0x0f, 0x11, 0x4c, 0x08, 0x10, 0x0f,
+        0x11, 0x04, 0x08, 0x48, 0xff, 0xc6, 0x48, 0x89, 0xb5, 0x90, 0x00, 0x00, 0x00, 0x49, 0x83, 0xc4, 0x40, 0x48,
+        0xff, 0xc7, 0xe9, 0xd8, 0xfe, 0xff, 0xff,
     ];
 
-    // ASM: the Linux gear menu from its table lea to the Log Out push, `cmp r14, 0x178` at +0x4c.
-    const LINUX_GEAR_MENU: [u8; 110] = [
+    // ASM: the Linux gear menu loop from its table lea to the back edge, `cmp r14, 0x1b8` at +0xc,
+    // `cmp r14, 0x178` at +0x4c, `add r14, 0x40` before the jmp.
+    const LINUX_GEAR_MENU: [u8; 324] = [
         0x4c, 0x8d, 0x3d, 0x7e, 0x32, 0x76, 0x0e, 0x4c, 0x8d, 0x6c, 0x24, 0x38, 0x49, 0x81, 0xfe, 0xb8, 0x01, 0x00,
         0x00, 0x0f, 0x84, 0x2b, 0x01, 0x00, 0x00, 0x4b, 0x8b, 0x44, 0x3e, 0xf8, 0x4b, 0x8b, 0x0c, 0x3e, 0x48, 0x01,
         0xc1, 0x48, 0x89, 0x44, 0x24, 0x58, 0x48, 0x89, 0x4c, 0x24, 0x60, 0x48, 0x8d, 0x44, 0x24, 0x08, 0x48, 0x89,
         0x44, 0x24, 0x68, 0x4c, 0x89, 0xef, 0x48, 0x8d, 0x74, 0x24, 0x58, 0xff, 0x15, 0xde, 0x25, 0x12, 0x0f, 0x48,
         0x8b, 0x6c, 0x24, 0x48, 0x49, 0x81, 0xfe, 0x78, 0x01, 0x00, 0x00, 0x75, 0x21, 0x48, 0x3b, 0x6c, 0x24, 0x38,
         0x75, 0x09, 0x4c, 0x89, 0xef, 0xff, 0x15, 0x18, 0x0a, 0x12, 0x0f, 0x48, 0x8b, 0x44, 0x24, 0x40, 0xc6, 0x04,
-        0x28, 0xff,
+        0x28, 0xff, 0x48, 0xff, 0xc5, 0x48, 0x89, 0x6c, 0x24, 0x48, 0x48, 0x85, 0xed, 0x74, 0x0c, 0x43, 0xf6, 0x44,
+        0x3e, 0xc8, 0x01, 0x74, 0x12, 0x31, 0xc0, 0xeb, 0x2f, 0x4c, 0x89, 0xef, 0xff, 0x15, 0x45, 0x23, 0x11, 0x0f,
+        0xe9, 0xa6, 0x00, 0x00, 0x00, 0x4b, 0x8b, 0x44, 0x3e, 0xd0, 0x43, 0x0f, 0x10, 0x44, 0x3e, 0xe8, 0x0f, 0x29,
+        0x84, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x43, 0x0f, 0x10, 0x44, 0x3e, 0xd8, 0x0f, 0x29, 0x84, 0x24, 0xd0, 0x00,
+        0x00, 0x00, 0x48, 0x8b, 0x4c, 0x24, 0x48, 0x49, 0x89, 0x4c, 0x24, 0x10, 0x0f, 0x10, 0x44, 0x24, 0x38, 0x41,
+        0x0f, 0x11, 0x04, 0x24, 0x48, 0x89, 0x44, 0x24, 0x58, 0x0f, 0x28, 0x84, 0x24, 0xd0, 0x00, 0x00, 0x00, 0x0f,
+        0x28, 0x8c, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x0f, 0x11, 0x4b, 0x10, 0x0f, 0x11, 0x03, 0x48, 0x8b, 0x6c, 0x24,
+        0x20, 0x48, 0x3b, 0x6c, 0x24, 0x10, 0x75, 0x0b, 0x48, 0x8d, 0x7c, 0x24, 0x10, 0xff, 0x15, 0x98, 0x09, 0x12,
+        0x0f, 0x48, 0x8b, 0x44, 0x24, 0x18, 0x48, 0x89, 0xe9, 0x48, 0xc1, 0xe1, 0x06, 0x0f, 0x10, 0x44, 0x24, 0x58,
+        0x0f, 0x10, 0x4c, 0x24, 0x68, 0x0f, 0x10, 0x54, 0x24, 0x78, 0x0f, 0x10, 0x9c, 0x24, 0x88, 0x00, 0x00, 0x00,
+        0x0f, 0x11, 0x5c, 0x08, 0x30, 0x0f, 0x11, 0x54, 0x08, 0x20, 0x0f, 0x11, 0x4c, 0x08, 0x10, 0x0f, 0x11, 0x04,
+        0x08, 0x48, 0xff, 0xc5, 0x48, 0x89, 0x6c, 0x24, 0x20, 0x49, 0x83, 0xc6, 0x40, 0xe9, 0xc8, 0xfe, 0xff, 0xff,
     ];
+
+    // ASM: lea r13, [table]; xor edi, edi; cmp r12, 0x180; je out; cmp rdi, 5; jne skip;
+    // mov byte ptr [rax+rsi], 0xff; skip: add r12, 0x40; inc rdi; jmp to the cmp r12; out: ret.
+    const LOOP: [u8; 45] = [
+        0x4c, 0x8d, 0x2d, 0x00, 0x10, 0x00, 0x00, 0x31, 0xff, 0x49, 0x81, 0xfc, 0x80, 0x01, 0x00, 0x00, 0x0f, 0x84,
+        0x16, 0x00, 0x00, 0x00, 0x48, 0x83, 0xff, 0x05, 0x75, 0x04, 0xc6, 0x04, 0x30, 0xff, 0x49, 0x83, 0xc4, 0x40,
+        0x48, 0xff, 0xc7, 0xe9, 0xdd, 0xff, 0xff, 0xff, 0xc3,
+    ];
+
+    fn loop_use(bytes: &[u8]) -> TableUse {
+        table_use(&decoded(0x1000, bytes), 0x1000, false, false, &[0x100c])
+    }
 
     #[test]
     fn the_windows_gear_menu_tests_the_last_section_by_index() {
         let code = decoded(0x1000, &WINDOWS_GEAR_MENU);
-        assert_eq!(table_use(&code, 0x1000, false, false), TableUse::LogOutIndex(0x1051));
+        assert_eq!(
+            table_use(&code, 0x1000, false, false, &[0x1014]),
+            TableUse::LogOut(LogOut::Index(0x1051))
+        );
     }
 
     #[test]
     fn the_linux_gear_menu_tests_the_last_section_by_offset() {
         let code = decoded(0x1000, &LINUX_GEAR_MENU);
-        assert_eq!(table_use(&code, 0x1000, false, false), TableUse::LogOutOffset(0x104f));
+        assert_eq!(
+            table_use(&code, 0x1000, false, false, &[0x100f, 0x104f]),
+            TableUse::LogOut(LogOut::Offset(0x104f))
+        );
+    }
+
+    #[test]
+    fn the_smallest_gear_menu_loop_tests_the_last_section_by_index() {
+        assert_eq!(loop_use(&LOOP), TableUse::LogOut(LogOut::Index(0x1019)));
+    }
+
+    #[test]
+    fn a_compare_of_a_register_the_loop_does_not_count_is_unknown() {
+        let mut bytes = LOOP;
+        bytes[24] = 0xf8;
+        assert_eq!(loop_use(&bytes), TableUse::Unknown);
+    }
+
+    #[test]
+    fn a_counter_the_loop_also_writes_elsewhere_is_unknown() {
+        let mut bytes = LOOP.to_vec();
+        bytes[18] = 0x19;
+        bytes.splice(39..44, [0x48, 0xff, 0xc7, 0xe9, 0xda, 0xff, 0xff, 0xff]);
+        assert_eq!(loop_use(&bytes), TableUse::Unknown);
+    }
+
+    #[test]
+    fn a_branch_other_than_jne_is_unknown() {
+        let mut bytes = LOOP;
+        bytes[26] = 0x72;
+        assert_eq!(loop_use(&bytes), TableUse::Unknown);
+    }
+
+    #[test]
+    fn a_log_out_push_the_branch_does_not_skip_is_unknown() {
+        let mut bytes = LOOP;
+        bytes[27] = 0;
+        assert_eq!(loop_use(&bytes), TableUse::Unknown);
+    }
+
+    #[test]
+    fn a_compare_of_another_section_is_unknown() {
+        let mut bytes = LOOP;
+        bytes[25] = 4;
+        assert_eq!(loop_use(&bytes), TableUse::Unknown);
+    }
+
+    #[test]
+    fn a_table_counter_with_another_stride_is_unknown() {
+        let mut bytes = LOOP;
+        bytes[35] = 0x38;
+        assert_eq!(loop_use(&bytes), TableUse::Unknown);
+    }
+
+    #[test]
+    fn a_loop_without_a_located_bound_is_unknown() {
+        assert_eq!(
+            table_use(&decoded(0x1000, &LOOP), 0x1000, false, false, &[]),
+            TableUse::Unknown
+        );
     }
 
     #[test]
@@ -1187,32 +1363,33 @@ mod tests {
         let mut bytes = WINDOWS_GEAR_MENU;
         bytes[113] = 0xfe;
         assert_eq!(
-            table_use(&decoded(0x1000, &bytes), 0x1000, false, false),
+            table_use(&decoded(0x1000, &bytes), 0x1000, false, false, &[0x1014]),
             TableUse::Unknown
         );
     }
 
     #[test]
-    fn a_log_out_push_after_another_section_is_unknown() {
-        let mut bytes = WINDOWS_GEAR_MENU;
-        bytes[81] = 4;
+    fn a_log_out_test_in_the_row_builder_or_an_end_loop_is_not_moved() {
+        let code = decoded(0x1000, &LOOP);
         assert_eq!(
-            table_use(&decoded(0x1000, &bytes), 0x1000, false, false),
-            TableUse::Unknown
+            table_use(&code, 0x1000, true, false, &[0x100c]),
+            TableUse::Unmoved(LogOut::Index(0x1019))
         );
-        let mut bytes = LINUX_GEAR_MENU;
-        bytes[79] = 0x38;
         assert_eq!(
-            table_use(&decoded(0x1000, &bytes), 0x1000, false, false),
-            TableUse::Unknown
+            table_use(&code, 0x1000, false, true, &[0x100c]),
+            TableUse::Unmoved(LogOut::Index(0x1019))
         );
-    }
-
-    #[test]
-    fn the_row_builder_and_the_end_loop_are_known_before_any_log_out_test() {
-        let code = decoded(0x1000, &WINDOWS_GEAR_MENU);
-        assert_eq!(table_use(&code, 0x1000, true, false), TableUse::Rows);
-        assert_eq!(table_use(&code, 0x1000, false, true), TableUse::End);
+        let mut bytes = LOOP;
+        bytes[28] = 0x90;
+        bytes[29..32].copy_from_slice(&[0x90; 3]);
+        assert_eq!(
+            table_use(&decoded(0x1000, &bytes), 0x1000, true, false, &[0x100c]),
+            TableUse::Rows
+        );
+        assert_eq!(
+            table_use(&decoded(0x1000, &bytes), 0x1000, false, true, &[0x100c]),
+            TableUse::End
+        );
     }
 
     #[test]

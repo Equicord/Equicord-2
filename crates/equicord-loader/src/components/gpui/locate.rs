@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, MemorySize, Mnemonic, OpAccess, OpKind,
-    Register,
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, MemorySize, Mnemonic, OpAccess,
+    OpKind, Register,
 };
 
 use crate::utils::image::{choose, Image, Survivors};
@@ -648,8 +648,32 @@ fn steps(ins: &Instruction, register: Register, stride: u64) -> bool {
         }
 }
 
-fn counts(info: &mut InstructionInfoFactory, body: &[Instruction], register: Register, stride: u64) -> bool {
-    let mut writes = body.iter().filter(|&ins| {
+fn jumped_over(region: &[Instruction], head: u64, step: u64) -> bool {
+    let end = region.last().map_or(head, Instruction::next_ip);
+    region.iter().any(|ins| match ins.flow_control() {
+        FlowControl::IndirectBranch => true,
+        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+            let (at, to) = (ins.ip(), ins.near_branch_target());
+            if to == head {
+                at < step
+            } else if to < head || to >= end {
+                false
+            } else {
+                (at < step && to > step) || (at > step && to <= step)
+            }
+        }
+        _ => false,
+    })
+}
+
+fn counts(
+    info: &mut InstructionInfoFactory,
+    region: &[Instruction],
+    head: u64,
+    register: Register,
+    stride: u64,
+) -> bool {
+    let mut writes = region.iter().filter(|&ins| {
         info.info(ins).used_registers().iter().any(|used| {
             used.register().full_register() == register
                 && matches!(
@@ -658,7 +682,10 @@ fn counts(info: &mut InstructionInfoFactory, body: &[Instruction], register: Reg
                 )
         })
     });
-    matches!((writes.next(), writes.next()), (Some(step), None) if steps(step, register, stride))
+    match (writes.next(), writes.next()) {
+        (Some(step), None) => steps(step, register, stride) && !jumped_over(region, head, step.ip()),
+        _ => false,
+    }
 }
 
 fn pushes_log_out(ins: &Instruction) -> bool {
@@ -682,9 +709,18 @@ fn log_out_test(code: &[Instruction], site: usize, bounds: &[usize]) -> Option<L
                     && ins.op0_kind() == OpKind::NearBranch64
                     && ins.near_branch_target() == head.ip()
             })?;
+        let last = at
+            + 1
+            + code[at + 1..].iter().rposition(|ins| {
+                matches!(
+                    ins.flow_control(),
+                    FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+                ) && ins.near_branch_target() == head.ip()
+            })?;
         let body = &code[at + 1..=back];
+        let region = &code[at + 1..=last];
         let mut info = InstructionInfoFactory::new();
-        if !counts(&mut info, body, entries, ENTRY as u64) {
+        if !counts(&mut info, region, head.ip(), entries, ENTRY as u64) {
             return None;
         }
         body.windows(2).enumerate().find_map(|(index, pair)| {
@@ -702,7 +738,7 @@ fn log_out_test(code: &[Instruction], site: usize, bounds: &[usize]) -> Option<L
             let register = test.op0_register();
             let offset = (SECTIONS - 1) * ENTRY..SECTIONS * ENTRY;
             match last_section_index(test) {
-                Some(at) => counts(&mut info, body, register, 1).then_some(LogOut::Index(at)),
+                Some(at) => counts(&mut info, region, head.ip(), register, 1).then_some(LogOut::Index(at)),
                 None => (test.code() == Code::Cmp_rm64_imm32
                     && register == entries
                     && offset.contains(&(test.immediate32to64() as usize)))
@@ -1320,6 +1356,35 @@ mod tests {
         bytes[18] = 0x19;
         bytes.splice(39..44, [0x48, 0xff, 0xc7, 0xe9, 0xda, 0xff, 0xff, 0xff]);
         assert_eq!(loop_use(&bytes), TableUse::Unknown);
+    }
+
+    // ASM: lea r13, [table]; xor edi, edi; cmp r12, 0x180; je out; test byte ptr [r12+r13], 1; je over;
+    // inc rdi; over: cmp rdi, 5; jne skip; mov byte ptr [rax+rsi], 0xff; skip: add r12, 0x40; jmp to the
+    // cmp r12; out: ret.
+    const SKIPPED_STEP: [u8; 52] = [
+        0x4c, 0x8d, 0x2d, 0x00, 0x10, 0x00, 0x00, 0x31, 0xff, 0x49, 0x81, 0xfc, 0x80, 0x01, 0x00, 0x00, 0x0f, 0x84,
+        0x1d, 0x00, 0x00, 0x00, 0x43, 0xf6, 0x04, 0x2c, 0x01, 0x74, 0x03, 0x48, 0xff, 0xc7, 0x48, 0x83, 0xff, 0x05,
+        0x75, 0x04, 0xc6, 0x04, 0x30, 0xff, 0x49, 0x83, 0xc4, 0x40, 0xe9, 0xd6, 0xff, 0xff, 0xff, 0xc3,
+    ];
+
+    #[test]
+    fn a_counter_step_a_branch_in_the_loop_skips_is_unknown() {
+        assert_eq!(loop_use(&SKIPPED_STEP), TableUse::Unknown);
+    }
+
+    // ASM: lea r13, [table]; xor edi, edi; cmp r12, 0x180; je out; cmp rdi, 5; jne skip;
+    // mov byte ptr [rax+rsi], 0xff; skip: add r12, 0x40; inc rdi; test al, al; jne cold; jmp to the cmp r12;
+    // cold: inc rdi; jmp to the cmp r12; out: ret.
+    const COLD_STEP: [u8; 57] = [
+        0x4c, 0x8d, 0x2d, 0x00, 0x10, 0x00, 0x00, 0x31, 0xff, 0x49, 0x81, 0xfc, 0x80, 0x01, 0x00, 0x00, 0x0f, 0x84,
+        0x22, 0x00, 0x00, 0x00, 0x48, 0x83, 0xff, 0x05, 0x75, 0x04, 0xc6, 0x04, 0x30, 0xff, 0x49, 0x83, 0xc4, 0x40,
+        0x48, 0xff, 0xc7, 0x84, 0xc0, 0x75, 0x05, 0xe9, 0xd9, 0xff, 0xff, 0xff, 0x48, 0xff, 0xc7, 0xe9, 0xd1, 0xff,
+        0xff, 0xff, 0xc3,
+    ];
+
+    #[test]
+    fn a_counter_also_stepped_past_the_first_back_jump_is_unknown() {
+        assert_eq!(loop_use(&COLD_STEP), TableUse::Unknown);
     }
 
     #[test]

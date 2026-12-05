@@ -62,8 +62,7 @@ pub enum Refusal {
     NotStackProbe { at: usize, target: usize },
     UnknownStackChange(usize),
     PushInPrologue(usize),
-    BranchWithPushedValue(usize),
-    BranchWithChangedFrame(usize),
+    FrameDiffersAtBranch(usize),
     FrameUnderflow(usize),
     StackReadAfterRestore(usize),
     IndexedStackRead(usize),
@@ -90,11 +89,8 @@ impl Refusal {
             Refusal::PushInPrologue(at) => {
                 format!("{what} pushes something other than a register at {at:#x} before its body starts.")
             }
-            Refusal::BranchWithPushedValue(at) => {
-                format!("{what} branches while the value it pushed at {at:#x} is still on the stack.")
-            }
-            Refusal::BranchWithChangedFrame(at) => {
-                format!("{what} branches at {at:#x} with a different stack depth than its body starts with.")
+            Refusal::FrameDiffersAtBranch(at) => {
+                format!("{what} branches, or is branched to, at {at:#x} with a stack depth other than its body's.")
             }
             Refusal::FrameUnderflow(at) => format!("{what} releases more stack at {at:#x} than it reserved."),
             Refusal::StackReadAfterRestore(at) => {
@@ -165,6 +161,19 @@ fn writes_rbp(info: &mut InstructionInfoFactory, ins: &Instruction) -> bool {
     })
 }
 
+fn constant_move<'a>(next: &'a [Instruction], targets: &HashSet<u64>) -> Option<&'a Instruction> {
+    let [push, pop, ..] = next else {
+        return None;
+    };
+    (push.mnemonic() == Mnemonic::Push
+        && immediate(push, 0).is_some()
+        && pop.mnemonic() == Mnemonic::Pop
+        && pop.op0_kind() == OpKind::Register
+        && pop.op0_register() != Register::RSP
+        && !targets.contains(&pop.ip()))
+    .then_some(pop)
+}
+
 struct Reserved {
     size: i64,
     instructions: usize,
@@ -231,8 +240,7 @@ fn reserved_frame(
 
 enum Effect {
     PushRegister,
-    PushImmediate,
-    PushMemory,
+    PushValue,
     Pop,
     Reserve(i64),
     Release(i64),
@@ -252,8 +260,7 @@ fn effect(ins: &Instruction) -> Effect {
         Mnemonic::Pushfq | Mnemonic::Enter => Effect::OtherStackChange,
         Mnemonic::Push => match ins.op0_kind() {
             OpKind::Register => Effect::PushRegister,
-            OpKind::Immediate8to64 | OpKind::Immediate32to64 => Effect::PushImmediate,
-            _ => Effect::PushMemory,
+            _ => Effect::PushValue,
         },
         Mnemonic::Pop if ins.op0_kind() == OpKind::Register && !into(Register::RSP) => Effect::Pop,
         Mnemonic::Sub if into(Register::RSP) => immediate(ins, 1).map_or(Effect::OtherStackChange, Effect::Reserve),
@@ -299,7 +306,6 @@ struct Reader<'a> {
     frame: Frame,
     body: Frame,
     restored: bool,
-    pushed_immediate: Option<usize>,
     highest: usize,
 }
 
@@ -321,7 +327,7 @@ impl Reader<'_> {
         if self.frame.depth == self.body.depth {
             Ok(())
         } else {
-            Err(Refusal::BranchWithChangedFrame(at))
+            Err(Refusal::FrameDiffersAtBranch(at))
         }
     }
 
@@ -329,7 +335,7 @@ impl Reader<'_> {
         match effect {
             Effect::PushRegister => self.frame.depth += 8,
             Effect::Reserve(size) => self.frame.depth += size,
-            Effect::PushImmediate | Effect::PushMemory => return Err(Refusal::PushInPrologue(at)),
+            Effect::PushValue => return Err(Refusal::PushInPrologue(at)),
             Effect::Release(_) | Effect::RestoreFromFramePointer | Effect::OtherStackChange => {
                 return Err(Refusal::UnknownStackChange(at))
             }
@@ -350,8 +356,7 @@ impl Reader<'_> {
     fn body_step(&mut self, effect: Effect, at: usize) -> Result<i64, Refusal> {
         let mut after = 0;
         match effect {
-            Effect::PushRegister | Effect::PushMemory => after = 8,
-            Effect::PushImmediate => self.pushed_immediate = Some(at),
+            Effect::PushRegister | Effect::PushValue => after = 8,
             Effect::Pop => self.frame.depth -= 8,
             Effect::Reserve(size) => after = size,
             Effect::Release(size) => self.frame.depth -= size,
@@ -405,20 +410,17 @@ impl Reader<'_> {
         if let Some(target) = leaves_function(ins, &self.function) {
             return Err(Refusal::TailJump { at, target });
         }
-        if let Some(pushed) = self.pushed_immediate.take() {
-            if ins.mnemonic() == Mnemonic::Pop
-                && ins.op0_kind() == OpKind::Register
-                && ins.op0_register() != Register::RSP
-            {
-                return Ok(1);
-            }
-            self.frame.depth += 8;
-            if branches_conditionally(ins) || self.targets.contains(&ins.ip()) {
-                return Err(Refusal::BranchWithPushedValue(pushed));
-            }
-        }
         if self.phase == Phase::Body && self.targets.contains(&ins.ip()) {
+            self.branch(at)?;
             self.back_to_body();
+        }
+        if self.phase == Phase::Body {
+            if let Some(pop) = constant_move(next, &self.targets) {
+                if writes_rbp(&mut self.info, pop) {
+                    self.frame.base = None;
+                }
+                return Ok(2);
+            }
         }
         if self.phase == Phase::Prologue {
             if let Some(reserved) = reserved_frame(next, &self.targets, self.probe)? {
@@ -463,7 +465,6 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
         frame: empty,
         body: empty,
         restored: false,
-        pushed_immediate: None,
         highest: abi.registers(),
     };
     let mut index = 0;
@@ -561,16 +562,20 @@ mod tests {
 
     #[test]
     fn refuses_a_branch_while_a_value_is_pushed() {
-        let code = entry_reading(&[0x6A, 0x01, 0x74, 0x00]);
-        assert_eq!(
-            read(&code, 0x1000, Abi::Win64, no_probe),
-            Err(Refusal::BranchWithPushedValue(0x1000 + PROLOGUE.len()))
-        );
-        let pushed = entry_reading(&[0x50, 0x74, 0x00]);
-        assert_eq!(
-            read(&pushed, 0x1000, Abi::Win64, no_probe),
-            Err(Refusal::BranchWithChangedFrame(0x1000 + PROLOGUE.len() + 1))
-        );
+        let body = 0x1000 + PROLOGUE.len();
+        for (code, at) in [
+            (&[0x6A, 0x01, 0x74, 0x00][..], body + 2),
+            (&[0x6A, 0x01, 0xEB, 0x00], body + 2),
+            (&[0x50, 0x74, 0x00], body + 1),
+            (&[0x74, 0x01, 0x50, 0x48, 0x8B, 0x44, 0x24, 0x70], body + 3),
+            (&[0x74, 0x02, 0x6A, 0x01, 0x59], body + 4),
+        ] {
+            assert_eq!(
+                read(&entry_reading(code), 0x1000, Abi::Win64, no_probe),
+                Err(Refusal::FrameDiffersAtBranch(at)),
+                "{code:02X?}"
+            );
+        }
     }
 
     #[test]
@@ -672,7 +677,7 @@ mod tests {
         ];
         assert_eq!(
             read(&reserved_in_the_body, 0x1000, Abi::Win64, no_probe),
-            Err(Refusal::BranchWithChangedFrame(0x100F))
+            Err(Refusal::FrameDiffersAtBranch(0x100F))
         );
         let popped_in_the_body = [
             0x53, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x5B, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3,
@@ -716,7 +721,7 @@ mod tests {
         ];
         assert_eq!(
             read(&code, 0x1000, Abi::SysV, no_probe),
-            Err(Refusal::BranchWithChangedFrame(0x1012))
+            Err(Refusal::FrameDiffersAtBranch(0x1012))
         );
     }
 
@@ -767,7 +772,7 @@ mod tests {
         ];
         assert_eq!(
             read(&code, 0x1000, Abi::Win64, no_probe),
-            Err(Refusal::BranchWithChangedFrame(0x100D))
+            Err(Refusal::FrameDiffersAtBranch(0x100D))
         );
     }
 
@@ -807,7 +812,7 @@ mod tests {
             ];
             assert_eq!(
                 read(&code, 0x1000, Abi::SysV, no_probe),
-                Err(Refusal::BranchWithChangedFrame(0x1005)),
+                Err(Refusal::FrameDiffersAtBranch(0x1005)),
                 "{branch:#x}"
             );
         }

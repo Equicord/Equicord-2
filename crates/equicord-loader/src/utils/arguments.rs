@@ -67,6 +67,7 @@ pub enum Refusal {
     MixedFramePointer(usize),
     FrameUnderflow(usize),
     StackReadAfterRestore(usize),
+    BranchAfterRestore(usize),
     IndexedStackRead(usize),
     Fewer { found: usize, forwarded: usize },
     More { found: usize, forwarded: usize },
@@ -100,6 +101,9 @@ impl Refusal {
             Refusal::FrameUnderflow(at) => format!("{what} releases more stack at {at:#x} than it reserved."),
             Refusal::StackReadAfterRestore(at) => {
                 format!("{what} reads the stack at {at:#x} after restoring the stack pointer from rbp.")
+            }
+            Refusal::BranchAfterRestore(at) => {
+                format!("{what} branches, or is branched to, at {at:#x} after restoring the stack pointer from rbp.")
             }
             Refusal::IndexedStackRead(at) => {
                 format!("{what} reads the stack through an index register at {at:#x}.")
@@ -348,7 +352,9 @@ impl Reader<'_> {
     }
 
     fn branch(&self, entry: Frame, at: usize) -> Result<(), Refusal> {
-        if self.frame.depth == entry.depth {
+        if let Phase::Restored { .. } = self.phase {
+            Err(Refusal::BranchAfterRestore(at))
+        } else if self.frame.depth == entry.depth {
             Ok(())
         } else {
             Err(Refusal::FrameDiffersAtBranch(at))
@@ -378,9 +384,6 @@ impl Reader<'_> {
         let base = if self.targets.contains(&ip) {
             let falling = if self.reachable {
                 self.branch(entry, at)?;
-                if let Phase::Restored { .. } = self.phase {
-                    self.frame = entry;
-                }
                 Some(self.frame.base)
             } else {
                 None
@@ -1055,6 +1058,22 @@ mod tests {
         assert_eq!(
             read(&code, 0x1000, Abi::SysV, no_probe),
             Err(Refusal::StackReadAfterRestore(0x100B))
+        );
+    }
+
+    #[test]
+    fn refuses_a_branch_after_leave() {
+        let jumped = [
+            0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0xC9, 0xEB, 0x00, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3,
+        ];
+        assert_eq!(
+            read(&jumped, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::BranchAfterRestore(0x1007))
+        );
+        let fallen = [0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x85, 0xFF, 0x74, 0x01, 0xC9, 0xC3];
+        assert_eq!(
+            read(&fallen, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::BranchAfterRestore(0x100B))
         );
     }
 

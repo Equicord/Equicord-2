@@ -100,7 +100,7 @@ fn avatar(id: u64) -> Option<&'static str> {
         let user = match result {
             Ok(response) if response.status == 200 => serde_json::from_str::<Value>(&response.text).unwrap_or_default(),
             failed => {
-                let reason = failed.map_or_else(|err| err, |response| format!("status {}", response.status));
+                let reason = failed.map_or_else(|err| err, |response| refusal(&response));
                 crate::log(&format!("plugins: avatar {id} lookup failed: {reason}"));
                 REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
                 Value::Null
@@ -124,6 +124,18 @@ fn avatar(id: u64) -> Option<&'static str> {
         });
     });
     None
+}
+
+#[cfg(windows)]
+fn refusal(response: &rest::Response) -> String {
+    let error: Value = serde_json::from_str(&response.text).unwrap_or_default();
+    match (error["code"].as_u64(), error["message"].as_str()) {
+        (Some(code), Some(message)) => {
+            let message: String = message.chars().take(80).collect();
+            format!("status {}, code {code}: {message}", response.status)
+        }
+        _ => format!("status {} with {} bytes", response.status, response.text.len()),
+    }
 }
 
 #[cfg(not(windows))]
@@ -546,7 +558,10 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
             match image {
                 Some(image) => {
                     let id = intern(format!("{name}-author-{}", author.id));
-                    let refused = REFUSED.lock().unwrap_or_else(|err| err.into_inner()).contains(&author.id);
+                    let refused = REFUSED
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .contains(&author.id);
                     let image = match (!refused)
                         .then(|| g.profile_button(g.div(), id, author.name, author.id))
                         .flatten()
@@ -696,5 +711,26 @@ mod tests {
         assert!(!shown(&PLUGIN, true, "", SHOW_ALL, &["Chat"]));
         assert!(!shown(&PLUGIN, true, "", SHOW_ALL, &["Servers", "Chat"]));
         assert!(!shown(&PLUGIN, true, "zzz", SHOW_ALL, &["Servers"]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refusal_names_discords_error_code() {
+        let response = |text: &str| rest::Response {
+            status: 404,
+            headers: Default::default(),
+            text: text.to_owned(),
+            bytes: Vec::new(),
+        };
+        assert_eq!(
+            refusal(&response(r#"{"message":"Unknown User","code":10013}"#)),
+            "status 404, code 10013: Unknown User"
+        );
+        assert_eq!(
+            refusal(&response(r#"{"message": "404: Not Found", "code": 0}"#)),
+            "status 404, code 0: 404: Not Found"
+        );
+        assert_eq!(refusal(&response("not found")), "status 404 with 9 bytes");
+        assert_eq!(refusal(&response(r#"{"code":"x"}"#)), "status 404 with 12 bytes");
     }
 }

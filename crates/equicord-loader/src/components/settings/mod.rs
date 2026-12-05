@@ -258,8 +258,32 @@ fn last_section_patches(image: &Image, s: &gpui::Sidebar) -> Result<Vec<(usize, 
         .collect()
 }
 
-fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
+type Write = (usize, Vec<u8>, Vec<u8>);
+
+fn section_writes(image: &Image, s: &gpui::Sidebar, reloc: usize, icon_table: usize) -> Result<Vec<Write>, String> {
     let tests = last_section_patches(image, s)?;
+    Ok(table_patches(image, s, reloc, icon_table)?
+        .into_iter()
+        .map(|(at, value, original)| (at, value.to_le_bytes().to_vec(), original.to_le_bytes().to_vec()))
+        .chain(
+            tests
+                .into_iter()
+                .map(|(at, value, original)| (at, vec![value], vec![original])),
+        )
+        .collect())
+}
+
+fn roll_back(writes: &[Write], refusal: String) -> String {
+    for (at, _, original) in writes.iter().rev() {
+        // SAFETY: restoring the original operand written at a located site.
+        if !unsafe { sys::write_code(*at, original) } {
+            return format!("{refusal}, rollback stopped at {at:#x} and the writes before it stay");
+        }
+    }
+    refusal
+}
+
+fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
     let native = s.table_end - s.table;
     let section_size = s.entry + native;
     let reloc = sys::alloc_exec_near(s.render, section_size + usize::from(END_PAGE) * 2);
@@ -268,7 +292,7 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
     }
 
     let icon_table = reloc + section_size;
-    let patches = table_patches(image, s, reloc, icon_table)?;
+    let writes = section_writes(image, s, reloc, icon_table)?;
     let entry = [
         0,
         EQ_ID.as_ptr() as usize,
@@ -289,27 +313,20 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
         std::ptr::copy_nonoverlapping(s.icons.as_ptr(), icons.add(usize::from(FIRST_PAGE)), s.icons.len());
     }
 
-    let writes: Vec<(usize, Vec<u8>, Vec<u8>)> = patches
-        .iter()
-        .map(|&(at, value, original)| (at, value.to_le_bytes().to_vec(), original.to_le_bytes().to_vec()))
-        .chain(
-            tests
-                .iter()
-                .map(|&(at, value, original)| (at, vec![value], vec![original])),
-        )
-        .collect();
-    for (i, (addr, value, _)) in writes.iter().enumerate() {
-        // SAFETY: each address points to a located lea displacement or cmp immediate.
-        if !unsafe { sys::write_code(*addr, value) } {
-            let mut rollback_failed = false;
-            for (site, _, original) in writes[..i].iter().rev() {
-                // SAFETY: restoring the original instruction operand.
-                if !unsafe { sys::write_code(*site, original) } {
-                    rollback_failed = true;
-                }
-            }
-            let rollback = if rollback_failed { "; rollback incomplete" } else { "" };
-            return Err(format!("section table write at {addr:#x} failed{rollback}"));
+    for (i, (at, value, original)) in writes.iter().enumerate() {
+        if image.read(*at, original.len()) != Some(&original[..]) {
+            return Err(roll_back(
+                &writes[..i],
+                format!("section table write at {at:#x} refused, the bytes there are not the ones located"),
+            ));
+        }
+        // SAFETY: each address points to a located lea displacement or cmp immediate that still holds
+        // the located bytes.
+        if !unsafe { sys::write_code(*at, value) } {
+            return Err(roll_back(
+                &writes[..i],
+                format!("section table write at {at:#x} failed"),
+            ));
         }
     }
     Ok(())
@@ -387,6 +404,7 @@ pub fn install(image: &Image) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::pins::Pins;
 
     #[test]
     fn page_icons_are_native() {
@@ -435,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_section_tests_move_from_the_native_other_section_to_its_relocated_index() {
+    fn install_writes_each_last_section_test_from_five_to_six() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
@@ -443,11 +461,17 @@ mod tests {
             let developer_mode = gpui::anchor(&image, b"set-devmode").unwrap();
             let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
             assert_eq!(sidebar.native_starts, Vec::<usize>::new(), "{variable}");
-            let patches = super::last_section_patches(&image, &sidebar).unwrap();
-            assert!(!patches.is_empty(), "{variable}");
-            for (at, moved, original) in patches {
-                assert_eq!((moved, original), (6, 5), "{variable} at {at:#x}");
+            let reloc = sidebar.table + 0x10_0000;
+            let writes = super::section_writes(&image, &sidebar, reloc, reloc + 0x1c0).unwrap();
+            let tests: Vec<&super::Write> = writes.iter().filter(|(_, value, _)| value.len() == 1).collect();
+            for (at, value, original) in &tests {
+                assert_eq!(
+                    (&value[..], &original[..]),
+                    (&[6][..], &[5][..]),
+                    "{variable} at {at:#x}"
+                );
             }
+            Pins::open(&image, "settings.writes").addresses("last_section_tests", tests.iter().map(|(at, ..)| *at));
         }
     }
 

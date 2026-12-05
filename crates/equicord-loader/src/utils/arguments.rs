@@ -72,6 +72,7 @@ pub enum Refusal {
     FrameUnderflow(usize),
     StackReadAfterRestore(usize),
     BranchAfterRestore(usize),
+    FramePointerAfterRestore(usize),
     IndexedStackRead(usize),
     Fewer { found: usize, forwarded: usize },
     More { found: usize, forwarded: usize },
@@ -120,6 +121,9 @@ impl Refusal {
             }
             Refusal::BranchAfterRestore(at) => {
                 format!("{what} branches, or is branched to, at {at:#x} after restoring the stack pointer from rbp.")
+            }
+            Refusal::FramePointerAfterRestore(at) => {
+                format!("{what} sets rbp from the stack pointer at {at:#x} after restoring the stack pointer from rbp.")
             }
             Refusal::IndexedStackRead(at) => {
                 format!("{what} reads the stack through an index register at {at:#x}.")
@@ -504,6 +508,9 @@ impl Reader<'_> {
             Effect::Pop => self.frame.depth -= 8,
             Effect::Reserve(size) => after = size,
             Effect::Release(size) => self.frame.depth -= size,
+            Effect::FramePointerAt(_) | Effect::FramePointerCopy if matches!(self.phase, Phase::Restored { .. }) => {
+                return Err(Refusal::FramePointerAfterRestore(at).into())
+            }
             Effect::FramePointerAt(displacement) => self.frame.base = FramePointer::At(self.frame.depth - displacement),
             Effect::FramePointerCopy => self.frame.base = FramePointer::At(self.frame.depth),
             Effect::RestoreFromFramePointer => self.phase = Phase::Restored { entry },
@@ -1198,6 +1205,18 @@ mod tests {
                 "{step:02X?}"
             );
         }
+    }
+
+    #[test]
+    fn refuses_rbp_set_from_the_stack_pointer_after_it_comes_back_from_rbp() {
+        let code = [
+            0x55, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x6C, 0x24, 0x20, 0x48, 0x89, 0xEC, 0x48, 0x89, 0xE5, 0x48,
+            0x8B, 0x45, 0x30, 0x5E, 0x5D, 0xC3,
+        ];
+        assert_eq!(
+            read(&code, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::FramePointerAfterRestore(0x100E))
+        );
     }
 
     #[test]

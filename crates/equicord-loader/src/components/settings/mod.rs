@@ -245,7 +245,21 @@ fn table_patches(
     Ok(patches)
 }
 
+fn last_section_patches(image: &Image, s: &gpui::Sidebar) -> Result<Vec<(usize, u8, u8)>, String> {
+    s.last_section_tests
+        .iter()
+        .map(|&at| {
+            let last = image
+                .read(at, 1)
+                .and_then(|bytes| bytes.first().copied())
+                .ok_or("last section test outside image")?;
+            Ok((at, last + 1, last))
+        })
+        .collect()
+}
+
 fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
+    let tests = last_section_patches(image, s)?;
     let native = s.table_end - s.table;
     let section_size = s.entry + native;
     let reloc = sys::alloc_exec_near(s.render, section_size + usize::from(END_PAGE) * 2);
@@ -275,13 +289,22 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
         std::ptr::copy_nonoverlapping(s.icons.as_ptr(), icons.add(usize::from(FIRST_PAGE)), s.icons.len());
     }
 
-    for (i, &(addr, value, _)) in patches.iter().enumerate() {
+    let writes: Vec<(usize, Vec<u8>, Vec<u8>)> = patches
+        .iter()
+        .map(|&(at, value, original)| (at, value.to_le_bytes().to_vec(), original.to_le_bytes().to_vec()))
+        .chain(
+            tests
+                .iter()
+                .map(|&(at, value, original)| (at, vec![value], vec![original])),
+        )
+        .collect();
+    for (i, (addr, value, _)) in writes.iter().enumerate() {
         // SAFETY: each address points to a located lea displacement or cmp immediate.
-        if !unsafe { sys::write_code(addr, &value.to_le_bytes()) } {
+        if !unsafe { sys::write_code(*addr, value) } {
             let mut rollback_failed = false;
-            for &(site, _, original) in patches[..i].iter().rev() {
+            for (site, _, original) in writes[..i].iter().rev() {
                 // SAFETY: restoring the original instruction operand.
-                if !unsafe { sys::write_code(site, &original.to_le_bytes()) } {
+                if !unsafe { sys::write_code(*site, original) } {
                     rollback_failed = true;
                 }
             }
@@ -298,6 +321,11 @@ pub fn install(image: &Image) -> Result<usize, String> {
     let sidebar = gpui::sidebar(image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon))?;
     if image.read(sidebar.icon_table, usize::from(FIRST_PAGE) * 2).is_none() {
         return Err("sidebar icon table outside image".to_owned());
+    }
+    for &site in &sidebar.native_starts {
+        crate::log(&format!(
+            "settings: the section table read at {site:#x} stays on the native table, its use is unknown"
+        ));
     }
     gpui::install(image, developer_mode)?;
     if let Err(err) = gpui::prepare_modals(image, sidebar.render) {
@@ -402,6 +430,23 @@ mod tests {
             for &bound in &sidebar.bounds {
                 let &(_, moved, original) = patches.iter().find(|&&(at, _, _)| at == bound).unwrap();
                 assert_eq!(moved, original + 0x40, "{variable} at {bound:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_section_tests_move_from_the_native_other_section_to_its_relocated_index() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let developer_mode = gpui::anchor(&image, b"set-devmode").unwrap();
+            let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
+            assert_eq!(sidebar.native_starts, Vec::<usize>::new(), "{variable}");
+            let patches = super::last_section_patches(&image, &sidebar).unwrap();
+            assert!(!patches.is_empty(), "{variable}");
+            for (at, moved, original) in patches {
+                assert_eq!((moved, original), (6, 5), "{variable} at {at:#x}");
             }
         }
     }

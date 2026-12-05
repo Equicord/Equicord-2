@@ -6,8 +6,13 @@ locator tests with all three set, in one command.
 The images are read on any host, but the tests are not all built on every host.
 Some loader modules and their tests only build on Windows, fewer build on Linux
 and fewer again on macOS. A full run over all three images needs a Windows host.
-On Linux or macOS the tool still sets all three variables, but only the tests
-that build there read them.
+On Linux or macOS the tool still sets all three variables, and after the run it
+names the modules that host left out.
+
+A loader test whose variable is unset returns early, and the test harness counts
+that as passed. The tool cannot see which tests read which image, so exit 0 only
+means nothing failed. After the run it names every variable it did not set (a
+platform not fetched or not picked), whose tests count as passed without running.
 
 It is a standalone crate (its own workspace), so its download and TLS deps stay
 out of the loader builds. Nothing it downloads is ever run, the tests only read
@@ -59,8 +64,10 @@ holding `delta_manifest.json` and a `files` folder. Unpacking refuses links,
 devices, absolute paths, `..`, names Windows cannot hold and anything outside
 those two entries, stops at 3 GiB, and every file must match its hash in the
 manifest with nothing missing or extra. It unpacks into a temporary folder and
-renames it to the version only when all of that passed, then drops the package.
-A later run finds the version folder and skips straight to the tests.
+renames it to the version only when all of that passed, with a marker holding
+the package sha256, then drops the package. A later run reuses a version folder
+only when its marker matches the manifest. A missing marker or another hash
+means a fresh fetch, a matching marker without the binary is reported as such.
 
 Old versions are not cleaned up. Delete `phoenix-images/` to get the space
 back (about 2.5 GB for the three platforms).

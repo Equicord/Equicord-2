@@ -176,6 +176,10 @@ fn main() -> ExitCode {
             };
             report_images(&mut io::stdout(), &images, &missing);
             println!("{}", describe(verdict, &repo));
+            let fetched: Vec<Os> = images.iter().map(|image| image.target.os).collect();
+            for note in skipped_notes(&fetched, host_skips()) {
+                println!("{note}");
+            }
             if run_succeeded(verdict, missing.len()) {
                 ExitCode::SUCCESS
             } else {
@@ -188,8 +192,9 @@ fn main() -> ExitCode {
 fn judge(summary: Option<Summary>, cargo_succeeded: bool) -> RunVerdict {
     match summary {
         None => RunVerdict::NoResults,
+        Some(summary) if !cargo_succeeded => RunVerdict::Failed(summary),
         Some(summary) if summary.passed == 0 && summary.failed == 0 => RunVerdict::NothingRan(summary),
-        Some(summary) if cargo_succeeded && summary.failed == 0 => RunVerdict::Passed(summary),
+        Some(summary) if summary.failed == 0 => RunVerdict::Passed(summary),
         Some(summary) => RunVerdict::Failed(summary),
     }
 }
@@ -219,6 +224,38 @@ fn describe(verdict: RunVerdict, repo: &Path) -> String {
             format!("Loader tests in {}: {}.", repo.display(), counts(summary))
         }
     }
+}
+
+const LINUX_SKIPS: &str = "proxy, patches::ctrl_q, patches::krisp, patches::messages, patches::typing, plugins::devtools and the crate-level tests";
+const MACOS_SKIPS: &str = "bridge, components, plugins, proxy, api::gateway, api::notifications, api::recognition, api::rest, api::users, patches::ctrl_q, patches::declared, patches::gateway, patches::krisp, patches::messages, patches::relaunch, patches::typing and the crate-level tests";
+
+fn host_skips() -> Option<&'static str> {
+    if cfg!(target_os = "linux") {
+        Some(LINUX_SKIPS)
+    } else if cfg!(target_os = "macos") {
+        Some(MACOS_SKIPS)
+    } else {
+        None
+    }
+}
+
+fn skipped_notes(fetched: &[Os], host_skips: Option<&str>) -> Vec<String> {
+    let mut notes: Vec<String> = DEFAULT_TARGETS
+        .iter()
+        .filter(|target| !fetched.contains(&target.os))
+        .map(|target| {
+            format!(
+                "{} was not set, so the loader skipped the tests that read it. They count as passed but did not run.",
+                target.os.test_variable()
+            )
+        })
+        .collect();
+    if let Some(modules) = host_skips {
+        notes.push(format!(
+            "This host does not build {modules}, so their tests did not run. A full run needs a Windows host."
+        ));
+    }
+    notes
 }
 
 fn add_result(total: &mut Option<Summary>, line: &str) {
@@ -746,6 +783,32 @@ mod tests {
             describe(verdict, Path::new("repo")),
             "No test ran in repo (0 passed, 0 failed, 0 ignored), so nothing was checked. Look at the filter."
         );
+    }
+
+    #[test]
+    fn a_failed_cargo_wins_over_a_run_where_nothing_ran() {
+        let nothing = Summary {
+            passed: 0,
+            failed: 0,
+            ignored: 0,
+        };
+        assert_eq!(judge(Some(nothing), false), RunVerdict::Failed(nothing));
+    }
+
+    #[test]
+    fn names_the_platforms_whose_tests_the_loader_skipped() {
+        assert_eq!(
+            skipped_notes(&[Os::Windows], None),
+            [
+                "EQUICORD_TEST_ELF was not set, so the loader skipped the tests that read it. They count as passed but did not run.",
+                "EQUICORD_TEST_MACHO was not set, so the loader skipped the tests that read it. They count as passed but did not run.",
+            ]
+        );
+        assert_eq!(
+            skipped_notes(&[Os::Windows, Os::Linux, Os::Macos], Some("bridge")),
+            ["This host does not build bridge, so their tests did not run. A full run needs a Windows host."]
+        );
+        assert!(skipped_notes(&[Os::Macos, Os::Linux, Os::Windows], None).is_empty());
     }
 
     #[test]

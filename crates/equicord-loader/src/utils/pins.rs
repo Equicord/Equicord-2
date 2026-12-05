@@ -1,7 +1,9 @@
 // What the locators found on one image build, kept in tests/pins/<platform>-<build>.txt as one
 // `name = value` line per value. A value that changes between builds belongs in that file, a value
 // every build shares is asserted inline in its test. Run the tests with EQUICORD_UPDATE_PINS=1 to
-// write the file for a new build, then review the diff.
+// write the file for a new build, then review the diff. A few values are inputs a test cannot
+// locate itself. Their lines end in `# by hand`, an update keeps them as they are, and a test
+// that needs one fails by name until it is added.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -14,6 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::utils::image::Image;
 
 const ABSENT: &str = "none";
+const BY_HAND: &str = " # by hand";
 const UPDATE: &str = "EQUICORD_UPDATE_PINS";
 const CI: &str = "CI";
 
@@ -156,9 +159,30 @@ fn valid_name(name: &str) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Located,
+    ByHand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    text: String,
+    origin: Origin,
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.origin {
+            Origin::Located => write!(f, "{}", self.text),
+            Origin::ByHand => write!(f, "{}{BY_HAND}", self.text),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    values: BTreeMap<String, String>,
+    values: BTreeMap<String, Entry>,
 }
 
 impl Snapshot {
@@ -174,10 +198,18 @@ impl Snapshot {
             if !valid_name(name) {
                 return Err(PinError::BadName { line: number });
             }
-            if value.is_empty() || value.contains(' ') {
+            let (text, origin) = match value.strip_suffix(BY_HAND) {
+                Some(text) => (text, Origin::ByHand),
+                None => (value, Origin::Located),
+            };
+            if text.is_empty() || text.contains([' ', '#']) {
                 return Err(PinError::Malformed { line: number });
             }
-            if values.insert(name.to_owned(), value.to_owned()).is_some() {
+            let entry = Entry {
+                text: text.to_owned(),
+                origin,
+            };
+            if values.insert(name.to_owned(), entry).is_some() {
                 return Err(PinError::Duplicate {
                     name: name.to_owned(),
                     line: number,
@@ -199,20 +231,28 @@ impl Snapshot {
     }
 
     pub fn get<T: Pinned>(&self, name: &str) -> Result<T, PinError> {
-        let text = self
+        let entry = self
             .values
             .get(name)
             .ok_or_else(|| PinError::Missing { name: name.to_owned() })?;
-        T::parse(text).ok_or_else(|| PinError::Unparsable {
+        T::parse(&entry.text).ok_or_else(|| PinError::Unparsable {
             name: name.to_owned(),
-            text: text.clone(),
+            text: entry.text.clone(),
         })
     }
 
-    pub fn set<T: Pinned>(&mut self, name: &str, value: &T) {
+    pub fn origin(&self, name: &str) -> Option<Origin> {
+        self.values.get(name).map(|entry| entry.origin)
+    }
+
+    pub fn set<T: Pinned>(&mut self, name: &str, value: &T, origin: Origin) {
         assert!(valid_name(name), "{name:?} is not a valid pin name.");
+        let entry = Entry {
+            text: value.render(),
+            origin,
+        };
         assert!(
-            self.values.insert(name.to_owned(), value.render()).is_none(),
+            self.values.insert(name.to_owned(), entry).is_none(),
             "{name} was pinned twice."
         );
     }
@@ -230,11 +270,8 @@ impl Snapshot {
             text.push_str(line);
             text.push('\n');
         }
-        for (name, value) in &self.values {
-            text.push_str(name);
-            text.push_str(" = ");
-            text.push_str(value);
-            text.push('\n');
+        for (name, entry) in &self.values {
+            text.push_str(&format!("{name} = {entry}\n"));
         }
         text
     }
@@ -478,7 +515,7 @@ impl Change {
 
 fn merge(file: &mut Snapshot, scope: &str, found: &Snapshot) -> Vec<Change> {
     let names: Vec<String> = file.names_under(scope).cloned().collect();
-    let previous: BTreeMap<String, String> = names
+    let previous: BTreeMap<String, Entry> = names
         .into_iter()
         .filter_map(|name| file.values.remove_entry(&name))
         .collect();
@@ -487,12 +524,12 @@ fn merge(file: &mut Snapshot, scope: &str, found: &Snapshot) -> Vec<Change> {
         match found.values.get(name) {
             None => changes.push(Change::Dropped {
                 name: name.clone(),
-                old: old.clone(),
+                old: old.to_string(),
             }),
             Some(new) if new != old => changes.push(Change::Changed {
                 name: name.clone(),
-                old: old.clone(),
-                new: new.clone(),
+                old: old.to_string(),
+                new: new.to_string(),
             }),
             Some(_) => {}
         }
@@ -501,7 +538,7 @@ fn merge(file: &mut Snapshot, scope: &str, found: &Snapshot) -> Vec<Change> {
         if !previous.contains_key(name) {
             changes.push(Change::Added {
                 name: name.clone(),
-                value: value.clone(),
+                value: value.to_string(),
             });
         }
     }
@@ -615,7 +652,7 @@ impl Pins {
                 pinned.render()
             );
         }
-        self.found.set(&full, &found);
+        self.found.set(&full, &found, Origin::Located);
     }
 
     pub fn list<T: Pinned>(&mut self, name: &str, found: impl IntoIterator<Item = T>) {
@@ -648,24 +685,28 @@ impl Pins {
         self.list(name, found.into_iter().map(Offset));
     }
 
-    pub fn input_address(&mut self, name: &str) -> Option<usize> {
-        self.input::<Address>(name).map(|Address(rva)| self.base + rva)
+    pub fn address_by_hand(&mut self, name: &str, how: &str) -> usize {
+        let Address(rva) = self.by_hand(name, how);
+        self.base + rva
     }
 
-    pub fn input<T: Pinned>(&mut self, name: &str) -> Option<T> {
+    pub fn by_hand<T: Pinned>(&mut self, name: &str, how: &str) -> T {
         let full = self.full(name);
-        match (self.mode.stored().get::<T>(&full), &self.mode) {
-            (Ok(value), _) => {
-                self.found.set(&full, &value);
-                Some(value)
+        let stored = self.mode.stored();
+        match (stored.get::<T>(&full), stored.origin(&full)) {
+            (Ok(value), Some(Origin::ByHand)) => {
+                self.found.set(&full, &value, Origin::ByHand);
+                value
             }
-            (Err(PinError::Missing { .. }), Mode::Update(_)) => {
-                println!(
-                    "{full} is an input, find it by hand and add it to {}.",
-                    self.target.path.display()
-                );
-                None
-            }
+            (Ok(_), _) => panic!(
+                "{full} on {} is found by hand, so its line needs `{}` at the end.",
+                self.target.label,
+                BY_HAND.trim_start()
+            ),
+            (Err(PinError::Missing { .. }), _) => panic!(
+                "{full} is found by hand and {} has no value for it. {how} Add it as `{full} = <value>{BY_HAND}`.",
+                self.target.path.display()
+            ),
             (Err(error), _) => panic!("{error} on {}", self.target.label),
         }
     }
@@ -717,8 +758,8 @@ impl Drop for Pins {
 #[cfg(test)]
 mod tests {
     use super::{
-        identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Offset, PinError, Pins, Run, Snapshot,
-        Target, UpdateInCi,
+        identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Offset, Origin, PinError, Pins, Run,
+        Snapshot, Target, UpdateInCi,
     };
     use crate::utils::image::Image;
     use std::ffi::OsStr;
@@ -776,6 +817,51 @@ a.items.1 = 0x20
         );
         let mut pins = Pins::begin(target, 0, "a", Run::Check);
         pins.list("items", [Address(0x10)]);
+    }
+
+    const HOW: &str = "It is the made-up store.";
+
+    #[test]
+    fn a_value_found_by_hand_keeps_its_mark_through_an_update() {
+        let target = scratch("kept_mark", "a.store = 0x10 # by hand\na.x = 0x1\n");
+        let path = target.path.clone();
+        let mut pins = Pins::begin(target, 0x1000, "a", Run::Update);
+        assert_eq!(pins.address_by_hand("store", HOW), 0x1010);
+        pins.pin("x", Address(0x2));
+        assert_eq!(
+            pins.write(),
+            vec![Change::Changed {
+                name: "a.x".to_owned(),
+                old: "0x1".to_owned(),
+                new: "0x2".to_owned()
+            }]
+        );
+        drop(pins);
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "# A made-up build.\na.store = 0x10 # by hand\na.x = 0x2\n"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a.store is found by hand and")]
+    fn a_missing_value_found_by_hand_fails_an_update_by_name() {
+        let target = scratch("missing_by_hand_update", "a.x = 0x1\n");
+        Pins::begin(target, 0, "a", Run::Update).address_by_hand("store", HOW);
+    }
+
+    #[test]
+    #[should_panic(expected = "has no value for it. It is the made-up store. Add it as `a.store = <value> # by hand`.")]
+    fn a_missing_value_found_by_hand_says_how_to_find_it() {
+        let target = scratch("missing_by_hand_check", "a.x = 0x1\n");
+        Pins::begin(target, 0, "a", Run::Check).address_by_hand("store", HOW);
+    }
+
+    #[test]
+    #[should_panic(expected = "a.store on made-up build 1 is found by hand, so its line needs `# by hand` at the end.")]
+    fn a_value_found_by_hand_needs_its_mark() {
+        let target = scratch("unmarked", "a.store = 0x10\n");
+        Pins::begin(target, 0, "a", Run::Check).address_by_hand("store", HOW);
     }
 
     #[test]
@@ -882,6 +968,18 @@ b.other = 0x4
     const TEXT: &str = "# A made-up build.\na.list.0 = 0x10\na.list.1 = 0x20\nb.count = 3\nb.missing = none\n";
 
     #[test]
+    fn reads_a_mark_for_a_value_found_by_hand() {
+        let snapshot = Snapshot::parse("a.store = 0x10 # by hand\na.x = 0x1\n").unwrap();
+        assert_eq!(snapshot.origin("a.store"), Some(Origin::ByHand));
+        assert_eq!(snapshot.origin("a.x"), Some(Origin::Located));
+        assert_eq!(snapshot.get::<Address>("a.store"), Ok(Address(0x10)));
+        assert_eq!(
+            Snapshot::parse("a.store = 0x10 # by eye\n"),
+            Err(PinError::Malformed { line: 1 })
+        );
+    }
+
+    #[test]
     fn reads_each_kind_of_value_by_name() {
         let snapshot = Snapshot::parse(TEXT).unwrap();
         assert_eq!(snapshot.get::<Address>("a.list.1"), Ok(Address(0x20)));
@@ -963,10 +1061,10 @@ b.other = 0x4
     #[test]
     fn values_set_by_kind_round_trip() {
         let mut snapshot = Snapshot::default();
-        snapshot.set("b.count", &Count(3));
-        snapshot.set("a.list.1", &Address(0x20));
-        snapshot.set("a.list.0", &Offset(0x10));
-        snapshot.set("b.missing", &None::<Offset>);
+        snapshot.set("b.count", &Count(3), Origin::Located);
+        snapshot.set("a.list.1", &Address(0x20), Origin::Located);
+        snapshot.set("a.list.0", &Offset(0x10), Origin::Located);
+        snapshot.set("b.missing", &None::<Offset>, Origin::Located);
         let text = snapshot.render("A made-up build.");
         assert_eq!(text, TEXT);
         assert_eq!(Snapshot::parse(&text), Ok(snapshot));
@@ -976,7 +1074,7 @@ b.other = 0x4
     #[should_panic(expected = "a.b was pinned twice.")]
     fn setting_a_name_twice_fails() {
         let mut snapshot = Snapshot::default();
-        snapshot.set("a.b", &Count(1));
-        snapshot.set("a.b", &Count(2));
+        snapshot.set("a.b", &Count(1), Origin::Located);
+        snapshot.set("a.b", &Count(2), Origin::Located);
     }
 }

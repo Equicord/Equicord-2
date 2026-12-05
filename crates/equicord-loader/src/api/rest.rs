@@ -1678,9 +1678,12 @@ mod tests {
             return;
         };
         let mut pins = Pins::open(&image, "rest.defaults");
-        let (Some(start), Some(end)) = (pins.input_address("store.start"), pins.input_address("store.end")) else {
-            return;
-        };
+        let start = pins.address_by_hand(
+            "store.start",
+            "It is the first of the stores through rdx that fill the default request options in the saved \
+             messages send.",
+        );
+        let end = pins.address_by_hand("store.end", "It is the address just past the last of those stores.");
         let code = image.read(start, end - start).unwrap();
         let widest = |register: Register| match register {
             Register::AL | Register::EAX => Register::RAX,

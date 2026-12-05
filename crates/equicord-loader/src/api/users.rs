@@ -252,9 +252,11 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
-        let Some(site) = Pins::open(&image, "users.without_map").input_address("store") else {
-            return;
-        };
+        let site = Pins::open(&image, "users.without_map").address_by_hand(
+            "store",
+            "It is a load of the discord-desktop-shared/src/media.rs line 24 location in a function that reads \
+             the user store without a users map, one the avatar URL locator passes over.",
+        );
         assert_eq!(
             super::store_at(&image, site).err().as_deref(),
             Some("users map missing")

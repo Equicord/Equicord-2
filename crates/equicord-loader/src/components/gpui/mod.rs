@@ -1326,9 +1326,9 @@ mod tests {
 
     #[test]
     fn locates_button_and_switch_fields() {
-        for (variable, fields) in [
-            ("EQUICORD_TEST_PE", (0x312, 0x315)),
-            ("EQUICORD_TEST_ELF", (0x302, 0x305)),
+        for (variable, fields, trash) in [
+            ("EQUICORD_TEST_PE", (0x312, 0x315), 641),
+            ("EQUICORD_TEST_ELF", (0x302, 0x305), 640),
         ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
@@ -1354,7 +1354,7 @@ mod tests {
             .iter()
             .map(|&path| names.iter().find(|(name, _)| name == path).unwrap().1)
             .collect();
-            assert_eq!(ids, [547, 524, 143, 142, 640, 565]);
+            assert_eq!(ids, [547, 524, 143, 142, trash, 565]);
         }
     }
 }

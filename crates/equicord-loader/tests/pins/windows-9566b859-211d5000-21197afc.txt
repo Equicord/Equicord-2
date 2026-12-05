@@ -133,6 +133,7 @@ modal.functions.inputs.field_size = 0xe8
 modal.functions.inputs.field_value = 0xd6aea9e
 modal.functions.inputs.input_child = 0xd6eed46
 modal.functions.inputs.input_new = 0x92988d0
+modal.functions.inputs.input_size = 0x310
 modal.functions.inputs.lookup = 0x9dfa9f0
 modal.functions.inputs.value_offset = 0x98
 modal.functions.profile.context = 0x8640f97

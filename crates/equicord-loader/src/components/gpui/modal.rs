@@ -1120,16 +1120,7 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
             (input_new, input_child)
         }
     };
-    let into_any = *direct_calls(image, input_child, 0x40, false)?
-        .first()
-        .ok_or("TextInput into AnyElement missing")?;
-    let input_size = code(image, into_any, 0x20)?
-        .iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == args32[2] && ins.op1_kind() == OpKind::Immediate32
-        })
-        .map(|ins| ins.immediate32() as usize)
-        .ok_or("TextInput size missing")?;
+    let input_size = text_input_size(image, input_child)?;
     if value_at + size_of::<SharedString>() > field_size
         || field_size > size_of::<InputBuffer>()
         || input_size > size_of::<InputBuffer>()
@@ -1145,6 +1136,20 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
         input_new,
         input_child,
     })
+}
+
+fn text_input_size(image: &Image, input_child: usize) -> Result<usize, String> {
+    let (_, args32) = abi(image);
+    let into_any = *direct_calls(image, input_child, 0x40, false)?
+        .first()
+        .ok_or("TextInput into AnyElement missing")?;
+    code(image, into_any, 0x20)?
+        .iter()
+        .find(|ins| {
+            ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == args32[2] && ins.op1_kind() == OpKind::Immediate32
+        })
+        .map(|ins| ins.immediate32() as usize)
+        .ok_or_else(|| "TextInput size missing".to_owned())
 }
 
 // Phoenix passes this string to the setter as a field's placeholder.
@@ -2280,6 +2285,10 @@ mod tests {
         pins.address("inputs.input_child", i.input_child);
         pins.pin("inputs.value_offset", Offset(i.value_at));
         pins.pin("inputs.field_size", Size(i.field_size));
+        pins.pin(
+            "inputs.input_size",
+            Size(text_input_size(&image, i.input_child).unwrap()),
+        );
     }
 
     #[test]

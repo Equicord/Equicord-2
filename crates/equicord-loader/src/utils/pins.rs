@@ -686,8 +686,8 @@ impl Pins {
     }
 
     pub fn pin<T: Pinned>(&mut self, name: &str, found: T) {
-        named_for::<T>(&self.full(name), false);
         let full = self.full(name);
+        named_for::<T>(&full, false);
         self.compare(full, found);
     }
 
@@ -780,8 +780,9 @@ impl Drop for Pins {
         }
         match &self.mode {
             Mode::Update(_) => {
+                let changes = self.write();
                 let mut report = std::io::stderr().lock();
-                for change in self.write() {
+                for change in changes {
                     let _ = writeln!(report, "{}: {change}", self.target.label);
                 }
             }

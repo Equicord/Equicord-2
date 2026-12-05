@@ -150,7 +150,7 @@ fn locate(image: &Image) -> Result<[usize; 2], String> {
         ("event tracker", track, TRACK_ARGUMENTS),
     ] {
         arguments::forwards(image, target, forwarded)
-            .map_err(|refusal| refusal.describe(&format!("notrack: {what}"), forwarded))?;
+            .map_err(|refusal| refusal.describe(&format!("notrack: {what}")))?;
     }
     Ok([gate, track])
 }

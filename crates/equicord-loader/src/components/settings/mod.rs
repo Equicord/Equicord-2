@@ -304,7 +304,7 @@ pub fn install(image: &Image) -> Result<usize, String> {
         crate::log(&format!("settings: plugin modals unavailable: {err}"));
     }
     arguments::forwards(image, sidebar.render, SECTION_ARGUMENTS)
-        .map_err(|refusal| refusal.describe("section render", SECTION_ARGUMENTS))?;
+        .map_err(|refusal| refusal.describe("section render"))?;
     PAGE_AT.store(sidebar.page_at, Ordering::Relaxed);
     LABEL_CTOR.store(sidebar.label_ctor, Ordering::Relaxed);
     WRITE_STR.store(sidebar.write_str, Ordering::Relaxed);

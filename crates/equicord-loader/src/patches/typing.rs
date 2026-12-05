@@ -38,7 +38,7 @@ impl Refusal {
         match self {
             Refusal::NotUnique(found) => format!("typing: entry not unique ({found} matches)"),
             Refusal::NoFunction(site) => format!("typing: no function around {site:#x}"),
-            Refusal::Arguments(refusal) => refusal.describe("typing: entry", ARGUMENTS),
+            Refusal::Arguments(refusal) => refusal.describe("typing: entry"),
         }
     }
 }

@@ -84,8 +84,7 @@ fn frame(image: &Image) -> Result<usize, String> {
     let [target] = found[..] else {
         return Err(format!("gateway: frame handler not unique ({} matches)", found.len()));
     };
-    arguments::forwards(image, target, ARGUMENTS)
-        .map_err(|refusal| refusal.describe("gateway: frame handler", ARGUMENTS))?;
+    arguments::forwards(image, target, ARGUMENTS).map_err(|refusal| refusal.describe("gateway: frame handler"))?;
     Ok(target)
 }
 

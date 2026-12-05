@@ -970,8 +970,8 @@ mod native {
             Err(err) => return format!("rest: {err}"),
         };
         match arguments::forwards(image, spawn, SPAWN_ARGUMENTS) {
-            Ok(_) | Err(arguments::Refusal::Fewer(_)) => {}
-            Err(refusal) => return format!("rest: {}", refusal.describe("spawn", SPAWN_ARGUMENTS)),
+            Ok(_) | Err(arguments::Refusal::Fewer { .. }) => {}
+            Err(refusal) => return format!("rest: {}", refusal.describe("spawn")),
         }
         // SAFETY: the signature starts at spawn's entry and the detour matches its ABI.
         match unsafe { Hook::install(spawn, spawn_detour as *const () as usize, &SPAWN_TRAMP) } {
@@ -1522,7 +1522,7 @@ mod tests {
         };
         let [spawn, _] = super::native::spawn(&image).unwrap();
         let checked = forwards(&image, spawn, 6);
-        assert!(matches!(checked, Ok(()) | Err(Refusal::Fewer(_))), "{checked:?}");
+        assert!(matches!(checked, Ok(()) | Err(Refusal::Fewer { .. })), "{checked:?}");
     }
 
     #[test]

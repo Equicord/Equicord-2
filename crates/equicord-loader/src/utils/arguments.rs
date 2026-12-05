@@ -66,12 +66,12 @@ pub enum Refusal {
     FrameUnderflow(usize),
     StackReadAfterRestore(usize),
     IndexedStackRead(usize),
-    Fewer(usize),
-    More(usize),
+    Fewer { found: usize, forwarded: usize },
+    More { found: usize, forwarded: usize },
 }
 
 impl Refusal {
-    pub fn describe(&self, what: &str, forwarded: usize) -> String {
+    pub fn describe(&self, what: &str) -> String {
         match self {
             Refusal::Arm64 => format!("{what} is arm64 code, and the argument check reads only x86-64 code."),
             Refusal::NotAFunctionStart(at) => format!("{what} at {at:#x} is not the start of a function."),
@@ -99,10 +99,10 @@ impl Refusal {
             Refusal::IndexedStackRead(at) => {
                 format!("{what} reads the stack through an index register at {at:#x}.")
             }
-            Refusal::Fewer(found) => {
+            Refusal::Fewer { found, forwarded } => {
                 format!("{what} reads {found} arguments, fewer than the {forwarded} its hook passes on.")
             }
-            Refusal::More(found) => {
+            Refusal::More { found, forwarded } => {
                 format!("{what} reads {found} arguments, more than the {forwarded} its hook passes on.")
             }
         }
@@ -478,8 +478,8 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
 fn compare(found: usize, forwarded: usize, abi: Abi) -> Result<(), Refusal> {
     match found.cmp(&forwarded.max(abi.registers())) {
         Ordering::Equal => Ok(()),
-        Ordering::Less => Err(Refusal::Fewer(found)),
-        Ordering::Greater => Err(Refusal::More(found)),
+        Ordering::Less => Err(Refusal::Fewer { found, forwarded }),
+        Ordering::Greater => Err(Refusal::More { found, forwarded }),
     }
 }
 
@@ -534,13 +534,19 @@ mod tests {
     #[test]
     fn refuses_an_entry_reading_five_arguments() {
         let code = entry_reading(&[0x48, 0x8B, 0x4D, 0x40]);
-        assert_eq!(check(&code, 0x1000, 6, Abi::Win64, no_probe), Err(Refusal::Fewer(5)));
+        assert_eq!(
+            check(&code, 0x1000, 6, Abi::Win64, no_probe),
+            Err(Refusal::Fewer { found: 5, forwarded: 6 })
+        );
     }
 
     #[test]
     fn refuses_an_entry_reading_seven_arguments() {
         let code = entry_reading(&[0x0F, 0x10, 0x45, 0x40, 0x48, 0x8B, 0x54, 0x24, 0x70]);
-        assert_eq!(check(&code, 0x1000, 6, Abi::Win64, no_probe), Err(Refusal::More(7)));
+        assert_eq!(
+            check(&code, 0x1000, 6, Abi::Win64, no_probe),
+            Err(Refusal::More { found: 7, forwarded: 6 })
+        );
     }
 
     #[test]
@@ -593,9 +599,15 @@ mod tests {
         assert_eq!(read(&code, 0x1000, Abi::Win64, no_probe), Ok(4));
         assert_eq!(check(&code, 0x1000, 2, Abi::Win64, no_probe), Ok(()));
         assert_eq!(check(&code, 0x1000, 4, Abi::Win64, no_probe), Ok(()));
-        assert_eq!(check(&code, 0x1000, 5, Abi::Win64, no_probe), Err(Refusal::Fewer(4)));
+        assert_eq!(
+            check(&code, 0x1000, 5, Abi::Win64, no_probe),
+            Err(Refusal::Fewer { found: 4, forwarded: 5 })
+        );
         let five = entry_reading(&[0x48, 0x8B, 0x4D, 0x40]);
-        assert_eq!(check(&five, 0x1000, 3, Abi::Win64, no_probe), Err(Refusal::More(5)));
+        assert_eq!(
+            check(&five, 0x1000, 3, Abi::Win64, no_probe),
+            Err(Refusal::More { found: 5, forwarded: 3 })
+        );
     }
 
     const SYSV_PROLOGUE: [u8; 9] = [0x55, 0x48, 0x89, 0xE5, 0x53, 0x48, 0x83, 0xEC, 0x18];
@@ -613,11 +625,14 @@ mod tests {
         assert_eq!(check(&registers, 0x1000, 6, Abi::SysV, no_probe), Ok(()));
         assert_eq!(
             check(&registers, 0x1000, 9, Abi::SysV, no_probe),
-            Err(Refusal::Fewer(6))
+            Err(Refusal::Fewer { found: 6, forwarded: 9 })
         );
         let seventh = sysv_entry_reading(&[0x48, 0x8B, 0x45, 0x10]);
         assert_eq!(read(&seventh, 0x1000, Abi::SysV, no_probe), Ok(7));
-        assert_eq!(check(&seventh, 0x1000, 6, Abi::SysV, no_probe), Err(Refusal::More(7)));
+        assert_eq!(
+            check(&seventh, 0x1000, 6, Abi::SysV, no_probe),
+            Err(Refusal::More { found: 7, forwarded: 6 })
+        );
         let ninth = sysv_entry_reading(&[0x48, 0x8B, 0x45, 0x10, 0x48, 0x8B, 0x45, 0x20]);
         assert_eq!(check(&ninth, 0x1000, 9, Abi::SysV, no_probe), Ok(()));
     }

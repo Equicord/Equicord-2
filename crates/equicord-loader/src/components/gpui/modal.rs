@@ -166,7 +166,7 @@ struct Field {
 }
 static FIELDS: Mutex<BTreeMap<&'static str, Field>> = Mutex::new(BTreeMap::new());
 #[repr(C, align(16))]
-struct InputBuffer([u8; 0x300]);
+struct InputBuffer([u8; 0x400]);
 #[repr(C, align(16))]
 struct AvatarBuffer([u8; 0x200]);
 // The app and window while our modal renders, for content that reads Phoenix state.
@@ -2047,7 +2047,7 @@ impl Gpui {
                 if state.is_null() {
                     return None;
                 }
-                let mut moved = InputBuffer([0; 0x300]);
+                let mut moved = InputBuffer([0; 0x400]);
                 let set: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(inputs.field_value);
                 set(moved.0.as_mut_ptr(), state, value.as_ptr(), value.len());
                 std::ptr::copy_nonoverlapping(moved.0.as_ptr(), state, inputs.field_size);
@@ -2065,7 +2065,7 @@ impl Gpui {
                     },
                 );
             }
-            let mut input = InputBuffer([0; 0x300]);
+            let mut input = InputBuffer([0; 0x400]);
             let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(inputs.input_new);
             new(input.0.as_mut_ptr(), &fields[id].handle);
             let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(inputs.input_child);

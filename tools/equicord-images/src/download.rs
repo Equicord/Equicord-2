@@ -9,6 +9,7 @@ use sha2::Digest;
 use crate::manifest::{Package, Sha256};
 
 const MAX_MANIFEST_ANSWER: u64 = 1 << 20;
+const BODY_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
 #[derive(Debug)]
 pub enum FetchError {
@@ -37,6 +38,7 @@ impl Client {
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
             .timeout_per_read(Some(Duration::from_secs(60)))
+            .timeout_recv_body(Some(BODY_TIMEOUT))
             .build();
         Client(config.into())
     }
@@ -174,6 +176,16 @@ mod tests {
 
     fn hash(text: &str) -> Sha256 {
         Sha256::parse_hex(text).unwrap()
+    }
+
+    #[test]
+    fn a_whole_download_has_a_time_limit() {
+        let timeouts = Client::new().0.config().timeouts();
+        assert_eq!(timeouts.recv_body, Some(Duration::from_secs(14400)));
+        assert_eq!(
+            Client::new().0.config().timeout_per_read(),
+            Some(Duration::from_secs(60))
+        );
     }
 
     #[test]

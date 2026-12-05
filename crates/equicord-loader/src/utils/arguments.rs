@@ -43,16 +43,29 @@ pub enum Checked {
 
 pub fn read(code: &[u8], start: usize) -> Result<usize, Refusal> {
     let (mut frame, mut base, mut prologue, mut highest) = (0i64, None, true, REGISTERS);
+    let mut pushed_immediate = None;
     for ins in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
         let at = ins.ip() as usize;
         if ins.is_invalid() {
             return Err(Refusal::UnknownFrame(at));
         }
-        let immediate = matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64);
+        if let Some(push) = pushed_immediate.take() {
+            if ins.mnemonic() == Mnemonic::Pop
+                && ins.op0_kind() == OpKind::Register
+                && ins.op0_register() != Register::RSP
+            {
+                continue;
+            }
+            return Err(Refusal::UnknownFrame(push));
+        }
+        let immediate = |operand: OpKind| matches!(operand, OpKind::Immediate8to64 | OpKind::Immediate32to64);
         let target = (ins.op0_kind() == OpKind::Register).then(|| ins.op0_register());
         match (ins.mnemonic(), target) {
             (Mnemonic::Push, Some(_)) if prologue => frame += 8,
-            (Mnemonic::Sub, Some(Register::RSP)) if prologue && immediate => frame += ins.immediate(1) as i64,
+            (Mnemonic::Push, None) if !prologue && immediate(ins.op0_kind()) => pushed_immediate = Some(at),
+            (Mnemonic::Sub, Some(Register::RSP)) if prologue && immediate(ins.op1_kind()) => {
+                frame += ins.immediate(1) as i64
+            }
             (Mnemonic::Lea, Some(Register::RBP))
                 if prologue && ins.memory_base() == Register::RSP && ins.memory_index() == Register::None =>
             {
@@ -147,6 +160,14 @@ mod tests {
     fn refuses_an_entry_reading_seven_arguments() {
         let code = entry_reading(&[0x0F, 0x10, 0x45, 0x40, 0x48, 0x8B, 0x54, 0x24, 0x70]);
         assert_eq!(check(&code, 0x1000, 6), Err(Refusal::More(7)));
+    }
+
+    #[test]
+    fn a_pushed_immediate_popped_into_a_register_is_a_move() {
+        let code = entry_reading(&[0x6A, 0x0B, 0x41, 0x58, 0x48, 0x8B, 0x4D, 0x40]);
+        assert_eq!(read(&code, 0x1000), Ok(5));
+        let kept = entry_reading(&[0x6A, 0x0B, 0x90, 0x48, 0x8B, 0x4D, 0x40]);
+        assert_eq!(read(&kept, 0x1000), Err(Refusal::UnknownFrame(0x1000 + PROLOGUE.len())));
     }
 
     #[test]

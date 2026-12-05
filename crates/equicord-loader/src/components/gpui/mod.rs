@@ -414,9 +414,13 @@ fn prepare_overlay(image: &Image, style_mut: usize) -> Result<(usize, usize), St
 
 fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usize; 2], usize), String> {
     let (args, _) = locate::abi(image);
-    let functions = |file: &[u8], line: u32, col: u32| -> Vec<usize> {
-        let mut functions: Vec<usize> = image
-            .location(file, line, col)
+    let line = |location: usize| {
+        image
+            .read(location + 16, 4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+    };
+    let functions = |locations: Vec<usize>| -> Vec<usize> {
+        let mut functions: Vec<usize> = locations
             .into_iter()
             .flat_map(|location| image.lea_refs(location))
             .filter_map(|site| image.function_start(site))
@@ -437,11 +441,15 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
             .unwrap_or_default()
     };
     // WindowInvalidator::invalidate_view's borrow, inlined into App::notify.
-    let [notify] = functions(b"src/window.rs", 244, 36)[..] else {
+    let borrow = image
+        .locations_at_column(b"src/window.rs", 36)
+        .into_iter()
+        .min_by_key(|&location| line(location));
+    let [notify] = functions(borrow.into_iter().collect())[..] else {
         return Err("App::notify not unique".to_owned());
     };
     // Window::current_view reads the rendered view stack's len, then its ptr.
-    let mut views: Vec<[usize; 2]> = functions(b"src/window.rs", 6083, 52)
+    let mut views: Vec<[usize; 2]> = functions(image.locations_at_column(b"src/window.rs", 52))
         .into_iter()
         .filter_map(|function| {
             let loads: Vec<usize> = body(function)
@@ -466,7 +474,7 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
         return Err(format!("Window::current_view not unique ({} matches)", views.len()));
     };
     // Interactivity::paint drains mouse_down_listeners first: lea of the Vec, then its len.
-    let [paint] = functions(b"elements/div.rs", 3324, 35)[..] else {
+    let [paint] = functions(image.locations_at_column(b"elements/div.rs", 35))[..] else {
         return Err("Interactivity::paint not unique".to_owned());
     };
     let mouse_down = body(paint)
@@ -1404,7 +1412,7 @@ mod tests {
     #[test]
     fn locates_dismiss() {
         for (variable, expected) in [
-            ("EQUICORD_TEST_PE", (0x3cc4e0, [0x29d8, 0x29e0])),
+            ("EQUICORD_TEST_PE", (0x9e56430, [0x2c68, 0x2c70])),
             ("EQUICORD_TEST_ELF", (0xb1afaa0, [0x29d8, 0x29e0])),
         ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {

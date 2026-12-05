@@ -1042,79 +1042,20 @@ mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Offset, Pins, Size};
 
-    struct Shapes {
-        layout: [usize; 23],
-        style_boxes: [usize; 2],
-        page_at: usize,
-        icons: [u16; 3],
-    }
+    const SIDEBAR_ICONS: [&str; 3] = ["icons/Settings.svg", "icons/Clock.svg", "icons/QrCode.svg"];
 
-    const WINDOWS_SHAPES: Shapes = Shapes {
-        layout: [
-            0x1e8, 0x208, 0x198, 0x1b8, 0x279, 0x27c, 0x130, 0x110, 0x250, 0x150, 0x275, 0x1c8, 0x88, 0x38, 0x30, 0x58,
-            0x1f8, 0x270, 0x100, 0x276, 0x238, 0xf0, 0xf8,
-        ],
-        style_boxes: [0x410, 0x410],
-        page_at: 0x5bc,
-        icons: [547, 136, 510],
-    };
-
-    const LINUX_SHAPES: Shapes = Shapes {
-        layout: [
-            0x1e8, 0x208, 0x198, 0x1b8, 0x279, 0x27c, 0x130, 0x110, 0x250, 0x150, 0x275, 0x1c8, 0x88, 0x38, 0x30, 0x58,
-            0x1f8, 0x270, 0x100, 0x276, 0x238, 0xf0, 0xf8,
-        ],
-        style_boxes: [0x410, 0x410],
-        page_at: 0x5bc,
-        icons: [547, 136, 510],
-    };
-
-    fn located(variable: &str, shapes: Shapes) -> Option<(Vec<u64>, Image, Builders)> {
+    fn located(variable: &str) -> Option<(Vec<u64>, Image, Builders)> {
         let (memory, image) = load(variable)?;
         let developer_mode = anchor(&image, b"set-devmode").unwrap();
         let basics = basics(&image, developer_mode).unwrap();
         let builders = builders(&image, developer_mode, &basics, 0x258, 0x400, 0x600).unwrap();
-        let l = &builders.layout;
-        let layout = [
-            l.size,
-            l.max_size,
-            l.padding,
-            l.gap,
-            l.align_items,
-            l.justify_content,
-            l.corner_radii,
-            l.border_widths,
-            l.border_color,
-            l.background,
-            l.position,
-            l.inset,
-            l.text_color,
-            l.font_size,
-            l.font_weight,
-            l.line_height,
-            l.min_size,
-            l.overflow,
-            l.opacity,
-            l.flex_wrap,
-            l.flex_basis,
-            l.flex_grow,
-            l.flex_shrink,
-        ];
-        let sidebar = sidebar(
-            &image,
-            developer_mode,
-            &["icons/Settings.svg", "icons/Clock.svg", "icons/QrCode.svg"],
-        )
-        .unwrap();
-        let icons: [u16; 3] = sidebar.icons[..].try_into().unwrap();
-        assert_eq!(layout, shapes.layout, "{variable}");
-        assert_eq!(
-            [builders.svg.style_box, builders.raster.style_box],
-            shapes.style_boxes,
-            "{variable}"
-        );
-        assert_eq!(sidebar.page_at, shapes.page_at, "{variable}");
-        assert_eq!(icons, shapes.icons, "{variable}");
+        let sidebar = sidebar(&image, developer_mode, &SIDEBAR_ICONS).unwrap();
+        let names = icon_names(&image, SIDEBAR_ICONS[0]).unwrap();
+        let named: Vec<u16> = SIDEBAR_ICONS
+            .iter()
+            .map(|path| names.iter().find(|(name, _)| name == path).unwrap().1)
+            .collect();
+        assert_eq!(sidebar.icons, named, "{variable}");
 
         let mut pins = Pins::open(&image, "gpui.builders");
         for (name, at) in [
@@ -1149,6 +1090,36 @@ mod tests {
         ] {
             pins.pin(name, Offset(offset));
         }
+        let l = &builders.layout;
+        for (name, offset) in [
+            ("layout.size_offset", l.size),
+            ("layout.max_size_offset", l.max_size),
+            ("layout.padding_offset", l.padding),
+            ("layout.gap_offset", l.gap),
+            ("layout.align_items_offset", l.align_items),
+            ("layout.justify_content_offset", l.justify_content),
+            ("layout.corner_radii_offset", l.corner_radii),
+            ("layout.border_widths_offset", l.border_widths),
+            ("layout.border_color_offset", l.border_color),
+            ("layout.background_offset", l.background),
+            ("layout.position_offset", l.position),
+            ("layout.inset_offset", l.inset),
+            ("layout.text_color_offset", l.text_color),
+            ("layout.font_size_offset", l.font_size),
+            ("layout.font_weight_offset", l.font_weight),
+            ("layout.line_height_offset", l.line_height),
+            ("layout.min_size_offset", l.min_size),
+            ("layout.overflow_offset", l.overflow),
+            ("layout.opacity_offset", l.opacity),
+            ("layout.flex_wrap_offset", l.flex_wrap),
+            ("layout.flex_basis_offset", l.flex_basis),
+            ("layout.flex_grow_offset", l.flex_grow),
+            ("layout.flex_shrink_offset", l.flex_shrink),
+            ("svg.style_box_offset", builders.svg.style_box),
+            ("raster.style_box_offset", builders.raster.style_box),
+        ] {
+            pins.pin(name, Offset(offset));
+        }
         pins.pin("widgets.switch_size", Size(builders.switch_size));
         pins.pin("widgets.button_size", Size(builders.button_size));
         drop(pins);
@@ -1168,6 +1139,7 @@ mod tests {
         ] {
             pins.address(name, at);
         }
+        pins.pin("page_offset", Offset(s.page_at));
         pins.addresses("table_starts", s.table_starts.iter().copied());
         pins.addresses("table_ends", s.table_ends.iter().copied());
         pins.addresses("bounds", s.bounds.iter().copied());
@@ -1178,7 +1150,7 @@ mod tests {
 
     #[test]
     fn locates_windows_builders() {
-        let Some((_memory, _image, builders)) = located("EQUICORD_TEST_PE", WINDOWS_SHAPES) else {
+        let Some((_memory, _image, builders)) = located("EQUICORD_TEST_PE") else {
             return;
         };
         assert_eq!(builders.raster.fourth, RasterArg::App);
@@ -1186,6 +1158,6 @@ mod tests {
 
     #[test]
     fn locates_linux_builders() {
-        located("EQUICORD_TEST_ELF", LINUX_SHAPES);
+        located("EQUICORD_TEST_ELF");
     }
 }

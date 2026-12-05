@@ -1481,7 +1481,7 @@ mod tests {
     use std::ffi::c_void;
 
     use crate::utils::image::Image;
-    use crate::utils::pins::{Offset, Pins, Size};
+    use crate::utils::pins::{Count, Offset, Pins, Size};
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1544,16 +1544,15 @@ mod tests {
         pins.address("static_bytes", native.static_bytes.address());
         let shape = &native.options;
         pins.pin("options.size", Size(shape.size));
-        pins.pin("options.parts_content_type_offset", shape.parts_content_type.map(Offset));
+        pins.pin(
+            "options.parts_content_type_offset",
+            shape.parts_content_type.map(Offset),
+        );
         pins.pin("options.content_type_offset", shape.content_type.map(Offset));
         pins.pin("options.flags_offset", shape.flags.map(Offset));
-        assert_eq!(
-            super::native::token_field(&image),
-            Ok(super::native::TokenField {
-                client: 0x6e8,
-                no_token: 0xf0
-            })
-        );
+        let token = super::native::token_field(&image).unwrap();
+        pins.pin("token.client_offset", Offset(token.client));
+        pins.pin("token.no_token_offset", Offset(token.no_token));
         assert_eq!(native.spawn_args, super::native::SpawnArgs::ZeroThenLocation);
     }
 
@@ -1720,7 +1719,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(written.len(), 178);
+        pins.pin("store.written_bytes", Count(written.len()));
         assert_eq!(written.get(&0x28d), Some(&2));
         let defaults = super::native::defaults(&super::native::OPTIONS_290);
         let defaults: Vec<u8> = defaults.iter().flat_map(|word| word.to_le_bytes()).collect();

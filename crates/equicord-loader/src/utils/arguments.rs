@@ -270,6 +270,11 @@ fn branch_target(ins: &Instruction) -> Option<u64> {
 fn effect(ins: &Instruction) -> Effect {
     let into = |register| is_register(ins, 0, register);
     match ins.mnemonic() {
+        Mnemonic::Push | Mnemonic::Pop | Mnemonic::Pushf | Mnemonic::Popf
+            if ins.stack_pointer_increment().abs() != 8 =>
+        {
+            Effect::OtherStackChange
+        }
         Mnemonic::Pushfq | Mnemonic::Enter => Effect::OtherStackChange,
         Mnemonic::Push => match ins.op0_kind() {
             OpKind::Register => Effect::PushRegister,
@@ -1082,6 +1087,31 @@ mod tests {
     fn a_pop_into_the_flags_lowers_the_frame() {
         let code = [0x48, 0x89, 0xF8, 0x50, 0x9D, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3];
         assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(7));
+    }
+
+    #[test]
+    fn refuses_a_stack_step_of_other_than_eight_bytes() {
+        for step in [
+            &[0x66, 0x8F, 0x44, 0x24, 0x08][..],
+            &[0x66, 0x58],
+            &[0x66, 0x9D],
+            &[0x66, 0x9C],
+            &[0x66, 0x50],
+            &[0x66, 0x6A, 0x01],
+            &[0x66, 0xFF, 0x74, 0x24, 0x08],
+        ] {
+            let code = [
+                &[0x48, 0x89, 0xF8, 0x50][..],
+                step,
+                &[0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3],
+            ]
+            .concat();
+            assert_eq!(
+                read(&code, 0x1000, Abi::SysV, no_probe),
+                Err(Refusal::UnknownStackChange(0x1004)),
+                "{step:02X?}"
+            );
+        }
     }
 
     #[test]

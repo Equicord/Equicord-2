@@ -67,6 +67,7 @@ pub enum Refusal {
     PushInPrologue(usize),
     FrameDiffersAtBranch(usize),
     MixedFramePointer(usize),
+    IndirectJumpFramePointer(usize),
     UnsettledFramePointer(usize),
     UnfollowedFramePointerWrite(usize),
     FrameUnderflow(usize),
@@ -108,6 +109,9 @@ impl Refusal {
             }
             Refusal::MixedFramePointer(at) => {
                 format!("{what} reads through rbp at {at:#x}, where its paths disagree on what rbp points at.")
+            }
+            Refusal::IndirectJumpFramePointer(at) => {
+                format!("{what} reads through rbp at {at:#x}, where an indirect jump may land with another rbp.")
             }
             Refusal::UnsettledFramePointer(at) => {
                 format!("{what} branches back to {at:#x} with an rbp the argument check could not settle.")
@@ -372,6 +376,7 @@ enum Phase {
 enum Stop {
     Refused(Refusal),
     Mixed(u64),
+    Indirect(FramePointer),
 }
 
 impl From<Refusal> for Stop {
@@ -386,6 +391,7 @@ struct Reader<'a> {
     targets: &'a HashSet<u64>,
     starts: &'a HashSet<u64>,
     mixed: &'a HashSet<u64>,
+    indirect: Option<FramePointer>,
     probe: &'a dyn Fn(usize) -> bool,
     info: InstructionInfoFactory,
     phase: Phase,
@@ -404,6 +410,19 @@ impl Reader<'_> {
         };
         self.phase = Phase::Body { entry };
         entry
+    }
+
+    fn landing(&self, base: FramePointer) -> FramePointer {
+        self.indirect.map_or(base, |indirect| indirect.merge(base))
+    }
+
+    fn jump_indirect(&self) -> Result<(), Stop> {
+        let landing = self.landing(self.frame.base);
+        if self.indirect == Some(landing) {
+            Ok(())
+        } else {
+            Err(Stop::Indirect(landing))
+        }
     }
 
     fn branch(&self, entry: Frame, at: usize) -> Result<(), Refusal> {
@@ -453,7 +472,7 @@ impl Reader<'_> {
             let base = match (falling, self.arriving.get(&ip).copied()) {
                 (Some(falling), Some(recorded)) => falling.merge(recorded),
                 (Some(base), None) | (None, Some(base)) => base,
-                (None, None) => entry.base,
+                (None, None) => self.indirect.unwrap_or(entry.base),
             };
             let base = if self.mixed.contains(&ip) {
                 FramePointer::Mixed
@@ -463,7 +482,7 @@ impl Reader<'_> {
             self.arriving.insert(ip, base);
             base
         } else if !self.reachable {
-            entry.base
+            self.indirect.unwrap_or(entry.base)
         } else {
             return Ok(());
         };
@@ -517,8 +536,9 @@ impl Reader<'_> {
             Effect::OtherStackChange => return Err(Refusal::UnknownStackChange(at).into()),
             Effect::Jump(target) => {
                 self.branch(entry, at)?;
-                if let Some(target) = target {
-                    self.reach(target, at)?;
+                match target {
+                    Some(target) => self.reach(target, at)?,
+                    None => self.jump_indirect()?,
                 }
                 self.reachable = false;
             }
@@ -541,10 +561,13 @@ impl Reader<'_> {
                 return Err(Refusal::StackReadAfterRestore(at))
             }
             Register::RSP => self.frame.depth,
-            Register::RBP => match base_before {
-                FramePointer::At(base) => base,
-                FramePointer::Absent => return Ok(()),
-                FramePointer::Mixed => return Err(Refusal::MixedFramePointer(at)),
+            Register::RBP => match (base_before, self.landing(base_before)) {
+                (_, FramePointer::At(base)) => base,
+                (_, FramePointer::Absent) => return Ok(()),
+                (FramePointer::Mixed, FramePointer::Mixed) => return Err(Refusal::MixedFramePointer(at)),
+                (FramePointer::Absent | FramePointer::At(_), FramePointer::Mixed) => {
+                    return Err(Refusal::IndirectJumpFramePointer(at))
+                }
             },
             _ => return Ok(()),
         };
@@ -587,7 +610,7 @@ impl Reader<'_> {
         match rbp_write(&mut self.info, ins) {
             RbpWrite::Untouched => {}
             RbpWrite::Replaced => self.frame.base = FramePointer::Absent,
-            RbpWrite::Unfollowed if base_before == FramePointer::Absent => {}
+            RbpWrite::Unfollowed if self.landing(base_before) == FramePointer::Absent => {}
             RbpWrite::Unfollowed => return Err(Refusal::UnfollowedFramePointerWrite(at).into()),
         }
         let after = match self.phase {
@@ -614,6 +637,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
         .collect();
     let starts = instructions.iter().map(Instruction::ip).collect();
     let mut mixed = HashSet::new();
+    let mut indirect = None;
     loop {
         let mut reader = Reader {
             abi,
@@ -621,6 +645,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
             targets: &targets,
             starts: &starts,
             mixed: &mixed,
+            indirect,
             probe: &probe,
             info: InstructionInfoFactory::new(),
             phase: Phase::Prologue,
@@ -650,6 +675,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
                     return Err(Refusal::UnsettledFramePointer(target as usize));
                 }
             }
+            Stop::Indirect(landing) => indirect = Some(landing),
         }
     }
 }
@@ -971,6 +997,32 @@ mod tests {
         );
         let unread = [0x55, 0x31, 0xC0, 0x85, 0xFF, 0x74, 0x03, 0x48, 0x89, 0xE5, 0x5D, 0xC3];
         assert_eq!(read(&unread, 0x1000, Abi::SysV, no_probe), Ok(6));
+    }
+
+    #[test]
+    fn code_after_an_indirect_jump_takes_the_frame_pointer_at_the_jump() {
+        let code = [
+            0x55, 0x31, 0xC0, 0x48, 0x89, 0xE5, 0xFF, 0xE0, 0x48, 0x8B, 0x45, 0x10, 0x5D, 0xC3,
+        ];
+        assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(7));
+    }
+
+    #[test]
+    fn refuses_a_read_through_rbp_where_an_indirect_jump_may_land_with_another_rbp() {
+        let popped = [
+            0x55, 0x31, 0xC0, 0x48, 0x89, 0xE5, 0xFF, 0xE0, 0x5D, 0x48, 0x8B, 0x45, 0x10, 0xC3,
+        ];
+        assert_eq!(
+            read(&popped, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::IndirectJumpFramePointer(0x1009))
+        );
+        let earlier = [
+            0x55, 0x31, 0xC0, 0x48, 0x8B, 0x45, 0x10, 0x48, 0x89, 0xE5, 0xFF, 0xE0, 0x5D, 0xC3,
+        ];
+        assert_eq!(
+            read(&earlier, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::IndirectJumpFramePointer(0x1003))
+        );
     }
 
     #[test]

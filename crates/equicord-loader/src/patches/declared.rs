@@ -277,7 +277,7 @@ pub fn toggle(plugin: &str, enabled: bool) {
 mod tests {
     use serde_json::json;
 
-    use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 
     use super::{anchored, functions, hex, locate, owner, Patched, Site};
     use crate::utils::image::Image;
@@ -392,6 +392,29 @@ mod tests {
         }
         if instructions[1..].iter().any(Instruction::is_jcc_short_or_near) {
             return Err("another conditional branch sits between the site and the load".to_owned());
+        }
+        let (_, end) = image
+            .function_bounds(site.addr)
+            .ok_or("the site is outside every function")?;
+        let body = image.read(start, end - start).ok_or("the function is unreadable")?;
+        let whole: Vec<Instruction> = Decoder::with_ip(64, body, start as u64, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        let load_end = whole
+            .iter()
+            .find(|ins| ins.ip() as usize == load)
+            .map(|ins| ins.next_ip() as usize)
+            .ok_or("the load does not decode from the function start")?;
+        if let Some(other) = whole.iter().find(|ins| {
+            ins.ip() as usize != site.addr
+                && ins.op0_kind() == OpKind::NearBranch64
+                && ins.mnemonic() != Mnemonic::Call
+                && (site.addr + 1..=load_end).contains(&(ins.near_branch_target() as usize))
+        }) {
+            return Err(format!(
+                "the branch at {:#x} also lands between the site and the load",
+                other.ip()
+            ));
         }
         let target = branch.near_branch_target() as usize;
         let after = site.addr + branch.len();

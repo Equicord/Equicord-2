@@ -213,7 +213,12 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
             (Mnemonic::Push, _) if prologue => return Err(Refusal::UnknownFrame(at)),
             (Mnemonic::Push, None) if immediate(ins.op0_kind()) => pushed_immediate = Some(at),
             (Mnemonic::Push, _) => pushed = 8,
-            (Mnemonic::Pop, Some(register)) if register != Register::RSP && !prologue => frame -= 8,
+            (Mnemonic::Pop, Some(register)) if register != Register::RSP => {
+                if prologue {
+                    (prologue, body, body_base) = (false, frame, base_before);
+                }
+                frame -= 8
+            }
             (Mnemonic::Sub, Some(Register::RSP)) if immediate(ins.op1_kind()) => pushed = ins.immediate(1) as i64,
             (Mnemonic::Add, Some(Register::RSP)) if !prologue && immediate(ins.op1_kind()) => {
                 frame -= ins.immediate(1) as i64
@@ -526,6 +531,17 @@ mod tests {
             0x55, 0x48, 0x89, 0xE5, 0x48, 0x89, 0xFD, 0x48, 0x8B, 0x45, 0x10, 0x5D, 0xC3,
         ];
         assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(6));
+    }
+
+    #[test]
+    fn a_pop_right_after_the_prologue_lowers_the_frame() {
+        let popped = [0x53, 0x5B, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3];
+        assert_eq!(read(&popped, 0x1000, Abi::SysV, no_probe), Ok(7));
+        let probed = [
+            0x50, 0xB8, 0x00, 0x10, 0x00, 0x00, 0xE8, 0xF5, 0x0F, 0x00, 0x00, 0x48, 0x29, 0xC4, 0x58, 0x48, 0x8B, 0x84,
+            0x24, 0x28, 0x10, 0x00, 0x00, 0xC3,
+        ];
+        assert_eq!(read(&probed, 0x1000, Abi::Win64, |at| at == 0x2000), Ok(5));
     }
 
     #[test]

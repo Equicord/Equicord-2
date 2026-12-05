@@ -140,6 +140,34 @@ mod tests {
     }
 
     #[test]
+    fn each_platform_has_its_own_test_variable() {
+        assert_eq!(Os::Windows.test_variable(), "EQUICORD_TEST_PE");
+        assert_eq!(Os::Linux.test_variable(), "EQUICORD_TEST_ELF");
+        assert_eq!(Os::Macos.test_variable(), "EQUICORD_TEST_MACHO");
+    }
+
+    #[test]
+    fn the_defaults_are_windows_x64_linux_x64_and_macos_arm64() {
+        let labels: Vec<String> = DEFAULT_TARGETS.iter().map(Target::to_string).collect();
+        assert_eq!(labels, ["win-x64", "linux-x64", "osx-arm64"]);
+        let variables: Vec<&str> = DEFAULT_TARGETS.iter().map(|target| target.os.test_variable()).collect();
+        assert_eq!(
+            variables,
+            ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"]
+        );
+    }
+
+    #[test]
+    fn every_pair_parses_back_from_its_label() {
+        for os in [Os::Windows, Os::Linux, Os::Macos] {
+            for arch in [Arch::X64, Arch::Arm64] {
+                let target = Target { os, arch };
+                assert_eq!(Target::parse(&target.to_string()), Ok(target));
+            }
+        }
+    }
+
+    #[test]
     fn labels_round_trip() {
         assert_eq!(
             Target {

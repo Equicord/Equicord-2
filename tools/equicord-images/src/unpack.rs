@@ -8,12 +8,14 @@ use sha2::Digest;
 
 use crate::manifest::{parse_delta, printable, DeltaManifest, ManifestError, Sha256};
 
-pub const MAX_UNPACKED: u64 = 3 << 30;
 pub const MANIFEST_NAME: &str = "delta_manifest.json";
 pub const FILES_DIR: &str = "files";
 pub const MARKER: &str = "package.sha256";
-const MAX_ENTRIES: usize = 100_000;
-const MAX_MANIFEST: u64 = 16 << 20;
+const LIMITS: Limits = Limits {
+    unpacked: 3 << 30,
+    entries: 100_000,
+    manifest: 16 << 20,
+};
 const MAX_NAME_BYTES: usize = 1024;
 const MAX_COMPONENTS: usize = 64;
 const RESERVED_NAMES: [&str; 22] = [
@@ -52,9 +54,9 @@ pub enum UnpackError {
         path: String,
         refusal: Refusal,
     },
-    TooLarge,
-    TooManyEntries,
-    ManifestTooLarge,
+    TooLarge(u64),
+    TooManyEntries(usize),
+    ManifestTooLarge(u64),
     MissingManifest,
     Manifest(ManifestError),
     MissingFile(String),
@@ -64,6 +66,13 @@ pub enum UnpackError {
         expected: Sha256,
         actual: Sha256,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Limits {
+    unpacked: u64,
+    entries: usize,
+    manifest: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,7 +139,7 @@ fn kind(entry_type: tar::EntryType) -> Result<Kind, Refusal> {
 
 pub fn install(tar: impl Read, staging: &Path, tree: &Path, package: Sha256) -> Result<DeltaManifest, UnpackError> {
     remove_dir_if_present(staging)?;
-    let result = unpack(tar, staging, MAX_UNPACKED).and_then(|manifest| {
+    let result = unpack(tar, staging, LIMITS).and_then(|manifest| {
         let marker = staging.join(MARKER);
         fs::write(&marker, package.to_string()).map_err(|err| UnpackError::Io { what: marker, err })?;
         fs::rename(staging, tree).map_err(|err| UnpackError::Io {
@@ -155,31 +164,31 @@ fn remove_dir_if_present(dir: &Path) -> Result<(), UnpackError> {
     }
 }
 
-fn unpack(tar: impl Read, dest: &Path, limit: u64) -> Result<DeltaManifest, UnpackError> {
+fn unpack(tar: impl Read, dest: &Path, limits: Limits) -> Result<DeltaManifest, UnpackError> {
     fs::create_dir(dest).map_err(|err| UnpackError::Io {
         what: dest.to_path_buf(),
         err,
     })?;
     let mut limited = Limited {
         inner: tar,
-        left: limit,
+        left: limits.unpacked,
         exceeded: false,
     };
-    let result = unpack_entries(&mut limited, dest);
+    let result = unpack_entries(&mut limited, dest, limits);
     if limited.exceeded {
-        return Err(UnpackError::TooLarge);
+        return Err(UnpackError::TooLarge(limits.unpacked));
     }
     result
 }
 
-fn unpack_entries(reader: impl Read, dest: &Path) -> Result<DeltaManifest, UnpackError> {
+fn unpack_entries(reader: impl Read, dest: &Path, limits: Limits) -> Result<DeltaManifest, UnpackError> {
     let mut archive = tar::Archive::new(reader);
     let mut seen = HashSet::new();
     let mut written = BTreeMap::new();
     let mut manifest = None;
     for (index, entry) in archive.entries().map_err(UnpackError::Archive)?.enumerate() {
-        if index >= MAX_ENTRIES {
-            return Err(UnpackError::TooManyEntries);
+        if index >= limits.entries {
+            return Err(UnpackError::TooManyEntries(limits.entries));
         }
         let mut entry = entry.map_err(UnpackError::Archive)?;
         let raw = entry.path_bytes().into_owned();
@@ -202,7 +211,7 @@ fn unpack_entries(reader: impl Read, dest: &Path) -> Result<DeltaManifest, Unpac
         }
         match (kind, components.as_slice()) {
             (Kind::File, [only]) if *only == MANIFEST_NAME => {
-                let bytes = read_manifest(&mut entry)?;
+                let bytes = read_manifest(&mut entry, limits.manifest)?;
                 write_new(&target, &mut bytes.as_slice())?;
                 manifest = Some(bytes);
             }
@@ -229,14 +238,14 @@ fn unpack_entries(reader: impl Read, dest: &Path) -> Result<DeltaManifest, Unpac
     Ok(manifest)
 }
 
-fn read_manifest(entry: &mut impl Read) -> Result<Vec<u8>, UnpackError> {
+fn read_manifest(entry: &mut impl Read, cap: u64) -> Result<Vec<u8>, UnpackError> {
     let mut bytes = Vec::new();
     entry
-        .take(MAX_MANIFEST + 1)
+        .take(cap + 1)
         .read_to_end(&mut bytes)
         .map_err(UnpackError::Archive)?;
-    if bytes.len() as u64 > MAX_MANIFEST {
-        return Err(UnpackError::ManifestTooLarge);
+    if bytes.len() as u64 > cap {
+        return Err(UnpackError::ManifestTooLarge(cap));
     }
     Ok(bytes)
 }
@@ -345,9 +354,9 @@ impl fmt::Display for UnpackError {
                 printable(&err.to_string())
             ),
             UnpackError::Refused { path, refusal } => write!(f, "refused {path:?}: {refusal}"),
-            UnpackError::TooLarge => write!(f, "the unpacked package is over the {MAX_UNPACKED} byte cap"),
-            UnpackError::TooManyEntries => write!(f, "the package has more than {MAX_ENTRIES} entries"),
-            UnpackError::ManifestTooLarge => write!(f, "{MANIFEST_NAME} is over {MAX_MANIFEST} bytes"),
+            UnpackError::TooLarge(cap) => write!(f, "the unpacked package is over the {cap} byte cap"),
+            UnpackError::TooManyEntries(cap) => write!(f, "the package has more than {cap} entries"),
+            UnpackError::ManifestTooLarge(cap) => write!(f, "{MANIFEST_NAME} is over {cap} bytes"),
             UnpackError::MissingManifest => write!(f, "the package has no {MANIFEST_NAME}"),
             UnpackError::Manifest(err) => write!(f, "{err}"),
             UnpackError::MissingFile(path) => write!(f, "{MANIFEST_NAME} lists {path:?} but the package lacks it"),
@@ -410,7 +419,7 @@ mod tests {
 
     fn refusal_of(tar: Vec<u8>, name: &str) -> Refusal {
         let dir = scratch(name);
-        let result = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED);
+        let result = unpack(tar.as_slice(), &dir.join("tree"), LIMITS);
         fs::remove_dir_all(&dir).unwrap();
         match result {
             Err(UnpackError::Refused { refusal, .. }) => refusal,
@@ -470,7 +479,7 @@ mod tests {
             (b"files/bin/DiscordDevelopment", b'0', b""),
             (b"files/empty file", b'0', b""),
         ]);
-        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        let err = unpack(tar.as_slice(), &dir.join("tree"), LIMITS).unwrap_err();
         let UnpackError::FileHash { path, expected, actual } = err else {
             panic!("got {err:?}")
         };
@@ -488,7 +497,7 @@ mod tests {
             (b"delta_manifest.json", b'0', &manifest_bytes),
             (b"files/empty file", b'0', b""),
         ]);
-        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        let err = unpack(tar.as_slice(), &dir.join("tree"), LIMITS).unwrap_err();
         assert!(
             matches!(&err, UnpackError::MissingFile(path) if path == "bin/DiscordDevelopment"),
             "{err:?}"
@@ -505,7 +514,7 @@ mod tests {
             (b"files/empty file", b'0', b""),
             (b"files/extra", b'0', b"abc"),
         ]);
-        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        let err = unpack(tar.as_slice(), &dir.join("tree"), LIMITS).unwrap_err();
         assert!(
             matches!(&err, UnpackError::UnlistedFile(path) if path == "extra"),
             "{err:?}"
@@ -517,7 +526,7 @@ mod tests {
     fn a_package_without_a_manifest_is_refused() {
         let dir = scratch("nomanifest");
         let tar = package(&[(b"files/empty file", b'0', b"")]);
-        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        let err = unpack(tar.as_slice(), &dir.join("tree"), LIMITS).unwrap_err();
         assert!(matches!(err, UnpackError::MissingManifest), "{err:?}");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -530,8 +539,64 @@ mod tests {
             (b"delta_manifest.json", b'0', &manifest_bytes),
             (b"files/big", b'0', &[7u8; 4096]),
         ]);
-        let err = unpack(tar.as_slice(), &dir.join("tree"), 2048).unwrap_err();
-        assert!(matches!(err, UnpackError::TooLarge), "{err:?}");
+        let limits = Limits {
+            unpacked: 2048,
+            ..LIMITS
+        };
+        let err = unpack(tar.as_slice(), &dir.join("tree"), limits).unwrap_err();
+        assert!(matches!(err, UnpackError::TooLarge(2048)), "{err:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_package_exactly_at_the_cap_unpacks() {
+        let manifest_bytes = good_manifest();
+        let tar = package(&[
+            (b"delta_manifest.json", b'0', &manifest_bytes),
+            (b"files/bin/DiscordDevelopment", b'0', b"abc"),
+            (b"files/empty file", b'0', b""),
+        ]);
+        let up_to_first_end_block = tar.len() as u64 - 512;
+        let at = Limits {
+            unpacked: up_to_first_end_block,
+            ..LIMITS
+        };
+        let dir = scratch("at-cap");
+        assert!(unpack(tar.as_slice(), &dir.join("tree"), at).is_ok());
+        let under = Limits {
+            unpacked: up_to_first_end_block - 1,
+            ..LIMITS
+        };
+        let err = unpack(tar.as_slice(), &dir.join("under"), under).unwrap_err();
+        assert!(matches!(err, UnpackError::TooLarge(_)), "{err:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_package_with_too_many_entries_is_refused() {
+        let dir = scratch("entries");
+        let tar = package(&[
+            (b"files/a", b'0', b""),
+            (b"files/b", b'0', b""),
+            (b"files/c", b'0', b""),
+        ]);
+        let limits = Limits { entries: 2, ..LIMITS };
+        let err = unpack(tar.as_slice(), &dir.join("tree"), limits).unwrap_err();
+        assert!(matches!(err, UnpackError::TooManyEntries(2)), "{err:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_over_its_cap_is_refused() {
+        let dir = scratch("manifest-cap");
+        let manifest_bytes = good_manifest();
+        let tar = package(&[(b"delta_manifest.json", b'0', &manifest_bytes)]);
+        let limits = Limits {
+            manifest: manifest_bytes.len() as u64 - 1,
+            ..LIMITS
+        };
+        let err = unpack(tar.as_slice(), &dir.join("tree"), limits).unwrap_err();
+        assert!(matches!(err, UnpackError::ManifestTooLarge(_)), "{err:?}");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -539,7 +604,7 @@ mod tests {
     fn a_parent_dir_entry_writes_nothing_outside() {
         let dir = scratch("escape");
         let tar = package(&[(b"files/../../escaped", b'0', b"abc")]);
-        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        let err = unpack(tar.as_slice(), &dir.join("tree"), LIMITS).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -638,7 +703,7 @@ mod tests {
             (b"files/sub/empty", b'0', b""),
             (b"delta_manifest.json", b'0', &manifest_bytes),
         ]);
-        unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap();
+        unpack(tar.as_slice(), &dir.join("tree"), LIMITS).unwrap();
         assert!(dir.join("tree").join("files").join("sub").join("empty").is_file());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -679,7 +744,7 @@ mod tests {
         builder.append_data(&mut header, &name, &[][..]).unwrap();
         builder.finish().unwrap();
         drop(builder);
-        let err = unpack(out.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        let err = unpack(out.as_slice(), &dir.join("tree"), LIMITS).unwrap_err();
         assert!(
             matches!(
                 err,

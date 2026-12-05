@@ -62,7 +62,7 @@ impl Client {
                 announced,
             });
         }
-        let reader = body.into_with_config().limit(package.size).reader();
+        let reader = body.into_with_config().limit(package.size.saturating_add(1)).reader();
         let file = File::create(part).map_err(|err| FetchError::Io {
             what: part.to_path_buf(),
             err,

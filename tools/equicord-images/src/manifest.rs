@@ -42,6 +42,18 @@ impl<'de> Deserialize<'de> for Sha256 {
     }
 }
 
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Version(Vec<u32>);
 
@@ -115,7 +127,8 @@ struct RawFull {
 }
 
 pub fn parse_update(bytes: &[u8]) -> Result<Package, ManifestError> {
-    let raw: RawUpdate = serde_json::from_slice(bytes).map_err(|err| ManifestError::Json(err.to_string()))?;
+    let raw: RawUpdate =
+        serde_json::from_slice(bytes).map_err(|err| ManifestError::Json(printable(&err.to_string())))?;
     let full = raw.full;
     if !full.url.starts_with("https://") {
         return Err(ManifestError::NotHttps);
@@ -176,7 +189,8 @@ fn unique_files<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<S
 }
 
 pub fn parse_delta(bytes: &[u8]) -> Result<DeltaManifest, ManifestError> {
-    let raw: RawDelta = serde_json::from_slice(bytes).map_err(|err| ManifestError::Json(err.to_string()))?;
+    let raw: RawDelta =
+        serde_json::from_slice(bytes).map_err(|err| ManifestError::Json(printable(&err.to_string())))?;
     if raw.manifest_version != 1 {
         return Err(ManifestError::UnsupportedVersion(raw.manifest_version));
     }
@@ -268,6 +282,15 @@ mod tests {
     fn refuses_a_change_kind_a_full_package_does_not_use() {
         let delta = format!(r#"{{"manifest_version":1,"files":{{"a":{{"Patch":{{"Sha256":"{ABC}"}}}}}}}}"#);
         assert!(matches!(parse_delta(delta.as_bytes()), Err(ManifestError::Json(_))));
+    }
+
+    #[test]
+    fn an_error_carries_no_control_characters_from_the_package() {
+        let delta = format!(r#"{{"manifest_version":1,"files":{{"a":{{"X\u001b]0;T\u0007":{{"Sha256":"{ABC}"}}}}}}}}"#);
+        let err = parse_delta(delta.as_bytes()).unwrap_err().to_string();
+        assert!(!err.contains('\u{1b}'), "{err:?}");
+        assert!(!err.contains('\u{7}'), "{err:?}");
+        assert!(err.contains(r"X\u{1b}]0;T\u{7}"), "{err:?}");
     }
 
     #[test]

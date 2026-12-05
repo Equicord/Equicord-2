@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::Digest;
 
-use crate::manifest::{parse_delta, DeltaManifest, ManifestError, Sha256};
+use crate::manifest::{parse_delta, printable, DeltaManifest, ManifestError, Sha256};
 
 pub const MAX_UNPACKED: u64 = 3 << 30;
 pub const MANIFEST_NAME: &str = "delta_manifest.json";
@@ -339,7 +339,11 @@ impl fmt::Display for UnpackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UnpackError::Io { what, err } => write!(f, "{}: {err}", what.display()),
-            UnpackError::Archive(err) => write!(f, "the package does not read as a Brotli tar: {err}"),
+            UnpackError::Archive(err) => write!(
+                f,
+                "the package does not read as a Brotli tar: {}",
+                printable(&err.to_string())
+            ),
             UnpackError::Refused { path, refusal } => write!(f, "refused {path:?}: {refusal}"),
             UnpackError::TooLarge => write!(f, "the unpacked package is over the {MAX_UNPACKED} byte cap"),
             UnpackError::TooManyEntries => write!(f, "the package has more than {MAX_ENTRIES} entries"),

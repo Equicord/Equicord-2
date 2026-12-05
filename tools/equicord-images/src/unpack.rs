@@ -41,6 +41,10 @@ pub enum Refusal {
     UnsupportedKind(u8),
     OutsideLayout,
     Duplicate,
+    RepeatedLongName,
+    LongLink,
+    Pax,
+    Sparse,
 }
 
 #[derive(Debug)]
@@ -58,6 +62,7 @@ pub enum UnpackError {
     TooManyEntries(usize),
     ManifestTooLarge(u64),
     MissingManifest,
+    LongNameWithoutEntry,
     Manifest(ManifestError),
     MissingFile(String),
     UnlistedFile(String),
@@ -133,6 +138,9 @@ fn kind(entry_type: tar::EntryType) -> Result<Kind, Refusal> {
         tar::EntryType::Directory => Ok(Kind::Dir),
         tar::EntryType::Symlink | tar::EntryType::Link => Err(Refusal::Link),
         tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => Err(Refusal::Device),
+        tar::EntryType::GNULongLink => Err(Refusal::LongLink),
+        tar::EntryType::XHeader | tar::EntryType::XGlobalHeader => Err(Refusal::Pax),
+        tar::EntryType::GNUSparse => Err(Refusal::Sparse),
         other => Err(Refusal::UnsupportedKind(other.as_byte())),
     }
 }
@@ -186,12 +194,40 @@ fn unpack_entries(reader: impl Read, dest: &Path, limits: Limits) -> Result<Delt
     let mut seen = HashSet::new();
     let mut written = BTreeMap::new();
     let mut manifest = None;
-    for (index, entry) in archive.entries().map_err(UnpackError::Archive)?.enumerate() {
+    let mut long_name: Option<Vec<u8>> = None;
+    for (index, entry) in archive.entries().map_err(UnpackError::Archive)?.raw(true).enumerate() {
         if index >= limits.entries {
             return Err(UnpackError::TooManyEntries(limits.entries));
         }
         let mut entry = entry.map_err(UnpackError::Archive)?;
-        let raw = entry.path_bytes().into_owned();
+        if entry.header().entry_type().is_gnu_longname() {
+            let header_name = entry.path_bytes().into_owned();
+            let refused = |refusal| UnpackError::Refused {
+                path: String::from_utf8_lossy(&header_name[..header_name.len().min(MAX_NAME_BYTES)]).into_owned(),
+                refusal,
+            };
+            if long_name.is_some() {
+                return Err(refused(Refusal::RepeatedLongName));
+            }
+            let size = entry.header().entry_size().map_err(UnpackError::Archive)?;
+            if size > MAX_NAME_BYTES as u64 + 1 {
+                return Err(refused(Refusal::NameTooLong));
+            }
+            let mut name = Vec::new();
+            (&mut entry)
+                .take(size)
+                .read_to_end(&mut name)
+                .map_err(UnpackError::Archive)?;
+            while name.last() == Some(&0) {
+                name.pop();
+            }
+            long_name = Some(name);
+            continue;
+        }
+        let raw = match long_name.take() {
+            Some(name) => name,
+            None => entry.path_bytes().into_owned(),
+        };
         let refused = |refusal| UnpackError::Refused {
             path: String::from_utf8_lossy(&raw[..raw.len().min(MAX_NAME_BYTES)]).into_owned(),
             refusal,
@@ -232,6 +268,9 @@ fn unpack_entries(reader: impl Read, dest: &Path, limits: Limits) -> Result<Delt
             }
             _ => return Err(refused(Refusal::OutsideLayout)),
         }
+    }
+    if long_name.is_some() {
+        return Err(UnpackError::LongNameWithoutEntry);
     }
     let manifest = parse_delta(&manifest.ok_or(UnpackError::MissingManifest)?).map_err(UnpackError::Manifest)?;
     verify(&manifest, &written)?;
@@ -339,6 +378,10 @@ impl fmt::Display for Refusal {
             Refusal::TrailingDotOrSpace => write!(f, "a name ends in a dot or a space"),
             Refusal::Link => write!(f, "the entry is a link"),
             Refusal::Device => write!(f, "the entry is a device or a fifo"),
+            Refusal::RepeatedLongName => write!(f, "two long names describe one entry"),
+            Refusal::LongLink => write!(f, "the entry is a long link name, and links are refused"),
+            Refusal::Pax => write!(f, "the entry is a PAX header, which no Phoenix package uses"),
+            Refusal::Sparse => write!(f, "the entry is a sparse file"),
             Refusal::UnsupportedKind(byte) => write!(f, "the entry kind {:?} is not a file or a folder", *byte as char),
             Refusal::OutsideLayout => write!(f, "the entry is neither {MANIFEST_NAME} nor under {FILES_DIR}/"),
             Refusal::Duplicate => write!(f, "the path is in the package twice (letter case ignored)"),
@@ -360,6 +403,7 @@ impl fmt::Display for UnpackError {
             UnpackError::TooManyEntries(cap) => write!(f, "the package has more than {cap} entries"),
             UnpackError::ManifestTooLarge(cap) => write!(f, "{MANIFEST_NAME} is over {cap} bytes"),
             UnpackError::MissingManifest => write!(f, "the package has no {MANIFEST_NAME}"),
+            UnpackError::LongNameWithoutEntry => write!(f, "the package ends after a long name with no entry"),
             UnpackError::Manifest(err) => write!(f, "{err}"),
             UnpackError::MissingFile(path) => write!(f, "{MANIFEST_NAME} lists {path:?} but the package lacks it"),
             UnpackError::UnlistedFile(path) => {
@@ -759,6 +803,75 @@ mod tests {
         );
         assert!(!dir.join("tree").join("files").join("a").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_name_header_over_the_cap_is_refused_without_reading_its_body() {
+        let dir = scratch("long-name-cap");
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..13].copy_from_slice(b"././@LongLink");
+        header.set_size(1 << 30);
+        header.set_entry_type(tar::EntryType::GNULongName);
+        header.set_cksum();
+        let tar = header.as_bytes().to_vec();
+        let err = unpack(tar.as_slice(), &dir.join("tree"), LIMITS).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                UnpackError::Refused {
+                    refusal: Refusal::NameTooLong,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_name_under_the_cap_names_the_next_entry() {
+        let dir = scratch("long-name");
+        let long = format!("{}/{}", "Discord Development.app/Contents/Frameworks", "a".repeat(120));
+        let manifest_bytes = manifest(&[(&long, EMPTY)]);
+        let mut name = format!("files/{long}").into_bytes();
+        name.push(0);
+        let tar = package(&[
+            (b"delta_manifest.json", b'0', &manifest_bytes),
+            (b"././@LongLink", b'L', &name),
+            (b"files/truncated", b'0', b""),
+        ]);
+        unpack(tar.as_slice(), &dir.join("tree"), LIMITS).unwrap();
+        let mut written = dir.join("tree").join("files");
+        written.extend(long.split('/'));
+        assert!(written.is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_long_link_header() {
+        let tar = package(&[(b"././@LongLink", b'K', b"target\0"), (b"files/a", b'0', b"")]);
+        assert_eq!(refusal_of(tar, "long-link"), Refusal::LongLink);
+    }
+
+    #[test]
+    fn refuses_a_pax_header() {
+        let tar = package(&[
+            (b"PaxHeaders/a", b'x', b"30 path=files/elsewhere/name\n"),
+            (b"files/a", b'0', b""),
+        ]);
+        assert_eq!(refusal_of(tar, "pax"), Refusal::Pax);
+    }
+
+    #[test]
+    fn refuses_a_global_pax_header() {
+        let tar = package(&[(b"pax_global_header", b'g', b"")]);
+        assert_eq!(refusal_of(tar, "pax-global"), Refusal::Pax);
+    }
+
+    #[test]
+    fn refuses_a_sparse_file() {
+        let tar = package(&[(b"files/sparse", b'S', b"")]);
+        assert_eq!(refusal_of(tar, "sparse"), Refusal::Sparse);
     }
 
     #[test]

@@ -495,9 +495,10 @@ mod tests {
             (b"files/empty file", b'0', b""),
         ]);
         let tree = dir.join("2.0.4242");
-        let package = Sha256::parse_hex(EMPTY).unwrap();
+        let made_up = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let package = Sha256::parse_hex(made_up).unwrap();
         let result = install(tar.as_slice(), &dir.join("staging"), &tree, package).unwrap();
-        assert_eq!(fs::read_to_string(tree.join(MARKER)).unwrap(), EMPTY);
+        assert_eq!(fs::read_to_string(tree.join(MARKER)).unwrap(), made_up);
         assert_eq!(result.files.len(), 2);
         assert_eq!(
             fs::read(tree.join("files").join("bin").join("DiscordDevelopment")).unwrap(),
@@ -630,30 +631,40 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn good_package() -> Vec<u8> {
+        let manifest_bytes = good_manifest();
+        package(&[
+            (b"delta_manifest.json", b'0', &manifest_bytes),
+            (b"files/bin/DiscordDevelopment", b'0', b"abc"),
+            (b"files/empty file", b'0', b""),
+        ])
+    }
+
     #[test]
-    fn a_package_with_too_many_entries_is_refused() {
+    fn the_entry_cap_allows_exactly_its_count() {
         let dir = scratch("entries");
-        let tar = package(&[
-            (b"files/a", b'0', b""),
-            (b"files/b", b'0', b""),
-            (b"files/c", b'0', b""),
-        ]);
-        let limits = Limits { entries: 2, ..LIMITS };
-        let err = unpack(tar.as_slice(), &dir.join("tree"), limits).unwrap_err();
+        let at = Limits { entries: 3, ..LIMITS };
+        assert!(unpack(good_package().as_slice(), &dir.join("at"), at).is_ok());
+        let over = Limits { entries: 2, ..LIMITS };
+        let err = unpack(good_package().as_slice(), &dir.join("over"), over).unwrap_err();
         assert!(matches!(err, UnpackError::TooManyEntries(2)), "{err:?}");
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_manifest_over_its_cap_is_refused() {
+    fn the_manifest_cap_allows_exactly_its_size() {
         let dir = scratch("manifest-cap");
-        let manifest_bytes = good_manifest();
-        let tar = package(&[(b"delta_manifest.json", b'0', &manifest_bytes)]);
-        let limits = Limits {
-            manifest: manifest_bytes.len() as u64 - 1,
+        let size = good_manifest().len() as u64;
+        let at = Limits {
+            manifest: size,
             ..LIMITS
         };
-        let err = unpack(tar.as_slice(), &dir.join("tree"), limits).unwrap_err();
+        assert!(unpack(good_package().as_slice(), &dir.join("at"), at).is_ok());
+        let over = Limits {
+            manifest: size - 1,
+            ..LIMITS
+        };
+        let err = unpack(good_package().as_slice(), &dir.join("over"), over).unwrap_err();
         assert!(matches!(err, UnpackError::ManifestTooLarge(_)), "{err:?}");
         fs::remove_dir_all(dir).unwrap();
     }

@@ -690,6 +690,17 @@ mod tests {
     }
 
     #[test]
+    fn the_host_picks_its_own_rules() {
+        if cfg!(windows) {
+            assert_eq!(NameCase::host(), NameCase::Ignored);
+            assert_eq!(Shell::host(), Shell::PowerShell);
+        } else {
+            assert_eq!(NameCase::host(), NameCase::Exact);
+            assert_eq!(Shell::host(), Shell::Sh);
+        }
+    }
+
+    #[test]
     fn clears_inherited_test_variables_by_the_host_rules() {
         assert!(is_test_variable("EQUICORD_TEST_PE", NameCase::Exact));
         assert!(!is_test_variable("equicord_test_pe", NameCase::Exact));

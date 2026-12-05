@@ -3,6 +3,7 @@
 pub mod tabs;
 
 use core::arch::global_asm;
+use core::fmt;
 use core::mem::transmute;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -214,58 +215,183 @@ fn render_when_ready(g: &gpui::Gpui, title: &'static str, render: fn(&gpui::Gpui
     }
 }
 
-fn table_patches(s: &gpui::Sidebar, reloc: usize, icon_table: usize) -> Result<Vec<(usize, u32, u32)>, String> {
-    let relocated_end = reloc + s.entry + (s.table_end - s.table);
-    let mut patches: Vec<_> = s
-        .icon_sites
-        .iter()
-        .map(|&site| (site, s.icon_table, icon_table))
-        .chain(s.table_reads.iter().flat_map(|read| {
-            std::iter::once((read.start, s.table, reloc))
-                .chain(read.ends.iter().map(|&site| (site, s.table_end, relocated_end)))
-        }))
-        .map(|(site, previous, next)| {
-            let rip = (site + 7) as i64;
-            let disp = |target: usize| {
-                i32::try_from(target as i64 - rip)
-                    .map(|disp| disp as u32)
-                    .map_err(|_| format!("table at {target:#x} out of rel32 range of {site:#x}"))
-            };
-            Ok::<_, String>((site + 3, disp(next)?, disp(previous)?))
-        })
-        .collect::<Result<_, _>>()?;
-    // Restore the native table if any write fails. The prepended row would
-    // otherwise displace the last native section with the original loop bound.
-    patches.extend(
-        s.bounds
-            .iter()
-            .map(|bound| (bound.at, bound.limit + s.entry as u32, bound.limit)),
-    );
-    Ok(patches)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Site {
+    IconRead,
+    TableStart,
+    TableEnd,
+    Bound,
+    LastSectionTest,
 }
 
-type Write = (usize, Vec<u8>, Vec<u8>);
-
-fn section_writes(s: &gpui::Sidebar, reloc: usize, icon_table: usize) -> Result<Vec<Write>, String> {
-    Ok(table_patches(s, reloc, icon_table)?
-        .into_iter()
-        .map(|(at, value, original)| (at, value.to_le_bytes().to_vec(), original.to_le_bytes().to_vec()))
-        .chain(
-            s.last_section_tests
-                .iter()
-                .map(|&at| (at, vec![s.last_section + 1], vec![s.last_section])),
-        )
-        .collect())
-}
-
-fn roll_back(writes: &[Write], refusal: String) -> String {
-    for (at, _, original) in writes.iter().rev() {
-        // SAFETY: restoring the original operand written at a located site.
-        if !unsafe { sys::write_code(*at, original) } {
-            return format!("{refusal}, rollback stopped at {at:#x} and the writes before it stay");
+impl Site {
+    fn name(self) -> &'static str {
+        match self {
+            Site::IconRead => "icon read",
+            Site::TableStart => "table start",
+            Site::TableEnd => "table end",
+            Site::Bound => "loop bound",
+            Site::LastSectionTest => "last section test",
         }
     }
-    refusal
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Write {
+    site: Site,
+    at: usize,
+    original: Vec<u8>,
+    value: Vec<u8>,
+}
+
+impl fmt::Display for Write {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at {:#x}", self.site.name(), self.at)
+    }
+}
+
+fn lea_write(site: Site, lea: usize, from: usize, to: usize) -> Result<Write, String> {
+    let rip = (lea + 7) as i64;
+    let disp = |target: usize| {
+        i32::try_from(target as i64 - rip)
+            .map(|disp| disp.to_le_bytes().to_vec())
+            .map_err(|_| format!("{} at {lea:#x} cannot reach {target:#x}", site.name()))
+    };
+    Ok(Write {
+        site,
+        at: lea + 3,
+        original: disp(from)?,
+        value: disp(to)?,
+    })
+}
+
+fn section_plan(s: &gpui::Sidebar, reloc: usize, icon_table: usize) -> Result<Vec<Write>, String> {
+    let relocated_end = reloc + s.entry + (s.table_end - s.table);
+    let mut plan = s
+        .icon_sites
+        .iter()
+        .map(|&lea| lea_write(Site::IconRead, lea, s.icon_table, icon_table))
+        .collect::<Result<Vec<_>, _>>()?;
+    for read in &s.table_reads {
+        plan.push(lea_write(Site::TableStart, read.start, s.table, reloc)?);
+        for &lea in &read.ends {
+            plan.push(lea_write(Site::TableEnd, lea, s.table_end, relocated_end)?);
+        }
+    }
+    plan.extend(s.bounds.iter().map(|bound| Write {
+        site: Site::Bound,
+        at: bound.at,
+        original: bound.limit.to_le_bytes().to_vec(),
+        value: (bound.limit + s.entry as u32).to_le_bytes().to_vec(),
+    }));
+    plan.extend(s.last_section_tests.iter().map(|&at| Write {
+        site: Site::LastSectionTest,
+        at,
+        original: vec![s.last_section],
+        value: vec![s.last_section + 1],
+    }));
+    Ok(plan)
+}
+
+trait Code {
+    fn read(&self, at: usize, len: usize) -> Option<&[u8]>;
+    unsafe fn write(&mut self, at: usize, bytes: &[u8]) -> bool;
+}
+
+struct Host<'a>(&'a Image);
+
+impl Code for Host<'_> {
+    fn read(&self, at: usize, len: usize) -> Option<&[u8]> {
+        self.0.read(at, len)
+    }
+
+    unsafe fn write(&mut self, at: usize, bytes: &[u8]) -> bool {
+        sys::write_code(at, bytes)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Rollback {
+    Done,
+    Stopped { at: usize },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    NotLocated { write: usize, found: Option<Vec<u8>> },
+    Failed { write: usize, rollback: Rollback },
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl Refusal {
+    fn describe(&self, plan: &[Write]) -> String {
+        let named = |index: usize| format!("write {} of {} ({})", index + 1, plan.len(), plan[index]);
+        match self {
+            Refusal::NotLocated { write, found: Some(found) } => format!(
+                "section table {} refused, the bytes there are {}, not the {} the locator decoded, so nothing was written",
+                named(*write),
+                hex(found),
+                hex(&plan[*write].original)
+            ),
+            Refusal::NotLocated { write, found: None } => format!(
+                "section table {} refused, it is outside the image, so nothing was written",
+                named(*write)
+            ),
+            Refusal::Failed {
+                write,
+                rollback: Rollback::Done,
+            } => format!(
+                "section table {} failed, the writes before it were rolled back",
+                named(*write)
+            ),
+            Refusal::Failed {
+                write,
+                rollback: Rollback::Stopped { at },
+            } => format!(
+                "section table {} failed and rollback stopped at {}, so these writes stay: {}",
+                named(*write),
+                named(*at),
+                plan[..=*at].iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+}
+
+unsafe fn apply(code: &mut impl Code, plan: &[Write]) -> Result<(), Refusal> {
+    for (write, planned) in plan.iter().enumerate() {
+        let found = code.read(planned.at, planned.original.len());
+        if found != Some(&planned.original[..]) {
+            return Err(Refusal::NotLocated {
+                write,
+                found: found.map(<[u8]>::to_vec),
+            });
+        }
+    }
+    for (write, planned) in plan.iter().enumerate() {
+        if code.write(planned.at, &planned.value) {
+            continue;
+        }
+        for (at, earlier) in plan[..write].iter().enumerate().rev() {
+            if !code.write(earlier.at, &earlier.original) {
+                return Err(Refusal::Failed {
+                    write,
+                    rollback: Rollback::Stopped { at },
+                });
+            }
+        }
+        return Err(Refusal::Failed {
+            write,
+            rollback: Rollback::Done,
+        });
+    }
+    Ok(())
 }
 
 fn addresses(found: &[usize]) -> String {
@@ -284,7 +410,7 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
     }
 
     let icon_table = reloc + section_size;
-    let writes = section_writes(s, reloc, icon_table)?;
+    let plan = section_plan(s, reloc, icon_table)?;
     let entry = [
         0,
         EQ_ID.as_ptr() as usize,
@@ -305,22 +431,10 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
         std::ptr::copy_nonoverlapping(s.icons.as_ptr(), icons.add(usize::from(FIRST_PAGE)), s.icons.len());
     }
 
-    for (i, (at, value, original)) in writes.iter().enumerate() {
-        if image.read(*at, original.len()) != Some(&original[..]) {
-            return Err(roll_back(
-                &writes[..i],
-                format!("section table write at {at:#x} refused, the bytes there are not the ones located"),
-            ));
-        }
-        // SAFETY: each address is a lea displacement or cmp immediate the locator decoded, and its bytes
-        // were just compared with the displacement or immediate the locator decoded there.
-        if !unsafe { sys::write_code(*at, value) } {
-            return Err(roll_back(
-                &writes[..i],
-                format!("section table write at {at:#x} failed"),
-            ));
-        }
-    }
+    // SAFETY: every write is a lea displacement or cmp immediate the locator decoded in Phoenix's code,
+    // apply writes none of them until each one holds the bytes the locator decoded there, and Phoenix has
+    // no thread yet.
+    unsafe { apply(&mut Host(image), &plan) }.map_err(|refusal| refusal.describe(&plan))?;
     let reads: Vec<usize> = s
         .icon_sites
         .iter()
@@ -426,8 +540,13 @@ mod tests {
         }
     }
 
+    fn target(write: &Write, bytes: &[u8]) -> usize {
+        let disp = i32::from_le_bytes(bytes.try_into().unwrap());
+        (write.at as i64 + 4 + i64::from(disp)) as usize
+    }
+
     #[test]
-    fn the_table_ends_install_section_moves_sit_after_the_located_sections() {
+    fn the_write_plan_moves_reads_then_bounds_then_tests_from_the_bytes_in_the_image() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
@@ -436,52 +555,245 @@ mod tests {
             let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
             assert_eq!(sidebar.entry, 0x40, "{variable}");
             assert_eq!(sidebar.table_end, sidebar.table + 0x180, "{variable}");
-            let table_ends: Vec<usize> = sidebar.table_reads.iter().flat_map(|read| read.ends.clone()).collect();
-            assert!(!table_ends.is_empty(), "{variable}");
+            assert_eq!(sidebar.native_starts, Vec::<usize>::new(), "{variable}");
             let reloc = sidebar.table + 0x10_0000;
-            let patches = super::table_patches(&sidebar, reloc, reloc + 0x1c0).unwrap();
-            for &site in &table_ends {
-                let &(_, moved, original) = patches.iter().find(|&&(at, _, _)| at == site + 3).unwrap();
-                let rip = site as i64 + 7;
-                assert_eq!(
-                    (rip + i64::from(original as i32)) as usize,
-                    sidebar.table + 0x180,
-                    "{variable} at {site:#x}"
-                );
-                assert_eq!(
-                    (rip + i64::from(moved as i32)) as usize,
-                    reloc + 0x1c0,
-                    "{variable} at {site:#x}"
+            let icon_table = reloc + 0x800;
+            let plan = section_plan(&sidebar, reloc, icon_table).unwrap();
+            let rank = |site: Site| match site {
+                Site::IconRead | Site::TableStart | Site::TableEnd => 0,
+                Site::Bound => 1,
+                Site::LastSectionTest => 2,
+            };
+            assert!(
+                plan.windows(2).all(|pair| rank(pair[0].site) <= rank(pair[1].site)),
+                "{variable}: {plan:?}"
+            );
+            for site in [
+                Site::IconRead,
+                Site::TableStart,
+                Site::TableEnd,
+                Site::Bound,
+                Site::LastSectionTest,
+            ] {
+                assert!(
+                    plan.iter().any(|write| write.site == site),
+                    "{variable}: no {}",
+                    site.name()
                 );
             }
-            for bound in sidebar.bounds.iter().map(|bound| bound.at) {
-                let &(_, moved, original) = patches.iter().find(|&&(at, _, _)| at == bound).unwrap();
-                assert_eq!(moved, original + 0x40, "{variable} at {bound:#x}");
+            let mut start = None;
+            for write in &plan {
+                assert_eq!(
+                    image.read(write.at, write.original.len()),
+                    Some(&write.original[..]),
+                    "{variable}: {write}"
+                );
+                match write.site {
+                    Site::IconRead => {
+                        assert_eq!(
+                            target(write, &write.original),
+                            sidebar.icon_table,
+                            "{variable}: {write}"
+                        );
+                        assert_eq!(target(write, &write.value), icon_table, "{variable}: {write}");
+                    }
+                    Site::TableStart => {
+                        assert_eq!(target(write, &write.original), sidebar.table, "{variable}: {write}");
+                        assert_eq!(target(write, &write.value), reloc, "{variable}: {write}");
+                        start = Some(write.at);
+                    }
+                    Site::TableEnd => {
+                        assert!(
+                            start.is_some_and(|start| start < write.at && write.at < start + 0x20),
+                            "{variable}: {write} does not follow its table start"
+                        );
+                        assert_eq!(
+                            target(write, &write.original),
+                            sidebar.table + 0x180,
+                            "{variable}: {write}"
+                        );
+                        assert_eq!(target(write, &write.value), reloc + 0x1c0, "{variable}: {write}");
+                    }
+                    Site::Bound => {
+                        let limit = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+                        assert_eq!(
+                            limit(&write.value),
+                            limit(&write.original) + 0x40,
+                            "{variable}: {write}"
+                        );
+                    }
+                    Site::LastSectionTest => {
+                        assert_eq!(
+                            (&write.original[..], &write.value[..]),
+                            (&[5][..], &[6][..]),
+                            "{variable}: {write}"
+                        );
+                    }
+                }
+                if write.site != Site::TableEnd {
+                    start = start.filter(|_| write.site == Site::TableStart);
+                }
             }
+            Pins::open(&image, "settings.writes").addresses("operands", plan.iter().map(|write| write.at));
+        }
+    }
+
+    struct Fake {
+        base: usize,
+        bytes: Vec<u8>,
+        broken: Vec<(usize, Vec<u8>)>,
+        log: Vec<(usize, Vec<u8>)>,
+    }
+
+    impl Code for Fake {
+        fn read(&self, at: usize, len: usize) -> Option<&[u8]> {
+            self.bytes.get(at.checked_sub(self.base)?..)?.get(..len)
+        }
+
+        unsafe fn write(&mut self, at: usize, bytes: &[u8]) -> bool {
+            self.log.push((at, bytes.to_vec()));
+            if self.broken.contains(&(at, bytes.to_vec())) {
+                return false;
+            }
+            let start = at - self.base;
+            self.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+            true
+        }
+    }
+
+    fn fake_plan() -> Vec<Write> {
+        let write = |site, at, original: &[u8], value: &[u8]| Write {
+            site,
+            at,
+            original: original.to_vec(),
+            value: value.to_vec(),
+        };
+        vec![
+            write(
+                Site::TableStart,
+                0x1003,
+                &[0x10, 0x20, 0x30, 0x40],
+                &[0x50, 0x60, 0x70, 0x80],
+            ),
+            write(
+                Site::TableEnd,
+                0x100b,
+                &[0x11, 0x21, 0x31, 0x41],
+                &[0x51, 0x61, 0x71, 0x81],
+            ),
+            write(
+                Site::Bound,
+                0x1013,
+                &[0x80, 0x01, 0x00, 0x00],
+                &[0xc0, 0x01, 0x00, 0x00],
+            ),
+            write(Site::LastSectionTest, 0x1019, &[0x05], &[0x06]),
+        ]
+    }
+
+    fn fake(plan: &[Write], broken: Vec<(usize, Vec<u8>)>) -> Fake {
+        let mut bytes = vec![0x90; 0x20];
+        for write in plan {
+            bytes[write.at - 0x1000..][..write.original.len()].copy_from_slice(&write.original);
+        }
+        Fake {
+            base: 0x1000,
+            bytes,
+            broken,
+            log: Vec::new(),
         }
     }
 
     #[test]
-    fn install_writes_each_last_section_test_from_five_to_six() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
-            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
-                continue;
-            };
-            let developer_mode = gpui::anchor(&image, b"set-devmode").unwrap();
-            let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
-            assert_eq!(sidebar.native_starts, Vec::<usize>::new(), "{variable}");
-            let reloc = sidebar.table + 0x10_0000;
-            let writes = super::section_writes(&sidebar, reloc, reloc + 0x1c0).unwrap();
-            let tests: Vec<&super::Write> = writes.iter().filter(|(_, value, _)| value.len() == 1).collect();
-            for (at, value, original) in &tests {
-                assert_eq!(
-                    (&value[..], &original[..]),
-                    (&[6][..], &[5][..]),
-                    "{variable} at {at:#x}"
-                );
+    fn a_site_whose_bytes_differ_from_the_decoded_ones_refuses_before_any_write() {
+        let plan = fake_plan();
+        let mut memory = fake(&plan, Vec::new());
+        memory.bytes[0x16] = 0x01;
+        let before = memory.bytes.clone();
+        // SAFETY: the fake only writes its own vector.
+        let refusal = unsafe { apply(&mut memory, &plan) }.unwrap_err();
+        assert_eq!(
+            refusal,
+            Refusal::NotLocated {
+                write: 2,
+                found: Some(vec![0x80, 0x01, 0x00, 0x01])
             }
-            Pins::open(&image, "settings.writes").addresses("last_section_tests", tests.iter().map(|(at, ..)| *at));
-        }
+        );
+        assert_eq!(memory.log, Vec::<(usize, Vec<u8>)>::new());
+        assert_eq!(memory.bytes, before);
+        assert_eq!(
+            refusal.describe(&plan),
+            "section table write 3 of 4 (loop bound at 0x1013) refused, the bytes there are 80 01 00 01, not the 80 01 00 00 the locator decoded, so nothing was written"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_rolls_back_the_earlier_writes_in_reverse() {
+        let plan = fake_plan();
+        let mut memory = fake(&plan, vec![(0x1013, vec![0xc0, 0x01, 0x00, 0x00])]);
+        let before = memory.bytes.clone();
+        // SAFETY: the fake only writes its own vector.
+        let refusal = unsafe { apply(&mut memory, &plan) }.unwrap_err();
+        assert_eq!(
+            refusal,
+            Refusal::Failed {
+                write: 2,
+                rollback: Rollback::Done
+            }
+        );
+        assert_eq!(
+            memory.log,
+            vec![
+                (0x1003, vec![0x50, 0x60, 0x70, 0x80]),
+                (0x100b, vec![0x51, 0x61, 0x71, 0x81]),
+                (0x1013, vec![0xc0, 0x01, 0x00, 0x00]),
+                (0x100b, vec![0x11, 0x21, 0x31, 0x41]),
+                (0x1003, vec![0x10, 0x20, 0x30, 0x40]),
+            ]
+        );
+        assert_eq!(memory.bytes, before);
+        assert_eq!(
+            refusal.describe(&plan),
+            "section table write 3 of 4 (loop bound at 0x1013) failed, the writes before it were rolled back"
+        );
+    }
+
+    #[test]
+    fn a_failed_restore_stops_the_rollback_and_names_every_write_that_stays() {
+        let plan = fake_plan();
+        let mut memory = fake(
+            &plan,
+            vec![
+                (0x1013, vec![0xc0, 0x01, 0x00, 0x00]),
+                (0x100b, vec![0x11, 0x21, 0x31, 0x41]),
+            ],
+        );
+        // SAFETY: the fake only writes its own vector.
+        let refusal = unsafe { apply(&mut memory, &plan) }.unwrap_err();
+        assert_eq!(
+            refusal,
+            Refusal::Failed {
+                write: 2,
+                rollback: Rollback::Stopped { at: 1 }
+            }
+        );
+        assert_eq!(
+            memory.log,
+            vec![
+                (0x1003, vec![0x50, 0x60, 0x70, 0x80]),
+                (0x100b, vec![0x51, 0x61, 0x71, 0x81]),
+                (0x1013, vec![0xc0, 0x01, 0x00, 0x00]),
+                (0x100b, vec![0x11, 0x21, 0x31, 0x41]),
+            ]
+        );
+        assert_eq!(memory.bytes[0x03..0x07], [0x50, 0x60, 0x70, 0x80]);
+        assert_eq!(memory.bytes[0x0b..0x0f], [0x51, 0x61, 0x71, 0x81]);
+        assert_eq!(memory.bytes[0x13..0x17], [0x80, 0x01, 0x00, 0x00]);
+        assert_eq!(memory.bytes[0x19], 0x05);
+        assert_eq!(
+            refusal.describe(&plan),
+            "section table write 3 of 4 (loop bound at 0x1013) failed and rollback stopped at write 2 of 4 (table end at 0x100b), so these writes stay: table start at 0x1003, table end at 0x100b"
+        );
     }
 
     #[test]

@@ -136,15 +136,21 @@ enum Answer {
     Ready,
     Wait,
     Download,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq)]
+enum Fetch {
+    Downloading(Vec<u64>),
+    Ready(&'static str),
     Failed,
 }
 
 #[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Fetch {
-    Downloading,
-    Ready(&'static str),
-    Failed,
+#[derive(Debug, PartialEq)]
+enum Fetched {
+    Ready,
+    Missing(Vec<u64>),
 }
 
 #[cfg(windows)]
@@ -169,7 +175,7 @@ impl Avatars {
         };
         match self.pictures.get(picture) {
             Some(Fetch::Ready(path)) => Some(path),
-            Some(Fetch::Downloading | Fetch::Failed) | None => None,
+            Some(Fetch::Downloading(_) | Fetch::Failed) | None => None,
         }
     }
 
@@ -193,20 +199,26 @@ impl Avatars {
 
     fn answer(&mut self, id: u64, picture: Picture, retry: Retry) -> Answer {
         self.authors.insert(id, Author::Answered { picture, retry });
-        match self.pictures.get(&picture) {
+        match self.pictures.get_mut(&picture) {
             Some(Fetch::Ready(_)) => Answer::Ready,
-            Some(Fetch::Downloading) => Answer::Wait,
-            Some(Fetch::Failed) => Answer::Failed,
-            None => {
-                self.pictures.insert(picture, Fetch::Downloading);
+            Some(Fetch::Downloading(waiting)) => {
+                waiting.push(id);
+                Answer::Wait
+            }
+            Some(Fetch::Failed) | None => {
+                self.pictures.insert(picture, Fetch::Downloading(vec![id]));
                 Answer::Download
             }
         }
     }
 
-    fn fetched(&mut self, picture: Picture, path: Option<&'static str>) -> bool {
-        self.pictures.insert(picture, path.map_or(Fetch::Failed, Fetch::Ready));
-        path.is_some()
+    fn fetched(&mut self, picture: Picture, path: Option<&'static str>) -> Fetched {
+        let fetch = path.map_or(Fetch::Failed, Fetch::Ready);
+        match (self.pictures.insert(picture, fetch), path) {
+            (_, Some(_)) => Fetched::Ready,
+            (Some(Fetch::Downloading(waiting)), None) => Fetched::Missing(waiting),
+            (Some(Fetch::Ready(_) | Fetch::Failed) | None, None) => Fetched::Missing(Vec::new()),
+        }
     }
 }
 
@@ -251,7 +263,7 @@ fn avatar(id: u64) -> Option<&'static str> {
             .answer(id, picture, retry);
         match answer {
             Answer::Ready => return notifications::on_app(gpui::redraw_modal),
-            Answer::Wait | Answer::Failed => return,
+            Answer::Wait => return,
             Answer::Download => {}
         }
         std::thread::spawn(move || {
@@ -260,15 +272,17 @@ fn avatar(id: u64) -> Option<&'static str> {
                 artwork::add(path, Vec::leak(bytes));
                 path
             });
-            if path.is_none() {
-                crate::log(&format!("plugins: avatar {id} could not be downloaded"));
-            }
-            let ready = AVATARS
+            let fetched = AVATARS
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .fetched(picture, path);
-            if ready {
-                notifications::on_app(gpui::redraw_modal);
+            match fetched {
+                Fetched::Ready => notifications::on_app(gpui::redraw_modal),
+                Fetched::Missing(waiting) => {
+                    for author in waiting {
+                        crate::log(&format!("plugins: avatar of {author} could not be downloaded"));
+                    }
+                }
             }
         });
     });
@@ -1019,9 +1033,15 @@ mod tests {
             avatars.answer(SAME_COLOR, Picture::Default(4), Retry::Never),
             Answer::Wait
         );
-        assert_eq!(avatars.pictures.get(&Picture::Default(4)), Some(&Fetch::Downloading));
+        assert_eq!(
+            avatars.pictures.get(&Picture::Default(4)),
+            Some(&Fetch::Downloading(vec![OWNER, SAME_COLOR]))
+        );
 
-        assert!(avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png")));
+        assert_eq!(
+            avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png")),
+            Fetched::Ready
+        );
         assert_eq!(avatars.shown(OWNER), Some("equicord/avatars/default-4.png"));
         assert_eq!(avatars.shown(SAME_COLOR), Some("equicord/avatars/default-4.png"));
         assert!(avatars.ask(16 << 22, 1));
@@ -1032,11 +1052,38 @@ mod tests {
 
         assert!(avatars.ask(1, 1));
         assert_eq!(avatars.answer(1, Picture::Own(1), Retry::Never), Answer::Download);
-        assert!(!avatars.fetched(Picture::Own(1), None));
+        assert_eq!(avatars.fetched(Picture::Own(1), None), Fetched::Missing(vec![1]));
         assert_eq!(avatars.pictures.get(&Picture::Own(1)), Some(&Fetch::Failed));
         assert_eq!(avatars.shown(1), None);
         assert!(!avatars.ask(1, 1));
-        assert_eq!(avatars.answer(1, Picture::Own(1), Retry::Never), Answer::Failed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_default_is_downloaded_again_for_the_next_author() {
+        const OWNER: u64 = 390884143749136386;
+        let mut avatars = Avatars::new();
+        assert!(avatars.ask(OWNER, 1));
+        assert_eq!(
+            avatars.answer(OWNER, Picture::Default(4), Retry::Never),
+            Answer::Download
+        );
+        assert_eq!(
+            avatars.fetched(Picture::Default(4), None),
+            Fetched::Missing(vec![OWNER])
+        );
+        assert!(!avatars.ask(OWNER, 1));
+        assert!(avatars.ask(10 << 22, 1));
+        assert_eq!(
+            avatars.answer(10 << 22, Picture::Default(4), Retry::Never),
+            Answer::Download
+        );
+        assert_eq!(
+            avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png")),
+            Fetched::Ready
+        );
+        assert_eq!(avatars.shown(OWNER), Some("equicord/avatars/default-4.png"));
+        assert_eq!(avatars.shown(10 << 22), Some("equicord/avatars/default-4.png"));
     }
 
     #[cfg(windows)]
@@ -1049,7 +1096,10 @@ mod tests {
             avatars.answer(OWNER, Picture::Default(4), Retry::AfterOpen(1)),
             Answer::Download
         );
-        assert!(avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png")));
+        assert_eq!(
+            avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png")),
+            Fetched::Ready
+        );
         assert!(!avatars.ask(OWNER, 1));
         assert!(avatars.ask(OWNER, 2));
         assert_eq!(avatars.shown(OWNER), Some("equicord/avatars/default-4.png"));

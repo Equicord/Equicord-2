@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::Digest;
@@ -255,11 +255,12 @@ fn write_new(target: &Path, source: &mut impl Read) -> Result<Sha256, UnpackErro
         what: target.to_path_buf(),
         err,
     };
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(target)
         .map_err(io_err)?;
+    let mut file = BufWriter::with_capacity(1 << 20, file);
     let mut hasher = sha2::Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -272,6 +273,7 @@ fn write_new(target: &Path, source: &mut impl Read) -> Result<Sha256, UnpackErro
         hasher.update(&buffer[..read]);
         file.write_all(&buffer[..read]).map_err(io_err)?;
     }
+    file.flush().map_err(io_err)?;
     Ok(Sha256::from_hasher(hasher))
 }
 

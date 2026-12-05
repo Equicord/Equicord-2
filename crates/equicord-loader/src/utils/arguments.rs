@@ -60,6 +60,7 @@ pub enum Refusal {
     OutsideImage,
     Undecodable(usize),
     TailJump { at: usize, target: usize },
+    CallInsideFunction { at: usize, target: usize },
     NotStackProbe { at: usize, target: usize },
     UnknownStackChange(usize),
     PushInPrologue(usize),
@@ -82,6 +83,9 @@ impl Refusal {
             Refusal::Undecodable(at) => format!("{what} has bytes at {at:#x} that do not decode."),
             Refusal::TailJump { at, target } => format!(
                 "{what} jumps out of the function at {at:#x} to {target:#x}, where the argument check cannot follow."
+            ),
+            Refusal::CallInsideFunction { at, target } => format!(
+                "{what} calls into its own body at {at:#x}, to {target:#x}, where the argument check cannot follow."
             ),
             Refusal::NotStackProbe { at, target } => format!(
                 "{what} reserves its stack at {at:#x} through a call to {target:#x}, which is not the stack probe."
@@ -154,6 +158,15 @@ fn leaves_function(ins: &Instruction, function: &Range<usize>) -> Option<usize> 
     let target = ins.near_branch_target() as usize;
     (ins.op0_kind() == OpKind::NearBranch64 && ins.mnemonic() != Mnemonic::Call && !function.contains(&target))
         .then_some(target)
+}
+
+fn calls_inside_function(ins: &Instruction, function: &Range<usize>) -> Option<usize> {
+    let target = ins.near_branch_target() as usize;
+    (ins.op0_kind() == OpKind::NearBranch64
+        && ins.mnemonic() == Mnemonic::Call
+        && target != function.start
+        && function.contains(&target))
+    .then_some(target)
 }
 
 fn branches_conditionally(ins: &Instruction) -> bool {
@@ -505,6 +518,9 @@ impl Reader<'_> {
         if let Some(target) = leaves_function(ins, &self.function) {
             return Err(Refusal::TailJump { at, target }.into());
         }
+        if let Some(target) = calls_inside_function(ins, &self.function) {
+            return Err(Refusal::CallInsideFunction { at, target }.into());
+        }
         match self.phase {
             Phase::Prologue => {
                 if let Some(reserved) = reserved_frame(next, self.targets, self.probe)? {
@@ -740,8 +756,8 @@ mod tests {
     #[test]
     fn a_sysv_call_with_pushed_arguments_keeps_its_own_frame() {
         let call = sysv_entry_reading(&[
-            0x48, 0x89, 0xF8, 0x48, 0x83, 0xEC, 0x08, 0x6A, 0x18, 0xFF, 0x74, 0x24, 0x08, 0xE8, 0, 0, 0, 0, 0x48, 0x83,
-            0xC4, 0x18, 0x48, 0x8B, 0x44, 0x24, 0x28,
+            0x48, 0x89, 0xF8, 0x48, 0x83, 0xEC, 0x08, 0x6A, 0x18, 0xFF, 0x74, 0x24, 0x08, 0xE8, 0, 0x10, 0, 0, 0x48,
+            0x83, 0xC4, 0x18, 0x48, 0x8B, 0x44, 0x24, 0x28,
         ]);
         assert_eq!(read(&call, 0x1000, Abi::SysV, no_probe), Ok(6));
         let seventh = sysv_entry_reading(&[
@@ -965,6 +981,24 @@ mod tests {
                 "{branch:#x}"
             );
         }
+    }
+
+    #[test]
+    fn refuses_a_call_into_the_function_body() {
+        let code = [
+            0x41, 0x54, 0xE8, 0x04, 0x00, 0x00, 0x00, 0x48, 0x83, 0xEC, 0x10, 0x48, 0x8B, 0x44, 0x24, 0x68, 0x5B, 0xC3,
+        ];
+        assert_eq!(
+            read(&code, 0x1000, Abi::Win64, no_probe),
+            Err(Refusal::CallInsideFunction {
+                at: 0x1002,
+                target: 0x100B
+            })
+        );
+        let recursive = [
+            0x48, 0x89, 0xF8, 0xE8, 0xF8, 0xFF, 0xFF, 0xFF, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3,
+        ];
+        assert_eq!(read(&recursive, 0x1000, Abi::SysV, no_probe), Ok(7));
     }
 
     #[test]

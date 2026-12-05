@@ -1122,7 +1122,7 @@ mod tests {
         for (variable, expected) in [
             ("EQUICORD_TEST_PE", None),
             ("EQUICORD_TEST_ELF", None),
-            ("EQUICORD_TEST_MACHO", Some([0x14bbcc50, 0x964286c, 0x96425a0])),
+            ("EQUICORD_TEST_MACHO", Some([0x14b7b288, 0x85e34cc, 0x85e3158])),
         ] {
             let Some((_memory, image)) = load(variable) else {
                 continue;

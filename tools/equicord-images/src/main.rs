@@ -300,19 +300,21 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
     let _lock = lock_target(&dir)?;
     let tree = dir.join(&version);
     let file = dir.join(format!("{version}.distro"));
-    let binary = match cached_binary(&tree, package.sha256, target.os) {
-        Some(binary) => {
+    let candidates = target.os.binary_candidates();
+    let binary = match cached(&tree, package.sha256, target.os)? {
+        Cached::Ready(binary) => {
             eprintln!("{target}: {version} is already unpacked");
             remove_file_if_present(&file)?;
             binary
         }
-        None => {
+        Cached::NoBinary => {
+            remove_file_if_present(&file)?;
+            return Err(ImageError::NoBinary { candidates });
+        }
+        Cached::NoMarker | Cached::OtherPackage => {
             if tree.exists() {
                 eprintln!("{target}: {version} is not a finished install, fetching it again");
-                fs::remove_dir_all(&tree).map_err(|err| ImageError::Io {
-                    what: tree.clone(),
-                    err,
-                })?;
+                remove_tree(&tree)?;
             }
             if download::file_matches(&file, package.size, package.sha256).map_err(ImageError::Package)? {
                 eprintln!("{target}: {version} is already downloaded");
@@ -338,7 +340,6 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
                 manifest.files.len()
             );
             remove_file_if_present(&file)?;
-            let candidates = target.os.binary_candidates();
             find_binary(&tree, target.os).ok_or(ImageError::NoBinary { candidates })?
         }
     };
@@ -350,17 +351,42 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
     })
 }
 
-fn cached_binary(tree: &Path, sha256: Sha256, os: Os) -> Option<PathBuf> {
-    let mut marker = String::new();
-    File::open(tree.join(unpack::MARKER))
-        .ok()?
-        .take(128)
-        .read_to_string(&mut marker)
-        .ok()?;
-    if Sha256::parse_hex(marker.trim()) != Some(sha256) {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+enum Cached {
+    NoMarker,
+    OtherPackage,
+    NoBinary,
+    Ready(PathBuf),
+}
+
+fn cached(tree: &Path, sha256: Sha256, os: Os) -> Result<Cached, ImageError> {
+    let path = tree.join(unpack::MARKER);
+    let io_err = |err| ImageError::Io {
+        what: path.clone(),
+        err,
+    };
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Cached::NoMarker),
+        Err(err) => return Err(io_err(err)),
+    };
+    let mut marker = Vec::new();
+    file.take(128).read_to_end(&mut marker).map_err(io_err)?;
+    if Sha256::parse_hex(String::from_utf8_lossy(&marker).trim()) != Some(sha256) {
+        return Ok(Cached::OtherPackage);
     }
-    find_binary(tree, os)
+    Ok(find_binary(tree, os).map_or(Cached::NoBinary, Cached::Ready))
+}
+
+fn remove_tree(tree: &Path) -> Result<(), ImageError> {
+    remove_file_if_present(&tree.join(unpack::MARKER))?;
+    match fs::remove_dir_all(tree) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(ImageError::Io {
+            what: tree.to_path_buf(),
+            err,
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn find_binary(tree: &Path, os: Os) -> Option<PathBuf> {
@@ -644,27 +670,43 @@ mod tests {
     }
 
     #[test]
-    fn a_version_folder_counts_only_with_its_marker_and_binary() {
+    fn names_each_state_of_a_cached_tree() {
         let abc = Sha256::parse_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").unwrap();
         let other = Sha256::parse_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap();
         let tree = std::env::temp_dir().join(format!("equicord-images-cached-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tree);
+        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::NoMarker)));
         let bin = tree.join("files").join("bin");
         fs::create_dir_all(&bin).unwrap();
-        assert_eq!(cached_binary(&tree, abc, Os::Linux), None);
         fs::write(bin.join("DiscordDevelopment"), b"elf").unwrap();
-        assert_eq!(cached_binary(&tree, abc, Os::Linux), None);
+        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::NoMarker)));
         fs::write(tree.join(unpack::MARKER), other.to_string()).unwrap();
-        assert_eq!(cached_binary(&tree, abc, Os::Linux), None);
+        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::OtherPackage)));
+        fs::write(tree.join(unpack::MARKER), [0xff, 0xfe, 0x20, 0x6e]).unwrap();
+        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::OtherPackage)));
         fs::write(tree.join(unpack::MARKER), abc.to_string()).unwrap();
-        assert_eq!(
-            cached_binary(&tree, abc, Os::Linux),
-            Some(bin.join("DiscordDevelopment"))
+        assert!(
+            matches!(cached(&tree, abc, Os::Linux), Ok(Cached::Ready(path)) if path == bin.join("DiscordDevelopment"))
         );
-        assert_eq!(cached_binary(&tree, abc, Os::Windows), None);
+        assert!(matches!(cached(&tree, abc, Os::Windows), Ok(Cached::NoBinary)));
         fs::remove_file(bin.join("DiscordDevelopment")).unwrap();
-        assert_eq!(cached_binary(&tree, abc, Os::Linux), None);
+        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::NoBinary)));
+        fs::remove_file(tree.join(unpack::MARKER)).unwrap();
+        fs::create_dir(tree.join(unpack::MARKER)).unwrap();
+        assert!(matches!(cached(&tree, abc, Os::Linux), Err(ImageError::Io { .. })));
+        assert!(tree.join("files").is_dir());
         fs::remove_dir_all(tree).unwrap();
+    }
+
+    #[test]
+    fn removing_a_tree_takes_the_marker_first() {
+        let tree = std::env::temp_dir().join(format!("equicord-images-remove-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tree);
+        fs::create_dir_all(tree.join("files")).unwrap();
+        fs::write(tree.join(unpack::MARKER), b"x").unwrap();
+        remove_tree(&tree).unwrap();
+        assert!(!tree.exists());
+        remove_tree(&tree).unwrap();
     }
 
     #[test]

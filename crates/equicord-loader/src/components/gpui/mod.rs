@@ -689,7 +689,9 @@ fn prepare_controls(image: &Image, developer_mode: usize) -> Result<(), String> 
         Ok(dismiss) => {
             let _ = DISMISS.set(dismiss);
         }
-        Err(err) => crate::log(&format!("settings: dropdown outside clicks and scrolling off: {err}")),
+        Err(err) => crate::log(&format!(
+            "settings: Dropdown outside clicks, scrolling and avatar redraws in the plugin modal are off ({err})."
+        )),
     }
     match prepare_clipboard(image) {
         Ok(clipboard) => {

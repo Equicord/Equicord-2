@@ -569,6 +569,11 @@ pub struct Bound {
     pub limit: u32,
 }
 
+pub struct TableRead {
+    pub start: usize,
+    pub ends: Vec<usize>,
+}
+
 pub struct Sidebar {
     pub render: usize,
     pub nav: usize,
@@ -582,9 +587,8 @@ pub struct Sidebar {
     pub table: usize,
     pub table_end: usize,
     pub entry: usize,
-    pub table_starts: Vec<usize>,
+    pub table_reads: Vec<TableRead>,
     pub native_starts: Vec<usize>,
-    pub table_ends: Vec<usize>,
     pub bounds: Vec<Bound>,
     pub last_section: u8,
     pub last_section_tests: Vec<usize>,
@@ -875,8 +879,8 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
     let (rows, rows_end) = image
         .function_bounds(row_loop)
         .ok_or("settings row builder outside a function")?;
-    let (mut table_starts, mut native) = (Vec::new(), Vec::new());
-    let (mut table_ends, mut bounds) = (Vec::new(), Vec::new());
+    let (mut table_reads, mut native) = (Vec::new(), Vec::new());
+    let mut bounds = Vec::new();
     let mut last_section_tests = Vec::new();
     let mut moved = HashSet::from([rows]);
     for site in image.lea_refs(table) {
@@ -931,8 +935,10 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
             }
         }
         moved.insert(function);
-        table_starts.push(site);
-        table_ends.extend(site_ends);
+        table_reads.push(TableRead {
+            start: site,
+            ends: site_ends,
+        });
         bounds.extend(site_bounds);
     }
     let native_starts = native_starts(native, &moved)?;
@@ -1130,9 +1136,8 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         table,
         table_end,
         entry: ENTRY,
-        table_starts,
+        table_reads,
         native_starts,
-        table_ends,
         bounds,
         last_section: SECTIONS as u8 - 1,
         last_section_tests,
@@ -1631,9 +1636,12 @@ mod tests {
         ] {
             pins.pin(name, Id(usize::from(id)));
         }
-        pins.addresses("table_starts", s.table_starts.iter().copied());
+        pins.addresses("table_starts", s.table_reads.iter().map(|read| read.start));
         pins.addresses("native_starts", s.native_starts.iter().copied());
-        pins.addresses("table_ends", s.table_ends.iter().copied());
+        pins.addresses(
+            "table_ends",
+            s.table_reads.iter().flat_map(|read| read.ends.iter().copied()),
+        );
         pins.addresses("bounds", s.bounds.iter().map(|bound| bound.at));
         pins.addresses("last_section_tests", s.last_section_tests.iter().copied());
         pins.addresses("icon_sites", s.icon_sites.iter().copied());

@@ -220,8 +220,10 @@ fn table_patches(s: &gpui::Sidebar, reloc: usize, icon_table: usize) -> Result<V
         .icon_sites
         .iter()
         .map(|&site| (site, s.icon_table, icon_table))
-        .chain(s.table_starts.iter().map(|&site| (site, s.table, reloc)))
-        .chain(s.table_ends.iter().map(|&site| (site, s.table_end, relocated_end)))
+        .chain(s.table_reads.iter().flat_map(|read| {
+            std::iter::once((read.start, s.table, reloc))
+                .chain(read.ends.iter().map(|&site| (site, s.table_end, relocated_end)))
+        }))
         .map(|(site, previous, next)| {
             let rip = (site + 7) as i64;
             let disp = |target: usize| {
@@ -320,11 +322,14 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
         }
     }
     let reads: Vec<usize> = s
-        .table_starts
+        .icon_sites
         .iter()
-        .chain(&s.table_ends)
-        .chain(&s.icon_sites)
         .copied()
+        .chain(
+            s.table_reads
+                .iter()
+                .flat_map(|read| std::iter::once(read.start).chain(read.ends.iter().copied())),
+        )
         .collect();
     Ok(format!(
         "settings: Equicord section installed, reads at {} redirected, bounds at {} moved, last section tests at {} moved, reads at {} left native",
@@ -431,10 +436,11 @@ mod tests {
             let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
             assert_eq!(sidebar.entry, 0x40, "{variable}");
             assert_eq!(sidebar.table_end, sidebar.table + 0x180, "{variable}");
-            assert!(!sidebar.table_ends.is_empty(), "{variable}");
+            let table_ends: Vec<usize> = sidebar.table_reads.iter().flat_map(|read| read.ends.clone()).collect();
+            assert!(!table_ends.is_empty(), "{variable}");
             let reloc = sidebar.table + 0x10_0000;
             let patches = super::table_patches(&sidebar, reloc, reloc + 0x1c0).unwrap();
-            for &site in &sidebar.table_ends {
+            for &site in &table_ends {
                 let &(_, moved, original) = patches.iter().find(|&&(at, _, _)| at == site + 3).unwrap();
                 let rip = site as i64 + 7;
                 assert_eq!(

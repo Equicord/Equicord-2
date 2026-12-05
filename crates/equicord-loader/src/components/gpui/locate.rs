@@ -1040,7 +1040,7 @@ pub fn builders(
 mod tests {
     use super::*;
     use crate::utils::image::testing::load;
-    use crate::utils::pins::{Offset, Pins, Size};
+    use crate::utils::pins::{Id, Offset, Pins, Size};
 
     const SIDEBAR_ICONS: [&str; 3] = ["icons/Settings.svg", "icons/Clock.svg", "icons/QrCode.svg"];
 
@@ -1050,12 +1050,6 @@ mod tests {
         let basics = basics(&image, developer_mode).unwrap();
         let builders = builders(&image, developer_mode, &basics, 0x258, 0x400, 0x600).unwrap();
         let sidebar = sidebar(&image, developer_mode, &SIDEBAR_ICONS).unwrap();
-        let names = icon_names(&image, SIDEBAR_ICONS[0]).unwrap();
-        let named: Vec<u16> = SIDEBAR_ICONS
-            .iter()
-            .map(|path| names.iter().find(|(name, _)| name == path).unwrap().1)
-            .collect();
-        assert_eq!(sidebar.icons, named, "{variable}");
 
         let mut pins = Pins::open(&image, "gpui.builders");
         for (name, at) in [
@@ -1140,6 +1134,16 @@ mod tests {
             pins.address(name, at);
         }
         pins.pin("page_offset", Offset(s.page_at));
+        let [settings, clock, qr_code] = s.icons[..] else {
+            panic!("{variable}: {} sidebar icons", s.icons.len());
+        };
+        for (name, id) in [
+            ("icons.settings", settings),
+            ("icons.clock", clock),
+            ("icons.qr_code", qr_code),
+        ] {
+            pins.pin(name, Id(usize::from(id)));
+        }
         pins.addresses("table_starts", s.table_starts.iter().copied());
         pins.addresses("table_ends", s.table_ends.iter().copied());
         pins.addresses("bounds", s.bounds.iter().copied());

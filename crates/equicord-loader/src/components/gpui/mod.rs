@@ -1561,7 +1561,6 @@ mod tests {
             pins.pin("button_disabled_offset", Offset(button_disabled));
             pins.pin("switch_disabled_offset", Offset(disabled));
             for (pin, path) in [
-                ("icons.settings", "icons/Settings.svg"),
                 ("icons.refresh", "icons/Refresh.svg"),
                 ("icons.cloud_upload", "icons/CloudUpload.svg"),
                 ("icons.cloud_download", "icons/CloudDownload.svg"),

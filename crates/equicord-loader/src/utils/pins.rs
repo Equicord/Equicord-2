@@ -4,9 +4,10 @@
 // write the file for a new build, then review the diff.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -14,6 +15,7 @@ use crate::utils::image::Image;
 
 const ABSENT: &str = "none";
 const UPDATE: &str = "EQUICORD_UPDATE_PINS";
+const CI: &str = "CI";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address(pub usize);
@@ -423,11 +425,89 @@ enum Run {
     Update,
 }
 
-fn run() -> Run {
-    match std::env::var_os(UPDATE) {
-        Some(value) if value == "1" => Run::Update,
-        _ => Run::Check,
+#[derive(Debug, PartialEq, Eq)]
+struct UpdateInCi;
+
+impl fmt::Display for UpdateInCi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{UPDATE}=1 rewrites the pin files, so it is refused while {CI} is set."
+        )
     }
+}
+
+fn run_from(update: Option<&OsStr>, ci: Option<&OsStr>) -> Result<Run, UpdateInCi> {
+    let in_ci = ci.is_some_and(|value| !value.is_empty());
+    match update {
+        Some(value) if value == "1" && in_ci => Err(UpdateInCi),
+        Some(value) if value == "1" => Ok(Run::Update),
+        _ => Ok(Run::Check),
+    }
+}
+
+fn run() -> Run {
+    let (update, ci) = (std::env::var_os(UPDATE), std::env::var_os(CI));
+    run_from(update.as_deref(), ci.as_deref()).unwrap_or_else(|refusal| panic!("{refusal}"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    Added { name: String, value: String },
+    Changed { name: String, old: String, new: String },
+    Dropped { name: String, old: String },
+}
+
+impl fmt::Display for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Change::Added { name, value } => write!(f, "added {name} = {value}"),
+            Change::Changed { name, old, new } => write!(f, "changed {name} from {old} to {new}"),
+            Change::Dropped { name, old } => write!(f, "dropped {name}, was {old}"),
+        }
+    }
+}
+
+impl Change {
+    fn name(&self) -> &str {
+        match self {
+            Change::Added { name, .. } | Change::Changed { name, .. } | Change::Dropped { name, .. } => name,
+        }
+    }
+}
+
+fn merge(file: &mut Snapshot, scope: &str, found: &Snapshot) -> Vec<Change> {
+    let names: Vec<String> = file.names_under(scope).cloned().collect();
+    let previous: BTreeMap<String, String> = names
+        .into_iter()
+        .filter_map(|name| file.values.remove_entry(&name))
+        .collect();
+    let mut changes = Vec::new();
+    for (name, old) in &previous {
+        match found.values.get(name) {
+            None => changes.push(Change::Dropped {
+                name: name.clone(),
+                old: old.clone(),
+            }),
+            Some(new) if new != old => changes.push(Change::Changed {
+                name: name.clone(),
+                old: old.clone(),
+                new: new.clone(),
+            }),
+            Some(_) => {}
+        }
+    }
+    for (name, value) in &found.values {
+        if !previous.contains_key(name) {
+            changes.push(Change::Added {
+                name: name.clone(),
+                value: value.clone(),
+            });
+        }
+    }
+    changes.sort_by(|one, other| one.name().cmp(other.name()));
+    file.values.extend(found.values.clone());
+    changes
 }
 
 enum Mode {
@@ -585,23 +665,20 @@ impl Pins {
         }
     }
 
-    fn write(&self) {
+    fn write(&self) -> Vec<Change> {
         let path = &self.target.path;
         let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut merged = match Snapshot::load(path) {
+        let mut file = match Snapshot::load(path) {
             Ok(snapshot) => snapshot,
             Err(PinError::NoFile { .. }) => Snapshot::default(),
             Err(error) => panic!("{}: {error}", path.display()),
         };
-        let stale: Vec<String> = merged.names_under(self.scope).cloned().collect();
-        for name in stale {
-            merged.values.remove(&name);
-        }
-        merged.values.extend(self.found.values.clone());
+        let changes = merge(&mut file, self.scope, &self.found);
         fs::create_dir_all(path.parent().expect("a pin file has a folder")).unwrap();
         let temporary = path.with_extension("txt.tmp");
-        fs::write(&temporary, merged.render(&self.target.header)).unwrap();
+        fs::write(&temporary, file.render(&self.target.header)).unwrap();
         fs::rename(&temporary, path).unwrap();
+        changes
     }
 }
 
@@ -611,7 +688,12 @@ impl Drop for Pins {
             return;
         }
         match &self.mode {
-            Mode::Update(_) => self.write(),
+            Mode::Update(_) => {
+                let mut report = std::io::stderr().lock();
+                for change in self.write() {
+                    let _ = writeln!(report, "{}: {change}", self.target.label);
+                }
+            }
             Mode::Check(stored) => {
                 let unchecked: Vec<&String> = stored
                     .names_under(self.scope)
@@ -629,8 +711,12 @@ impl Drop for Pins {
 
 #[cfg(test)]
 mod tests {
-    use super::{identity, Address, Byte, Count, IdentityError, Offset, PinError, Snapshot};
+    use super::{
+        identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Offset, PinError, Run, Snapshot,
+        UpdateInCi,
+    };
     use crate::utils::image::Image;
+    use std::ffi::OsStr;
     use std::path::Path;
 
     fn elf(entry_size: u16, note: &[u8]) -> Vec<u8> {
@@ -658,6 +744,73 @@ mod tests {
 
     fn identify(bytes: &[u8]) -> Result<String, IdentityError> {
         identity(&Image::new(bytes.as_ptr() as usize, bytes.len())).map(|identity| identity.build)
+    }
+
+    #[test]
+    fn an_update_reports_every_added_changed_and_dropped_name() {
+        let mut file = Snapshot::parse(
+            "a.kept = 0x1
+a.moved = 0x2
+a.gone = 0x3
+b.other = 0x4
+",
+        )
+        .unwrap();
+        let found = Snapshot::parse(
+            "a.kept = 0x1
+a.moved = 0x5
+a.new = 0x6
+",
+        )
+        .unwrap();
+        assert_eq!(
+            merge(&mut file, "a", &found),
+            vec![
+                Change::Dropped {
+                    name: "a.gone".to_owned(),
+                    old: "0x3".to_owned()
+                },
+                Change::Changed {
+                    name: "a.moved".to_owned(),
+                    old: "0x2".to_owned(),
+                    new: "0x5".to_owned()
+                },
+                Change::Added {
+                    name: "a.new".to_owned(),
+                    value: "0x6".to_owned()
+                },
+            ]
+        );
+        assert_eq!(
+            file,
+            Snapshot::parse(
+                "a.kept = 0x1
+a.moved = 0x5
+a.new = 0x6
+b.other = 0x4
+"
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            Change::Changed {
+                name: "a.moved".to_owned(),
+                old: "0x2".to_owned(),
+                new: "0x5".to_owned()
+            }
+            .to_string(),
+            "changed a.moved from 0x2 to 0x5"
+        );
+    }
+
+    #[test]
+    fn update_mode_is_refused_in_ci() {
+        let one = Some(OsStr::new("1"));
+        assert_eq!(run_from(one, Some(OsStr::new("true"))), Err(UpdateInCi));
+        assert_eq!(run_from(one, None), Ok(Run::Update));
+        assert_eq!(run_from(one, Some(OsStr::new(""))), Ok(Run::Update));
+        assert_eq!(run_from(None, Some(OsStr::new("true"))), Ok(Run::Check));
+        assert_eq!(run_from(Some(OsStr::new("0")), None), Ok(Run::Check));
     }
 
     #[test]

@@ -384,7 +384,7 @@ fn prepare_hover(image: &Image, text_block: usize) -> Result<(usize, usize, usiz
 fn prepare_overlay(image: &Image, style_mut: usize) -> Result<(usize, usize), String> {
     // Phoenix calls deferred() out of line once and boxes the result right after.
     let sites: Vec<usize> = image
-        .location(b"elements/deferred.rs", 9, 27)
+        .locations_at_column(b"elements/deferred.rs", 27)
         .into_iter()
         .flat_map(|location| image.lea_refs(location))
         .filter_map(|site| image.function_start(site))

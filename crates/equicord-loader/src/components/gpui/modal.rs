@@ -2010,7 +2010,9 @@ impl Gpui {
         let mut out = Div([0; 0x88]);
         // SAFETY: the calls Discord's text input story makes, with the value set right
         // after the FieldState is inserted. FieldState::new defers moving the value into
-        // its editor, so it still shows. Nothing leases the entity during our render.
+        // its editor, so it still shows. Nothing leases the entity during our render. The
+        // FieldState and TextInput writes fit InputBuffer because prepare_inputs refuses a
+        // field_size or TextInput size above its 0x400 bytes.
         unsafe {
             let lookup: extern "C" fn(usize, u32, u32) -> *mut u8 = transmute(inputs.lookup.function);
             let state = |handle: &[u8; 0x20]| {

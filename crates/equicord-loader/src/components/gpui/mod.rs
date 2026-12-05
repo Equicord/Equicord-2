@@ -1441,9 +1441,9 @@ mod tests {
             let (default, style, behaviour, scroll) = prepare_hover(&image, basics.text_block).unwrap();
             let mut pins = Pins::open(&image, "gpui.hover");
             pins.address("default_style", default);
-            pins.offset("style", style);
-            pins.offset("behaviour", behaviour);
-            pins.pin("scroll", scroll.map(Offset));
+            pins.pin("style_offset", Offset(style));
+            pins.pin("behaviour_offset", Offset(behaviour));
+            pins.pin("scroll_offset", scroll.map(Offset));
         }
     }
 
@@ -1490,10 +1490,10 @@ mod tests {
             let (mouse_down, element_id, views, notify) = prepare_dismiss(&image, basics.into_any).unwrap();
             assert!(views[0] < views[1], "{variable}");
             let mut pins = Pins::open(&image, "gpui.dismiss");
-            pins.offset("mouse_down", mouse_down);
-            pins.offset("element_id", element_id);
+            pins.pin("mouse_down_offset", Offset(mouse_down));
+            pins.pin("element_id_offset", Offset(element_id));
             pins.address("app_notify", notify);
-            pins.offsets("views", views);
+            pins.list("view_offsets", views.map(Offset));
         }
     }
 
@@ -1507,7 +1507,7 @@ mod tests {
             let (into_any, interactivity) = prepare_overlay(&image, basics.style_mut).unwrap();
             let mut pins = Pins::open(&image, "gpui.overlay");
             pins.address("deferred_into_any", into_any);
-            pins.offset("interactivity", interactivity);
+            pins.pin("interactivity_offset", Offset(interactivity));
         }
     }
 
@@ -1536,10 +1536,10 @@ mod tests {
             let basics = locate::basics(&image, developer_mode).unwrap();
             let controls = controls(&image, developer_mode, &basics).unwrap();
             let mut pins = Pins::open(&image, "gpui.controls");
-            pins.offset("switch_label", controls.switch_label);
-            pins.offset("switch_description", controls.switch_description);
-            pins.offset("button_scale", controls.button_scale);
-            pins.pin("button_wide", controls.button_wide.map(Offset));
+            pins.pin("switch_label_offset", Offset(controls.switch_label));
+            pins.pin("switch_description_offset", Offset(controls.switch_description));
+            pins.pin("button_scale_offset", Offset(controls.button_scale));
+            pins.pin("button_wide_offset", controls.button_wide.map(Offset));
         }
     }
 
@@ -1557,9 +1557,9 @@ mod tests {
             let disabled = prepare_switch_disabled(&image, builders.switch_new, builders.switch_size).unwrap();
             let names = locate::icon_names(&image, "icons/Settings.svg").unwrap();
             let mut pins = Pins::open(&image, "gpui.fields");
-            pins.offset("button_icon", icon);
-            pins.offset("button_disabled", button_disabled);
-            pins.offset("switch_disabled", disabled);
+            pins.pin("button_icon_offset", Offset(icon));
+            pins.pin("button_disabled_offset", Offset(button_disabled));
+            pins.pin("switch_disabled_offset", Offset(disabled));
             for (pin, path) in [
                 ("icons.settings", "icons/Settings.svg"),
                 ("icons.refresh", "icons/Refresh.svg"),

@@ -2205,7 +2205,7 @@ impl Gpui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::pins::Pins;
+    use crate::utils::pins::{Offset, Pins, Size};
 
     fn locates(variable: &str) {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
@@ -2219,36 +2219,36 @@ mod tests {
         let entity = m.entity.clone().unwrap();
         let refused = |what: &str, refusal: String| -> ! { panic!("{variable}: {what}: {refusal}") };
         let mut pins = Pins::open(&image, "modal.functions");
-        pins.offset("settings", m.settings);
+        pins.pin("settings_offset", Offset(m.settings));
         pins.address("entity.read", entity.read);
         pins.address("entity.lookup", entity.lookup.function);
-        pins.offset("entity.entities", entity.lookup.entities);
-        pins.offset("entity.workspace", entity.workspace);
+        pins.pin("entity.entities_offset", Offset(entity.lookup.entities));
+        pins.pin("entity.workspace_offset", Offset(entity.workspace));
         pins.address("update", m.update);
         pins.address("api", m.api);
-        pins.offset("confirm", m.confirm);
+        pins.pin("confirm_offset", Offset(m.confirm));
         pins.address("builder", m.builder);
-        pins.offset("body", m.body);
+        pins.pin("body_offset", Offset(m.body));
 
         let (text, position) = prepare_tooltip(&image).unwrap_or_else(|refusal| refused("tooltip", refusal));
-        pins.offset("tooltip.text", text);
-        pins.offset("tooltip.position", position);
+        pins.pin("tooltip.text_offset", Offset(text));
+        pins.pin("tooltip.position_offset", Offset(position));
 
         let v = prepare_views(&image, m.api).unwrap();
-        pins.offset("views.open", v.open);
-        pins.offset("views.close", v.close);
+        pins.pin("views.open_offset", Offset(v.open));
+        pins.pin("views.close_offset", Offset(v.close));
         pins.address("views.upgrade", v.upgrade);
         pins.address("views.modal_new", v.modal_new);
         pins.address("views.modal_child", v.modal_child);
         pins.address("views.modal_any", v.modal_any);
-        pins.offset("views.modal_size", v.modal_size);
-        pins.offset("views.on_close", v.on_close);
+        pins.pin("views.modal_size", Size(v.modal_size));
+        pins.pin("views.on_close_offset", Offset(v.on_close));
 
         match confirm_body(&image, &m).unwrap_or_else(|refusal| refused("confirm", refusal)) {
             Confirm::Records { cancel_drop } => pins.address("confirm_body.cancel_drop", cancel_drop),
             Confirm::Labels { cancel, variant } => {
-                pins.offset("confirm_body.cancel", cancel);
-                pins.offset("confirm_body.variant", variant);
+                pins.pin("confirm_body.cancel_offset", Offset(cancel));
+                pins.pin("confirm_body.variant_offset", Offset(variant));
             }
         }
 
@@ -2263,12 +2263,12 @@ mod tests {
         pins.address("avatars.new", a.new);
         pins.address("avatars.source", a.source);
         pins.address("avatars.into_any", a.into_any);
-        pins.offset("avatars.size", a.size);
+        pins.pin("avatars.size_index_offset", Offset(a.size));
 
         let p = prepare_profile(&image, m.api).unwrap_or_else(|refusal| refused("profile", refusal));
-        pins.offset("profile.slot", p.slot);
+        pins.pin("profile.slot_offset", Offset(p.slot));
         pins.address("profile.context", p.context);
-        pins.offset("profile.flag", p.flag);
+        pins.pin("profile.flag_offset", Offset(p.flag));
         pins.address("profile.wrapper", p.wrapper);
         pins.address("profile.drop", profile_drop(&p).unwrap());
 
@@ -2278,8 +2278,8 @@ mod tests {
         pins.address("inputs.field_value", i.field_value);
         pins.address("inputs.input_new", i.input_new);
         pins.address("inputs.input_child", i.input_child);
-        pins.offset("inputs.value", i.value_at);
-        pins.offset("inputs.field_size", i.field_size);
+        pins.pin("inputs.value_offset", Offset(i.value_at));
+        pins.pin("inputs.field_size", Size(i.field_size));
     }
 
     #[test]

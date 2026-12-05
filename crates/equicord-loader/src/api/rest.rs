@@ -1481,7 +1481,7 @@ mod tests {
     use std::ffi::c_void;
 
     use crate::utils::image::Image;
-    use crate::utils::pins::{Offset, Pins};
+    use crate::utils::pins::{Offset, Pins, Size};
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1543,10 +1543,10 @@ mod tests {
         pins.address("body", native.body);
         pins.address("static_bytes", native.static_bytes.address());
         let shape = &native.options;
-        pins.offset("options.size", shape.size);
-        pins.pin("options.parts_content_type", shape.parts_content_type.map(Offset));
-        pins.pin("options.content_type", shape.content_type.map(Offset));
-        pins.pin("options.flags", shape.flags.map(Offset));
+        pins.pin("options.size", Size(shape.size));
+        pins.pin("options.parts_content_type_offset", shape.parts_content_type.map(Offset));
+        pins.pin("options.content_type_offset", shape.content_type.map(Offset));
+        pins.pin("options.flags_offset", shape.flags.map(Offset));
         assert_eq!(
             super::native::token_field(&image),
             Ok(super::native::TokenField {

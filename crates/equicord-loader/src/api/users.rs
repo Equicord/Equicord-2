@@ -217,7 +217,7 @@ pub fn get(id: u64) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::pins::Pins;
+    use crate::utils::pins::{Offset, Pins};
 
     #[test]
     fn the_store_calls_are_the_two_after_the_location_is_loaded() {
@@ -242,8 +242,8 @@ mod tests {
             pins.address("store.read", store.read);
             pins.address("store.lookup", store.lookup);
             pins.address("store.release", store.release);
-            pins.offset("store.users", store.users);
-            pins.offset("store.current", store.current);
+            pins.pin("store.users_offset", Offset(store.users));
+            pins.pin("store.current_offset", Offset(store.current));
         }
     }
 

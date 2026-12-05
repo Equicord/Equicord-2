@@ -3,7 +3,8 @@
 // every build shares is asserted inline in its test. Run the tests with EQUICORD_UPDATE_PINS=1 to
 // write the file for a new build, then review the diff. A few values are inputs a test cannot
 // locate itself. Their lines end in `# by hand`, an update keeps them as they are, and a test
-// that needs one fails by name until it is added.
+// that needs one fails by name until it is added. Addresses are relative to the image base, the
+// other hex values are offsets and sizes inside a struct or frame, and a name says which it holds.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -27,7 +28,13 @@ pub struct Address(pub usize);
 pub struct Offset(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Count(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Index(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Id(pub usize);
@@ -36,6 +43,7 @@ pub struct Id(pub usize);
 pub struct Byte(pub u8);
 
 pub trait Pinned: Sized + PartialEq + fmt::Debug {
+    const WORD: Option<&'static str> = None;
     fn parse(text: &str) -> Option<Self>;
     fn render(&self) -> String;
 }
@@ -66,12 +74,36 @@ impl Pinned for Address {
 }
 
 impl Pinned for Offset {
+    const WORD: Option<&'static str> = Some("offset");
+
     fn parse(text: &str) -> Option<Self> {
         hex(text).map(Offset)
     }
 
     fn render(&self) -> String {
         format!("{:#x}", self.0)
+    }
+}
+
+impl Pinned for Size {
+    const WORD: Option<&'static str> = Some("size");
+
+    fn parse(text: &str) -> Option<Self> {
+        hex(text).map(Size)
+    }
+
+    fn render(&self) -> String {
+        format!("{:#x}", self.0)
+    }
+}
+
+impl Pinned for Index {
+    fn parse(text: &str) -> Option<Self> {
+        decimal(text).map(Index)
+    }
+
+    fn render(&self) -> String {
+        self.0.to_string()
     }
 }
 
@@ -106,6 +138,8 @@ impl Pinned for Byte {
 }
 
 impl<T: Pinned> Pinned for Option<T> {
+    const WORD: Option<&'static str> = T::WORD;
+
     fn parse(text: &str) -> Option<Self> {
         if text == ABSENT {
             Some(None)
@@ -578,6 +612,18 @@ impl Identity {
     }
 }
 
+fn named_for<T: Pinned>(name: &str, list: bool) {
+    let Some(word) = T::WORD else {
+        return;
+    };
+    let leaf = name.rsplit('.').next().unwrap_or(name);
+    let plural = format!("_{word}s");
+    assert!(
+        leaf == word || leaf.ends_with(&format!("_{word}")) || list && leaf.ends_with(&plural),
+        "{name} must end in `{word}` to say what it holds."
+    );
+}
+
 static OPENED: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
 static WRITING: Mutex<()> = Mutex::new(());
 
@@ -639,7 +685,12 @@ impl Pins {
     }
 
     pub fn pin<T: Pinned>(&mut self, name: &str, found: T) {
+        named_for::<T>(&self.full(name), false);
         let full = self.full(name);
+        self.compare(full, found);
+    }
+
+    fn compare<T: Pinned>(&mut self, full: String, found: T) {
         if let Mode::Check(stored) = &self.mode {
             let pinned: T = stored
                 .get(&full)
@@ -656,10 +707,11 @@ impl Pins {
     }
 
     pub fn list<T: Pinned>(&mut self, name: &str, found: impl IntoIterator<Item = T>) {
+        named_for::<T>(&self.full(name), true);
         let found: Vec<T> = found.into_iter().collect();
         self.pin(&format!("{name}.count"), Count(found.len()));
         for (index, value) in found.into_iter().enumerate() {
-            self.pin(&format!("{name}.{index}"), value);
+            self.compare(self.full(&format!("{name}.{index}")), value);
         }
     }
 
@@ -675,14 +727,6 @@ impl Pins {
             .map(|at| Address(at.checked_sub(base).expect("an address inside the image")))
             .collect();
         self.list(name, rvas);
-    }
-
-    pub fn offset(&mut self, name: &str, found: usize) {
-        self.pin(name, Offset(found));
-    }
-
-    pub fn offsets(&mut self, name: &str, found: impl IntoIterator<Item = usize>) {
-        self.list(name, found.into_iter().map(Offset));
     }
 
     pub fn address_by_hand(&mut self, name: &str, how: &str) -> usize {
@@ -758,8 +802,8 @@ impl Drop for Pins {
 #[cfg(test)]
 mod tests {
     use super::{
-        identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Offset, Origin, PinError, Pins, Run,
-        Snapshot, Target, UpdateInCi,
+        identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Index, Offset, Origin, PinError, Pins,
+        Run, Size, Snapshot, Target, UpdateInCi,
     };
     use crate::utils::image::Image;
     use std::ffi::OsStr;
@@ -922,6 +966,25 @@ a.items.1 = 0x20
     }
 
     #[test]
+    #[should_panic(expected = "a.field must end in `offset` to say what it holds.")]
+    fn an_offset_needs_the_word_in_its_name() {
+        let target = scratch("offset_name", "a.field = 0x10\n");
+        Pins::begin(target, 0, "a", Run::Check).pin("field", Offset(0x10));
+    }
+
+    #[test]
+    fn sizes_and_offsets_are_pinned_by_their_names() {
+        let target = scratch(
+            "named",
+            "a.field_offset = 0x10\na.size = 0x20\na.view_offsets.count = 1\na.view_offsets.0 = 0x8\n",
+        );
+        let mut pins = Pins::begin(target, 0, "a", Run::Check);
+        pins.pin("field_offset", Offset(0x10));
+        pins.pin("size", Size(0x20));
+        pins.list("view_offsets", [Offset(0x8)]);
+    }
+
+    #[test]
     fn an_update_reports_every_added_changed_and_dropped_name() {
         let mut file = Snapshot::parse(
             "a.kept = 0x1
@@ -1040,10 +1103,11 @@ b.other = 0x4
     fn reads_each_kind_of_value_by_name() {
         let snapshot = Snapshot::parse(TEXT).unwrap();
         assert_eq!(snapshot.get::<Address>("a.list.1"), Ok(Address(0x20)));
-        assert_eq!(snapshot.get::<Offset>("a.list.0"), Ok(Offset(0x10)));
         assert_eq!(snapshot.get::<Count>("b.count"), Ok(Count(3)));
         assert_eq!(snapshot.get::<Option<Offset>>("b.missing"), Ok(None));
-        assert_eq!(snapshot.get::<Byte>("a.list.0"), Ok(Byte(0x10)));
+        let bytes = Snapshot::parse("a.byte = 0x7f\na.index = 4\n").unwrap();
+        assert_eq!(bytes.get::<Byte>("a.byte"), Ok(Byte(0x7f)));
+        assert_eq!(bytes.get::<Index>("a.index"), Ok(Index(4)));
     }
 
     #[test]

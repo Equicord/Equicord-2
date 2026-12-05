@@ -1040,7 +1040,7 @@ pub fn builders(
 mod tests {
     use super::*;
     use crate::utils::image::testing::load;
-    use crate::utils::pins::Pins;
+    use crate::utils::pins::{Offset, Pins, Size};
 
     struct Shapes {
         layout: [usize; 23],
@@ -1142,15 +1142,15 @@ mod tests {
             pins.address(name, at);
         }
         for (name, offset) in [
-            ("widgets.children", basics.children),
-            ("widgets.switch_change", builders.switch_change),
-            ("widgets.switch_size", builders.switch_size),
-            ("widgets.button_click", builders.button_click),
-            ("widgets.button_size", builders.button_size),
-            ("widgets.button_variant", builders.button_variant),
+            ("widgets.children_offset", basics.children),
+            ("widgets.switch_change_offset", builders.switch_change),
+            ("widgets.button_click_offset", builders.button_click),
+            ("widgets.button_variant_offset", builders.button_variant),
         ] {
-            pins.offset(name, offset);
+            pins.pin(name, Offset(offset));
         }
+        pins.pin("widgets.switch_size", Size(builders.switch_size));
+        pins.pin("widgets.button_size", Size(builders.button_size));
         drop(pins);
 
         let s = &sidebar;

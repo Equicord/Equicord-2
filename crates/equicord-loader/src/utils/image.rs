@@ -1109,16 +1109,18 @@ mod tests {
                 .map(|at| at - image.base)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(at_column(b"ops\\messages.rs", 79), [0x176d97d0]);
-        assert_eq!(at_column(b"messages.rs", 79), [0x176d97d0]);
-        assert_eq!(at_column(b"ops/messages.rs", 79), [0x176d97d0]);
+        let found = at_column(b"ops\\messages.rs", 79);
+        assert_eq!(found.len(), 1);
+        assert_eq!(at_column(b"messages.rs", 79), found);
+        assert_eq!(at_column(b"ops/messages.rs", 79), found);
         assert!(at_column(b"ops\\messages.rs", 78).is_empty());
+        crate::utils::pins::check(&image, "ops messages.rs column 79 location", found[0], None);
     }
 
     #[test]
     fn locates_typing_entry_through_its_location() {
         for (variable, expected) in [
-            ("EQUICORD_TEST_PE", Some([0x176fc2a0, 0xabdc080, 0xabdbc80])),
+            ("EQUICORD_TEST_PE", None),
             ("EQUICORD_TEST_ELF", None),
             ("EQUICORD_TEST_MACHO", Some([0x14bbcc50, 0x964286c, 0x96425a0])),
         ] {
@@ -1131,9 +1133,13 @@ mod tests {
             assert_eq!(refs.len(), 1);
             let (start, end) = image.function_bounds(refs[0]).unwrap();
             let found = [locations[0], refs[0], start].map(|addr| addr - image.base);
-            println!("{variable}: location, lea, function {found:x?}");
-            if let Some(expected) = expected {
-                assert_eq!(found, expected);
+            if image.build().is_some() || expected.is_some() {
+                crate::utils::pins::check(
+                    &image,
+                    "ops typing.rs column 14 location, lea, function",
+                    found,
+                    expected,
+                );
             }
             let file = usize::from_le_bytes(image.read(locations[0], 8).unwrap().try_into().unwrap());
             assert!(image.pointer_refs(file).contains(&locations[0]));

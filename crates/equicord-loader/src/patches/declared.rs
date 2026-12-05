@@ -279,6 +279,7 @@ mod tests {
 
     use super::{anchored, hex, locate, owner, Patched, Site};
     use crate::utils::image::Image;
+    use crate::utils::pins;
 
     // Nothing is mapped in this image, so a search would fault.
     #[test]
@@ -369,23 +370,25 @@ mod tests {
     #[ignore = "Maps the local Phoenix binaries."]
     fn skip_finds_the_gate_branch() {
         let patch = json!({ "find": "This app isn't available for your account", "skip": "load" });
-        for (variable, rva, original, replace) in [
-            ("EQUICORD_TEST_PE", 0x66fbedc, &[0x74u8, 0x06][..], &[0x90u8, 0x90][..]),
-            ("EQUICORD_TEST_ELF", 0xe4714e5, &[0x75], &[0xEB]),
+        for (variable, expected) in [
+            ("EQUICORD_TEST_PE", None),
+            ("EQUICORD_TEST_ELF", Some((0xe4714e5, vec![0x75u8], vec![0xEBu8]))),
         ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
             let site = locate(&image, &patch, &[]).unwrap();
-            assert_eq!(
-                (site.addr - image.base, &site.original[..], &site.replace[..]),
-                (rva, original, replace),
-                "{variable}"
+            assert_eq!(site.original.len(), site.replace.len(), "{variable}");
+            pins::check(
+                &image,
+                "gate branch skip",
+                (site.addr - image.base, site.original.clone(), site.replace.clone()),
+                expected,
             );
 
-            let taken = [(image.base + rva, replace.len())];
+            let taken = [(site.addr, site.replace.len())];
             let refused = locate(&image, &patch, &taken).err().unwrap();
-            let at = format!("{:#x}", image.base + rva);
+            let at = format!("{:#x}", site.addr);
             assert_eq!(
                 refused,
                 format!("another plugin declares a patch in this code at {at}"),
@@ -393,7 +396,7 @@ mod tests {
             );
 
             let bytes: Vec<String> = image
-                .read(image.base + rva - 1, 16)
+                .read(site.addr - 1, 16)
                 .unwrap()
                 .iter()
                 .map(|byte| format!("{byte:02X}"))

@@ -1414,6 +1414,7 @@ impl Gpui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::pins;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SWITCH: AtomicUsize = AtomicUsize::new(0);
@@ -1438,15 +1439,20 @@ mod tests {
 
     #[test]
     fn locates_hover_style() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0xc627d80), ("EQUICORD_TEST_ELF", 0xb114810)] {
+        for (variable, expected) in [
+            ("EQUICORD_TEST_PE", None),
+            ("EQUICORD_TEST_ELF", Some((0xb114810, 0x460, 0x4df, Some(0x438)))),
+        ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
             let basics = locate::basics(&image, anchor(&image, b"set-devmode").unwrap()).unwrap();
             let (default, offset, behaviour, scroll) = prepare_hover(&image, basics.text_block).unwrap();
-            assert_eq!(
+            pins::check(
+                &image,
+                "hover default style, style offset, behaviour offset, scroll offset",
                 (default - image.base, offset, behaviour, scroll),
-                (expected, 0x460, 0x4df, Some(0x438))
+                expected,
             );
         }
     }
@@ -1487,57 +1493,64 @@ mod tests {
     #[test]
     fn locates_dismiss() {
         for (variable, expected) in [
-            ("EQUICORD_TEST_PE", (0x9e56430, [0x2c68, 0x2c70])),
-            ("EQUICORD_TEST_ELF", (0xb1afaa0, [0x29d8, 0x29e0])),
+            ("EQUICORD_TEST_PE", None),
+            ("EQUICORD_TEST_ELF", Some((0x198, 0x390, 0xb1afaa0, [0x29d8, 0x29e0]))),
         ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
             let basics = locate::basics(&image, anchor(&image, b"set-devmode").unwrap()).unwrap();
             let (mouse_down, element_id, views, notify) = prepare_dismiss(&image, basics.into_any).unwrap();
-            assert_eq!(
-                (mouse_down, element_id, (notify - image.base, views)),
-                (0x198, 0x390, expected)
+            assert!(views[0] < views[1], "{variable}");
+            pins::check(
+                &image,
+                "dismiss mouse down offset, element id offset, App::notify, views offsets",
+                (mouse_down, element_id, notify - image.base, views),
+                expected,
             );
         }
     }
 
     #[test]
     fn locates_overlay() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0x995e870), ("EQUICORD_TEST_ELF", 0x1675ce90)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", None), ("EQUICORD_TEST_ELF", Some((0x1675ce90, 8)))] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
             let basics = locate::basics(&image, anchor(&image, b"set-devmode").unwrap()).unwrap();
             let (into_any, interactivity) = prepare_overlay(&image, basics.style_mut).unwrap();
-            assert_eq!((into_any - image.base, interactivity), (expected, 8));
+            pins::check(
+                &image,
+                "overlay deferred into any, interactivity offset",
+                (into_any - image.base, interactivity),
+                expected,
+            );
         }
     }
 
     #[test]
     fn locates_clipboard() {
         for (variable, expected) in [
-            (
-                "EQUICORD_TEST_PE",
-                (0x9e54fb0, 0xc5d4850, [0x9ef5790, 0xe11230], [0x2a120, 0x1b06e40]),
-            ),
+            ("EQUICORD_TEST_PE", None),
             (
                 "EQUICORD_TEST_ELF",
-                (0x171286b0, 0x171182d0, [0x17169cd0, 0xabf6370], [0xab237f1, 0xab237f2]),
+                Some((0x171286b0, 0x171182d0, [0x17169cd0, 0xabf6370], [0xab237f1, 0xab237f2])),
             ),
         ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
             let (read, text, item_drops, text_drops) = prepare_clipboard(&image).unwrap();
-            assert_eq!(
+            pins::check(
+                &image,
+                "clipboard read, text, item drops, text drops",
                 (
                     read - image.base,
                     text - image.base,
                     item_drops.map(|drop| drop - image.base),
                     text_drops.map(|drop| drop - image.base),
                 ),
-                expected
+                expected,
             );
         }
     }
@@ -1545,8 +1558,8 @@ mod tests {
     #[test]
     fn locates_controls() {
         for (variable, expected) in [
-            ("EQUICORD_TEST_PE", [0x98, 0xb0, 0x325, 0x31b]),
-            ("EQUICORD_TEST_ELF", [0x98, 0xb0, 0x315, 0x30b]),
+            ("EQUICORD_TEST_PE", None),
+            ("EQUICORD_TEST_ELF", Some([0x98, 0xb0, 0x315, 0x30b])),
         ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
@@ -1554,12 +1567,14 @@ mod tests {
             let developer_mode = anchor(&image, b"set-devmode").unwrap();
             let basics = locate::basics(&image, developer_mode).unwrap();
             let controls = controls(&image, developer_mode, &basics).unwrap();
-            assert_eq!(
+            pins::check(
+                &image,
+                "switch label, switch description, button scale, button wide offsets",
                 [
                     controls.switch_label,
                     controls.switch_description,
                     controls.button_scale,
-                    controls.button_wide.unwrap_or_default()
+                    controls.button_wide.unwrap_or_default(),
                 ],
                 expected,
             );
@@ -1568,9 +1583,12 @@ mod tests {
 
     #[test]
     fn locates_button_and_switch_fields() {
-        for (variable, fields, trash) in [
-            ("EQUICORD_TEST_PE", (0x312, 0x315), 641),
-            ("EQUICORD_TEST_ELF", (0x302, 0x305), 640),
+        for (variable, expected) in [
+            ("EQUICORD_TEST_PE", None),
+            (
+                "EQUICORD_TEST_ELF",
+                Some(((0x302, 0x305), 0x251, vec![547, 524, 143, 142, 640, 565, 110])),
+            ),
         ] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
@@ -1579,11 +1597,8 @@ mod tests {
             let basics = locate::basics(&image, developer_mode).unwrap();
             let controls = controls(&image, developer_mode, &basics).unwrap();
             let builders = &controls.builders;
-            assert_eq!(prepare_button_fields(&image, builders.button_size), Ok(fields));
-            assert_eq!(
-                prepare_switch_disabled(&image, builders.switch_new, builders.switch_size),
-                Ok(0x251)
-            );
+            let fields = prepare_button_fields(&image, builders.button_size).unwrap();
+            let disabled = prepare_switch_disabled(&image, builders.switch_new, builders.switch_size).unwrap();
             let names = locate::icon_names(&image, "icons/Settings.svg").unwrap();
             let ids: Vec<u16> = [
                 "icons/Settings.svg",
@@ -1597,7 +1612,12 @@ mod tests {
             .iter()
             .map(|&path| names.iter().find(|(name, _)| name == path).unwrap().1)
             .collect();
-            assert_eq!(ids, [547, 524, 143, 142, trash, 565, 110]);
+            pins::check(
+                &image,
+                "button fields, switch disabled offset, control icons",
+                (fields, disabled, ids),
+                expected,
+            );
         }
     }
 }

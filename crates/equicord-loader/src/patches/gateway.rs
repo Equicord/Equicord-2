@@ -104,18 +104,16 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use crate::utils::image::testing::load;
+    use crate::utils::pins;
 
     #[test]
     fn locates_the_frame_handler() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0xeedd290), ("EQUICORD_TEST_ELF", 0x191fa250)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", None), ("EQUICORD_TEST_ELF", Some(0x191fa250))] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
-            assert_eq!(
-                super::frame(&image).map(|at| at - image.base),
-                Ok(expected),
-                "{variable}"
-            );
+            let frame = super::frame(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
+            pins::check(&image, "gateway frame handler", frame - image.base, expected);
         }
     }
 }

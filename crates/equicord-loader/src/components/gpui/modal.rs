@@ -2205,19 +2205,20 @@ impl Gpui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::pins;
 
-    struct Expected<'a> {
+    struct Expected {
         modals: [usize; 10],
         tooltip: (usize, usize),
         views: [usize; 8],
-        confirm: Result<Confirm, &'a str>,
-        scope: Result<usize, &'a str>,
-        avatars: Result<[usize; 8], &'a str>,
-        profile: Result<[usize; 5], &'a str>,
-        inputs: Result<[usize; 7], &'a str>,
+        confirm: Confirm,
+        scope: usize,
+        avatars: [usize; 8],
+        profile: [usize; 5],
+        inputs: [usize; 7],
     }
 
-    fn locates(variable: &str, expected: Expected) {
+    fn locates(variable: &str, inline: Option<Expected>) {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             return;
         };
@@ -2228,7 +2229,10 @@ mod tests {
         )
         .unwrap();
         let entity = m.entity.clone().unwrap();
-        assert_eq!(
+        let refused = |what: &str, refusal: String| -> ! { panic!("{variable}: {what}: {refusal}") };
+        pins::check(
+            &image,
+            "modal settings offset, entity read, entity lookup, entities offset, workspace offset, update, api, confirm offset, builder, body offset",
             [
                 m.settings,
                 rva(entity.read),
@@ -2239,13 +2243,20 @@ mod tests {
                 rva(m.api),
                 m.confirm,
                 rva(m.builder),
-                m.body
+                m.body,
             ],
-            expected.modals
+            inline.as_ref().map(|expected| expected.modals),
         );
-        assert_eq!(prepare_tooltip(&image).unwrap(), expected.tooltip);
+        pins::check(
+            &image,
+            "tooltip offsets",
+            prepare_tooltip(&image).unwrap_or_else(|refusal| refused("tooltip", refusal)),
+            inline.as_ref().map(|expected| expected.tooltip),
+        );
         let v = prepare_views(&image, m.api).unwrap();
-        assert_eq!(
+        pins::check(
+            &image,
+            "modal views open, close, upgrade, modal new, modal child, modal any, modal size, on close",
             [
                 v.open,
                 v.close,
@@ -2254,56 +2265,57 @@ mod tests {
                 rva(v.modal_child),
                 rva(v.modal_any),
                 v.modal_size,
-                v.on_close
+                v.on_close,
             ],
-            expected.views
+            inline.as_ref().map(|expected| expected.views),
         );
-        let confirm = confirm_body(&image, &m).map(|confirm| match confirm {
+        let confirm = match confirm_body(&image, &m).unwrap_or_else(|refusal| refused("confirm", refusal)) {
             Confirm::Records { cancel_drop } => Confirm::Records {
                 cancel_drop: rva(cancel_drop),
             },
             labels @ Confirm::Labels { .. } => labels,
-        });
-        assert_eq!(
-            confirm.as_ref().map_err(String::as_str),
-            expected.confirm.as_ref().map_err(|e| *e)
+        };
+        let scope = prepare_scope(&image).unwrap_or_else(|refusal| refused("scope", refusal));
+        pins::check(
+            &image,
+            "modal scope",
+            rva(scope),
+            inline.as_ref().map(|expected| expected.scope),
         );
-        let scope = prepare_scope(&image).map(rva);
-        assert_eq!(
-            scope.as_ref().map_err(String::as_str),
-            expected.scope.as_ref().map_err(|e| *e)
+        let a = prepare_avatars(&image).unwrap_or_else(|refusal| refused("avatars", refusal));
+        let [session, url, from_string, flag, new, source, into_any] =
+            [a.session, a.url, a.image, a.image_flag, a.new, a.source, a.into_any].map(rva);
+        pins::check(
+            &image,
+            "avatar session, url, from string, flag, new, source, into any, size",
+            [session, url, from_string, flag, new, source, into_any, a.size],
+            inline.as_ref().map(|expected| expected.avatars),
         );
-        let avatars = prepare_avatars(&image).map(|a| {
-            let [session, url, from_string, flag, new, source, into_any] =
-                [a.session, a.url, a.image, a.image_flag, a.new, a.source, a.into_any].map(rva);
-            [session, url, from_string, flag, new, source, into_any, a.size]
-        });
-        assert_eq!(
-            avatars.as_ref().map_err(String::as_str),
-            expected.avatars.as_ref().map_err(|e| *e)
-        );
-        let profile = prepare_profile(&image, m.api).map(|p| {
+        let p = prepare_profile(&image, m.api).unwrap_or_else(|refusal| refused("profile", refusal));
+        pins::check(
+            &image,
+            "profile slot, context, flag, wrapper, drop",
             [
                 p.slot,
                 rva(p.context),
                 p.flag,
                 rva(p.wrapper),
                 rva(profile_drop(&p).unwrap()),
-            ]
-        });
-        assert_eq!(
-            profile.as_ref().map_err(String::as_str),
-            expected.profile.as_ref().map_err(|e| *e)
+            ],
+            inline.as_ref().map(|expected| expected.profile),
         );
-        let inputs = prepare_inputs(&image, entity.lookup).map(|i| {
-            let [lookup, field_new, field_value, input_new, input_child] = [
-                i.lookup.function,
-                i.field_new,
-                i.field_value,
-                i.input_new,
-                i.input_child,
-            ]
-            .map(rva);
+        let i = prepare_inputs(&image, entity.lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
+        let [lookup, field_new, field_value, input_new, input_child] = [
+            i.lookup.function,
+            i.field_new,
+            i.field_value,
+            i.input_new,
+            i.input_child,
+        ]
+        .map(rva);
+        pins::check(
+            &image,
+            "inputs lookup, field new, field value, input new, input child, value offset, field size",
             [
                 lookup,
                 field_new,
@@ -2312,12 +2324,10 @@ mod tests {
                 input_child,
                 i.value_at,
                 i.field_size,
-            ]
-        });
-        assert_eq!(
-            inputs.as_ref().map_err(String::as_str),
-            expected.inputs.as_ref().map_err(|e| *e)
+            ],
+            inline.as_ref().map(|expected| expected.inputs),
         );
+        pins::check(&image, "confirm body", confirm, inline.map(|expected| expected.confirm));
     }
 
     #[test]
@@ -2943,30 +2953,14 @@ mod tests {
 
     #[test]
     fn locates_modal_functions() {
-        locates(
-            "EQUICORD_TEST_PE",
-            Expected {
-                modals: [
-                    0x360, 0x1d095d, 0x9e23430, 0x28, 0x250, 0x9e54fe0, 0x85e1581, 0x8e8, 0x73a2979, 0xf0,
-                ],
-                tooltip: (0x260, 0x329),
-                views: [0x8d8, 0x930, 0x9e5bb60, 0x8f635d0, 0x8560c6d, 0x9680c00, 0x3b0, 0x240],
-                confirm: Ok(Confirm::Records { cancel_drop: 0x9b40e }),
-                scope: Ok(0x86286e0),
-                avatars: Ok([
-                    0x8771838, 0x877eb73, 0x79b59a6, 0x9b0da00, 0xd80a037, 0x88c85e0, 0x995a860, 0x17a,
-                ]),
-                profile: Ok([0xaa8, 0x868489d, 0x51, 0x86aba98, 0x2ee20]),
-                inputs: Ok([0x9e23430, 0xdab42a1, 0xd810a6b, 0x92d5cd0, 0xd851045, 0x98, 0xe8]),
-            },
-        );
+        locates("EQUICORD_TEST_PE", None);
     }
 
     #[test]
     fn locates_linux_modal_functions() {
         locates(
             "EQUICORD_TEST_ELF",
-            Expected {
+            Some(Expected {
                 modals: [
                     0x360, 0xc063ec1, 0xaf77e20, 0x28, 0x238, 0xaf77260, 0xadf37af, 0x8f0, 0x10dbdf5a, 0xf0,
                 ],
@@ -2974,14 +2968,14 @@ mod tests {
                 views: [
                     0x8e0, 0x938, 0xb120070, 0x15c7ea80, 0x155bbb1c, 0x1621e910, 0x368, 0x218,
                 ],
-                confirm: Ok(Confirm::Records { cancel_drop: 0xc1c40a1 }),
-                scope: Ok(0x157207b2),
-                avatars: Ok([
+                confirm: Confirm::Records { cancel_drop: 0xc1c40a1 },
+                scope: 0x157207b2,
+                avatars: [
                     0x15bd162c, 0x15bddf5c, 0xbbaa78e, 0xbbaa8d0, 0x155c7a3f, 0x15cd5750, 0xb6c38f0, 0x179,
-                ]),
-                profile: Ok([0xab0, 0x1568cb5f, 0x51, 0x156f2886, 0xcc1232f]),
-                inputs: Ok([0xaf77e20, 0x108b0432, 0x1513ef4c, 0x15f9e2a0, 0xd13b3ec, 0x98, 0xe8]),
-            },
+                ],
+                profile: [0xab0, 0x1568cb5f, 0x51, 0x156f2886, 0xcc1232f],
+                inputs: [0xaf77e20, 0x108b0432, 0x1513ef4c, 0x15f9e2a0, 0xd13b3ec, 0x98, 0xe8],
+            }),
         );
     }
 
@@ -3010,35 +3004,24 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
-        for (path, crate_starts, referenced) in [
-            (
-                "modal::Modal",
-                &[0x1717b6d5, 0x1718c318, 0x171ca698][..],
-                &[0x1718c318, 0x171ca698][..],
-            ),
-            (
-                "text_input::TextInput",
-                &[0x1717ad11, 0x1718b3e0, 0x171c98e0][..],
-                &[0x1718b3e0, 0x171c98e0][..],
-            ),
-        ] {
+        for path in ["modal::Modal", "text_input::TextInput"] {
             let found: Vec<usize> = hosted_type(&image, path)
                 .unwrap()
                 .into_iter()
                 .map(|at| at - image.base)
                 .collect();
-            assert!(crate_starts.iter().all(|at| found.contains(at)), "{path}");
             let refs: Vec<usize> = found
                 .into_iter()
                 .filter(|&at| !image.lea_refs(image.base + at).is_empty())
                 .collect();
-            assert_eq!(refs, referenced, "{path}");
+            assert!(!refs.is_empty(), "{path}");
+            pins::check(&image, &format!("referenced {path} type names"), refs, None);
         }
     }
 
     #[test]
     fn locates_the_placeholder_setter() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0xd81050a), ("EQUICORD_TEST_ELF", 0x1513ec92)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", None), ("EQUICORD_TEST_ELF", Some(0x1513ec92))] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -3048,8 +3031,8 @@ mod tests {
             )
             .unwrap();
             let inputs = prepare_inputs(&image, m.entity.unwrap().lookup).unwrap();
-            let setter = prepare_placeholder(&image, &inputs).map(|setter| setter - image.base);
-            assert_eq!(setter, Ok(expected), "{variable}");
+            let setter = prepare_placeholder(&image, &inputs).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
+            pins::check(&image, "placeholder setter", setter - image.base, expected);
         }
     }
 }

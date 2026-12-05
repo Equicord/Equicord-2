@@ -1481,6 +1481,7 @@ mod tests {
     use std::ffi::c_void;
 
     use crate::utils::image::Image;
+    use crate::utils::pins;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1544,28 +1545,21 @@ mod tests {
             native.static_bytes.address(),
         ];
         assert_eq!(native.join_drop, join_drop);
-        assert_eq!(
+        assert!(native.layout().is_ok(), "{:?}", native.options);
+        pins::check(
+            &image,
+            "rest spawn, join drop, send bytes, box drop, error drop, body, static bytes",
             found.map(|va| va - image.base),
-            [0xa56cfb0, 0xb9cb666, 0xb620262, 0x2e9d0, 0xb45764a, 0xb61fe01, 0x188759c8]
+            None,
         );
-        assert_eq!(native.layout(), Ok(&super::native::OPTIONS_290));
-        assert_eq!(
-            native.options,
-            super::native::Shape {
-                size: 0x290,
-                parts_content_type: Some(0x1c8),
-                content_type: Some(0x190),
-                flags: Some(0x280)
-            }
+        pins::check(&image, "rest options shape", native.options, None);
+        pins::check(
+            &image,
+            "rest token field",
+            super::native::token_field(&image).unwrap(),
+            None,
         );
-        assert_eq!(
-            super::native::token_field(&image),
-            Ok(super::native::TokenField {
-                client: 0x6e8,
-                no_token: 0xf0
-            })
-        );
-        assert_eq!(native.spawn_args, super::native::SpawnArgs::ZeroThenLocation);
+        pins::check(&image, "rest spawn arguments", native.spawn_args, None);
     }
 
     #[test]
@@ -1585,9 +1579,11 @@ mod tests {
             external.header_next,
             external.header_name,
         ];
-        assert_eq!(
+        pins::check(
+            &image,
+            "rest execute, request, insert, to owned, response drop, header iter, header next, header name",
             found.map(|va| va - image.base),
-            [0xb620324, 0xb640e71, 0xb628376, 0x9d49, 0xb458539, 0xb9952a2, 0xb995cdb, 0x1169bd85]
+            None,
         );
     }
 
@@ -1693,7 +1689,14 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
-        let (start, end) = (image.base + 0xb52801d, image.base + 0xb5280f7);
+        let pinned = |name| pins::address(&image, name).map(|rva| image.base + rva);
+        let (Some(start), Some(end)) = (
+            pinned("rest options default store start"),
+            pinned("rest options default store end"),
+        ) else {
+            println!("no pinned options default store for this build, skipping");
+            return;
+        };
         let code = image.read(start, end - start).unwrap();
         let widest = |register: Register| match register {
             Register::AL | Register::EAX => Register::RAX,
@@ -1881,32 +1884,34 @@ mod tests {
             return;
         };
         let image = map(path.as_ref());
+        let (_memory, loaded) = crate::utils::image::testing::load("EQUICORD_TEST_PE").unwrap();
         assert!(crate::patches::gateway::install(&image).starts_with("gateway: hooked"));
         assert!(super::native::install(&image).starts_with("rest: spawn hooked"));
-        assert_eq!(
-            crate::patches::typing::install(&image),
-            format!("typing: hooked at {:#x}", image.base + 0xabdbc80)
-        );
-        let native = super::native::resolve(&image).unwrap();
-        let found = [
-            native.send_bytes,
-            native.join_drop,
-            native.box_drop,
-            native.error_drop,
-            native.body,
-            native.static_bytes.address(),
-        ];
-        assert_eq!(
-            found.map(|va| va - image.base),
-            [0xb620262, 0xb9cb666, 0x2e9d0, 0xb45764a, 0xb61fe01, 0x188759c8]
-        );
-        let site = image.base + 0x66fbedc;
-        assert_eq!(
-            crate::bridge::patch_builtins(&image),
-            [format!("NoAccountGate: patch 0 at {site:#x}")]
-        );
+        assert!(crate::patches::typing::install(&image).starts_with("typing: hooked at "));
+        let rvas = |image: &Image| {
+            let native = super::native::resolve(image).unwrap();
+            [
+                native.send_bytes,
+                native.join_drop,
+                native.box_drop,
+                native.error_drop,
+                native.body,
+                native.static_bytes.address(),
+            ]
+            .map(|va| va - image.base)
+        };
+        assert_eq!(rvas(&image), rvas(&loaded));
+        let applied = crate::bridge::patch_builtins(&image);
+        let [line] = &applied[..] else {
+            panic!("{applied:?}");
+        };
+        let site = line
+            .strip_prefix("NoAccountGate: patch 0 at 0x")
+            .and_then(|at| usize::from_str_radix(at, 16).ok())
+            .unwrap_or_else(|| panic!("{line}"));
+        let original = loaded.read(loaded.base + site - image.base, 2).unwrap();
         assert_eq!(image.read(site, 2), Some(&[0x90, 0x90][..]));
         crate::patches::declared::toggle("NoAccountGate", false);
-        assert_eq!(image.read(site, 2), Some(&[0x74, 0x06][..]));
+        assert_eq!(image.read(site, 2), Some(original));
     }
 }

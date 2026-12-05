@@ -217,6 +217,8 @@ pub fn get(id: u64) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use crate::utils::pins;
+
     #[test]
     fn the_store_calls_are_the_two_after_the_location_is_loaded() {
         let calls = [0x1010, 0x1040, 0x1080, 0x10c0];
@@ -234,21 +236,26 @@ mod tests {
         };
         let (builder, store) = super::locate(&image).unwrap();
         let rva = |address: usize| address - image.base;
-        assert_eq!(rva(builder), 0x877eb73);
-        assert_eq!(
+        assert_ne!(store.users, store.current);
+        pins::check(&image, "avatar url builder", rva(builder), None);
+        pins::check(
+            &image,
+            "users store read, lookup, release, users offset, current offset",
             (
                 rva(store.read),
                 rva(store.lookup),
                 rva(store.release),
                 store.users,
-                store.current
+                store.current,
             ),
-            (0xaadfff0, 0xbb605c0, 0x3350, 0x3420, 0x89d0)
+            None,
         );
-        assert_eq!(
-            super::store_at(&image, image.base + 0x877e044).err().as_deref(),
-            Some("users map missing")
-        );
+        if let Some(site) = pins::address(&image, "users store without a users map") {
+            assert_eq!(
+                super::store_at(&image, image.base + site).err().as_deref(),
+                Some("users map missing")
+            );
+        }
     }
 
     #[test]

@@ -238,6 +238,7 @@ pub fn enable(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use crate::utils::image::testing::load;
+    use crate::utils::pins;
 
     #[test]
     fn locates_the_devtools_sites() {
@@ -246,14 +247,17 @@ mod tests {
         };
         let (render_je, getter, popout, resolver) = super::locate(&image).unwrap();
         let rva = |at: usize| at - image.base;
-        assert_eq!(
+        assert!(resolver.is_some());
+        pins::check(
+            &image,
+            "devtools render branch, getter, popout, resolver",
             (
                 rva(render_je),
                 rva(getter),
                 popout.into_iter().map(rva).collect::<Vec<_>>(),
-                resolver.map(rva)
+                resolver.map(rva),
             ),
-            (0x5d1f0bf, 0x5d1edd3, vec![0x5d4835d], Some(0x5eb4174))
+            None,
         );
     }
 }

@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 use crate::utils::image::Image;
 
@@ -68,28 +68,67 @@ pub fn abi(image: &Image) -> Result<Abi, Refusal> {
     }
 }
 
-const PAGE: u64 = 0x1000;
+const PAGE: i64 = 0x1000;
 
-#[derive(Clone, Copy)]
-enum Probe {
-    None,
-    Page,
-    Size(i64),
-    Called(i64),
+fn reserves_rsp_by_immediate(ins: &Instruction) -> bool {
+    ins.mnemonic() == Mnemonic::Sub
+        && ins.op0_kind() == OpKind::Register
+        && ins.op0_register() == Register::RSP
+        && matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+}
+
+fn reserved(next: &[Instruction], targets: &HashSet<u64>) -> Option<(i64, usize)> {
+    let (size, taken) = match next {
+        [mov, call, sub, ..]
+            if mov.code() == Code::Mov_r32_imm32
+                && mov.op0_register() == Register::EAX
+                && call.code() == Code::Call_rel32_64
+                && sub.code() == Code::Sub_rm64_r64
+                && sub.op0_kind() == OpKind::Register
+                && sub.op0_register() == Register::RSP
+                && sub.op1_register() == Register::RAX =>
+        {
+            (i64::from(mov.immediate32()), 3)
+        }
+        [sub, store, then, ..]
+            if reserves_rsp_by_immediate(sub)
+                && sub.immediate(1) as i64 == PAGE
+                && store.code() == Code::Mov_rm64_imm32
+                && store.memory_base() == Register::RSP
+                && store.memory_index() == Register::None
+                && store.memory_displacement64() == 0
+                && store.immediate(1) == 0
+                && reserves_rsp_by_immediate(then) =>
+        {
+            (PAGE, 2)
+        }
+        _ => return None,
+    };
+    next[1..taken]
+        .iter()
+        .all(|ins| !targets.contains(&ins.ip()))
+        .then_some((size, taken))
 }
 
 pub fn read(code: &[u8], start: usize, abi: Abi) -> Result<usize, Refusal> {
     let (registers, first_stack_argument) = (abi.registers(), abi.first_stack_argument());
-    let targets: HashSet<u64> = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+    let instructions: Vec<Instruction> = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
         .into_iter()
+        .collect();
+    let targets: HashSet<u64> = instructions
+        .iter()
         .filter(|ins| matches!(ins.op0_kind(), OpKind::NearBranch64) && ins.mnemonic() != Mnemonic::Call)
         .map(|ins| ins.near_branch_target())
         .collect();
     let (mut frame, mut base, mut prologue, mut highest) = (0i64, None, true, registers);
     let (mut body, mut epilogue) = (0i64, false);
     let mut pushed_immediate = None;
-    let mut probe = Probe::None;
-    for ins in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
+    let mut skipped = 0;
+    for (index, ins) in instructions.iter().enumerate() {
+        if skipped > 0 {
+            skipped -= 1;
+            continue;
+        }
         let at = ins.ip() as usize;
         if ins.is_invalid() {
             return Err(Refusal::UnknownFrame(at));
@@ -112,37 +151,11 @@ pub fn read(code: &[u8], start: usize, abi: Abi) -> Result<usize, Refusal> {
         let immediate = |operand: OpKind| matches!(operand, OpKind::Immediate8to64 | OpKind::Immediate32to64);
         let target = (ins.op0_kind() == OpKind::Register).then(|| ins.op0_register());
         if prologue {
-            let next = match (probe, ins.code()) {
-                (Probe::Page, Code::Mov_rm64_imm32)
-                    if ins.memory_base() == Register::RSP
-                        && ins.memory_index() == Register::None
-                        && ins.memory_displacement64() == 0
-                        && ins.immediate(1) == 0 =>
-                {
-                    Some(Probe::None)
-                }
-                (_, Code::Mov_r32_imm32) if ins.op0_register() == Register::EAX => {
-                    Some(Probe::Size(i64::from(ins.immediate32())))
-                }
-                (Probe::Size(size), Code::Call_rel32_64) => Some(Probe::Called(size)),
-                (Probe::Called(size), Code::Sub_rm64_r64)
-                    if target == Some(Register::RSP) && ins.op1_register() == Register::RAX =>
-                {
-                    frame += size;
-                    Some(Probe::None)
-                }
-                _ => None,
-            };
-            if let Some(next) = next {
-                probe = next;
+            if let Some((size, taken)) = reserved(&instructions[index..], &targets) {
+                frame += size;
+                skipped = taken - 1;
                 continue;
             }
-            probe = match (ins.mnemonic(), target) {
-                (Mnemonic::Sub, Some(Register::RSP)) if immediate(ins.op1_kind()) && ins.immediate(1) == PAGE => {
-                    Probe::Page
-                }
-                _ => Probe::None,
-            };
         }
         let mut pushed = 0;
         match (ins.mnemonic(), target) {
@@ -375,6 +388,32 @@ mod tests {
         );
         let uncalled = [0x55, 0xB8, 0x28, 0x10, 0x00, 0x00, 0x48, 0x29, 0xC4, 0xC3];
         assert_eq!(read(&uncalled, 0x1000, Abi::Win64), Err(Refusal::UnknownFrame(0x1006)));
+    }
+
+    #[test]
+    fn a_size_moved_into_eax_without_the_probe_ends_the_prologue() {
+        let reserved_in_the_body = [
+            0x48, 0x83, 0xEC, 0x28, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x83, 0xEC, 0x10, 0x85, 0xC9, 0x74, 0x06, 0x48,
+            0x83, 0xC4, 0x10, 0xEB, 0x04, 0x48, 0x83, 0xC4, 0x10, 0x48, 0x8B, 0x44, 0x24, 0x50, 0x48, 0x83, 0xC4, 0x28,
+            0xC3,
+        ];
+        assert_eq!(
+            read(&reserved_in_the_body, 0x1000, Abi::Win64),
+            Err(Refusal::UnknownFrame(0x100F))
+        );
+        let popped_in_the_body = [
+            0x53, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x5B, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3,
+        ];
+        assert_eq!(read(&popped_in_the_body, 0x1000, Abi::SysV), Ok(7));
+    }
+
+    #[test]
+    fn a_page_store_without_another_page_ends_the_prologue() {
+        let code = [
+            0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00, 0x48, 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00, 0x53, 0x85, 0xFF,
+            0x74, 0x00, 0x5B, 0xC3,
+        ];
+        assert_eq!(read(&code, 0x1000, Abi::SysV), Err(Refusal::UnknownFrame(0x1012)));
     }
 
     #[test]

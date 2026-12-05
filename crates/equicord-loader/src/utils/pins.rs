@@ -619,6 +619,8 @@ impl Pins {
     }
 
     pub fn list<T: Pinned>(&mut self, name: &str, found: impl IntoIterator<Item = T>) {
+        let found: Vec<T> = found.into_iter().collect();
+        self.pin(&format!("{name}.count"), Count(found.len()));
         for (index, value) in found.into_iter().enumerate() {
             self.pin(&format!("{name}.{index}"), value);
         }
@@ -630,9 +632,12 @@ impl Pins {
     }
 
     pub fn addresses(&mut self, name: &str, found: impl IntoIterator<Item = usize>) {
-        for (index, at) in found.into_iter().enumerate() {
-            self.address(&format!("{name}.{index}"), at);
-        }
+        let base = self.base;
+        let rvas: Vec<Address> = found
+            .into_iter()
+            .map(|at| Address(at.checked_sub(base).expect("an address inside the image")))
+            .collect();
+        self.list(name, rvas);
     }
 
     pub fn offset(&mut self, name: &str, found: usize) {
@@ -712,8 +717,8 @@ impl Drop for Pins {
 #[cfg(test)]
 mod tests {
     use super::{
-        identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Offset, PinError, Run, Snapshot,
-        UpdateInCi,
+        identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Offset, PinError, Pins, Run, Snapshot,
+        Target, UpdateInCi,
     };
     use crate::utils::image::Image;
     use std::ffi::OsStr;
@@ -744,6 +749,33 @@ mod tests {
 
     fn identify(bytes: &[u8]) -> Result<String, IdentityError> {
         identity(&Image::new(bytes.as_ptr() as usize, bytes.len())).map(|identity| identity.build)
+    }
+
+    fn scratch(test: &str, text: &str) -> Target {
+        let folder = std::env::temp_dir().join(format!("equicord-pins-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("{test}.txt"));
+        std::fs::write(&path, text).unwrap();
+        Target {
+            path,
+            header: "A made-up build.".to_owned(),
+            label: "made-up build 1".to_owned(),
+            variable: "EQUICORD_TEST_PE",
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a.items.count on made-up build 1 is 1, pinned 2.")]
+    fn a_shorter_list_fails_on_its_count() {
+        let target = scratch(
+            "shorter_list",
+            "a.items.count = 2
+a.items.0 = 0x10
+a.items.1 = 0x20
+",
+        );
+        let mut pins = Pins::begin(target, 0, "a", Run::Check);
+        pins.list("items", [Address(0x10)]);
     }
 
     #[test]

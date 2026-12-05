@@ -54,6 +54,7 @@ fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
 
 #[cfg(windows)]
 mod native {
+    use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::OnceLock;
@@ -404,14 +405,6 @@ mod native {
         calls.filter(|target| !(start..end).contains(target)).collect()
     }
 
-    fn located(image: &Image, file: &[u8], line: u32, col: u32) -> Vec<usize> {
-        image
-            .location(file, line, col)
-            .into_iter()
-            .flat_map(|at| image.lea_refs(at))
-            .collect()
-    }
-
     fn decoded(image: &Image, start: usize, end: usize) -> Vec<Instruction> {
         let code = image.read(start, end - start).unwrap_or_default();
         Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
@@ -640,22 +633,40 @@ mod native {
                 .map(|bytes| usize::from_le_bytes(bytes.try_into().unwrap()))
         };
 
-        // Bytes::split_off makes empty Bytes with the static vtable, the only lea there pointing at code.
-        let split = function(image, "Bytes::split_off", located(image, b"bytes.rs", 533, 9))?;
-        let (start, end) = image
-            .function_bounds(split)
-            .ok_or("Bytes::split_off has no unwind info")?;
-        let split = image.read(start, end - start).unwrap_or_default();
-        let mut vtables: Vec<_> = Decoder::with_ip(64, split, start as u64, DecoderOptions::NONE)
+        // Bytes::new() makes empty Bytes with the static vtable, the only lea pointing at code behind several panics.
+        let mut vtable_lines: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        for location in image.locations_at_column(b"bytes.rs", 9) {
+            let line = image
+                .read(location + 16, 4)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u32::from_le_bytes)
+                .ok_or("bytes.rs location outside image")?;
+            for (start, end) in image
+                .lea_refs(location)
+                .into_iter()
+                .filter_map(|site| image.function_bounds(site))
+            {
+                let body = image.read(start, end - start).unwrap_or_default();
+                let vtables = Decoder::with_ip(64, body, start as u64, DecoderOptions::NONE)
+                    .into_iter()
+                    .filter(|ins| ins.code() == Code::Lea_r64_m && ins.is_ip_rel_memory_operand())
+                    .map(|ins| ins.ip_rel_memory_address() as usize)
+                    .filter(|&at| word(at).is_some_and(|slot| (code.base..code.base + code.size).contains(&slot)));
+                for vtable in vtables {
+                    vtable_lines.entry(vtable).or_default().push(line);
+                }
+            }
+        }
+        let shared: Vec<usize> = vtable_lines
             .into_iter()
-            .filter(|ins| ins.code() == Code::Lea_r64_m && ins.is_ip_rel_memory_operand())
-            .map(|ins| ins.ip_rel_memory_address() as usize)
-            .filter(|&at| word(at).is_some_and(|slot| (code.base..code.base + code.size).contains(&slot)))
+            .filter_map(|(vtable, mut lines)| {
+                lines.sort_unstable();
+                lines.dedup();
+                (lines.len() > 1).then_some(vtable)
+            })
             .collect();
-        vtables.sort_unstable();
-        vtables.dedup();
-        let [static_bytes] = vtables[..] else {
-            return Err(format!("static Bytes vtable not unique ({} matches)", vtables.len()));
+        let [static_bytes] = shared[..] else {
+            return Err(format!("static Bytes vtable not unique ({} matches)", shared.len()));
         };
 
         let poll_sites = image.locations_at_column(b"http/src/client.rs", 22);
@@ -890,7 +901,7 @@ mod native {
 
         // hyper's h1 encode calls write_headers (HeaderMap::iter, Iter::next, HeaderName::as_str,
         // Vec::extend) and its title case twin, which starts with the same three. Encode calls as_str too.
-        let encode = function(image, "hyper encode", located(image, b"h1/role.rs", 1473, 13))?;
+        let encode = function(image, "hyper encode", image.column_refs(b"h1/role.rs", 13))?;
         let encode_calls = callees(image, encode);
         let lists: Vec<Vec<usize>> = encode_calls
             .iter()

@@ -244,7 +244,12 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Options>, S
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(None),
             Some("--env") => print_env = true,
-            Some("--repo") => repo = Some(PathBuf::from(args.next().ok_or("--repo needs a path.")?)),
+            Some("--repo") => {
+                if repo.is_some() {
+                    return Err("--repo is given twice.".to_owned());
+                }
+                repo = Some(PathBuf::from(args.next().ok_or("--repo needs a path.")?));
+            }
             Some("--") => {
                 test_args.extend(args.by_ref());
             }
@@ -379,6 +384,29 @@ fn remove_file_if_present(path: &Path) -> Result<(), ImageError> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameCase {
+    Exact,
+    Ignored,
+}
+
+impl NameCase {
+    fn host() -> NameCase {
+        if cfg!(windows) {
+            NameCase::Ignored
+        } else {
+            NameCase::Exact
+        }
+    }
+}
+
+fn is_test_variable(name: &str, case: NameCase) -> bool {
+    match case {
+        NameCase::Exact => name.starts_with(TEST_VARIABLE_PREFIX),
+        NameCase::Ignored => name.to_ascii_uppercase().starts_with(TEST_VARIABLE_PREFIX),
+    }
+}
+
 fn lock_target(dir: &Path) -> Result<File, ImageError> {
     let path = dir.join(LOCK_FILE);
     let file = OpenOptions::new()
@@ -406,7 +434,10 @@ fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<Te
         .args(test_args)
         .stdout(Stdio::piped());
     for (name, _) in std::env::vars_os() {
-        if name.to_str().is_some_and(|name| name.starts_with(TEST_VARIABLE_PREFIX)) {
+        if name
+            .to_str()
+            .is_some_and(|name| is_test_variable(name, NameCase::host()))
+        {
             command.env_remove(name);
         }
     }
@@ -577,6 +608,24 @@ mod tests {
     fn refuses_test_args_in_env_mode() {
         assert!(parse_args(args(&["--env", "--", "gpui"])).is_err());
         assert_eq!(parse_args(args(&["--env"])).unwrap().unwrap().mode, Mode::PrintEnv);
+    }
+
+    #[test]
+    fn refuses_a_second_repo() {
+        assert_eq!(
+            parse_args(args(&["--repo", "a", "--repo", "b"])).unwrap_err(),
+            "--repo is given twice."
+        );
+    }
+
+    #[test]
+    fn clears_inherited_test_variables_by_the_host_rules() {
+        assert!(is_test_variable("EQUICORD_TEST_PE", NameCase::Exact));
+        assert!(!is_test_variable("equicord_test_pe", NameCase::Exact));
+        assert!(is_test_variable("equicord_test_pe", NameCase::Ignored));
+        assert!(is_test_variable("Equicord_Test_Macho", NameCase::Ignored));
+        assert!(!is_test_variable("EQUICORD_IMAGES_MANIFEST_URL", NameCase::Ignored));
+        assert!(!is_test_variable("MY_EQUICORD_TEST_PE", NameCase::Ignored));
     }
 
     #[test]

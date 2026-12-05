@@ -119,7 +119,6 @@ static OVERLAY: OnceLock<(usize, usize)> = OnceLock::new();
 // Interactivity mouse_down_listeners and element_id offsets, the Window rendered view stack
 // (ptr, len) offsets and App::notify. See docs/re/select.md.
 static DISMISS: OnceLock<(usize, usize, [usize; 2], usize)> = OnceLock::new();
-static RENDER_WINDOW: AtomicUsize = AtomicUsize::new(0);
 const STYLE_REFINEMENT_SIZE: usize = 0x280;
 // App's clipboard read, ClipboardItem::text and the drops of the item and the text.
 static CLIPBOARD: OnceLock<(usize, usize, [usize; 2], [usize; 2])> = OnceLock::new();
@@ -132,12 +131,7 @@ static CLICK_APP: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_APP: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_SKIP_LOGGED: OnceLock<()> = OnceLock::new();
 
-pub fn with_window<R>(app: *mut c_void, window: *mut c_void, render: impl FnOnce() -> R) -> R {
-    RENDER_WINDOW.store(window as usize, Ordering::Relaxed);
-    let rendered = modal::with_window(app, window, render);
-    RENDER_WINDOW.store(0, Ordering::Relaxed);
-    rendered
-}
+pub use modal::with_window;
 
 pub fn render_with_app<R>(app: *mut c_void, render: impl FnOnce() -> R) -> R {
     IMAGE_APP.store(app as usize, Ordering::Relaxed);

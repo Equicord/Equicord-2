@@ -171,7 +171,7 @@ struct InputBuffer([u8; 0x300]);
 struct AvatarBuffer([u8; 0x200]);
 // The app and window while our modal renders, for content that reads Phoenix state.
 static RENDER_APP: AtomicUsize = AtomicUsize::new(0);
-static RENDER_WINDOW: AtomicUsize = AtomicUsize::new(0);
+pub(super) static RENDER_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static WORKSPACE: AtomicU64 = AtomicU64::new(0);
 // Byte copy of the settings view's api Workspace handle, refreshed on every settings render.
 static WEAK: Mutex<[u8; 0x20]> = Mutex::new([0; 0x20]);

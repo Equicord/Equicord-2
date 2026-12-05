@@ -249,7 +249,9 @@ fn effect(ins: &Instruction) -> Effect {
             OpKind::Register => Effect::PushRegister,
             _ => Effect::PushValue,
         },
-        Mnemonic::Pop if ins.op0_kind() == OpKind::Register && !into(Register::RSP) => Effect::Pop,
+        Mnemonic::Pop if !into(Register::RSP) => Effect::Pop,
+        Mnemonic::Popfq => Effect::Pop,
+        Mnemonic::Leave => Effect::RestoreFromFramePointer,
         Mnemonic::Sub if into(Register::RSP) => immediate(ins, 1).map_or(Effect::OtherStackChange, Effect::Reserve),
         Mnemonic::Add if into(Register::RSP) => immediate(ins, 1).map_or(Effect::OtherStackChange, Effect::Release),
         Mnemonic::Lea
@@ -881,6 +883,31 @@ mod tests {
         assert_eq!(
             read(&code, 0x1000, Abi::Win64, no_probe),
             Err(Refusal::FrameUnderflow(0x1007))
+        );
+    }
+
+    #[test]
+    fn a_pop_into_memory_lowers_the_frame() {
+        let code = [
+            0x48, 0x89, 0xF8, 0x50, 0x8F, 0x44, 0x24, 0xF0, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3,
+        ];
+        assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(7));
+    }
+
+    #[test]
+    fn a_pop_into_the_flags_lowers_the_frame() {
+        let code = [0x48, 0x89, 0xF8, 0x50, 0x9D, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3];
+        assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(7));
+    }
+
+    #[test]
+    fn leave_restores_the_stack_pointer_from_rbp() {
+        let code = [
+            0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x48, 0x83, 0xEC, 0x10, 0xC9, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3,
+        ];
+        assert_eq!(
+            read(&code, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::StackReadAfterRestore(0x100B))
         );
     }
 

@@ -547,6 +547,7 @@ fn api_slot(app: *mut c_void, slot: usize) -> Option<usize> {
 
 static OPENS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn opens() -> u64 {
     OPENS.load(Ordering::Relaxed)
 }
@@ -597,6 +598,7 @@ unsafe extern "C" fn on_open_view(
 static MODAL_VIEW: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: app is the &mut App of the GPUI thread, as a deferred task gets it.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub unsafe fn redraw_modal(app: *mut c_void) {
     let view = MODAL_VIEW.load(Ordering::Relaxed);
     if view != 0 {

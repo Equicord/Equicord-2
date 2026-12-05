@@ -13,7 +13,9 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 use locate::direct_calls;
 pub use locate::{abi, anchor, asset_loader, call_target, install, readiness, sidebar, SharedString, Sidebar};
 use locate::{Basics, Builders, RasterArg, Style, BASICS, PREPARED};
-pub use modal::{opens, prepare_modals, redraw_modal, remember_workspace, Ask};
+#[cfg(windows)]
+pub use modal::{opens, redraw_modal};
+pub use modal::{prepare_modals, remember_workspace, Ask};
 pub use widgets::Choice;
 
 #[repr(C, align(16))]

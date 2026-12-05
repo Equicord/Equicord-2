@@ -262,7 +262,7 @@ fn refusal(response: &rest::Response) -> String {
     let error: Value = serde_json::from_str(&response.text).unwrap_or_default();
     match (error["code"].as_u64(), error["message"].as_str()) {
         (Some(code), Some(message)) => {
-            let message: String = message.chars().take(80).collect();
+            let message: String = message.chars().filter(|c| !c.is_control()).take(80).collect();
             format!("status {}, code {code}: {message}", response.status)
         }
         _ => format!("status {} with {} bytes", response.status, response.text.len()),
@@ -954,6 +954,10 @@ mod tests {
         assert_eq!(
             refusal(&response(r#"{"message": "404: Not Found", "code": 0}"#)),
             "status 404, code 0: 404: Not Found"
+        );
+        assert_eq!(
+            refusal(&response(r#"{"code":1,"message":"x\n[loader] forged"}"#)),
+            "status 404, code 1: x[loader] forged"
         );
         assert_eq!(refusal(&response("not found")), "status 404 with 9 bytes");
         assert_eq!(refusal(&response(r#"{"code":"x"}"#)), "status 404 with 12 bytes");

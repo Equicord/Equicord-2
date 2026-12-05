@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ops::Range;
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
@@ -49,14 +50,23 @@ const CHKSTK: [u8; 78] = [
     0x10, 0xC3,
 ];
 
+const PAGE: i64 = 0x1000;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
     Arm64,
-    NoFunction(usize),
-    Unreadable,
-    UnknownFrame(usize),
+    NotAFunctionStart(usize),
+    OutsideImage,
+    Undecodable(usize),
     TailJump { at: usize, target: usize },
     NotStackProbe { at: usize, target: usize },
+    UnknownStackChange(usize),
+    PushInPrologue(usize),
+    BranchWithPushedValue(usize),
+    BranchWithChangedFrame(usize),
+    FrameUnderflow(usize),
+    StackReadAfterRestore(usize),
+    IndexedStackRead(usize),
     Fewer(usize),
     More(usize),
 }
@@ -64,21 +74,40 @@ pub enum Refusal {
 impl Refusal {
     pub fn describe(&self, what: &str, forwarded: usize) -> String {
         match self {
-            Refusal::Arm64 => format!("{what} is arm64 code, the argument check reads only x86-64"),
-            Refusal::NoFunction(at) => format!("{what} at {at:#x} does not start a function"),
-            Refusal::Unreadable => format!("{what} code outside the image"),
-            Refusal::UnknownFrame(at) => format!("{what} stack frame not understood at {at:#x}"),
-            Refusal::NotStackProbe { at, target } => {
-                format!("{what} reserves its frame by a call at {at:#x} to {target:#x}, which is not the stack probe")
+            Refusal::Arm64 => format!("{what} is arm64 code, and the argument check reads only x86-64 code."),
+            Refusal::NotAFunctionStart(at) => format!("{what} at {at:#x} is not the start of a function."),
+            Refusal::OutsideImage => format!("{what} lies outside the image."),
+            Refusal::Undecodable(at) => format!("{what} has bytes at {at:#x} that do not decode."),
+            Refusal::TailJump { at, target } => format!(
+                "{what} jumps out of the function at {at:#x} to {target:#x}, where the argument check cannot follow."
+            ),
+            Refusal::NotStackProbe { at, target } => format!(
+                "{what} reserves its stack at {at:#x} through a call to {target:#x}, which is not the stack probe."
+            ),
+            Refusal::UnknownStackChange(at) => {
+                format!("{what} moves the stack pointer at {at:#x} in a way the argument check does not follow.")
             }
-            Refusal::TailJump { at, target } => {
-                format!("{what} jumps out of the function at {at:#x} to {target:#x}, past the argument check")
+            Refusal::PushInPrologue(at) => {
+                format!("{what} pushes something other than a register at {at:#x} before its body starts.")
+            }
+            Refusal::BranchWithPushedValue(at) => {
+                format!("{what} branches while the value it pushed at {at:#x} is still on the stack.")
+            }
+            Refusal::BranchWithChangedFrame(at) => {
+                format!("{what} branches at {at:#x} with a different stack depth than its body starts with.")
+            }
+            Refusal::FrameUnderflow(at) => format!("{what} releases more stack at {at:#x} than it reserved."),
+            Refusal::StackReadAfterRestore(at) => {
+                format!("{what} reads the stack at {at:#x} after restoring the stack pointer from rbp.")
+            }
+            Refusal::IndexedStackRead(at) => {
+                format!("{what} reads the stack through an index register at {at:#x}.")
             }
             Refusal::Fewer(found) => {
-                format!("{what} reads {found} arguments, fewer than the {forwarded} the detour forwards")
+                format!("{what} reads {found} arguments, fewer than the {forwarded} its hook passes on.")
             }
             Refusal::More(found) => {
-                format!("{what} reads {found} arguments, more than the {forwarded} the detour forwards")
+                format!("{what} reads {found} arguments, more than the {forwarded} its hook passes on.")
             }
         }
     }
@@ -101,192 +130,343 @@ pub fn stack_probe(image: &Image, abi: Abi) -> impl Fn(usize) -> bool + '_ {
     }
 }
 
-const PAGE: i64 = 0x1000;
-
-fn reserves_rsp_by_immediate(ins: &Instruction) -> bool {
-    ins.mnemonic() == Mnemonic::Sub
-        && ins.op0_kind() == OpKind::Register
-        && ins.op0_register() == Register::RSP
-        && matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+fn is_register(ins: &Instruction, operand: u32, register: Register) -> bool {
+    ins.op_kind(operand) == OpKind::Register && ins.op_register(operand) == register
 }
 
-fn reserved(
+fn immediate(ins: &Instruction, operand: u32) -> Option<i64> {
+    matches!(ins.op_kind(operand), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+        .then(|| ins.immediate(operand) as i64)
+}
+
+fn rsp_reserved_by(ins: &Instruction) -> Option<i64> {
+    (ins.mnemonic() == Mnemonic::Sub && is_register(ins, 0, Register::RSP))
+        .then(|| immediate(ins, 1))
+        .flatten()
+}
+
+fn leaves_function(ins: &Instruction, function: &Range<usize>) -> Option<usize> {
+    let target = ins.near_branch_target() as usize;
+    (ins.op0_kind() == OpKind::NearBranch64 && ins.mnemonic() != Mnemonic::Call && !function.contains(&target))
+        .then_some(target)
+}
+
+fn writes_rbp(info: &mut InstructionInfoFactory, ins: &Instruction) -> bool {
+    info.info(ins).used_registers().iter().any(|used| {
+        used.register().full_register() == Register::RBP
+            && matches!(
+                used.access(),
+                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            )
+    })
+}
+
+struct Reserved {
+    size: i64,
+    instructions: usize,
+}
+
+fn probe_call(next: &[Instruction], probe: &dyn Fn(usize) -> bool) -> Result<Option<Reserved>, Refusal> {
+    let [mov, call, sub, ..] = next else {
+        return Ok(None);
+    };
+    if mov.code() != Code::Mov_r32_imm32
+        || mov.op0_register() != Register::EAX
+        || call.code() != Code::Call_rel32_64
+        || sub.code() != Code::Sub_rm64_r64
+        || !is_register(sub, 0, Register::RSP)
+        || sub.op1_register() != Register::RAX
+    {
+        return Ok(None);
+    }
+    let target = call.near_branch_target() as usize;
+    if !probe(target) {
+        return Err(Refusal::NotStackProbe {
+            at: call.ip() as usize,
+            target,
+        });
+    }
+    Ok(Some(Reserved {
+        size: i64::from(mov.immediate32()),
+        instructions: 3,
+    }))
+}
+
+fn probed_page(next: &[Instruction]) -> Option<Reserved> {
+    let [sub, store, then, ..] = next else {
+        return None;
+    };
+    (rsp_reserved_by(sub) == Some(PAGE)
+        && store.code() == Code::Mov_rm64_imm32
+        && store.memory_base() == Register::RSP
+        && store.memory_index() == Register::None
+        && store.memory_displacement64() == 0
+        && store.immediate(1) == 0
+        && rsp_reserved_by(then).is_some())
+    .then_some(Reserved {
+        size: PAGE,
+        instructions: 2,
+    })
+}
+
+fn reserved_frame(
     next: &[Instruction],
     targets: &HashSet<u64>,
     probe: &dyn Fn(usize) -> bool,
-) -> Result<Option<(i64, usize)>, Refusal> {
-    let (size, taken) = match next {
-        [mov, call, sub, ..]
-            if mov.code() == Code::Mov_r32_imm32
-                && mov.op0_register() == Register::EAX
-                && call.code() == Code::Call_rel32_64
-                && sub.code() == Code::Sub_rm64_r64
-                && sub.op0_kind() == OpKind::Register
-                && sub.op0_register() == Register::RSP
-                && sub.op1_register() == Register::RAX =>
-        {
-            let target = call.near_branch_target() as usize;
-            if !probe(target) {
-                return Err(Refusal::NotStackProbe {
-                    at: call.ip() as usize,
-                    target,
-                });
-            }
-            (i64::from(mov.immediate32()), 3)
-        }
-        [sub, store, then, ..]
-            if reserves_rsp_by_immediate(sub)
-                && sub.immediate(1) as i64 == PAGE
-                && store.code() == Code::Mov_rm64_imm32
-                && store.memory_base() == Register::RSP
-                && store.memory_index() == Register::None
-                && store.memory_displacement64() == 0
-                && store.immediate(1) == 0
-                && reserves_rsp_by_immediate(then) =>
-        {
-            (PAGE, 2)
-        }
-        _ => return Ok(None),
+) -> Result<Option<Reserved>, Refusal> {
+    let reserved = match probe_call(next, probe)? {
+        Some(reserved) => Some(reserved),
+        None => probed_page(next),
     };
-    Ok(next[1..taken]
-        .iter()
-        .all(|ins| !targets.contains(&ins.ip()))
-        .then_some((size, taken)))
+    Ok(reserved.filter(|reserved| {
+        next[1..reserved.instructions]
+            .iter()
+            .all(|ins| !targets.contains(&ins.ip()))
+    }))
 }
 
-pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) -> Result<usize, Refusal> {
-    let (registers, first_stack_argument) = (abi.registers(), abi.first_stack_argument());
-    let instructions: Vec<Instruction> = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
-        .into_iter()
-        .collect();
-    let targets: HashSet<u64> = instructions
-        .iter()
-        .filter(|ins| matches!(ins.op0_kind(), OpKind::NearBranch64) && ins.mnemonic() != Mnemonic::Call)
-        .map(|ins| ins.near_branch_target())
-        .collect();
-    let (mut frame, mut base, mut prologue, mut highest) = (0i64, None, true, registers);
-    let (mut body, mut body_base, mut epilogue) = (0i64, None, false);
-    let mut pushed_immediate = None;
-    let mut info = InstructionInfoFactory::new();
-    let mut skipped = 0;
-    for (index, ins) in instructions.iter().enumerate() {
-        if skipped > 0 {
-            skipped -= 1;
-            continue;
+enum Effect {
+    PushRegister,
+    PushImmediate,
+    PushMemory,
+    Pop,
+    Reserve(i64),
+    Release(i64),
+    FramePointerAt(i64),
+    FramePointerCopy,
+    RestoreFromFramePointer,
+    OtherStackChange,
+    Jump,
+    ConditionalJump,
+    Exit,
+    Other,
+}
+
+fn effect(ins: &Instruction) -> Effect {
+    let into = |register| is_register(ins, 0, register);
+    match ins.mnemonic() {
+        Mnemonic::Pushfq | Mnemonic::Enter => Effect::OtherStackChange,
+        Mnemonic::Push => match ins.op0_kind() {
+            OpKind::Register => Effect::PushRegister,
+            OpKind::Immediate8to64 | OpKind::Immediate32to64 => Effect::PushImmediate,
+            _ => Effect::PushMemory,
+        },
+        Mnemonic::Pop if ins.op0_kind() == OpKind::Register && !into(Register::RSP) => Effect::Pop,
+        Mnemonic::Sub if into(Register::RSP) => immediate(ins, 1).map_or(Effect::OtherStackChange, Effect::Reserve),
+        Mnemonic::Add if into(Register::RSP) => immediate(ins, 1).map_or(Effect::OtherStackChange, Effect::Release),
+        Mnemonic::Lea
+            if into(Register::RBP) && ins.memory_base() == Register::RSP && ins.memory_index() == Register::None =>
+        {
+            Effect::FramePointerAt(ins.memory_displacement64() as i64)
         }
+        Mnemonic::Mov if into(Register::RBP) && ins.op1_register() == Register::RSP => Effect::FramePointerCopy,
+        Mnemonic::Mov | Mnemonic::Lea
+            if into(Register::RSP) && (ins.memory_base() == Register::RBP || ins.op1_register() == Register::RBP) =>
+        {
+            Effect::RestoreFromFramePointer
+        }
+        _ if into(Register::RSP) => Effect::OtherStackChange,
+        Mnemonic::Jmp => Effect::Jump,
+        Mnemonic::Ret | Mnemonic::Ud2 | Mnemonic::Int3 => Effect::Exit,
+        _ if ins.is_jcc_short_or_near() => Effect::ConditionalJump,
+        _ => Effect::Other,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Prologue,
+    Body,
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    depth: i64,
+    base: Option<i64>,
+}
+
+struct Reader<'a> {
+    abi: Abi,
+    function: Range<usize>,
+    targets: HashSet<u64>,
+    probe: &'a dyn Fn(usize) -> bool,
+    info: InstructionInfoFactory,
+    phase: Phase,
+    frame: Frame,
+    body: Frame,
+    restored: bool,
+    pushed_immediate: Option<usize>,
+    highest: usize,
+}
+
+impl Reader<'_> {
+    fn start_body(&mut self, base: Option<i64>) {
+        self.phase = Phase::Body;
+        self.body = Frame {
+            depth: self.frame.depth,
+            base,
+        };
+    }
+
+    fn back_to_body(&mut self) {
+        self.frame = self.body;
+        self.restored = false;
+    }
+
+    fn branch(&self, at: usize) -> Result<(), Refusal> {
+        if self.frame.depth == self.body.depth {
+            Ok(())
+        } else {
+            Err(Refusal::BranchWithChangedFrame(at))
+        }
+    }
+
+    fn prologue_step(&mut self, effect: Effect, at: usize, base_before: Option<i64>) -> Result<(), Refusal> {
+        match effect {
+            Effect::PushRegister => self.frame.depth += 8,
+            Effect::Reserve(size) => self.frame.depth += size,
+            Effect::PushImmediate | Effect::PushMemory => return Err(Refusal::PushInPrologue(at)),
+            Effect::Release(_) | Effect::RestoreFromFramePointer | Effect::OtherStackChange => {
+                return Err(Refusal::UnknownStackChange(at))
+            }
+            Effect::FramePointerAt(displacement) => {
+                self.frame.base = Some(self.frame.depth - displacement);
+                self.start_body(self.frame.base);
+            }
+            Effect::FramePointerCopy => self.frame.base = Some(self.frame.depth),
+            Effect::Pop => {
+                self.start_body(base_before);
+                self.frame.depth -= 8;
+            }
+            Effect::Jump | Effect::ConditionalJump | Effect::Exit | Effect::Other => self.start_body(self.frame.base),
+        }
+        Ok(())
+    }
+
+    fn body_step(&mut self, effect: Effect, at: usize) -> Result<i64, Refusal> {
+        let mut after = 0;
+        match effect {
+            Effect::PushRegister | Effect::PushMemory => after = 8,
+            Effect::PushImmediate => self.pushed_immediate = Some(at),
+            Effect::Pop => self.frame.depth -= 8,
+            Effect::Reserve(size) => after = size,
+            Effect::Release(size) => self.frame.depth -= size,
+            Effect::FramePointerAt(displacement) => self.frame.base = Some(self.frame.depth - displacement),
+            Effect::FramePointerCopy => self.frame.base = Some(self.frame.depth),
+            Effect::RestoreFromFramePointer => self.restored = true,
+            Effect::OtherStackChange => return Err(Refusal::UnknownStackChange(at)),
+            Effect::Jump => {
+                self.branch(at)?;
+                self.back_to_body();
+            }
+            Effect::Exit => self.back_to_body(),
+            Effect::ConditionalJump => self.branch(at)?,
+            Effect::Other => {}
+        }
+        Ok(after)
+    }
+
+    fn count_read(&mut self, ins: &Instruction, at: usize, base_before: Option<i64>) -> Result<(), Refusal> {
+        if !(0..ins.op_count()).any(|operand| ins.op_kind(operand) == OpKind::Memory) {
+            return Ok(());
+        }
+        let below = match ins.memory_base() {
+            Register::RSP if self.restored => return Err(Refusal::StackReadAfterRestore(at)),
+            Register::RSP => self.frame.depth,
+            Register::RBP => match base_before {
+                Some(base) => base,
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        if ins.memory_index() != Register::None {
+            return Err(Refusal::IndexedStackRead(at));
+        }
+        let top = ins.memory_displacement64() as i64 - below + ins.memory_size().size().max(1) as i64 - 1;
+        let first = self.abi.first_stack_argument();
+        if top >= first {
+            self.highest = self
+                .highest
+                .max(self.abi.registers() + 1 + ((top - first) / 8) as usize);
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, next: &[Instruction]) -> Result<usize, Refusal> {
+        let ins = &next[0];
         let at = ins.ip() as usize;
         if ins.is_invalid() {
-            return Err(Refusal::UnknownFrame(at));
+            return Err(Refusal::Undecodable(at));
         }
-        if ins.op0_kind() == OpKind::NearBranch64
-            && ins.mnemonic() != Mnemonic::Call
-            && !(start..start + code.len()).contains(&(ins.near_branch_target() as usize))
-        {
-            return Err(Refusal::TailJump {
-                at,
-                target: ins.near_branch_target() as usize,
-            });
+        if let Some(target) = leaves_function(ins, &self.function) {
+            return Err(Refusal::TailJump { at, target });
         }
-        if let Some(push) = pushed_immediate.take() {
+        if let Some(pushed) = self.pushed_immediate.take() {
             if ins.mnemonic() == Mnemonic::Pop
                 && ins.op0_kind() == OpKind::Register
                 && ins.op0_register() != Register::RSP
             {
-                continue;
+                return Ok(1);
             }
-            frame += 8;
-            if ins.is_jcc_short_or_near() || targets.contains(&ins.ip()) {
-                return Err(Refusal::UnknownFrame(push));
-            }
-        }
-        if !prologue && targets.contains(&ins.ip()) {
-            (frame, base, epilogue) = (body, body_base, false);
-        }
-        let immediate = |operand: OpKind| matches!(operand, OpKind::Immediate8to64 | OpKind::Immediate32to64);
-        let target = (ins.op0_kind() == OpKind::Register).then(|| ins.op0_register());
-        if prologue {
-            if let Some((size, taken)) = reserved(&instructions[index..], &targets, &probe)? {
-                frame += size;
-                skipped = taken - 1;
-                continue;
+            self.frame.depth += 8;
+            if ins.is_jcc_short_or_near() || self.targets.contains(&ins.ip()) {
+                return Err(Refusal::BranchWithPushedValue(pushed));
             }
         }
-        let base_before = base;
-        if info.info(ins).used_registers().iter().any(|used| {
-            used.register().full_register() == Register::RBP
-                && matches!(
-                    used.access(),
-                    OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-                )
-        }) {
-            base = None;
+        if self.phase == Phase::Body && self.targets.contains(&ins.ip()) {
+            self.back_to_body();
         }
-        let mut pushed = 0;
-        match (ins.mnemonic(), target) {
-            (Mnemonic::Push, Some(_)) if prologue => frame += 8,
-            (Mnemonic::Sub, Some(Register::RSP)) if prologue && immediate(ins.op1_kind()) => {
-                frame += ins.immediate(1) as i64
-            }
-            (Mnemonic::Lea, Some(Register::RBP))
-                if ins.memory_base() == Register::RSP && ins.memory_index() == Register::None =>
-            {
-                base = Some(frame - ins.memory_displacement64() as i64);
-                if prologue {
-                    (prologue, body, body_base) = (false, frame, base);
-                }
-            }
-            (Mnemonic::Mov, Some(Register::RBP)) if ins.op1_register() == Register::RSP => base = Some(frame),
-            (Mnemonic::Pushfq | Mnemonic::Enter, _) => return Err(Refusal::UnknownFrame(at)),
-            (Mnemonic::Push, _) if prologue => return Err(Refusal::UnknownFrame(at)),
-            (Mnemonic::Push, None) if immediate(ins.op0_kind()) => pushed_immediate = Some(at),
-            (Mnemonic::Push, _) => pushed = 8,
-            (Mnemonic::Pop, Some(register)) if register != Register::RSP => {
-                if prologue {
-                    (prologue, body, body_base) = (false, frame, base_before);
-                }
-                frame -= 8
-            }
-            (Mnemonic::Sub, Some(Register::RSP)) if immediate(ins.op1_kind()) => pushed = ins.immediate(1) as i64,
-            (Mnemonic::Add, Some(Register::RSP)) if !prologue && immediate(ins.op1_kind()) => {
-                frame -= ins.immediate(1) as i64
-            }
-            (Mnemonic::Mov | Mnemonic::Lea, Some(Register::RSP))
-                if !prologue && (ins.memory_base() == Register::RBP || ins.op1_register() == Register::RBP) =>
-            {
-                epilogue = true
-            }
-            (_, Some(Register::RSP)) => return Err(Refusal::UnknownFrame(at)),
-            (Mnemonic::Jmp, _) if !prologue && frame != body => return Err(Refusal::UnknownFrame(at)),
-            (Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Ud2 | Mnemonic::Int3, _) if !prologue => {
-                (frame, base, epilogue) = (body, body_base, false)
-            }
-            _ if ins.is_jcc_short_or_near() && !prologue && frame != body => return Err(Refusal::UnknownFrame(at)),
-            _ if prologue => (prologue, body, body_base) = (false, frame, base),
-            _ => {}
-        }
-        if frame < 0 {
-            return Err(Refusal::UnknownFrame(at));
-        }
-        if (0..ins.op_count()).any(|operand| ins.op_kind(operand) == OpKind::Memory) {
-            let below = match ins.memory_base() {
-                Register::RSP if epilogue => return Err(Refusal::UnknownFrame(at)),
-                Register::RSP => Some(frame),
-                Register::RBP => base_before,
-                _ => None,
-            };
-            if let Some(below) = below {
-                if ins.memory_index() != Register::None {
-                    return Err(Refusal::UnknownFrame(at));
-                }
-                let top = ins.memory_displacement64() as i64 - below + ins.memory_size().size().max(1) as i64 - 1;
-                if top >= first_stack_argument {
-                    highest = highest.max(registers + 1 + ((top - first_stack_argument) / 8) as usize);
-                }
+        if self.phase == Phase::Prologue {
+            if let Some(reserved) = reserved_frame(next, &self.targets, self.probe)? {
+                self.frame.depth += reserved.size;
+                return Ok(reserved.instructions);
             }
         }
-        frame += pushed;
+        let base_before = self.frame.base;
+        if writes_rbp(&mut self.info, ins) {
+            self.frame.base = None;
+        }
+        let after = match self.phase {
+            Phase::Prologue => self.prologue_step(effect(ins), at, base_before).map(|()| 0)?,
+            Phase::Body => self.body_step(effect(ins), at)?,
+        };
+        if self.frame.depth < 0 {
+            return Err(Refusal::FrameUnderflow(at));
+        }
+        self.count_read(ins, at, base_before)?;
+        self.frame.depth += after;
+        Ok(1)
     }
-    Ok(highest)
+}
+
+pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) -> Result<usize, Refusal> {
+    let instructions: Vec<Instruction> = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+        .into_iter()
+        .collect();
+    let targets = instructions
+        .iter()
+        .filter(|ins| ins.op0_kind() == OpKind::NearBranch64 && ins.mnemonic() != Mnemonic::Call)
+        .map(|ins| ins.near_branch_target())
+        .collect();
+    let empty = Frame { depth: 0, base: None };
+    let mut reader = Reader {
+        abi,
+        function: start..start + code.len(),
+        targets,
+        probe: &probe,
+        info: InstructionInfoFactory::new(),
+        phase: Phase::Prologue,
+        frame: empty,
+        body: empty,
+        restored: false,
+        pushed_immediate: None,
+        highest: abi.registers(),
+    };
+    let mut index = 0;
+    while index < instructions.len() {
+        index += reader.step(&instructions[index..])?;
+    }
+    Ok(reader.highest)
 }
 
 fn compare(found: usize, forwarded: usize, abi: Abi) -> Result<(), Refusal> {
@@ -313,9 +493,9 @@ pub fn forwards(image: &Image, target: usize, forwarded: usize) -> Result<(), Re
     let (start, end) = image
         .function_bounds(target)
         .filter(|&(start, _)| start == target)
-        .ok_or(Refusal::NoFunction(target))?;
+        .ok_or(Refusal::NotAFunctionStart(target))?;
     check(
-        image.read(start, end - start).ok_or(Refusal::Unreadable)?,
+        image.read(start, end - start).ok_or(Refusal::OutsideImage)?,
         start,
         forwarded,
         abi,
@@ -376,16 +556,16 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_branch_while_arguments_are_pushed() {
+    fn refuses_a_branch_while_a_value_is_pushed() {
         let code = entry_reading(&[0x6A, 0x01, 0x74, 0x00]);
         assert_eq!(
             read(&code, 0x1000, Abi::Win64, no_probe),
-            Err(Refusal::UnknownFrame(0x1000 + PROLOGUE.len()))
+            Err(Refusal::BranchWithPushedValue(0x1000 + PROLOGUE.len()))
         );
         let pushed = entry_reading(&[0x50, 0x74, 0x00]);
         assert_eq!(
             read(&pushed, 0x1000, Abi::Win64, no_probe),
-            Err(Refusal::UnknownFrame(0x1000 + PROLOGUE.len() + 1))
+            Err(Refusal::BranchWithChangedFrame(0x1000 + PROLOGUE.len() + 1))
         );
     }
 
@@ -470,12 +650,12 @@ mod tests {
     fn refuses_a_frame_reserved_by_an_unknown_size() {
         assert_eq!(
             read(&[0x55, 0x48, 0x29, 0xC4, 0xC3], 0x1000, Abi::SysV, no_probe),
-            Err(Refusal::UnknownFrame(0x1001))
+            Err(Refusal::UnknownStackChange(0x1001))
         );
         let uncalled = [0x55, 0xB8, 0x28, 0x10, 0x00, 0x00, 0x48, 0x29, 0xC4, 0xC3];
         assert_eq!(
             read(&uncalled, 0x1000, Abi::Win64, no_probe),
-            Err(Refusal::UnknownFrame(0x1006))
+            Err(Refusal::UnknownStackChange(0x1006))
         );
     }
 
@@ -488,7 +668,7 @@ mod tests {
         ];
         assert_eq!(
             read(&reserved_in_the_body, 0x1000, Abi::Win64, no_probe),
-            Err(Refusal::UnknownFrame(0x100F))
+            Err(Refusal::BranchWithChangedFrame(0x100F))
         );
         let popped_in_the_body = [
             0x53, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x5B, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3,
@@ -532,7 +712,7 @@ mod tests {
         ];
         assert_eq!(
             read(&code, 0x1000, Abi::SysV, no_probe),
-            Err(Refusal::UnknownFrame(0x1012))
+            Err(Refusal::BranchWithChangedFrame(0x1012))
         );
     }
 
@@ -583,7 +763,7 @@ mod tests {
         ];
         assert_eq!(
             read(&code, 0x1000, Abi::Win64, no_probe),
-            Err(Refusal::UnknownFrame(0x100D))
+            Err(Refusal::BranchWithChangedFrame(0x100D))
         );
     }
 

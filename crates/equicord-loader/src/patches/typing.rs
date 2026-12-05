@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn locates_the_entry() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0xab3c120), ("EQUICORD_TEST_ELF", 0xbb84530)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", 0xabdbc80), ("EQUICORD_TEST_ELF", 0xbb84530)] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
@@ -205,6 +205,6 @@ mod tests {
         };
         let (start, end) = super::locate(&image).unwrap();
         assert_eq!(super::arguments(image.read(start, end - start).unwrap(), start), Ok(6));
-        assert_eq!(super::entry(&image).map(|at| at - image.base), Ok(0xab3c120));
+        assert_eq!(super::entry(&image).map(|at| at - image.base), Ok(0xabdbc80));
     }
 }

@@ -1250,7 +1250,7 @@ mod tests {
 
     #[test]
     fn locates_hover_style() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0xcb271e0), ("EQUICORD_TEST_ELF", 0xb114810)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", 0xc627d80), ("EQUICORD_TEST_ELF", 0xb114810)] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1262,7 +1262,7 @@ mod tests {
 
     #[test]
     fn locates_overlay() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0x9c9e3c0), ("EQUICORD_TEST_ELF", 0x1675ce90)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", 0x995e870), ("EQUICORD_TEST_ELF", 0x1675ce90)] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1277,7 +1277,7 @@ mod tests {
         for (variable, expected) in [
             (
                 "EQUICORD_TEST_PE",
-                (0x9debb10, 0xcad7c70, [0x9e8a080, 0x10aa460], [0x28670, 0x1f07da0]),
+                (0x9e54fb0, 0xc5d4850, [0x9ef5790, 0xe11230], [0x2a120, 0x1b06e40]),
             ),
             (
                 "EQUICORD_TEST_ELF",

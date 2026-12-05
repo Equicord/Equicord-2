@@ -1118,17 +1118,17 @@ mod tests {
                 .map(|at| at - image.base)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(at_column(b"ops\\messages.rs", 79), [0x175a28d0]);
-        assert_eq!(at_column(b"messages.rs", 79), [0x175a28d0]);
-        assert_eq!(at_column(b"ops/messages.rs", 79), [0x175a28d0]);
+        assert_eq!(at_column(b"ops\\messages.rs", 79), [0x176d97d0]);
+        assert_eq!(at_column(b"messages.rs", 79), [0x176d97d0]);
+        assert_eq!(at_column(b"ops/messages.rs", 79), [0x176d97d0]);
         assert!(at_column(b"ops\\messages.rs", 78).is_empty());
-        assert_eq!(image.location(b"messages.rs", 590, 79), [image.base + 0x175a28d0]);
+        assert_eq!(image.location(b"messages.rs", 612, 79), [image.base + 0x176d97d0]);
     }
 
     #[test]
     fn locates_typing_entry_through_its_location() {
         for (variable, expected) in [
-            ("EQUICORD_TEST_PE", Some([0x175c6ba0, 0xab3c520, 0xab3c120])),
+            ("EQUICORD_TEST_PE", Some([0x176fc2a0, 0xabdc080, 0xabdbc80])),
             ("EQUICORD_TEST_ELF", None),
             ("EQUICORD_TEST_MACHO", Some([0x14bbcc50, 0x964286c, 0x96425a0])),
         ] {

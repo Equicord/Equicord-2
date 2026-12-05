@@ -2947,17 +2947,17 @@ mod tests {
             "EQUICORD_TEST_PE",
             Expected {
                 modals: [
-                    0x360, 0x1c0a58, 0x9db9750, 0x28, 0x250, 0x9debb40, 0x85b845e, 0x8e8, 0x74310c7, 0xf0,
+                    0x360, 0x1d095d, 0x9e23430, 0x28, 0x250, 0x9e54fe0, 0x85e1581, 0x8e8, 0x73a2979, 0xf0,
                 ],
                 tooltip: (0x260, 0x329),
-                views: [0x8d8, 0x930, 0x9df2b00, 0x8f3c2d0, 0x854321f, 0x9622af0, 0x3b0, 0x240],
-                confirm: Ok(Confirm::Records { cancel_drop: 0x861a7 }),
-                scope: Ok(0x85f999e),
+                views: [0x8d8, 0x930, 0x9e5bb60, 0x8f635d0, 0x8560c6d, 0x9680c00, 0x3b0, 0x240],
+                confirm: Ok(Confirm::Records { cancel_drop: 0x9b40e }),
+                scope: Ok(0x86286e0),
                 avatars: Ok([
-                    0x87337f7, 0x8740983, 0x798c85b, 0x97ca0a0, 0xd408444, 0x888a330, 0x9945390, 0x17a,
+                    0x8771838, 0x877eb73, 0x79b59a6, 0x9b0da00, 0xd80a037, 0x88c85e0, 0x995a860, 0x17a,
                 ]),
-                profile: Ok([0xaa8, 0x864cafe, 0x51, 0x8670605, 0x833d0]),
-                inputs: Ok([0x9db9750, 0xd7e5163, 0xd40ee9d, 0x8b824c0, 0xd44ee15, 0x98, 0xe8]),
+                profile: Ok([0xaa8, 0x868489d, 0x51, 0x86aba98, 0x2ee20]),
+                inputs: Ok([0x9e23430, 0xdab42a1, 0xd810a6b, 0x92d5cd0, 0xd851045, 0x98, 0xe8]),
             },
         );
     }
@@ -3013,13 +3013,13 @@ mod tests {
         for (path, crate_starts, referenced) in [
             (
                 "modal::Modal",
-                &[0x1704017d, 0x170504b0, 0x170893f0][..],
-                &[0x170504b0, 0x170893f0][..],
+                &[0x1717b6d5, 0x1718c318, 0x171ca698][..],
+                &[0x1718c318, 0x171ca698][..],
             ),
             (
                 "text_input::TextInput",
-                &[0x1703f7b9, 0x1704a948][..],
-                &[0x1704a948][..],
+                &[0x1717ad11, 0x1718b3e0, 0x171c98e0][..],
+                &[0x1718b3e0, 0x171c98e0][..],
             ),
         ] {
             let found: Vec<usize> = hosted_type(&image, path)
@@ -3038,7 +3038,7 @@ mod tests {
 
     #[test]
     fn locates_the_placeholder_setter() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 0xd40e93c), ("EQUICORD_TEST_ELF", 0x1513ec92)] {
+        for (variable, expected) in [("EQUICORD_TEST_PE", 0xd81050a), ("EQUICORD_TEST_ELF", 0x1513ec92)] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };

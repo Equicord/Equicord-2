@@ -146,7 +146,7 @@ mod tests {
         };
         assert_eq!(
             super::locate(&image).map(|found| found.map(|at| at - image.base)),
-            Ok([0x8628887, 0xcb05090, 0x9de4f90])
+            Ok([0x865b925, 0xc603ea0, 0x9e4e430])
         );
     }
 }

@@ -494,7 +494,7 @@ mod tests {
         };
         assert_eq!(
             super::locate(&image).map(|(poll, create, channel)| (poll - image.base, create - image.base, channel)),
-            Ok((0xa720ec0, 0xb2a73c0, 0x2a0))
+            Ok((0xa7e2b30, 0xaf3ddf0, 0x2a0))
         );
     }
 
@@ -511,7 +511,7 @@ mod tests {
                 channel,
                 nonce
             )),
-            Ok((0xae00be0, 0xa817a50, 1, 0x50, 0x58))
+            Ok((0xb1ede10, 0xa8b2bb0, 1, 0x50, 0x58))
         );
     }
 
@@ -539,7 +539,7 @@ mod tests {
         let Some((mut memory, image)) = load("EQUICORD_TEST_PE") else {
             return;
         };
-        let index = image.base + 0xae01132;
+        let index = image.base + 0xb1ee3f9;
         assert_eq!(image.read(index - 1, 2), Some(&[0xb2, 1][..]));
         let start = memory.as_ptr() as usize;
         // SAFETY: the image was loaded into `memory`, which stays alive and is only written here.

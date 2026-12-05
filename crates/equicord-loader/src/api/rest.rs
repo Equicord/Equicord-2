@@ -1515,7 +1515,7 @@ mod tests {
         assert_eq!(native.join_drop, join_drop);
         assert_eq!(
             found.map(|va| va - image.base),
-            [0xa4dff50, 0xba8c4e6, 0xb6e03b1, 0x82130, 0xb519a6f, 0xb6dff50, 0x1873abb8]
+            [0xa56cfb0, 0xb9cb666, 0xb620262, 0x2e9d0, 0xb45764a, 0xb61fe01, 0x188759c8]
         );
         assert_eq!(native.layout(), Ok(&super::native::OPTIONS_290));
         assert_eq!(
@@ -1556,7 +1556,7 @@ mod tests {
         ];
         assert_eq!(
             found.map(|va| va - image.base),
-            [0xb6e0473, 0xb700da1, 0xb6e84c5, 0x9c89, 0xb51a809, 0xba560a2, 0xba56adb, 0x11635b15]
+            [0xb620324, 0xb640e71, 0xb628376, 0x9d49, 0xb458539, 0xb9952a2, 0xb995cdb, 0x1169bd85]
         );
     }
 
@@ -1662,7 +1662,7 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
-        let (start, end) = (image.base + 0xb5e944d, image.base + 0xb5e9527);
+        let (start, end) = (image.base + 0xb52801d, image.base + 0xb5280f7);
         let code = image.read(start, end - start).unwrap();
         let widest = |register: Register| match register {
             Register::AL | Register::EAX => Register::RAX,
@@ -1854,7 +1854,7 @@ mod tests {
         assert!(super::native::install(&image).starts_with("rest: spawn hooked"));
         assert_eq!(
             crate::patches::typing::install(&image),
-            format!("typing: hooked at {:#x}", image.base + 0xab3c120)
+            format!("typing: hooked at {:#x}", image.base + 0xabdbc80)
         );
         let native = super::native::resolve(&image).unwrap();
         let found = [
@@ -1867,9 +1867,9 @@ mod tests {
         ];
         assert_eq!(
             found.map(|va| va - image.base),
-            [0xb6e03b1, 0xba8c4e6, 0x82130, 0xb519a6f, 0xb6dff50, 0x1873abb8]
+            [0xb620262, 0xb9cb666, 0x2e9d0, 0xb45764a, 0xb61fe01, 0x188759c8]
         );
-        let site = image.base + 0x67a24cc;
+        let site = image.base + 0x66fbedc;
         assert_eq!(
             crate::bridge::patch_builtins(&image),
             [format!("NoAccountGate: patch 0 at {site:#x}")]

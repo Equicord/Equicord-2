@@ -1101,7 +1101,7 @@ mod tests {
             return;
         };
         let rva = |addr: usize| addr - image.base;
-        let thunk = decode(&image, image.base + 0xcb33200, 5).unwrap().decode();
+        let thunk = decode(&image, image.base + 0xc6349e0, 5).unwrap().decode();
         assert_eq!(
             (thunk.mnemonic(), thunk.near_branch_target() as usize),
             (Mnemonic::Jmp, basics.into_any)
@@ -1117,7 +1117,7 @@ mod tests {
                 basics.div_child
             ]
             .map(rva),
-            [0xcb0d590, 0x1390ae20, 0xcb32ca0, 0xcb33040, 0xcb1f4d0, 0xa505e, 0xca7cef0],
+            [0xc60be70, 0x13982100, 0xc634480, 0xc634820, 0xc620750, 0xb837c, 0xc5842d0],
         );
         assert_eq!(
             [
@@ -1130,7 +1130,7 @@ mod tests {
                 builders.button_new
             ]
             .map(rva),
-            [0x7a619e9, 0xca7cf80, 0xca78cf0, 0x1c11a2, 0xd6f917d, 0xaf811, 0x8816c4f],
+            [0x7d875f0, 0xc584360, 0xc57fe80, 0x1d112d, 0xd9c8992, 0xc2b27, 0x885677f],
         );
         assert_eq!(
             [
@@ -1141,7 +1141,7 @@ mod tests {
                 builders.raster.add
             ]
             .map(rva),
-            [0xcb0d790, 0x9952880, 0x9c9e250, 0x99dc5c0, 0x9cb1fa0],
+            [0xc60c070, 0x99708f0, 0x9cff250, 0x975b6a0, 0x9d13d60],
         );
         assert_eq!(builders.raster.fourth, RasterArg::App);
         let s = &sidebar;
@@ -1158,16 +1158,16 @@ mod tests {
                 loader
             ]
             .map(rva),
-            [0x1836ea, 0x180b21, 0x8641aca, 0x9862ff0, 0x8641aa2, 0x8642311, 0x1390aae0, 0x1392bcd8, 0x7dba5ae],
+            [0x190091, 0x18d4c9, 0x86791f3, 0x9890690, 0x86791cb, 0x8679a15, 0x13981dc0, 0x139a0298, 0x7e36792],
         );
         assert_eq!(
             [&s.table_starts, &s.table_ends, &s.bounds, &s.icon_sites]
                 .map(|sites| sites.iter().map(|&site| rva(site)).collect::<Vec<_>>()),
             [
-                vec![0x182e09, 0x1b721c, 0x1b72e8],
-                vec![0x182e18],
-                vec![0x182e38, 0x1b720b],
-                vec![0x1b77c2]
+                vec![0x18f7b0, 0x1c721a, 0x1c72e6],
+                vec![0x18f7bf],
+                vec![0x18f7df, 0x1c7209],
+                vec![0x1c781f]
             ],
         );
     }

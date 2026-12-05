@@ -13,6 +13,8 @@ pub const MANIFEST_NAME: &str = "delta_manifest.json";
 pub const FILES_DIR: &str = "files";
 const MAX_ENTRIES: usize = 100_000;
 const MAX_MANIFEST: u64 = 16 << 20;
+const MAX_NAME_BYTES: usize = 1024;
+const MAX_COMPONENTS: usize = 64;
 const RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
     "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -20,6 +22,8 @@ const RESERVED_NAMES: [&str; 22] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal {
+    NameTooLong,
+    TooDeep,
     NotUtf8,
     Absolute,
     ParentDir,
@@ -68,6 +72,12 @@ enum Kind {
 }
 
 pub fn check_path(raw: &[u8]) -> Result<Vec<&str>, Refusal> {
+    if raw.len() > MAX_NAME_BYTES {
+        return Err(Refusal::NameTooLong);
+    }
+    if raw.iter().filter(|byte| **byte == b'/').count() >= MAX_COMPONENTS {
+        return Err(Refusal::TooDeep);
+    }
     let text = std::str::from_utf8(raw).map_err(|_| Refusal::NotUtf8)?;
     if text.starts_with('/') {
         return Err(Refusal::Absolute);
@@ -175,7 +185,7 @@ fn unpack_entries(reader: impl Read, dest: &Path) -> Result<DeltaManifest, Unpac
         let mut entry = entry.map_err(UnpackError::Archive)?;
         let raw = entry.path_bytes().into_owned();
         let refused = |refusal| UnpackError::Refused {
-            path: String::from_utf8_lossy(&raw).into_owned(),
+            path: String::from_utf8_lossy(&raw[..raw.len().min(MAX_NAME_BYTES)]).into_owned(),
             refusal,
         };
         let kind = kind(entry.header().entry_type()).map_err(refused)?;
@@ -187,9 +197,10 @@ fn unpack_entries(reader: impl Read, dest: &Path) -> Result<DeltaManifest, Unpac
         if !seen.insert(components.join("/").to_lowercase()) {
             return Err(refused(Refusal::Duplicate));
         }
-        let target = components
-            .iter()
-            .fold(dest.to_path_buf(), |path, component| path.join(component));
+        let mut target = dest.to_path_buf();
+        for component in &components {
+            target.push(component);
+        }
         match (kind, components.as_slice()) {
             (Kind::File, [only]) if *only == MANIFEST_NAME => {
                 let bytes = read_manifest(&mut entry)?;
@@ -305,6 +316,8 @@ impl<R: Read> Read for Limited<R> {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Refusal::NameTooLong => write!(f, "the name is over {MAX_NAME_BYTES} bytes"),
+            Refusal::TooDeep => write!(f, "the path has more than {MAX_COMPONENTS} components"),
             Refusal::NotUtf8 => write!(f, "the name is not UTF-8"),
             Refusal::Absolute => write!(f, "the path is absolute"),
             Refusal::ParentDir => write!(f, "the path has a .. component"),
@@ -644,6 +657,51 @@ mod tests {
             check_path(b"files/consolidated.txt"),
             Ok(vec!["files", "consolidated.txt"])
         );
+    }
+
+    #[test]
+    fn a_too_deep_entry_is_refused_before_any_folder_is_made() {
+        let dir = scratch("deep");
+        let mut name = String::from("files/");
+        name.push_str(&"a/".repeat(65));
+        name.push('x');
+        let mut out = Vec::new();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        let mut builder = tar::Builder::new(&mut out);
+        builder.append_data(&mut header, &name, &[][..]).unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        let err = unpack(out.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                UnpackError::Refused {
+                    refusal: Refusal::TooDeep,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!dir.join("tree").join("files").join("a").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn path_check_refuses_a_long_name() {
+        let name = format!("files/{}", "a".repeat(1019));
+        assert_eq!(name.len(), 1025);
+        assert_eq!(check_path(name.as_bytes()), Err(Refusal::NameTooLong));
+        assert!(check_path(&name.as_bytes()[..1024]).is_ok());
+    }
+
+    #[test]
+    fn path_check_refuses_more_than_64_components() {
+        let deep = format!("files{}", "/a".repeat(64));
+        assert_eq!(check_path(deep.as_bytes()), Err(Refusal::TooDeep));
+        let ok = format!("files{}", "/a".repeat(63));
+        assert_eq!(check_path(ok.as_bytes()).map(|parts| parts.len()), Ok(64));
     }
 
     #[test]

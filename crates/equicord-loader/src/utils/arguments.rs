@@ -151,6 +151,10 @@ fn leaves_function(ins: &Instruction, function: &Range<usize>) -> Option<usize> 
         .then_some(target)
 }
 
+fn branches_conditionally(ins: &Instruction) -> bool {
+    ins.is_jcc_short_or_near() || ins.is_jcx_short() || ins.is_loop() || ins.is_loopcc()
+}
+
 fn writes_rbp(info: &mut InstructionInfoFactory, ins: &Instruction) -> bool {
     info.info(ins).used_registers().iter().any(|used| {
         used.register().full_register() == Register::RBP
@@ -268,7 +272,7 @@ fn effect(ins: &Instruction) -> Effect {
         _ if into(Register::RSP) => Effect::OtherStackChange,
         Mnemonic::Jmp => Effect::Jump,
         Mnemonic::Ret | Mnemonic::Ud2 | Mnemonic::Int3 => Effect::Exit,
-        _ if ins.is_jcc_short_or_near() => Effect::ConditionalJump,
+        _ if branches_conditionally(ins) => Effect::ConditionalJump,
         _ => Effect::Other,
     }
 }
@@ -409,7 +413,7 @@ impl Reader<'_> {
                 return Ok(1);
             }
             self.frame.depth += 8;
-            if ins.is_jcc_short_or_near() || self.targets.contains(&ins.ip()) {
+            if branches_conditionally(ins) || self.targets.contains(&ins.ip()) {
                 return Err(Refusal::BranchWithPushedValue(pushed));
             }
         }
@@ -793,6 +797,20 @@ mod tests {
                 target: 0x2008
             })
         );
+    }
+
+    #[test]
+    fn a_counter_branch_is_a_conditional_jump() {
+        for branch in [0xE3, 0xE2, 0xE1, 0xE0] {
+            let code = [
+                0x53, 0x48, 0x89, 0xF8, 0x5B, branch, 0x02, 0x53, 0xC3, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3,
+            ];
+            assert_eq!(
+                read(&code, 0x1000, Abi::SysV, no_probe),
+                Err(Refusal::BranchWithChangedFrame(0x1005)),
+                "{branch:#x}"
+            );
+        }
     }
 
     #[test]

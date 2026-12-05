@@ -229,6 +229,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
                 epilogue = true
             }
             (_, Some(Register::RSP)) => return Err(Refusal::UnknownFrame(at)),
+            (Mnemonic::Jmp, _) if !prologue && frame != body => return Err(Refusal::UnknownFrame(at)),
             (Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Ud2 | Mnemonic::Int3, _) if !prologue => {
                 (frame, base, epilogue) = (body, body_base, false)
             }
@@ -542,6 +543,18 @@ mod tests {
             0x24, 0x28, 0x10, 0x00, 0x00, 0xC3,
         ];
         assert_eq!(read(&probed, 0x1000, Abi::Win64, |at| at == 0x2000), Ok(5));
+    }
+
+    #[test]
+    fn refuses_a_jump_while_the_frame_differs_from_the_body() {
+        let code = [
+            0x55, 0x48, 0x83, 0xEC, 0x20, 0x85, 0xC9, 0x74, 0x06, 0x48, 0x83, 0xC4, 0x20, 0xEB, 0x04, 0x48, 0x83, 0xC4,
+            0x20, 0x48, 0x8B, 0x44, 0x24, 0x30, 0x5D, 0xC3,
+        ];
+        assert_eq!(
+            read(&code, 0x1000, Abi::Win64, no_probe),
+            Err(Refusal::UnknownFrame(0x100D))
+        );
     }
 
     #[test]

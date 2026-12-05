@@ -5,7 +5,9 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+};
 
 use crate::utils::image::Image;
 
@@ -145,8 +147,9 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
         .map(|ins| ins.near_branch_target())
         .collect();
     let (mut frame, mut base, mut prologue, mut highest) = (0i64, None, true, registers);
-    let (mut body, mut epilogue) = (0i64, false);
+    let (mut body, mut body_base, mut epilogue) = (0i64, None, false);
     let mut pushed_immediate = None;
+    let mut info = InstructionInfoFactory::new();
     let mut skipped = 0;
     for (index, ins) in instructions.iter().enumerate() {
         if skipped > 0 {
@@ -170,7 +173,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
             }
         }
         if !prologue && targets.contains(&ins.ip()) {
-            (frame, epilogue) = (body, false);
+            (frame, base, epilogue) = (body, body_base, false);
         }
         let immediate = |operand: OpKind| matches!(operand, OpKind::Immediate8to64 | OpKind::Immediate32to64);
         let target = (ins.op0_kind() == OpKind::Register).then(|| ins.op0_register());
@@ -181,6 +184,16 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
                 continue;
             }
         }
+        let base_before = base;
+        if info.info(ins).used_registers().iter().any(|used| {
+            used.register().full_register() == Register::RBP
+                && matches!(
+                    used.access(),
+                    OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                )
+        }) {
+            base = None;
+        }
         let mut pushed = 0;
         match (ins.mnemonic(), target) {
             (Mnemonic::Push, Some(_)) if prologue => frame += 8,
@@ -188,14 +201,14 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
                 frame += ins.immediate(1) as i64
             }
             (Mnemonic::Lea, Some(Register::RBP))
-                if prologue && ins.memory_base() == Register::RSP && ins.memory_index() == Register::None =>
+                if ins.memory_base() == Register::RSP && ins.memory_index() == Register::None =>
             {
                 base = Some(frame - ins.memory_displacement64() as i64);
-                (prologue, body) = (false, frame);
+                if prologue {
+                    (prologue, body, body_base) = (false, frame, base);
+                }
             }
-            (Mnemonic::Mov, Some(Register::RBP)) if prologue && ins.op1_register() == Register::RSP => {
-                base = Some(frame)
-            }
+            (Mnemonic::Mov, Some(Register::RBP)) if ins.op1_register() == Register::RSP => base = Some(frame),
             (Mnemonic::Pushfq | Mnemonic::Enter, _) => return Err(Refusal::UnknownFrame(at)),
             (Mnemonic::Push, _) if prologue => return Err(Refusal::UnknownFrame(at)),
             (Mnemonic::Push, None) if immediate(ins.op0_kind()) => pushed_immediate = Some(at),
@@ -212,10 +225,10 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
             }
             (_, Some(Register::RSP)) => return Err(Refusal::UnknownFrame(at)),
             (Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Ud2 | Mnemonic::Int3, _) if !prologue => {
-                (frame, epilogue) = (body, false)
+                (frame, base, epilogue) = (body, body_base, false)
             }
             _ if ins.is_jcc_short_or_near() && !prologue && frame != body => return Err(Refusal::UnknownFrame(at)),
-            _ if prologue => (prologue, body) = (false, frame),
+            _ if prologue => (prologue, body, body_base) = (false, frame, base),
             _ => {}
         }
         if frame < 0 {
@@ -225,7 +238,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
             let below = match ins.memory_base() {
                 Register::RSP if epilogue => return Err(Refusal::UnknownFrame(at)),
                 Register::RSP => Some(frame),
-                Register::RBP => base,
+                Register::RBP => base_before,
                 _ => None,
             };
             if let Some(below) = below {
@@ -485,6 +498,34 @@ mod tests {
             read(&code, 0x1000, Abi::SysV, no_probe),
             Err(Refusal::UnknownFrame(0x1012))
         );
+    }
+
+    #[test]
+    fn a_frame_pointer_set_after_the_prologue_is_followed() {
+        let moved = [
+            0x55, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0xE5, 0x48, 0x8B, 0x45, 0x10, 0x5D, 0xC3,
+        ];
+        assert_eq!(read(&moved, 0x1000, Abi::SysV, no_probe), Ok(7));
+        let cleared = [0x55, 0x31, 0xC0, 0x48, 0x89, 0xE5, 0x48, 0x8B, 0x45, 0x10, 0x5D, 0xC3];
+        assert_eq!(read(&cleared, 0x1000, Abi::SysV, no_probe), Ok(7));
+        let pointed = [
+            0x55, 0x48, 0x83, 0xEC, 0x20, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x6C, 0x24, 0x20, 0x48, 0x8B, 0x45,
+            0x30, 0x48, 0x83, 0xC4, 0x20, 0x5D, 0xC3,
+        ];
+        assert_eq!(read(&pointed, 0x1000, Abi::Win64, no_probe), Ok(5));
+        let reserved_late = [
+            0x55, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x6C, 0x24, 0x20, 0x48, 0x8B, 0x45,
+            0x30, 0xC3,
+        ];
+        assert_eq!(read(&reserved_late, 0x1000, Abi::Win64, no_probe), Ok(5));
+    }
+
+    #[test]
+    fn rbp_loaded_from_another_register_is_no_frame_pointer() {
+        let code = [
+            0x55, 0x48, 0x89, 0xE5, 0x48, 0x89, 0xFD, 0x48, 0x8B, 0x45, 0x10, 0x5D, 0xC3,
+        ];
+        assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(6));
     }
 
     #[test]

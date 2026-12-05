@@ -65,10 +65,12 @@ mod native {
 
     use super::{Done, Response};
     use crate::log;
+    use crate::utils::arguments;
     use crate::utils::hook::Hook;
     use crate::utils::image::Image;
 
     const OPTIONS_WORDS: usize = 0x290 / 8;
+    const SPAWN_ARGUMENTS: usize = 6;
     pub type Options = [u64; OPTIONS_WORDS];
 
     #[derive(Debug, PartialEq)]
@@ -956,6 +958,10 @@ mod native {
             Ok([spawn, _]) => spawn,
             Err(err) => return format!("rest: {err}"),
         };
+        match arguments::forwards(image, spawn, SPAWN_ARGUMENTS) {
+            Ok(_) | Err(arguments::Refusal::Fewer(_)) => {}
+            Err(refusal) => return format!("rest: {}", refusal.describe("spawn", SPAWN_ARGUMENTS)),
+        }
         // SAFETY: the signature starts at spawn's entry and the detour matches its ABI.
         match unsafe { Hook::install(spawn, spawn_detour as *const () as usize, &SPAWN_TRAMP) } {
             Ok(_) => format!("rest: spawn hooked at {spawn:#x}"),
@@ -1494,6 +1500,20 @@ mod tests {
             copy(read(at + 0xc, 4) as usize, read(at + 0x14, 4) as usize, len);
         }
         Image::loaded(base, size)
+    }
+
+    #[test]
+    fn spawn_reads_no_argument_past_the_six_its_detour_forwards() {
+        use crate::utils::arguments::{forwards, Checked, Refusal};
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let [spawn, _] = super::native::spawn(&image).unwrap();
+        let checked = forwards(&image, spawn, 6);
+        assert!(
+            matches!(checked, Ok(Checked::Forwarded) | Err(Refusal::Fewer(_))),
+            "{checked:?}"
+        );
     }
 
     #[test]

@@ -216,9 +216,8 @@ fn render_when_ready(g: &gpui::Gpui, title: &'static str, render: fn(&gpui::Gpui
 
 fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
     const ENTRY: usize = 0x40;
-    const SECTIONS: usize = 6;
 
-    let section_size = (SECTIONS + 1) * ENTRY;
+    let section_size = (s.sections + 1) * ENTRY;
     let reloc = sys::alloc_exec_near(s.render, section_size + usize::from(END_PAGE) * 2);
     if reloc == 0 {
         return Err("section table alloc failed".to_owned());
@@ -239,7 +238,7 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
     // absolute pointers already relocated by the host loader.
     unsafe {
         std::ptr::copy_nonoverlapping(entry.as_ptr(), reloc as *mut usize, entry.len());
-        std::ptr::copy_nonoverlapping(s.table as *const u8, (reloc + ENTRY) as *mut u8, SECTIONS * ENTRY);
+        std::ptr::copy_nonoverlapping(s.table as *const u8, (reloc + ENTRY) as *mut u8, s.sections * ENTRY);
         let icons = icon_table as *mut u16;
         std::ptr::copy_nonoverlapping(s.icon_table as *const u16, icons, usize::from(FIRST_PAGE));
         std::ptr::copy_nonoverlapping(s.icons.as_ptr(), icons.add(usize::from(FIRST_PAGE)), s.icons.len());
@@ -253,7 +252,7 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
         .chain(
             s.table_ends
                 .iter()
-                .map(|&site| (site, s.table + SECTIONS * ENTRY, reloc + section_size)),
+                .map(|&site| (site, s.table + s.sections * ENTRY, reloc + section_size)),
         )
         .map(|(site, previous, next)| {
             let rip = (site + 7) as i64;
@@ -364,6 +363,23 @@ mod tests {
             let developer_mode = gpui::anchor(&image, b"set-devmode").unwrap();
             let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon));
             assert!(sidebar.is_ok(), "{variable}: {:?}", sidebar.err());
+        }
+    }
+
+    #[test]
+    fn the_table_ends_install_section_moves_sit_after_the_located_sections() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let developer_mode = gpui::anchor(&image, b"set-devmode").unwrap();
+            let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
+            assert_eq!(sidebar.sections, 6, "{variable}");
+            assert!(!sidebar.table_ends.is_empty(), "{variable}");
+            for &site in &sidebar.table_ends {
+                let end = (site as i64 + 7 + i64::from(image.read_i32(site + 3))) as usize;
+                assert_eq!(end, sidebar.table + sidebar.sections * 0x40, "{variable} at {site:#x}");
+            }
         }
     }
 

@@ -1084,6 +1084,12 @@ mod tests {
     }
 
     #[test]
+    fn a_pop_into_memory_addresses_the_stack_after_it_moves() {
+        let code = [0x48, 0x89, 0xF8, 0x50, 0x8F, 0x44, 0x24, 0x08, 0xC3];
+        assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(7));
+    }
+
+    #[test]
     fn a_pop_into_the_flags_lowers_the_frame() {
         let code = [0x48, 0x89, 0xF8, 0x50, 0x9D, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3];
         assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(7));

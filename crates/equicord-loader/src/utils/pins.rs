@@ -417,8 +417,48 @@ pub fn identity(image: &Image) -> Result<Identity, IdentityError> {
     Ok(Identity { platform, build })
 }
 
-fn updating() -> bool {
-    std::env::var_os(UPDATE).is_some_and(|value| value == "1")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Check,
+    Update,
+}
+
+fn run() -> Run {
+    match std::env::var_os(UPDATE) {
+        Some(value) if value == "1" => Run::Update,
+        _ => Run::Check,
+    }
+}
+
+enum Mode {
+    Check(Snapshot),
+    Update(Snapshot),
+}
+
+impl Mode {
+    fn stored(&self) -> &Snapshot {
+        match self {
+            Mode::Check(stored) | Mode::Update(stored) => stored,
+        }
+    }
+}
+
+struct Target {
+    path: PathBuf,
+    header: String,
+    label: String,
+    variable: &'static str,
+}
+
+impl Identity {
+    fn target(&self) -> Target {
+        Target {
+            path: self.path(),
+            header: self.header(),
+            label: format!("{} build {}", self.platform.name(), self.build),
+            variable: self.platform.variable(),
+        }
+    }
 }
 
 static OPENED: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
@@ -431,47 +471,48 @@ fn overlaps(one: &str, other: &str) -> bool {
 
 pub struct Pins {
     base: usize,
-    identity: Identity,
-    path: PathBuf,
+    target: Target,
     scope: &'static str,
-    stored: Option<Snapshot>,
-    updating: bool,
+    mode: Mode,
     found: Snapshot,
 }
 
 impl Pins {
     pub fn open(image: &Image, scope: &'static str) -> Pins {
-        assert!(valid_name(scope), "{scope:?} is not a valid pin scope.");
         let identity = identity(image).unwrap_or_else(|error| panic!("{error} So it has no pin file."));
-        let path = identity.path();
+        Pins::begin(identity.target(), image.base, scope, run())
+    }
+
+    fn begin(target: Target, base: usize, scope: &'static str, run: Run) -> Pins {
+        assert!(valid_name(scope), "{scope:?} is not a valid pin scope.");
         {
             let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((_, other)) = opened.iter().find(|(at, other)| *at == path && overlaps(scope, other)) {
+            if let Some((_, other)) = opened
+                .iter()
+                .find(|(at, other)| *at == target.path && overlaps(scope, other))
+            {
                 panic!("The pin scope {scope} overlaps {other}, every test needs its own.");
             }
-            opened.push((path.clone(), scope));
+            opened.push((target.path.clone(), scope));
         }
-        let updating = updating();
-        let stored = match Snapshot::load(&path) {
-            Ok(stored) => Some(stored),
-            Err(PinError::NoFile { .. }) if updating => None,
-            Err(PinError::NoFile { path }) => panic!(
-                "There are no pins for {} build {}. Run `{UPDATE}=1 cargo test -p equicord-loader --features dev -- \
+        let mode = match (Snapshot::load(&target.path), run) {
+            (Ok(stored), Run::Check) => Mode::Check(stored),
+            (Ok(stored), Run::Update) => Mode::Update(stored),
+            (Err(PinError::NoFile { .. }), Run::Update) => Mode::Update(Snapshot::default()),
+            (Err(PinError::NoFile { path }), Run::Check) => panic!(
+                "There are no pins for {}. Run `{UPDATE}=1 cargo test -p equicord-loader --features dev -- \
                  --test-threads=1` with {} set, then review the new {}.",
-                identity.platform.name(),
-                identity.build,
-                identity.platform.variable(),
+                target.label,
+                target.variable,
                 path.display()
             ),
-            Err(error) => panic!("{}: {error}", path.display()),
+            (Err(error), _) => panic!("{}: {error}", target.path.display()),
         };
         Pins {
-            base: image.base,
-            identity,
-            path,
+            base,
+            target,
             scope,
-            stored,
-            updating,
+            mode,
             found: Snapshot::default(),
         }
     }
@@ -480,21 +521,16 @@ impl Pins {
         format!("{}.{name}", self.scope)
     }
 
-    fn label(&self) -> String {
-        format!("{} build {}", self.identity.platform.name(), self.identity.build)
-    }
-
     pub fn pin<T: Pinned>(&mut self, name: &str, found: T) {
         let full = self.full(name);
-        if !self.updating {
-            let stored = self.stored.as_ref().expect("a check always has a pin file");
+        if let Mode::Check(stored) = &self.mode {
             let pinned: T = stored
                 .get(&full)
-                .unwrap_or_else(|error| panic!("{} on {}", error, self.label()));
+                .unwrap_or_else(|error| panic!("{error} on {}", self.target.label));
             assert!(
                 found == pinned,
                 "{full} on {} is {}, pinned {}.",
-                self.label(),
+                self.target.label,
                 found.render(),
                 pinned.render()
             );
@@ -533,40 +569,39 @@ impl Pins {
 
     pub fn input<T: Pinned>(&mut self, name: &str) -> Option<T> {
         let full = self.full(name);
-        let read = self.stored.as_ref().map(|stored| stored.get::<T>(&full));
-        match read {
-            Some(Ok(value)) => {
+        match (self.mode.stored().get::<T>(&full), &self.mode) {
+            (Ok(value), _) => {
                 self.found.set(&full, &value);
                 Some(value)
             }
-            Some(Err(PinError::Missing { .. })) | None if self.updating => {
+            (Err(PinError::Missing { .. }), Mode::Update(_)) => {
                 println!(
                     "{full} is an input, find it by hand and add it to {}.",
-                    self.path.display()
+                    self.target.path.display()
                 );
                 None
             }
-            Some(Err(error)) => panic!("{error} on {}", self.label()),
-            None => unreachable!("a check always has a pin file"),
+            (Err(error), _) => panic!("{error} on {}", self.target.label),
         }
     }
 
     fn write(&self) {
+        let path = &self.target.path;
         let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut merged = match Snapshot::load(&self.path) {
+        let mut merged = match Snapshot::load(path) {
             Ok(snapshot) => snapshot,
             Err(PinError::NoFile { .. }) => Snapshot::default(),
-            Err(error) => panic!("{}: {error}", self.path.display()),
+            Err(error) => panic!("{}: {error}", path.display()),
         };
         let stale: Vec<String> = merged.names_under(self.scope).cloned().collect();
         for name in stale {
             merged.values.remove(&name);
         }
         merged.values.extend(self.found.values.clone());
-        fs::create_dir_all(self.path.parent().expect("a pin file has a folder")).unwrap();
-        let temporary = self.path.with_extension("txt.tmp");
-        fs::write(&temporary, merged.render(&self.identity.header())).unwrap();
-        fs::rename(&temporary, &self.path).unwrap();
+        fs::create_dir_all(path.parent().expect("a pin file has a folder")).unwrap();
+        let temporary = path.with_extension("txt.tmp");
+        fs::write(&temporary, merged.render(&self.target.header)).unwrap();
+        fs::rename(&temporary, path).unwrap();
     }
 }
 
@@ -575,20 +610,20 @@ impl Drop for Pins {
         if std::thread::panicking() {
             return;
         }
-        if self.updating {
-            self.write();
-            return;
+        match &self.mode {
+            Mode::Update(_) => self.write(),
+            Mode::Check(stored) => {
+                let unchecked: Vec<&String> = stored
+                    .names_under(self.scope)
+                    .filter(|name| !self.found.values.contains_key(*name))
+                    .collect();
+                assert!(
+                    unchecked.is_empty(),
+                    "{} pins {unchecked:?}, which no test checked. Run with {UPDATE}=1 to drop them.",
+                    self.target.label
+                );
+            }
         }
-        let stored = self.stored.as_ref().expect("a check always has a pin file");
-        let unchecked: Vec<&String> = stored
-            .names_under(self.scope)
-            .filter(|name| !self.found.values.contains_key(*name))
-            .collect();
-        assert!(
-            unchecked.is_empty(),
-            "{} pins {unchecked:?}, which no test checked. Run with {UPDATE}=1 to drop them.",
-            self.label()
-        );
     }
 }
 

@@ -652,6 +652,7 @@ unsafe extern "C" fn on_close_view(
     _vtable: *const c_void,
     app: *mut c_void,
 ) {
+    MODAL_VIEW.store(0, Ordering::Relaxed);
     let Some(close) = api_slot(app, VIEWS.get().unwrap().close) else {
         return;
     };

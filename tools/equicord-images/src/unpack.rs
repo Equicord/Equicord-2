@@ -1,0 +1,699 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use sha2::Digest;
+
+use crate::manifest::{parse_delta, DeltaManifest, ManifestError, Sha256};
+
+pub const MAX_UNPACKED: u64 = 3 << 30;
+pub const MANIFEST_NAME: &str = "delta_manifest.json";
+pub const FILES_DIR: &str = "files";
+const MAX_ENTRIES: usize = 100_000;
+const MAX_MANIFEST: u64 = 16 << 20;
+const RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    NotUtf8,
+    Absolute,
+    ParentDir,
+    EmptyOrDot,
+    Backslash,
+    DriveOrStream,
+    ReservedChar,
+    ReservedName,
+    TrailingDotOrSpace,
+    Link,
+    Device,
+    UnsupportedKind(u8),
+    OutsideLayout,
+    Duplicate,
+}
+
+#[derive(Debug)]
+pub enum UnpackError {
+    Io {
+        what: PathBuf,
+        err: io::Error,
+    },
+    Archive(io::Error),
+    Refused {
+        path: String,
+        refusal: Refusal,
+    },
+    TooLarge,
+    TooManyEntries,
+    ManifestTooLarge,
+    MissingManifest,
+    Manifest(ManifestError),
+    MissingFile(String),
+    UnlistedFile(String),
+    FileHash {
+        path: String,
+        expected: Sha256,
+        actual: Sha256,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    File,
+    Dir,
+}
+
+pub fn check_path(raw: &[u8]) -> Result<Vec<&str>, Refusal> {
+    let text = std::str::from_utf8(raw).map_err(|_| Refusal::NotUtf8)?;
+    if text.starts_with('/') {
+        return Err(Refusal::Absolute);
+    }
+    let components: Vec<&str> = text.split('/').collect();
+    for component in &components {
+        check_component(component)?;
+    }
+    Ok(components)
+}
+
+fn check_component(component: &str) -> Result<(), Refusal> {
+    match component {
+        "" | "." => return Err(Refusal::EmptyOrDot),
+        ".." => return Err(Refusal::ParentDir),
+        _ => {}
+    }
+    if component.contains('\\') {
+        return Err(Refusal::Backslash);
+    }
+    if component.contains(':') {
+        return Err(Refusal::DriveOrStream);
+    }
+    if component
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err(Refusal::ReservedChar);
+    }
+    if component.ends_with(['.', ' ']) {
+        return Err(Refusal::TrailingDotOrSpace);
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    if RESERVED_NAMES.iter().any(|name| stem.eq_ignore_ascii_case(name)) {
+        return Err(Refusal::ReservedName);
+    }
+    Ok(())
+}
+
+fn kind(entry_type: tar::EntryType) -> Result<Kind, Refusal> {
+    match entry_type {
+        tar::EntryType::Regular => Ok(Kind::File),
+        tar::EntryType::Directory => Ok(Kind::Dir),
+        tar::EntryType::Symlink | tar::EntryType::Link => Err(Refusal::Link),
+        tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => Err(Refusal::Device),
+        other => Err(Refusal::UnsupportedKind(other.as_byte())),
+    }
+}
+
+pub fn install(tar: impl Read, staging: &Path, tree: &Path) -> Result<DeltaManifest, UnpackError> {
+    install_with_limit(tar, staging, tree, MAX_UNPACKED)
+}
+
+fn install_with_limit(tar: impl Read, staging: &Path, tree: &Path, limit: u64) -> Result<DeltaManifest, UnpackError> {
+    remove_dir_if_present(staging)?;
+    let result = unpack(tar, staging, limit).and_then(|manifest| {
+        fs::rename(staging, tree).map_err(|err| UnpackError::Io {
+            what: tree.to_path_buf(),
+            err,
+        })?;
+        Ok(manifest)
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(staging);
+    }
+    result
+}
+
+fn remove_dir_if_present(dir: &Path) -> Result<(), UnpackError> {
+    match fs::remove_dir_all(dir) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(UnpackError::Io {
+            what: dir.to_path_buf(),
+            err,
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn unpack(tar: impl Read, dest: &Path, limit: u64) -> Result<DeltaManifest, UnpackError> {
+    fs::create_dir(dest).map_err(|err| UnpackError::Io {
+        what: dest.to_path_buf(),
+        err,
+    })?;
+    let mut limited = Limited {
+        inner: tar,
+        left: limit,
+        exceeded: false,
+    };
+    let result = unpack_entries(&mut limited, dest);
+    if limited.exceeded {
+        return Err(UnpackError::TooLarge);
+    }
+    result
+}
+
+fn unpack_entries(reader: impl Read, dest: &Path) -> Result<DeltaManifest, UnpackError> {
+    let mut archive = tar::Archive::new(reader);
+    let mut seen = HashSet::new();
+    let mut written = BTreeMap::new();
+    let mut manifest = None;
+    for (index, entry) in archive.entries().map_err(UnpackError::Archive)?.enumerate() {
+        if index >= MAX_ENTRIES {
+            return Err(UnpackError::TooManyEntries);
+        }
+        let mut entry = entry.map_err(UnpackError::Archive)?;
+        let raw = entry.path_bytes().into_owned();
+        let refused = |refusal| UnpackError::Refused {
+            path: String::from_utf8_lossy(&raw).into_owned(),
+            refusal,
+        };
+        let kind = kind(entry.header().entry_type()).map_err(refused)?;
+        let name = match kind {
+            Kind::Dir => raw.strip_suffix(b"/").unwrap_or(&raw),
+            Kind::File => &raw,
+        };
+        let components = check_path(name).map_err(refused)?;
+        if !seen.insert(components.join("/").to_lowercase()) {
+            return Err(refused(Refusal::Duplicate));
+        }
+        let target = components
+            .iter()
+            .fold(dest.to_path_buf(), |path, component| path.join(component));
+        match (kind, components.as_slice()) {
+            (Kind::File, [only]) if *only == MANIFEST_NAME => {
+                let bytes = read_manifest(&mut entry)?;
+                write_new(&target, &mut bytes.as_slice())?;
+                manifest = Some(bytes);
+            }
+            (Kind::File, [first, rest @ ..]) if *first == FILES_DIR && !rest.is_empty() => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|err| UnpackError::Io {
+                        what: parent.to_path_buf(),
+                        err,
+                    })?;
+                }
+                written.insert(rest.join("/"), write_new(&target, &mut entry)?);
+            }
+            (Kind::Dir, [first, ..]) if *first == FILES_DIR => {
+                fs::create_dir_all(&target).map_err(|err| UnpackError::Io {
+                    what: target.clone(),
+                    err,
+                })?;
+            }
+            _ => return Err(refused(Refusal::OutsideLayout)),
+        }
+    }
+    let manifest = parse_delta(&manifest.ok_or(UnpackError::MissingManifest)?).map_err(UnpackError::Manifest)?;
+    verify(&manifest, &written)?;
+    Ok(manifest)
+}
+
+fn read_manifest(entry: &mut impl Read) -> Result<Vec<u8>, UnpackError> {
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_MANIFEST + 1)
+        .read_to_end(&mut bytes)
+        .map_err(UnpackError::Archive)?;
+    if bytes.len() as u64 > MAX_MANIFEST {
+        return Err(UnpackError::ManifestTooLarge);
+    }
+    Ok(bytes)
+}
+
+fn write_new(target: &Path, source: &mut impl Read) -> Result<Sha256, UnpackError> {
+    let io_err = |err| UnpackError::Io {
+        what: target.to_path_buf(),
+        err,
+    };
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(io_err)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(UnpackError::Archive(err)),
+        };
+        hasher.update(&buffer[..read]);
+        file.write_all(&buffer[..read]).map_err(io_err)?;
+    }
+    Ok(Sha256::from_hasher(hasher))
+}
+
+fn verify(manifest: &DeltaManifest, written: &BTreeMap<String, Sha256>) -> Result<(), UnpackError> {
+    for (path, expected) in &manifest.files {
+        match written.get(path) {
+            None => return Err(UnpackError::MissingFile(path.clone())),
+            Some(actual) if actual != expected => {
+                return Err(UnpackError::FileHash {
+                    path: path.clone(),
+                    expected: *expected,
+                    actual: *actual,
+                })
+            }
+            Some(_) => {}
+        }
+    }
+    match written.keys().find(|path| !manifest.files.contains_key(*path)) {
+        Some(path) => Err(UnpackError::UnlistedFile(path.clone())),
+        None => Ok(()),
+    }
+}
+
+struct Limited<R> {
+    inner: R,
+    left: u64,
+    exceeded: bool,
+}
+
+impl<R: Read> Read for Limited<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            self.exceeded = true;
+            return Err(io::Error::other("the unpacked package is over the size cap"));
+        }
+        let max = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buf[..max])?;
+        self.left -= read as u64;
+        Ok(read)
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::NotUtf8 => write!(f, "the name is not UTF-8"),
+            Refusal::Absolute => write!(f, "the path is absolute"),
+            Refusal::ParentDir => write!(f, "the path has a .. component"),
+            Refusal::EmptyOrDot => write!(f, "the path has an empty or . component"),
+            Refusal::Backslash => write!(f, "the path has a backslash"),
+            Refusal::DriveOrStream => write!(f, "the path has a colon (a drive or a stream on Windows)"),
+            Refusal::ReservedChar => write!(f, "the path has a character Windows does not allow in names"),
+            Refusal::ReservedName => write!(f, "the path has a name Windows keeps for devices"),
+            Refusal::TrailingDotOrSpace => write!(f, "a name ends in a dot or a space"),
+            Refusal::Link => write!(f, "the entry is a link"),
+            Refusal::Device => write!(f, "the entry is a device or a fifo"),
+            Refusal::UnsupportedKind(byte) => write!(f, "the entry kind {:?} is not a file or a folder", *byte as char),
+            Refusal::OutsideLayout => write!(f, "the entry is neither {MANIFEST_NAME} nor under {FILES_DIR}/"),
+            Refusal::Duplicate => write!(f, "the path is in the package twice (letter case ignored)"),
+        }
+    }
+}
+
+impl fmt::Display for UnpackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UnpackError::Io { what, err } => write!(f, "{}: {err}", what.display()),
+            UnpackError::Archive(err) => write!(f, "the package does not read as a Brotli tar: {err}"),
+            UnpackError::Refused { path, refusal } => write!(f, "refused {path:?}: {refusal}"),
+            UnpackError::TooLarge => write!(f, "the unpacked package is over the {MAX_UNPACKED} byte cap"),
+            UnpackError::TooManyEntries => write!(f, "the package has more than {MAX_ENTRIES} entries"),
+            UnpackError::ManifestTooLarge => write!(f, "{MANIFEST_NAME} is over {MAX_MANIFEST} bytes"),
+            UnpackError::MissingManifest => write!(f, "the package has no {MANIFEST_NAME}"),
+            UnpackError::Manifest(err) => write!(f, "{err}"),
+            UnpackError::MissingFile(path) => write!(f, "{MANIFEST_NAME} lists {path:?} but the package lacks it"),
+            UnpackError::UnlistedFile(path) => {
+                write!(f, "the package has {path:?}, which {MANIFEST_NAME} does not list")
+            }
+            UnpackError::FileHash { path, expected, actual } => {
+                write!(f, "{path:?} has sha256 {actual}, {MANIFEST_NAME} says {expected}")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("equicord-images-unpack-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn entry(out: &mut Vec<u8>, name: &[u8], kind: u8, data: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..name.len()].copy_from_slice(name);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o755);
+        header.set_entry_type(tar::EntryType::new(kind));
+        header.set_cksum();
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+
+    fn manifest(files: &[(&str, &str)]) -> Vec<u8> {
+        let files: Vec<String> = files
+            .iter()
+            .map(|(path, hash)| format!(r#""{path}":{{"New":{{"Sha256":"{hash}"}}}}"#))
+            .collect();
+        format!(r#"{{"manifest_version":1,"files":{{{}}}}}"#, files.join(",")).into_bytes()
+    }
+
+    fn package(entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, kind, data) in entries {
+            entry(&mut out, name, *kind, data);
+        }
+        out.extend_from_slice(&[0u8; 1024]);
+        out
+    }
+
+    fn good_manifest() -> Vec<u8> {
+        manifest(&[("bin/DiscordDevelopment", ABC), ("empty file", EMPTY)])
+    }
+
+    fn refusal_of(tar: Vec<u8>, name: &str) -> Refusal {
+        let dir = scratch(name);
+        let result = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED);
+        fs::remove_dir_all(&dir).unwrap();
+        match result {
+            Err(UnpackError::Refused { refusal, .. }) => refusal,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unpacks_a_good_package() {
+        let dir = scratch("good");
+        let manifest_bytes = good_manifest();
+        let tar = package(&[
+            (b"delta_manifest.json", b'\0', &manifest_bytes),
+            (b"files/bin/DiscordDevelopment", b'0', b"abc"),
+            (b"files/empty file", b'0', b""),
+        ]);
+        let tree = dir.join("2.0.4242");
+        let result = install(tar.as_slice(), &dir.join("staging"), &tree).unwrap();
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(
+            fs::read(tree.join("files").join("bin").join("DiscordDevelopment")).unwrap(),
+            b"abc"
+        );
+        assert_eq!(fs::read(tree.join("files").join("empty file")).unwrap(), b"");
+        assert_eq!(fs::read(tree.join(MANIFEST_NAME)).unwrap(), manifest_bytes);
+        assert!(!dir.join("staging").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_unpack_leaves_no_tree_and_no_staging() {
+        let dir = scratch("failed");
+        let staging = dir.join("staging");
+        fs::create_dir_all(staging.join("stale")).unwrap();
+        let manifest_bytes = good_manifest();
+        let tar = package(&[
+            (b"delta_manifest.json", b'0', &manifest_bytes),
+            (b"files/bin/DiscordDevelopment", b'0', b"abd"),
+            (b"files/empty file", b'0', b""),
+        ]);
+        let tree = dir.join("2.0.4242");
+        assert!(install(tar.as_slice(), &staging, &tree).is_err());
+        assert!(!tree.exists());
+        assert!(!staging.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_hash_mismatch_names_both_hashes() {
+        let dir = scratch("hash");
+        let manifest_bytes = good_manifest();
+        let tar = package(&[
+            (b"delta_manifest.json", b'0', &manifest_bytes),
+            (b"files/bin/DiscordDevelopment", b'0', b""),
+            (b"files/empty file", b'0', b""),
+        ]);
+        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        let UnpackError::FileHash { path, expected, actual } = err else {
+            panic!("got {err:?}")
+        };
+        assert_eq!(path, "bin/DiscordDevelopment");
+        assert_eq!(expected.to_string(), ABC);
+        assert_eq!(actual.to_string(), EMPTY);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_listed_file_that_is_missing_is_refused() {
+        let dir = scratch("missing");
+        let manifest_bytes = good_manifest();
+        let tar = package(&[
+            (b"delta_manifest.json", b'0', &manifest_bytes),
+            (b"files/empty file", b'0', b""),
+        ]);
+        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        assert!(
+            matches!(&err, UnpackError::MissingFile(path) if path == "bin/DiscordDevelopment"),
+            "{err:?}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unlisted_file_is_refused() {
+        let dir = scratch("unlisted");
+        let manifest_bytes = manifest(&[("empty file", EMPTY)]);
+        let tar = package(&[
+            (b"delta_manifest.json", b'0', &manifest_bytes),
+            (b"files/empty file", b'0', b""),
+            (b"files/extra", b'0', b"abc"),
+        ]);
+        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        assert!(
+            matches!(&err, UnpackError::UnlistedFile(path) if path == "extra"),
+            "{err:?}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_package_without_a_manifest_is_refused() {
+        let dir = scratch("nomanifest");
+        let tar = package(&[(b"files/empty file", b'0', b"")]);
+        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        assert!(matches!(err, UnpackError::MissingManifest), "{err:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_package_over_the_cap_is_refused() {
+        let dir = scratch("cap");
+        let manifest_bytes = good_manifest();
+        let tar = package(&[
+            (b"delta_manifest.json", b'0', &manifest_bytes),
+            (b"files/big", b'0', &[7u8; 4096]),
+        ]);
+        let err = unpack(tar.as_slice(), &dir.join("tree"), 2048).unwrap_err();
+        assert!(matches!(err, UnpackError::TooLarge), "{err:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_parent_dir_entry_writes_nothing_outside() {
+        let dir = scratch("escape");
+        let tar = package(&[(b"files/../../escaped", b'0', b"abc")]);
+        let err = unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                UnpackError::Refused {
+                    refusal: Refusal::ParentDir,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!dir.join("escaped").exists());
+        assert!(!dir.parent().unwrap().join("escaped").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_an_absolute_entry() {
+        assert_eq!(
+            refusal_of(package(&[(b"/etc/passwd", b'0', b"")]), "absolute"),
+            Refusal::Absolute
+        );
+    }
+
+    #[test]
+    fn refuses_a_symlink() {
+        assert_eq!(
+            refusal_of(package(&[(b"files/link", b'2', b"")]), "symlink"),
+            Refusal::Link
+        );
+    }
+
+    #[test]
+    fn refuses_a_hard_link() {
+        assert_eq!(
+            refusal_of(package(&[(b"files/link", b'1', b"")]), "hardlink"),
+            Refusal::Link
+        );
+    }
+
+    #[test]
+    fn refuses_a_character_device() {
+        assert_eq!(
+            refusal_of(package(&[(b"files/tty", b'3', b"")]), "char"),
+            Refusal::Device
+        );
+    }
+
+    #[test]
+    fn refuses_a_block_device() {
+        assert_eq!(
+            refusal_of(package(&[(b"files/disk", b'4', b"")]), "block"),
+            Refusal::Device
+        );
+    }
+
+    #[test]
+    fn refuses_a_fifo() {
+        assert_eq!(
+            refusal_of(package(&[(b"files/pipe", b'6', b"")]), "fifo"),
+            Refusal::Device
+        );
+    }
+
+    #[test]
+    fn refuses_an_unknown_entry_kind() {
+        assert_eq!(
+            refusal_of(package(&[(b"files/c", b'7', b"")]), "kind"),
+            Refusal::UnsupportedKind(b'7')
+        );
+    }
+
+    #[test]
+    fn refuses_an_entry_outside_the_layout() {
+        assert_eq!(
+            refusal_of(package(&[(b"other.txt", b'0', b"")]), "layout"),
+            Refusal::OutsideLayout
+        );
+        assert_eq!(
+            refusal_of(package(&[(b"files", b'0', b"")]), "layout-files"),
+            Refusal::OutsideLayout
+        );
+    }
+
+    #[test]
+    fn refuses_a_path_twice_in_any_case() {
+        let tar = package(&[(b"files/Readme", b'0', b""), (b"files/README", b'0', b"")]);
+        assert_eq!(refusal_of(tar, "duplicate"), Refusal::Duplicate);
+    }
+
+    #[test]
+    fn accepts_a_folder_entry_under_files() {
+        let dir = scratch("folder");
+        let manifest_bytes = manifest(&[("sub/empty", EMPTY)]);
+        let tar = package(&[
+            (b"files/sub/", b'5', b""),
+            (b"files/sub/empty", b'0', b""),
+            (b"delta_manifest.json", b'0', &manifest_bytes),
+        ]);
+        unpack(tar.as_slice(), &dir.join("tree"), MAX_UNPACKED).unwrap();
+        assert!(dir.join("tree").join("files").join("sub").join("empty").is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn path_check_accepts_the_real_shapes() {
+        assert_eq!(
+            check_path(b"files/Discord Development.app/Contents/MacOS/Discord Development"),
+            Ok(vec![
+                "files",
+                "Discord Development.app",
+                "Contents",
+                "MacOS",
+                "Discord Development"
+            ])
+        );
+        assert_eq!(
+            check_path(b"files/Discord Development Helper (Crash Handler).exe"),
+            Ok(vec!["files", "Discord Development Helper (Crash Handler).exe"])
+        );
+        assert_eq!(
+            check_path(b"files/consolidated.txt"),
+            Ok(vec!["files", "consolidated.txt"])
+        );
+    }
+
+    #[test]
+    fn path_check_refuses_non_utf8() {
+        assert_eq!(check_path(b"files/\xff"), Err(Refusal::NotUtf8));
+    }
+
+    #[test]
+    fn path_check_refuses_absolute() {
+        assert_eq!(check_path(b"/files/a"), Err(Refusal::Absolute));
+    }
+
+    #[test]
+    fn path_check_refuses_parent_dir() {
+        assert_eq!(check_path(b"files/../a"), Err(Refusal::ParentDir));
+    }
+
+    #[test]
+    fn path_check_refuses_empty_and_dot() {
+        assert_eq!(check_path(b"files//a"), Err(Refusal::EmptyOrDot));
+        assert_eq!(check_path(b"./files/a"), Err(Refusal::EmptyOrDot));
+    }
+
+    #[test]
+    fn path_check_refuses_backslash() {
+        assert_eq!(check_path(b"files/..\\..\\a"), Err(Refusal::Backslash));
+    }
+
+    #[test]
+    fn path_check_refuses_drive_and_stream() {
+        assert_eq!(check_path(b"C:/a"), Err(Refusal::DriveOrStream));
+        assert_eq!(check_path(b"files/a:stream"), Err(Refusal::DriveOrStream));
+    }
+
+    #[test]
+    fn path_check_refuses_reserved_chars() {
+        assert_eq!(check_path(b"files/a?b"), Err(Refusal::ReservedChar));
+        assert_eq!(check_path(b"files/a\x01b"), Err(Refusal::ReservedChar));
+    }
+
+    #[test]
+    fn path_check_refuses_trailing_dot_or_space() {
+        assert_eq!(check_path(b"files/a."), Err(Refusal::TrailingDotOrSpace));
+        assert_eq!(check_path(b"files/a "), Err(Refusal::TrailingDotOrSpace));
+    }
+
+    #[test]
+    fn path_check_refuses_device_names() {
+        assert_eq!(check_path(b"files/CON"), Err(Refusal::ReservedName));
+        assert_eq!(check_path(b"files/nul.txt"), Err(Refusal::ReservedName));
+        assert_eq!(check_path(b"files/com7.dll"), Err(Refusal::ReservedName));
+    }
+}

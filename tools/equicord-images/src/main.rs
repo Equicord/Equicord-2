@@ -1,0 +1,478 @@
+// Fetches the newest Discord Phoenix image of each platform into phoenix-images/ and runs the loader's
+// locator tests against them. Developer tool only, kept out of the loader build.
+
+mod download;
+mod manifest;
+mod target;
+mod template;
+mod unpack;
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+
+use download::{Client, FetchError};
+use manifest::{parse_update, ManifestError, Version};
+use target::{Target, DEFAULT_TARGETS};
+use template::{ManifestTemplate, ENV_VAR, LOCAL_FILE};
+use unpack::UnpackError;
+
+const IMAGES_DIR: &str = "phoenix-images";
+const TEST_VARIABLE_PREFIX: &str = "EQUICORD_TEST_";
+const USAGE: &str = "\
+Usage: equicord-images [--env] [--repo <path>] [<target>...] [-- <test args>...]
+
+Fetches the newest Phoenix image of each target into phoenix-images/, checks every hash and runs
+`cargo test -p equicord-loader -- --test-threads=1` with EQUICORD_TEST_PE, EQUICORD_TEST_ELF and
+EQUICORD_TEST_MACHO pointing at them.
+
+  <target>       win-x64, linux-x64, osx-arm64 (the default), or another platform and arch pair
+  --env          only fetch, then print the variable assignments for your shell
+  --repo <path>  run the tests in another checkout (the images stay in this one)
+  -- <args>      passed on to the test binary, like a test name filter";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Test {
+        repo: Option<PathBuf>,
+        test_args: Vec<OsString>,
+    },
+    PrintEnv,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    mode: Mode,
+    targets: Vec<Target>,
+}
+
+struct Image {
+    target: Target,
+    version: Version,
+    binary: PathBuf,
+}
+
+struct Summary {
+    passed: u64,
+    failed: u64,
+    ignored: u64,
+}
+
+struct TestRun {
+    summary: Option<Summary>,
+    status: ExitStatus,
+}
+
+#[derive(Debug)]
+enum ImageError {
+    Manifest(FetchError),
+    BadManifest(ManifestError),
+    Package(FetchError),
+    Unpack(UnpackError),
+    Io { what: PathBuf, err: io::Error },
+    NoBinary { candidates: &'static [&'static str] },
+}
+
+impl fmt::Display for ImageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImageError::Manifest(err) => write!(f, "no manifest, {err}"),
+            ImageError::BadManifest(err) => write!(f, "{err}"),
+            ImageError::Package(err) => write!(f, "no package, {err}"),
+            ImageError::Unpack(err) => write!(f, "could not unpack, {err}"),
+            ImageError::Io { what, err } => write!(f, "{}: {err}", what.display()),
+            ImageError::NoBinary { candidates } => {
+                write!(f, "the package has none of {}", candidates.join(", "))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Verdict<'a> {
+    Fetched,
+    Tested,
+    NotTested(&'a str),
+}
+
+fn main() -> ExitCode {
+    let options = match parse_args(std::env::args_os().skip(1)) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("{message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let template = match ManifestTemplate::load(&tool_dir().join(LOCAL_FILE), std::env::var_os(ENV_VAR)) {
+        Ok(template) => template,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let images_root = this_repo().join(IMAGES_DIR);
+    let client = Client::new();
+    let mut images = Vec::new();
+    let mut missing = Vec::new();
+    for target in &options.targets {
+        match fetch(&client, &template, &images_root, *target) {
+            Ok(image) => images.push(image),
+            Err(err) => {
+                eprintln!("{target}: not fetched, {err}");
+                missing.push((*target, err.to_string()));
+            }
+        }
+    }
+    match options.mode {
+        Mode::PrintEnv => {
+            for image in &images {
+                println!("{}", assignment(image.target.os.test_variable(), &image.binary));
+            }
+            report_images(&images, &missing, Verdict::Fetched);
+            if missing.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Mode::Test { repo, test_args } => {
+            if images.is_empty() {
+                report_images(&images, &missing, Verdict::Tested);
+                println!("No image was fetched, nothing was tested.");
+                return ExitCode::FAILURE;
+            }
+            let repo = repo.unwrap_or_else(this_repo);
+            let TestRun { summary, status } = match run_tests(&repo, &images, &test_args) {
+                Ok(run) => run,
+                Err(reason) => {
+                    report_images(&images, &missing, Verdict::NotTested(&reason));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(summary) = summary else {
+                report_images(
+                    &images,
+                    &missing,
+                    Verdict::NotTested("the loader tests did not build or run"),
+                );
+                return ExitCode::FAILURE;
+            };
+            report_images(&images, &missing, Verdict::Tested);
+            println!(
+                "Loader tests in {}: {} passed, {} failed, {} ignored.",
+                repo.display(),
+                summary.passed,
+                summary.failed,
+                summary.ignored
+            );
+            if status.success() && missing.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Options>, String> {
+    let mut print_env = false;
+    let mut repo = None;
+    let mut targets: Vec<Target> = Vec::new();
+    let mut test_args = Vec::new();
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(None),
+            Some("--env") => print_env = true,
+            Some("--repo") => repo = Some(PathBuf::from(args.next().ok_or("--repo needs a path.")?)),
+            Some("--") => {
+                test_args.extend(args.by_ref());
+            }
+            Some(option) if option.starts_with('-') => return Err(format!("Unknown option {option}.")),
+            Some(text) => {
+                let target = Target::parse(text)?;
+                if let Some(other) = targets.iter().find(|other| other.os == target.os) {
+                    return Err(format!(
+                        "{other} and {target} both set {}, pick one per platform.",
+                        target.os.test_variable()
+                    ));
+                }
+                targets.push(target);
+            }
+            None => return Err(format!("{} is not valid text.", arg.to_string_lossy())),
+        }
+    }
+    if targets.is_empty() {
+        targets = DEFAULT_TARGETS.to_vec();
+    }
+    let mode = if print_env {
+        if repo.is_some() || !test_args.is_empty() {
+            return Err("--env only fetches, it takes no --repo and no test args.".to_owned());
+        }
+        Mode::PrintEnv
+    } else {
+        Mode::Test { repo, test_args }
+    };
+    Ok(Some(Options { mode, targets }))
+}
+
+fn tool_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn this_repo() -> PathBuf {
+    tool_dir().ancestors().nth(2).map_or_else(tool_dir, Path::to_path_buf)
+}
+
+fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Target) -> Result<Image, ImageError> {
+    let answer = client
+        .manifest(&template.address(target))
+        .map_err(ImageError::Manifest)?;
+    let package = parse_update(&answer).map_err(ImageError::BadManifest)?;
+    let version = package.version.to_string();
+    let dir = root.join(target.to_string());
+    fs::create_dir_all(&dir).map_err(|err| ImageError::Io { what: dir.clone(), err })?;
+    let tree = dir.join(&version);
+    if tree.is_dir() {
+        println!("{target}: {version} is already unpacked");
+    } else {
+        let file = dir.join(format!("{version}.distro"));
+        if download::file_matches(&file, package.size, package.sha256).map_err(ImageError::Package)? {
+            println!("{target}: {version} is already downloaded");
+        } else {
+            println!(
+                "{target}: downloading {version} ({} MiB)",
+                package.size.div_ceil(1 << 20)
+            );
+            client
+                .package(&package, &dir.join(format!("{version}.part")), &file)
+                .map_err(ImageError::Package)?;
+        }
+        println!("{target}: unpacking {version}");
+        let reader = File::open(&file).map_err(|err| ImageError::Io {
+            what: file.clone(),
+            err,
+        })?;
+        let tar = brotli_decompressor::Decompressor::new(BufReader::new(reader), 64 * 1024);
+        let staging = dir.join(format!("{version}.unpacking"));
+        let manifest = unpack::install(tar, &staging, &tree).map_err(ImageError::Unpack)?;
+        println!(
+            "{target}: {version} has {} files, every hash matches",
+            manifest.files.len()
+        );
+        let _ = fs::remove_file(&file);
+    }
+    let files = tree.join(unpack::FILES_DIR);
+    let candidates = target.os.binary_candidates();
+    let binary = candidates
+        .iter()
+        .map(|path| {
+            path.split('/')
+                .fold(files.clone(), |path, component| path.join(component))
+        })
+        .find(|path| path.is_file())
+        .ok_or(ImageError::NoBinary { candidates })?;
+    let binary = std::path::absolute(&binary).map_err(|err| ImageError::Io { what: binary, err })?;
+    Ok(Image {
+        target,
+        version: package.version,
+        binary,
+    })
+}
+
+fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<TestRun, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(repo)
+        .args(["test", "-p", "equicord-loader", "--", "--test-threads=1"])
+        .args(test_args)
+        .stdout(Stdio::piped());
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|name| name.starts_with(TEST_VARIABLE_PREFIX)) {
+            command.env_remove(name);
+        }
+    }
+    for image in images {
+        command.env(image.target.os.test_variable(), &image.binary);
+    }
+    let mut child = command.spawn().map_err(|err| format!("could not start cargo: {err}"))?;
+    let mut summary: Option<Summary> = None;
+    let mut read_error = None;
+    if let Some(stdout) = child.stdout.take() {
+        let mut stdout = BufReader::new(stdout);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match stdout.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) => {
+                    read_error = Some(err);
+                    break;
+                }
+            }
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim_end();
+            println!("{line}");
+            if let Some(result) = parse_result_line(line) {
+                let total = summary.get_or_insert(Summary {
+                    passed: 0,
+                    failed: 0,
+                    ignored: 0,
+                });
+                total.passed += result.passed;
+                total.failed += result.failed;
+                total.ignored += result.ignored;
+            }
+        }
+    }
+    let status = child.wait().map_err(|err| format!("cargo did not finish: {err}"))?;
+    if let Some(err) = read_error {
+        return Err(format!("could not read the test output: {err}"));
+    }
+    Ok(TestRun { summary, status })
+}
+
+fn parse_result_line(line: &str) -> Option<Summary> {
+    let rest = line.trim().strip_prefix("test result: ")?;
+    let (_, counts) = rest.split_once(". ")?;
+    let count = |label: &str| -> Option<u64> {
+        counts
+            .split("; ")
+            .find_map(|part| part.strip_suffix(label)?.trim().parse().ok())
+    };
+    Some(Summary {
+        passed: count(" passed")?,
+        failed: count(" failed")?,
+        ignored: count(" ignored")?,
+    })
+}
+
+fn report_images(images: &[Image], missing: &[(Target, String)], verdict: Verdict) {
+    println!();
+    for image in images {
+        let done = match verdict {
+            Verdict::Fetched => "fetched".to_owned(),
+            Verdict::Tested => "tested".to_owned(),
+            Verdict::NotTested(reason) => format!("not tested, {reason}"),
+        };
+        println!(
+            "{:<11} {} {done}, {}",
+            image.target.to_string(),
+            image.version,
+            image.binary.display()
+        );
+    }
+    for (target, reason) in missing {
+        println!("{:<11} not tested, {reason}", target.to_string());
+    }
+}
+
+fn assignment(name: &str, path: &Path) -> String {
+    let path = path.display().to_string();
+    if cfg!(windows) {
+        format!("$env:{name} = '{}'", path.replace('\'', "''"))
+    } else {
+        format!("export {name}='{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use target::{Arch, Os};
+
+    fn args(list: &[&str]) -> impl Iterator<Item = OsString> {
+        list.iter().map(OsString::from).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn defaults_to_the_three_newest_images() {
+        let options = parse_args(args(&[])).unwrap().unwrap();
+        assert_eq!(
+            options.mode,
+            Mode::Test {
+                repo: None,
+                test_args: Vec::new()
+            }
+        );
+        assert_eq!(options.targets, DEFAULT_TARGETS.to_vec());
+    }
+
+    #[test]
+    fn reads_targets_repo_and_test_args() {
+        let options = parse_args(args(&[
+            "linux-arm64",
+            "--repo",
+            "../other",
+            "--",
+            "gpui",
+            "--nocapture",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            options.targets,
+            vec![Target {
+                os: Os::Linux,
+                arch: Arch::Arm64
+            }]
+        );
+        assert_eq!(
+            options.mode,
+            Mode::Test {
+                repo: Some(PathBuf::from("../other")),
+                test_args: vec![OsString::from("gpui"), OsString::from("--nocapture")]
+            }
+        );
+    }
+
+    #[test]
+    fn refuses_two_images_for_one_platform() {
+        let err = parse_args(args(&["osx-arm64", "osx-x64"])).unwrap_err();
+        assert_eq!(
+            err,
+            "osx-arm64 and osx-x64 both set EQUICORD_TEST_MACHO, pick one per platform."
+        );
+    }
+
+    #[test]
+    fn refuses_test_args_in_env_mode() {
+        assert!(parse_args(args(&["--env", "--", "gpui"])).is_err());
+        assert_eq!(parse_args(args(&["--env"])).unwrap().unwrap().mode, Mode::PrintEnv);
+    }
+
+    #[test]
+    fn refuses_an_unknown_option() {
+        assert_eq!(parse_args(args(&["--fast"])).unwrap_err(), "Unknown option --fast.");
+    }
+
+    #[test]
+    fn reads_cargo_result_lines() {
+        let summary = parse_result_line(
+            "test result: FAILED. 180 passed; 41 failed; 4 ignored; 0 measured; 0 filtered out; finished in 9.10s",
+        )
+        .unwrap();
+        assert_eq!((summary.passed, summary.failed, summary.ignored), (180, 41, 4));
+        assert!(parse_result_line("test gpui::locate::tests::finds_root ... ok").is_none());
+    }
+
+    #[test]
+    fn quotes_the_path_for_the_shell() {
+        let path = Path::new("/work/it's/Discord Development");
+        let line = assignment("EQUICORD_TEST_MACHO", path);
+        if cfg!(windows) {
+            assert_eq!(line, "$env:EQUICORD_TEST_MACHO = '/work/it''s/Discord Development'");
+        } else {
+            assert_eq!(line, r"export EQUICORD_TEST_MACHO='/work/it'\''s/Discord Development'");
+        }
+    }
+}

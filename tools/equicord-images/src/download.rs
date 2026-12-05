@@ -10,6 +10,7 @@ use crate::manifest::{Package, Sha256};
 
 const MAX_MANIFEST_ANSWER: u64 = 1 << 20;
 const BODY_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum FetchError {
@@ -44,7 +45,14 @@ impl Client {
     }
 
     pub fn manifest(&self, address: &str) -> Result<Vec<u8>, FetchError> {
-        let response = self.0.get(address).call().map_err(FetchError::Http)?;
+        let response = self
+            .0
+            .get(address)
+            .config()
+            .timeout_recv_body(Some(MANIFEST_TIMEOUT))
+            .build()
+            .call()
+            .map_err(FetchError::Http)?;
         response
             .into_body()
             .into_with_config()

@@ -6,7 +6,7 @@ use core::ffi::c_void;
 use core::mem::transmute;
 use core::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 
@@ -21,6 +21,7 @@ static DEFER: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static QUEUE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static DROPPED_LOGGED: OnceLock<()> = OnceLock::new();
 static TASKS: Mutex<Vec<unsafe fn(*mut c_void)>> = Mutex::new(Vec::new());
 
 // Box<dyn FnOnce(&mut App)> of a zero-sized closure.
@@ -89,8 +90,13 @@ pub fn show(text: &'static str) {
     PENDING.store(true, Ordering::Release);
 }
 
-pub fn on_app(task: unsafe fn(*mut c_void)) {
+// SAFETY: task runs on the GPUI thread and may assume only that its argument is the app
+// pointer there. It must not hold on to the pointer or touch anything else of Phoenix's.
+pub unsafe fn on_app(task: unsafe fn(*mut c_void)) {
     if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+        if DROPPED_LOGGED.set(()).is_ok() {
+            log("notifications: work for the UI thread is dropped, the effect hook is not in place");
+        }
         return;
     }
     TASKS.lock().unwrap_or_else(|err| err.into_inner()).push(task);

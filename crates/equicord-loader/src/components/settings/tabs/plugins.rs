@@ -279,7 +279,10 @@ fn avatar(id: u64) -> Option<&'static str> {
             .unwrap_or_else(|err| err.into_inner())
             .settle(id, &lookup, open);
         let (picture, url) = match step {
-            Step::Redraw => return notifications::on_app(gpui::redraw_modal),
+            Step::Redraw => {
+                // SAFETY: redraw_modal only notifies the modal's view with the app it is given.
+                return unsafe { notifications::on_app(gpui::redraw_modal) };
+            }
             Step::Wait => return,
             Step::Download { picture, url } => (picture, url),
         };
@@ -294,7 +297,10 @@ fn avatar(id: u64) -> Option<&'static str> {
                 .unwrap_or_else(|err| err.into_inner())
                 .fetched(picture, path);
             match fetched {
-                Fetched::Ready => notifications::on_app(gpui::redraw_modal),
+                Fetched::Ready => {
+                    // SAFETY: redraw_modal only notifies the modal's view with the app it is given.
+                    unsafe { notifications::on_app(gpui::redraw_modal) }
+                }
                 Fetched::Missing(waiting) => {
                     for author in waiting {
                         crate::log(&format!("plugins: avatar of {author} could not be downloaded"));

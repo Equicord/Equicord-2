@@ -62,13 +62,12 @@ impl Client {
                 announced,
             });
         }
-        let reader = body.into_with_config().limit(package.size.saturating_add(1)).reader();
         let file = File::create(part).map_err(|err| FetchError::Io {
             what: part.to_path_buf(),
             err,
         })?;
         let mut writer = BufWriter::new(file);
-        let result = copy_verified(reader, &mut writer, package.size, package.sha256)
+        let result = read_body(body, &mut writer, package.size, package.sha256)
             .and_then(|()| writer.flush().map_err(VerifyError::Write))
             .map_err(FetchError::Verify);
         drop(writer);
@@ -81,6 +80,11 @@ impl Client {
             err,
         })
     }
+}
+
+fn read_body(body: ureq::Body, writer: impl Write, size: u64, expected: Sha256) -> Result<(), VerifyError> {
+    let reader = body.into_with_config().limit(size.saturating_add(1)).reader();
+    copy_verified(reader, writer, size, expected)
 }
 
 pub fn file_matches(path: &Path, size: u64, sha256: Sha256) -> Result<bool, FetchError> {
@@ -219,6 +223,19 @@ mod tests {
             Client::new().0.config().timeout_per_read(),
             Some(Duration::from_secs(60))
         );
+    }
+
+    #[test]
+    fn a_body_of_exactly_the_declared_size_is_accepted() {
+        let mut out = Vec::new();
+        read_body(ureq::Body::builder().data(&b"abc"[..]), &mut out, 3, hash(ABC)).unwrap();
+        assert_eq!(out, b"abc");
+    }
+
+    #[test]
+    fn a_body_one_byte_over_the_declared_size_reads_as_too_long() {
+        let err = read_body(ureq::Body::builder().data(&b"abcd"[..]), io::sink(), 3, hash(ABC)).unwrap_err();
+        assert!(matches!(err, VerifyError::Long { expected: 3 }), "{err:?}");
     }
 
     #[test]

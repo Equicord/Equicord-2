@@ -29,7 +29,23 @@ impl Abi {
             Abi::SysV => 8,
         }
     }
+
+    fn stack_probe(self) -> Option<&'static [u8]> {
+        match self {
+            Abi::Win64 => Some(&CHKSTK),
+            Abi::SysV => None,
+        }
+    }
 }
+
+// ASM: the whole of MSVC's __chkstk, which a Windows function calls with its frame size in eax.
+const CHKSTK: [u8; 78] = [
+    0x48, 0x83, 0xEC, 0x10, 0x4C, 0x89, 0x14, 0x24, 0x4C, 0x89, 0x5C, 0x24, 0x08, 0x4D, 0x33, 0xDB, 0x4C, 0x8D, 0x54,
+    0x24, 0x18, 0x4C, 0x2B, 0xD0, 0x4D, 0x0F, 0x42, 0xD3, 0x65, 0x4C, 0x8B, 0x1C, 0x25, 0x10, 0x00, 0x00, 0x00, 0x4D,
+    0x3B, 0xD3, 0x73, 0x16, 0x66, 0x41, 0x81, 0xE2, 0x00, 0xF0, 0x4D, 0x8D, 0x9B, 0x00, 0xF0, 0xFF, 0xFF, 0x41, 0xC6,
+    0x03, 0x00, 0x4D, 0x3B, 0xD3, 0x75, 0xF0, 0x4C, 0x8B, 0x14, 0x24, 0x4C, 0x8B, 0x5C, 0x24, 0x08, 0x48, 0x83, 0xC4,
+    0x10, 0xC3,
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -68,6 +84,13 @@ pub fn abi(image: &Image) -> Result<Abi, Refusal> {
     }
 }
 
+pub fn stack_probe(image: &Image, abi: Abi) -> impl Fn(usize) -> bool + '_ {
+    move |at| {
+        abi.stack_probe()
+            .is_some_and(|probe| image.read(at, probe.len()) == Some(probe))
+    }
+}
+
 const PAGE: i64 = 0x1000;
 
 fn reserves_rsp_by_immediate(ins: &Instruction) -> bool {
@@ -77,12 +100,13 @@ fn reserves_rsp_by_immediate(ins: &Instruction) -> bool {
         && matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
 }
 
-fn reserved(next: &[Instruction], targets: &HashSet<u64>) -> Option<(i64, usize)> {
+fn reserved(next: &[Instruction], targets: &HashSet<u64>, probe: &dyn Fn(usize) -> bool) -> Option<(i64, usize)> {
     let (size, taken) = match next {
         [mov, call, sub, ..]
             if mov.code() == Code::Mov_r32_imm32
                 && mov.op0_register() == Register::EAX
                 && call.code() == Code::Call_rel32_64
+                && probe(call.near_branch_target() as usize)
                 && sub.code() == Code::Sub_rm64_r64
                 && sub.op0_kind() == OpKind::Register
                 && sub.op0_register() == Register::RSP
@@ -110,7 +134,7 @@ fn reserved(next: &[Instruction], targets: &HashSet<u64>) -> Option<(i64, usize)
         .then_some((size, taken))
 }
 
-pub fn read(code: &[u8], start: usize, abi: Abi) -> Result<usize, Refusal> {
+pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) -> Result<usize, Refusal> {
     let (registers, first_stack_argument) = (abi.registers(), abi.first_stack_argument());
     let instructions: Vec<Instruction> = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
         .into_iter()
@@ -151,7 +175,7 @@ pub fn read(code: &[u8], start: usize, abi: Abi) -> Result<usize, Refusal> {
         let immediate = |operand: OpKind| matches!(operand, OpKind::Immediate8to64 | OpKind::Immediate32to64);
         let target = (ins.op0_kind() == OpKind::Register).then(|| ins.op0_register());
         if prologue {
-            if let Some((size, taken)) = reserved(&instructions[index..], &targets) {
+            if let Some((size, taken)) = reserved(&instructions[index..], &targets, &probe) {
                 frame += size;
                 skipped = taken - 1;
                 continue;
@@ -227,8 +251,14 @@ fn compare(found: usize, forwarded: usize, abi: Abi) -> Result<(), Refusal> {
     }
 }
 
-pub fn check(code: &[u8], start: usize, forwarded: usize, abi: Abi) -> Result<(), Refusal> {
-    compare(read(code, start, abi)?, forwarded, abi)
+pub fn check(
+    code: &[u8],
+    start: usize,
+    forwarded: usize,
+    abi: Abi,
+    probe: impl Fn(usize) -> bool,
+) -> Result<(), Refusal> {
+    compare(read(code, start, abi, probe)?, forwarded, abi)
 }
 
 // Up to the ABI's register count this only proves the target reads no stack argument.
@@ -243,12 +273,17 @@ pub fn forwards(image: &Image, target: usize, forwarded: usize) -> Result<(), Re
         start,
         forwarded,
         abi,
+        stack_probe(image, abi),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{check, read, Abi, Refusal};
+
+    fn no_probe(_: usize) -> bool {
+        false
+    }
 
     const PROLOGUE: [u8; 11] = [0x55, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x6C, 0x24, 0x20];
     const EPILOGUE: [u8; 7] = [0x48, 0x83, 0xC4, 0x28, 0x5E, 0x5D, 0xC3];
@@ -260,28 +295,28 @@ mod tests {
     #[test]
     fn accepts_an_entry_reading_six_arguments() {
         let code = entry_reading(&[0x0F, 0x10, 0x45, 0x40]);
-        assert_eq!(read(&code, 0x1000, Abi::Win64), Ok(6));
-        assert_eq!(check(&code, 0x1000, 6, Abi::Win64), Ok(()));
+        assert_eq!(read(&code, 0x1000, Abi::Win64, no_probe), Ok(6));
+        assert_eq!(check(&code, 0x1000, 6, Abi::Win64, no_probe), Ok(()));
     }
 
     #[test]
     fn refuses_an_entry_reading_five_arguments() {
         let code = entry_reading(&[0x48, 0x8B, 0x4D, 0x40]);
-        assert_eq!(check(&code, 0x1000, 6, Abi::Win64), Err(Refusal::Fewer(5)));
+        assert_eq!(check(&code, 0x1000, 6, Abi::Win64, no_probe), Err(Refusal::Fewer(5)));
     }
 
     #[test]
     fn refuses_an_entry_reading_seven_arguments() {
         let code = entry_reading(&[0x0F, 0x10, 0x45, 0x40, 0x48, 0x8B, 0x54, 0x24, 0x70]);
-        assert_eq!(check(&code, 0x1000, 6, Abi::Win64), Err(Refusal::More(7)));
+        assert_eq!(check(&code, 0x1000, 6, Abi::Win64, no_probe), Err(Refusal::More(7)));
     }
 
     #[test]
     fn a_pushed_immediate_popped_into_a_register_is_a_move() {
         let code = entry_reading(&[0x6A, 0x0B, 0x41, 0x58, 0x48, 0x8B, 0x4D, 0x40]);
-        assert_eq!(read(&code, 0x1000, Abi::Win64), Ok(5));
+        assert_eq!(read(&code, 0x1000, Abi::Win64, no_probe), Ok(5));
         let kept = entry_reading(&[0x6A, 0x0B, 0x48, 0x8B, 0x44, 0x24, 0x68]);
-        assert_eq!(read(&kept, 0x1000, Abi::Win64), Ok(5));
+        assert_eq!(read(&kept, 0x1000, Abi::Win64, no_probe), Ok(5));
     }
 
     #[test]
@@ -289,21 +324,21 @@ mod tests {
         let pushed = entry_reading(&[
             0x50, 0x48, 0x8B, 0x44, 0x24, 0x68, 0x48, 0x83, 0xC4, 0x08, 0x48, 0x8B, 0x44, 0x24, 0x60,
         ]);
-        assert_eq!(read(&pushed, 0x1000, Abi::Win64), Ok(5));
+        assert_eq!(read(&pushed, 0x1000, Abi::Win64, no_probe), Ok(5));
         let reserved = entry_reading(&[0x48, 0x83, 0xEC, 0x10, 0x48, 0x8B, 0x44, 0x24, 0x70]);
-        assert_eq!(read(&reserved, 0x1000, Abi::Win64), Ok(5));
+        assert_eq!(read(&reserved, 0x1000, Abi::Win64, no_probe), Ok(5));
     }
 
     #[test]
     fn refuses_a_branch_while_arguments_are_pushed() {
         let code = entry_reading(&[0x6A, 0x01, 0x74, 0x00]);
         assert_eq!(
-            read(&code, 0x1000, Abi::Win64),
+            read(&code, 0x1000, Abi::Win64, no_probe),
             Err(Refusal::UnknownFrame(0x1000 + PROLOGUE.len()))
         );
         let pushed = entry_reading(&[0x50, 0x74, 0x00]);
         assert_eq!(
-            read(&pushed, 0x1000, Abi::Win64),
+            read(&pushed, 0x1000, Abi::Win64, no_probe),
             Err(Refusal::UnknownFrame(0x1000 + PROLOGUE.len() + 1))
         );
     }
@@ -311,20 +346,20 @@ mod tests {
     #[test]
     fn a_return_puts_the_body_frame_back() {
         let early = entry_reading(&[0x48, 0x83, 0xC4, 0x28, 0x5E, 0x5D, 0xC3, 0x48, 0x8B, 0x45, 0x40]);
-        assert_eq!(read(&early, 0x1000, Abi::Win64), Ok(5));
+        assert_eq!(read(&early, 0x1000, Abi::Win64, no_probe), Ok(5));
         let early_rsp = entry_reading(&[0x48, 0x83, 0xC4, 0x28, 0x5E, 0x5D, 0xC3, 0x48, 0x8B, 0x44, 0x24, 0x60]);
-        assert_eq!(read(&early_rsp, 0x1000, Abi::Win64), Ok(5));
+        assert_eq!(read(&early_rsp, 0x1000, Abi::Win64, no_probe), Ok(5));
     }
 
     #[test]
     fn a_register_only_entry_forwards_up_to_four() {
         let code = entry_reading(&[0x48, 0x8B, 0x45, 0x00]);
-        assert_eq!(read(&code, 0x1000, Abi::Win64), Ok(4));
-        assert_eq!(check(&code, 0x1000, 2, Abi::Win64), Ok(()));
-        assert_eq!(check(&code, 0x1000, 4, Abi::Win64), Ok(()));
-        assert_eq!(check(&code, 0x1000, 5, Abi::Win64), Err(Refusal::Fewer(4)));
+        assert_eq!(read(&code, 0x1000, Abi::Win64, no_probe), Ok(4));
+        assert_eq!(check(&code, 0x1000, 2, Abi::Win64, no_probe), Ok(()));
+        assert_eq!(check(&code, 0x1000, 4, Abi::Win64, no_probe), Ok(()));
+        assert_eq!(check(&code, 0x1000, 5, Abi::Win64, no_probe), Err(Refusal::Fewer(4)));
         let five = entry_reading(&[0x48, 0x8B, 0x4D, 0x40]);
-        assert_eq!(check(&five, 0x1000, 3, Abi::Win64), Err(Refusal::More(5)));
+        assert_eq!(check(&five, 0x1000, 3, Abi::Win64, no_probe), Err(Refusal::More(5)));
     }
 
     const SYSV_PROLOGUE: [u8; 9] = [0x55, 0x48, 0x89, 0xE5, 0x53, 0x48, 0x83, 0xEC, 0x18];
@@ -337,15 +372,18 @@ mod tests {
     #[test]
     fn a_sysv_entry_reads_six_register_arguments_then_the_frame_above_rbp() {
         let registers = sysv_entry_reading(&[0x48, 0x8B, 0x45, 0x08, 0x48, 0x8B, 0x45, 0xF0]);
-        assert_eq!(read(&registers, 0x1000, Abi::SysV), Ok(6));
-        assert_eq!(check(&registers, 0x1000, 3, Abi::SysV), Ok(()));
-        assert_eq!(check(&registers, 0x1000, 6, Abi::SysV), Ok(()));
-        assert_eq!(check(&registers, 0x1000, 9, Abi::SysV), Err(Refusal::Fewer(6)));
+        assert_eq!(read(&registers, 0x1000, Abi::SysV, no_probe), Ok(6));
+        assert_eq!(check(&registers, 0x1000, 3, Abi::SysV, no_probe), Ok(()));
+        assert_eq!(check(&registers, 0x1000, 6, Abi::SysV, no_probe), Ok(()));
+        assert_eq!(
+            check(&registers, 0x1000, 9, Abi::SysV, no_probe),
+            Err(Refusal::Fewer(6))
+        );
         let seventh = sysv_entry_reading(&[0x48, 0x8B, 0x45, 0x10]);
-        assert_eq!(read(&seventh, 0x1000, Abi::SysV), Ok(7));
-        assert_eq!(check(&seventh, 0x1000, 6, Abi::SysV), Err(Refusal::More(7)));
+        assert_eq!(read(&seventh, 0x1000, Abi::SysV, no_probe), Ok(7));
+        assert_eq!(check(&seventh, 0x1000, 6, Abi::SysV, no_probe), Err(Refusal::More(7)));
         let ninth = sysv_entry_reading(&[0x48, 0x8B, 0x45, 0x10, 0x48, 0x8B, 0x45, 0x20]);
-        assert_eq!(check(&ninth, 0x1000, 9, Abi::SysV), Ok(()));
+        assert_eq!(check(&ninth, 0x1000, 9, Abi::SysV, no_probe), Ok(()));
     }
 
     #[test]
@@ -354,11 +392,11 @@ mod tests {
             0x48, 0x89, 0xF8, 0x48, 0x83, 0xEC, 0x08, 0x6A, 0x18, 0xFF, 0x74, 0x24, 0x08, 0xE8, 0, 0, 0, 0, 0x48, 0x83,
             0xC4, 0x18, 0x48, 0x8B, 0x44, 0x24, 0x28,
         ]);
-        assert_eq!(read(&call, 0x1000, Abi::SysV), Ok(6));
+        assert_eq!(read(&call, 0x1000, Abi::SysV, no_probe), Ok(6));
         let seventh = sysv_entry_reading(&[
             0x48, 0x89, 0xF8, 0x48, 0x83, 0xEC, 0x08, 0xFF, 0x74, 0x24, 0x38, 0x48, 0x83, 0xC4, 0x08,
         ]);
-        assert_eq!(read(&seventh, 0x1000, Abi::SysV), Ok(7));
+        assert_eq!(read(&seventh, 0x1000, Abi::SysV, no_probe), Ok(7));
     }
 
     #[test]
@@ -367,7 +405,7 @@ mod tests {
             0x55, 0x41, 0x57, 0xB8, 0x28, 0x10, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x29, 0xC4, 0x48, 0x8D,
             0x6C, 0x24, 0x20, 0x85, 0xC9, 0x74, 0x00, 0xC3,
         ];
-        assert_eq!(read(&code, 0x1000, Abi::Win64), Ok(4));
+        assert_eq!(read(&code, 0x1000, Abi::Win64, |at| at == 0x100D), Ok(4));
     }
 
     #[test]
@@ -377,17 +415,20 @@ mod tests {
             0xEC, 0x00, 0x10, 0x00, 0x00, 0x48, 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x48, 0x08,
             0x00, 0x00, 0x48, 0x8B, 0x84, 0x24, 0x58, 0x28, 0x00, 0x00, 0xC3,
         ];
-        assert_eq!(read(&code, 0x1000, Abi::SysV), Ok(7));
+        assert_eq!(read(&code, 0x1000, Abi::SysV, no_probe), Ok(7));
     }
 
     #[test]
     fn refuses_a_frame_reserved_by_an_unknown_size() {
         assert_eq!(
-            read(&[0x55, 0x48, 0x29, 0xC4, 0xC3], 0x1000, Abi::SysV),
+            read(&[0x55, 0x48, 0x29, 0xC4, 0xC3], 0x1000, Abi::SysV, no_probe),
             Err(Refusal::UnknownFrame(0x1001))
         );
         let uncalled = [0x55, 0xB8, 0x28, 0x10, 0x00, 0x00, 0x48, 0x29, 0xC4, 0xC3];
-        assert_eq!(read(&uncalled, 0x1000, Abi::Win64), Err(Refusal::UnknownFrame(0x1006)));
+        assert_eq!(
+            read(&uncalled, 0x1000, Abi::Win64, no_probe),
+            Err(Refusal::UnknownFrame(0x1006))
+        );
     }
 
     #[test]
@@ -398,13 +439,38 @@ mod tests {
             0xC3,
         ];
         assert_eq!(
-            read(&reserved_in_the_body, 0x1000, Abi::Win64),
+            read(&reserved_in_the_body, 0x1000, Abi::Win64, no_probe),
             Err(Refusal::UnknownFrame(0x100F))
         );
         let popped_in_the_body = [
             0x53, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x5B, 0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3,
         ];
-        assert_eq!(read(&popped_in_the_body, 0x1000, Abi::SysV), Ok(7));
+        assert_eq!(read(&popped_in_the_body, 0x1000, Abi::SysV, no_probe), Ok(7));
+    }
+
+    #[test]
+    fn refuses_a_frame_reserved_by_a_call_to_anything_but_the_probe() {
+        let code = [
+            0x55, 0xB8, 0x00, 0x10, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x29, 0xC4, 0x48, 0x8B, 0x44, 0x24,
+            0x50, 0xC3,
+        ];
+        assert_eq!(
+            read(&code, 0x1000, Abi::Win64, |at| at == 0x2000),
+            Err(Refusal::UnknownFrame(0x100B))
+        );
+        assert_eq!(read(&code, 0x1000, Abi::Win64, |at| at == 0x100B), Ok(4));
+    }
+
+    #[test]
+    fn the_windows_image_has_one_stack_probe_and_calls_it() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let found = image.find_code(&super::CHKSTK).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(super::stack_probe(&image, Abi::Win64)(found[0]));
+        assert!(!super::stack_probe(&image, Abi::SysV)(found[0]));
+        assert!(!image.call_refs(found[0]).is_empty());
     }
 
     #[test]
@@ -413,13 +479,16 @@ mod tests {
             0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00, 0x48, 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00, 0x53, 0x85, 0xFF,
             0x74, 0x00, 0x5B, 0xC3,
         ];
-        assert_eq!(read(&code, 0x1000, Abi::SysV), Err(Refusal::UnknownFrame(0x1012)));
+        assert_eq!(
+            read(&code, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::UnknownFrame(0x1012))
+        );
     }
 
     #[test]
     fn a_read_in_the_windows_shadow_space_is_a_stack_argument_in_sysv() {
         let spill = entry_reading(&[0x48, 0x89, 0x4D, 0x28]);
-        assert_eq!(read(&spill, 0x1000, Abi::Win64), Ok(4));
-        assert_eq!(read(&spill, 0x1000, Abi::SysV), Ok(8));
+        assert_eq!(read(&spill, 0x1000, Abi::Win64, no_probe), Ok(4));
+        assert_eq!(read(&spill, 0x1000, Abi::SysV, no_probe), Ok(8));
     }
 }

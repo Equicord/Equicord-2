@@ -108,7 +108,12 @@ mod tests {
         let (start, end) = super::locate(&image).unwrap();
         let abi = arguments::abi(&image).unwrap();
         assert_eq!(
-            arguments::read(image.read(start, end - start).unwrap(), start, abi),
+            arguments::read(
+                image.read(start, end - start).unwrap(),
+                start,
+                abi,
+                arguments::stack_probe(&image, abi)
+            ),
             Ok(6)
         );
         assert_eq!(super::entry(&image), Ok(start));

@@ -1,4 +1,5 @@
 // Mana toasts need &mut App, so show() queues the text for the next App::push_effect.
+// on_app queues work for the same moment.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use core::ffi::c_void;
@@ -20,6 +21,7 @@ static DEFER: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static QUEUE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static TASKS: Mutex<Vec<unsafe fn(*mut c_void)>> = Mutex::new(Vec::new());
 
 // Box<dyn FnOnce(&mut App)> of a zero-sized closure.
 #[repr(C)]
@@ -37,7 +39,7 @@ static SHOW: Vtable = Vtable {
     drop: 0,
     size: 0,
     align: 1,
-    call_once: show_queued as *const c_void,
+    call_once: run_queued as *const c_void,
 };
 
 type PushEffect = extern "C-unwind" fn(*mut c_void, *mut c_void);
@@ -57,7 +59,7 @@ extern "C-unwind" fn detour(app: *mut c_void, effect: *mut c_void) {
     original(app, effect);
 }
 
-extern "C-unwind" fn show_queued(_closure: *mut u8, app: *mut c_void) {
+extern "C-unwind" fn run_queued(_closure: *mut u8, app: *mut c_void) {
     let texts = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|err| err.into_inner()));
     // SAFETY: the helper takes a target (tag 0 is every window), the app, a
     // SharedString it moves and the toast kind.
@@ -66,6 +68,17 @@ extern "C-unwind" fn show_queued(_closure: *mut u8, app: *mut c_void) {
     for text in texts {
         toast(&[0; 3], app, &SharedString::new(text), 0);
     }
+    // SAFETY: App::defer runs this closure on the GPUI thread with its &mut App.
+    unsafe { run_tasks(app) };
+}
+
+// SAFETY: app is the GPUI thread's &mut App.
+unsafe fn run_tasks(app: *mut c_void) {
+    let tasks = std::mem::take(&mut *TASKS.lock().unwrap_or_else(|err| err.into_inner()));
+    for task in tasks {
+        // SAFETY: the caller passes the GPUI thread's app, which is all a task may assume.
+        unsafe { task(app) };
+    }
 }
 
 pub fn show(text: &'static str) {
@@ -73,6 +86,14 @@ pub fn show(text: &'static str) {
         return log(&format!("notification: {text}"));
     }
     QUEUE.lock().unwrap_or_else(|err| err.into_inner()).push(text);
+    PENDING.store(true, Ordering::Release);
+}
+
+pub fn on_app(task: unsafe fn(*mut c_void)) {
+    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    TASKS.lock().unwrap_or_else(|err| err.into_inner()).push(task);
     PENDING.store(true, Ordering::Release);
 }
 
@@ -137,7 +158,29 @@ pub fn install(image: &Image) -> String {
 
 #[cfg(test)]
 mod tests {
+    use core::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::utils::image::testing::load;
+
+    #[test]
+    fn queued_tasks_run_once_with_the_app() {
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn record(app: *mut c_void) {
+            SEEN.fetch_add(app as usize, Ordering::Relaxed);
+        }
+        super::TASKS
+            .lock()
+            .unwrap()
+            .extend([record as unsafe fn(*mut c_void), record]);
+        // SAFETY: record only reads the pointer value.
+        unsafe { super::run_tasks(0x5150 as *mut c_void) };
+        assert_eq!(SEEN.load(Ordering::Relaxed), 0xa2a0);
+        // SAFETY: as above, and the queue is empty now.
+        unsafe { super::run_tasks(0x5150 as *mut c_void) };
+        assert_eq!(SEEN.load(Ordering::Relaxed), 0xa2a0);
+        assert!(super::TASKS.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn locates_the_toast_path() {

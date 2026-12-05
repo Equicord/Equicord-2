@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::{
-    CallbackVtable, Div, Gpui, Style, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER, OVERLAY, RENDER_WINDOW,
-    STYLE_REFINEMENT_SIZE,
+    notify, CallbackVtable, Div, Gpui, Style, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER, OVERLAY,
+    RENDER_WINDOW, STYLE_REFINEMENT_SIZE,
 };
 
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -38,16 +38,10 @@ static JOINED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 static VIEW: AtomicU64 = AtomicU64::new(0);
 
 fn redraw(app: *mut c_void) {
-    let (Some(&(_, _, _, notify)), view) = (DISMISS.get(), VIEW.load(Ordering::Relaxed)) else {
-        return;
-    };
-    if view == 0 {
-        return;
-    }
-    // SAFETY: App::notify takes the app and the EntityId's two u32 halves.
-    unsafe {
-        let notify: extern "C" fn(*mut c_void, u32, u32) = transmute(notify);
-        notify(app, view as u32, (view >> 32) as u32);
+    let view = VIEW.load(Ordering::Relaxed);
+    if view != 0 {
+        // SAFETY: redraw runs in our GPUI callbacks, which get the app on its own thread.
+        unsafe { notify(app, view) };
     }
 }
 

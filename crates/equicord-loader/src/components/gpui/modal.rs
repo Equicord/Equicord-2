@@ -7,7 +7,9 @@ use std::sync::{Mutex, OnceLock};
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
 use super::locate::{abi, branch_target, call_target};
-use super::{anchor, direct_calls, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
+use super::{
+    anchor, direct_calls, notify, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS,
+};
 use crate::utils::image::{choose, Image, Survivors};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -585,8 +587,21 @@ unsafe extern "C" fn on_open_view(
     }
 }
 
+static MODAL_VIEW: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: app is the &mut App of the GPUI thread, as a deferred task gets it.
+pub unsafe fn redraw_modal(app: *mut c_void) {
+    let view = MODAL_VIEW.load(Ordering::Relaxed);
+    if view != 0 {
+        // SAFETY: the caller passes the GPUI thread's app.
+        unsafe { notify(app, view) };
+    }
+}
+
 unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_void, _app: *mut c_void) -> *mut u8 {
     let views = VIEWS.get().unwrap();
+    // SAFETY: the AnyView starts with its entity id.
+    MODAL_VIEW.store(unsafe { view.cast::<u64>().read_unaligned() }, Ordering::Relaxed);
     if let Some(entity) = entity_read().map(|entity| entity.lookup) {
         // SAFETY: the AnyView starts with its entity id, which Entity::read passes to this
         // lookup the same way. Reading the entity in render lets its notify redraw the modal.

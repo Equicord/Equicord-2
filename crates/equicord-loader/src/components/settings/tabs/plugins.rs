@@ -8,10 +8,10 @@ use serde_json::Value;
 
 use crate::api::settings_model::{self, Literal, Setting};
 #[cfg(windows)]
-use crate::api::{recognition, rest};
-#[cfg(windows)]
-use crate::components::artwork;
+use crate::api::{notifications, recognition, rest};
 use crate::components::gpui::{Choice, Div, Gpui};
+#[cfg(windows)]
+use crate::components::{artwork, gpui};
 use crate::patches::relaunch;
 use crate::plugins::{self, Plugin};
 
@@ -120,6 +120,7 @@ fn avatar(id: u64) -> Option<&'static str> {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .insert(id, Some(path));
+            notifications::on_app(gpui::redraw_modal);
         });
     });
     None

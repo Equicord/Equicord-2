@@ -13,7 +13,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 use locate::direct_calls;
 pub use locate::{abi, anchor, asset_loader, call_target, install, readiness, sidebar, SharedString, Sidebar};
 use locate::{Basics, Builders, RasterArg, Style, BASICS, PREPARED};
-pub use modal::{prepare_modals, remember_workspace, Ask};
+pub use modal::{prepare_modals, redraw_modal, remember_workspace, Ask};
 pub use widgets::Choice;
 
 #[repr(C, align(16))]
@@ -119,6 +119,18 @@ static OVERLAY: OnceLock<(usize, usize)> = OnceLock::new();
 // Interactivity mouse_down_listeners and element_id offsets, the Window rendered view stack
 // (ptr, len) offsets and App::notify. See docs/re/select.md.
 static DISMISS: OnceLock<(usize, usize, [usize; 2], usize)> = OnceLock::new();
+
+// SAFETY: app is the &mut App of the GPUI thread, as a callback or a deferred task gets it.
+unsafe fn notify(app: *mut c_void, entity: u64) {
+    let Some(&(_, _, _, notify)) = DISMISS.get() else {
+        return;
+    };
+    // SAFETY: App::notify takes the app and the EntityId's two u32 halves.
+    unsafe {
+        let notify: extern "C" fn(*mut c_void, u32, u32) = transmute(notify);
+        notify(app, entity as u32, (entity >> 32) as u32);
+    }
+}
 static RENDER_WINDOW: AtomicUsize = AtomicUsize::new(0);
 const STYLE_REFINEMENT_SIZE: usize = 0x280;
 // App's clipboard read, ClipboardItem::text and the drops of the item and the text.

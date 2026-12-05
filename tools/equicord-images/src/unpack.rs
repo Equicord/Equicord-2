@@ -398,19 +398,31 @@ impl fmt::Display for UnpackError {
                 "the package does not read as a Brotli tar: {}",
                 printable(&err.to_string())
             ),
-            UnpackError::Refused { path, refusal } => write!(f, "refused {path:?}: {refusal}"),
+            UnpackError::Refused { path, refusal } => write!(f, "refused \"{}\": {refusal}", printable(path)),
             UnpackError::TooLarge(cap) => write!(f, "the unpacked package is over the {cap} byte cap"),
             UnpackError::TooManyEntries(cap) => write!(f, "the package has more than {cap} entries"),
             UnpackError::ManifestTooLarge(cap) => write!(f, "{MANIFEST_NAME} is over {cap} bytes"),
             UnpackError::MissingManifest => write!(f, "the package has no {MANIFEST_NAME}"),
             UnpackError::LongNameWithoutEntry => write!(f, "the package ends after a long name with no entry"),
             UnpackError::Manifest(err) => write!(f, "{err}"),
-            UnpackError::MissingFile(path) => write!(f, "{MANIFEST_NAME} lists {path:?} but the package lacks it"),
+            UnpackError::MissingFile(path) => write!(
+                f,
+                "{MANIFEST_NAME} lists \"{}\" but the package lacks it",
+                printable(path)
+            ),
             UnpackError::UnlistedFile(path) => {
-                write!(f, "the package has {path:?}, which {MANIFEST_NAME} does not list")
+                write!(
+                    f,
+                    "the package has \"{}\", which {MANIFEST_NAME} does not list",
+                    printable(path)
+                )
             }
             UnpackError::FileHash { path, expected, actual } => {
-                write!(f, "{path:?} has sha256 {actual}, {MANIFEST_NAME} says {expected}")
+                write!(
+                    f,
+                    "\"{}\" has sha256 {actual}, {MANIFEST_NAME} says {expected}",
+                    printable(path)
+                )
             }
         }
     }
@@ -872,6 +884,20 @@ mod tests {
     fn refuses_a_sparse_file() {
         let tar = package(&[(b"files/sparse", b'S', b"")]);
         assert_eq!(refusal_of(tar, "sparse"), Refusal::Sparse);
+    }
+
+    #[test]
+    fn a_refused_path_is_shown_escaped() {
+        let err = UnpackError::Refused {
+            path: "files/\u{202E}gnp.exe\u{1b}".to_owned(),
+            refusal: Refusal::Link,
+        };
+        assert_eq!(
+            err.to_string(),
+            r#"refused "files/\u{202e}gnp.exe\u{1b}": the entry is a link"#
+        );
+        let missing = UnpackError::MissingFile("a\u{2067}b".to_owned());
+        assert!(!missing.to_string().contains('\u{2067}'), "{missing}");
     }
 
     #[test]

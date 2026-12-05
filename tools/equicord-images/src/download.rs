@@ -155,7 +155,18 @@ fn describe_http(err: &ureq::Error) -> String {
         ureq::Error::BodyStalled => "the download stalled".to_owned(),
         ureq::Error::Io(err) => format!("the connection broke ({})", err.kind()),
         ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "the TLS handshake failed (certificate or protocol)".to_owned(),
-        _ => "the request failed (details hidden, they can carry the server address)".to_owned(),
+        ureq::Error::ConnectProxyFailed(_) => "the proxy refused the connection".to_owned(),
+        ureq::Error::InvalidProxyUrl => "the proxy address is not valid".to_owned(),
+        ureq::Error::Protocol(_) | ureq::Error::Http(_) => "the server sent malformed HTTP".to_owned(),
+        ureq::Error::LargeResponseHeader(..) => "the server sent oversized headers".to_owned(),
+        _ => "details hidden because they can carry the server address".to_owned(),
+    }
+}
+
+fn describe_read(err: &io::Error) -> String {
+    match err.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()) {
+        Some(inner) => describe_http(inner),
+        None => format!("the connection broke ({})", err.kind()),
     }
 }
 
@@ -178,7 +189,7 @@ impl fmt::Display for FetchError {
 impl fmt::Display for VerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VerifyError::Read(err) => write!(f, "the download broke off: {err}"),
+            VerifyError::Read(err) => write!(f, "the download broke off, {}", describe_read(err)),
             VerifyError::Write(err) => write!(f, "could not write the package: {err}"),
             VerifyError::Short { expected, got } => write!(f, "the package ended after {got} of {expected} bytes"),
             VerifyError::Long { expected } => write!(f, "the package is longer than the {expected} bytes it should be"),
@@ -198,6 +209,24 @@ mod tests {
 
     fn hash(text: &str) -> Sha256 {
         Sha256::parse_hex(text).unwrap()
+    }
+
+    #[test]
+    fn request_errors_use_fixed_texts() {
+        let catch_all = FetchError::Http(ureq::Error::Other(Box::new(io::Error::other(
+            "https://example.invalid/",
+        ))));
+        assert_eq!(
+            catch_all.to_string(),
+            "the request failed, details hidden because they can carry the server address"
+        );
+        let proxy = FetchError::Http(ureq::Error::ConnectProxyFailed("example.invalid said no".to_owned()));
+        assert_eq!(
+            proxy.to_string(),
+            "the request failed, the proxy refused the connection"
+        );
+        let read = VerifyError::Read(ureq::Error::BadUri("https://example.invalid:x/".to_owned()).into_io());
+        assert_eq!(read.to_string(), "the download broke off, an address did not parse");
     }
 
     #[test]

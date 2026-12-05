@@ -38,20 +38,27 @@ impl fmt::Display for Sha256 {
 impl<'de> Deserialize<'de> for Sha256 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        Sha256::parse_hex(&text).ok_or_else(|| de::Error::custom(format!("{text:?} is not a sha256 in hex")))
+        Sha256::parse_hex(&text)
+            .ok_or_else(|| de::Error::custom(format!("\"{}\" is not a sha256 in hex", printable(&text))))
     }
 }
 
+const MAX_SHOWN: usize = 200;
+
 pub fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() {
-                c.escape_unicode().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
+    let mut shown = String::new();
+    for (index, c) in text.chars().enumerate() {
+        if index == MAX_SHOWN {
+            shown.push_str("...");
+            break;
+        }
+        if c.is_control() || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -178,7 +185,7 @@ fn unique_files<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<S
             let mut files = BTreeMap::new();
             while let Some((path, change)) = map.next_entry::<String, RawChange>()? {
                 if files.contains_key(&path) {
-                    return Err(de::Error::custom(format!("{path:?} is listed twice")));
+                    return Err(de::Error::custom(format!("\"{}\" is listed twice", printable(&path))));
                 }
                 files.insert(path, change);
             }
@@ -282,6 +289,25 @@ mod tests {
     fn refuses_a_change_kind_a_full_package_does_not_use() {
         let delta = format!(r#"{{"manifest_version":1,"files":{{"a":{{"Patch":{{"Sha256":"{ABC}"}}}}}}}}"#);
         assert!(matches!(parse_delta(delta.as_bytes()), Err(ManifestError::Json(_))));
+    }
+
+    #[test]
+    fn printable_escapes_bidi_controls_and_caps_the_length() {
+        let shown = printable("a\u{202E}b\u{2066}c\u{2069}d");
+        assert_eq!(shown, r"a\u{202e}b\u{2066}c\u{2069}d");
+        let long = printable(&"x".repeat(1000));
+        assert_eq!(long, format!("{}...", "x".repeat(200)));
+    }
+
+    #[test]
+    fn a_bad_hash_from_the_server_is_shown_short_and_escaped() {
+        let hash = format!("\u{202E}{}", "f".repeat(5000));
+        let answer = format!(
+            r#"{{"full":{{"host_version":[2],"package_sha256":"{hash}","package_size":1,"url":"https://x.invalid"}}}}"#
+        );
+        let err = parse_update(answer.as_bytes()).unwrap_err().to_string();
+        assert!(!err.contains('\u{202E}'), "{err}");
+        assert!(err.chars().count() < 300, "{} chars", err.chars().count());
     }
 
     #[test]

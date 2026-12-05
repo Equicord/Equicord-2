@@ -758,6 +758,15 @@ fn table_use(code: &[Instruction], site: usize, rows: bool, ends: bool, bounds: 
     }
 }
 
+fn native_starts(native: Vec<(usize, usize)>, moved: &HashSet<usize>) -> Result<Vec<usize>, String> {
+    if let Some(&(site, function)) = native.iter().find(|(_, function)| moved.contains(function)) {
+        return Err(format!(
+            "settings section table read at {site:#x} is unknown and shares the function at {function:#x} with a moved read"
+        ));
+    }
+    Ok(native.into_iter().map(|(site, _)| site).collect())
+}
+
 fn row_last_section_tests(code: &[Instruction]) -> Vec<usize> {
     code.iter()
         .enumerate()
@@ -915,12 +924,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         table_ends.extend(site_ends);
         bounds.extend(site_bounds);
     }
-    if let Some(&(site, function)) = native.iter().find(|(_, function)| moved.contains(function)) {
-        return Err(format!(
-            "settings section table read at {site:#x} is unknown and shares the function at {function:#x} with a moved read"
-        ));
-    }
-    let native_starts = native.into_iter().map(|(site, _)| site).collect();
+    let native_starts = native_starts(native, &moved)?;
     let rows_code: Vec<_> = decode(image, rows, rows_end - rows)?.into_iter().collect();
     let row_tests = row_last_section_tests(&rows_code);
     let [row_test] = row_tests[..] else {
@@ -1335,6 +1339,42 @@ mod tests {
         assert_eq!(
             table_use(&code, 0x1000, false, false, &[0x100f, 0x104f]),
             TableUse::LogOut(LogOut::Offset(0x104f))
+        );
+    }
+
+    #[test]
+    fn a_linux_offset_test_below_the_last_section_is_unknown() {
+        let mut bytes = LINUX_GEAR_MENU;
+        bytes[0x4f] = 0x38;
+        assert_eq!(
+            table_use(&decoded(0x1000, &bytes), 0x1000, false, false, &[0x100f]),
+            TableUse::Unknown
+        );
+    }
+
+    #[test]
+    fn a_linux_offset_test_of_a_register_other_than_the_table_counter_is_unknown() {
+        let mut bytes = LINUX_GEAR_MENU;
+        bytes[0x4e] = 0xfd;
+        assert_eq!(
+            table_use(&decoded(0x1000, &bytes), 0x1000, false, false, &[0x100f, 0x104f]),
+            TableUse::Unknown
+        );
+    }
+
+    #[test]
+    fn an_unknown_read_in_a_function_with_a_moved_read_is_refused() {
+        let moved = HashSet::from([0x200, 0x300]);
+        assert_eq!(
+            native_starts(vec![(0x110, 0x100), (0x210, 0x200)], &moved),
+            Err(
+                "settings section table read at 0x210 is unknown and shares the function at 0x200 with a moved read"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            native_starts(vec![(0x110, 0x100), (0x410, 0x400)], &moved),
+            Ok(vec![0x110, 0x410])
         );
     }
 

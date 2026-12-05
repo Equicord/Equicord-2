@@ -283,7 +283,14 @@ fn roll_back(writes: &[Write], refusal: String) -> String {
     refusal
 }
 
-fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
+fn addresses(found: &[usize]) -> String {
+    match found {
+        [] => "none".to_owned(),
+        _ => found.iter().map(|at| format!("{at:#x}")).collect::<Vec<_>>().join(", "),
+    }
+}
+
+fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
     let native = s.table_end - s.table;
     let section_size = s.entry + native;
     let reloc = sys::alloc_exec_near(s.render, section_size + usize::from(END_PAGE) * 2);
@@ -329,20 +336,33 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    let reads: Vec<usize> = s
+        .table_starts
+        .iter()
+        .chain(&s.table_ends)
+        .chain(&s.icon_sites)
+        .copied()
+        .collect();
+    Ok(format!(
+        "settings: Equicord section installed, reads at {} redirected, bounds at {} moved, last section tests at {} moved, reads at {} left native",
+        addresses(&reads),
+        addresses(&s.bounds),
+        addresses(&s.last_section_tests),
+        addresses(&s.native_starts)
+    ))
 }
 
-pub fn install(image: &Image) -> Result<usize, String> {
+pub struct Installed {
+    pub developer_mode: usize,
+    pub status: String,
+}
+
+pub fn install(image: &Image) -> Result<Installed, String> {
     IMAGE_BASE.store(image.base, Ordering::Relaxed);
     let developer_mode = gpui::anchor(image, b"set-devmode")?;
     let sidebar = gpui::sidebar(image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon))?;
     if image.read(sidebar.icon_table, usize::from(FIRST_PAGE) * 2).is_none() {
         return Err("sidebar icon table outside image".to_owned());
-    }
-    for &site in &sidebar.native_starts {
-        crate::log(&format!(
-            "settings: the section table read at {site:#x} stays on the native table, its use is unknown"
-        ));
     }
     gpui::install(image, developer_mode)?;
     if let Err(err) = gpui::prepare_modals(image, sidebar.render) {
@@ -397,8 +417,8 @@ pub fn install(image: &Image) -> Result<usize, String> {
     unsafe { Hook::install_all(&hooks.map(|(_, target, detour, slot)| (target, detour, slot))) }
         .map_err(|(position, err)| format!("{} {err}", hooks[position].0))?;
 
-    install_section(image, &sidebar)?;
-    Ok(developer_mode)
+    let status = install_section(image, &sidebar)?;
+    Ok(Installed { developer_mode, status })
 }
 
 #[cfg(test)]

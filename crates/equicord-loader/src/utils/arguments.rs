@@ -55,6 +55,7 @@ pub enum Refusal {
     NoFunction(usize),
     Unreadable,
     UnknownFrame(usize),
+    TailJump { at: usize, target: usize },
     Fewer(usize),
     More(usize),
 }
@@ -66,6 +67,9 @@ impl Refusal {
             Refusal::NoFunction(at) => format!("{what} at {at:#x} does not start a function"),
             Refusal::Unreadable => format!("{what} code outside the image"),
             Refusal::UnknownFrame(at) => format!("{what} stack frame not understood at {at:#x}"),
+            Refusal::TailJump { at, target } => {
+                format!("{what} jumps out of the function at {at:#x} to {target:#x}, past the argument check")
+            }
             Refusal::Fewer(found) => {
                 format!("{what} reads {found} arguments, fewer than the {forwarded} the detour forwards")
             }
@@ -159,6 +163,15 @@ pub fn read(code: &[u8], start: usize, abi: Abi, probe: impl Fn(usize) -> bool) 
         let at = ins.ip() as usize;
         if ins.is_invalid() {
             return Err(Refusal::UnknownFrame(at));
+        }
+        if ins.op0_kind() == OpKind::NearBranch64
+            && ins.mnemonic() != Mnemonic::Call
+            && !(start..start + code.len()).contains(&(ins.near_branch_target() as usize))
+        {
+            return Err(Refusal::TailJump {
+                at,
+                target: ins.near_branch_target() as usize,
+            });
         }
         if let Some(push) = pushed_immediate.take() {
             if ins.mnemonic() == Mnemonic::Pop
@@ -554,6 +567,34 @@ mod tests {
         assert_eq!(
             read(&code, 0x1000, Abi::Win64, no_probe),
             Err(Refusal::UnknownFrame(0x100D))
+        );
+    }
+
+    #[test]
+    fn refuses_a_jump_out_of_the_function() {
+        let tail = [0x48, 0x89, 0xF8, 0xE9, 0x00, 0x10, 0x00, 0x00, 0xC3];
+        assert_eq!(
+            read(&tail, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::TailJump {
+                at: 0x1003,
+                target: 0x2008
+            })
+        );
+        let framed = [0x55, 0x48, 0x89, 0xE5, 0x5D, 0xE9, 0x00, 0x10, 0x00, 0x00];
+        assert_eq!(
+            read(&framed, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::TailJump {
+                at: 0x1005,
+                target: 0x200A
+            })
+        );
+        let conditional = [0x85, 0xFF, 0x0F, 0x84, 0x00, 0x10, 0x00, 0x00, 0xC3];
+        assert_eq!(
+            read(&conditional, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::TailJump {
+                at: 0x1002,
+                target: 0x2008
+            })
         );
     }
 

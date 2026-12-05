@@ -7,6 +7,7 @@ use core::mem::transmute;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::components::gpui;
+use crate::utils::arguments;
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 
@@ -15,6 +16,7 @@ use crate::utils::sys;
 // id-hash: a map key, exact hash algorithm unknown; a distinct value works live.
 const EQ_ID_HASH: u64 = 0x45717569636f7264;
 const EQ_SECTION_HASH: u64 = 0x53514569636f7264;
+const SECTION_ARGUMENTS: usize = 6;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static PAGE_AT: AtomicUsize = AtomicUsize::new(0);
@@ -296,6 +298,8 @@ pub fn install(image: &Image) -> Result<usize, String> {
     if let Err(err) = gpui::prepare_modals(image, sidebar.render) {
         crate::log(&format!("settings: plugin modals unavailable: {err}"));
     }
+    arguments::forwards(image, sidebar.render, SECTION_ARGUMENTS)
+        .map_err(|refusal| refusal.describe("section render", SECTION_ARGUMENTS))?;
     PAGE_AT.store(sidebar.page_at, Ordering::Relaxed);
     LABEL_CTOR.store(sidebar.label_ctor, Ordering::Relaxed);
     WRITE_STR.store(sidebar.write_str, Ordering::Relaxed);
@@ -361,6 +365,19 @@ mod tests {
             let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon));
             assert!(sidebar.is_ok(), "{variable}: {:?}", sidebar.err());
         }
+    }
+
+    #[test]
+    fn the_section_render_reads_the_six_arguments_its_detour_forwards() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let developer_mode = gpui::anchor(&image, b"set-devmode").unwrap();
+        let sidebar = gpui::sidebar(&image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
+        assert_eq!(
+            arguments::forwards(&image, sidebar.render, SECTION_ARGUMENTS),
+            Ok(arguments::Checked::Forwarded)
+        );
     }
 
     static SEEN: AtomicUsize = AtomicUsize::new(0);

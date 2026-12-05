@@ -300,60 +300,121 @@ fn word(bytes: &[u8], at: usize, len: usize) -> Option<usize> {
     )
 }
 
-fn elf_build_id(image: &Image) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdentityError {
+    UnknownFormat,
+    Unreadable,
+    NoPeBuild,
+    BadProgramHeaders { entry_size: usize },
+    NoBuildId,
+    EmptyBuildId,
+    NoUuid,
+}
+
+impl fmt::Display for IdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IdentityError::UnknownFormat => write!(f, "The image is not PE, ELF or Mach-O."),
+            IdentityError::Unreadable => write!(f, "The image headers run past the mapped image."),
+            IdentityError::NoPeBuild => write!(f, "The PE image has no timestamp, size and checksum to name it by."),
+            IdentityError::BadProgramHeaders { entry_size } => {
+                write!(
+                    f,
+                    "The ELF program headers are {entry_size} bytes each, too small to read."
+                )
+            }
+            IdentityError::NoBuildId => write!(f, "The ELF image has no GNU build-id note."),
+            IdentityError::EmptyBuildId => write!(f, "The ELF image has an empty GNU build-id note."),
+            IdentityError::NoUuid => write!(f, "The Mach-O image has no LC_UUID command."),
+        }
+    }
+}
+
+fn elf_build_id(image: &Image) -> Result<String, IdentityError> {
     const PT_NOTE: usize = 4;
     const NT_GNU_BUILD_ID: usize = 3;
-    let header = image.read(image.base, 0x40)?;
-    let (phoff, phentsize, phnum) = (word(header, 0x20, 8)?, word(header, 0x36, 2)?, word(header, 0x38, 2)?);
-    let table = image.read(image.base.checked_add(phoff)?, phentsize.checked_mul(phnum)?)?;
+    const PROGRAM_HEADER: usize = 0x38;
+    let at = |offset: usize| image.base.checked_add(offset).ok_or(IdentityError::Unreadable);
+    let header = image.read(image.base, 0x40).ok_or(IdentityError::Unreadable)?;
+    let field = |offset, len| word(header, offset, len).ok_or(IdentityError::Unreadable);
+    let (phoff, phentsize, phnum) = (field(0x20, 8)?, field(0x36, 2)?, field(0x38, 2)?);
+    if phentsize < PROGRAM_HEADER {
+        return Err(IdentityError::BadProgramHeaders { entry_size: phentsize });
+    }
+    let table = image
+        .read(at(phoff)?, phentsize * phnum)
+        .ok_or(IdentityError::Unreadable)?;
     for entry in table.chunks_exact(phentsize) {
-        if word(entry, 0, 4)? != PT_NOTE {
+        let field = |offset, len| word(entry, offset, len).ok_or(IdentityError::Unreadable);
+        if field(0, 4)? != PT_NOTE {
             continue;
         }
-        let notes = image.read(image.base.checked_add(word(entry, 0x10, 8)?)?, word(entry, 0x20, 8)?)?;
-        let mut at = 0;
-        while let (Some(name_size), Some(desc_size), Some(kind)) =
-            (word(notes, at, 4), word(notes, at + 4, 4), word(notes, at + 8, 4))
-        {
-            let name_at = at + 12;
+        let notes = image
+            .read(at(field(0x10, 8)?)?, field(0x20, 8)?)
+            .ok_or(IdentityError::Unreadable)?;
+        let mut cursor = 0;
+        while let (Some(name_size), Some(desc_size), Some(kind)) = (
+            word(notes, cursor, 4),
+            word(notes, cursor + 4, 4),
+            word(notes, cursor + 8, 4),
+        ) {
+            let name_at = cursor + 12;
             let desc_at = name_at + name_size.next_multiple_of(4);
-            let desc = notes.get(desc_at..desc_at.checked_add(desc_size)?)?;
+            let desc = desc_at
+                .checked_add(desc_size)
+                .and_then(|end| notes.get(desc_at..end))
+                .ok_or(IdentityError::Unreadable)?;
             if kind == NT_GNU_BUILD_ID && notes.get(name_at..name_at + name_size) == Some(&b"GNU\0"[..]) {
-                return Some(hex_bytes(desc));
+                return match desc {
+                    [] => Err(IdentityError::EmptyBuildId),
+                    _ => Ok(hex_bytes(desc)),
+                };
             }
-            at = desc_at + desc_size.next_multiple_of(4);
+            cursor = desc_at + desc_size.next_multiple_of(4);
         }
     }
-    None
+    Err(IdentityError::NoBuildId)
 }
 
-fn macho_uuid(image: &Image) -> Option<String> {
+fn macho_uuid(image: &Image) -> Result<String, IdentityError> {
     const LC_UUID: usize = 0x1b;
-    let header = image.read(image.base, 0x20)?;
-    let commands = image.read(image.base + 0x20, word(header, 0x14, 4)?)?;
-    let mut at = 0;
-    for _ in 0..word(header, 0x10, 4)? {
-        let (kind, size) = (word(commands, at, 4)?, word(commands, at + 4, 4)?);
+    let header = image.read(image.base, 0x20).ok_or(IdentityError::Unreadable)?;
+    let field = |offset, len| word(header, offset, len).ok_or(IdentityError::Unreadable);
+    let commands = image
+        .read(image.base + 0x20, field(0x14, 4)?)
+        .ok_or(IdentityError::Unreadable)?;
+    let mut cursor = 0;
+    for _ in 0..field(0x10, 4)? {
+        let field = |offset| word(commands, cursor + offset, 4).ok_or(IdentityError::Unreadable);
+        let (kind, size) = (field(0)?, field(4)?);
         if kind == LC_UUID {
-            return commands.get(at + 8..at + 24).map(hex_bytes);
+            return commands
+                .get(cursor + 8..cursor + 24)
+                .map(hex_bytes)
+                .ok_or(IdentityError::Unreadable);
         }
-        at = at.checked_add(size).filter(|_| size >= 8)?;
+        cursor = cursor
+            .checked_add(size)
+            .filter(|_| size >= 8)
+            .ok_or(IdentityError::Unreadable)?;
     }
-    None
+    Err(IdentityError::NoUuid)
 }
 
-pub fn identity(image: &Image) -> Option<Identity> {
-    let magic = image.read(image.base, 4)?;
+pub fn identity(image: &Image) -> Result<Identity, IdentityError> {
+    let magic = image.read(image.base, 4).ok_or(IdentityError::Unreadable)?;
     let (platform, build) = if magic.starts_with(b"MZ") {
-        (Platform::Windows, image.build()?.split_once('-')?.1.to_owned())
+        let build = image.build().ok_or(IdentityError::NoPeBuild)?;
+        let (_, build) = build.split_once('-').ok_or(IdentityError::NoPeBuild)?;
+        (Platform::Windows, build.to_owned())
     } else if magic == b"\x7fELF" {
         (Platform::Linux, elf_build_id(image)?)
     } else if magic == [0xcf, 0xfa, 0xed, 0xfe] {
         (Platform::Macos, macho_uuid(image)?)
     } else {
-        return None;
+        return Err(IdentityError::UnknownFormat);
     };
-    Some(Identity { platform, build })
+    Ok(Identity { platform, build })
 }
 
 fn updating() -> bool {
@@ -381,7 +442,7 @@ pub struct Pins {
 impl Pins {
     pub fn open(image: &Image, scope: &'static str) -> Pins {
         assert!(valid_name(scope), "{scope:?} is not a valid pin scope.");
-        let identity = identity(image).expect("This image has no build identity, so it has no pin file.");
+        let identity = identity(image).unwrap_or_else(|error| panic!("{error} So it has no pin file."));
         let path = identity.path();
         {
             let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -533,8 +594,70 @@ impl Drop for Pins {
 
 #[cfg(test)]
 mod tests {
-    use super::{Address, Byte, Count, Offset, PinError, Snapshot};
+    use super::{identity, Address, Byte, Count, IdentityError, Offset, PinError, Snapshot};
+    use crate::utils::image::Image;
     use std::path::Path;
+
+    fn elf(entry_size: u16, note: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x100];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+        bytes[0x36..0x38].copy_from_slice(&entry_size.to_le_bytes());
+        bytes[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());
+        bytes[0x40..0x44].copy_from_slice(&4u32.to_le_bytes());
+        bytes[0x50..0x58].copy_from_slice(&0x80u64.to_le_bytes());
+        bytes[0x60..0x68].copy_from_slice(&(note.len() as u64).to_le_bytes());
+        bytes[0x80..0x80 + note.len()].copy_from_slice(note);
+        bytes
+    }
+
+    fn build_id_note(id: &[u8]) -> Vec<u8> {
+        let mut note = Vec::new();
+        note.extend(4u32.to_le_bytes());
+        note.extend((id.len() as u32).to_le_bytes());
+        note.extend(3u32.to_le_bytes());
+        note.extend(b"GNU\0");
+        note.extend(id);
+        note
+    }
+
+    fn identify(bytes: &[u8]) -> Result<String, IdentityError> {
+        identity(&Image::new(bytes.as_ptr() as usize, bytes.len())).map(|identity| identity.build)
+    }
+
+    #[test]
+    fn reads_the_gnu_build_id_of_an_elf_image() {
+        assert_eq!(
+            identify(&elf(0x38, &build_id_note(&[0xd4, 0x21, 0x3d]))),
+            Ok("d4213d".to_owned())
+        );
+    }
+
+    #[test]
+    fn refuses_elf_program_headers_too_small_to_read() {
+        let note = build_id_note(&[0xd4]);
+        assert_eq!(
+            identify(&elf(0, &note)),
+            Err(IdentityError::BadProgramHeaders { entry_size: 0 })
+        );
+        assert_eq!(
+            identify(&elf(0x20, &note)),
+            Err(IdentityError::BadProgramHeaders { entry_size: 0x20 })
+        );
+    }
+
+    #[test]
+    fn refuses_an_empty_elf_build_id() {
+        assert_eq!(
+            identify(&elf(0x38, &build_id_note(&[]))),
+            Err(IdentityError::EmptyBuildId)
+        );
+    }
+
+    #[test]
+    fn refuses_an_elf_image_without_a_build_id() {
+        assert_eq!(identify(&elf(0x38, &[])), Err(IdentityError::NoBuildId));
+    }
 
     const TEXT: &str = "# A made-up build.\na.list.0 = 0x10\na.list.1 = 0x20\nb.count = 3\nb.missing = none\n";
 

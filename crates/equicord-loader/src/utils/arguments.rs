@@ -820,6 +820,58 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_push_of_anything_but_a_register_in_the_prologue() {
+        assert_eq!(
+            read(&[0x6A, 0x01, 0xC3], 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::PushInPrologue(0x1000))
+        );
+        assert_eq!(
+            read(&[0xFF, 0x74, 0x24, 0x08, 0xC3], 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::PushInPrologue(0x1000))
+        );
+    }
+
+    #[test]
+    fn refuses_a_pop_below_the_entry_stack() {
+        assert_eq!(
+            read(&[0x48, 0x89, 0xF8, 0x5B, 0xC3], 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::FrameUnderflow(0x1003))
+        );
+    }
+
+    #[test]
+    fn refuses_a_stack_read_after_the_stack_pointer_comes_back_from_rbp() {
+        let code = [
+            0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x48, 0x89, 0xEC, 0x48, 0x8B, 0x04, 0x24, 0x5D, 0xC3,
+        ];
+        assert_eq!(
+            read(&code, 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::StackReadAfterRestore(0x1009))
+        );
+    }
+
+    #[test]
+    fn refuses_a_stack_read_through_an_index_register() {
+        assert_eq!(
+            read(
+                &[0x48, 0x89, 0xF8, 0x48, 0x8B, 0x04, 0x0C, 0xC3],
+                0x1000,
+                Abi::SysV,
+                no_probe
+            ),
+            Err(Refusal::IndexedStackRead(0x1003))
+        );
+    }
+
+    #[test]
+    fn refuses_bytes_that_do_not_decode() {
+        assert_eq!(
+            read(&[0x48, 0x89, 0xF8, 0x06, 0xC3], 0x1000, Abi::SysV, no_probe),
+            Err(Refusal::Undecodable(0x1003))
+        );
+    }
+
+    #[test]
     fn a_read_in_the_windows_shadow_space_is_a_stack_argument_in_sysv() {
         let spill = entry_reading(&[0x48, 0x89, 0x4D, 0x28]);
         assert_eq!(read(&spill, 0x1000, Abi::Win64, no_probe), Ok(4));

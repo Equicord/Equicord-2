@@ -488,7 +488,7 @@ mod tests {
     use iced_x86::{Code, Register};
 
     use crate::utils::image::testing::load;
-    use crate::utils::pins;
+    use crate::utils::pins::{Count, Pins};
 
     #[test]
     fn locates_the_send_hooks() {
@@ -496,12 +496,10 @@ mod tests {
             return;
         };
         let (poll, create, channel) = super::locate(&image).unwrap();
-        pins::check(
-            &image,
-            "send poll, create message, channel offset",
-            (poll - image.base, create - image.base, channel),
-            None,
-        );
+        let mut pins = Pins::open(&image, "messages.send");
+        pins.address("poll", poll);
+        pins.address("create_message", create);
+        pins.offset("channel", channel);
     }
 
     #[test]
@@ -511,12 +509,12 @@ mod tests {
         };
         let (post, flag, index, channel, nonce) = super::outbox(&image).unwrap();
         assert_ne!(channel, nonce);
-        pins::check(
-            &image,
-            "outbox post, flag lookup, index, channel offset, nonce offset",
-            (post - image.base, flag - image.base, index, channel, nonce),
-            None,
-        );
+        let mut pins = Pins::open(&image, "messages.outbox");
+        pins.address("post", post);
+        pins.address("flag_lookup", flag);
+        pins.pin("index", Count(usize::from(index)));
+        pins.offset("channel", channel);
+        pins.offset("nonce", nonce);
     }
 
     #[test]

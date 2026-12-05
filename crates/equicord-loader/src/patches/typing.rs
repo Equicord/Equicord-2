@@ -87,16 +87,16 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use crate::utils::arguments;
     use crate::utils::image::testing::load;
-    use crate::utils::pins;
+    use crate::utils::pins::Pins;
 
     #[test]
     fn locates_the_entry() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", None), ("EQUICORD_TEST_ELF", Some(0xbb84530))] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
             let (start, _) = super::locate(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal:?}"));
-            pins::check(&image, "typing entry", start - image.base, expected);
+            Pins::open(&image, "typing").address("entry", start);
         }
     }
 

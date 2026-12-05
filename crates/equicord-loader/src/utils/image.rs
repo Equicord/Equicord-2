@@ -1096,6 +1096,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::load;
+    use crate::utils::pins::Pins;
 
     #[test]
     fn finds_locations_by_column_on_any_line() {
@@ -1114,16 +1115,12 @@ mod tests {
         assert_eq!(at_column(b"messages.rs", 79), found);
         assert_eq!(at_column(b"ops/messages.rs", 79), found);
         assert!(at_column(b"ops\\messages.rs", 78).is_empty());
-        crate::utils::pins::check(&image, "ops messages.rs column 79 location", found[0], None);
+        Pins::open(&image, "image.messages_location").address("column_79", image.base + found[0]);
     }
 
     #[test]
     fn locates_typing_entry_through_its_location() {
-        for (variable, expected) in [
-            ("EQUICORD_TEST_PE", None),
-            ("EQUICORD_TEST_ELF", None),
-            ("EQUICORD_TEST_MACHO", Some([0x14b7b288, 0x85e34cc, 0x85e3158])),
-        ] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
@@ -1132,15 +1129,11 @@ mod tests {
             let refs = image.lea_refs(locations[0]);
             assert_eq!(refs.len(), 1);
             let (start, end) = image.function_bounds(refs[0]).unwrap();
-            let found = [locations[0], refs[0], start].map(|addr| addr - image.base);
-            if image.build().is_some() || expected.is_some() {
-                crate::utils::pins::check(
-                    &image,
-                    "ops typing.rs column 14 location, lea, function",
-                    found,
-                    expected,
-                );
-            }
+            let mut pins = Pins::open(&image, "image.typing_location");
+            pins.address("location", locations[0]);
+            pins.address("lea", refs[0]);
+            pins.address("function", start);
+            drop(pins);
             let file = usize::from_le_bytes(image.read(locations[0], 8).unwrap().try_into().unwrap());
             assert!(image.pointer_refs(file).contains(&locations[0]));
             let &(site, target) = image

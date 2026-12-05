@@ -2205,24 +2205,12 @@ impl Gpui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::pins;
+    use crate::utils::pins::Pins;
 
-    struct Expected {
-        modals: [usize; 10],
-        tooltip: (usize, usize),
-        views: [usize; 8],
-        confirm: Confirm,
-        scope: usize,
-        avatars: [usize; 8],
-        profile: [usize; 5],
-        inputs: [usize; 7],
-    }
-
-    fn locates(variable: &str, inline: Option<Expected>) {
+    fn locates(variable: &str) {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             return;
         };
-        let rva = |addr: usize| addr - image.base;
         let m = modals(
             &image,
             image.function_start(anchor(&image, b"set-devmode").unwrap()).unwrap(),
@@ -2230,104 +2218,68 @@ mod tests {
         .unwrap();
         let entity = m.entity.clone().unwrap();
         let refused = |what: &str, refusal: String| -> ! { panic!("{variable}: {what}: {refusal}") };
-        pins::check(
-            &image,
-            "modal settings offset, entity read, entity lookup, entities offset, workspace offset, update, api, confirm offset, builder, body offset",
-            [
-                m.settings,
-                rva(entity.read),
-                rva(entity.lookup.function),
-                entity.lookup.entities,
-                entity.workspace,
-                rva(m.update),
-                rva(m.api),
-                m.confirm,
-                rva(m.builder),
-                m.body,
-            ],
-            inline.as_ref().map(|expected| expected.modals),
-        );
-        pins::check(
-            &image,
-            "tooltip offsets",
-            prepare_tooltip(&image).unwrap_or_else(|refusal| refused("tooltip", refusal)),
-            inline.as_ref().map(|expected| expected.tooltip),
-        );
+        let mut pins = Pins::open(&image, "modal.functions");
+        pins.offset("settings", m.settings);
+        pins.address("entity.read", entity.read);
+        pins.address("entity.lookup", entity.lookup.function);
+        pins.offset("entity.entities", entity.lookup.entities);
+        pins.offset("entity.workspace", entity.workspace);
+        pins.address("update", m.update);
+        pins.address("api", m.api);
+        pins.offset("confirm", m.confirm);
+        pins.address("builder", m.builder);
+        pins.offset("body", m.body);
+
+        let (text, position) = prepare_tooltip(&image).unwrap_or_else(|refusal| refused("tooltip", refusal));
+        pins.offset("tooltip.text", text);
+        pins.offset("tooltip.position", position);
+
         let v = prepare_views(&image, m.api).unwrap();
-        pins::check(
-            &image,
-            "modal views open, close, upgrade, modal new, modal child, modal any, modal size, on close",
-            [
-                v.open,
-                v.close,
-                rva(v.upgrade),
-                rva(v.modal_new),
-                rva(v.modal_child),
-                rva(v.modal_any),
-                v.modal_size,
-                v.on_close,
-            ],
-            inline.as_ref().map(|expected| expected.views),
-        );
-        let confirm = match confirm_body(&image, &m).unwrap_or_else(|refusal| refused("confirm", refusal)) {
-            Confirm::Records { cancel_drop } => Confirm::Records {
-                cancel_drop: rva(cancel_drop),
-            },
-            labels @ Confirm::Labels { .. } => labels,
-        };
+        pins.offset("views.open", v.open);
+        pins.offset("views.close", v.close);
+        pins.address("views.upgrade", v.upgrade);
+        pins.address("views.modal_new", v.modal_new);
+        pins.address("views.modal_child", v.modal_child);
+        pins.address("views.modal_any", v.modal_any);
+        pins.offset("views.modal_size", v.modal_size);
+        pins.offset("views.on_close", v.on_close);
+
+        match confirm_body(&image, &m).unwrap_or_else(|refusal| refused("confirm", refusal)) {
+            Confirm::Records { cancel_drop } => pins.address("confirm_body.cancel_drop", cancel_drop),
+            Confirm::Labels { cancel, variant } => {
+                pins.offset("confirm_body.cancel", cancel);
+                pins.offset("confirm_body.variant", variant);
+            }
+        }
+
         let scope = prepare_scope(&image).unwrap_or_else(|refusal| refused("scope", refusal));
-        pins::check(
-            &image,
-            "modal scope",
-            rva(scope),
-            inline.as_ref().map(|expected| expected.scope),
-        );
+        pins.address("scope", scope);
+
         let a = prepare_avatars(&image).unwrap_or_else(|refusal| refused("avatars", refusal));
-        let [session, url, from_string, flag, new, source, into_any] =
-            [a.session, a.url, a.image, a.image_flag, a.new, a.source, a.into_any].map(rva);
-        pins::check(
-            &image,
-            "avatar session, url, from string, flag, new, source, into any, size",
-            [session, url, from_string, flag, new, source, into_any, a.size],
-            inline.as_ref().map(|expected| expected.avatars),
-        );
+        pins.address("avatars.session", a.session);
+        pins.address("avatars.url", a.url);
+        pins.address("avatars.image", a.image);
+        pins.address("avatars.image_flag", a.image_flag);
+        pins.address("avatars.new", a.new);
+        pins.address("avatars.source", a.source);
+        pins.address("avatars.into_any", a.into_any);
+        pins.offset("avatars.size", a.size);
+
         let p = prepare_profile(&image, m.api).unwrap_or_else(|refusal| refused("profile", refusal));
-        pins::check(
-            &image,
-            "profile slot, context, flag, wrapper, drop",
-            [
-                p.slot,
-                rva(p.context),
-                p.flag,
-                rva(p.wrapper),
-                rva(profile_drop(&p).unwrap()),
-            ],
-            inline.as_ref().map(|expected| expected.profile),
-        );
+        pins.offset("profile.slot", p.slot);
+        pins.address("profile.context", p.context);
+        pins.offset("profile.flag", p.flag);
+        pins.address("profile.wrapper", p.wrapper);
+        pins.address("profile.drop", profile_drop(&p).unwrap());
+
         let i = prepare_inputs(&image, entity.lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
-        let [lookup, field_new, field_value, input_new, input_child] = [
-            i.lookup.function,
-            i.field_new,
-            i.field_value,
-            i.input_new,
-            i.input_child,
-        ]
-        .map(rva);
-        pins::check(
-            &image,
-            "inputs lookup, field new, field value, input new, input child, value offset, field size",
-            [
-                lookup,
-                field_new,
-                field_value,
-                input_new,
-                input_child,
-                i.value_at,
-                i.field_size,
-            ],
-            inline.as_ref().map(|expected| expected.inputs),
-        );
-        pins::check(&image, "confirm body", confirm, inline.map(|expected| expected.confirm));
+        pins.address("inputs.lookup", i.lookup.function);
+        pins.address("inputs.field_new", i.field_new);
+        pins.address("inputs.field_value", i.field_value);
+        pins.address("inputs.input_new", i.input_new);
+        pins.address("inputs.input_child", i.input_child);
+        pins.offset("inputs.value", i.value_at);
+        pins.offset("inputs.field_size", i.field_size);
     }
 
     #[test]
@@ -2953,30 +2905,12 @@ mod tests {
 
     #[test]
     fn locates_modal_functions() {
-        locates("EQUICORD_TEST_PE", None);
+        locates("EQUICORD_TEST_PE");
     }
 
     #[test]
     fn locates_linux_modal_functions() {
-        locates(
-            "EQUICORD_TEST_ELF",
-            Some(Expected {
-                modals: [
-                    0x360, 0xc063ec1, 0xaf77e20, 0x28, 0x238, 0xaf77260, 0xadf37af, 0x8f0, 0x10dbdf5a, 0xf0,
-                ],
-                tooltip: (0x250, 0x319),
-                views: [
-                    0x8e0, 0x938, 0xb120070, 0x15c7ea80, 0x155bbb1c, 0x1621e910, 0x368, 0x218,
-                ],
-                confirm: Confirm::Records { cancel_drop: 0xc1c40a1 },
-                scope: 0x157207b2,
-                avatars: [
-                    0x15bd162c, 0x15bddf5c, 0xbbaa78e, 0xbbaa8d0, 0x155c7a3f, 0x15cd5750, 0xb6c38f0, 0x179,
-                ],
-                profile: [0xab0, 0x1568cb5f, 0x51, 0x156f2886, 0xcc1232f],
-                inputs: [0xaf77e20, 0x108b0432, 0x1513ef4c, 0x15f9e2a0, 0xd13b3ec, 0x98, 0xe8],
-            }),
-        );
+        locates("EQUICORD_TEST_ELF");
     }
 
     #[test]
@@ -3004,7 +2938,8 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
-        for path in ["modal::Modal", "text_input::TextInput"] {
+        let mut pins = Pins::open(&image, "modal.hosted_types");
+        for (name, path) in [("modal", "modal::Modal"), ("text_input", "text_input::TextInput")] {
             let found: Vec<usize> = hosted_type(&image, path)
                 .unwrap()
                 .into_iter()
@@ -3015,13 +2950,13 @@ mod tests {
                 .filter(|&at| !image.lea_refs(image.base + at).is_empty())
                 .collect();
             assert!(!refs.is_empty(), "{path}");
-            pins::check(&image, &format!("referenced {path} type names"), refs, None);
+            pins.addresses(name, refs.into_iter().map(|at| image.base + at));
         }
     }
 
     #[test]
     fn locates_the_placeholder_setter() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", None), ("EQUICORD_TEST_ELF", Some(0x1513ec92))] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -3032,7 +2967,7 @@ mod tests {
             .unwrap();
             let inputs = prepare_inputs(&image, m.entity.unwrap().lookup).unwrap();
             let setter = prepare_placeholder(&image, &inputs).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
-            pins::check(&image, "placeholder setter", setter - image.base, expected);
+            Pins::open(&image, "modal.placeholder").address("setter", setter);
         }
     }
 }

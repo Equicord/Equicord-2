@@ -1481,7 +1481,7 @@ mod tests {
     use std::ffi::c_void;
 
     use crate::utils::image::Image;
-    use crate::utils::pins;
+    use crate::utils::pins::{Offset, Pins};
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1532,24 +1532,21 @@ mod tests {
         };
         let [spawn, join_drop] = super::native::spawn(&image).unwrap();
         let native = super::native::resolve(&image).unwrap();
-        let found = [
-            spawn,
-            join_drop,
-            native.send_bytes,
-            native.box_drop,
-            native.error_drop,
-            native.body,
-            native.static_bytes.address(),
-        ];
         assert_eq!(native.join_drop, join_drop);
         assert!(native.layout().is_ok(), "{:?}", native.options);
-        pins::check(
-            &image,
-            "rest spawn, join drop, send bytes, box drop, error drop, body, static bytes",
-            found.map(|va| va - image.base),
-            None,
-        );
-        pins::check(&image, "rest options shape", native.options, None);
+        let mut pins = Pins::open(&image, "rest.native");
+        pins.address("spawn", spawn);
+        pins.address("join_drop", join_drop);
+        pins.address("send_bytes", native.send_bytes);
+        pins.address("box_drop", native.box_drop);
+        pins.address("error_drop", native.error_drop);
+        pins.address("body", native.body);
+        pins.address("static_bytes", native.static_bytes.address());
+        let shape = &native.options;
+        pins.offset("options.size", shape.size);
+        pins.pin("options.parts_content_type", shape.parts_content_type.map(Offset));
+        pins.pin("options.content_type", shape.content_type.map(Offset));
+        pins.pin("options.flags", shape.flags.map(Offset));
         assert_eq!(
             super::native::token_field(&image),
             Ok(super::native::TokenField {
@@ -1567,22 +1564,15 @@ mod tests {
         };
         let native = super::native::resolve(&image).unwrap();
         let external = super::native::resolve_external(&image, native.box_drop).unwrap();
-        let found = [
-            external.execute,
-            external.request,
-            external.insert,
-            external.to_owned,
-            external.response_drop,
-            external.header_iter,
-            external.header_next,
-            external.header_name,
-        ];
-        pins::check(
-            &image,
-            "rest execute, request, insert, to owned, response drop, header iter, header next, header name",
-            found.map(|va| va - image.base),
-            None,
-        );
+        let mut pins = Pins::open(&image, "rest.external");
+        pins.address("execute", external.execute);
+        pins.address("request", external.request);
+        pins.address("insert", external.insert);
+        pins.address("to_owned", external.to_owned);
+        pins.address("response_drop", external.response_drop);
+        pins.address("header_iter", external.header_iter);
+        pins.address("header_next", external.header_next);
+        pins.address("header_name", external.header_name);
     }
 
     const NO_TOKEN_FLAGS: u64 = 0x0000_0101_0000_0001;
@@ -1687,12 +1677,8 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
-        let pinned = |name| pins::address(&image, name).map(|rva| image.base + rva);
-        let (Some(start), Some(end)) = (
-            pinned("rest options default store start"),
-            pinned("rest options default store end"),
-        ) else {
-            println!("no pinned options default store for this build, skipping");
+        let mut pins = Pins::open(&image, "rest.defaults");
+        let (Some(start), Some(end)) = (pins.input_address("store.start"), pins.input_address("store.end")) else {
             return;
         };
         let code = image.read(start, end - start).unwrap();

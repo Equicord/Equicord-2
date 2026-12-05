@@ -1,185 +1,639 @@
-// What the locators found on each known Windows build. The locator tests first check the properties
-// the loader relies on and assert inline the values every Windows build shares, so a new build can
-// fail there before any pin line prints. The rest is compared here. A build missing from BUILDS skips
-// these comparisons and fails this_build_has_pins. Run the tests on it with --nocapture and copy the
-// pin lines.
+// What the locators found on one image build, kept in tests/pins/<platform>-<build>.txt as one
+// `name = value` line per value. A value that changes between builds belongs in that file, a value
+// every build shares is asserted inline in its test. Run the tests with EQUICORD_UPDATE_PINS=1 to
+// write the file for a new build, then review the diff.
 
-use std::fmt::Debug;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use crate::utils::image::Image;
 
-struct Build {
-    id: &'static str,
-    pins: &'static [(&'static str, &'static str)],
+const ABSENT: &str = "none";
+const UPDATE: &str = "EQUICORD_UPDATE_PINS";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Address(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offset(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Count(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Id(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Byte(pub u8);
+
+pub trait Pinned: Sized + PartialEq + fmt::Debug {
+    fn parse(text: &str) -> Option<Self>;
+    fn render(&self) -> String;
 }
 
-const BUILDS: &[Build] = &[Build {
-    id: "41f1b87f-21045000-2100ed98",
-    pins: &[
-        ("access gate function", "689d843"),
-        ("avatar session, url, from string, flag, new, source, into any, size", "[8771838, 877eb73, 79b59a6, 9b0da00, d80a037, 88c85e0, 995a860, 17a]"),
-        ("avatar url builder", "877eb73"),
-        ("build expiry state", "c3e0820"),
-        ("button fields, switch disabled offset, control icons", "((312, 315), 251, [223, 20c, 8f, 8e, 281, 235, 6e])"),
-        ("clipboard read, text, item drops, text drops", "(9e54fb0, c5d4850, [9ef5790, e11230], [2a120, 1b06e40])"),
-        ("confirm body", "Records { cancel_drop: 9b40e }"),
-        ("devtools render branch, getter, popout, resolver", "(5d1f0bf, 5d1edd3, [5d4835d], Some(5eb4174))"),
-        ("dismiss mouse down offset, element id offset, App::notify, views offsets", "(198, 390, 9e56430, [2c68, 2c70])"),
-        ("gate branch skip", "(66fbedc, [74, 6], [90, 90])"),
-        ("gateway frame handler", "eedd290"),
-        ("gpui div child button, div child text, push, allocate, switch new, switch into div, button new", "[7d875f0, c584360, c57fe80, 1d112d, d9c8992, c2b27, 885677f]"),
-        ("gpui div new, location, div flex, flex col, style mut, text block, div child, into any", "[c60be70, 13982100, c634480, c634820, c620750, b837c, c5842d0, c4f1400]"),
-        ("gpui svg new, svg path, svg into any, raster construct, raster add", "[c60c070, 99708f0, 9cff250, 975b6a0, 9d13d60]"),
-        ("gpui widget offsets", "[40, 240, 258, 2c0, 330, 32c]"),
-        ("hover default style, style offset, behaviour offset, scroll offset", "(c627d80, 460, 4df, Some(438))"),
-        ("inputs lookup, field new, field value, input new, input child, value offset, field size", "[9e23430, dab42a1, d810a6b, 92d5cd0, d851045, 98, e8]"),
-        ("modal scope", "86286e0"),
-        ("modal settings offset, entity read, entity lookup, entities offset, workspace offset, update, api, confirm offset, builder, body offset", "[360, 1d095d, 9e23430, 28, 250, 9e54fe0, 85e1581, 8e8, 73a2979, f0]"),
-        ("modal views open, close, upgrade, modal new, modal child, modal any, modal size, on close", "[8d8, 930, 9e5bb60, 8f635d0, 8560c6d, 9680c00, 3b0, 240]"),
-        ("notification toast path", "[865b925, c603ea0, 9e4e430]"),
-        ("notrack gate, tracker", "[d9307c5, d9299e7]"),
-        ("ops messages.rs column 79 location", "176d97d0"),
-        ("ops typing.rs column 14 location, lea, function", "[176fc2a0, abdc080, abdbc80]"),
-        ("outbox post, flag lookup, index, channel offset, nonce offset", "(b1ede10, a8b2bb0, 1, 50, 58)"),
-        ("overlay deferred into any, interactivity offset", "(995e870, 8)"),
-        ("placeholder setter", "d81050a"),
-        ("profile slot, context, flag, wrapper, drop", "[aa8, 868489d, 51, 86aba98, 2ee20]"),
-        ("referenced modal::Modal type names", "[1718c318, 171ca698]"),
-        ("referenced text_input::TextInput type names", "[1718b3e0, 171c98e0]"),
-        ("rest execute, request, insert, to owned, response drop, header iter, header next, header name", "[b620324, b640e71, b628376, 9d49, b458539, b9952a2, b995cdb, 1169bd85]"),
-        ("rest options default store end", "b5280f7"),
-        ("rest options default store start", "b52801d"),
-        ("rest options shape", "Shape { size: 290, parts_content_type: Some(1c8), content_type: Some(190), flags: Some(280) }"),
-        ("rest spawn, join drop, send bytes, box drop, error drop, body, static bytes", "[a56cfb0, b9cb666, b620262, 2e9d0, b45764a, b61fe01, 188759c8]"),
-        ("send poll, create message, channel offset", "(a7e2b30, af3ddf0, 2a0)"),
-        ("settings render, nav, label, label ctor, normalize, parent, table, icon table, asset loader", "[190091, 18d4c9, 86791f3, 9890690, 86791cb, 8679a15, 13981dc0, 139a0298, 7e36792]"),
-        ("settings table starts, table ends, bounds, icon sites", "[[18f7b0, 1c721a, 1c72e6], [18f7bf], [18f7df, 1c7209], [1c781f]]"),
-        ("switch label, switch description, button scale, button wide offsets", "[98, b0, 325, 31b]"),
-        ("tooltip offsets", "(260, 329)"),
-        ("typing entry", "abdbc80"),
-        ("users store read, lookup, release, users offset, current offset", "(aadfff0, bb605c0, 3350, 3420, 89d0)"),
-        ("users store without a users map", "877e044"),
-    ],
-}];
-
-fn id(image: &Image) -> Option<String> {
-    image.build()?.split_once('-').map(|(_, id)| id.to_owned())
+fn hex(text: &str) -> Option<usize> {
+    let digits = text.strip_prefix("0x")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    usize::from_str_radix(digits, 16).ok()
 }
 
-const INPUTS: &[&str] = &[
-    "rest options default store end",
-    "rest options default store start",
-    "users store without a users map",
-];
-
-enum Pin {
-    UnknownBuild,
-    Value(&'static str),
+fn decimal(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
-fn lookup(builds: &[Build], id: &str, name: &str) -> Pin {
-    let Some(build) = builds.iter().find(|build| build.id == id) else {
-        return Pin::UnknownBuild;
-    };
-    match build.pins.iter().find(|(pinned, _)| *pinned == name) {
-        Some(&(_, value)) => Pin::Value(value),
-        None => panic!("{name} is not pinned for build {id}"),
+impl Pinned for Address {
+    fn parse(text: &str) -> Option<Self> {
+        hex(text).map(Address)
+    }
+
+    fn render(&self) -> String {
+        format!("{:#x}", self.0)
     }
 }
 
-pub fn address(image: &Image, name: &str) -> Option<usize> {
-    assert!(INPUTS.contains(&name), "{name} is not in INPUTS");
-    let id = id(image).unwrap_or_else(|| panic!("{name}: an image without a build id has no input pins"));
-    match lookup(BUILDS, &id, name) {
-        Pin::UnknownBuild => {
-            println!("pin ({name:?}, \"?\"), (an input, find it by hand)");
-            None
+impl Pinned for Offset {
+    fn parse(text: &str) -> Option<Self> {
+        hex(text).map(Offset)
+    }
+
+    fn render(&self) -> String {
+        format!("{:#x}", self.0)
+    }
+}
+
+impl Pinned for Count {
+    fn parse(text: &str) -> Option<Self> {
+        decimal(text).map(Count)
+    }
+
+    fn render(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl Pinned for Id {
+    fn parse(text: &str) -> Option<Self> {
+        decimal(text).map(Id)
+    }
+
+    fn render(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl Pinned for Byte {
+    fn parse(text: &str) -> Option<Self> {
+        hex(text).and_then(|value| u8::try_from(value).ok()).map(Byte)
+    }
+
+    fn render(&self) -> String {
+        format!("{:#04x}", self.0)
+    }
+}
+
+impl<T: Pinned> Pinned for Option<T> {
+    fn parse(text: &str) -> Option<Self> {
+        if text == ABSENT {
+            Some(None)
+        } else {
+            T::parse(text).map(Some)
         }
-        Pin::Value(value) => Some(
-            usize::from_str_radix(value, 16).unwrap_or_else(|_| panic!("{name} is pinned to {value}, not an address")),
-        ),
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Some(value) => value.render(),
+            None => ABSENT.to_owned(),
+        }
     }
 }
 
-pub fn check<T: Debug + PartialEq>(image: &Image, name: &str, found: T, pinned_in_test: Option<T>) {
-    if let Some(expected) = pinned_in_test {
-        assert_eq!(found, expected, "{name}");
-        return;
+#[derive(Debug, PartialEq, Eq)]
+pub enum PinError {
+    NoFile { path: PathBuf },
+    Unreadable { path: PathBuf, reason: String },
+    Malformed { line: usize },
+    BadName { line: usize },
+    Duplicate { name: String, line: usize },
+    Missing { name: String },
+    Unparsable { name: String, text: String },
+}
+
+impl fmt::Display for PinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PinError::NoFile { path } => write!(f, "There is no pin file {}.", path.display()),
+            PinError::Unreadable { path, reason } => write!(f, "Could not read {}: {reason}.", path.display()),
+            PinError::Malformed { line } => write!(f, "Line {line} is not a `name = value` line."),
+            PinError::BadName { line } => write!(
+                f,
+                "Line {line} has a name that is not lowercase words, digits and underscores joined by dots."
+            ),
+            PinError::Duplicate { name, line } => write!(f, "Line {line} pins {name} a second time."),
+            PinError::Missing { name } => write!(f, "{name} is not pinned."),
+            PinError::Unparsable { name, text } => write!(f, "{name} is pinned to {text:?}, which does not parse."),
+        }
     }
-    let found = format!("{found:x?}");
-    println!("pin ({name:?}, {found:?}),");
-    let Some(id) = id(image) else {
-        panic!("{name}: an image without a build id needs an inline pin");
+}
+
+fn valid_name(name: &str) -> bool {
+    name.split('.').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    values: BTreeMap<String, String>,
+}
+
+impl Snapshot {
+    pub fn parse(text: &str) -> Result<Snapshot, PinError> {
+        let mut values = BTreeMap::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let number = index + 1;
+            let (name, value) = line.split_once(" = ").ok_or(PinError::Malformed { line: number })?;
+            if !valid_name(name) {
+                return Err(PinError::BadName { line: number });
+            }
+            if value.is_empty() || value.contains(' ') {
+                return Err(PinError::Malformed { line: number });
+            }
+            if values.insert(name.to_owned(), value.to_owned()).is_some() {
+                return Err(PinError::Duplicate {
+                    name: name.to_owned(),
+                    line: number,
+                });
+            }
+        }
+        Ok(Snapshot { values })
+    }
+
+    pub fn load(path: &Path) -> Result<Snapshot, PinError> {
+        match fs::read_to_string(path) {
+            Ok(text) => Snapshot::parse(&text),
+            Err(error) if error.kind() == ErrorKind::NotFound => Err(PinError::NoFile { path: path.to_owned() }),
+            Err(error) => Err(PinError::Unreadable {
+                path: path.to_owned(),
+                reason: error.to_string(),
+            }),
+        }
+    }
+
+    pub fn get<T: Pinned>(&self, name: &str) -> Result<T, PinError> {
+        let text = self
+            .values
+            .get(name)
+            .ok_or_else(|| PinError::Missing { name: name.to_owned() })?;
+        T::parse(text).ok_or_else(|| PinError::Unparsable {
+            name: name.to_owned(),
+            text: text.clone(),
+        })
+    }
+
+    pub fn set<T: Pinned>(&mut self, name: &str, value: &T) {
+        assert!(valid_name(name), "{name:?} is not a valid pin name.");
+        assert!(
+            self.values.insert(name.to_owned(), value.render()).is_none(),
+            "{name} was pinned twice."
+        );
+    }
+
+    fn names_under<'a>(&'a self, scope: &'a str) -> impl Iterator<Item = &'a String> {
+        self.values
+            .keys()
+            .filter(move |name| name.strip_prefix(scope).is_some_and(|rest| rest.starts_with('.')))
+    }
+
+    pub fn render(&self, header: &str) -> String {
+        let mut text = String::new();
+        for line in header.lines() {
+            text.push_str("# ");
+            text.push_str(line);
+            text.push('\n');
+        }
+        for (name, value) in &self.values {
+            text.push_str(name);
+            text.push_str(" = ");
+            text.push_str(value);
+            text.push('\n');
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Linux,
+    Macos,
+}
+
+impl Platform {
+    fn name(self) -> &'static str {
+        match self {
+            Platform::Windows => "windows",
+            Platform::Linux => "linux",
+            Platform::Macos => "macos",
+        }
+    }
+
+    fn variable(self) -> &'static str {
+        match self {
+            Platform::Windows => "EQUICORD_TEST_PE",
+            Platform::Linux => "EQUICORD_TEST_ELF",
+            Platform::Macos => "EQUICORD_TEST_MACHO",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub platform: Platform,
+    pub build: String,
+}
+
+impl Identity {
+    fn path(&self) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("pins")
+            .join(format!("{}-{}.txt", self.platform.name(), self.build))
+    }
+
+    fn header(&self) -> String {
+        format!(
+            "Locator pins for {} build {}.\nWritten by the loader tests with {UPDATE}=1, review the diff.",
+            self.platform.name(),
+            self.build
+        )
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn word(bytes: &[u8], at: usize, len: usize) -> Option<usize> {
+    Some(
+        bytes
+            .get(at..at.checked_add(len)?)?
+            .iter()
+            .rev()
+            .fold(0, |value, &byte| value << 8 | byte as usize),
+    )
+}
+
+fn elf_build_id(image: &Image) -> Option<String> {
+    const PT_NOTE: usize = 4;
+    const NT_GNU_BUILD_ID: usize = 3;
+    let header = image.read(image.base, 0x40)?;
+    let (phoff, phentsize, phnum) = (word(header, 0x20, 8)?, word(header, 0x36, 2)?, word(header, 0x38, 2)?);
+    let table = image.read(image.base.checked_add(phoff)?, phentsize.checked_mul(phnum)?)?;
+    for entry in table.chunks_exact(phentsize) {
+        if word(entry, 0, 4)? != PT_NOTE {
+            continue;
+        }
+        let notes = image.read(image.base.checked_add(word(entry, 0x10, 8)?)?, word(entry, 0x20, 8)?)?;
+        let mut at = 0;
+        while let (Some(name_size), Some(desc_size), Some(kind)) =
+            (word(notes, at, 4), word(notes, at + 4, 4), word(notes, at + 8, 4))
+        {
+            let name_at = at + 12;
+            let desc_at = name_at + name_size.next_multiple_of(4);
+            let desc = notes.get(desc_at..desc_at.checked_add(desc_size)?)?;
+            if kind == NT_GNU_BUILD_ID && notes.get(name_at..name_at + name_size) == Some(&b"GNU\0"[..]) {
+                return Some(hex_bytes(desc));
+            }
+            at = desc_at + desc_size.next_multiple_of(4);
+        }
+    }
+    None
+}
+
+fn macho_uuid(image: &Image) -> Option<String> {
+    const LC_UUID: usize = 0x1b;
+    let header = image.read(image.base, 0x20)?;
+    let commands = image.read(image.base + 0x20, word(header, 0x14, 4)?)?;
+    let mut at = 0;
+    for _ in 0..word(header, 0x10, 4)? {
+        let (kind, size) = (word(commands, at, 4)?, word(commands, at + 4, 4)?);
+        if kind == LC_UUID {
+            return commands.get(at + 8..at + 24).map(hex_bytes);
+        }
+        at = at.checked_add(size).filter(|_| size >= 8)?;
+    }
+    None
+}
+
+pub fn identity(image: &Image) -> Option<Identity> {
+    let magic = image.read(image.base, 4)?;
+    let (platform, build) = if magic.starts_with(b"MZ") {
+        (Platform::Windows, image.build()?.split_once('-')?.1.to_owned())
+    } else if magic == b"\x7fELF" {
+        (Platform::Linux, elf_build_id(image)?)
+    } else if magic == [0xcf, 0xfa, 0xed, 0xfe] {
+        (Platform::Macos, macho_uuid(image)?)
+    } else {
+        return None;
     };
-    match lookup(BUILDS, &id, name) {
-        Pin::UnknownBuild => {}
-        Pin::Value(value) => assert_eq!(found, value, "{name} on build {id}"),
+    Some(Identity { platform, build })
+}
+
+fn updating() -> bool {
+    std::env::var_os(UPDATE).is_some_and(|value| value == "1")
+}
+
+static OPENED: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
+static WRITING: Mutex<()> = Mutex::new(());
+
+fn overlaps(one: &str, other: &str) -> bool {
+    let under = |inner: &str, outer: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('.'));
+    one == other || under(one, other) || under(other, one)
+}
+
+pub struct Pins {
+    base: usize,
+    identity: Identity,
+    path: PathBuf,
+    scope: &'static str,
+    stored: Option<Snapshot>,
+    updating: bool,
+    found: Snapshot,
+}
+
+impl Pins {
+    pub fn open(image: &Image, scope: &'static str) -> Pins {
+        assert!(valid_name(scope), "{scope:?} is not a valid pin scope.");
+        let identity = identity(image).expect("This image has no build identity, so it has no pin file.");
+        let path = identity.path();
+        {
+            let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, other)) = opened.iter().find(|(at, other)| *at == path && overlaps(scope, other)) {
+                panic!("The pin scope {scope} overlaps {other}, every test needs its own.");
+            }
+            opened.push((path.clone(), scope));
+        }
+        let updating = updating();
+        let stored = match Snapshot::load(&path) {
+            Ok(stored) => Some(stored),
+            Err(PinError::NoFile { .. }) if updating => None,
+            Err(PinError::NoFile { path }) => panic!(
+                "There are no pins for {} build {}. Run `{UPDATE}=1 cargo test -p equicord-loader --features dev -- \
+                 --test-threads=1` with {} set, then review the new {}.",
+                identity.platform.name(),
+                identity.build,
+                identity.platform.variable(),
+                path.display()
+            ),
+            Err(error) => panic!("{}: {error}", path.display()),
+        };
+        Pins {
+            base: image.base,
+            identity,
+            path,
+            scope,
+            stored,
+            updating,
+            found: Snapshot::default(),
+        }
+    }
+
+    fn full(&self, name: &str) -> String {
+        format!("{}.{name}", self.scope)
+    }
+
+    fn label(&self) -> String {
+        format!("{} build {}", self.identity.platform.name(), self.identity.build)
+    }
+
+    pub fn pin<T: Pinned>(&mut self, name: &str, found: T) {
+        let full = self.full(name);
+        if !self.updating {
+            let stored = self.stored.as_ref().expect("a check always has a pin file");
+            let pinned: T = stored
+                .get(&full)
+                .unwrap_or_else(|error| panic!("{} on {}", error, self.label()));
+            assert!(
+                found == pinned,
+                "{full} on {} is {}, pinned {}.",
+                self.label(),
+                found.render(),
+                pinned.render()
+            );
+        }
+        self.found.set(&full, &found);
+    }
+
+    pub fn list<T: Pinned>(&mut self, name: &str, found: impl IntoIterator<Item = T>) {
+        for (index, value) in found.into_iter().enumerate() {
+            self.pin(&format!("{name}.{index}"), value);
+        }
+    }
+
+    pub fn address(&mut self, name: &str, at: usize) {
+        let rva = at.checked_sub(self.base).expect("an address inside the image");
+        self.pin(name, Address(rva));
+    }
+
+    pub fn addresses(&mut self, name: &str, found: impl IntoIterator<Item = usize>) {
+        for (index, at) in found.into_iter().enumerate() {
+            self.address(&format!("{name}.{index}"), at);
+        }
+    }
+
+    pub fn offset(&mut self, name: &str, found: usize) {
+        self.pin(name, Offset(found));
+    }
+
+    pub fn offsets(&mut self, name: &str, found: impl IntoIterator<Item = usize>) {
+        self.list(name, found.into_iter().map(Offset));
+    }
+
+    pub fn input_address(&mut self, name: &str) -> Option<usize> {
+        self.input::<Address>(name).map(|Address(rva)| self.base + rva)
+    }
+
+    pub fn input<T: Pinned>(&mut self, name: &str) -> Option<T> {
+        let full = self.full(name);
+        let read = self.stored.as_ref().map(|stored| stored.get::<T>(&full));
+        match read {
+            Some(Ok(value)) => {
+                self.found.set(&full, &value);
+                Some(value)
+            }
+            Some(Err(PinError::Missing { .. })) | None if self.updating => {
+                println!(
+                    "{full} is an input, find it by hand and add it to {}.",
+                    self.path.display()
+                );
+                None
+            }
+            Some(Err(error)) => panic!("{error} on {}", self.label()),
+            None => unreachable!("a check always has a pin file"),
+        }
+    }
+
+    fn write(&self) {
+        let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut merged = match Snapshot::load(&self.path) {
+            Ok(snapshot) => snapshot,
+            Err(PinError::NoFile { .. }) => Snapshot::default(),
+            Err(error) => panic!("{}: {error}", self.path.display()),
+        };
+        let stale: Vec<String> = merged.names_under(self.scope).cloned().collect();
+        for name in stale {
+            merged.values.remove(&name);
+        }
+        merged.values.extend(self.found.values.clone());
+        fs::create_dir_all(self.path.parent().expect("a pin file has a folder")).unwrap();
+        let temporary = self.path.with_extension("txt.tmp");
+        fs::write(&temporary, merged.render(&self.identity.header())).unwrap();
+        fs::rename(&temporary, &self.path).unwrap();
+    }
+}
+
+impl Drop for Pins {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if self.updating {
+            self.write();
+            return;
+        }
+        let stored = self.stored.as_ref().expect("a check always has a pin file");
+        let unchecked: Vec<&String> = stored
+            .names_under(self.scope)
+            .filter(|name| !self.found.values.contains_key(*name))
+            .collect();
+        assert!(
+            unchecked.is_empty(),
+            "{} pins {unchecked:?}, which no test checked. Run with {UPDATE}=1 to drop them.",
+            self.label()
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{id, lookup, Build, Pin, BUILDS, INPUTS};
-    use crate::utils::image::testing::load;
+    use super::{Address, Byte, Count, Offset, PinError, Snapshot};
+    use std::path::Path;
+
+    const TEXT: &str = "# A made-up build.\na.list.0 = 0x10\na.list.1 = 0x20\nb.count = 3\nb.missing = none\n";
 
     #[test]
-    fn every_build_pins_every_input() {
-        for build in BUILDS {
-            for name in INPUTS {
-                assert!(
-                    matches!(lookup(BUILDS, build.id, name), Pin::Value(_)),
-                    "{name} on {}",
-                    build.id
-                );
-            }
-        }
+    fn reads_each_kind_of_value_by_name() {
+        let snapshot = Snapshot::parse(TEXT).unwrap();
+        assert_eq!(snapshot.get::<Address>("a.list.1"), Ok(Address(0x20)));
+        assert_eq!(snapshot.get::<Offset>("a.list.0"), Ok(Offset(0x10)));
+        assert_eq!(snapshot.get::<Count>("b.count"), Ok(Count(3)));
+        assert_eq!(snapshot.get::<Option<Offset>>("b.missing"), Ok(None));
+        assert_eq!(snapshot.get::<Byte>("a.list.0"), Ok(Byte(0x10)));
     }
 
     #[test]
-    #[should_panic(expected = "rest options default store stat is not pinned for build 1-2-3")]
-    fn a_misspelled_name_on_a_known_build_fails() {
-        let builds = [Build {
-            id: "1-2-3",
-            pins: &[("rest options default store start", "1")],
-        }];
-        assert!(matches!(
-            lookup(&builds, "1-2-3", "rest options default store start"),
-            Pin::Value("1")
-        ));
-        lookup(&builds, "1-2-3", "rest options default store stat");
+    fn a_build_without_a_file_has_no_pins() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pins/nowhere-1.txt");
+        assert_eq!(Snapshot::load(&path), Err(PinError::NoFile { path: path.clone() }));
     }
 
     #[test]
-    fn an_unknown_build_has_no_pins() {
-        assert!(matches!(
-            lookup(BUILDS, "0-0-0", "rest options default store start"),
-            Pin::UnknownBuild
-        ));
-    }
-
-    #[test]
-    fn this_build_has_pins() {
-        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let id = id(&image).expect("EQUICORD_TEST_PE has no build id");
-        assert!(
-            BUILDS.iter().any(|build| build.id == id),
-            "no pins for build {id}: run the locator tests on it with --nocapture --test-threads=1 and add its pin lines"
+    fn a_name_not_in_the_file_is_missing() {
+        let snapshot = Snapshot::parse(TEXT).unwrap();
+        assert_eq!(
+            snapshot.get::<Count>("b.counts"),
+            Err(PinError::Missing {
+                name: "b.counts".to_owned()
+            })
         );
     }
 
     #[test]
-    fn pins_and_builds_are_named_once() {
-        for (i, build) in BUILDS.iter().enumerate() {
-            assert!(BUILDS[..i].iter().all(|other| other.id != build.id), "{}", build.id);
-            for (j, (name, _)) in build.pins.iter().enumerate() {
-                assert!(
-                    build.pins[..j].iter().all(|(other, _)| other != name),
-                    "{name} on {}",
-                    build.id
-                );
-            }
-        }
+    fn a_value_of_the_wrong_kind_does_not_parse() {
+        let snapshot = Snapshot::parse(TEXT).unwrap();
+        assert_eq!(
+            snapshot.get::<Count>("a.list.0"),
+            Err(PinError::Unparsable {
+                name: "a.list.0".to_owned(),
+                text: "0x10".to_owned()
+            })
+        );
+        assert_eq!(
+            snapshot.get::<Address>("b.count"),
+            Err(PinError::Unparsable {
+                name: "b.count".to_owned(),
+                text: "3".to_owned()
+            })
+        );
+        let big = Snapshot::parse("a.byte = 0x100\n").unwrap();
+        assert_eq!(
+            big.get::<Byte>("a.byte"),
+            Err(PinError::Unparsable {
+                name: "a.byte".to_owned(),
+                text: "0x100".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn a_name_pinned_twice_is_refused() {
+        assert_eq!(
+            Snapshot::parse("a.b = 1\nc = 2\na.b = 3\n"),
+            Err(PinError::Duplicate {
+                name: "a.b".to_owned(),
+                line: 3
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_lines_that_are_not_pins() {
+        assert_eq!(Snapshot::parse("a.b 1\n"), Err(PinError::Malformed { line: 1 }));
+        assert_eq!(Snapshot::parse("a.b = 1 2\n"), Err(PinError::Malformed { line: 1 }));
+        assert_eq!(Snapshot::parse("\nA.b = 1\n"), Err(PinError::BadName { line: 2 }));
+        assert_eq!(Snapshot::parse("a..b = 1\n"), Err(PinError::BadName { line: 1 }));
+    }
+
+    #[test]
+    fn renders_names_sorted_with_the_header() {
+        let snapshot = Snapshot::parse("b.count = 3\r\na.list.1 = 0x20\na.list.0 = 0x10\nb.missing = none\n").unwrap();
+        assert_eq!(snapshot.render("A made-up build."), TEXT);
+    }
+
+    #[test]
+    fn values_set_by_kind_round_trip() {
+        let mut snapshot = Snapshot::default();
+        snapshot.set("b.count", &Count(3));
+        snapshot.set("a.list.1", &Address(0x20));
+        snapshot.set("a.list.0", &Offset(0x10));
+        snapshot.set("b.missing", &None::<Offset>);
+        let text = snapshot.render("A made-up build.");
+        assert_eq!(text, TEXT);
+        assert_eq!(Snapshot::parse(&text), Ok(snapshot));
+    }
+
+    #[test]
+    #[should_panic(expected = "a.b was pinned twice.")]
+    fn setting_a_name_twice_fails() {
+        let mut snapshot = Snapshot::default();
+        snapshot.set("a.b", &Count(1));
+        snapshot.set("a.b", &Count(2));
     }
 }

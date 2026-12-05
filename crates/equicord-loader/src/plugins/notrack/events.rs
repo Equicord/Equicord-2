@@ -175,25 +175,19 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use crate::utils::image::testing::load;
-    use crate::utils::pins;
+    use crate::utils::pins::Pins;
 
     #[test]
     fn locates_the_event_gate() {
-        for (variable, expected) in [
-            ("EQUICORD_TEST_PE", None),
-            ("EQUICORD_TEST_ELF", Some([0xac53bbe, 0xac557d8])),
-        ] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
             let [gate, track] = super::locate(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
             assert_ne!(gate, track, "{variable}");
-            pins::check(
-                &image,
-                "notrack gate, tracker",
-                [gate - image.base, track - image.base],
-                expected,
-            );
+            let mut pins = Pins::open(&image, "notrack");
+            pins.address("gate", gate);
+            pins.address("tracker", track);
         }
     }
 }

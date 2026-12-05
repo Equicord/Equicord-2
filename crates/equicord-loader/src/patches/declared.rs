@@ -279,7 +279,7 @@ mod tests {
 
     use super::{anchored, hex, locate, owner, Patched, Site};
     use crate::utils::image::Image;
-    use crate::utils::pins;
+    use crate::utils::pins::{Byte, Pins};
 
     // Nothing is mapped in this image, so a search would fault.
     #[test]
@@ -370,21 +370,17 @@ mod tests {
     #[ignore = "Maps the local Phoenix binaries."]
     fn skip_finds_the_gate_branch() {
         let patch = json!({ "find": "This app isn't available for your account", "skip": "load" });
-        for (variable, expected) in [
-            ("EQUICORD_TEST_PE", None),
-            ("EQUICORD_TEST_ELF", Some((0xe4714e5, vec![0x75u8], vec![0xEBu8]))),
-        ] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
             let site = locate(&image, &patch, &[]).unwrap();
             assert_eq!(site.original.len(), site.replace.len(), "{variable}");
-            pins::check(
-                &image,
-                "gate branch skip",
-                (site.addr - image.base, site.original.clone(), site.replace.clone()),
-                expected,
-            );
+            let mut pins = Pins::open(&image, "declared.gate_skip");
+            pins.address("site", site.addr);
+            pins.list("original", site.original.iter().copied().map(Byte));
+            pins.list("replace", site.replace.iter().copied().map(Byte));
+            drop(pins);
 
             let taken = [(site.addr, site.replace.len())];
             let refused = locate(&image, &patch, &taken).err().unwrap();

@@ -138,7 +138,7 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use crate::utils::image::testing::load;
-    use crate::utils::pins;
+    use crate::utils::pins::Pins;
 
     #[test]
     fn locates_the_toast_path() {
@@ -146,6 +146,6 @@ mod tests {
             return;
         };
         let found = super::locate(&image).unwrap();
-        pins::check(&image, "notification toast path", found.map(|at| at - image.base), None);
+        Pins::open(&image, "notifications").addresses("toast_path", found);
     }
 }

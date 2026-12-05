@@ -1040,7 +1040,7 @@ pub fn builders(
 mod tests {
     use super::*;
     use crate::utils::image::testing::load;
-    use crate::utils::pins;
+    use crate::utils::pins::Pins;
 
     struct Shapes {
         layout: [usize; 23],
@@ -1069,17 +1069,11 @@ mod tests {
         icons: [547, 136, 510],
     };
 
-    fn located(
-        variable: &str,
-        buffers: [usize; 3],
-        shapes: Shapes,
-        widgets_pinned_in_test: Option<[usize; 6]>,
-    ) -> Option<(Vec<u64>, Image, Basics, Builders, Sidebar, usize)> {
+    fn located(variable: &str, shapes: Shapes) -> Option<(Vec<u64>, Image, Builders)> {
         let (memory, image) = load(variable)?;
         let developer_mode = anchor(&image, b"set-devmode").unwrap();
         let basics = basics(&image, developer_mode).unwrap();
-        let [switch, button, svg] = buffers;
-        let builders = builders(&image, developer_mode, &basics, switch, button, svg).unwrap();
+        let builders = builders(&image, developer_mode, &basics, 0x258, 0x400, 0x600).unwrap();
         let l = &builders.layout;
         let layout = [
             l.size,
@@ -1106,14 +1100,6 @@ mod tests {
             l.flex_grow,
             l.flex_shrink,
         ];
-        let widgets = [
-            basics.children,
-            builders.switch_change,
-            builders.switch_size,
-            builders.button_click,
-            builders.button_size,
-            builders.button_variant,
-        ];
         let sidebar = sidebar(
             &image,
             developer_mode,
@@ -1129,162 +1115,77 @@ mod tests {
         );
         assert_eq!(sidebar.page_at, shapes.page_at, "{variable}");
         assert_eq!(icons, shapes.icons, "{variable}");
-        pins::check(&image, "gpui widget offsets", widgets, widgets_pinned_in_test);
-        let loader = asset_loader(&image).unwrap();
-        Some((memory, image, basics, builders, sidebar, loader))
+
+        let mut pins = Pins::open(&image, "gpui.builders");
+        for (name, at) in [
+            ("div_new", basics.div_new),
+            ("location", basics.location),
+            ("div_flex", basics.div_flex),
+            ("flex_col", basics.flex_col),
+            ("style_mut", basics.style_mut),
+            ("text_block", basics.text_block),
+            ("div_child", basics.div_child),
+            ("into_any", basics.into_any),
+            ("div_child_button", basics.div_child_button),
+            ("div_child_text", basics.div_child_text),
+            ("push", basics.push),
+            ("allocate", builders.allocate),
+            ("switch_new", builders.switch_new),
+            ("switch_into_div", builders.switch_into_div),
+            ("button_new", builders.button_new),
+            ("svg.new", builders.svg.new),
+            ("svg.path", builders.svg.path),
+            ("svg.into_any", builders.svg.into_any),
+            ("raster.construct", builders.raster.construct),
+            ("raster.add", builders.raster.add),
+        ] {
+            pins.address(name, at);
+        }
+        for (name, offset) in [
+            ("widgets.children", basics.children),
+            ("widgets.switch_change", builders.switch_change),
+            ("widgets.switch_size", builders.switch_size),
+            ("widgets.button_click", builders.button_click),
+            ("widgets.button_size", builders.button_size),
+            ("widgets.button_variant", builders.button_variant),
+        ] {
+            pins.offset(name, offset);
+        }
+        drop(pins);
+
+        let s = &sidebar;
+        let mut pins = Pins::open(&image, "settings.sidebar");
+        for (name, at) in [
+            ("render", s.render),
+            ("nav", s.nav),
+            ("label", s.label),
+            ("label_ctor", s.label_ctor),
+            ("normalize", s.normalize),
+            ("parent", s.parent),
+            ("table", s.table),
+            ("icon_table", s.icon_table),
+            ("asset_loader", asset_loader(&image).unwrap()),
+        ] {
+            pins.address(name, at);
+        }
+        pins.addresses("table_starts", s.table_starts.iter().copied());
+        pins.addresses("table_ends", s.table_ends.iter().copied());
+        pins.addresses("bounds", s.bounds.iter().copied());
+        pins.addresses("icon_sites", s.icon_sites.iter().copied());
+        drop(pins);
+        Some((memory, image, builders))
     }
 
     #[test]
     fn locates_windows_builders() {
-        let Some((_memory, image, basics, builders, sidebar, loader)) =
-            located("EQUICORD_TEST_PE", [0x258, 0x400, 0x600], WINDOWS_SHAPES, None)
-        else {
+        let Some((_memory, _image, builders)) = located("EQUICORD_TEST_PE", WINDOWS_SHAPES) else {
             return;
         };
-        let rva = |addr: usize| addr - image.base;
-        pins::check(
-            &image,
-            "gpui div new, location, div flex, flex col, style mut, text block, div child, into any",
-            [
-                basics.div_new,
-                basics.location,
-                basics.div_flex,
-                basics.flex_col,
-                basics.style_mut,
-                basics.text_block,
-                basics.div_child,
-                basics.into_any,
-            ]
-            .map(rva),
-            None,
-        );
-        pins::check(
-            &image,
-            "gpui div child button, div child text, push, allocate, switch new, switch into div, button new",
-            [
-                basics.div_child_button,
-                basics.div_child_text,
-                basics.push,
-                builders.allocate,
-                builders.switch_new,
-                builders.switch_into_div,
-                builders.button_new,
-            ]
-            .map(rva),
-            None,
-        );
-        pins::check(
-            &image,
-            "gpui svg new, svg path, svg into any, raster construct, raster add",
-            [
-                builders.svg.new,
-                builders.svg.path,
-                builders.svg.into_any,
-                builders.raster.construct,
-                builders.raster.add,
-            ]
-            .map(rva),
-            None,
-        );
         assert_eq!(builders.raster.fourth, RasterArg::App);
-        let s = &sidebar;
-        pins::check(
-            &image,
-            "settings render, nav, label, label ctor, normalize, parent, table, icon table, asset loader",
-            [
-                s.render,
-                s.nav,
-                s.label,
-                s.label_ctor,
-                s.normalize,
-                s.parent,
-                s.table,
-                s.icon_table,
-                loader,
-            ]
-            .map(rva),
-            None,
-        );
-        pins::check(
-            &image,
-            "settings table starts, table ends, bounds, icon sites",
-            [&s.table_starts, &s.table_ends, &s.bounds, &s.icon_sites]
-                .map(|sites| sites.iter().map(|&site| rva(site)).collect::<Vec<_>>()),
-            None,
-        );
     }
 
     #[test]
     fn locates_linux_builders() {
-        let widgets = [0x40, 0x240, 0x258, 0x2b0, 0x320, 0x31c];
-        let Some((_memory, image, basics, builders, sidebar, loader)) =
-            located("EQUICORD_TEST_ELF", [0x258, 0x400, 0x600], LINUX_SHAPES, Some(widgets))
-        else {
-            return;
-        };
-        let rva = |addr: usize| addr - image.base;
-        assert_eq!(
-            [
-                basics.div_new,
-                basics.location,
-                basics.div_flex,
-                basics.flex_col,
-                basics.style_mut,
-                basics.div_child,
-                basics.div_child_button
-            ]
-            .map(rva),
-            [0xb1319e0, 0x1aabdef0, 0xb4015b0, 0xb401630, 0xb132bd0, 0xb140830, 0x1525c55a],
-        );
-        assert_eq!(
-            [
-                basics.div_child_text,
-                basics.into_any,
-                basics.push,
-                builders.allocate,
-                builders.switch_new,
-                builders.switch_into_div,
-                builders.button_new
-            ]
-            .map(rva),
-            [0xb6c6f70, 0xb133670, 0xb132f30, 0xab203c0, 0x155da3de, 0xc1f94d9, 0x15c34101],
-        );
-        assert_eq!(
-            [
-                builders.svg.new,
-                builders.svg.path,
-                builders.svg.into_any,
-                builders.raster.construct,
-                builders.raster.add
-            ]
-            .map(rva),
-            [0xb4ed0f0, 0xb4ed160, 0xb4f0d30, 0x164d48e0, 0x16dc4b60],
-        );
-        let s = &sidebar;
-        assert_eq!(
-            [
-                s.render,
-                s.nav,
-                s.label,
-                s.label_ctor,
-                s.normalize,
-                s.parent,
-                s.table,
-                s.icon_table,
-                loader
-            ]
-            .map(rva),
-            [0xc08346b, 0xc063f8f, 0xc0753af, 0xaf85ad0, 0xc0703ce, 0xc081bc3, 0x1aabdce0, 0x2815520, 0xbe54f98],
-        );
-        assert_eq!(
-            [&s.table_starts, &s.table_ends, &s.bounds, &s.icon_sites]
-                .map(|sites| sites.iter().map(|&site| rva(site)).collect::<Vec<_>>()),
-            [
-                vec![0xc2cf1a5, 0xc327f70, 0xc327fff, 0xc35aa5b],
-                vec![0xc2cf1b5],
-                vec![0xc327f66, 0xc35aa6a, 0xc35aaaa],
-                vec![0xc075a6d]
-            ],
-        );
+        located("EQUICORD_TEST_ELF", LINUX_SHAPES);
     }
 }

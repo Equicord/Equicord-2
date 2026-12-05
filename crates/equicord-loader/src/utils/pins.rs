@@ -695,7 +695,7 @@ impl Pins {
         if let Mode::Check(stored) = &self.mode {
             let pinned: T = stored
                 .get(&full)
-                .unwrap_or_else(|error| panic!("{error} on {}", self.target.label));
+                .unwrap_or_else(|error| panic!("{}: {error}", self.target.label));
             assert!(
                 found == pinned,
                 "{full} on {} is {}, pinned {}.",
@@ -752,7 +752,7 @@ impl Pins {
                 "{full} is found by hand and {} has no value for it. {how} Add it as `{full} = <value>{BY_HAND}`.",
                 self.target.path.display()
             ),
-            (Err(error), _) => panic!("{error} on {}", self.target.label),
+            (Err(error), _) => panic!("{}: {error}", self.target.label),
         }
     }
 
@@ -859,6 +859,33 @@ mod tests {
         std::fs::remove_file(&target.path).unwrap();
         target.path.set_extension("absent");
         Pins::begin(target, 0, "a", Run::Check);
+    }
+
+    #[test]
+    fn a_value_that_matches_its_pin_passes() {
+        let target = scratch("matches", "a.at = 0x10\n");
+        Pins::begin(target, 0x1000, "a", Run::Check).address("at", 0x1010);
+    }
+
+    #[test]
+    #[should_panic(expected = "a.at on made-up build 1 is 0x20, pinned 0x10.")]
+    fn a_value_that_differs_from_its_pin_fails() {
+        let target = scratch("differs", "a.at = 0x10\n");
+        Pins::begin(target, 0x1000, "a", Run::Check).address("at", 0x1020);
+    }
+
+    #[test]
+    #[should_panic(expected = "made-up build 1: a.other is not pinned.")]
+    fn a_name_missing_from_the_file_fails() {
+        let target = scratch("missing_name", "a.at = 0x10\n");
+        Pins::begin(target, 0, "a", Run::Check).pin("other", Address(0x10));
+    }
+
+    #[test]
+    #[should_panic(expected = "made-up build 1 pins [\"a.stale\"], which no test checked.")]
+    fn a_pinned_name_no_test_checks_fails() {
+        let target = scratch("unchecked", "a.at = 0x10\na.stale = 0x20\nb.other = 0x30\n");
+        Pins::begin(target, 0, "a", Run::Check).pin("at", Address(0x10));
     }
 
     #[test]

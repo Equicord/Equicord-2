@@ -139,6 +139,14 @@ enum Answer {
 }
 
 #[cfg(windows)]
+#[derive(Debug, PartialEq)]
+enum Step {
+    Redraw,
+    Wait,
+    Download { picture: Picture, url: String },
+}
+
+#[cfg(windows)]
 #[derive(Clone, Debug, PartialEq)]
 enum Fetch {
     Downloading(Vec<u64>),
@@ -212,6 +220,19 @@ impl Avatars {
         }
     }
 
+    fn settle(&mut self, id: u64, lookup: &Lookup, open: u64) -> Step {
+        let (picture, url) = Picture::source(id, lookup);
+        let retry = match lookup {
+            Lookup::Avatar(_) | Lookup::NoAvatar | Lookup::Refused(_) | Lookup::Malformed(_) => Retry::Never,
+            Lookup::Unanswered(_) => Retry::AfterOpen(open),
+        };
+        match self.answer(id, picture, retry) {
+            Answer::Ready => Step::Redraw,
+            Answer::Wait => Step::Wait,
+            Answer::Download => Step::Download { picture, url },
+        }
+    }
+
     fn fetched(&mut self, picture: Picture, path: Option<&'static str>) -> Fetched {
         let fetch = path.map_or(Fetch::Failed, Fetch::Ready);
         match (self.pictures.insert(picture, fetch), path) {
@@ -240,32 +261,28 @@ fn avatar(id: u64) -> Option<&'static str> {
     let request = serde_json::json!({ "method": "GET", "path": route }).to_string();
     rest::send(&request, move |result| {
         let lookup = lookup(id, result);
-        let (picture, url) = Picture::source(id, &lookup);
-        let retry = match &lookup {
-            Lookup::Avatar(_) | Lookup::NoAvatar => Retry::Never,
+        match &lookup {
+            Lookup::Avatar(_) | Lookup::NoAvatar => {}
             Lookup::Refused(reason) => {
                 crate::log(&format!("plugins: avatar lookup GET {route} refused: {reason}"));
                 REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
-                Retry::Never
             }
             Lookup::Unanswered(reason) => {
                 crate::log(&format!("plugins: avatar lookup GET {route} got no answer: {reason}"));
-                Retry::AfterOpen(open)
             }
             Lookup::Malformed(reason) => {
                 crate::log(&format!("plugins: avatar lookup GET {route} answered oddly: {reason}"));
-                Retry::Never
             }
-        };
-        let answer = AVATARS
+        }
+        let step = AVATARS
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .answer(id, picture, retry);
-        match answer {
-            Answer::Ready => return notifications::on_app(gpui::redraw_modal),
-            Answer::Wait => return,
-            Answer::Download => {}
-        }
+            .settle(id, &lookup, open);
+        let (picture, url) = match step {
+            Step::Redraw => return notifications::on_app(gpui::redraw_modal),
+            Step::Wait => return,
+            Step::Download { picture, url } => (picture, url),
+        };
         std::thread::spawn(move || {
             let path = recognition::download(&url).map(|bytes| {
                 let path = intern(picture.path());
@@ -1106,6 +1123,43 @@ mod tests {
         assert!(!avatars.ask(OWNER, 2));
         assert_eq!(avatars.answer(OWNER, Picture::Default(4), Retry::Never), Answer::Ready);
         assert!(!avatars.ask(OWNER, 3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lookup_settles_into_a_download_a_wait_or_a_redraw() {
+        const OWNER: u64 = 390884143749136386;
+        let refused = Lookup::Refused("status 404, code 10013: Unknown User".to_owned());
+        let mut avatars = Avatars::new();
+        assert!(avatars.ask(OWNER, 1));
+        assert_eq!(
+            avatars.settle(OWNER, &refused, 1),
+            Step::Download {
+                picture: Picture::Default(4),
+                url: "https://cdn.discordapp.com/embed/avatars/4.png".to_owned()
+            }
+        );
+        assert!(avatars.ask(10 << 22, 1));
+        assert_eq!(avatars.settle(10 << 22, &Lookup::NoAvatar, 1), Step::Wait);
+        assert_eq!(
+            avatars.fetched(Picture::Default(4), Some("equicord/avatars/default-4.png")),
+            Fetched::Ready
+        );
+        let limited = Lookup::Unanswered("status 429".to_owned());
+        assert!(avatars.ask(16 << 22, 1));
+        assert_eq!(avatars.settle(16 << 22, &limited, 1), Step::Redraw);
+        assert!(!avatars.ask(16 << 22, 1));
+        assert!(avatars.ask(16 << 22, 2));
+        assert!(!avatars.ask(OWNER, 2));
+
+        assert!(avatars.ask(1, 2));
+        assert_eq!(
+            avatars.settle(1, &Lookup::Avatar("a_0123abcd".to_owned()), 2),
+            Step::Download {
+                picture: Picture::Own(1),
+                url: "https://cdn.discordapp.com/avatars/1/a_0123abcd.png?size=64".to_owned()
+            }
+        );
     }
 
     #[cfg(windows)]

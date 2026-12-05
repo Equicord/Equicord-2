@@ -61,11 +61,11 @@ extern "C-unwind" fn detour(app: *mut c_void, effect: *mut c_void) {
 
 extern "C-unwind" fn run_queued(_closure: *mut u8, app: *mut c_void) {
     let texts = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|err| err.into_inner()));
-    // SAFETY: the helper takes a target (tag 0 is every window), the app, a
-    // SharedString it moves and the toast kind.
-    let toast: extern "C-unwind" fn(*const [usize; 3], *mut c_void, *const SharedString, u8) =
-        unsafe { transmute(TOAST.load(Ordering::Relaxed)) };
     for text in texts {
+        // SAFETY: the helper takes a target (tag 0 is every window), the app, a
+        // SharedString it moves and the toast kind.
+        let toast: extern "C-unwind" fn(*const [usize; 3], *mut c_void, *const SharedString, u8) =
+            unsafe { transmute(TOAST.load(Ordering::Relaxed)) };
         toast(&[0; 3], app, &SharedString::new(text), 0);
     }
     // SAFETY: App::defer runs this closure on the GPUI thread with its &mut App.
@@ -173,11 +173,9 @@ mod tests {
             .lock()
             .unwrap()
             .extend([record as unsafe fn(*mut c_void), record]);
-        // SAFETY: record only reads the pointer value.
-        unsafe { super::run_tasks(0x5150 as *mut c_void) };
+        super::run_queued(std::ptr::null_mut(), 0x5150 as *mut c_void);
         assert_eq!(SEEN.load(Ordering::Relaxed), 0xa2a0);
-        // SAFETY: as above, and the queue is empty now.
-        unsafe { super::run_tasks(0x5150 as *mut c_void) };
+        super::run_queued(std::ptr::null_mut(), 0x5150 as *mut c_void);
         assert_eq!(SEEN.load(Ordering::Relaxed), 0xa2a0);
         assert!(super::TASKS.lock().unwrap().is_empty());
     }

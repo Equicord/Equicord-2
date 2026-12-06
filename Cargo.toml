@@ -9,6 +9,8 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/Equicord/Equicord-2"
+publish = false
 
 [workspace.lints.clippy]
 dbg_macro = "warn"

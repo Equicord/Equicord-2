@@ -10,6 +10,12 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+self_named_module_files = "warn"
+
 [profile.release]
 opt-level = 2
 strip = true

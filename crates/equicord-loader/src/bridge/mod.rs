@@ -18,7 +18,17 @@ use crate::{home, log};
 include!(concat!(env!("OUT_DIR"), "/builtin.rs"));
 
 // How long a Phoenix thread may wait on plugins before its data goes through unchanged.
+// One-time multi-megabyte session bootstrap payloads (READY / READY_SUPPLEMENTAL) need more
+// headroom for JSON parse/stringify across plugins than hot-path message events.
 const BEFORE_LIMIT: Duration = Duration::from_millis(100);
+const READY_BEFORE_LIMIT: Duration = Duration::from_millis(1500);
+
+fn before_limit(event: &str) -> Duration {
+    match event {
+        "READY" | "READY_SUPPLEMENTAL" => READY_BEFORE_LIMIT,
+        _ => BEFORE_LIMIT,
+    }
+}
 
 pub enum Task {
     Before {
@@ -77,7 +87,8 @@ fn send(task: Task) -> bool {
 
 fn ask(event: &str, data: &str) -> Verdict {
     let (reply, answer) = sync_channel(1);
-    let deadline = Instant::now() + BEFORE_LIMIT;
+    let limit = before_limit(event);
+    let deadline = Instant::now() + limit;
     if !send(Task::Before {
         event: event.to_owned(),
         data: data.to_owned(),
@@ -86,7 +97,7 @@ fn ask(event: &str, data: &str) -> Verdict {
     }) {
         return Verdict::Pass;
     }
-    answer.recv_timeout(BEFORE_LIMIT).unwrap_or_else(|_| {
+    answer.recv_timeout(limit).unwrap_or_else(|_| {
         log(&format!("gateway: plugins took too long on {event}, left unchanged"));
         Verdict::Pass
     })

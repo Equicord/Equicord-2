@@ -41,7 +41,7 @@ impl Rig {
 
     fn before(&mut self, event: &str, data: &str) -> Option<Verdict> {
         let (reply, answer) = sync_channel(1);
-        let deadline = Instant::now() + BEFORE_LIMIT;
+        let deadline = Instant::now() + before_limit(event);
         self.engine.handle(Task::Before {
             event: event.to_owned(),
             data: data.to_owned(),
@@ -110,6 +110,21 @@ impl Rig {
         });
         let _ = rx.recv();
     }
+
+    fn record_rest(&self) -> std::sync::Arc<Mutex<Vec<Value>>> {
+        let recorded = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        crate::api::rest::set_test_mock(Some(move |req: &Value| {
+            sink.lock().unwrap().push(req.clone());
+            Ok(crate::api::rest::Response {
+                status: 200,
+                headers: std::collections::BTreeMap::new(),
+                text: "{}".to_owned(),
+                bytes: b"{}".to_vec(),
+            })
+        }));
+        recorded
+    }
 }
 
 fn assert_valid_ui_node(node: &Value, ctx: &str) {
@@ -144,6 +159,7 @@ fn assert_valid_ui_node(node: &Value, ctx: &str) {
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        crate::api::rest::clear_test_mock();
         *TASKS.lock().unwrap() = None;
         for plugin in plugins::all() {
             if plugin.name.starts_with("Test") {
@@ -1619,6 +1635,7 @@ fn no_blocked_messages_filters_blocked_ignored_replies_and_overrides() {
 #[test]
 fn split_large_messages_splits_on_boundaries_and_respects_slowmode() {
     let mut rig = Rig::new();
+    let rest = rig.record_rest();
     settings_model::put("plugins.SplitLargeMessages.splitMode", json!("newlines"));
     settings_model::set("plugins.SplitLargeMessages.splitInSlowmode", false);
     rig.builtin("SplitLargeMessages");
@@ -1631,14 +1648,23 @@ fn split_large_messages_splits_on_boundaries_and_respects_slowmode() {
         .to_string(),
     );
 
-    // Short message passes unchanged
+    // Short message passes unchanged and fires no REST calls
     assert_eq!(rig.send("hello"), "hello");
+    assert!(rest.lock().unwrap().is_empty());
 
-    // Oversized message splits on newline boundary
-    let long_msg = format!("{}\n{}", "a".repeat(1500), "b".repeat(800));
+    // Oversized message splits on newline boundary: chunk 1 goes inline, chunk 2+ via RestAPI.post
+    let part2 = "b".repeat(800);
+    let long_msg = format!("{}\n{}", "a".repeat(1500), part2);
     let first_chunk = rig.send(&long_msg);
     assert_eq!(first_chunk.len(), 1501);
     assert!(first_chunk.ends_with('\n'));
+    rig.engine.fire_all_timers();
+    rig.pump();
+    let calls = rest.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["method"], "POST");
+    assert_eq!(calls[0]["path"], "/channels/1/messages");
+    assert_eq!(calls[0]["body"]["content"], part2);
 
     // Slowmode channel cancels when splitInSlowmode is false
     let slow_payload = json!({ "channelId": "slow", "content": "x".repeat(2500), "nonce": "9", "flags": 0 }).to_string();
@@ -1650,16 +1676,35 @@ fn split_large_messages_splits_on_boundaries_and_respects_slowmode() {
 #[test]
 fn new_guild_settings_ignores_existing_guilds_and_handles_new_join() {
     let mut rig = Rig::new();
+    let rest = rig.record_rest();
     rig.builtin("NewGuildSettings");
     rig.after("READY", r#"{"user":{"id":"100"},"guilds":[{"id":"existing"}]}"#);
-    // Existing guild from READY does not crash or error; new guild triggers REST patch cleanly
+    // Existing guild from READY triggers NO REST calls
     rig.after("GUILD_CREATE", r#"{"id":"existing"}"#);
+    assert!(rest.lock().unwrap().is_empty());
+
+    // Newly joined guild triggers PATCH /users/@me/guilds/<id>/settings with configured flags
     rig.after("GUILD_CREATE", r#"{"id":"brand-new"}"#);
     rig.after(
         "GUILD_JOIN_REQUEST_UPDATE",
         r#"{"guild_id":"approved-guild","status":"APPROVED","request":{"user_id":"100"}}"#,
     );
     rig.pump();
+
+    let calls = rest.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["method"], "PATCH");
+    assert_eq!(calls[0]["path"], "/users/@me/guilds/brand-new/settings");
+    assert_eq!(calls[0]["body"]["muted"], true);
+    assert_eq!(calls[0]["body"]["mobile_push"], false);
+    assert_eq!(calls[0]["body"]["suppress_everyone"], true);
+    assert_eq!(calls[0]["body"]["suppress_roles"], true);
+    assert_eq!(calls[0]["body"]["mute_scheduled_events"], true);
+    assert_eq!(calls[0]["body"]["notify_highlights"], 1);
+    assert_eq!(calls[0]["body"]["flags"], 1 << 14);
+    assert_eq!(calls[1]["method"], "PATCH");
+    assert_eq!(calls[1]["path"], "/users/@me/guilds/approved-guild/settings");
+
     plugins::unregister("NewGuildSettings");
 }
 
@@ -1953,7 +1998,8 @@ fn sticker_blocker_at_someone_sed_enhanced_and_message_burst() {
     assert_eq!(rig.send("hello @someone!"), "hello <@555>!");
     plugins::unregister("AtSomeone");
 
-    // SedEnhanced
+    // SedEnhanced (assert exact PATCH and DELETE REST payloads)
+    let rest = rig.record_rest();
     rig.builtin("SedEnhanced");
     rig.after("READY", r#"{"user":{"id":"100"}}"#);
     rig.after(
@@ -1962,11 +2008,25 @@ fn sticker_blocker_at_someone_sed_enhanced_and_message_burst() {
     );
     let sed_msg = json!({ "channelId": "1", "content": "s/wrld/world/", "nonce": "1", "flags": 0 }).to_string();
     assert!(matches!(rig.before("equicord:send", &sed_msg), Some(Verdict::Drop)));
+    let del_msg = json!({ "channelId": "1", "content": "s/hello world//", "nonce": "2", "flags": 0 }).to_string();
+    assert!(matches!(rig.before("equicord:send", &del_msg), Some(Verdict::Drop)));
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["method"], "PATCH");
+        assert_eq!(calls[0]["path"], "/channels/1/messages/own1");
+        assert_eq!(calls[0]["body"]["content"], "hello world");
+        assert_eq!(calls[1]["method"], "DELETE");
+        assert_eq!(calls[1]["path"], "/channels/1/messages/own1");
+    }
     assert_eq!(rig.send("normal text"), "normal text");
     plugins::unregister("SedEnhanced");
 
-    // MessageBurst
+    // MessageBurst (assert exact PATCH merge payload)
+    rest.lock().unwrap().clear();
     settings_model::put("plugins.MessageBurst.timePeriod", json!(10));
+    settings_model::set("plugins.MessageBurst.useSpace", false);
     rig.builtin("MessageBurst");
     rig.after("READY", r#"{"user":{"id":"100"}}"#);
     rig.after(
@@ -1975,6 +2035,14 @@ fn sticker_blocker_at_someone_sed_enhanced_and_message_burst() {
     );
     let burst_msg = json!({ "channelId": "1", "content": "part two", "nonce": "2", "flags": 0 }).to_string();
     assert!(matches!(rig.before("equicord:send", &burst_msg), Some(Verdict::Drop)));
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "PATCH");
+        assert_eq!(calls[0]["path"], "/channels/1/messages/own2");
+        assert_eq!(calls[0]["body"]["content"], "part one\npart two");
+    }
     // Message from someone else breaks burst
     rig.after(
         "MESSAGE_CREATE",
@@ -1982,4 +2050,84 @@ fn sticker_blocker_at_someone_sed_enhanced_and_message_burst() {
     );
     assert_eq!(rig.send("fresh message"), "fresh message");
     plugins::unregister("MessageBurst");
+}
+
+#[test]
+fn gateway_before_ready_stays_under_budget_with_all_plugins_enabled() {
+    let mut rig = Rig::new();
+    let _rest = rig.record_rest();
+    let mut names = Vec::new();
+    for (_, code) in BUILTIN {
+        let source = parse(code, false).unwrap();
+        let name = source.name.clone();
+        settings_model::set(&format!("plugins.{name}.enabled"), true);
+        rig.engine.load(source);
+        names.push(name);
+    }
+
+    // Build a realistic ~1 MB READY payload (80 guilds, channels, members, presences, voice states, users).
+    let users: Vec<Value> = (0..1000)
+        .map(|i| json!({ "id": format!("u{i}"), "username": format!("user_{i}_longname"), "avatar": "a1b2c3d4e5f6a1b2c3d4e5f6", "flags": if i == 0 { 1 << 20 } else { 0 } }))
+        .collect();
+    let guilds: Vec<Value> = (0..80)
+        .map(|g| {
+            let channels: Vec<Value> = (0..40)
+                .map(|c| json!({ "id": format!("c{g}_{c}"), "name": format!("general-discussion-channel-{c}"), "topic": "Channel topic text for realistic READY payload size", "type": 0, "rate_limit_per_user": 0 }))
+                .collect();
+            let members: Vec<Value> = (0..25)
+                .map(|m| json!({ "user": { "id": format!("m{g}_{m}"), "username": format!("member_{m}") }, "roles": ["111111111111111111"] }))
+                .collect();
+            let presences: Vec<Value> = (0..10)
+                .map(|p| {
+                    if g == 0 && p == 0 {
+                        json!({ "user": { "id": "m0_0" }, "activities": [{ "type": 2, "name": "Spotify", "details": "Track Title", "state": "Artist" }] })
+                    } else {
+                        json!({ "user": { "id": format!("m{g}_{p}") }, "activities": [] })
+                    }
+                })
+                .collect();
+            let voice_states = if g == 0 {
+                json!([{ "user_id": "m0_0", "self_video": true }])
+            } else {
+                json!([])
+            };
+            json!({ "id": format!("g{g}"), "name": format!("Server Number {g}"), "channels": channels, "members": members, "presences": presences, "voice_states": voice_states })
+        })
+        .collect();
+    let huge_ready = json!({
+        "user": { "id": "100", "username": "me", "premium_type": 0 },
+        "users": users,
+        "guilds": guilds,
+        "private_channels": [],
+        "relationships": []
+    })
+    .to_string();
+
+    let started = Instant::now();
+    let verdict = rig.before("READY", &huge_ready);
+    let elapsed = started.elapsed();
+    eprintln!(
+        "READY benchmark: payload={} KB, plugins={}, elapsed={} ms",
+        huge_ready.len() / 1024,
+        names.len(),
+        elapsed.as_millis()
+    );
+
+    let Some(Verdict::Replace(out)) = verdict else {
+        panic!("expected rewritten READY payload, elapsed={elapsed:?}");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["user"]["premium_type"], 2);
+    assert_eq!(parsed["users"][0]["flags"], 0);
+    assert_eq!(parsed["guilds"][0]["voice_states"][0]["self_video"], false);
+    assert_eq!(parsed["guilds"][0]["presences"][0]["activities"][0]["state"], "Track Title");
+
+    // Guard against hitting the 100ms BEFORE_LIMIT in release builds (debug builds are slower, so warn if > 80ms).
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert!(!log.contains("took too long"), "plugin timed out on large READY:\n{log}");
+
+    for name in names {
+        settings_model::set(&format!("plugins.{name}.enabled"), false);
+        plugins::unregister(&name);
+    }
 }

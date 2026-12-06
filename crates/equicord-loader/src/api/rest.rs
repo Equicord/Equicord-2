@@ -19,11 +19,33 @@ type Done = Box<dyn FnOnce(Result<Response, String>) + Send>;
 pub use native::{core, defaults, install, put_body, resolved, take_bytes, Layout, StaticBytesVtable};
 
 // request is {"method", "path", "body"?, "headers"?}.
+#[cfg(test)]
+type MockRest = Box<dyn FnMut(&Value) -> Result<Response, String> + Send>;
+
+#[cfg(test)]
+static MOCK_REST: std::sync::Mutex<Option<MockRest>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub fn set_test_mock(mock: Option<impl FnMut(&Value) -> Result<Response, String> + Send + 'static>) {
+    *MOCK_REST.lock().unwrap_or_else(|e| e.into_inner()) = mock.map(|f| Box::new(f) as MockRest);
+}
+
+#[cfg(test)]
+pub fn clear_test_mock() {
+    *MOCK_REST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
     let request: Value = serde_json::from_str(request).unwrap_or_default();
     let path = request["path"].as_str().unwrap_or_default();
     if !path.starts_with('/') || path.starts_with("//") {
         return done(Err("url must be an API path like /users/@me".to_owned()));
+    }
+    #[cfg(test)]
+    {
+        if let Some(mock) = MOCK_REST.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            return done(mock(&request));
+        }
     }
     #[cfg(any(windows, target_os = "macos"))]
     native::send(&request, false, Box::new(done));

@@ -779,6 +779,24 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
+    pub fn fire_all_timers(&mut self) {
+        let pending: Vec<_> = std::mem::take(&mut *self.shared.timers.borrow_mut())
+            .into_iter()
+            .collect();
+        for ((_, id), name) in pending {
+            if let Some(index) = self
+                .loaded
+                .iter()
+                .position(|loaded| loaded.plugin.name == name && loaded.running)
+            {
+                self.call(index, TASK_LIMIT, |_, bridge| {
+                    bridge.get::<_, Function>("timer")?.call::<_, ()>((id,))
+                });
+            }
+        }
+    }
+
     pub fn run(&mut self, tasks: &Receiver<Task>) {
         loop {
             let now = Instant::now();

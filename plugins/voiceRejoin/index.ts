@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, native, gateway } = equicord;
 
 const STORAGE_KEY = "lastVoiceSession";
 
@@ -112,11 +112,18 @@ definePlugin({
                 return;
             }
 
-            const delayMs = Math.max(0, (Number(settings.store.rejoinDelay) || 2) * 1000);
+            const rawDelay = Number(settings.store.rejoinDelay);
+            const delayMs = Math.max(0, (Number.isFinite(rawDelay) ? rawDelay : 2) * 1000);
             rejoinTimer = setTimeout(() => {
                 rejoinTimer = null;
                 storage.delete(STORAGE_KEY);
-                native.showToast?.(`VoiceRejoin: ready to rejoin voice channel #${saved.channelId}`);
+                gateway.send(4, {
+                    guild_id: saved.guildId,
+                    channel_id: saved.channelId,
+                    self_mute: false,
+                    self_deaf: false,
+                });
+                native.showToast?.(`VoiceRejoin: rejoining voice channel #${saved.channelId}`);
             }, delayMs);
         },
         VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; guild_id?: string | null }) {

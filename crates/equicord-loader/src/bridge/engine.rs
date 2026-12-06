@@ -641,6 +641,14 @@ impl Drop for Engine {
         for (id, _) in self.shared.subscriptions.borrow().values() {
             gateway::remove(*id);
         }
+        for loaded in &self.loaded {
+            let name = loaded.plugin.name;
+            crate::api::commands::clear_owner(name);
+            crate::api::badges::clear_owner(name);
+            crate::api::extensions::clear_owner(name);
+            crate::api::notices::clear_owner(name);
+            crate::api::styles::clear_owner(name);
+        }
     }
 }
 

@@ -9,6 +9,7 @@ struct Rig {
     engine: Engine,
     tasks: Receiver<Task>,
     home: std::path::PathBuf,
+    loaded: Vec<String>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -24,11 +25,13 @@ impl Rig {
             engine: Engine::new().unwrap(),
             tasks,
             home,
+            loaded: Vec::new(),
             _lock: lock,
         }
     }
 
     fn load(&mut self, name: &str, body: &str) {
+        self.loaded.push(name.to_owned());
         self.engine
             .load(parse(&format!("// @name {name}\n// @enabled true\n{body}"), true).unwrap());
     }
@@ -63,8 +66,16 @@ impl Rig {
             .iter()
             .find(|(_, code)| code.starts_with(&format!("// @name {name}\n")))
             .unwrap();
+        self.loaded.push(name.to_owned());
         settings_model::set(&format!("plugins.{name}.enabled"), true);
         self.engine.load(parse(code, false).unwrap());
+    }
+
+    fn disable(&mut self, name: &str) {
+        let key = format!("plugins.{name}.enabled");
+        settings_model::set(&key, false);
+        self.engine.handle(Task::Setting(key));
+        plugins::unregister(name);
     }
 
     fn send(&mut self, content: &str) -> String {
@@ -159,6 +170,12 @@ fn assert_valid_ui_node(node: &Value, ctx: &str) {
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        for name in std::mem::take(&mut self.loaded) {
+            let key = format!("plugins.{name}.enabled");
+            settings_model::set(&key, false);
+            self.engine.handle(Task::Setting(key));
+            plugins::unregister(&name);
+        }
         crate::api::rest::clear_test_mock();
         *TASKS.lock().unwrap() = None;
         for plugin in plugins::all() {
@@ -3976,5 +3993,336 @@ fn gateway_send_ui_extensions_notices_styles_and_message_updater_work_end_to_end
         .unwrap()
         .iter()
         .all(|s| s["owner"] != "TestBackendMilestone4"));
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch5_presence_and_rpc_plugins_intercept_and_send_outbound_frames() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let _ = crate::api::gateway::drain_queued_sends();
+
+    // 1. CustomRPC: /rpc set + PRESENCE_UPDATE injection + config UiNode render/actions
+    rig.builtin("CustomRPC");
+    let tree = rig.render_ui("CustomRPC", "config").expect("CustomRPC config UI");
+    assert_valid_ui_node(&tree, "CustomRPC.config");
+    let cmd = json!({ "channelId": "c1", "content": "/rpc set Equicord | Rust Port | Testing", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &cmd), Some(Verdict::Drop)));
+    let queued = crate::api::gateway::drain_queued_sends();
+    assert!(!queued.is_empty(), "CustomRPC should queue op 3 presence on /rpc set");
+    let wire: Value = serde_json::from_str(&queued[0]).unwrap();
+    assert_eq!(wire["op"], 3);
+    assert_eq!(wire["d"]["activities"][0]["name"], "Equicord");
+    assert_eq!(wire["d"]["activities"][0]["details"], "Rust Port");
+
+    let pres_in = json!({ "op": 3, "name": "PRESENCE_UPDATE", "d": { "status": "online", "activities": [] } }).to_string();
+    let Some(Verdict::Replace(pres_out)) = rig.before("equicord:out:PRESENCE_UPDATE", &pres_in) else {
+        panic!("CustomRPC should inject activity into PRESENCE_UPDATE");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&pres_out).unwrap()["d"]["activities"][0]["name"], "Equicord");
+    rig.ui_action("CustomRPC", "config", "clear", None);
+    let _ = crate::api::gateway::drain_queued_sends();
+    rig.disable("CustomRPC");
+
+    // 2. IgnoreActivities: filters playing activities + UiNode components valid
+    settings_model::set("plugins.IgnoreActivities.ignorePlaying", true);
+    rig.builtin("IgnoreActivities");
+    assert_valid_ui_node(&rig.render_ui("IgnoreActivities", "importCustomRPC").unwrap(), "IgnoreActivities.importCustomRPC");
+    assert_valid_ui_node(&rig.render_ui("IgnoreActivities", "idsList").unwrap(), "IgnoreActivities.idsList");
+    let mixed = json!({
+        "op": 3, "name": "PRESENCE_UPDATE",
+        "d": { "status": "online", "activities": [
+            { "name": "Game", "type": 0, "application_id": "111" },
+            { "name": "Spotify", "type": 2, "application_id": "222" }
+        ] }
+    }).to_string();
+    let Some(Verdict::Replace(filtered)) = rig.before("equicord:out:PRESENCE_UPDATE", &mixed) else {
+        panic!("IgnoreActivities should strip playing activity");
+    };
+    let acts = serde_json::from_str::<Value>(&filtered).unwrap()["d"]["activities"].as_array().unwrap().clone();
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0]["name"], "Spotify");
+    settings_model::set("plugins.IgnoreActivities.ignorePlaying", false);
+    rig.disable("IgnoreActivities");
+
+    // 3. CustomIdle: idleTimeout=0 suppresses auto-idle; remainInIdle holds idle + posts Notice until /backonline
+    settings_model::put("plugins.CustomIdle.idleTimeout", json!(0));
+    rig.builtin("CustomIdle");
+    let go_idle = json!({ "op": 3, "name": "PRESENCE_UPDATE", "d": { "status": "idle", "afk": true, "since": 1000, "activities": [] } }).to_string();
+    let Some(Verdict::Replace(stay_online)) = rig.before("equicord:out:PRESENCE_UPDATE", &go_idle) else {
+        panic!("CustomIdle(0) should suppress auto-idle");
+    };
+    let stay_val: Value = serde_json::from_str(&stay_online).unwrap();
+    assert_eq!(stay_val["d"]["status"], "online");
+    assert_eq!(stay_val["d"]["afk"], false);
+
+    settings_model::put("plugins.CustomIdle.idleTimeout", json!(10));
+    settings_model::set("plugins.CustomIdle.remainInIdle", true);
+    let old_idle = json!({ "op": 3, "name": "PRESENCE_UPDATE", "d": { "status": "idle", "afk": true, "since": 1, "activities": [] } }).to_string();
+    let _ = rig.before("equicord:out:PRESENCE_UPDATE", &old_idle);
+    let back_online = json!({ "op": 3, "name": "PRESENCE_UPDATE", "d": { "status": "online", "afk": false, "since": null, "activities": [] } }).to_string();
+    let Some(Verdict::Replace(held_idle)) = rig.before("equicord:out:PRESENCE_UPDATE", &back_online) else {
+        panic!("CustomIdle(remainInIdle) should keep user idle until confirmed");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&held_idle).unwrap()["d"]["status"], "idle");
+    assert!(crate::api::notices::current().is_some());
+    let confirm = json!({ "channelId": "c1", "content": "/backonline", "nonce": "2" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &confirm), Some(Verdict::Drop)));
+    assert!(crate::api::notices::current().is_none());
+    let _ = crate::api::gateway::drain_queued_sends();
+    rig.disable("CustomIdle");
+
+    // 4. GameActivityToggle: registers user_area extension and strips game activity when toggled off
+    rig.builtin("GameActivityToggle");
+    let slots = crate::api::extensions::list(Some("user_area"), None);
+    assert!(slots.as_array().unwrap().iter().any(|e| e["id"] == "game-activity-toggle"));
+    let off_cmd = json!({ "channelId": "c1", "content": "/gameactivity off", "nonce": "3" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &off_cmd), Some(Verdict::Drop)));
+    let _ = crate::api::gateway::drain_queued_sends();
+    let Some(Verdict::Replace(stripped)) = rig.before("equicord:out:PRESENCE_UPDATE", &mixed) else {
+        panic!("GameActivityToggle off should strip type 0 activity");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&stripped).unwrap()["d"]["activities"].as_array().unwrap().len(), 1);
+    rig.disable("GameActivityToggle");
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch5_voice_automation_plugins_follow_wait_rejoin_and_screenshare() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let _ = crate::api::gateway::drain_queued_sends();
+
+    let ready = json!({
+        "user": { "id": "100", "username": "me" },
+        "relationships": [{ "id": "200000000000000000", "type": 1 }],
+        "guilds": [{
+            "id": "g1",
+            "channels": [{ "id": "300000000000000000", "name": "Lounge", "type": 2, "user_limit": 2 }],
+            "voice_states": [
+                { "user_id": "100", "channel_id": "vc-me", "guild_id": "g1", "self_mute": false, "self_deaf": false },
+                { "user_id": "201", "channel_id": "300000000000000000", "guild_id": "g1" },
+                { "user_id": "202", "channel_id": "300000000000000000", "guild_id": "g1" }
+            ]
+        }]
+    }).to_string();
+    crate::api::state::ingest("READY", &ready);
+
+    // 1. DisableCallIdle: strips afk/idle while in voice
+    rig.builtin("DisableCallIdle");
+    let afk_pres = json!({ "op": 3, "name": "PRESENCE_UPDATE", "d": { "status": "idle", "afk": true, "since": 123 } }).to_string();
+    let Some(Verdict::Replace(res)) = rig.before("equicord:out:PRESENCE_UPDATE", &afk_pres) else {
+        panic!("DisableCallIdle should suppress idle while in voice");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&res).unwrap()["d"]["afk"], false);
+    rig.disable("DisableCallIdle");
+
+    // 2. FollowVoiceUser: follows friend into new voice channel via op 4
+    rig.builtin("FollowVoiceUser");
+    let follow_cmd = json!({ "channelId": "c1", "content": "/follow 200000000000000000", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &follow_cmd), Some(Verdict::Drop)));
+    rig.after("VOICE_STATE_UPDATE", &json!({ "user_id": "200000000000000000", "guild_id": "g1", "channel_id": "vc-dest" }).to_string());
+    let sent = crate::api::gateway::drain_queued_sends();
+    assert_eq!(sent.len(), 1);
+    let wire: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(wire["op"], 4);
+    assert_eq!(wire["d"]["channel_id"], "vc-dest");
+    rig.disable("FollowVoiceUser");
+
+    // 3. WaitForSlot: queues op 4 when a user leaves a full voice channel
+    settings_model::set("plugins.WaitForSlot.autoJoin", true);
+    rig.builtin("WaitForSlot");
+    let wait_cmd = json!({ "channelId": "c1", "content": "/waitforslot 300000000000000000", "nonce": "2" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &wait_cmd), Some(Verdict::Drop)));
+    // User 202 leaves the full channel -> occupant count drops from 2 to 1 (< limit 2)
+    let leave_ev = json!({ "user_id": "202", "guild_id": "g1", "channel_id": null }).to_string();
+    crate::api::state::ingest("VOICE_STATE_UPDATE", &leave_ev);
+    rig.after("VOICE_STATE_UPDATE", &leave_ev);
+    let sent = crate::api::gateway::drain_queued_sends();
+    assert_eq!(sent.len(), 1);
+    let wire: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(wire["op"], 4);
+    assert_eq!(wire["d"]["channel_id"], "300000000000000000");
+    settings_model::set("plugins.WaitForSlot.autoJoin", false);
+    rig.disable("WaitForSlot");
+
+    // 4. InstantScreenshare: joining VC sends autoMute (op 4) + STREAM_CREATE (op 18)
+    settings_model::set("plugins.InstantScreenshare.autoMute", true);
+    rig.builtin("InstantScreenshare");
+    assert_valid_ui_node(&rig.render_ui("InstantScreenshare", "streamMedia").unwrap(), "InstantScreenshare.streamMedia");
+    rig.after("VOICE_STATE_UPDATE", &json!({ "user_id": "100", "guild_id": "g1", "channel_id": "vc-stream", "self_mute": false, "self_deaf": false }).to_string());
+    let sent = crate::api::gateway::drain_queued_sends();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(serde_json::from_str::<Value>(&sent[0]).unwrap()["op"], 4);
+    let stream_msg: Value = serde_json::from_str(&sent[1]).unwrap();
+    assert_eq!(stream_msg["op"], 18);
+    assert_eq!(stream_msg["d"]["channel_id"], "vc-stream");
+    settings_model::set("plugins.InstantScreenshare.autoMute", false);
+    rig.disable("InstantScreenshare");
+
+    // 5. Upgraded VoiceRejoin: reconnects via real gateway.send(4, ...) on READY
+    settings_model::put("plugins.VoiceRejoin.rejoinDelay", json!(0));
+    settings_model::put("plugins.VoiceRejoin.preventReconnectIfCallEnded", json!("none"));
+    rig.builtin("VoiceRejoin");
+    rig.after("READY", r#"{"user":{"id":"100"},"guilds":[]}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","guild_id":"g1","channel_id":"vc-saved"}"#);
+    // Simulate restart READY while session is still saved
+    rig.after("READY", r#"{"user":{"id":"100"},"guilds":[]}"#);
+    let (tx, rx) = channel::<Task>();
+    let close = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        drop(tx);
+    });
+    rig.engine.run(&rx);
+    close.join().unwrap();
+    let sent = crate::api::gateway::drain_queued_sends();
+    assert_eq!(sent.len(), 1, "VoiceRejoin should queue real op 4 gateway frame");
+    let rejoin_wire: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(rejoin_wire["op"], 4);
+    assert_eq!(rejoin_wire["d"]["channel_id"], "vc-saved");
+    settings_model::put("plugins.VoiceRejoin.rejoinDelay", json!(2));
+    settings_model::put("plugins.VoiceRejoin.preventReconnectIfCallEnded", json!("both"));
+    rig.disable("VoiceRejoin");
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch5_reactions_commands_and_cosmetic_db_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    // Seed USRBG cache in DataStore so offline lookup succeeds without network
+    crate::api::datastore::set(
+        None,
+        "usrbg-database".to_owned(),
+        json!({ "endpoint": "https://cdn.example", "bucket": "usrbg", "prefix": "b/", "users": { "100": "etag1" } }),
+    )
+    .unwrap();
+    crate::api::state::ingest("READY", r#"{"user":{"id":"100","username":"me"},"users":[{"id":"200","username":"alice"}]}"#);
+
+    rig.builtin("BetterCommands");
+    rig.builtin("WhoReacted");
+    rig.builtin("ReactionTimestamps");
+    rig.builtin("USRBG");
+    rig.builtin("UserPFP");
+    rig.pump();
+
+    // Commands registered
+    let cmds = crate::api::commands::list();
+    let names: Vec<&str> = cmds
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    for expected in ["refresh", "whoreacted", "reactiontimes", "usrbg", "userpfp"] {
+        assert!(names.contains(&expected), "missing command /{expected} in {names:?}");
+    }
+
+    // Track reaction add/remove across WhoReacted + ReactionTimestamps
+    rig.after("MESSAGE_REACTION_ADD", &json!({
+        "channel_id": "c1", "message_id": "m1", "user_id": "200", "emoji": { "name": "🔥", "id": null }
+    }).to_string());
+    for cmd_text in ["/refresh", "/whoreacted m1", "/reactiontimes m1", "/usrbg 100", "/userpfp 100 https://example.com/a.gif", "/userpfp 100", "/userpfp 100 clear"] {
+        let payload = json!({ "channelId": "c1", "content": cmd_text, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd_text} should cancel send");
+    }
+
+    // Profile sections registered for USRBG & UserPFP
+    let sections = crate::api::extensions::list(Some("profile_section"), None);
+    let sec_ids: Vec<&str> = sections.as_array().unwrap().iter().filter_map(|e| e["id"].as_str()).collect();
+    assert!(sec_ids.contains(&"usrbg-banner"));
+    assert!(sec_ids.contains(&"userpfp-avatar"));
+
+    for p in ["BetterCommands", "WhoReacted", "ReactionTimestamps", "USRBG", "UserPFP"] {
+        plugins::unregister(p);
+    }
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch5_context_menu_and_inspection_utility_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "guilds": [{
+            "id": "g1",
+            "name": "Test Lab",
+            "owner_id": "100",
+            "member_count": 42,
+            "channels": [{ "id": "c1", "guild_id": "g1", "name": "general", "type": 0 }],
+            "roles": [{ "id": "r1", "name": "Admin", "position": 5, "permissions": "8" }],
+            "emojis": [{ "id": "e1", "name": "blobcat", "animated": false }],
+            "stickers": [{ "id": "s1", "name": "wave", "format_type": 1 }]
+        }]
+    }).to_string());
+    crate::api::state::ingest("MESSAGE_CREATE", &json!({
+        "id": "m99",
+        "channel_id": "c1",
+        "content": "files",
+        "attachments": [
+            { "id": "a1", "url": "https://cdn.discordapp.com/pic.png", "proxy_url": "https://media.discordapp.net/pic.png", "content_type": "image/png" },
+            { "id": "a2", "url": "https://cdn.discordapp.com/doc.pdf", "proxy_url": "https://media.discordapp.net/doc.pdf", "content_type": "application/pdf" }
+        ]
+    }).to_string());
+
+    for p in [
+        "GuildPickerDumper",
+        "DownloadAllAttachments",
+        "JumpTo",
+        "CopyEmojiMarkdown",
+        "CopyUserURLs",
+        "ServerInfo",
+        "PermissionsViewer",
+    ] {
+        rig.builtin(p);
+    }
+
+    // Verify all expected UI extension points registered
+    let menus = crate::api::extensions::list(Some("context_menu"), None);
+    let menu_ids: Vec<&str> = menus.as_array().unwrap().iter().filter_map(|e| e["id"].as_str()).collect();
+    for expected in [
+        "emoji.download",
+        "sticker.download",
+        "vc-jump-to-first",
+        "vc-copy-emoji-markdown",
+        "vc-copy-user-url",
+        "vc-server-info",
+        "vc-view-guild-perms",
+    ] {
+        assert!(menu_ids.contains(&expected), "missing context menu {expected} in {menu_ids:?}");
+    }
+    let popovers = crate::api::extensions::list(Some("message_popover"), None);
+    assert!(popovers.as_array().unwrap().iter().any(|e| e["id"] == "download-all-attachments"));
+
+    // Exercise every command cleanly
+    for cmd_text in [
+        "/dumpguild g1 all",
+        "/downloadattachments m99",
+        "/jumpto first",
+        "/jumpto last",
+        "/copyemoji blobcat",
+        "/copyuserurl 100",
+        "/serverinfo g1",
+        "/perms g1 Admin",
+        "/perms 8",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd_text, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd_text} should handle & cancel");
+    }
+
+    for p in [
+        "GuildPickerDumper",
+        "DownloadAllAttachments",
+        "JumpTo",
+        "CopyEmojiMarkdown",
+        "CopyUserURLs",
+        "ServerInfo",
+        "PermissionsViewer",
+    ] {
+        plugins::unregister(p);
+    }
     crate::api::state::reset();
 }

@@ -5288,3 +5288,82 @@ fn batch12_questify_randomvoice_equitweaks_irc_affinity_and_declutter_plugins() 
     settings_model::set("plugins.EquiTweaks.noBulletPoints", false);
     crate::api::state::reset();
 }
+
+#[test]
+fn batch13_dev_banner_quickswitcher_home_typing_and_client_tweaks() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "private_channels": [
+            { "id": "dm1", "type": 1, "recipients": [{ "id": "200", "username": "alice" }] }
+        ],
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [
+                { "id": "c1", "guild_id": "g1", "name": "general", "type": 0 }
+            ]
+        }]
+    }).to_string());
+
+    for p in [
+        "AltKrispSwitch",
+        "AlwaysExpandProfiles",
+        "BetterGifPicker",
+        "BetterUploadButton",
+        "BlockKrisp",
+        "BypassPinPrompt",
+        "CleanerChannelGroups",
+        "ColorSighted",
+        "DirectFileDownload",
+        "DiscordDevBanner",
+        "DontRoundMyTimestamps",
+        "F8Break",
+        "FixCodeblockGap",
+        "FixSpotifyEmbeds",
+        "FrequentQuickSwitcher",
+        "FullVCPFP",
+        "GifPaste",
+        "HomeTyping",
+        "MutedServersActivityBadge",
+        "NeverPausePreviews",
+        "NoDevtoolsWarning",
+        "NoF1",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    // DiscordDevBanner UiNode + headerBar slot
+    let dev_ui = rig.render_ui("DiscordDevBanner", "format").expect("DiscordDevBanner.format");
+    assert_valid_ui_node(&dev_ui, "DiscordDevBanner.format");
+    rig.ui_action("DiscordDevBanner", "format", "set-format", Some("Phoenix {equicordVersion}"));
+    assert!(
+        crate::api::extensions::list(Some("header_bar"), None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["owner"] == "DiscordDevBanner"),
+        "DiscordDevBanner should register header_bar extension"
+    );
+
+    // HomeTyping registers server_list extension and handles DM TYPING_START cleanly
+    assert!(
+        crate::api::extensions::list(Some("server_list"), None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["owner"] == "HomeTyping"),
+        "HomeTyping should register server_list extension"
+    );
+    rig.after("TYPING_START", r#"{"channel_id":"dm1","user_id":"200"}"#);
+
+    // FrequentQuickSwitcher records messages and handles /topchannels
+    assert_eq!(rig.send("hello"), "hello");
+    let top_cmd = json!({ "channelId": "c1", "content": "/topchannels", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &top_cmd), Some(Verdict::Drop)));
+
+    crate::api::state::reset();
+}

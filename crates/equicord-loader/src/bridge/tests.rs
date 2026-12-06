@@ -85,6 +85,61 @@ impl Rig {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
+
+    fn render_ui(&mut self, plugin: &str, key: &str) -> Option<Value> {
+        let (reply, rx) = sync_channel(1);
+        self.engine.handle(Task::RenderUi {
+            plugin: plugin.to_owned(),
+            key: key.to_owned(),
+            reply,
+        });
+        rx.recv()
+            .ok()
+            .flatten()
+            .map(|json| serde_json::from_str(&json).expect("valid UiNode JSON"))
+    }
+
+    fn ui_action(&mut self, plugin: &str, key: &str, action: &str, value: Option<&str>) {
+        let (reply, rx) = sync_channel(1);
+        self.engine.handle(Task::UiAction {
+            plugin: plugin.to_owned(),
+            key: key.to_owned(),
+            action: action.to_owned(),
+            value: value.map(str::to_owned),
+            reply,
+        });
+        let _ = rx.recv();
+    }
+}
+
+fn assert_valid_ui_node(node: &Value, ctx: &str) {
+    let kind = node["type"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{ctx}: UiNode missing string `type`: {node}"));
+    match kind {
+        "stack" | "row" | "card" => {
+            let children = node["children"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{ctx}: `{kind}` missing `children` array"));
+            for (i, child) in children.iter().enumerate() {
+                assert_valid_ui_node(child, &format!("{ctx}.{kind}[{i}]"));
+            }
+        }
+        "divider" | "heading" | "text" | "notice" => {}
+        "input" | "select" | "switch" | "button" => {
+            assert!(
+                node["action"].as_str().is_some_and(|a| !a.is_empty()),
+                "{ctx}: `{kind}` missing non-empty `action`: {node}"
+            );
+            if kind == "select" {
+                assert!(
+                    node["options"].as_array().is_some(),
+                    "{ctx}: `select` missing `options` array: {node}"
+                );
+            }
+        }
+        other => panic!("{ctx}: unknown UiNode type `{other}`"),
+    }
 }
 
 impl Drop for Rig {
@@ -538,14 +593,54 @@ fn bundled_plugins_load_and_start() {
         let source = parse(code, false).unwrap();
         let (name, key) = (source.name.clone(), format!("plugins.{}.enabled", source.name));
         rig.engine.load(source);
-        assert!(
-            plugins::all().iter().any(|plugin| plugin.name == name),
-            "{label} did not load"
-        );
+        let plugin = plugins::all()
+            .into_iter()
+            .find(|plugin| plugin.name == name)
+            .unwrap_or_else(|| panic!("{label} did not load"));
         settings_model::set(&key, true);
+        rig.engine.handle(Task::Setting(key.clone()));
+        rig.pump();
+
+        // Exercise standard Discord events while enabled to catch any unhandled exceptions.
+        rig.after("READY", r#"{"user":{"id":"100","username":"tester"}}"#);
+        let _ = rig.before(
+            "equicord:send",
+            r#"{"channelId":"1","content":"hello world","nonce":"1","flags":0}"#,
+        );
+        let _ = rig.before(
+            "equicord:edit",
+            r#"{"channelId":"1","messageId":"2","content":"edited world"}"#,
+        );
+        let _ = rig.before(
+            "MESSAGE_CREATE",
+            r#"{"id":"3","channel_id":"1","guild_id":"10","author":{"id":"200","username":"other"},"content":"hi","mentions":[]}"#,
+        );
+        let _ = rig.before("TYPING_START", r#"{"channel_id":"1","guild_id":"10","user_id":"200"}"#);
+        let _ = rig.before("VOICE_STATE_UPDATE", r#"{"guild_id":"10","channel_id":"20","user_id":"200"}"#);
+        rig.pump();
+
+        // Validate every OptionType.COMPONENT renders a well-formed UiNode tree.
+        for setting in plugin.settings {
+            if matches!(setting.default, crate::api::settings_model::Literal::Component) {
+                let short_key = setting.key.rsplit('.').next().unwrap_or(setting.key);
+                let tree = rig
+                    .render_ui(&name, short_key)
+                    .unwrap_or_else(|| panic!("{name}.{short_key} component returned null"));
+                assert_valid_ui_node(&tree, &format!("{name}.{short_key}"));
+            }
+        }
+
+        // Disable cleanly.
+        settings_model::set(&key, false);
         rig.engine.handle(Task::Setting(key));
+        rig.pump();
         plugins::unregister(&name);
     }
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert!(
+        !log.contains("failed to load") && !log.contains("took too long") && !log.contains("stopped until"),
+        "unexpected plugin errors in equicord.log:\n{log}"
+    );
 }
 
 #[test]
@@ -1266,4 +1361,625 @@ fn relationship_notifier_toasts_removals_offline_and_live() {
         json!({ "guilds": { "12": "New Server" }, "groups": {}, "friends": {}, "requests": {} })
     );
     plugins::unregister("RelationshipNotifier");
+}
+
+#[test]
+fn reply_ping_control_follows_always_whitelist_and_blacklist() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.ReplyPingControl.alwaysPingOnReply", false);
+    settings_model::put("plugins.ReplyPingControl.replyPingWhitelist", json!("200"));
+    settings_model::put("plugins.ReplyPingControl.replyPingBlacklist", json!("300"));
+    rig.builtin("ReplyPingControl");
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"100","username":"me","discriminator":"0"}}"#,
+    );
+
+    let replaced = |rig: &mut Rig, payload: &Value| -> Option<Value> {
+        match rig.before("MESSAGE_CREATE", &payload.to_string()) {
+            Some(Verdict::Replace(json)) => Some(serde_json::from_str(&json).unwrap()),
+            _ => None,
+        }
+    };
+
+    // Default (off): strips mention on reply to self from non-whitelisted user.
+    let parsed = replaced(
+        &mut rig,
+        &json!({
+            "id": "m1",
+            "author": { "id": "400" },
+            "mentions": [{ "id": "100", "username": "me" }, { "id": "999", "username": "other" }],
+            "referenced_message": { "author": { "id": "100" } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(parsed["mentions"], json!([{ "id": "999", "username": "other" }]));
+
+    // Whitelisted user: adds self to mentions even when reply didn't ping.
+    let parsed = replaced(
+        &mut rig,
+        &json!({
+            "id": "m2",
+            "author": { "id": "200" },
+            "mentions": [],
+            "referenced_message": { "author": { "id": "100" } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(parsed["mentions"][0]["id"], "100");
+
+    // alwaysPingOnReply: pings for non-whitelisted user, but blacklist still overrides.
+    settings_model::set("plugins.ReplyPingControl.alwaysPingOnReply", true);
+    let parsed = replaced(
+        &mut rig,
+        &json!({
+            "id": "m3",
+            "author": { "id": "400" },
+            "mentions": [],
+            "referenced_message": { "author": { "id": "100" } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(parsed["mentions"][0]["id"], "100");
+
+    let parsed = replaced(
+        &mut rig,
+        &json!({
+            "id": "m4",
+            "author": { "id": "300" },
+            "mentions": [{ "id": "100", "username": "me" }],
+            "referenced_message": { "author": { "id": "100" } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(parsed["mentions"], json!([]));
+
+    // Reply to someone else is untouched.
+    assert!(replaced(
+        &mut rig,
+        &json!({
+            "id": "m5",
+            "author": { "id": "400" },
+            "mentions": [],
+            "referenced_message": { "author": { "id": "999" } }
+        })
+    )
+    .is_none());
+
+    // Fallback when referenced_message is absent: matches cached own message id.
+    rig.after("MESSAGE_CREATE", r#"{"id":"own-1","author":{"id":"100"}}"#);
+    let parsed = replaced(
+        &mut rig,
+        &json!({
+            "id": "m6",
+            "author": { "id": "400" },
+            "mentions": [],
+            "message_reference": { "message_id": "own-1" }
+        }),
+    )
+    .unwrap();
+    assert_eq!(parsed["mentions"][0]["id"], "100");
+
+    settings_model::set("plugins.ReplyPingControl.alwaysPingOnReply", false);
+    settings_model::put("plugins.ReplyPingControl.replyPingWhitelist", json!(""));
+    settings_model::put("plugins.ReplyPingControl.replyPingBlacklist", json!(""));
+    plugins::unregister("ReplyPingControl");
+}
+
+#[test]
+fn text_replace_applies_string_regex_scopes_and_exempt_channels() {
+    let mut rig = Rig::new();
+    let string_rules = json!([
+        { "id": "r1", "find": " brb ", "replace": " be right back ", "onlyIfIncludes": "", "onlyIfNotIncludes": "", "scope": "myMessages" },
+        { "id": "r2", "find": "secret", "replace": "redacted", "onlyIfIncludes": "allow", "onlyIfNotIncludes": "skip", "scope": "myMessages" },
+        { "id": "r3", "find": "hi", "replace": "hello", "onlyIfIncludes": "", "onlyIfNotIncludes": "", "scope": "othersMessages" },
+        { "id": "r4", "find": "nl", "replace": "a\\nb", "onlyIfIncludes": "", "onlyIfNotIncludes": "", "scope": "allMessages" }
+    ]);
+    let regex_rules = json!([
+        { "id": "rx1", "find": r"/\b(\d+)k\b/gi", "replace": "$1,000", "onlyIfIncludes": "", "onlyIfNotIncludes": "", "scope": "myMessages" }
+    ]);
+    settings_model::put("plugins.TextReplace.stringRules", string_rules);
+    settings_model::put("plugins.TextReplace.regexRules", regex_rules);
+    rig.builtin("TextReplace");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+
+    // Outgoing myMessages + space-padded matching + regex + \n unescaping.
+    assert_eq!(rig.send("brb 5k"), "be right back 5,000");
+    assert_eq!(rig.send("allow secret"), "allow redacted");
+    assert_eq!(rig.send("allow skip secret"), "allow skip secret");
+    assert_eq!(rig.send("hi"), "hi"); // othersMessages rule must not touch outgoing
+    assert_eq!(rig.send("nl"), "a\nb");
+
+    // Exempt channel leaves outgoing message untouched.
+    let exempt = json!({ "channelId": "1102784112584040479", "content": "brb 5k", "nonce": "1", "flags": 0 }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("equicord:send", &exempt) else {
+        panic!("send was not answered");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["content"], "brb 5k");
+
+    // Incoming othersMessages + allMessages apply to other users, not self.
+    let other_msg = json!({ "author": { "id": "200" }, "content": "hi nl" }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &other_msg) else {
+        panic!("incoming replace expected");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["content"], "hello a\nb");
+
+    let own_msg = json!({ "author": { "id": "100" }, "content": "hi nl" }).to_string();
+    assert!(matches!(rig.before("MESSAGE_CREATE", &own_msg), None | Some(Verdict::Pass)));
+
+    // OptionType.COMPONENT renders UI tree and handles interactive actions (Rule Tester + Add Rule + Edit).
+    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+    rig.engine.handle(Task::UiAction {
+        plugin: "TextReplace".to_owned(),
+        key: "replace".to_owned(),
+        action: "test".to_owned(),
+        value: Some("brb 5k".to_owned()),
+        reply,
+    });
+    rx.recv().unwrap();
+
+    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+    rig.engine.handle(Task::RenderUi {
+        plugin: "TextReplace".to_owned(),
+        key: "replace".to_owned(),
+        reply,
+    });
+    let tree_json = rx.recv().unwrap().expect("rendered UI tree");
+    assert!(tree_json.contains("be right back 5,000"), "{tree_json}");
+    assert!(tree_json.contains("Simple Replacements"));
+    assert!(tree_json.contains("Regex Replacements"));
+    assert!(tree_json.contains("Export JSON"));
+
+    settings_model::put("plugins.TextReplace.stringRules", json!([]));
+    settings_model::put("plugins.TextReplace.regexRules", json!([]));
+    plugins::unregister("TextReplace");
+}
+
+#[test]
+fn block_keywords_drops_matching_messages_and_renders_regex_helper() {
+    let mut rig = Rig::new();
+    settings_model::put("plugins.BlockKeywords.blockedWords", json!("spoiler, leak"));
+    settings_model::set("plugins.BlockKeywords.useRegex", false);
+    settings_model::set("plugins.BlockKeywords.caseSensitive", false);
+    rig.builtin("BlockKeywords");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+
+    let msg = |author: &str, content: &str| {
+        json!({ "author": { "id": author }, "content": content, "embeds": [] }).to_string()
+    };
+    assert!(matches!(rig.before("MESSAGE_CREATE", &msg("200", "huge SPOILER here")), Some(Verdict::Drop)));
+    assert!(matches!(rig.before("MESSAGE_CREATE", &msg("200", "spoilers are fine")), Some(Verdict::Pass)));
+    assert!(matches!(rig.before("MESSAGE_CREATE", &msg("100", "spoiler")), Some(Verdict::Pass)));
+    let embed_msg = json!({ "author": { "id": "200" }, "content": "ok", "embeds": [{ "title": "fresh leak" }] }).to_string();
+    assert!(matches!(rig.before("MESSAGE_CREATE", &embed_msg), Some(Verdict::Drop)));
+
+    // Interactive RegexHelper UI component
+    rig.ui_action("BlockKeywords", "regexHelper", "test", Some("a spoiler"));
+    let tree = rig.render_ui("BlockKeywords", "regexHelper").expect("regexHelper UI");
+    assert_valid_ui_node(&tree, "BlockKeywords.regexHelper");
+    assert!(tree.to_string().contains("Matched"), "{tree}");
+
+    settings_model::put("plugins.BlockKeywords.blockedWords", json!(""));
+    plugins::unregister("BlockKeywords");
+}
+
+#[test]
+fn no_blocked_messages_filters_blocked_ignored_replies_and_overrides() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.NoBlockedMessages.alsoHideIgnoredUsers", true);
+    settings_model::set("plugins.NoBlockedMessages.hideBlockedUserReplies", true);
+    settings_model::set("plugins.NoBlockedMessages.allowAutoModMessages", true);
+    settings_model::set("plugins.NoBlockedMessages.defaultHideUsers", true);
+    settings_model::put("plugins.NoBlockedMessages.overrideUsers", json!("300"));
+    rig.builtin("NoBlockedMessages");
+    rig.after(
+        "READY",
+        &json!({
+            "relationships": [
+                { "id": "200", "type": 2 },
+                { "id": "201", "type": 0, "user_ignored": true },
+                { "id": "300", "type": 2 }
+            ]
+        })
+        .to_string(),
+    );
+
+    assert!(matches!(
+        rig.before("MESSAGE_CREATE", r#"{"id":"m1","author":{"id":"200"},"content":"blocked"}"#),
+        Some(Verdict::Drop)
+    ));
+    assert!(matches!(
+        rig.before("MESSAGE_CREATE", r#"{"id":"m2","author":{"id":"201"},"content":"ignored"}"#),
+        Some(Verdict::Drop)
+    ));
+    // Override user is kept (collapsed instead of hidden)
+    assert!(matches!(
+        rig.before("MESSAGE_CREATE", r#"{"id":"m3","author":{"id":"300"},"content":"overridden"}"#),
+        Some(Verdict::Pass)
+    ));
+    // AutoMod message (type 24) bypasses filtering
+    assert!(matches!(
+        rig.before("MESSAGE_CREATE", r#"{"id":"m4","type":24,"author":{"id":"200"},"content":"automod"}"#),
+        Some(Verdict::Pass)
+    ));
+    // Reply to blocked user is dropped when hideBlockedUserReplies is true
+    assert!(matches!(
+        rig.before(
+            "MESSAGE_CREATE",
+            r#"{"id":"m5","author":{"id":"400"},"content":"reply","referenced_message":{"author":{"id":"200"}}}"#
+        ),
+        Some(Verdict::Drop)
+    ));
+
+    settings_model::put("plugins.NoBlockedMessages.overrideUsers", json!(""));
+    settings_model::set("plugins.NoBlockedMessages.hideBlockedUserReplies", false);
+    plugins::unregister("NoBlockedMessages");
+}
+
+#[test]
+fn split_large_messages_splits_on_boundaries_and_respects_slowmode() {
+    let mut rig = Rig::new();
+    settings_model::put("plugins.SplitLargeMessages.splitMode", json!("newlines"));
+    settings_model::set("plugins.SplitLargeMessages.splitInSlowmode", false);
+    rig.builtin("SplitLargeMessages");
+    rig.after(
+        "READY",
+        &json!({
+            "user": { "id": "100", "premium_type": 0 },
+            "guilds": [{ "channels": [{ "id": "slow", "rate_limit_per_user": 10 }] }]
+        })
+        .to_string(),
+    );
+
+    // Short message passes unchanged
+    assert_eq!(rig.send("hello"), "hello");
+
+    // Oversized message splits on newline boundary
+    let long_msg = format!("{}\n{}", "a".repeat(1500), "b".repeat(800));
+    let first_chunk = rig.send(&long_msg);
+    assert_eq!(first_chunk.len(), 1501);
+    assert!(first_chunk.ends_with('\n'));
+
+    // Slowmode channel cancels when splitInSlowmode is false
+    let slow_payload = json!({ "channelId": "slow", "content": "x".repeat(2500), "nonce": "9", "flags": 0 }).to_string();
+    assert!(matches!(rig.before("equicord:send", &slow_payload), Some(Verdict::Drop)));
+
+    plugins::unregister("SplitLargeMessages");
+}
+
+#[test]
+fn new_guild_settings_ignores_existing_guilds_and_handles_new_join() {
+    let mut rig = Rig::new();
+    rig.builtin("NewGuildSettings");
+    rig.after("READY", r#"{"user":{"id":"100"},"guilds":[{"id":"existing"}]}"#);
+    // Existing guild from READY does not crash or error; new guild triggers REST patch cleanly
+    rig.after("GUILD_CREATE", r#"{"id":"existing"}"#);
+    rig.after("GUILD_CREATE", r#"{"id":"brand-new"}"#);
+    rig.after(
+        "GUILD_JOIN_REQUEST_UPDATE",
+        r#"{"guild_id":"approved-guild","status":"APPROVED","request":{"user_id":"100"}}"#,
+    );
+    rig.pump();
+    plugins::unregister("NewGuildSettings");
+}
+
+#[test]
+fn ping_notifications_bypass_status_and_toast_notifications_route_toasts() {
+    static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut rig = Rig::new();
+    TOASTS.lock().unwrap().clear();
+    plugins::natives::register("showToast", |args| {
+        TOASTS
+            .lock()
+            .unwrap()
+            .push(args[0].as_str().ok_or("expected string")?.to_owned());
+        Ok(Value::Null)
+    });
+
+    // PingNotifications
+    rig.builtin("PingNotifications");
+    rig.after(
+        "READY",
+        &json!({
+            "user": { "id": "100" },
+            "sessions": [{ "status": "online" }],
+            "private_channels": [{ "id": "dm1", "type": 1, "recipients": [{ "id": "200" }] }],
+            "guilds": [{ "id": "g1", "channels": [{ "id": "c1", "name": "general", "type": 0 }] }]
+        })
+        .to_string(),
+    );
+    rig.after(
+        "MESSAGE_CREATE",
+        &json!({
+            "id": "m1",
+            "channel_id": "c1",
+            "guild_id": "g1",
+            "author": { "id": "200", "username": "alice" },
+            "content": "hey <@100>",
+            "mentions": [{ "id": "100", "username": "me" }]
+        })
+        .to_string(),
+    );
+    assert_eq!(TOASTS.lock().unwrap().as_slice(), ["alice in general: hey @me"]);
+    plugins::unregister("PingNotifications");
+
+    // BypassStatus (DND bypass for whitelisted user DM)
+    TOASTS.lock().unwrap().clear();
+    settings_model::put("plugins.BypassStatus.users", json!("200"));
+    settings_model::put("plugins.BypassStatus.statusToUse", json!("dnd"));
+    rig.builtin("BypassStatus");
+    rig.after(
+        "READY",
+        &json!({
+            "user": { "id": "100" },
+            "sessions": [{ "status": "dnd" }],
+            "private_channels": [{ "id": "dm1", "type": 1 }]
+        })
+        .to_string(),
+    );
+    rig.after(
+        "MESSAGE_CREATE",
+        &json!({
+            "id": "m2",
+            "channel_id": "dm1",
+            "author": { "id": "200", "global_name": "Alice" },
+            "content": "urgent",
+            "flags": 0
+        })
+        .to_string(),
+    );
+    // Silent ping (flag 4096) must be respected
+    rig.after(
+        "MESSAGE_CREATE",
+        &json!({
+            "id": "m3",
+            "channel_id": "dm1",
+            "author": { "id": "200", "global_name": "Alice" },
+            "content": "quiet",
+            "flags": 4096
+        })
+        .to_string(),
+    );
+    assert_eq!(TOASTS.lock().unwrap().as_slice(), ["Alice: urgent"]);
+    settings_model::put("plugins.BypassStatus.users", json!(""));
+    plugins::unregister("BypassStatus");
+
+    // ToastNotifications (DM + example button)
+    TOASTS.lock().unwrap().clear();
+    rig.builtin("ToastNotifications");
+    rig.after("READY", r#"{"user":{"id":"100"},"private_channels":[{"id":"dm2","type":1}]}"#);
+    rig.after(
+        "MESSAGE_CREATE",
+        r#"{"id":"m4","channel_id":"dm2","author":{"id":"300","username":"bob"},"content":"hello"}"#,
+    );
+    rig.ui_action("ToastNotifications", "exampleButton", "example", None);
+    assert_eq!(
+        TOASTS.lock().unwrap().as_slice(),
+        [
+            "bob: hello",
+            "Example Notification: This is an example toast notification!"
+        ]
+    );
+    plugins::unregister("ToastNotifications");
+}
+
+#[test]
+fn gateway_rewriters_ilovespam_disable_cameras_show_song_name_and_no_nitro_upsell() {
+    let mut rig = Rig::new();
+    rig.builtin("ILoveSpam");
+    rig.builtin("DisableCameras");
+    rig.builtin("ShowSongName");
+    rig.builtin("NoNitroUpsell");
+
+    // ILoveSpam clears 1 << 20 (1048576)
+    let spam = json!({ "author": { "id": "2", "flags": 1048577, "public_flags": 1048576 }, "content": "hi" }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &spam) else {
+        panic!("expected ILoveSpam rewrite");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["author"]["flags"], 1);
+    assert_eq!(parsed["author"]["public_flags"], 0);
+
+    // DisableCameras forces self_video = false for others
+    let vs = json!({ "user_id": "2", "self_video": true }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("VOICE_STATE_UPDATE", &vs) else {
+        panic!("expected DisableCameras rewrite");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["self_video"], false);
+
+    // ShowSongName puts Spotify track title (details) into state
+    let pres = json!({
+        "activities": [{ "type": 2, "name": "Spotify", "details": "Bohemian Rhapsody", "state": "Queen" }]
+    })
+    .to_string();
+    let Some(Verdict::Replace(out)) = rig.before("PRESENCE_UPDATE", &pres) else {
+        panic!("expected ShowSongName rewrite");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["activities"][0]["state"],
+        "Bohemian Rhapsody"
+    );
+
+    // NoNitroUpsell sets user.premium_type = 2 in READY
+    let ready = json!({ "user": { "id": "100", "premium_type": 0 } }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("READY", &ready) else {
+        panic!("expected NoNitroUpsell rewrite");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["user"]["premium_type"], 2);
+
+    for name in ["ILoveSpam", "DisableCameras", "ShowSongName", "NoNitroUpsell"] {
+        plugins::unregister(name);
+    }
+}
+
+#[test]
+fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
+    let mut rig = Rig::new();
+    rig.builtin("KeywordNotify");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+
+    // Add entry via OptionType.COMPONENT UI actions
+    rig.ui_action("KeywordNotify", "keywords", "add", None);
+    rig.ui_action("KeywordNotify", "keywords", "regex:0", Some("phoenix"));
+    rig.ui_action("KeywordNotify", "keywords", "ignoreCase:0", Some("true"));
+
+    let msg = json!({
+        "id": "k1",
+        "channel_id": "c1",
+        "author": { "id": "200", "username": "dev", "bot": false },
+        "content": "Discord PHOENIX is fast",
+        "mentions": []
+    })
+    .to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &msg) else {
+        panic!("expected KeywordNotify mention injection");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["mentions"][0]["id"], "100");
+
+    let tree = rig.render_ui("KeywordNotify", "keywords").expect("keywords UI");
+    assert_valid_ui_node(&tree, "KeywordNotify.keywords");
+    assert!(tree.to_string().contains("Recent Matches (1)"), "{tree}");
+
+    rig.ui_action("KeywordNotify", "keywords", "clearLog", None);
+    let cleared = rig.render_ui("KeywordNotify", "keywords").expect("cleared UI");
+    assert!(!cleared.to_string().contains("Recent Matches"), "{cleared}");
+
+    plugins::unregister("KeywordNotify");
+}
+
+#[test]
+fn message_logger_keeps_deletes_records_inline_edits_and_normalizes_nonces() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.MessageLogger.logDeletes", true);
+    settings_model::set("plugins.MessageLogger.logEdits", true);
+    settings_model::set("plugins.MessageLogger.inlineEdits", true);
+    settings_model::set("plugins.MessageLogger.ignoreBots", true);
+    rig.builtin("MessageLogger");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+
+    // Cache normal message and bot message
+    let m1 = json!({
+        "id": "m1",
+        "channel_id": "c1",
+        "author": { "id": "200", "bot": false },
+        "content": "original text",
+        "nonce": "n1",
+        "attachments": [{ "id": "att1", "filename": "pic.png" }]
+    })
+    .to_string();
+    let _ = rig.before("MESSAGE_CREATE", &m1);
+
+    // Duplicate nonce from another user gets stripped to prevent replacement bypass
+    let dup = json!({
+        "id": "m2",
+        "channel_id": "c1",
+        "author": { "id": "200", "bot": false },
+        "content": "",
+        "nonce": "n1"
+    })
+    .to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &dup) else {
+        panic!("expected nonce normalization");
+    };
+    assert!(serde_json::from_str::<Value>(&out).unwrap().get("nonce").is_none());
+
+    // Edit preserves previous text inline and retains deleted attachment
+    let edit = json!({ "id": "m1", "channel_id": "c1", "content": "new text", "attachments": [] }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_UPDATE", &edit) else {
+        panic!("expected inline edit history");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert!(parsed["content"].as_str().unwrap().contains("original text"));
+    assert!(parsed["content"].as_str().unwrap().contains("new text"));
+    assert_eq!(parsed["attachments"][0]["id"], "att1");
+
+    // Delete of m1 is dropped so message stays visible
+    assert!(matches!(
+        rig.before("MESSAGE_DELETE", r#"{"id":"m1","channel_id":"c1"}"#),
+        Some(Verdict::Drop)
+    ));
+
+    // Bot message delete is NOT logged (ignored)
+    let bot_msg = json!({ "id": "mb", "channel_id": "c1", "author": { "id": "999", "bot": true }, "content": "beep" }).to_string();
+    let _ = rig.before("MESSAGE_CREATE", &bot_msg);
+    assert!(matches!(
+        rig.before("MESSAGE_DELETE", r#"{"id":"mb","channel_id":"c1"}"#),
+        Some(Verdict::Pass)
+    ));
+
+    // Bulk delete strips m1 and lets a cached bot message delete through
+    let bot_msg2 = json!({ "id": "mb2", "channel_id": "c1", "author": { "id": "999", "bot": true }, "content": "boop" }).to_string();
+    let _ = rig.before("MESSAGE_CREATE", &bot_msg2);
+    let bulk = json!({ "ids": ["m1", "mb2"], "channel_id": "c1" }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_DELETE_BULK", &bulk) else {
+        panic!("expected selective bulk delete");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["ids"], json!(["mb2"]));
+
+    plugins::unregister("MessageLogger");
+}
+
+#[test]
+fn sticker_blocker_at_someone_sed_enhanced_and_message_burst() {
+    let mut rig = Rig::new();
+
+    // StickerBlocker
+    settings_model::put("plugins.StickerBlocker.blockedStickers", json!("777"));
+    settings_model::set("plugins.StickerBlocker.showMessage", true);
+    rig.builtin("StickerBlocker");
+    let st = json!({
+        "content": "",
+        "sticker_items": [{ "id": "777", "name": "Annoying" }, { "id": "888", "name": "Ok" }]
+    })
+    .to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &st) else {
+        panic!("expected StickerBlocker rewrite");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["sticker_items"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["sticker_items"][0]["id"], "888");
+    assert!(parsed["content"].as_str().unwrap().contains("Blocked Sticker. ID: 777"));
+    settings_model::put("plugins.StickerBlocker.blockedStickers", json!(""));
+    settings_model::set("plugins.StickerBlocker.showMessage", false);
+    plugins::unregister("StickerBlocker");
+
+    // AtSomeone
+    rig.builtin("AtSomeone");
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"100"},"private_channels":[{"id":"1","type":1,"recipients":[{"id":"555"}]}]}"#,
+    );
+    assert_eq!(rig.send("hello @someone!"), "hello <@555>!");
+    plugins::unregister("AtSomeone");
+
+    // SedEnhanced
+    rig.builtin("SedEnhanced");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+    rig.after(
+        "MESSAGE_CREATE",
+        r#"{"id":"own1","channel_id":"1","author":{"id":"100"},"content":"hello wrld","attachments":[]}"#,
+    );
+    let sed_msg = json!({ "channelId": "1", "content": "s/wrld/world/", "nonce": "1", "flags": 0 }).to_string();
+    assert!(matches!(rig.before("equicord:send", &sed_msg), Some(Verdict::Drop)));
+    assert_eq!(rig.send("normal text"), "normal text");
+    plugins::unregister("SedEnhanced");
+
+    // MessageBurst
+    settings_model::put("plugins.MessageBurst.timePeriod", json!(10));
+    rig.builtin("MessageBurst");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+    rig.after(
+        "MESSAGE_CREATE",
+        r#"{"id":"own2","channel_id":"1","author":{"id":"100"},"content":"part one","attachments":[]}"#,
+    );
+    let burst_msg = json!({ "channelId": "1", "content": "part two", "nonce": "2", "flags": 0 }).to_string();
+    assert!(matches!(rig.before("equicord:send", &burst_msg), Some(Verdict::Drop)));
+    // Message from someone else breaks burst
+    rig.after(
+        "MESSAGE_CREATE",
+        r#"{"id":"other1","channel_id":"1","author":{"id":"200"},"content":"hi","attachments":[]}"#,
+    );
+    assert_eq!(rig.send("fresh message"), "fresh message");
+    plugins::unregister("MessageBurst");
 }

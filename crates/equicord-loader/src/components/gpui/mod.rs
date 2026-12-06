@@ -1704,6 +1704,32 @@ impl Gpui {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn button_for_with(
+        &self,
+        parent: Div,
+        arg: &'static str,
+        label: &'static str,
+        variant: u8,
+        size: u8,
+        disabled: bool,
+        click: fn(&'static str),
+    ) -> Div {
+        let action = [click as usize, arg.as_ptr() as usize, arg.len()];
+        self.any_button_with(
+            parent,
+            arg,
+            label,
+            variant,
+            size,
+            false,
+            None,
+            disabled,
+            action,
+            &BUTTON_FOR_CALLBACK,
+        )
+    }
+
     fn any_button(
         &self,
         parent: Div,

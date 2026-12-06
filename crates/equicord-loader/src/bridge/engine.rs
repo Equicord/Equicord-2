@@ -69,7 +69,37 @@ fn literal(value: &Value) -> Option<Literal> {
 fn settings(name: &str, defined: &Value) -> &'static [Setting] {
     let mut out = Vec::new();
     for def in defined.as_array().into_iter().flatten() {
-        let (Some(key), Some(default)) = (def["key"].as_str(), literal(&def["default"])) else {
+        let Some(key) = def["key"].as_str() else {
+            continue;
+        };
+        if def["component"] == true {
+            out.push(Setting {
+                key: leak(&format!("plugins.{name}.{key}")),
+                label: leak(def["label"].as_str().unwrap_or(key)),
+                description: leak(def["description"].as_str().unwrap_or("")),
+                default: Literal::Component,
+                choices: Choices::Free,
+                restart_needed: def["restartNeeded"] == true,
+                hidden: def["hidden"] == true,
+                requires: None,
+            });
+            continue;
+        }
+        if def["custom"] == true {
+            let default_json = def["default"].to_string();
+            out.push(Setting {
+                key: leak(&format!("plugins.{name}.{key}")),
+                label: leak(def["label"].as_str().unwrap_or(key)),
+                description: leak(def["description"].as_str().unwrap_or("")),
+                default: Literal::Custom(leak(&default_json)),
+                choices: Choices::Free,
+                restart_needed: def["restartNeeded"] == true,
+                hidden: true,
+                requires: None,
+            });
+            continue;
+        }
+        let Some(default) = literal(&def["default"]) else {
             log(&format!("{name}: setting {} has no usable default", def["key"]));
             continue;
         };
@@ -311,6 +341,52 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 let _ = id;
                 None::<String>
             };
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "pickFile",
+        Function::new(ctx.clone(), move |id: u32| {
+            let plugin = owner.clone();
+            std::thread::spawn(move || {
+                let payload = match crate::components::settings::tabs::backup_restore::pick_json_path(None) {
+                    None => json!({ "file": true, "cancelled": true }),
+                    Some(path) => match std::fs::read_to_string(&path) {
+                        Ok(text) if text.len() <= settings_model::TEXT_LIMIT * 4 => {
+                            json!({ "file": true, "text": text })
+                        }
+                        Ok(_) => json!({ "file": true, "error": "file is too large" }),
+                        Err(err) => json!({ "file": true, "error": err.to_string() }),
+                    },
+                };
+                super::send(Task::Settled {
+                    plugin,
+                    id,
+                    json: payload.to_string(),
+                });
+            });
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "saveFile",
+        Function::new(ctx.clone(), move |id: u32, default_name: String, content: String| {
+            let plugin = owner.clone();
+            std::thread::spawn(move || {
+                let payload =
+                    match crate::components::settings::tabs::backup_restore::pick_json_path(Some(&default_name)) {
+                        None => json!({ "file": true, "saved": false }),
+                        Some(path) => match std::fs::write(&path, content) {
+                            Ok(()) => json!({ "file": true, "saved": true }),
+                            Err(err) => json!({ "file": true, "error": err.to_string() }),
+                        },
+                    };
+                super::send(Task::Settled {
+                    plugin,
+                    id,
+                    json: payload.to_string(),
+                });
+            });
         })?,
     )?;
     host.set("natives", Function::new(ctx.clone(), || plugins::natives::names())?)?;
@@ -660,12 +736,45 @@ impl Engine {
                 }
             }
             Task::Settled { plugin, id, json } => {
-                let running = |loaded: &Loaded| loaded.plugin.name == plugin && loaded.running;
-                if let Some(index) = self.loaded.iter().position(running) {
+                let is_file = serde_json::from_str::<Value>(&json)
+                    .ok()
+                    .is_some_and(|v| v["file"] == true);
+                let ready = |loaded: &Loaded| loaded.plugin.name == plugin && (loaded.running || is_file);
+                if let Some(index) = self.loaded.iter().position(ready) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge.get::<_, Function>("settled")?.call::<_, ()>((id, json.as_str()))
                     });
                 }
+            }
+            Task::RenderUi { plugin, key, reply } => {
+                let rendered = self
+                    .loaded
+                    .iter()
+                    .position(|loaded| loaded.plugin.name == plugin)
+                    .and_then(|index| {
+                        self.call(index, TASK_LIMIT, |_, bridge| {
+                            let value: JsValue = bridge.get::<_, Function>("renderUi")?.call((key.as_str(),))?;
+                            Ok(value.as_string().and_then(|s| s.to_string().ok()))
+                        })
+                        .flatten()
+                    });
+                let _ = reply.try_send(rendered);
+            }
+            Task::UiAction {
+                plugin,
+                key,
+                action,
+                value,
+                reply,
+            } => {
+                if let Some(index) = self.loaded.iter().position(|loaded| loaded.plugin.name == plugin) {
+                    self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge
+                            .get::<_, Function>("uiAction")?
+                            .call::<_, ()>((key.as_str(), action.as_str(), value.as_deref()))
+                    });
+                }
+                let _ = reply.try_send(());
             }
         }
     }

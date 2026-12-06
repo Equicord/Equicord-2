@@ -73,13 +73,39 @@ declare namespace Equicord {
         default?: number;
     }
 
-    type Option = StringOption | NumberOption | BooleanOption | SelectOption | SliderOption;
+    interface CustomOption<T = any> extends OptionBase<T> {
+        type: "custom";
+        default?: T;
+    }
+
+    type UiNode =
+        | { type: "stack"; gap?: number; children: UiNode[]; }
+        | { type: "row"; gap?: number; wrap?: boolean; justify?: "start" | "between" | "end"; children: UiNode[]; }
+        | { type: "card"; gap?: number; padding?: number; bordered?: boolean; children: UiNode[]; }
+        | { type: "divider"; }
+        | { type: "heading"; title: string; description?: string; }
+        | { type: "text"; text: string; size?: number; weight?: number; color?: "text" | "muted" | "danger" | "link"; width?: number; }
+        | { type: "notice"; icon?: string; color?: "info" | "warn" | "danger"; text: string; }
+        | { type: "input"; id: string; value: string; placeholder?: string; action: string; }
+        | { type: "select"; id: string; value: string; disabled?: boolean; grow?: boolean; options: readonly { label: string; value: string; }[]; action: string; }
+        | { type: "switch"; id: string; label: string; description?: string; value: boolean; disabled?: boolean; action: string; }
+        | { type: "button"; id: string; label: string; variant?: "primary" | "secondary" | "danger" | "danger_secondary" | "positive"; size?: "small" | "medium"; disabled?: boolean; action: string; };
+
+    interface ComponentOption extends OptionBase<null> {
+        type: "component";
+        render(): UiNode | null;
+        onAction?(action: string, value?: string): void;
+    }
+
+    type Option = StringOption | NumberOption | BooleanOption | SelectOption | SliderOption | CustomOption | ComponentOption;
     type Options = Record<string, Option>;
 
     type OptionValue<O extends Option> =
         O extends StringOption ? string :
         O extends NumberOption | SliderOption ? number :
         O extends BooleanOption ? boolean :
+        O extends CustomOption<infer T> ? T :
+        O extends ComponentOption ? null :
         O extends { options: readonly { value: infer T; }[]; } ? T :
         never;
 
@@ -175,6 +201,8 @@ declare const equicord: {
         readonly BOOLEAN: "boolean";
         readonly SELECT: "select";
         readonly SLIDER: "slider";
+        readonly CUSTOM: "custom";
+        readonly COMPONENT: "component";
     };
     definePlugin(plugin: Equicord.Plugin): void;
     definePluginSettings<const D extends Equicord.Options>(def: D): Equicord.Settings<D>;
@@ -215,6 +243,11 @@ declare const equicord: {
     /** Users Phoenix has cached, and the signed in user. Undefined for anyone else. */
     readonly users: {
         get(id: string): Equicord.User | undefined;
+    };
+    /** Native OS JSON file picker/saver dialogs. */
+    readonly files: {
+        pickJson(): Promise<string | null>;
+        saveJson(defaultName: string, content: string): Promise<boolean>;
     };
 };
 

@@ -42,6 +42,18 @@ pub enum Task {
         name: String,
         source: Option<Source>,
     },
+    RenderUi {
+        plugin: String,
+        key: String,
+        reply: SyncSender<Option<String>>,
+    },
+    UiAction {
+        plugin: String,
+        key: String,
+        action: String,
+        value: Option<String>,
+        reply: SyncSender<()>,
+    },
 }
 
 pub struct Source {
@@ -78,6 +90,32 @@ fn ask(event: &str, data: &str) -> Verdict {
         log(&format!("gateway: plugins took too long on {event}, left unchanged"));
         Verdict::Pass
     })
+}
+
+pub fn render_ui(plugin: &str, key: &str) -> Option<Value> {
+    let (reply, answer) = sync_channel(1);
+    if !send(Task::RenderUi {
+        plugin: plugin.to_owned(),
+        key: key.to_owned(),
+        reply,
+    }) {
+        return None;
+    }
+    let json = answer.recv_timeout(BEFORE_LIMIT).ok()??;
+    serde_json::from_str(&json).ok()
+}
+
+pub fn ui_action(plugin: &str, key: &str, action: &str, value: Option<String>) {
+    let (reply, answer) = sync_channel(1);
+    if send(Task::UiAction {
+        plugin: plugin.to_owned(),
+        key: key.to_owned(),
+        action: action.to_owned(),
+        value,
+        reply,
+    }) {
+        let _ = answer.recv_timeout(BEFORE_LIMIT);
+    }
 }
 
 fn parse(code: &str, userplugin: bool) -> Result<Source, String> {

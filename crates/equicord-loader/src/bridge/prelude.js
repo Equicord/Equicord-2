@@ -477,11 +477,16 @@
     });
 
     const OptionType = Object.freeze({
-        STRING: "string", NUMBER: "number", BOOLEAN: "boolean", SELECT: "select", SLIDER: "slider",
+        STRING: "string", NUMBER: "number", BOOLEAN: "boolean", SELECT: "select", SLIDER: "slider", CUSTOM: "custom", COMPONENT: "component",
     });
-    const fallback = def => def.type === OptionType.SELECT
-        ? def.default ?? (def.options.find(option => option.default) ?? def.options[0])?.value
-        : def.default ?? { string: "", number: 0, boolean: false, slider: 0 }[def.type];
+    const fallback = def => {
+        if (def.type === OptionType.SELECT) {
+            return def.default ?? (def.options.find(option => option.default) ?? def.options[0])?.value;
+        }
+        if (def.type === OptionType.CUSTOM) return def.default ?? null;
+        if (def.type === OptionType.COMPONENT) return null;
+        return def.default ?? { string: "", number: 0, boolean: false, slider: 0 }[def.type];
+    };
 
     const definePluginSettings = def => {
         for (const [key, option] of Object.entries(def)) {
@@ -517,6 +522,8 @@
                 ? (def.markers ?? []).map(value => ({ label: String(value), value }))
                 : def.options?.map(({ label, value }) => ({ label, value })) ?? [],
             marks: def.type === OptionType.SLIDER,
+            custom: def.type === OptionType.CUSTOM,
+            component: def.type === OptionType.COMPONENT,
             restartNeeded: !!def.restartNeeded,
             hidden: !!def.hidden,
         }));
@@ -559,6 +566,22 @@
             get(id) {
                 const user = host.getUser(String(id));
                 return user ? JSON.parse(user) : undefined;
+            },
+        }),
+        files: Object.freeze({
+            pickJson() {
+                return new Promise((resolve, reject) => {
+                    const id = nextRequest++;
+                    requests.set(id, { resolve, reject, file: "pick" });
+                    host.pickFile(id);
+                });
+            },
+            saveJson(defaultName, content) {
+                return new Promise((resolve, reject) => {
+                    const id = nextRequest++;
+                    requests.set(id, { resolve, reject, file: "save" });
+                    host.saveFile(id, String(defaultName), String(content));
+                });
             },
         }),
     });
@@ -628,10 +651,16 @@
             guard("timer", () => timer.fn(...timer.args));
         },
         settled(id, json) {
-            const { resolve, reject, url } = requests.get(id) ?? {};
+            const { resolve, reject, url, file } = requests.get(id) ?? {};
             requests.delete(id);
             if (!resolve) return;
-            const { error, status, headers, text } = JSON.parse(json);
+            const parsed = JSON.parse(json);
+            const { error, status, headers, text } = parsed;
+            if (file) {
+                if (error !== undefined) return reject(new Error(error));
+                if (file === "pick") return resolve(parsed.cancelled ? null : (text ?? null));
+                return resolve(Boolean(parsed.saved));
+            }
             if (error !== undefined) return reject(new Error(error));
             if (url !== undefined) {
                 const named = new Map(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
@@ -655,6 +684,18 @@
         settingChanged(key) {
             const def = plugin?.settings?.def[key];
             if (def?.onChange) guard(`onChange ${key}`, () => def.onChange(plugin.settings.store[key]));
+        },
+        renderUi(key) {
+            const def = plugin?.settings?.def[key];
+            if (typeof def?.render !== "function") return null;
+            const tree = guard(`render ${key}`, () => def.render());
+            return tree ? JSON.stringify(tree) : null;
+        },
+        uiAction(key, action, value) {
+            const def = plugin?.settings?.def[key];
+            if (typeof def?.onAction === "function") {
+                guard(`uiAction ${key}:${action}`, () => def.onAction(action, value));
+            }
         },
     };
 })

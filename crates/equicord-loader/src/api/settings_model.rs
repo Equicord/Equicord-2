@@ -20,6 +20,8 @@ pub enum Literal {
     Bool(bool),
     Number(f64),
     Text(&'static str),
+    Custom(&'static str),
+    Component,
 }
 
 impl Literal {
@@ -28,6 +30,8 @@ impl Literal {
             Literal::Bool(value) => Value::Bool(value),
             Literal::Number(value) => Value::from(value),
             Literal::Text(value) => Value::from(value),
+            Literal::Custom(json) => serde_json::from_str(json).unwrap_or(Value::Null),
+            Literal::Component => Value::Null,
         }
     }
 
@@ -36,6 +40,8 @@ impl Literal {
             Literal::Bool(_) => value.is_boolean(),
             Literal::Number(_) => value.is_number(),
             Literal::Text(_) => value.as_str().is_some_and(|text| text.len() <= TEXT_LIMIT),
+            Literal::Custom(_) => value.to_string().len() <= TEXT_LIMIT,
+            Literal::Component => false,
         }
     }
 
@@ -44,6 +50,7 @@ impl Literal {
     pub fn is(self, value: &Value) -> bool {
         match self {
             Literal::Number(number) => value.as_f64() == Some(number),
+            Literal::Component => false,
             _ => self.value() == *value,
         }
     }

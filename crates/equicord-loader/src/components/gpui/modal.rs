@@ -82,7 +82,13 @@ struct Views {
     modal_any: usize,
     modal_size: usize,
     on_close: usize,
+    size_offset: Option<usize>,
 }
+
+// Mana's ModalSize::Lg (680px wide, matching original Equicord's <Modal size="lg">).
+// Without setting it, Modal::new leaves size = None (0xff), which defaults to Sm (400px)
+// when there is no subtitle/actionbar/footer.
+const MODAL_SIZE_LG: u8 = 2;
 
 #[repr(C, align(16))]
 struct ModalBuffer([u8; 0x400]);
@@ -867,6 +873,9 @@ unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_
             modal.0.as_mut_ptr(),
             [&title as *const SharedString as usize, 0, 0, 0, 0, 0, 0, 0],
         );
+        if let Some(offset) = views.size_offset {
+            modal.0[offset] = MODAL_SIZE_LG;
+        }
         Gpui.callback(modal.0.as_mut_ptr().add(views.on_close), [0; 3], &VIEW_CLOSE_CALLBACK);
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -2257,6 +2266,7 @@ fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
         return Err(format!("Modal into AnyElement not unique ({} matches)", converts.len()));
     };
 
+    let size_offset = locate_modal_size_offset(image, modal_size);
     let views = Views {
         open,
         close,
@@ -2266,9 +2276,11 @@ fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
         modal_any,
         modal_size,
         on_close,
+        size_offset,
     };
     if views.modal_size > size_of::<ModalBuffer>()
         || views.on_close + 0x10 > views.modal_size
+        || views.size_offset.is_some_and(|off| off >= views.modal_size)
         || open > 0x4000
         || close > 0x4000
     {
@@ -2472,6 +2484,7 @@ fn prepare_views_arm64(image: &Image, api: usize) -> Result<Views, String> {
         return Err(format!("Modal into AnyElement not unique ({} matches)", converts.len()));
     };
 
+    let size_offset = locate_modal_size_offset(image, modal_size);
     let views = Views {
         open,
         close,
@@ -2481,15 +2494,126 @@ fn prepare_views_arm64(image: &Image, api: usize) -> Result<Views, String> {
         modal_any,
         modal_size,
         on_close,
+        size_offset,
     };
     if views.modal_size > size_of::<ModalBuffer>()
         || views.on_close + 0x10 > views.modal_size
+        || views.size_offset.is_some_and(|off| off >= views.modal_size)
         || open > 0x4000
         || close > 0x4000
     {
         return Err("view modal layout changed".to_owned());
     }
     Ok(views)
+}
+
+// Modal::render_once (anchored on "mana-modal-action-bar") reads self.size (Option<ModalSize>,
+// niche 0xff = None) once near its start and compares it against 0xff before computing layout.
+fn locate_modal_size_offset(image: &Image, modal_size: usize) -> Option<usize> {
+    let mut funcs: Vec<usize> = image
+        .find(b"mana-modal-action-bar")
+        .into_iter()
+        .flat_map(|addr| image.lea_refs(addr))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    funcs.sort_unstable();
+    funcs.dedup();
+    let [render_once] = funcs[..] else {
+        return None;
+    };
+    if image.arm64 {
+        let insns = decode_arm64(image, render_once, 0x400).ok()?;
+        let self_reg = insns
+            .iter()
+            .take_while(|&&(_, ins)| !matches!(ins, Ins::Bl(_)))
+            .find_map(|&(_, ins)| match ins {
+                Ins::MovReg { rd, rm: 0 } if (19..=28).contains(&rd) => Some(rd),
+                _ => None,
+            })?;
+        let mut hits: Vec<usize> = insns
+            .windows(2)
+            .filter_map(|w| match (w[0].1, w[1].1) {
+                (
+                    Ins::Load {
+                        rt,
+                        rn,
+                        offset,
+                        size: 1,
+                        mode: Addressing::Offset,
+                        simd: false,
+                    },
+                    Ins::Add {
+                        rd: 31,
+                        rn: cmp_rn,
+                        imm: -255,
+                        flags: true,
+                    },
+                ) if rn == self_reg && cmp_rn == rt && offset >= 0 && (offset as usize) < modal_size => {
+                    Some(offset as usize)
+                }
+                _ => None,
+            })
+            .collect();
+        hits.sort_unstable();
+        hits.dedup();
+        return match hits[..] {
+            [offset] => Some(offset),
+            _ => None,
+        };
+    }
+    let (args, _) = abi(image);
+    let insns = code(image, render_once, 0x500).ok()?;
+    let self_regs: Vec<Register> = insns
+        .iter()
+        .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
+        .filter_map(|ins| {
+            (ins.mnemonic() == Mnemonic::Mov
+                && ins.op0_kind() == OpKind::Register
+                && ins.op1_kind() == OpKind::Register
+                && (ins.op1_register() == args[0] || ins.op1_register() == args[1]))
+                .then(|| ins.op0_register())
+        })
+        .collect();
+    let mut hits: Vec<usize> = Vec::new();
+    for (idx, ins) in insns.iter().enumerate() {
+        if ins.mnemonic() == Mnemonic::Cmp
+            && ins.op0_kind() == OpKind::Memory
+            && ins.memory_size() == MemorySize::UInt8
+            && self_regs.contains(&ins.memory_base())
+            && ins.memory_index() == Register::None
+            && ins.immediate8() == 0xff
+        {
+            let disp = ins.memory_displacement64() as usize;
+            if disp < modal_size {
+                hits.push(disp);
+            }
+        } else if (ins.mnemonic() == Mnemonic::Movzx || ins.mnemonic() == Mnemonic::Mov)
+            && ins.op0_kind() == OpKind::Register
+            && ins.op1_kind() == OpKind::Memory
+            && ins.memory_size() == MemorySize::UInt8
+            && self_regs.contains(&ins.memory_base())
+            && ins.memory_index() == Register::None
+        {
+            if let Some(next) = insns.get(idx + 1) {
+                if next.mnemonic() == Mnemonic::Cmp
+                    && next.op0_kind() == OpKind::Register
+                    && next.op0_register().full_register() == ins.op0_register().full_register()
+                    && (next.immediate32() & 0xff) == 0xff
+                {
+                    let disp = ins.memory_displacement64() as usize;
+                    if disp < modal_size {
+                        hits.push(disp);
+                    }
+                }
+            }
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    match hits[..] {
+        [offset] => Some(offset),
+        _ => None,
+    }
 }
 
 fn hosted_type(image: &Image, path: &str) -> Result<Vec<usize>, String> {
@@ -4160,6 +4284,9 @@ mod tests {
         pins.address("views.modal_any", v.modal_any);
         pins.pin("views.modal_size", Size(v.modal_size));
         pins.pin("views.on_close_offset", Offset(v.on_close));
+        if let Some(size_offset) = v.size_offset {
+            pins.pin("views.size_offset", Offset(size_offset));
+        }
 
         match confirm_body(&image, &m).unwrap_or_else(|refusal| refused("confirm", refusal)) {
             Confirm::Records { cancel_drop } => pins.address("confirm_body.cancel_drop", cancel_drop),
@@ -4229,6 +4356,7 @@ mod tests {
             modal_any: 0,
             modal_size: 0,
             on_close: 0,
+            size_offset: None,
         });
         modals_without_an_entity_read();
         assert!(Gpui

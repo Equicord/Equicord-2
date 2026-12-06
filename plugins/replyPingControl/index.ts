@@ -1,0 +1,129 @@
+const { OptionType, definePlugin, definePluginSettings, RestAPI, log } = equicord;
+
+const settings = definePluginSettings({
+    alwaysPingOnReply: {
+        type: OptionType.BOOLEAN,
+        description: "Always get pinged when someone replies to your messages",
+        default: false,
+    },
+    replyPingWhitelist: {
+        type: OptionType.STRING,
+        description: "Comma-separated list of User IDs to always receive reply pings from",
+        default: "",
+    },
+    replyPingBlacklist: {
+        type: OptionType.STRING,
+        description: "Comma-separated list of User IDs to never receive reply pings from",
+        default: "",
+    },
+});
+
+interface GatewayUser {
+    id: string;
+    username: string;
+    discriminator?: string;
+    global_name?: string | null;
+    avatar?: string | null;
+    [key: string]: unknown;
+}
+
+interface GatewayMessage {
+    id?: string;
+    author?: { id: string; };
+    mentions?: GatewayUser[];
+    referenced_message?: { author?: { id: string; }; } | null;
+    message_reference?: { channel_id?: string; message_id?: string; };
+    [key: string]: unknown;
+}
+
+const MAX_OWN_MESSAGES = 500;
+let selfUser: GatewayUser | null = null;
+const ownMessages = new Set<string>();
+
+function parseIds(raw: string): string[] {
+    if (!raw) return [];
+    return raw.split(",").map(id => id.trim()).filter(Boolean);
+}
+
+function rememberOwnMessage(id: string) {
+    ownMessages.add(id);
+    if (ownMessages.size > MAX_OWN_MESSAGES) {
+        const oldest = ownMessages.values().next().value;
+        if (oldest !== undefined) ownMessages.delete(oldest);
+    }
+}
+
+definePlugin({
+    name: "ReplyPingControl",
+    description: "Control whether to always or never get pinged on message replies, with whitelist and blacklist features",
+    authors: [
+        { name: "ant0n", id: "145224646868860928" },
+        { name: "MrDiamond", id: "523338295644782592" },
+        { name: "Key", id: "1230319937155760131" },
+    ],
+    tags: ["Chat", "Notifications"],
+    settings,
+
+    async start() {
+        if (selfUser) return;
+        try {
+            const res = await RestAPI.get<GatewayUser>("/users/@me");
+            if (res.body?.id) selfUser = res.body;
+        } catch (err) {
+            log.warn(`could not fetch current user: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    },
+
+    stop() {
+        selfUser = null;
+        ownMessages.clear();
+    },
+
+    gateway: {
+        READY(data: { user?: GatewayUser; }) {
+            if (data.user?.id) selfUser = data.user;
+        },
+        USER_UPDATE(data: GatewayUser) {
+            if (data?.id && (!selfUser || data.id === selfUser.id)) selfUser = data;
+        },
+        MESSAGE_CREATE(message: GatewayMessage) {
+            if (selfUser && message.author?.id === selfUser.id && message.id) {
+                rememberOwnMessage(message.id);
+            }
+        },
+    },
+
+    gatewayBefore: {
+        MESSAGE_CREATE(message: GatewayMessage) {
+            if (!selfUser || !message.author?.id || message.author.id === selfUser.id) return;
+
+            const refAuthorId = message.referenced_message?.author?.id;
+            const refMessageId = message.message_reference?.message_id;
+            const isReplyToSelf = refAuthorId
+                ? refAuthorId === selfUser.id
+                : Boolean(refMessageId && ownMessages.has(refMessageId));
+            if (!isReplyToSelf) return;
+
+            const authorId = message.author.id;
+            const mentions = Array.isArray(message.mentions) ? message.mentions : [];
+            const alreadyMentionsSelf = mentions.some(mention => mention.id === selfUser!.id);
+
+            const blacklist = parseIds(settings.store.replyPingBlacklist);
+            if (blacklist.includes(authorId)) {
+                if (!alreadyMentionsSelf) return;
+                return { ...message, mentions: mentions.filter(mention => mention.id !== selfUser!.id) };
+            }
+
+            const whitelist = parseIds(settings.store.replyPingWhitelist);
+            const shouldPing = settings.store.alwaysPingOnReply || whitelist.includes(authorId);
+
+            if (shouldPing) {
+                if (alreadyMentionsSelf) return;
+                return { ...message, mentions: [...mentions, selfUser] };
+            }
+
+            if (!alreadyMentionsSelf) return;
+            return { ...message, mentions: mentions.filter(mention => mention.id !== selfUser!.id) };
+        },
+    },
+});

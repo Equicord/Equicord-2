@@ -1,0 +1,188 @@
+const { OptionType, definePlugin, definePluginSettings } = equicord;
+
+const settings = definePluginSettings({
+    blockedWords: {
+        type: OptionType.STRING,
+        description: "Comma-separated list of words to block",
+        default: "",
+        onChange: () => compilePatterns(),
+    },
+    useRegex: {
+        type: OptionType.BOOLEAN,
+        description: "Use each value as a regular expression when checking message content (advanced)",
+        default: false,
+        onChange: () => compilePatterns(),
+    },
+    regexHelper: {
+        type: OptionType.COMPONENT,
+        description: "Test your regular expressions against a sample input",
+        render: () => renderRegexHelper(),
+        onAction: (action, value) => {
+            if (action === "test") testInput = value ?? "";
+        },
+    },
+    caseSensitive: {
+        type: OptionType.BOOLEAN,
+        description: "Whether to use a case sensitive search or not",
+        default: false,
+        onChange: () => compilePatterns(),
+    },
+    ignoreBlockedMessages: {
+        type: OptionType.BOOLEAN,
+        description: "Completely ignores (recent) new messages bar",
+        default: true,
+    },
+});
+
+let blockedKeywords: RegExp[] = [];
+let selfId: string | null = null;
+let testInput = "";
+
+function splitPatterns(input: string): string[] {
+    return input
+        .replace(/\[([^\]]*)\]/g, m => m.replace(/,/g, "\x00"))
+        .replace(/\{(\d+,?\d*|,\d+)\}/g, m => m.replace(",", "\x00"))
+        .split(",")
+        .map(s => s.replace(/\x00/g, ",").trim())
+        .filter(Boolean);
+}
+
+function escapeRegex(word: string): string {
+    return word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function compilePatterns(): void {
+    const patterns = splitPatterns(settings.store.blockedWords);
+    const flags = settings.store.caseSensitive ? "" : "i";
+    const compiled: RegExp[] = [];
+    for (const pattern of patterns) {
+        try {
+            compiled.push(
+                settings.store.useRegex
+                    ? new RegExp(pattern, flags)
+                    : new RegExp(`\\b${escapeRegex(pattern)}\\b`, flags),
+            );
+        } catch {
+            // Invalid regexes are surfaced in Regex Helper.
+        }
+    }
+    blockedKeywords = compiled;
+}
+
+function containsBlockedKeywords(msg: Record<string, any>): boolean {
+    if (blockedKeywords.length === 0) return false;
+    const testField = (text: unknown) => typeof text === "string" && blockedKeywords.some(re => re.test(text));
+    if (testField(msg.content)) return true;
+    if (Array.isArray(msg.embeds)) {
+        for (const embed of msg.embeds) {
+            if (
+                embed &&
+                (testField(embed.description) ||
+                    testField(embed.title) ||
+                    testField(embed.rawDescription) ||
+                    testField(embed.rawTitle))
+            ) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function renderRegexHelper(): Equicord.UiNode {
+    const patterns = splitPatterns(settings.store.blockedWords);
+    const flags = settings.store.caseSensitive ? "" : "i";
+    const children: Equicord.UiNode[] = [
+        { type: "heading", title: "Regex Helper", description: "Test your blocked patterns against a sample message." },
+        {
+            type: "input",
+            id: "regex-helper-input",
+            value: testInput,
+            placeholder: "Input to test...",
+            action: "test",
+        },
+    ];
+
+    if (patterns.length === 0) {
+        children.push({ type: "notice", color: "warn", text: "No patterns configured." });
+    } else {
+        for (const pattern of patterns) {
+            try {
+                const re = settings.store.useRegex
+                    ? new RegExp(pattern, flags)
+                    : new RegExp(`\\b${escapeRegex(pattern)}\\b`, flags);
+                const matched = testInput.length > 0 && re.test(testInput);
+                children.push({
+                    type: "card",
+                    gap: 4,
+                    padding: 8,
+                    bordered: true,
+                    children: [
+                        {
+                            type: "row",
+                            gap: 8,
+                            justify: "between",
+                            children: [
+                                { type: "text", text: pattern, size: 13, weight: 600, color: "text" },
+                                {
+                                    type: "text",
+                                    text: matched ? "Matched" : "No match",
+                                    size: 12,
+                                    weight: 600,
+                                    color: matched ? "link" : "muted",
+                                },
+                            ],
+                        },
+                    ],
+                });
+            } catch (e: unknown) {
+                children.push({
+                    type: "notice",
+                    color: "danger",
+                    text: `${pattern}: ${e instanceof Error ? e.message : String(e)}`,
+                });
+            }
+        }
+    }
+
+    return { type: "card", gap: 8, padding: 10, bordered: true, children };
+}
+
+definePlugin({
+    name: "BlockKeywords",
+    description: "Blocks messages containing specific user-defined keywords, as if the user sending them was blocked.",
+    authors: [
+        { name: "catcraft", id: "290162449213292546" },
+        { name: "secp192k1", id: "477497542205243392" },
+    ],
+    tags: ["Appearance", "Customisation", "Privacy"],
+    settings,
+
+    start() {
+        compilePatterns();
+    },
+
+    stop() {
+        blockedKeywords = [];
+        selfId = null;
+    },
+
+    gateway: {
+        READY(data: { user?: { id?: string } }) {
+            if (typeof data?.user?.id === "string") selfId = data.user.id;
+        },
+    },
+
+    gatewayBefore: {
+        MESSAGE_CREATE(data: Record<string, any>) {
+            if (!data || blockedKeywords.length === 0) return;
+            if (selfId && data.author?.id === selfId) return;
+            if (containsBlockedKeywords(data)) return false;
+        },
+        MESSAGE_UPDATE(data: Record<string, any>) {
+            if (!data || blockedKeywords.length === 0) return;
+            if (selfId && data.author?.id === selfId) return;
+            if (containsBlockedKeywords(data)) return false;
+        },
+    },
+});

@@ -89,6 +89,82 @@ static STATUS: Mutex<Option<&'static str>> = Mutex::new(None);
 static RESTART: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
+pub(crate) fn pick_json_path(default_name: Option<&str>) -> Option<PathBuf> {
+    let filter: Vec<u16> = "JSON\0*.json\0\0".encode_utf16().collect();
+    let extension: Vec<u16> = "json\0".encode_utf16().collect();
+    let mut file = [0u16; 1024];
+    if let Some(name) = default_name {
+        for (slot, unit) in file.iter_mut().zip(name.encode_utf16()) {
+            *slot = unit;
+        }
+    }
+    let initial: Option<Vec<u16>> = std::env::var_os("APPDATA")
+        .map(|dir| PathBuf::from(dir).join("Equicord").join("settings"))
+        .filter(|dir| default_name.is_none() && dir.is_dir())
+        .map(|dir| dir.as_os_str().encode_wide().chain([0]).collect());
+    // SAFETY: all-zero is a valid OPENFILENAMEW (null pointers, no flags).
+    let mut dialog: OpenFileName = unsafe { std::mem::zeroed() };
+    dialog.size = size_of::<OpenFileName>() as u32;
+    dialog.filter = filter.as_ptr();
+    dialog.file = file.as_mut_ptr();
+    dialog.max_file = file.len() as u32;
+    dialog.initial_dir = initial.as_ref().map_or(std::ptr::null(), |dir| dir.as_ptr());
+    dialog.default_ext = extension.as_ptr();
+    dialog.flags = OFN_EXPLORER
+        | OFN_NOCHANGEDIR
+        | OFN_PATHMUSTEXIST
+        | if default_name.is_some() {
+            OFN_OVERWRITEPROMPT
+        } else {
+            OFN_FILEMUSTEXIST
+        };
+    // SAFETY: every buffer the dialog points at outlives the modal call.
+    let picked = unsafe {
+        CoInitializeEx(std::ptr::null_mut(), 0x2);
+        if default_name.is_some() {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        }
+    };
+    let len = file.iter().position(|&unit| unit == 0).unwrap_or(file.len());
+    (picked != 0).then(|| PathBuf::from(OsString::from_wide(&file[..len])))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pick_json_path(default_name: Option<&str>) -> Option<PathBuf> {
+    let mut dialog = std::process::Command::new("zenity");
+    dialog
+        .env_remove("LD_PRELOAD")
+        .args(["--file-selection", "--file-filter=JSON | *.json"]);
+    if let Some(name) = default_name {
+        dialog
+            .args(["--save", "--confirm-overwrite"])
+            .arg(format!("--filename={name}"));
+    }
+    let output = dialog.output().ok()?;
+    let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    (output.status.success() && !path.is_empty()).then(|| PathBuf::from(OsString::from_vec(path.to_vec())))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pick_json_path(default_name: Option<&str>) -> Option<PathBuf> {
+    let script = if let Some(name) = default_name {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("POSIX path of (choose file name with prompt \"Save JSON File\" default name \"{escaped}\")")
+    } else {
+        "POSIX path of (choose file of type {\"public.json\"})".to_owned()
+    };
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .args(["-e", &script])
+        .output()
+        .ok()?;
+    let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    (output.status.success() && !path.is_empty()).then(|| PathBuf::from(OsString::from_vec(path.to_vec())))
+}
+
+#[cfg(windows)]
 fn pick(save: Option<&str>) -> Option<PathBuf> {
     let filter: Vec<u16> = "JSON\0*.json\0\0".encode_utf16().collect();
     let extension: Vec<u16> = "json\0".encode_utf16().collect();

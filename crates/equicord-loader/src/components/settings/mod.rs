@@ -33,10 +33,9 @@ static WRITE_STR: AtomicUsize = AtomicUsize::new(0);
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
 const EQ_NAME: &str = "Equicord Settings";
 const FIRST_PAGE: u8 = 30;
-const PAGE_LABELS: [(&str, &str, &str); 10] = [
+const PAGE_LABELS: [(&str, &str, &str); 7] = [
     ("Equicord", "DESKTOP_EQUICORD", "icons/Settings.svg"),
     ("Plugins", "DESKTOP_EQUICORD_PLUGINS", "icons/PuzzlePiece.svg"),
-    ("Themes", "DESKTOP_EQUICORD_THEMES", "icons/PaintbrushThick.svg"),
     ("Updater", "DESKTOP_EQUICORD_UPDATER", "icons/Download.svg"),
     ("Changelog", "DESKTOP_EQUICORD_CHANGELOG", "icons/Paper.svg"),
     ("Cloud", "DESKTOP_EQUICORD_CLOUD", "icons/Cloud.svg"),
@@ -45,9 +44,7 @@ const PAGE_LABELS: [(&str, &str, &str); 10] = [
         "DESKTOP_EQUICORD_BACKUP_RESTORE",
         "icons/Refresh.svg",
     ),
-    ("Patch Helper", "DESKTOP_EQUICORD_PATCH_HELPER", "icons/Wrench.svg"),
     ("Startup Timings", "DESKTOP_EQUICORD_STARTUP_TIMINGS", "icons/Clock.svg"),
-    ("Scan QR Code", "DESKTOP_EQUICORD_SCAN_QR_CODE", "icons/QrCode.svg"),
 ];
 const END_PAGE: u8 = FIRST_PAGE + PAGE_LABELS.len() as u8;
 

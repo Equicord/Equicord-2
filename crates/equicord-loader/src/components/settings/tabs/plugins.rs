@@ -1,17 +1,18 @@
 #[cfg(any(windows, target_os = "macos"))]
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde_json::Value;
 
-use crate::api::settings_model::{self, Literal, Setting};
+use crate::api::settings_model::{self, Choices, Literal, Setting};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::api::{recognition, rest};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::artwork;
-use crate::components::gpui::{Choice, Div, Gpui};
+use crate::components::gpui::{Ask, Choice, Div, Gpui};
 use crate::patches::relaunch;
 use crate::plugins::{self, Plugin};
 
@@ -19,6 +20,7 @@ const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
 const ICON: [f32; 4] = [0.0, 0.0, 0.73, 1.0];
+const LINK: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
 
 // GPUI AlignItems / JustifyContent discriminants.
 const START: u8 = 0;
@@ -27,15 +29,33 @@ const CENTER: u8 = 4;
 const SPACE_BETWEEN: u8 = 6;
 const SPACE_EVENLY: u8 = 7;
 
-// Mana button variants.
+// Mana button variants and sizes.
 const PRIMARY: u8 = 0;
 const SECONDARY: u8 = 1;
 const DANGER: u8 = 2;
+const SMALL: u8 = 1;
+const MEDIUM: u8 = 2;
+
+const REPO_URL: &str = "https://github.com/Equicord/Equicord-2";
 
 const SHOW_ALL: &str = "show-all";
 const SHOW_ENABLED: &str = "show-enabled";
 const SHOW_DISABLED: &str = "show-disabled";
 const SHOW_USERPLUGINS: &str = "show-userplugins";
+
+const DISABLE_ALL_ASK: Ask = Ask {
+    title: "Disable All Plugins",
+    message: "Are you sure you want to disable every non-required plugin? You may need to restart Discord.",
+    confirm: "Disable All",
+    action: disable_all,
+};
+
+const RESET_MODAL_ASK: Ask = Ask {
+    title: "Reset Plugin Settings",
+    message: "Reset all settings for this plugin back to their default values?",
+    confirm: "Reset",
+    action: reset_modal_plugin,
+};
 
 const STATUSES: [Choice; 4] = [
     Choice {
@@ -61,6 +81,8 @@ const STATUSES: [Choice; 4] = [
 ];
 
 static RESTART: AtomicBool = AtomicBool::new(false);
+static ARMED_DISABLE: AtomicBool = AtomicBool::new(false);
+static MODAL_PLUGIN: Mutex<Option<&'static str>> = Mutex::new(None);
 static SEARCH: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<&'static str> = Mutex::new(SHOW_ALL);
 static TAGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
@@ -169,12 +191,36 @@ fn set(name: &'static str, enabled: bool) {
 }
 
 fn disable_all() {
+    ARMED_DISABLE.store(false, Ordering::Relaxed);
     for plugin in plugins::all()
         .into_iter()
         .filter(|plugin| !plugin.required && plugin.enabled())
     {
         set(plugin.name, false);
     }
+}
+
+fn disable_all_armed() {
+    if ARMED_DISABLE.swap(true, Ordering::Relaxed) {
+        disable_all();
+    }
+}
+
+fn reset_filters() {
+    SEARCH.lock().unwrap_or_else(|err| err.into_inner()).clear();
+    *STATUS.lock().unwrap_or_else(|err| err.into_inner()) = SHOW_ALL;
+    TAGS.lock().unwrap_or_else(|err| err.into_inner()).clear();
+}
+
+fn reset_modal_plugin() {
+    let Some(name) = *MODAL_PLUGIN.lock().unwrap_or_else(|err| err.into_inner()) else {
+        return;
+    };
+    reset_all(intern(format!("{name} defaults")));
+}
+
+fn open_link(url: &'static str) {
+    super::equicord::open(OsStr::new(url));
 }
 
 fn change(key: &str, value: impl FnOnce(&Setting) -> Option<Value>) {
@@ -376,7 +422,7 @@ fn shown(plugin: &Plugin, enabled: bool, search: &str, status: &str, tags: &[&st
         || plugin.description.to_lowercase().contains(&search)
 }
 
-fn grid(g: &Gpui, mut page: Div, required: bool) -> Div {
+fn grid(g: &Gpui, mut page: Div, title: &'static str, required: bool) -> Div {
     let search = SEARCH.lock().unwrap_or_else(|err| err.into_inner()).clone();
     let status = *STATUS.lock().unwrap_or_else(|err| err.into_inner());
     let tags = TAGS.lock().unwrap_or_else(|err| err.into_inner()).clone();
@@ -384,6 +430,8 @@ fn grid(g: &Gpui, mut page: Div, required: bool) -> Div {
         .into_iter()
         .filter(|plugin| plugin.required == required && shown(plugin, plugin.enabled(), &search, status, &tags))
         .collect();
+    let heading = intern(format!("{title} ({})", plugins.len()));
+    page = g.child(page, g.text(heading, 16.0, 700.0, TEXT));
     if plugins.is_empty() {
         return g.child(page, g.text("No plugins meet the search criteria.", 14.0, 0.0, MUTED));
     }
@@ -429,10 +477,33 @@ fn management(g: &Gpui, enabled: usize) -> Div {
     if enabled == 0 {
         return card;
     }
-    g.child(
-        card,
-        g.button(row(g, 0.0, FLEX_END), "Disable All Plugins", DANGER, disable_all),
-    )
+    let disable = g
+        .confirm_button(
+            row(g, 0.0, FLEX_END),
+            "Disable All Plugins",
+            DANGER,
+            SMALL,
+            None,
+            false,
+            &DISABLE_ALL_ASK,
+        )
+        .unwrap_or_else(|| {
+            let label = match ARMED_DISABLE.load(Ordering::Relaxed) {
+                true => "Confirm Disable All",
+                false => "Disable All Plugins",
+            };
+            g.button_with(
+                row(g, 0.0, FLEX_END),
+                label,
+                DANGER,
+                SMALL,
+                false,
+                None,
+                false,
+                disable_all_armed,
+            )
+        });
+    g.child(card, disable)
 }
 
 fn setting_row(g: &Gpui, setting: &'static Setting) -> Div {
@@ -470,49 +541,90 @@ fn setting_row(g: &Gpui, setting: &'static Setting) -> Div {
     if !setting.description.is_empty() {
         content = g.child(content, g.text(setting.description, 14.0, 0.0, MUTED));
     }
-    let mut controls = row(g, 8.0, START);
-    for (index, choice) in setting.choices.list().iter().enumerate() {
-        let variant = if choice.value.is(&value) { PRIMARY } else { SECONDARY };
-        let arg = intern(format!("{} {index}", setting.key));
-        controls = g.child(controls, g.button_for(g.div(), arg, choice.label, variant, choose));
-    }
-    if setting.choices.list().is_empty() {
-        let (text, number) = match &value {
-            Value::String(text) if text.is_empty() => ("None".to_owned(), false),
-            Value::String(text) => (text.clone(), false),
-            other => (other.as_f64().unwrap_or_default().to_string(), true),
-        };
-        let button = |label, action: &str, click| {
-            g.button_for(
-                g.div(),
-                intern(format!("{} {action}", setting.key)),
-                label,
-                SECONDARY,
-                click,
-            )
-        };
-        let input = g.style(g.div(), |style| {
-            style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
-        });
-        if let Some(input) = g.text_input(input, setting.key, value.as_str().unwrap_or(&text), "", edit) {
-            controls = g.child(controls, input);
-        } else if number {
-            controls = g.child(controls, button("-", "-1", step));
-            controls = g.child(controls, g.text(intern(text), 14.0, 0.0, TEXT));
-            controls = g.child(controls, button("+", "1", step));
-        } else {
-            controls = g.child(controls, g.text(intern(text), 14.0, 0.0, TEXT));
-            if g.can_paste() {
-                controls = g.child(controls, button("Paste", "paste", paste));
-            }
+    let list = setting.choices.list();
+    match setting.choices {
+        Choices::Options(_) if list.len() > 3 => {
+            let choices: Vec<Choice> = list
+                .iter()
+                .enumerate()
+                .map(|(index, choice)| Choice {
+                    label: choice.label,
+                    value: intern(format!("{} {index}", setting.key)),
+                    icon: None,
+                })
+                .collect();
+            let current = list
+                .iter()
+                .enumerate()
+                .find(|(_, choice)| choice.value.is(&value))
+                .map(|(index, _)| intern(format!("{} {index}", setting.key)))
+                .unwrap_or("");
+            let select = g.select(intern(format!("setting-{}", setting.key)), &choices, current, false, choose);
+            return g.child(content, select);
         }
-        controls = g.child(controls, button("Reset", "reset", reset));
+        Choices::Options(_) => {
+            let mut controls = g.style(row(g, 8.0, START), |style| {
+                style.put(style.layout.flex_wrap, 1u8);
+            });
+            for (index, choice) in list.iter().enumerate() {
+                let variant = if choice.value.is(&value) { PRIMARY } else { SECONDARY };
+                let arg = intern(format!("{} {index}", setting.key));
+                controls = g.child(controls, g.button_for(g.div(), arg, choice.label, variant, choose));
+            }
+            return g.child(content, controls);
+        }
+        Choices::Marks(_) if !list.is_empty() => {
+            let mut marks = g.style(row(g, 6.0, START), |style| {
+                style.put(style.layout.flex_wrap, 1u8);
+            });
+            for (index, choice) in list.iter().enumerate() {
+                let variant = if choice.value.is(&value) { PRIMARY } else { SECONDARY };
+                let arg = intern(format!("{} {index}", setting.key));
+                marks = g.child(marks, g.button_for(g.div(), arg, choice.label, variant, choose));
+            }
+            content = g.child(content, marks);
+            let current = intern(format!("Current: {}", value.as_f64().unwrap_or_default()));
+            return g.child(content, g.text(current, 12.0, 0.0, MUTED));
+        }
+        _ => {}
     }
+    let mut controls = row(g, 8.0, START);
+    let (text, number) = match &value {
+        Value::String(text) if text.is_empty() => ("None".to_owned(), false),
+        Value::String(text) => (text.clone(), false),
+        other => (other.as_f64().unwrap_or_default().to_string(), true),
+    };
+    let button = |label, action: &str, click| {
+        g.button_for(
+            g.div(),
+            intern(format!("{} {action}", setting.key)),
+            label,
+            SECONDARY,
+            click,
+        )
+    };
+    let input = g.style(g.div(), |style| {
+        style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
+    });
+    if let Some(input) = g.text_input(input, setting.key, value.as_str().unwrap_or(&text), "", edit) {
+        controls = g.child(controls, input);
+    } else if number {
+        controls = g.child(controls, button("-", "-1", step));
+        controls = g.child(controls, g.text(intern(text), 14.0, 0.0, TEXT));
+        controls = g.child(controls, button("+", "1", step));
+    } else {
+        controls = g.child(controls, g.text(intern(text), 14.0, 0.0, TEXT));
+        if g.can_paste() {
+            controls = g.child(controls, button("Paste", "paste", paste));
+        }
+    }
+    controls = g.child(controls, button("Reset", "reset", reset));
     g.child(content, controls)
 }
 
 // The body of Phoenix's modal for a plugin, laid out like Equicord's PluginModal.
 fn modal(g: &Gpui, name: &'static str) -> Div {
+    *MODAL_PLUGIN.lock().unwrap_or_else(|err| err.into_inner()) = Some(name);
     let Some(plugin) = plugins::all().into_iter().find(|plugin| plugin.name == name) else {
         return g.div();
     };
@@ -525,25 +637,45 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
             g.text("Changes to this plugin need a restart.", 14.0, 0.0, MUTED),
         );
     }
-    if !plugin.tags.is_empty() {
-        about = g.child(
-            about,
-            plugin
-                .tags
-                .iter()
-                .fold(row(g, 6.0, START), |tags, tag| g.child(tags, chip(g, tag))),
-        );
+    let mut badges = g.style(row(g, 6.0, START), |style| {
+        style.put(style.layout.flex_wrap, 1u8);
+    });
+    let mut has_badges = false;
+    if plugin.userplugin {
+        badges = g.child(badges, chip(g, "Userplugin"));
+        has_badges = true;
+    }
+    if plugin.required {
+        badges = g.child(badges, chip(g, "Required"));
+        has_badges = true;
+    }
+    for tag in plugin.tags {
+        badges = g.child(badges, chip(g, tag));
+        has_badges = true;
+    }
+    if has_badges {
+        about = g.child(about, badges);
     }
     let mut body = g.child(g.stack(16.0), about);
     if !plugin.authors.is_empty() {
-        let avatars = plugin.authors.iter().fold(row(g, 2.0, START), |avatars, author| {
+        let authors_row = g.style(row(g, 6.0, START), |style| {
+            style.put(style.layout.flex_wrap, 1u8);
+        });
+        let avatars = plugin.authors.iter().fold(authors_row, |avatars, author| {
             let image = (author.id != 0)
                 .then(|| {
                     g.native_avatar(author.id, author.name, 1)
                         .or_else(|| avatar(author.id).map(|path| g.rounded_image(path, 20.0)))
                 })
                 .flatten();
-            match image {
+            let pill = g.style(row(g, 6.0, START), |style| {
+                style.px::<4>(style.layout.padding, 4.0);
+                style.px::<1>(style.layout.padding + 8, 8.0);
+                style.px::<1>(style.layout.padding + 24, 6.0);
+                style.px::<4>(style.layout.corner_radii, 12.0);
+                style.border();
+            });
+            let pill = match image {
                 Some(image) => {
                     let id = intern(format!("{name}-author-{}", author.id));
                     let refused = REFUSED.lock().unwrap_or_else(|err| err.into_inner()).contains(&author.id);
@@ -554,10 +686,11 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
                         Some(button) => overlay(g, button, image),
                         None => image,
                     };
-                    g.child(avatars, image)
+                    g.child(g.child(pill, image), g.text(author.name, 12.0, 0.0, TEXT))
                 }
-                None => avatars,
-            }
+                None => g.child(pill, g.text(author.name, 12.0, 0.0, TEXT)),
+            };
+            g.child(avatars, pill)
         });
         body = g.child(
             body,
@@ -566,26 +699,45 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
     }
     let mut settings = g.child(g.stack(8.0), g.text("Settings", 16.0, 700.0, TEXT));
     let visible: Vec<_> = plugin.settings.iter().filter(|setting| !setting.hidden).collect();
+    let footer = g.rich_text(
+        &[("View Source on GitHub", Some(REPO_URL))],
+        12.0,
+        LINK,
+        open_link,
+    );
     if visible.is_empty() {
-        return g.child(
+        let body = g.child(
             body,
             g.child(
                 settings,
                 g.text("There are no settings for this plugin.", 14.0, 0.0, MUTED),
             ),
         );
+        return g.child(body, footer);
     }
     for setting in visible {
         settings = g.child(settings, setting_row(g, setting));
     }
-    let reset = g.button_for(
-        row(g, 0.0, START),
-        intern(format!("{name} defaults")),
-        "Reset",
-        DANGER,
-        reset_all,
-    );
-    g.child(g.child(body, settings), reset)
+    let reset = g
+        .confirm_button(
+            row(g, 0.0, START),
+            "Reset Settings",
+            DANGER,
+            MEDIUM,
+            None,
+            false,
+            &RESET_MODAL_ASK,
+        )
+        .unwrap_or_else(|| {
+            g.button_for(
+                row(g, 0.0, START),
+                intern(format!("{name} defaults")),
+                "Reset Settings",
+                DANGER,
+                reset_all,
+            )
+        });
+    g.child(g.child(g.child(body, settings), reset), footer)
 }
 
 pub fn render(g: &Gpui) -> Div {
@@ -609,8 +761,24 @@ pub fn render(g: &Gpui) -> Div {
         tile(g, &[("Total Userplugins", count(user))]),
     );
     let page = g.child(page, stats);
-    let mut filters = g.child(g.stack(8.0), g.text("Filters", 16.0, 700.0, TEXT));
     let search = SEARCH.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    let status = *STATUS.lock().unwrap_or_else(|err| err.into_inner());
+    let picked = TAGS.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    let filtered = !search.is_empty() || status != SHOW_ALL || !picked.is_empty();
+    let mut filter_header = g.child(row(g, 8.0, SPACE_BETWEEN), g.text("Filters", 16.0, 700.0, TEXT));
+    if filtered {
+        filter_header = g.button_with(
+            filter_header,
+            "Reset Filters",
+            SECONDARY,
+            SMALL,
+            false,
+            None,
+            false,
+            reset_filters,
+        );
+    }
+    let mut filters = g.child(g.stack(8.0), filter_header);
     if let Some(input) = g.text_input(
         g.div(),
         "plugin-search",
@@ -632,8 +800,6 @@ pub fn render(g: &Gpui) -> Div {
             icon: None,
         })
         .collect();
-    let status = *STATUS.lock().unwrap_or_else(|err| err.into_inner());
-    let picked = TAGS.lock().unwrap_or_else(|err| err.into_inner()).clone();
     let controls = halves(
         g,
         g.select("plugin-status", statuses, status, false, |status| {
@@ -650,12 +816,9 @@ pub fn render(g: &Gpui) -> Div {
         }),
     );
     let page = g.child(page, g.child(filters, controls));
-    let page = grid(g, g.child(page, g.text("Plugins", 16.0, 700.0, TEXT)), false);
-    let page = g.child(
-        g.child(page, g.divider()),
-        g.text("Required Plugins", 16.0, 700.0, TEXT),
-    );
-    g.center(grid(g, page, true))
+    let page = grid(g, page, "Plugins", false);
+    let page = g.child(page, g.divider());
+    g.center(grid(g, page, "Required Plugins", true))
 }
 
 #[cfg(test)]

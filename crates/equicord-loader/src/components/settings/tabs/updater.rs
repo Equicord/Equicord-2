@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use super::plugins::intern;
 use crate::api::{notifications, rest, settings_model};
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::log;
@@ -31,11 +32,25 @@ const MAGIC: &[u8] = b"MZ";
 const MAGIC: &[u8] = b"\xcf\xfa\xed\xfe";
 #[cfg(target_os = "linux")]
 const MAGIC: &[u8] = b"\x7fELF";
+const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
 const LINK: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
+const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
 
-type Commits = Vec<(&'static str, &'static str)>;
+// Mana button variants and size.
+const PRIMARY: u8 = 0;
+const SECONDARY: u8 = 1;
+const SMALL: u8 = 1;
+
+#[derive(Clone, Copy)]
+struct Commit {
+    short: &'static str,
+    url: &'static str,
+    by: &'static str,
+    message: &'static str,
+}
+
+type Commits = Vec<Commit>;
 
 enum State {
     Idle,
@@ -76,7 +91,7 @@ extern "C" {
 
 // Native text borrows its string for as long as Phoenix keeps the element.
 fn leak(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
+    intern(text)
 }
 
 fn set(state: State) {
@@ -238,12 +253,18 @@ fn check() {
         std::thread::spawn(|| {
             let root = Path::new(SOURCE);
             let commits = |range: &str| {
-                run(root, &["git", "log", range, "--pretty=format:%h%x00%an%x00%s"]).map(|out| {
+                run(root, &["git", "log", range, "--pretty=format:%H%x00%an%x00%s"]).map(|out| {
                     out.lines()
                         .filter_map(|line| {
                             let mut fields = line.splitn(3, '\0');
                             let (sha, author, message) = (fields.next()?, fields.next()?, fields.next()?);
-                            Some((leak(message.to_owned()), leak(format!("{sha} by {author}"))))
+                            let short = sha.get(..7).unwrap_or(sha);
+                            Some(Commit {
+                                short: leak(short.to_owned()),
+                                url: leak(format!("https://github.com/{REPO}/commit/{sha}")),
+                                by: leak(format!("by {author}")),
+                                message: leak(message.to_owned()),
+                            })
                         })
                         .collect::<Commits>()
                 })
@@ -264,7 +285,10 @@ fn check() {
     let request = serde_json::json!({
         "method": "GET",
         "path": format!("https://api.github.com/repos/{REPO}/releases/latest"),
-        "headers": { "Accept": "application/vnd.github+json" },
+        "headers": {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Equicord/2.0",
+        },
     });
     rest::external(&request, |result| {
         let release: Value = match result {
@@ -287,7 +311,10 @@ fn check() {
         let request = serde_json::json!({
             "method": "GET",
             "path": format!("https://api.github.com/repos/{REPO}/compare/{HASH}...{tag}"),
-            "headers": { "Accept": "application/vnd.github+json" },
+            "headers": {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "Equicord/2.0",
+            },
         });
         rest::external(&request, move |result| {
             finish(match result {
@@ -300,10 +327,12 @@ fn check() {
                             .as_str()
                             .or(commit["commit"]["author"]["name"].as_str())
                             .unwrap_or("Unknown");
-                        (
-                            leak(message.lines().next().unwrap_or_default().to_owned()),
-                            leak(format!("{} by {author}", &sha[..sha.len().min(7)])),
-                        )
+                        Commit {
+                            short: leak(sha[..sha.len().min(7)].to_owned()),
+                            url: leak(format!("https://github.com/{REPO}/commit/{sha}")),
+                            by: leak(format!("by {author}")),
+                            message: leak(message.lines().next().unwrap_or_default().to_owned()),
+                        }
                     });
                     match (json["ahead_by"].as_u64(), download) {
                         (Some(0), _) => State::UpToDate,
@@ -534,33 +563,56 @@ pub fn render(g: &Gpui) -> Div {
         State::Outdated(text, ..) => text,
         State::Updating(status) => status,
         State::Updated => "Successfully updated. Restart now to apply the changes?",
-        State::Failed(message) => message,
+        State::Failed(_) => "Could not complete the update check.",
     };
     let page = g.child(
         page,
         g.text_block(&SharedString::new("Updates"), &SharedString::new(status)),
     );
+    let open_url = |url: &'static str| super::equicord::open(OsStr::new(url));
+    let page = if let State::Failed(message) = &*state {
+        let notice = g.rich_text(&[(message, None)], 14.0, RED, open_url);
+        g.child(page, g.notice("icons/Warning.svg", RED, notice))
+    } else {
+        page
+    };
+    let row = g.style(g.flex(g.div()), |style| style.px::<2>(style.layout.gap, 8.0));
     let page = match &*state {
-        State::Idle | State::Checking | State::Updating(_) => page,
-        State::Updated => g.child(page, g.button(g.div(), "Restart", 0, relaunch::request)),
-        State::Outdated(..) => g.child(
+        State::Idle | State::Checking => g.child(
             page,
-            g.action_row(
-                false,
-                None,
-                &[("Check for Updates", "", 0.0, check), ("Update Now", "", 0.0, update)],
-            ),
+            g.button_with(row, "Checking...", PRIMARY, SMALL, false, None, true, check),
         ),
+        State::Updating(label) => g.child(
+            page,
+            g.button_with(row, label, PRIMARY, SMALL, false, None, true, update),
+        ),
+        State::Updated => g.child(
+            page,
+            g.button_with(row, "Restart", PRIMARY, SMALL, false, None, false, relaunch::request),
+        ),
+        State::Outdated(..) => {
+            let row = g.button_with(row, "Check for Updates", SECONDARY, SMALL, false, None, false, check);
+            g.child(
+                page,
+                g.button_with(row, "Update Now", PRIMARY, SMALL, false, None, false, update),
+            )
+        }
         _ => g.child(
             page,
-            g.action_row(false, None, &[("Check for Updates", "", 0.0, check)]),
+            g.button_with(row, "Check for Updates", PRIMARY, SMALL, false, None, false, check),
         ),
     };
     let page = match &*state {
         State::Newer(commits) | State::Outdated(_, commits, _) => {
-            let list = commits.iter().fold(g.stack(12.0), |list, &(message, detail)| {
-                let commit = g.child(g.stack(2.0), g.text(message, 14.0, 600.0, TEXT));
-                g.child(list, g.child(commit, g.text(detail, 12.0, 0.0, MUTED)))
+            let list = commits.iter().fold(g.stack(8.0), |list, entry| {
+                let header = g.rich_text(
+                    &[(entry.short, Some(entry.url)), (entry.by, None)],
+                    12.0,
+                    LINK,
+                    open_url,
+                );
+                let card = g.child(g.card(4.0, 12.0, SURFACE, true), header);
+                g.child(list, g.child(card, g.text(entry.message, 14.0, 0.0, TEXT)))
             });
             g.child(page, list)
         }

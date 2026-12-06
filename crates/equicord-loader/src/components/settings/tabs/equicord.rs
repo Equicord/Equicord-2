@@ -4,11 +4,26 @@ use std::ffi::OsStr;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::plugins::intern;
 use crate::api::{recognition, settings_model};
 use crate::components::artwork;
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::patches::relaunch;
-use crate::{home, log};
+use crate::{home, log, plugins};
+
+const HASH: &str = env!("EQUICORD_GIT_HASH");
+const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
+const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
+
+static RESTART: AtomicBool = AtomicBool::new(false);
+
+fn set_restartable(key: &'static str, value: bool) {
+    settings_model::set(key, value);
+    RESTART.store(true, Ordering::Relaxed);
+}
 
 use crate::api::settings_model::ANALYTICS;
 #[cfg(windows)]
@@ -172,19 +187,42 @@ pub fn render(g: &Gpui) -> Div {
         ANALYTICS.label,
         "Block Discord's tracking analytics.",
         settings_model::get(ANALYTICS.key),
-        settings_model::set,
+        set_restartable,
     );
-    let client = g.child(client, analytics);
+    let mut client = g.child(client, analytics);
     #[cfg(windows)]
-    let client = g.child(
-        client,
-        g.switch_row(
-            CTRL_Q.key,
-            CTRL_Q.label,
-            "Alternative to Alt+F4.",
-            settings_model::get(CTRL_Q.key),
-            settings_model::set,
-        ),
+    {
+        client = g.child(
+            client,
+            g.switch_row(
+                CTRL_Q.key,
+                CTRL_Q.label,
+                "Alternative to Alt+F4.",
+                settings_model::get(CTRL_Q.key),
+                set_restartable,
+            ),
+        );
+    }
+    if RESTART.load(Ordering::Relaxed) {
+        let banner = g.child(
+            g.card(6.0, 12.0, SURFACE, true),
+            g.text("Restart required to apply client settings.", 14.0, 600.0, TEXT),
+        );
+        let banner = g.child(banner, g.button(g.div(), "Restart Now", 0, relaunch::request));
+        client = g.child(client, banner);
+    }
+    let short_hash = HASH.get(..7).unwrap_or(HASH);
+    let build_line = intern(format!(
+        "Equicord {} ({}) • {} {} • {} plugins loaded",
+        env!("CARGO_PKG_VERSION"),
+        if short_hash.is_empty() { "dev" } else { short_hash },
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        plugins::all().len(),
+    ));
+    let build_card = g.child(
+        g.child(g.card(4.0, 12.0, SURFACE, true), g.text("Build Info", 14.0, 600.0, TEXT)),
+        g.text(build_line, 13.0, 0.0, MUTED),
     );
     let content = g.child(g.stack(16.0), support);
     let content = if flags & recognition::CONTRIBUTOR != 0 {
@@ -224,5 +262,6 @@ pub fn render(g: &Gpui) -> Div {
     };
     let content = g.child(content, actions);
     let content = g.child(content, g.divider());
-    g.center(g.child(content, client))
+    let content = g.child(content, client);
+    g.center(g.child(content, build_card))
 }

@@ -7,12 +7,15 @@ use std::os::unix::ffi::OsStringExt;
 #[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use super::plugins::intern;
 use crate::api::notifications;
 use crate::api::settings_model::{self, Literal, TOGGLES};
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::log;
+use crate::patches::relaunch;
 use crate::plugins;
 
 #[cfg(windows)]
@@ -73,6 +76,8 @@ const OFN_FILEMUSTEXIST: u32 = 0x1000;
 #[cfg(windows)]
 const OFN_EXPLORER: u32 = 0x80000;
 
+const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
+const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
 const YELLOW: [f32; 4] = [0.11, 0.9, 0.55, 1.0];
 
@@ -81,6 +86,7 @@ const PRIMARY: u8 = 0;
 const SECONDARY: u8 = 1;
 
 static STATUS: Mutex<Option<&'static str>> = Mutex::new(None);
+static RESTART: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 fn pick(save: Option<&str>) -> Option<PathBuf> {
@@ -208,12 +214,40 @@ fn pick(save: Option<&str>) -> Option<PathBuf> {
 
 fn report(status: String) -> &'static str {
     log(&format!("settings: {status}"));
-    // Native text is borrowed for as long as Phoenix keeps the element.
-    let status: &'static str = Box::leak(status.into_boxed_str());
+    let status = intern(status);
     if let Ok(mut slot) = STATUS.lock() {
         *slot = Some(status);
     }
     status
+}
+
+fn finish_import(imported: Result<usize, String>) {
+    match imported {
+        Ok(0) => notifications::show(report(
+            "Failed to import settings: That file has no Equicord settings.".to_owned(),
+        )),
+        Ok(count) => {
+            RESTART.store(true, Ordering::Relaxed);
+            report(format!("Imported {count} settings."));
+            notifications::show("Settings successfully imported. Restart to apply changes!");
+        }
+        Err(err) => notifications::show(report(format!("Failed to import settings: {err}"))),
+    }
+}
+
+fn import_clipboard(_: &'static str) {
+    let Some(text) = Gpui.clipboard_text() else {
+        notifications::show(report("Clipboard does not contain text.".to_owned()));
+        return;
+    };
+    let toggles = TOGGLES
+        .iter()
+        .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
+    let keys = toggles.chain(plugins::setting_keys());
+    let imported = serde_json::from_str(&text)
+        .map_err(|err| err.to_string())
+        .and_then(|json| settings_model::import(&json, keys).map_err(|err| err.to_string()));
+    finish_import(imported);
 }
 
 // Parsed JSON takes many times the file's size in memory.
@@ -238,16 +272,7 @@ fn import_settings(label: &'static str) {
             .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
         let keys = toggles.chain(plugins::setting_keys());
         let imported = json.and_then(|json| settings_model::import(&json, keys).map_err(|err| err.to_string()));
-        match imported {
-            Ok(0) => notifications::show(report(
-                "Failed to import settings: That file has no Equicord settings.".to_owned(),
-            )),
-            Ok(count) => {
-                report(format!("Imported {count} settings."));
-                notifications::show("Settings successfully imported. Restart to apply changes!");
-            }
-            Err(err) => notifications::show(report(format!("Failed to import settings: {err}"))),
-        }
+        finish_import(imported);
     });
 }
 
@@ -301,7 +326,21 @@ pub fn render(g: &Gpui) -> Div {
         |_| {},
     );
     page = g.child(page, g.notice("icons/Warning.svg", YELLOW, warning));
-    page = g.child(page, heading("What's included in a backup", "• Plugin Settings"));
+    page = g.child(
+        page,
+        heading(
+            "What's included in a backup",
+            "• Plugin Settings & Enabled Plugins\n• Equicord Client Preferences (All Settings)",
+        ),
+    );
+    if RESTART.load(Ordering::Relaxed) {
+        let banner = g.child(
+            g.card(6.0, 12.0, SURFACE, true),
+            g.text("Restart required to apply imported settings.", 14.0, 600.0, TEXT),
+        );
+        let banner = g.child(banner, g.button(g.div(), "Restart Now", PRIMARY, relaunch::request));
+        page = g.child(page, banner);
+    }
     page = g.child(page, g.divider());
     page = g.child(
         page,
@@ -317,10 +356,17 @@ pub fn render(g: &Gpui) -> Div {
         SECONDARY,
         import_settings,
     );
-    page = g.child(
-        page,
-        g.button_for(import, "Import Plugins", "Import Plugins", PRIMARY, import_settings),
-    );
+    let mut import = g.button_for(import, "Import Plugins", "Import Plugins", PRIMARY, import_settings);
+    if g.can_paste() {
+        import = g.button_for(
+            import,
+            "Import from Clipboard",
+            "Import from Clipboard",
+            SECONDARY,
+            import_clipboard,
+        );
+    }
+    page = g.child(page, import);
     page = g.child(page, g.divider());
     page = g.child(
         page,

@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use super::plugins::intern;
+use crate::api::notifications;
 use crate::api::rest::{self, Response};
 use crate::api::settings_model::{self, Literal, TOGGLES};
 use crate::components::gpui::{Ask, Choice, Div, Gpui, SharedString};
@@ -13,17 +15,26 @@ const AUTHENTICATED: &str = "cloud.authenticated";
 const SYNC: &str = "cloud.settingsSync";
 const URL: &str = "cloud.url";
 const DEFAULT_URL: &str = "https://cloud.equicord.org/";
+const VENCORD_URL: &str = "https://api.vencord.dev/";
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const EQUICLOUD: &str = "https://github.com/Equicord/Equicloud";
 const POLICY: &str = "https://equicord.org/cloud/policy";
 
 // Label, URL, icon asset and where the icon comes from.
-const BACKENDS: [(&str, &str, &str, &str); 1] = [(
-    "Equicord Cloud",
-    DEFAULT_URL,
-    "equicord/cloud/equicord.png",
-    "https://equicord.org/assets/favicon.png",
-)];
+const BACKENDS: [(&str, &str, &str, &str); 2] = [
+    (
+        "Equicord Cloud",
+        DEFAULT_URL,
+        "equicord/cloud/equicord.png",
+        "https://equicord.org/assets/favicon.png",
+    ),
+    (
+        "Vencord Cloud",
+        VENCORD_URL,
+        "equicord/cloud/vencord.png",
+        "https://vencord.dev/assets/favicon.png",
+    ),
+];
 
 const DIRECTIONS: [Choice; 4] = [
     Choice {
@@ -47,6 +58,13 @@ const DIRECTIONS: [Choice; 4] = [
         icon: None,
     },
 ];
+
+const ERASE_SETTINGS: Ask = Ask {
+    title: "Delete Cloud Settings",
+    message: "Are you sure you want to delete your synced settings from the cloud? Your local settings won't be affected.",
+    confirm: "Delete Settings",
+    action: delete_settings,
+};
 
 const ERASE: Ask = Ask {
     title: "Delete Cloud Account",
@@ -75,11 +93,12 @@ static USER: Mutex<Option<String>> = Mutex::new(None);
 
 fn report(status: String) {
     log(&format!("cloud: {status}"));
+    let interned = intern(status);
     if let Ok(mut slot) = STATUS.lock() {
-        // Native text is borrowed for as long as Phoenix keeps the element.
-        *slot = Some(Box::leak(status.into_boxed_str()));
+        *slot = Some(interned);
     }
     BUSY.store(false, Ordering::Release);
+    notifications::show(interned);
 }
 
 fn begin() -> bool {
@@ -620,6 +639,7 @@ fn backend_icon(_: usize) -> Option<&'static str> {
 }
 
 pub fn render(g: &Gpui) -> Div {
+    let busy = BUSY.load(Ordering::Acquire);
     let status = STATUS.lock().ok().and_then(|status| *status);
     let authenticated = settings_model::get_or(AUTHENTICATED, false);
     let sync_on = settings_model::get_or(SYNC, false);
@@ -722,7 +742,7 @@ pub fn render(g: &Gpui) -> Div {
         MEDIUM,
         false,
         Some("icons/Refresh.svg"),
-        !authenticated,
+        !authenticated || busy,
         reauthorize,
     );
     page = g.child(page, row);
@@ -766,7 +786,7 @@ pub fn render(g: &Gpui) -> Div {
             style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
             style.put(style.layout.justify_content, 4u8);
         });
-        let button = g.button_with(cell, label, PRIMARY, MEDIUM, true, Some(icon), !sync, click);
+        let button = g.button_with(cell, label, PRIMARY, MEDIUM, true, Some(icon), !sync || busy, click);
         buttons = g.child(buttons, button);
     }
     page = g.child(page, buttons);
@@ -786,16 +806,30 @@ pub fn render(g: &Gpui) -> Div {
         "Permanently delete all your data from the cloud. This action cannot be undone and will remove all synced settings and any other data stored on the cloud backend.",
     );
     let row = g.style(g.flex(g.div()), |style| style.px::<2>(style.layout.gap, 8.0));
-    let row = g.button_with(
-        row,
-        "Delete Cloud Settings",
-        DANGER,
-        MEDIUM,
-        false,
-        Some("icons/Trash.svg"),
-        !sync,
-        delete_settings,
-    );
+    let trash = Some("icons/Trash.svg");
+    let settings_btn = g
+        .confirm_button(
+            g.div(),
+            "Delete Cloud Settings",
+            DANGER,
+            MEDIUM,
+            trash,
+            !sync || busy,
+            &ERASE_SETTINGS,
+        )
+        .unwrap_or_else(|| {
+            g.button_with(
+                g.div(),
+                "Delete Cloud Settings",
+                DANGER,
+                MEDIUM,
+                false,
+                trash,
+                !sync || busy,
+                delete_settings,
+            )
+        });
+    let row = g.child(row, settings_btn);
     let skull = Some("icons/Skull.svg");
     let account = g
         .confirm_button(
@@ -804,7 +838,7 @@ pub fn render(g: &Gpui) -> Div {
             DANGER_SECONDARY,
             MEDIUM,
             skull,
-            !authenticated,
+            !authenticated || busy,
             &ERASE,
         )
         .unwrap_or_else(|| {
@@ -819,7 +853,7 @@ pub fn render(g: &Gpui) -> Div {
                 MEDIUM,
                 false,
                 skull,
-                !authenticated,
+                !authenticated || busy,
                 delete_account,
             )
         });

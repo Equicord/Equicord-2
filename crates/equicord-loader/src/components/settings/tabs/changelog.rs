@@ -178,7 +178,11 @@ fn compare(from: &str, to: &str, done: impl FnOnce(Result<Value, String>) + Send
     let request = json!({
         "method": "GET",
         "path": format!("https://api.github.com/repos/{REPO}/compare/{from}...{to}"),
-        "headers": { "Accept": "application/vnd.github+json", "Cache-Control": "no-cache" },
+        "headers": {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Equicord/2.0",
+            "Cache-Control": "no-cache",
+        },
     });
     rest::external(&request, |result| {
         done(match result {
@@ -583,11 +587,11 @@ pub fn render(g: &Gpui) -> Div {
                 ),
                 g.text(intern(meta), 12.0, 0.0, MUTED),
             );
-            let chevron = match expanded {
-                true => "icons/ChevronSmallUp.svg",
-                false => "icons/ChevronSmallDown.svg",
+            let toggle_label = match expanded {
+                true => "Hide",
+                false => "Details",
             };
-            let actions = g.child(row(0), g.hover_icon(chevron, 18.0, MUTED, MUTED));
+            let actions = g.button_for(row(0), log.id, toggle_label, SECONDARY, expand);
             let actions = g.button_for(
                 actions,
                 intern(format!("{} clear", log.id)),
@@ -614,7 +618,7 @@ pub fn render(g: &Gpui) -> Div {
                     card = g.child(card, entry);
                 }
                 for entry in &log.commits {
-                    card = g.child(card, commit(entry, false));
+                    card = g.child(card, commit(entry, true));
                 }
             }
             page = g.child(page, card);

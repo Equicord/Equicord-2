@@ -2,11 +2,35 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use serde_json::Value;
 
+use super::plugins::intern;
 use crate::components::gpui::{Div, Gpui, SharedString};
+
+const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
+const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
+const BAR: [f32; 4] = [0.653, 0.86, 0.65, 0.75];
+const SECONDARY: u8 = 1;
+const SMALL: u8 = 1;
+const CENTER: u8 = 4;
+const SPACE_BETWEEN: u8 = 6;
+
+struct Row {
+    start: &'static str,
+    interval: &'static str,
+    delta: &'static str,
+    name: &'static str,
+    fraction: f32,
+}
+
+static REPORT: Mutex<Option<(&'static str, Vec<Row>)>> = Mutex::new(None);
+
+fn refresh() {
+    *REPORT.lock().unwrap_or_else(|err| err.into_inner()) = None;
+}
 
 #[derive(Default)]
 struct Trace {
@@ -181,6 +205,7 @@ fn read_trace(mut file: impl Read + Seek, pid: u32) -> io::Result<Trace> {
     Ok(trace)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn columns(trace: &Trace, first: u64) -> [String; 4] {
     let mut columns = std::array::from_fn(|_| String::new());
     let mut last = first;
@@ -221,31 +246,133 @@ fn columns(trace: &Trace, first: u64) -> [String; 4] {
     columns
 }
 
+fn build_rows(trace: &Trace, first: u64) -> Vec<Row> {
+    let total = trace
+        .events
+        .last()
+        .map_or(1, |event| event.uptime.saturating_sub(first).max(1)) as f32;
+    let mut out = Vec::with_capacity(trace.events.len());
+    let mut last = first;
+    for event in &trace.events {
+        let measured = match event.name.as_str() {
+            "store_hydrated" => "store hydrate took ",
+            "ready" => "ready took ",
+            "ready_supplemental" => "ready supplemental took ",
+            _ => "",
+        };
+        let delta = event
+            .delta
+            .or_else(|| {
+                trace
+                    .summary
+                    .split(" | ")
+                    .find_map(|field| field.strip_prefix(measured)?.strip_suffix(" ms")?.parse().ok())
+            })
+            .map(|ms| format!("{ms:.0}ms"))
+            .unwrap_or_else(|| "-".to_owned());
+        let name = match event.name.as_str() {
+            "gateway_connect" => "Gateway connect",
+            "identify" => "Gateway IDENTIFY",
+            "gateway_hello" => "Gateway HELLO",
+            "ready" => "Gateway READY",
+            "ready_supplemental" => "Gateway READY Supplemental",
+            "fully_loaded" => "Fully loaded",
+            _ => &event.name,
+        };
+        let start_ms = event.uptime.saturating_sub(first);
+        let interval_ms = event.uptime.saturating_sub(last);
+        out.push(Row {
+            start: intern(format!("{:.3}s", start_ms as f64 / 1000.0)),
+            interval: intern(format!("+{:.3}s", interval_ms as f64 / 1000.0)),
+            delta: intern(delta),
+            name: intern(name.to_owned()),
+            fraction: (interval_ms as f32 / total).clamp(0.0, 1.0),
+        });
+        last = event.uptime;
+    }
+    out
+}
+
 pub fn render(g: &Gpui) -> Div {
-    // The native elements borrow their text.
-    static REPORT: OnceLock<(String, Option<[String; 4]>)> = OnceLock::new();
-    let (summary, values) = REPORT.get_or_init(|| match load() {
+    let mut guard = REPORT.lock().unwrap_or_else(|err| err.into_inner());
+    let (summary, rows) = guard.get_or_insert_with(|| match load() {
         Ok(trace) => match trace.events.first() {
             Some(first) => (
-                format!("Trace ended at {}", trace.end),
-                Some(columns(&trace, first.uptime)),
+                intern(format!(
+                    "Trace ended at {} ({} events)",
+                    trace.end,
+                    trace.events.len()
+                )),
+                build_rows(&trace, first.uptime),
             ),
-            None => ("Phoenix has not recorded any startup timings.".into(), None),
+            None => ("Phoenix has not recorded any startup timings.", Vec::new()),
         },
-        Err(err) => (format!("Unable to read Phoenix startup timings: {err}"), None),
+        Err(err) => (intern(format!("Unable to read Phoenix startup timings: {err}")), Vec::new()),
     });
+    let summary = *summary;
     let heading = g.text_block(&SharedString::new("Startup Timings"), &SharedString::new(summary));
-    let Some(values) = values else { return heading };
+    let header_row = g.style(g.flex(g.div()), |style| {
+        style.put(style.layout.align_items, CENTER);
+        style.put(style.layout.justify_content, SPACE_BETWEEN);
+        style.px::<2>(style.layout.gap, 8.0);
+    });
+    let header_row = g.child(header_row, heading);
+    let header_row = g.button_with(header_row, "Refresh", SECONDARY, SMALL, false, None, false, refresh);
+    let mut page = g.child(g.stack(12.0), header_row);
+    if rows.is_empty() {
+        return g.center(page);
+    }
 
-    let mut table = g.gap(g.flex(g.div()), 18.0);
-    for (title, values) in ["Start", "Interval", "Delta", "Event"].into_iter().zip(values) {
+    let cell = |text: &'static str, width: f32, bold: bool, color: [f32; 4]| {
+        let box_div = g.style(g.div(), |style| {
+            style.px::<1>(style.layout.size, width);
+            style.put(style.layout.flex_shrink, 1u64);
+        });
+        g.child(box_div, g.text(text, 13.0, if bold { 700.0 } else { 0.0 }, color))
+    };
+    let make_row = |start, interval, delta, name, bar_width: Option<f32>, bold: bool, color: [f32; 4]| {
+        let mut r = g.style(g.flex(g.div()), |style| {
+            style.px::<2>(style.layout.gap, 12.0);
+            style.put(style.layout.align_items, CENTER);
+        });
+        r = g.child(r, cell(start, 68.0, bold, color));
+        r = g.child(r, cell(interval, 76.0, bold, color));
+        r = g.child(r, cell(delta, 60.0, bold, color));
+        let event_col = g.style(g.stack(3.0), |style| {
+            style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
+        });
+        let mut event_col = g.child(event_col, g.text(name, 13.0, if bold { 700.0 } else { 0.0 }, color));
+        if let Some(px) = bar_width.filter(|&w| w >= 2.0) {
+            let bar = g.style(g.div(), |style| {
+                style.px::<1>(style.layout.size, px);
+                style.px::<1>(style.layout.size + 8, 3.0);
+                style.px::<4>(style.layout.corner_radii, 2.0);
+                style.background(BAR);
+            });
+            event_col = g.child(event_col, bar);
+        }
+        g.child(r, event_col)
+    };
+
+    let mut table = g.card(6.0, 12.0, SURFACE, true);
+    table = g.child(table, make_row("Start", "Interval", "Delta", "Event", None, true, TEXT));
+    table = g.child(table, g.divider());
+    for row in rows.iter() {
         table = g.child(
             table,
-            g.text_block(&SharedString::new(title), &SharedString::new(values)),
+            make_row(
+                row.start,
+                row.interval,
+                row.delta,
+                row.name,
+                Some(row.fraction * 180.0),
+                false,
+                MUTED,
+            ),
         );
     }
-    let page = g.gap(g.flex_col(g.flex(g.div())), 12.0);
-    g.child(g.child(page, heading), table)
+    page = g.child(page, table);
+    g.center(page)
 }
 
 #[cfg(test)]

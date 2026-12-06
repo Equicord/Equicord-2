@@ -98,7 +98,20 @@ fn play_audio(args: &Value) -> Result<Value, String> {
         }
         #[cfg(windows)]
         {
-            let _ = (path, volume);
+            let _ = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "Add-Type -AssemblyName presentationCore; $p = New-Object System.Windows.Media.MediaPlayer; $p.Open([Uri]$env:EQ_AUDIO_PATH); $p.Volume = [double]$env:EQ_AUDIO_VOL; $p.Play(); Start-Sleep -Seconds 5",
+                ])
+                .env("EQ_AUDIO_PATH", &path)
+                .env("EQ_AUDIO_VOL", format!("{:.2}", volume.clamp(0.0, 1.0)))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     });
     Ok(Value::Null)
@@ -146,7 +159,22 @@ fn speak(args: &Value) -> Result<Value, String> {
         }
         #[cfg(windows)]
         {
-            let _ = (text, rate, voice);
+            let sapi_rate = ((rate - 1.0) * 5.0).round().clamp(-10.0, 10.0) as i32;
+            let _ = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = [int]$env:EQ_TTS_RATE; if ($env:EQ_TTS_VOICE) { try { $s.SelectVoice($env:EQ_TTS_VOICE) } catch {} }; $s.Speak($env:EQ_TTS_TEXT)",
+                ])
+                .env("EQ_TTS_TEXT", &text)
+                .env("EQ_TTS_RATE", sapi_rate.to_string())
+                .env("EQ_TTS_VOICE", voice.unwrap_or_default())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     });
     Ok(Value::Null)
@@ -199,8 +227,74 @@ fn open_external(args: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+fn copy_to_clipboard(args: &Value) -> Result<Value, String> {
+    use std::io::Write;
+    let text = args[0].as_str().ok_or("copyToClipboard expects a string")?;
+
+    let try_pipe = |program: &str, cmd_args: &[&str]| -> bool {
+        let Ok(mut child) = std::process::Command::new(program)
+            .args(cmd_args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        child.wait().is_ok_and(|s| s.success())
+    };
+
+    #[cfg(target_os = "macos")]
+    let ok = try_pipe("/usr/bin/pbcopy", &[]);
+    #[cfg(windows)]
+    let ok = try_pipe("clip.exe", &[]);
+    #[cfg(target_os = "linux")]
+    let ok = try_pipe("wl-copy", &[]) || try_pipe("xclip", &["-selection", "clipboard"]);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    let ok = {
+        let _ = (&try_pipe, text);
+        false
+    };
+
+    Ok(Value::Bool(ok))
+}
+
+fn read_clipboard(_args: &Value) -> Result<Value, String> {
+    let try_read = |program: &str, cmd_args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new(program)
+            .args(cmd_args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    #[cfg(target_os = "macos")]
+    let text = try_read("/usr/bin/pbpaste", &[]);
+    #[cfg(windows)]
+    let text = try_read(
+        "powershell.exe",
+        &["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard -Raw"],
+    );
+    #[cfg(target_os = "linux")]
+    let text = try_read("wl-paste", &["-n"]).or_else(|| try_read("xclip", &["-selection", "clipboard", "-o"]));
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    let text = {
+        let _ = try_read;
+        None::<String>
+    };
+
+    Ok(Value::String(text.unwrap_or_default()))
+}
+
 pub fn register_os() {
     register("playAudio", play_audio);
     register("speak", speak);
     register("openExternal", open_external);
+    register("copyToClipboard", copy_to_clipboard);
+    register("readClipboard", read_clipboard);
 }

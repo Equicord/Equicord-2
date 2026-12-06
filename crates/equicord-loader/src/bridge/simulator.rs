@@ -702,7 +702,12 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
         assert_eq!(status_patches, ["dnd", "online"]);
     }
 
-    // 9. Every OptionType.COMPONENT UI renders cleanly through the live worker thread:
+    // 9. Verify the shared Rust `api::state` store stayed hydrated across the full 115-plugin session:
+    assert_eq!(crate::api::state::query("me", "", "")["id"], "100");
+    assert_eq!(crate::api::state::query("channel", "1001", "")["name"], "general-chat");
+    assert!(!crate::api::state::query("messages", "1001", "50").as_array().unwrap().is_empty());
+
+    // 10. Every OptionType.COMPONENT UI renders cleanly through the live worker thread:
     for (plugin, key) in [
         ("TextReplace", "replace"),
         ("BlockKeywords", "regexHelper"),

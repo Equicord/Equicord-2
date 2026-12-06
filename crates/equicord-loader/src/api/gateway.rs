@@ -119,11 +119,15 @@ pub struct Dispatch {
     event: String,
     data: String,
     after: Vec<After>,
+    ingest_state: bool,
     pub frame: Option<Vec<u8>>,
 }
 
 impl Dispatch {
     pub fn finish(self) {
+        if self.ingest_state {
+            crate::api::state::ingest(&self.event, &self.data);
+        }
         for handler in self.after {
             handler(&self.event, &self.data);
         }
@@ -157,13 +161,12 @@ pub fn local(event: &str, data: String) -> Option<Verdict> {
 // Runs the before handlers on a JSON frame. None means nobody listens, so the
 // original frame goes through untouched.
 pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
-    if ENTRIES.read().map_or(true, |entries| entries.is_empty()) {
-        return None;
-    }
+    let entries_empty = ENTRIES.read().map_or(true, |entries| entries.is_empty());
     let mut envelope: BTreeMap<&str, &RawValue> = serde_json::from_slice(frame).ok()?;
     let event: String = serde_json::from_str(envelope.get("t")?.get()).ok()?;
-    let handlers = handlers(&event);
-    if handlers.is_empty() {
+    let ingest_state = crate::api::state::interested(&event);
+    let handlers = if entries_empty { Vec::new() } else { handlers(&event) };
+    if handlers.is_empty() && !ingest_state {
         return None;
     }
 
@@ -192,6 +195,7 @@ pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
                         event,
                         data,
                         after: Vec::new(),
+                        ingest_state: false,
                         frame,
                     });
                 }
@@ -209,6 +213,7 @@ pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
         event,
         data,
         after,
+        ingest_state,
         frame,
     })
 }

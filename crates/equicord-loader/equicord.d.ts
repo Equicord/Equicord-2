@@ -133,6 +133,32 @@ declare namespace Equicord {
         onBeforeMessageEdit?(channelId: string, messageId: string, message: Equicord.EditedMessage): void | Equicord.Cancel;
         /** Runs before any Discord REST request is sent. Mutate request.body to rewrite JSON, return { cancel: true } to cancel. */
         onBeforeRestRequest?(request: Equicord.OutgoingRestRequest): void | Equicord.Cancel;
+        /** Declarative slash commands registered automatically while the plugin is running. */
+        commands?: readonly Equicord.SlashCommand[];
+    }
+
+    interface CommandContext {
+        readonly channelId: string;
+        readonly content: string;
+        readonly rawArgs: string;
+        readonly args: readonly string[];
+        readonly message: Equicord.OutgoingMessage;
+    }
+
+    type CommandResult = void | { content: string; } | { reply: string; } | { cancel: boolean; };
+
+    interface SlashCommand {
+        readonly name: string;
+        readonly description?: string;
+        readonly usage?: string;
+        execute(ctx: CommandContext): CommandResult;
+    }
+
+    interface CommandInfo {
+        readonly plugin: string;
+        readonly name: string;
+        readonly description: string;
+        readonly usage: string;
     }
 
     interface OutgoingRestRequest {
@@ -200,6 +226,8 @@ declare namespace Equicord {
         playAudio?(url: string, volume?: number): void;
         speak?(text: string, rate?: number, volume?: number, voice?: string): void;
         openExternal?(url: string): void;
+        copyToClipboard?(text: string): boolean;
+        readClipboard?(): string;
     }
 }
 
@@ -227,6 +255,29 @@ declare const equicord: {
         set(key: string, value: Equicord.Json): void;
         delete(key: string): void;
     };
+    /** Shared live Discord client state hydrated once in Rust from Gateway events. */
+    readonly stores: {
+        me(): Record<string, any> | undefined;
+        status(): { status: string; activities: any[]; };
+        user(id: string): Record<string, any> | undefined;
+        guild(id: string): Record<string, any> | undefined;
+        guilds(): Record<string, any>[];
+        channel(id: string): Record<string, any> | undefined;
+        channels(guildId?: string): Record<string, any>[];
+        relationship(userId: string): Record<string, any> | undefined;
+        friends(): Record<string, any>[];
+        blocked(): Record<string, any>[];
+        voiceState(userId: string): Record<string, any> | undefined;
+        voiceChannelUsers(channelId: string): Record<string, any>[];
+        presence(userId: string): Record<string, any> | undefined;
+        messages(channelId: string, limit?: number): Record<string, any>[];
+        message(channelId: string, messageId: string): Record<string, any> | undefined;
+    };
+    /** Cross-plugin slash command registry. */
+    readonly commands: {
+        register(command: Equicord.SlashCommand): () => void;
+        list(): Equicord.CommandInfo[];
+    };
     /** Both return a function that removes the handler. Handlers are removed when the plugin stops. */
     readonly gateway: {
         on(event: string, handler: Equicord.Listener): () => void;
@@ -252,6 +303,8 @@ declare const equicord: {
         onBeforeEdit(
             handler: (channelId: string, messageId: string, message: Equicord.EditedMessage) => void | Equicord.Cancel,
         ): () => void;
+        /** Delivers an ephemeral local bot/system message in the channel (currently routed via toast). */
+        sendBotMessage(channelId: string, message: string | { title?: string; content: string; }): void;
     };
     /** Users Phoenix has cached, and the signed in user. Undefined for anyone else. */
     readonly users: {
@@ -273,7 +326,7 @@ declare function setInterval(fn: (...args: any[]) => void, delay?: number, ...ar
 declare function clearTimeout(id?: number): void;
 declare function clearInterval(id?: number): void;
 
-/** Only https:// URLs, sent without Discord's token. Resolves for any status like the web fetch. Windows only for now. */
+/** Only https:// URLs, sent without Discord's token. Resolves for any status like the web fetch. */
 declare function fetch(url: string | URL, init?: Equicord.FetchInit): Promise<Equicord.FetchResponse>;
 
 declare class URL {

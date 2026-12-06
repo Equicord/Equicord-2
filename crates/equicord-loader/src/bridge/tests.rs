@@ -3636,3 +3636,105 @@ fn batch4_commands_plus_reacts_search_cancel_friend_custom_status_and_voice_chat
         plugins::unregister(p);
     }
 }
+
+#[test]
+fn shared_stores_commands_registry_and_send_bot_message_work_end_to_end() {
+    static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    TOASTS.lock().unwrap().clear();
+    plugins::natives::register("showToast", |args| {
+        TOASTS.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+
+    crate::api::state::reset();
+    let mut rig = Rig::new();
+
+    // Hydrate the shared Rust client state via real wire-level gateway::inbound() frames.
+    let feed = |event: &str, data: Value| {
+        let frame = json!({ "op": 0, "s": 1, "t": event, "d": data }).to_string();
+        if let Some(dispatch) = crate::api::gateway::inbound(frame.as_bytes()) {
+            dispatch.finish();
+        }
+    };
+    feed(
+        "READY",
+        json!({
+            "user": { "id": "100", "username": "jake" },
+            "sessions": [{ "status": "dnd", "activities": [{ "type": 0, "name": "RustRover" }] }],
+            "relationships": [{ "id": "200", "type": 1 }, { "id": "300", "type": 2 }],
+            "private_channels": [{ "id": "dm1", "type": 1, "recipients": [{ "id": "200", "username": "alice" }] }],
+            "guilds": [{
+                "id": "g1",
+                "name": "Equicord Lab",
+                "channels": [{ "id": "c1", "name": "general", "type": 0 }],
+                "voice_states": [{ "user_id": "200", "channel_id": "vc1", "self_mute": true }],
+                "presences": [{ "user": { "id": "200" }, "status": "online", "client_status": { "desktop": "online" } }]
+            }]
+        }),
+    );
+    feed(
+        "MESSAGE_CREATE",
+        json!({ "id": "m1", "channel_id": "c1", "author": { "id": "200", "username": "alice" }, "content": "hello store" }),
+    );
+    feed(
+        "MESSAGE_UPDATE",
+        json!({ "id": "m1", "channel_id": "c1", "content": "hello updated store" }),
+    );
+
+    // Plugin queries `equicord.stores` directly AND declares declarative `commands`!
+    rig.load(
+        "TestBackendStoresAndCmds",
+        r#"equicord.definePlugin({
+            commands: [
+                {
+                    name: "whoami",
+                    description: "Print current user and guild count",
+                    execute() {
+                        const me = equicord.stores.me();
+                        const st = equicord.stores.status();
+                        const guilds = equicord.stores.guilds();
+                        const friends = equicord.stores.friends();
+                        const blocked = equicord.stores.blocked();
+                        const vc = equicord.stores.voiceChannelUsers("vc1");
+                        const msg = equicord.stores.message("c1", "m1");
+                        return {
+                            content: `${me.username}:${st.status}:g=${guilds.length}:f=${friends.length}:b=${blocked.length}:vc=${vc.length}:${msg.content}`
+                        };
+                    }
+                },
+                {
+                    name: "cmds",
+                    description: "List all commands via local bot reply",
+                    execute(ctx) {
+                        const names = equicord.commands.list().map(c => c.name).join(",");
+                        return { reply: `args=${ctx.args.join("|")} list=${names}` };
+                    }
+                }
+            ]
+        })"#,
+    );
+
+    assert_eq!(
+        rig.send("/whoami"),
+        "jake:dnd:g=1:f=1:b=1:vc=1:hello updated store"
+    );
+
+    let cmd_payload = json!({ "channelId": "c1", "content": "/cmds alpha beta", "nonce": "2" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &cmd_payload), Some(Verdict::Drop)));
+    assert!(
+        TOASTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.contains("args=alpha|beta") && t.contains("cmds") && t.contains("whoami")),
+        "toasts={:?}",
+        *TOASTS.lock().unwrap()
+    );
+
+    // Disabling the plugin removes its commands from the Rust registry automatically.
+    settings_model::set("plugins.TestBackendStoresAndCmds.enabled", false);
+    rig.engine
+        .handle(Task::Setting("plugins.TestBackendStoresAndCmds.enabled".to_owned()));
+    assert_eq!(crate::api::commands::list(), json!([]));
+    crate::api::state::reset();
+}

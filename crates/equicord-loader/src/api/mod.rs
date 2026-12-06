@@ -1,8 +1,10 @@
+pub mod commands;
 pub mod gateway;
 pub mod notifications;
 pub mod recognition;
 pub mod rest;
 pub mod settings_model;
+pub mod state;
 pub mod users;
 
 // GPUI's `SharedString` (`&'static str` variant: tag = 0x18).

@@ -389,6 +389,30 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             });
         })?,
     )?;
+    host.set(
+        "storeQuery",
+        Function::new(ctx.clone(), |op: String, arg1: String, arg2: String| {
+            crate::api::state::query(&op, &arg1, &arg2).to_string()
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "registerCommand",
+        Function::new(ctx.clone(), move |cmd: String, desc: String, usage: String| {
+            crate::api::commands::register(&owner, &cmd, &desc, &usage);
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "unregisterCommand",
+        Function::new(ctx.clone(), move |cmd: String| {
+            crate::api::commands::unregister(&owner, &cmd);
+        })?,
+    )?;
+    host.set(
+        "listCommands",
+        Function::new(ctx.clone(), || crate::api::commands::list().to_string())?,
+    )?;
     host.set("natives", Function::new(ctx.clone(), || plugins::natives::names())?)?;
     host.set(
         "callNative",
@@ -579,6 +603,7 @@ impl Engine {
             unsubscribe(&self.shared, name, &kind, &event);
         }
         self.shared.timers.borrow_mut().retain(|_, owner| owner != name);
+        crate::api::commands::clear_owner(name);
     }
 
     fn stop(&mut self, index: usize) {

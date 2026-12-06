@@ -539,6 +539,93 @@
         };
     }
 
+    const queryStore = (op, a = "", b = "") => {
+        const raw = host.storeQuery(String(op), String(a ?? ""), String(b ?? ""));
+        const parsed = raw ? JSON.parse(raw) : null;
+        return parsed === null ? undefined : parsed;
+    };
+
+    const stores = Object.freeze({
+        me: () => queryStore("me"),
+        status: () => queryStore("status") ?? { status: "online", activities: [] },
+        user: id => queryStore("user", String(id)),
+        guild: id => queryStore("guild", String(id)),
+        guilds: () => queryStore("guilds") ?? [],
+        channel: id => queryStore("channel", String(id)),
+        channels: guildId => queryStore("channels", guildId ? String(guildId) : "") ?? [],
+        relationship: userId => queryStore("relationship", String(userId)),
+        friends: () => queryStore("relationships", "1") ?? [],
+        blocked: () => queryStore("relationships", "2") ?? [],
+        voiceState: userId => queryStore("voiceState", String(userId)),
+        voiceChannelUsers: channelId => queryStore("voiceChannelUsers", String(channelId)) ?? [],
+        presence: userId => queryStore("presence", String(userId)),
+        messages: (channelId, limit = 50) => queryStore("messages", String(channelId), String(limit)) ?? [],
+        message: (channelId, messageId) => queryStore("message", String(channelId), String(messageId)),
+    });
+
+    const sendBotMessage = (_channelId, opts) => {
+        const title = typeof opts === "string" ? "" : (opts?.title ?? "");
+        const body = typeof opts === "string" ? opts : (opts?.content ?? "");
+        const text = title && body ? `${title}: ${body}` : (body || title);
+        if (text) native.showToast?.(text);
+    };
+
+    const registeredCommands = new Map();
+    const registerCommand = cmd => {
+        if (!cmd || typeof cmd.name !== "string" || typeof cmd.execute !== "function") {
+            throw new TypeError("command requires name and execute");
+        }
+        const key = cmd.name.trim().replace(/^\/+/, "").toLowerCase();
+        if (!key) throw new TypeError("command name must not be empty");
+        const desc = typeof cmd.description === "string" ? cmd.description : "";
+        const usage = typeof cmd.usage === "string" ? cmd.usage : `/${key}`;
+        host.registerCommand(key, desc, usage);
+
+        const unsub = listen("before")("equicord:send", message => {
+            const raw = typeof message?.content === "string" ? message.content.trim() : "";
+            if (!raw.startsWith("/")) return message;
+            const prefix = `/${key}`;
+            const lower = raw.toLowerCase();
+            if (lower !== prefix && !lower.startsWith(`${prefix} `) && !lower.startsWith(`${prefix}\n`)) {
+                return message;
+            }
+            const rawArgs = raw.slice(prefix.length).trim();
+            const args = rawArgs ? rawArgs.split(/\s+/) : [];
+            const res = cmd.execute({
+                channelId: message.channelId,
+                content: raw,
+                rawArgs,
+                args,
+                message,
+            });
+            if (res && typeof res === "object") {
+                if (typeof res.content === "string") {
+                    message.content = res.content;
+                    return message;
+                }
+                if (typeof res.reply === "string") {
+                    sendBotMessage(message.channelId, { content: res.reply });
+                    return false;
+                }
+                if (res.cancel === false) return message;
+            }
+            return false;
+        });
+
+        const cleanup = () => {
+            unsub();
+            registeredCommands.delete(key);
+            host.unregisterCommand(key);
+        };
+        registeredCommands.set(key, cleanup);
+        return cleanup;
+    };
+
+    const commands = Object.freeze({
+        register: registerCommand,
+        list: () => JSON.parse(host.listCommands() || "[]"),
+    });
+
     const equicord = Object.freeze({
         name: manifest.name,
         manifest: Object.freeze(manifest),
@@ -547,6 +634,8 @@
         definePluginSettings,
         log,
         storage,
+        stores,
+        commands,
         gateway: Object.freeze({ before: listen("before"), on: listen("after") }),
         RestAPI: Object.freeze({
             get: request("GET"), post: request("POST"), put: request("PUT"), patch: request("PATCH"), del: request("DELETE"),
@@ -566,6 +655,7 @@
                 if (handler(message.channelId, message.messageId, message)?.cancel) return false;
                 return message;
             }),
+            sendBotMessage,
         }),
         users: Object.freeze({
             get(id) {
@@ -616,6 +706,9 @@
             if (plugin.onBeforeMessageSend) equicord.messages.onBeforeSend(plugin.onBeforeMessageSend.bind(plugin));
             if (plugin.onBeforeMessageEdit) equicord.messages.onBeforeEdit(plugin.onBeforeMessageEdit.bind(plugin));
             if (plugin.onBeforeRestRequest) equicord.RestAPI.onBeforeRequest(plugin.onBeforeRestRequest.bind(plugin));
+            if (Array.isArray(plugin.commands)) {
+                for (const cmd of plugin.commands) registerCommand(cmd);
+            }
             const result = plugin.start?.();
             if (result instanceof Promise) result.catch(error => log.error("start:", error));
         },
@@ -627,6 +720,7 @@
             }
             for (const id of timers.keys()) host.clearTimer(id);
             timers.clear();
+            registeredCommands.clear();
         },
         before(event, json) {
             let value = JSON.parse(json);

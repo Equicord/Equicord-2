@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn locates_the_entry() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
@@ -102,20 +102,23 @@ mod tests {
 
     #[test]
     fn the_entry_reads_six_arguments() {
-        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let (start, end) = super::locate(&image).unwrap();
-        let abi = arguments::abi(&image).unwrap();
-        assert_eq!(
-            arguments::read(
-                image.read(start, end - start).unwrap(),
-                start,
-                abi,
-                arguments::stack_probe(&image, abi)
-            ),
-            Ok(6)
-        );
-        assert_eq!(super::entry(&image), Ok(start));
+        for (variable, expected) in [("EQUICORD_TEST_PE", 6), ("EQUICORD_TEST_MACHO", 8)] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            let (start, end) = super::locate(&image).unwrap();
+            let abi = arguments::abi(&image).unwrap();
+            assert_eq!(
+                arguments::read(
+                    image.read(start, end - start).unwrap(),
+                    start,
+                    abi,
+                    arguments::stack_probe(&image, abi)
+                ),
+                Ok(expected),
+                "{variable}"
+            );
+            assert_eq!(super::entry(&image), Ok(start), "{variable}");
+        }
     }
 }

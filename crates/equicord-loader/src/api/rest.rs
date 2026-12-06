@@ -12,10 +12,10 @@ pub struct Response {
     pub bytes: Vec<u8>,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 type Done = Box<dyn FnOnce(Result<Response, String>) + Send>;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use native::{core, defaults, install, put_body, resolved, take_bytes, Layout, StaticBytesVtable};
 
 // request is {"method", "path", "body"?, "headers"?}.
@@ -25,9 +25,9 @@ pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 
     if !path.starts_with('/') || path.starts_with("//") {
         return done(Err("url must be an API path like /users/@me".to_owned()));
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     native::send(&request, false, Box::new(done));
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     done(Err("RestAPI is not available on this platform yet".to_owned()));
 }
 
@@ -41,18 +41,226 @@ pub fn external_raw(request: &Value, body: Vec<u8>, done: impl FnOnce(Result<Res
     fetch(request, Some((body, "application/octet-stream")), Box::new(done));
 }
 
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
 fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
     if !request["path"].as_str().unwrap_or_default().starts_with("https://") {
         return done(Err("url must start with https://".to_owned()));
     }
     #[cfg(windows)]
     native::external(request, body, done);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    macos_http::external(request, body, done);
+    #[cfg(not(any(windows, target_os = "macos")))]
     done(Err("RestAPI is not available on this platform yet".to_owned()));
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+pub fn download_https(url: &str) -> Option<Vec<u8>> {
+    macos_http::download(url)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_http {
+    use std::collections::BTreeMap;
+    use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
+    use std::sync::Once;
+
+    use serde_json::Value;
+
+    use super::{Done, Response};
+
+    #[repr(C)]
+    struct CurlSlist {
+        _private: [u8; 0],
+    }
+
+    #[link(name = "curl")]
+    extern "C" {
+        fn curl_global_init(flags: c_long) -> c_int;
+        fn curl_easy_init() -> *mut c_void;
+        fn curl_easy_cleanup(curl: *mut c_void);
+        fn curl_easy_setopt(curl: *mut c_void, option: c_int, ...) -> c_int;
+        fn curl_easy_perform(curl: *mut c_void) -> c_int;
+        fn curl_easy_getinfo(curl: *mut c_void, info: c_int, ...) -> c_int;
+        fn curl_easy_strerror(code: c_int) -> *const c_char;
+        fn curl_slist_append(list: *mut CurlSlist, string: *const c_char) -> *mut CurlSlist;
+        fn curl_slist_free_all(list: *mut CurlSlist);
+    }
+
+    const CURL_GLOBAL_DEFAULT: c_long = 3;
+    const CURLOPT_WRITEDATA: c_int = 10001;
+    const CURLOPT_URL: c_int = 10002;
+    const CURLOPT_POSTFIELDS: c_int = 10015;
+    const CURLOPT_HTTPHEADER: c_int = 10023;
+    const CURLOPT_HEADERDATA: c_int = 10029;
+    const CURLOPT_CUSTOMREQUEST: c_int = 10036;
+    const CURLOPT_WRITEFUNCTION: c_int = 20011;
+    const CURLOPT_HEADERFUNCTION: c_int = 20079;
+    const CURLOPT_TIMEOUT: c_int = 13;
+    const CURLOPT_FOLLOWLOCATION: c_int = 52;
+    const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
+    const CURLOPT_NOSIGNAL: c_int = 99;
+    const CURLINFO_RESPONSE_CODE: c_int = 0x20_0002;
+    const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+    extern "C" fn write_body(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
+        let Some(len) = size.checked_mul(nmemb) else {
+            return 0;
+        };
+        // SAFETY: userdata is a `&mut Vec<u8>` valid for the duration of `curl_easy_perform`.
+        let out = unsafe { &mut *(userdata as *mut Vec<u8>) };
+        if out.len().saturating_add(len) > MAX_RESPONSE_BYTES {
+            return 0;
+        }
+        if len > 0 {
+            // SAFETY: libcurl guarantees `ptr` is valid for `len` bytes.
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
+        }
+        len
+    }
+
+    extern "C" fn write_header(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
+        let Some(len) = size.checked_mul(nmemb) else {
+            return 0;
+        };
+        if len == 0 {
+            return 0;
+        }
+        // SAFETY: userdata is a `&mut BTreeMap<String, String>` valid for `curl_easy_perform`.
+        let headers = unsafe { &mut *(userdata as *mut BTreeMap<String, String>) };
+        // SAFETY: libcurl guarantees `ptr` is valid for `len` bytes.
+        let line = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with("HTTP/") {
+            headers.clear();
+        } else if let Some((name, value)) = trimmed.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+        len
+    }
+
+    fn perform(
+        method: &str,
+        url: &str,
+        req_headers: &[(String, String)],
+        body: Option<(Vec<u8>, &'static str)>,
+    ) -> Result<Response, String> {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            // SAFETY: called once before any easy handle is created.
+            unsafe {
+                curl_global_init(CURL_GLOBAL_DEFAULT);
+            }
+        });
+        let url_c = CString::new(url).map_err(|_| "url contains NUL byte".to_owned())?;
+        let method_c = CString::new(method).map_err(|_| "method contains NUL byte".to_owned())?;
+        // SAFETY: libcurl easy handle lifecycle is confined to this function.
+        unsafe {
+            let curl = curl_easy_init();
+            if curl.is_null() {
+                return Err("curl_easy_init failed".to_owned());
+            }
+            let mut body_out = Vec::<u8>::new();
+            let mut headers_out = BTreeMap::<String, String>::new();
+            let mut slist: *mut CurlSlist = std::ptr::null_mut();
+
+            let mut has_ct = false;
+            for (k, v) in req_headers {
+                if k.eq_ignore_ascii_case("content-type") {
+                    has_ct = true;
+                }
+                if let Ok(line) = CString::new(format!("{k}: {v}")) {
+                    slist = curl_slist_append(slist, line.as_ptr());
+                }
+            }
+            if let Some((_, default_ct)) = &body {
+                if !has_ct {
+                    if let Ok(line) = CString::new(format!("content-type: {default_ct}")) {
+                        slist = curl_slist_append(slist, line.as_ptr());
+                    }
+                }
+            }
+
+            curl_easy_setopt(curl, CURLOPT_URL, url_c.as_ptr());
+            curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method_c.as_ptr());
+            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1 as c_long);
+            curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1 as c_long);
+            curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30 as c_long);
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_body as *const c_void);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, (&mut body_out as *mut Vec<u8>).cast::<c_void>());
+            curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, write_header as *const c_void);
+            curl_easy_setopt(
+                curl,
+                CURLOPT_HEADERDATA,
+                (&mut headers_out as *mut BTreeMap<String, String>).cast::<c_void>(),
+            );
+            if !slist.is_null() {
+                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
+            }
+            let body_buf = body.map(|(bytes, _)| bytes);
+            if let Some(bytes) = &body_buf {
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, bytes.as_ptr());
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, bytes.len() as i64);
+            }
+
+            let code = curl_easy_perform(curl);
+            let mut status: c_long = 0;
+            if code == 0 {
+                curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &mut status as *mut c_long);
+            }
+            if !slist.is_null() {
+                curl_slist_free_all(slist);
+            }
+            curl_easy_cleanup(curl);
+
+            if code != 0 {
+                let err = CStr::from_ptr(curl_easy_strerror(code)).to_string_lossy().into_owned();
+                return Err(err);
+            }
+            let text = String::from_utf8_lossy(&body_out).into_owned();
+            Ok(Response {
+                status: status as u16,
+                headers: headers_out,
+                text,
+                bytes: body_out,
+            })
+        }
+    }
+
+    pub fn external(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
+        #[cfg(test)]
+        {
+            let _ = (request, body);
+            return done(Err("fetch is disabled in offline unit tests".to_owned()));
+        }
+        #[cfg(not(test))]
+        {
+            let method = request["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
+            let url = request["path"].as_str().unwrap_or_default().to_owned();
+            let mut headers = Vec::new();
+            if let Some(map) = request["headers"].as_object() {
+                for (k, v) in map {
+                    if let Some(v) = v.as_str() {
+                        headers.push((k.clone(), v.to_owned()));
+                    }
+                }
+            }
+            std::thread::spawn(move || {
+                done(perform(&method, &url, &headers, body));
+            });
+        }
+    }
+
+    pub fn download(url: &str) -> Option<Vec<u8>> {
+        if !url.starts_with("https://") {
+            return None;
+        }
+        let resp = perform("GET", url, &[], None).ok()?;
+        (200..300).contains(&resp.status).then_some(resp.bytes)
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 mod native {
     use std::collections::BTreeMap;
     use std::ffi::c_void;
@@ -67,6 +275,7 @@ mod native {
     use super::{Done, Response};
     use crate::log;
     use crate::utils::arguments;
+    use crate::utils::arm64::{self, Addressing, Ins};
     use crate::utils::hook::Hook;
     use crate::utils::image::Image;
 
@@ -322,6 +531,7 @@ mod native {
         poll: poll_request,
     };
 
+    #[cfg(windows)]
     static FETCH_VTABLE: FutureVtable<Fetch> = FutureVtable {
         drop: drop_fetch,
         size: 0,
@@ -330,8 +540,10 @@ mod native {
     };
 
     // HttpRequest, 0x140 bytes: HeaderMap +0, body kind +0x60 with Bytes +0x68, URL String +0x98, Method +0xd0.
+    #[cfg(windows)]
     const HTTP_REQUEST: usize = 0x140 / 8;
 
+    #[cfg(windows)]
     pub(crate) struct External {
         pub(crate) execute: usize,
         pub(crate) request: usize,
@@ -343,15 +555,19 @@ mod native {
         pub(crate) header_name: usize,
     }
 
+    #[cfg(windows)]
     static EXTERNAL: OnceLock<Result<External, String>> = OnceLock::new();
     // Our clone and drop, with to_vec, to_mut and is_unique from Phoenix's static vtable, which ignore the data word.
+    #[cfg(windows)]
     static BODY_VTABLE: OnceLock<[usize; 5]> = OnceLock::new();
 
+    #[cfg(windows)]
     struct Body {
         refs: AtomicUsize,
         _bytes: Vec<u8>,
     }
 
+    #[cfg(windows)]
     struct Fetch {
         client: usize,
         method: u64,
@@ -362,11 +578,13 @@ mod native {
         done: Option<Done>,
     }
 
+    #[cfg(target_arch = "x86_64")]
     extern "C" {
         fn eq_call_fat(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, target: usize, out: *mut [usize; 2]);
     }
 
     // Calls a six argument function that returns a fat pointer in rax:rdx.
+    #[cfg(target_arch = "x86_64")]
     core::arch::global_asm!(
         ".globl eq_call_fat",
         ".p2align 4",
@@ -385,6 +603,21 @@ mod native {
         "    pop rbx",
         "    ret",
     );
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn eq_call_fat(
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        e: usize,
+        f: usize,
+        target: usize,
+        out: *mut [usize; 2],
+    ) {
+        let pair = arm64::call_sret(target, std::ptr::null_mut(), [a, b, c, d, e, f, 0, 0]);
+        *out = [pair.0, pair.1];
+    }
 
     struct Request {
         method: [u64; 3],
@@ -415,8 +648,51 @@ mod native {
         let Some((start, end)) = image.function_bounds(function) else {
             return Vec::new();
         };
-        let calls = image.calls_in(start, end).into_iter().map(|(_, target)| target);
-        calls.filter(|target| !(start..end).contains(target)).collect()
+        let direct: Vec<usize> = image
+            .calls_in(start, end)
+            .into_iter()
+            .map(|(_, target)| target)
+            .filter(|target| !(start..end).contains(target))
+            .collect();
+        if !image.arm64 {
+            return direct;
+        }
+        // Unwrap LLVM AArch64 outlined tail-call helpers (tiny functions without a prologue ending in `b target`).
+        let mut out = Vec::with_capacity(direct.len());
+        for target in direct {
+            out.push(target);
+            if let Some((from, to)) = image.function_bounds(target).filter(|&(from, _)| from == target) {
+                if to - from <= 48 {
+                    let insns = decoded_arm64(image, from, to);
+                    let has_prologue = insns.iter().any(|&(_, _, ins)| {
+                        matches!(
+                            ins,
+                            Ins::Add {
+                                rd: 31,
+                                rn: 31,
+                                imm,
+                                flags: false,
+                            } if imm < 0
+                        ) || matches!(
+                            ins,
+                            Ins::StorePair {
+                                rn: 31,
+                                mode: Addressing::PreIndex,
+                                ..
+                            }
+                        )
+                    });
+                    if !has_prologue {
+                        if let Some(&(_, _, Ins::B(dest))) = insns.last() {
+                            if !(from..to).contains(&dest) {
+                                out.push(dest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn decoded(image: &Image, start: usize, end: usize) -> Vec<Instruction> {
@@ -426,9 +702,83 @@ mod native {
             .collect()
     }
 
+    fn decoded_arm64(image: &Image, start: usize, end: usize) -> Vec<(usize, u32, Ins)> {
+        let code = image.read(start, end.saturating_sub(start)).unwrap_or_default();
+        code.chunks_exact(4)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let at = start + i * 4;
+                let word = u32::from_le_bytes(chunk.try_into().unwrap());
+                (at, word, arm64::decode(word, at))
+            })
+            .collect()
+    }
+
+    // Resolve every `adr`/`adrp + add` address materialized inside `start..end`, returning `(rd, target)`.
+    fn arm64_addresses(image: &Image, start: usize, end: usize) -> Vec<(u8, usize)> {
+        let insns = decoded_arm64(image, start, end);
+        let mut out = Vec::new();
+        for i in 0..insns.len() {
+            match insns[i].2 {
+                Ins::Adr { rd, target } => out.push((rd, target)),
+                Ins::Adrp { rd, page } => {
+                    for &(_, word, next) in insns[i + 1..].iter().take(8) {
+                        match next {
+                            Ins::Add {
+                                rd: dst,
+                                rn,
+                                imm,
+                                flags: false,
+                            } if rn == rd => out.push((dst, page.wrapping_add(imm as usize))),
+                            _ => {}
+                        }
+                        if arm64::writes_gpr(word, rd)
+                            || matches!(next, Ins::B(_) | Ins::Bl(_) | Ins::Br(_) | Ins::Blr(_) | Ins::Ret)
+                        {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     // ASM: has_token opens with the lock, then `cmp byte ptr [inner+no_token], 0xff` and `setne`.
     fn no_token_check(image: &Image, target: usize) -> Option<usize> {
         let (start, end) = image.function_bounds(target).filter(|&(start, _)| start == target)?;
+        if image.arm64 {
+            let insns = decoded_arm64(image, start, end.min(start + 0x100));
+            for i in 0..insns.len() {
+                if let Ins::Load {
+                    rt,
+                    offset,
+                    size: 1,
+                    mode: Addressing::Offset,
+                    simd: false,
+                    ..
+                } = insns[i].2
+                {
+                    if offset >= 0
+                        && insns[i + 1..].iter().take(3).any(|&(_, _, next)| {
+                            matches!(
+                                next,
+                                Ins::Add {
+                                    rd: 31,
+                                    rn,
+                                    imm: -0xff,
+                                    flags: true,
+                                } if rn == rt
+                            )
+                        })
+                    {
+                        return Some(offset as usize);
+                    }
+                }
+            }
+            return None;
+        }
         decoded(image, start, end.min(start + 0x80))
             .windows(2)
             .find(|pair| {
@@ -453,6 +803,37 @@ mod native {
             let Some((start, end)) = image.function_bounds(site) else {
                 continue;
             };
+            if image.arm64 {
+                let insns = decoded_arm64(image, start, end);
+                for (at, &(_, _, ins)) in insns.iter().enumerate() {
+                    let Ins::Bl(target) = ins else { continue };
+                    let Some(no_token) = no_token_check(image, target) else {
+                        continue;
+                    };
+                    let window = &insns[at.saturating_sub(6)..at];
+                    let arg = window
+                        .iter()
+                        .rev()
+                        .find_map(|&(_, _, ins)| match ins {
+                            Ins::MovReg { rd: 0, rm } => Some(rm),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let client = window.iter().rev().find_map(|&(_, _, ins)| match ins {
+                        Ins::Add {
+                            rd,
+                            rn,
+                            imm,
+                            flags: false,
+                        } if rd == arg && rn != 31 && imm > 0 => Some(imm as usize),
+                        _ => None,
+                    });
+                    if let Some(client) = client {
+                        found.push(TokenField { client, no_token });
+                    }
+                }
+                continue;
+            }
             let code = decoded(image, start, end);
             for (at, ins) in code.iter().enumerate() {
                 if ins.code() != Code::Call_rel32_64 {
@@ -517,6 +898,31 @@ mod native {
             return Err(format!("spawn caller not unique ({} matches)", sites.len()));
         };
         let (_, end) = image.function_bounds(site).ok_or("spawn caller has no unwind info")?;
+        if image.arm64 {
+            let insns = decoded_arm64(image, site, end.min(site + 0x40));
+            let call = insns
+                .iter()
+                .position(|&(_, _, ins)| matches!(ins, Ins::Bl(_)))
+                .ok_or("spawn call not found")?;
+            let mut reg = match insns.first().map(|&(_, _, ins)| ins) {
+                Some(Ins::Adrp { rd, .. } | Ins::Adr { rd, .. }) => rd,
+                _ => return Err("spawn Location argument not found".to_owned()),
+            };
+            let mut zero_x4 = false;
+            for &(_, _, ins) in &insns[1..call] {
+                match ins {
+                    Ins::Add { rd, rn, flags: false, .. } if rn == reg => reg = rd,
+                    Ins::MovReg { rd, rm } if rm == reg => reg = rd,
+                    Ins::Mov { rd: 4, imm: 0 } => zero_x4 = true,
+                    _ => {}
+                }
+            }
+            return match reg {
+                4 => Ok(SpawnArgs::LocationFifth),
+                5 if zero_x4 => Ok(SpawnArgs::ZeroThenLocation),
+                _ => Err("spawn Location argument not found".to_owned()),
+            };
+        }
         let code = decoded(image, site, end.min(site + 0x40));
         let call = code
             .iter()
@@ -550,6 +956,114 @@ mod native {
         let Some((start, end)) = image.function_bounds(body).filter(|&(start, _)| start == body) else {
             return Vec::new();
         };
+        if image.arm64 {
+            let insns = decoded_arm64(image, start, end.min(start + 0x100));
+            // On arm64, `options` arrives in x1 (when sret is x8) or x2 (when sret is x0).
+            let mut found = Vec::new();
+            for start_reg in [1u8, 2u8] {
+                let mut options = vec![start_reg];
+                let mut loaded: [Option<usize>; 32] = [None; 32];
+                let mut offsets = Vec::new();
+                for &(_, word, ins) in &insns {
+                    match ins {
+                        Ins::Load {
+                            rt,
+                            rn,
+                            offset,
+                            size: 8,
+                            mode: Addressing::Offset,
+                            simd: false,
+                        } if options.contains(&rn) && offset >= 0 && rt < 31 => {
+                            loaded[rt as usize] = Some(offset as usize);
+                            options.retain(|&r| r != rt);
+                            continue;
+                        }
+                        Ins::Add {
+                            rd: 31,
+                            rn,
+                            imm: 1,
+                            flags: true,
+                        } if rn < 31 => {
+                            if let Some(off) = loaded[rn as usize] {
+                                offsets.push(off);
+                            }
+                        }
+                        Ins::MovReg { rd, rm } if rd < 31 => {
+                            if options.contains(&rm) {
+                                if !options.contains(&rd) {
+                                    options.push(rd);
+                                }
+                                loaded[rd as usize] = None;
+                                continue;
+                            }
+                            loaded[rd as usize] = loaded.get(rm as usize).copied().flatten();
+                        }
+                        Ins::Bl(mut helper) => {
+                            // Follow linker branch islands and simulate pure register-copy outlined helpers
+                            // (e.g. `mov x19, x8; mov x20, x1; ret`) without clobbering `options`.
+                            for _ in 0..2 {
+                                let Some(bytes) = image.read(helper, 4) else { break };
+                                let w = u32::from_le_bytes(bytes.try_into().unwrap());
+                                if let Ins::B(dest) = arm64::decode(w, helper) {
+                                    helper = dest;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let h_insns = decoded_arm64(image, helper, helper + 32);
+                            let pure_copy = h_insns
+                                .iter()
+                                .position(|&(_, _, hi)| matches!(hi, Ins::Ret))
+                                .filter(|&ret| {
+                                    ret > 0
+                                        && h_insns[..ret].iter().all(|&(_, _, hi)| {
+                                            matches!(hi, Ins::MovReg { .. } | Ins::Mov { .. } | Ins::Add { .. })
+                                        })
+                                });
+                            if let Some(ret) = pure_copy {
+                                for &(_, _, hi) in &h_insns[..ret] {
+                                    if let Ins::MovReg { rd, rm } = hi {
+                                        if rd < 31 {
+                                            if options.contains(&rm) {
+                                                if !options.contains(&rd) {
+                                                    options.push(rd);
+                                                }
+                                            } else {
+                                                options.retain(|&r| r != rd);
+                                            }
+                                            loaded[rd as usize] = loaded.get(rm as usize).copied().flatten();
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            options.retain(|&r| r >= 19);
+                            for slot in &mut loaded[..19] {
+                                *slot = None;
+                            }
+                        }
+                        Ins::Blr(_) => {
+                            options.retain(|&r| r >= 19);
+                            for slot in &mut loaded[..19] {
+                                *slot = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    for r in 0..31u8 {
+                        if arm64::writes_gpr(word, r) {
+                            options.retain(|&reg| reg != r);
+                            loaded[r as usize] = None;
+                        }
+                    }
+                }
+                if !offsets.is_empty() {
+                    found = offsets;
+                    break;
+                }
+            }
+            return found;
+        }
         let mut options = vec![Register::R8];
         let mut info = InstructionInfoFactory::new();
         let mut found = Vec::new();
@@ -622,6 +1136,72 @@ mod native {
             return None;
         };
         let (start, end) = image.function_bounds(builder)?;
+        if image.arm64 {
+            let insns = decoded_arm64(image, start, end.min(start + 0x100));
+            // Skip past an outlined prologue (`mov x3, x30; bl ...; mov x30, x3; add x29, sp, ...`).
+            let after_fp = insns
+                .iter()
+                .take(12)
+                .position(|&(_, _, ins)| matches!(ins, Ins::Add { rd: 29, rn: 31, flags: false, .. }))
+                .map_or(0, |i| i + 1);
+            // Track `options` (x1 when sret is x8, or x2).
+            for start_reg in [1u8, 2u8, 3u8] {
+                let mut options = vec![start_reg];
+                let mut byte_at: [Option<usize>; 32] = [None; 32];
+                for &(_, word, ins) in &insns[after_fp..] {
+                    match ins {
+                        Ins::Load {
+                            rt,
+                            rn,
+                            offset,
+                            size: 1,
+                            mode: Addressing::Offset,
+                            simd: false,
+                        } if options.contains(&rn) && offset >= 0x100 && rt < 31 => {
+                            byte_at[rt as usize] = Some(offset as usize);
+                            options.retain(|&r| r != rt);
+                            continue;
+                        }
+                        Ins::Cbz { rt, .. } | Ins::Tbz { rt, bit: 0, .. } if rt < 31 => {
+                            if let Some(off) = byte_at[rt as usize] {
+                                return Some(off);
+                            }
+                        }
+                        Ins::Add {
+                            rd: 31,
+                            rn,
+                            imm: 0,
+                            flags: true,
+                        } if rn < 31 => {
+                            if let Some(off) = byte_at[rn as usize] {
+                                return Some(off);
+                            }
+                        }
+                        Ins::MovReg { rd, rm } if rd < 31 && options.contains(&rm) => {
+                            if !options.contains(&rd) {
+                                options.push(rd);
+                            }
+                            byte_at[rd as usize] = None;
+                            continue;
+                        }
+                        Ins::Bl(_) | Ins::Blr(_) => {
+                            options.retain(|&r| r >= 19);
+                            for slot in &mut byte_at[..19] {
+                                *slot = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    for r in 0..31u8 {
+                        if arm64::writes_gpr(word, r) {
+                            options.retain(|&reg| reg != r);
+                            byte_at[r as usize] = None;
+                        }
+                    }
+                }
+            }
+            return None;
+        }
         let code = decoded(image, start, end.min(start + 0x80));
         let options = code.iter().find_map(|ins| {
             let from_r8 = ins.op0_kind() == OpKind::Register
@@ -660,12 +1240,21 @@ mod native {
                 .into_iter()
                 .filter_map(|site| image.function_bounds(site))
             {
-                let body = image.read(start, end - start).unwrap_or_default();
-                let vtables = Decoder::with_ip(64, body, start as u64, DecoderOptions::NONE)
-                    .into_iter()
-                    .filter(|ins| ins.code() == Code::Lea_r64_m && ins.is_ip_rel_memory_operand())
-                    .map(|ins| ins.ip_rel_memory_address() as usize)
-                    .filter(|&at| word(at).is_some_and(|slot| (code.base..code.base + code.size).contains(&slot)));
+                let vtables: Vec<usize> = if image.arm64 {
+                    arm64_addresses(image, start, end)
+                        .into_iter()
+                        .map(|(_, at)| at)
+                        .filter(|&at| word(at).is_some_and(|slot| (code.base..code.base + code.size).contains(&slot)))
+                        .collect()
+                } else {
+                    let body = image.read(start, end - start).unwrap_or_default();
+                    Decoder::with_ip(64, body, start as u64, DecoderOptions::NONE)
+                        .into_iter()
+                        .filter(|ins| ins.code() == Code::Lea_r64_m && ins.is_ip_rel_memory_operand())
+                        .map(|ins| ins.ip_rel_memory_address() as usize)
+                        .filter(|&at| word(at).is_some_and(|slot| (code.base..code.base + code.size).contains(&slot)))
+                        .collect()
+                };
                 for vtable in vtables {
                     vtable_lines.entry(vtable).or_default().push(line);
                 }
@@ -693,19 +1282,40 @@ mod native {
             .collect();
         for &route in &routes {
             for send_bytes in callees(image, route) {
-                for boxer in callees(image, send_bytes) {
+                let mut candidates_fn = callees(image, send_bytes);
+                if image.arm64 && candidates_fn.is_empty() {
+                    // Only inspect `send_bytes` directly if it has no callees and isn't a tiny
+                    // outlined vtable-load snippet.
+                    if image
+                        .function_bounds(send_bytes)
+                        .is_some_and(|(s, e)| s == send_bytes && e - s > 0x18)
+                    {
+                        candidates_fn.push(send_bytes);
+                    }
+                }
+                for boxer in candidates_fn {
                     let Some((start, end)) = image.function_bounds(boxer).filter(|&(start, _)| start == boxer) else {
                         continue;
                     };
-                    let code = image.read(start, end - start).unwrap_or_default();
-                    for ins in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
-                        if ins.code() != Code::Lea_r64_m
-                            || ins.op0_register() != Register::RDX
-                            || !ins.is_ip_rel_memory_operand()
-                        {
-                            continue;
-                        }
-                        let vtable = ins.ip_rel_memory_address() as usize;
+                    let candidates: Vec<usize> = if image.arm64 {
+                        arm64_addresses(image, start, end)
+                            .into_iter()
+                            .filter(|&(rd, _)| rd == 1)
+                            .map(|(_, at)| at)
+                            .collect()
+                    } else {
+                        let code = image.read(start, end - start).unwrap_or_default();
+                        Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+                            .into_iter()
+                            .filter(|ins| {
+                                ins.code() == Code::Lea_r64_m
+                                    && ins.op0_register() == Register::RDX
+                                    && ins.is_ip_rel_memory_operand()
+                            })
+                            .map(|ins| ins.ip_rel_memory_address() as usize)
+                            .collect()
+                    };
+                    for vtable in candidates {
                         let polls_column = word(vtable + 0x18)
                             .and_then(|poll| image.function_bounds(poll).filter(|&(from, _)| from == poll))
                             .is_some_and(|(from, to)| poll_sites.iter().any(|site| (from..to).contains(site)));
@@ -725,6 +1335,38 @@ mod native {
             .iter()
             .filter_map(|&route| image.function_bounds(route))
             .flat_map(|(start, end)| {
+                if image.arm64 {
+                    let scan_memcpy = |from: usize, to: usize| -> Vec<usize> {
+                        let insns = decoded_arm64(image, from, to);
+                        insns
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &(_, _, ins))| {
+                                let Ins::Mov { rd: 2, imm } = ins else {
+                                    return None;
+                                };
+                                let size = imm as usize;
+                                if !(0x180..=0x400).contains(&size) || size % 8 != 0 {
+                                    return None;
+                                }
+                                let calls = insns[i + 1..]
+                                    .iter()
+                                    .take(4)
+                                    .any(|&(_, _, next)| matches!(next, Ins::Bl(_) | Ins::B(_)));
+                                calls.then_some(size)
+                            })
+                            .collect()
+                    };
+                    let mut out = scan_memcpy(start, end);
+                    for target in callees(image, start) {
+                        if let Some((from, to)) = image.function_bounds(target).filter(|&(from, _)| from == target) {
+                            if to - from <= 32 {
+                                out.extend(scan_memcpy(from, to));
+                            }
+                        }
+                    }
+                    return out;
+                }
                 let code: Vec<_> = Decoder::with_ip(
                     64,
                     image.read(start, end - start).unwrap_or_default(),
@@ -752,9 +1394,42 @@ mod native {
         };
 
         // The future's drop frees the boxed send future, then the arguments.
-        let box_drop = match callees(image, word(vtable).unwrap_or_default())[..] {
-            [box_drop, _] => box_drop,
-            ref found => return Err(format!("Box drop not found ({} calls)", found.len())),
+        let box_drop = if image.arm64 {
+            let mut found: Vec<usize> = callees(image, word(vtable).unwrap_or_default())
+                .into_iter()
+                .filter(|&target| {
+                    let Some((from, to)) = image.function_bounds(target).filter(|&(from, _)| from == target) else {
+                        return false;
+                    };
+                    let insns = decoded_arm64(image, from, to.min(from + 0x60));
+                    let loads_vtable = insns.iter().any(|&(_, _, ins)| {
+                        matches!(
+                            ins,
+                            Ins::Load {
+                                rn: 0,
+                                offset: 8,
+                                size: 8,
+                                mode: Addressing::Offset,
+                                simd: false,
+                                ..
+                            }
+                        )
+                    });
+                    let indirect_call = insns.iter().any(|&(_, _, ins)| matches!(ins, Ins::Blr(_)));
+                    loads_vtable && indirect_call
+                })
+                .collect();
+            found.sort_unstable();
+            found.dedup();
+            match found[..] {
+                [box_drop] => box_drop,
+                _ => return Err(format!("Box drop not unique ({} matches)", found.len())),
+            }
+        } else {
+            match callees(image, word(vtable).unwrap_or_default())[..] {
+                [box_drop, _] => box_drop,
+                ref found => return Err(format!("Box drop not found ({} calls)", found.len())),
+            }
         };
 
         // ASM: only the Error drop opens with `sub rcx, 2` and then `cmp rax, 7`, two registers.
@@ -770,6 +1445,24 @@ mod native {
                 let Some((start, end)) = image.function_bounds(target).filter(|&(start, _)| start == target) else {
                     return false;
                 };
+                if image.arm64 {
+                    let insns = decoded_arm64(image, start, end.min(start + 0x60));
+                    let has_sub2 = insns
+                        .iter()
+                        .any(|&(_, _, ins)| matches!(ins, Ins::Add { imm: -2, .. }));
+                    let has_cmp7 = insns.iter().any(|&(_, _, ins)| {
+                        matches!(
+                            ins,
+                            Ins::Add {
+                                rd: 31,
+                                imm: -7,
+                                flags: true,
+                                ..
+                            }
+                        )
+                    });
+                    return has_sub2 && has_cmp7;
+                }
                 let code = image.read(start, (end - start).min(0x40)).unwrap_or_default();
                 let mut code = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE).into_iter();
                 code.any(|ins| ins.mnemonic() == Mnemonic::Sub && ins.try_immediate(1).ok() == Some(2))
@@ -809,6 +1502,7 @@ mod native {
 
     // external_streaming.rs calls a foreign host the way external does: a default HttpRequest, then
     // Client::execute right before box_drop frees its future, then the response drop.
+    #[cfg(windows)]
     pub(super) fn resolve_external(image: &Image, box_drop: usize) -> Result<External, String> {
         let first_call = |site: usize| {
             let (start, end) = image.function_bounds(site)?;
@@ -1090,8 +1784,17 @@ mod native {
         if tag <= 1 {
             let mut body = [0u64; 13];
             let options = defaults(layout);
-            let build: extern "C-unwind" fn(*mut u64, *const u64, *const u64) = std::mem::transmute(native.body);
-            build(body.as_mut_ptr(), words.add(5), options.as_ptr());
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                native.body,
+                body.as_mut_ptr().cast(),
+                [words.add(5) as usize, options.as_ptr() as usize, 0, 0, 0, 0, 0, 0],
+            );
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let build: extern "C-unwind" fn(*mut u64, *const u64, *const u64) = std::mem::transmute(native.body);
+                build(body.as_mut_ptr(), words.add(5), options.as_ptr());
+            }
             if body[0] == OK && body[1] == 1 {
                 text = take_bytes(body.as_mut_ptr().add(2));
             }
@@ -1147,9 +1850,17 @@ mod native {
             }
         };
         let mut out = [0u64; 16];
-        let poll: extern "C-unwind" fn(*mut u64, usize, *mut c_void) =
-            std::mem::transmute(*((future[1] + 0x18) as *const usize));
-        poll(out.as_mut_ptr(), future[0], cx);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let poll = *((future[1] + 0x18) as *const usize);
+            arm64::call_sret(poll, out.as_mut_ptr().cast(), [future[0], cx as usize, 0, 0, 0, 0, 0, 0]);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let poll: extern "C-unwind" fn(*mut u64, usize, *mut c_void) =
+                std::mem::transmute(*((future[1] + 0x18) as *const usize));
+            poll(out.as_mut_ptr(), future[0], cx);
+        }
         if out[0] == PENDING {
             return 1;
         }
@@ -1179,6 +1890,7 @@ mod native {
         }
     }
 
+    #[cfg(windows)]
     unsafe extern "C" fn clone_body(
         out: *mut [usize; 4],
         data: *const *const Body,
@@ -1190,6 +1902,7 @@ mod native {
         out
     }
 
+    #[cfg(windows)]
     unsafe extern "C" fn drop_body(data: *mut *mut Body, _: usize, _: usize) {
         if (**data).refs.fetch_sub(1, Ordering::Release) == 1 {
             std::sync::atomic::fence(Ordering::Acquire);
@@ -1197,6 +1910,7 @@ mod native {
         }
     }
 
+    #[cfg(windows)]
     unsafe extern "C-unwind" fn poll_fetch(data: *mut Fetch, cx: *mut c_void) -> u8 {
         let fetch = &mut *data;
         let (Some(Ok(native)), Some(Ok(external))) = (NATIVE.get(), EXTERNAL.get()) else {
@@ -1250,9 +1964,17 @@ mod native {
             }
         };
         let mut out = [0u64; 16];
-        let poll: extern "C-unwind" fn(*mut u64, usize, *mut c_void) =
-            std::mem::transmute(*((future[1] + 0x18) as *const usize));
-        poll(out.as_mut_ptr(), future[0], cx);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let poll = *((future[1] + 0x18) as *const usize);
+            arm64::call_sret(poll, out.as_mut_ptr().cast(), [future[0], cx as usize, 0, 0, 0, 0, 0, 0]);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let poll: extern "C-unwind" fn(*mut u64, usize, *mut c_void) =
+                std::mem::transmute(*((future[1] + 0x18) as *const usize));
+            poll(out.as_mut_ptr(), future[0], cx);
+        }
         if out[0] == PENDING {
             return 1;
         }
@@ -1306,6 +2028,7 @@ mod native {
         0
     }
 
+    #[cfg(windows)]
     unsafe extern "C-unwind" fn drop_fetch(data: *mut Fetch) {
         let mut fetch = Box::from_raw(data);
         drop_future(&mut fetch.future);
@@ -1434,6 +2157,7 @@ mod native {
         unsafe { spawn_future(native, request as usize, &FUTURE_VTABLE as *const FutureVtable as usize) };
     }
 
+    #[cfg(windows)]
     pub fn external(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
         let Some(native) = loaded() else {
             return done(Err("RestAPI is not available on this Discord build".to_owned()));
@@ -1490,13 +2214,18 @@ mod native {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
+    #[cfg(windows)]
     use std::ffi::c_void;
 
+    #[cfg(windows)]
     use crate::utils::image::Image;
-    use crate::utils::pins::{Count, Offset, Pins, Size};
+    #[cfg(windows)]
+    use crate::utils::pins::Count;
+    use crate::utils::pins::{Offset, Pins, Size};
 
+    #[cfg(windows)]
     #[link(name = "kernel32")]
     extern "system" {
         fn VirtualAlloc(addr: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
@@ -1504,6 +2233,7 @@ mod tests {
 
     // Copies the sections to their RVAs at the preferred base, so absolute
     // pointers in the image are right without applying relocations.
+    #[cfg(windows)]
     fn map(path: &std::path::Path) -> Image {
         let file = std::fs::read(path).unwrap();
         let read = |at: usize, len: usize| {
@@ -1531,45 +2261,55 @@ mod tests {
     #[test]
     fn spawn_reads_no_argument_past_the_six_its_detour_forwards() {
         use crate::utils::arguments::{forwards, Refusal};
-        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let [spawn, _] = super::native::spawn(&image).unwrap();
-        let checked = forwards(&image, spawn, 6);
-        assert!(matches!(checked, Ok(()) | Err(Refusal::Fewer { .. })), "{checked:?}");
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let [spawn, _] = super::native::spawn(&image).unwrap();
+            let checked = forwards(&image, spawn, 6);
+            assert!(
+                matches!(checked, Ok(()) | Err(Refusal::Fewer { .. })),
+                "{variable}: {checked:?}"
+            );
+        }
     }
 
     #[test]
     fn locates_rest_functions() {
-        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let [spawn, join_drop] = super::native::spawn(&image).unwrap();
-        let native = super::native::resolve(&image).unwrap();
-        assert_eq!(native.join_drop, join_drop);
-        assert!(native.layout().is_ok(), "{:?}", native.options);
-        let mut pins = Pins::open(&image, "rest.native");
-        pins.address("spawn", spawn);
-        pins.address("join_drop", join_drop);
-        pins.address("send_bytes", native.send_bytes);
-        pins.address("box_drop", native.box_drop);
-        pins.address("error_drop", native.error_drop);
-        pins.address("body", native.body);
-        pins.address("static_bytes", native.static_bytes.address());
-        let shape = &native.options;
-        pins.pin("options.size", Size(shape.size));
-        pins.pin(
-            "options.parts_content_type_offset",
-            shape.parts_content_type.map(Offset),
-        );
-        pins.pin("options.content_type_offset", shape.content_type.map(Offset));
-        pins.pin("options.flags_offset", shape.flags.map(Offset));
-        let token = super::native::token_field(&image).unwrap();
-        pins.pin("token.client_offset", Offset(token.client));
-        pins.pin("token.no_token_offset", Offset(token.no_token));
-        assert_eq!(native.spawn_args, super::native::SpawnArgs::ZeroThenLocation);
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let [spawn, join_drop] = super::native::spawn(&image).unwrap();
+            let native = super::native::resolve(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            assert_eq!(native.join_drop, join_drop);
+            assert!(native.layout().is_ok(), "{variable}: {:?}", native.options);
+            let mut pins = Pins::open(&image, "rest.native");
+            pins.address("spawn", spawn);
+            pins.address("join_drop", join_drop);
+            pins.address("send_bytes", native.send_bytes);
+            pins.address("box_drop", native.box_drop);
+            pins.address("error_drop", native.error_drop);
+            pins.address("body", native.body);
+            pins.address("static_bytes", native.static_bytes.address());
+            let shape = &native.options;
+            pins.pin("options.size", Size(shape.size));
+            pins.pin(
+                "options.parts_content_type_offset",
+                shape.parts_content_type.map(Offset),
+            );
+            pins.pin("options.content_type_offset", shape.content_type.map(Offset));
+            pins.pin("options.flags_offset", shape.flags.map(Offset));
+            let token = super::native::token_field(&image).unwrap();
+            pins.pin("token.client_offset", Offset(token.client));
+            pins.pin("token.no_token_offset", Offset(token.no_token));
+            if !image.arm64 {
+                assert_eq!(native.spawn_args, super::native::SpawnArgs::ZeroThenLocation);
+            }
+        }
     }
 
+    #[cfg(windows)]
     #[test]
     fn locates_external_functions() {
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
@@ -1709,6 +2449,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn defaults_match_the_saved_messages_options() {
         use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
@@ -1915,6 +2656,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore = "Maps EQUICORD_TEST_PE at its preferred base."]
     fn locators_resolve_on_the_installed_build() {

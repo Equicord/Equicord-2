@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use crate::api::gateway::{self, Verdict};
 use crate::api::rest;
 use crate::log;
+use crate::utils::arm64::{self, Addressing, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::{choose, Image, Survivors};
 
@@ -37,7 +38,9 @@ thread_local! {
     static POST: Cell<usize> = const { Cell::new(0) };
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 type Poll = extern "C-unwind" fn(usize, usize, usize) -> usize;
+#[cfg(not(target_arch = "aarch64"))]
 type Create = extern "C-unwind" fn(usize, *const u8, usize, u64) -> usize;
 type Lookup = extern "C-unwind" fn(usize, usize) -> usize;
 
@@ -49,12 +52,14 @@ impl Drop for Restore {
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 extern "C-unwind" fn poll(out: usize, future: usize, cx: usize) -> usize {
     let original: Poll = unsafe { std::mem::transmute(POLL.load(Ordering::Acquire)) };
     let _restore = Restore(&FUTURE, FUTURE.replace(future));
     original(out, future, cx)
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64) -> usize {
     let original: Create = unsafe { std::mem::transmute(CREATE.load(Ordering::Acquire)) };
     let future = FUTURE.get();
@@ -104,6 +109,92 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
     }
 }
 
+// On AArch64, both `send::poll` and `CreateMessage::new` receive `out` (`sret`) in x8.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_messages_poll_entry",
+    "_eq_messages_poll_entry:",
+    "mov x2, x8",
+    "b _eq_messages_poll_detour",
+    ".globl _eq_messages_create_entry",
+    "_eq_messages_create_entry:",
+    "mov x3, x8",
+    "b _eq_messages_create_detour",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C-unwind" {
+    fn eq_messages_poll_entry();
+    fn eq_messages_create_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C-unwind" fn eq_messages_poll_detour(future: usize, cx: usize, out: *mut u8) -> arm64::Pair {
+    let tramp = POLL.load(Ordering::Acquire);
+    let _restore = Restore(&FUTURE, FUTURE.replace(future));
+    // SAFETY: set before entry is patched, preserving x8 (`out`).
+    unsafe { arm64::call_sret(tramp, out, [future, cx, 0, 0, 0, 0, 0, 0]) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C-unwind" fn eq_messages_create_detour(
+    text: *const u8,
+    len: usize,
+    nonce: u64,
+    out: *mut u8,
+) -> arm64::Pair {
+    let tramp = CREATE.load(Ordering::Acquire);
+    let call = |text: *const u8, len: usize| {
+        // SAFETY: set before entry is patched, preserving x8 (`out`).
+        unsafe { arm64::call_sret(tramp, out, [text as usize, len, nonce as usize, 0, 0, 0, 0, 0]) }
+    };
+    let future = FUTURE.get();
+    if future == 0 {
+        return call(text, len);
+    }
+    // SAFETY: the op future outlives its poll, and the content is a &str.
+    let (channel, content) = unsafe {
+        let channel = ((future + CHANNEL.load(Ordering::Relaxed)) as *const u64).read_unaligned();
+        let bytes = if len == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(text, len)
+        };
+        (channel, std::str::from_utf8(bytes).unwrap_or_default())
+    };
+    let data = json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
+    let verdict = catch_unwind(AssertUnwindSafe(|| gateway::local("equicord:send", data.to_string())));
+    match verdict {
+        Ok(Some(Verdict::Replace(json))) => {
+            let message: Value = serde_json::from_str(&json).unwrap_or_default();
+            let flags = message["flags"].as_u64().unwrap_or(0);
+            if let (true, Ok(mut flagged)) = (flags != 0, FLAGGED.lock()) {
+                if flagged.len() == 64 {
+                    flagged.remove(0);
+                }
+                flagged.push((nonce, flags));
+            }
+            match message["content"].as_str() {
+                Some(content) => call(content.as_ptr(), content.len()),
+                None => call(text, len),
+            }
+        }
+        Ok(Some(Verdict::Drop)) => {
+            if let Ok(mut cancelled) = CANCELLED.lock() {
+                if cancelled.len() == 64 {
+                    cancelled.remove(0);
+                }
+                cancelled.push((channel, nonce));
+            }
+            log("messages: a plugin cancelled a send");
+            call(text, len)
+        }
+        _ => call(text, len),
+    }
+}
+
 extern "C-unwind" fn post(future: usize, cx: usize) -> usize {
     let original: Lookup = unsafe { std::mem::transmute(OUTBOX.load(Ordering::Acquire)) };
     let _restore = Restore(&POST, POST.replace(future));
@@ -135,6 +226,7 @@ extern "C" {
 
 // send_bytes returns a fat pointer in rax:rdx and takes stack arguments, so the
 // detour is a shim: it returns the cancelled future or tail jumps to the original.
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".globl eq_send_bytes",
     ".p2align 4",
@@ -163,6 +255,35 @@ core::arch::global_asm!(
     "    mov rax, [rsp + 0x38]",
     "    mov rdx, [rsp + 0x40]",
     "    add rsp, 0x68",
+    "    ret",
+    edit = sym edit,
+    original = sym SEND_BYTES,
+);
+
+// On AArch64, send_bytes takes 6 args in x0..x5 and returns a fat pointer in x0:x1.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_send_bytes",
+    ".p2align 2",
+    "_eq_send_bytes:",
+    "    stp x29, x30, [sp, #-80]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    add x6, sp, #64",
+    "    bl {edit}",
+    "    cbnz w0, 2f",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x29, x30, [sp], #80",
+    "    adrp x16, {original}@PAGE",
+    "    ldr x16, [x16, {original}@PAGEOFF]",
+    "    br x16",
+    "2:",
+    "    ldp x0, x1, [sp, #64]",
+    "    ldp x29, x30, [sp], #80",
     "    ret",
     edit = sym edit,
     original = sym SEND_BYTES,
@@ -242,9 +363,18 @@ extern "C" fn edit(
         }
         let mut built = [0u64; 13];
         let defaults = rest::defaults(layout);
-        let build: extern "C-unwind" fn(*mut u64, *const u64, *const u64) =
-            std::mem::transmute(BODY.load(Ordering::Relaxed));
-        build(built.as_mut_ptr(), body, defaults.as_ptr());
+        #[cfg(target_arch = "aarch64")]
+        arm64::call_sret(
+            BODY.load(Ordering::Relaxed),
+            built.as_mut_ptr().cast(),
+            [body as usize, defaults.as_ptr() as usize, 0, 0, 0, 0, 0, 0],
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let build: extern "C-unwind" fn(*mut u64, *const u64, *const u64) =
+                std::mem::transmute(BODY.load(Ordering::Relaxed));
+            build(built.as_mut_ptr(), body, defaults.as_ptr());
+        }
         if built[0] != u64::MAX || built[1] != 1 {
             return false;
         }
@@ -295,6 +425,48 @@ fn decode(image: &Image, start: usize, end: usize) -> Decoder<'_> {
     Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
 }
 
+fn decoded_arm64(image: &Image, start: usize, end: usize) -> Vec<(usize, u32, Ins)> {
+    let bytes = image.read(start, end.saturating_sub(start)).unwrap_or_default();
+    bytes
+        .chunks_exact(4)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let at = start + i * 4;
+            let word = u32::from_le_bytes(chunk.try_into().unwrap());
+            (at, word, arm64::decode(word, at))
+        })
+        .collect()
+}
+
+fn arm64_addresses(image: &Image, start: usize, end: usize) -> Vec<usize> {
+    let insns = decoded_arm64(image, start, end);
+    let mut out = Vec::new();
+    for i in 0..insns.len() {
+        match insns[i].2 {
+            Ins::Adr { target, .. } => out.push(target),
+            Ins::Adrp { rd, page } => {
+                for &(_, word, next) in insns[i + 1..].iter().take(8) {
+                    if let Ins::Add {
+                        rn, imm, flags: false, ..
+                    } = next
+                    {
+                        if rn == rd {
+                            out.push(page.wrapping_add(imm as usize));
+                        }
+                    }
+                    if arm64::writes_gpr(word, rd)
+                        || matches!(next, Ins::B(_) | Ins::Bl(_) | Ins::Br(_) | Ins::Blr(_) | Ins::Ret)
+                    {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 // Of the poll's callees only CreateMessage::new loads "unknown", its default mobile_network_type.
 fn create_fn(image: &Image, (start, end): (usize, usize)) -> Result<usize, String> {
     let mut found: Vec<usize> = image
@@ -302,11 +474,17 @@ fn create_fn(image: &Image, (start, end): (usize, usize)) -> Result<usize, Strin
         .into_iter()
         .filter_map(|(_, target)| image.function_bounds(target).filter(|&(from, _)| from == target))
         .filter(|&(from, to)| {
-            decode(image, from, to).into_iter().any(|ins| {
-                ins.mnemonic() == Mnemonic::Lea
-                    && ins.is_ip_rel_memory_operand()
-                    && image.read(ins.ip_rel_memory_address() as usize, 7) == Some(&b"unknown"[..])
-            })
+            if image.arm64 {
+                arm64_addresses(image, from, to)
+                    .into_iter()
+                    .any(|addr| image.read(addr, 7) == Some(&b"unknown"[..]))
+            } else {
+                decode(image, from, to).into_iter().any(|ins| {
+                    ins.mnemonic() == Mnemonic::Lea
+                        && ins.is_ip_rel_memory_operand()
+                        && image.read(ins.ip_rel_memory_address() as usize, 7) == Some(&b"unknown"[..])
+                })
+            }
         })
         .map(|(from, _)| from)
         .collect();
@@ -324,6 +502,59 @@ fn create_fn(image: &Image, (start, end): (usize, usize)) -> Result<usize, Strin
 // On its first poll the op moves the channel id within the future: the first store
 // through rdx copies a value just loaded through rdx.
 fn channel_offset(image: &Image, (start, end): (usize, usize)) -> Result<usize, String> {
+    if image.arm64 {
+        let insns = decoded_arm64(image, start, end.min(start + 0x140));
+        // Future arrives in x0 (when sret is x8) or x1 (when sret is x0); track its register copies.
+        for start_reg in [0u8, 1u8] {
+            let mut fut_regs = vec![start_reg];
+            let mut loaded_from_fut: [bool; 32] = [false; 32];
+            for &(_, word, ins) in &insns {
+                match ins {
+                    Ins::MovReg { rd, rm } if rd < 31 => {
+                        if fut_regs.contains(&rm) {
+                            if !fut_regs.contains(&rd) {
+                                fut_regs.push(rd);
+                            }
+                            loaded_from_fut[rd as usize] = false;
+                            continue;
+                        }
+                        loaded_from_fut[rd as usize] = loaded_from_fut.get(rm as usize).copied().unwrap_or(false);
+                        continue;
+                    }
+                    Ins::Load {
+                        rt,
+                        rn,
+                        size: 8,
+                        mode: Addressing::Offset,
+                        simd: false,
+                        ..
+                    } if fut_regs.contains(&rn) && rt < 31 => {
+                        loaded_from_fut[rt as usize] = true;
+                        fut_regs.retain(|&r| r != rt);
+                        continue;
+                    }
+                    Ins::Store {
+                        rt,
+                        rn,
+                        offset,
+                        size: 8,
+                        mode: Addressing::Offset,
+                        simd: false,
+                    } if fut_regs.contains(&rn) && rt < 31 && loaded_from_fut[rt as usize] && offset >= 0 => {
+                        return Ok(offset as usize);
+                    }
+                    _ => {}
+                }
+                for r in 0..31u8 {
+                    if arm64::writes_gpr(word, r) {
+                        fut_regs.retain(|&reg| reg != r);
+                        loaded_from_fut[r as usize] = false;
+                    }
+                }
+            }
+        }
+        return Err("messages: channel id offset missing".to_owned());
+    }
     let code: Vec<_> = decode(image, start, end).into_iter().take(64).collect();
     code.windows(2)
         .find(|pair| {
@@ -384,6 +615,105 @@ fn post_poll(
     (start, end): (usize, usize),
     names: &[usize],
 ) -> Result<(usize, usize, u8, usize, usize), String> {
+    if image.arm64 {
+        let insns = decoded_arm64(image, start, end);
+        let mut found_lookup = None;
+        for (i, &(_, _, ins)) in insns.iter().enumerate() {
+            let Ins::Bl(lookup) = ins else { continue };
+            let window = &insns[i.saturating_sub(6)..i];
+            let index = window.iter().rev().find_map(|&(_, _, ins)| match ins {
+                Ins::Mov { rd: 1, imm } if imm <= u64::from(u8::MAX) => Some(imm as u8),
+                _ => None,
+            });
+            let client = window.iter().rev().find_map(|&(_, _, ins)| match ins {
+                Ins::Load {
+                    rt: 0,
+                    rn,
+                    offset,
+                    size: 8,
+                    mode: Addressing::Offset,
+                    simd: false,
+                } if rn != 31 && offset >= 0 => Some((rn, offset as usize)),
+                _ => None,
+            });
+            let (Some(index), Some((base_reg, client))) = (index, client) else {
+                continue;
+            };
+            let matches_name = image.function_bounds(lookup).is_some_and(|(from, to)| {
+                from == lookup
+                    && arm64_addresses(image, from, to).into_iter().any(|table| {
+                        image
+                            .read(table + 8 * usize::from(index), 8)
+                            .is_some_and(|word| names.contains(&usize::from_le_bytes(word.try_into().unwrap())))
+                    })
+            });
+            if matches_name {
+                found_lookup = Some((lookup, index, base_reg, client));
+                break;
+            }
+        }
+        let (lookup, index, base_reg, client) = found_lookup.ok_or("messages: send_fail_100 lookup not found")?;
+        // Find where client, channel, and nonce are loaded into x0, x1, x2 from the future (`base_reg`).
+        let mut channel_nonce = None;
+        for i in 0..insns.len() {
+            if let Ins::Bl(_) = insns[i].2 {
+                let window = &insns[i.saturating_sub(8)..i];
+                let mut r0 = None;
+                let mut r1 = None;
+                let mut r2 = None;
+                for &(_, _, ins) in window {
+                    match ins {
+                        Ins::Load {
+                            rt,
+                            rn,
+                            offset,
+                            size: 8,
+                            mode: Addressing::Offset,
+                            simd: false,
+                        } if rn == base_reg && offset >= 0 => match rt {
+                            0 => r0 = Some(offset as usize),
+                            1 => r1 = Some(offset as usize),
+                            2 => r2 = Some(offset as usize),
+                            _ => {}
+                        },
+                        Ins::LoadPair {
+                            rt,
+                            rt2,
+                            rn,
+                            offset,
+                            size: 8,
+                            mode: Addressing::Offset,
+                            simd: false,
+                        } if rn == base_reg && offset >= 0 => {
+                            let o0 = offset as usize;
+                            let o1 = o0 + 8;
+                            match rt {
+                                0 => r0 = Some(o0),
+                                1 => r1 = Some(o0),
+                                2 => r2 = Some(o0),
+                                _ => {}
+                            }
+                            match rt2 {
+                                0 => r0 = Some(o1),
+                                1 => r1 = Some(o1),
+                                2 => r2 = Some(o1),
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if r0 == Some(client) {
+                    if let (Some(ch), Some(nonce)) = (r1, r2) {
+                        channel_nonce = Some((ch, nonce));
+                        break;
+                    }
+                }
+            }
+        }
+        let (channel, nonce) = channel_nonce.ok_or("messages: outbox channel and nonce offsets missing")?;
+        return Ok((start, lookup, index, channel, nonce));
+    }
     let code: Vec<_> = decode(image, start, end).into_iter().collect();
     let loads = |ins: &Instruction, register: Register| {
         ins.code() == Code::Mov_r64_rm64
@@ -457,9 +787,16 @@ pub fn install(image: &Image) -> String {
     POST_NONCE.store(post_nonce, Ordering::Relaxed);
     BODY.store(native.body, Ordering::Relaxed);
     let _ = STATIC_BYTES.set(native.static_bytes);
+    #[cfg(not(target_arch = "aarch64"))]
+    let (create_entry, poll_entry) = (create as *const () as usize, poll as *const () as usize);
+    #[cfg(target_arch = "aarch64")]
+    let (create_entry, poll_entry) = (
+        eq_messages_create_entry as *const () as usize,
+        eq_messages_poll_entry as *const () as usize,
+    );
     let mut hooks = vec![
-        (create_at, create as *const () as usize, &CREATE),
-        (poll_at, poll as *const () as usize, &POLL),
+        (create_at, create_entry, &CREATE),
+        (poll_at, poll_entry, &POLL),
         (flag_at, flag as *const () as usize, &FLAG),
         (post_at, post as *const () as usize, &OUTBOX),
     ];
@@ -492,29 +829,34 @@ mod tests {
 
     #[test]
     fn locates_the_send_hooks() {
-        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let (poll, create, channel) = super::locate(&image).unwrap();
-        let mut pins = Pins::open(&image, "messages.send");
-        pins.address("poll", poll);
-        pins.address("create_message", create);
-        pins.pin("channel_offset", Offset(channel));
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            let (poll, create, channel) = super::locate(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            let mut pins = Pins::open(&image, "messages.send");
+            pins.address("poll", poll);
+            pins.address("create_message", create);
+            pins.pin("channel_offset", Offset(channel));
+        }
     }
 
     #[test]
     fn locates_the_cancel_hooks() {
-        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let (post, flag, index, channel, nonce) = super::outbox(&image).unwrap();
-        assert_ne!(channel, nonce);
-        let mut pins = Pins::open(&image, "messages.outbox");
-        pins.address("post", post);
-        pins.address("flag_lookup", flag);
-        pins.pin("index", Index(usize::from(index)));
-        pins.pin("channel_offset", Offset(channel));
-        pins.pin("nonce_offset", Offset(nonce));
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            let (post, flag, index, channel, nonce) =
+                super::outbox(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            assert_ne!(channel, nonce, "{variable}");
+            let mut pins = Pins::open(&image, "messages.outbox");
+            pins.address("post", post);
+            pins.address("flag_lookup", flag);
+            pins.pin("index", Index(usize::from(index)));
+            pins.pin("channel_offset", Offset(channel));
+            pins.pin("nonce_offset", Offset(nonce));
+        }
     }
 
     #[test]

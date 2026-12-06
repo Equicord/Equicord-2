@@ -1,10 +1,7 @@
 mod api;
-#[cfg(any(windows, target_os = "linux"))]
 mod bridge;
-#[cfg(any(windows, target_os = "linux"))]
 mod components;
 mod patches;
-#[cfg(any(windows, target_os = "linux"))]
 mod plugins;
 #[cfg(windows)]
 mod proxy;
@@ -69,53 +66,48 @@ fn save_answers(host: &Image, path: &Path) -> Option<String> {
 fn on_attach() {
     let host = Image::host();
     let answers = host.as_ref().and_then(restore_answers);
-    #[cfg(any(windows, target_os = "linux"))]
     plugins::register_native();
     let mut status = vec![host
         .as_ref()
         .map_or_else(|| "gate: host image not found".to_owned(), patches::gate::open)];
     status.extend(answers.iter().map(|(_, restored)| restored.clone()));
-    #[cfg(any(windows, target_os = "linux"))]
     status.extend(host.as_ref().map(bridge::patch_builtins).unwrap_or_default());
     #[cfg(windows)]
     status.push(host.as_ref().map_or_else(
         || "devtools: host image not found".to_owned(),
         plugins::devtools::enable,
     ));
-    #[cfg(any(windows, target_os = "linux"))]
     status.push(
         host.as_ref()
             .map_or_else(|| "gateway: host image not found".to_owned(), patches::gateway::install),
     );
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     status.push(
         host.as_ref()
             .map_or_else(|| "rest: host image not found".to_owned(), api::rest::install),
     );
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     status.push(
         host.as_ref()
             .map_or_else(|| "typing: host image not found".to_owned(), patches::typing::install),
     );
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     status.push(host.as_ref().map_or_else(
         || "notifications: host image not found".to_owned(),
         api::notifications::install,
     ));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     status.push(host.as_ref().map_or_else(
         || "messages: host image not found".to_owned(),
         patches::messages::install,
     ));
-    #[cfg(any(windows, target_os = "linux"))]
     status.push(host.as_ref().map_or_else(
         || "notrack: host image not found".to_owned(),
         plugins::notrack::events::install,
     ));
     // Install the sidebar before Phoenix can open settings.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let settings = host.as_ref().map(components::settings::install);
-    #[cfg(any(windows, target_os = "linux"))]
     if let (Some(host), true) = (&host, plugins::build_expiry::PLUGIN.enabled()) {
         status.push(plugins::build_expiry::disable(host));
     }
@@ -134,7 +126,7 @@ fn on_attach() {
             log(&line);
         }
         log(&utils::hook::self_test());
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             match &settings {
                 Some(Ok(installed)) => {
@@ -145,15 +137,15 @@ fn on_attach() {
                 Some(Err(err)) => log(&format!("settings: {err}")),
                 None => {}
             }
-            log(&plugins::notrack::install());
-            bridge::start();
         }
+        log(&plugins::notrack::install());
+        bridge::start();
         #[cfg(windows)]
         {
             log(&patches::krisp::install());
             patches::ctrl_q::install();
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let (Some(host), Some(Ok(installed))) = (&host, settings) {
             if let Err(err) = components::gpui::prepare(host, installed.developer_mode) {
                 log(&format!("settings: GPUI controls unavailable: {err}"));
@@ -235,7 +227,8 @@ static CTOR: extern "C" fn() = {
 static CTOR: extern "C" fn() = {
     extern "C" fn ctor() {
         if !std::env::current_exe().is_ok_and(|path| {
-            path.file_name().is_some_and(|name| name == "Discord")
+            path.file_name()
+                .is_some_and(|name| name == "Discord" || name == "Discord Development")
                 && path.parent().is_some_and(|dir| dir.ends_with("Contents/MacOS"))
         }) {
             return;
@@ -245,6 +238,7 @@ static CTOR: extern "C" fn() = {
             log("macOS: skipping the image before Phoenix's malloc re-exec");
             return;
         }
+        patches::relaunch::remember_preload();
         std::env::remove_var("DYLD_INSERT_LIBRARIES");
         log("macOS: attaching to the re-exec'd Phoenix image");
         on_attach();

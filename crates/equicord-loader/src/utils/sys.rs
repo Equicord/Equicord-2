@@ -58,6 +58,11 @@ mod imp {
         alloc_exec(size)
     }
 
+    #[allow(dead_code)]
+    pub fn alloc_data_near(near: usize, size: usize) -> usize {
+        alloc_exec_near(near, size)
+    }
+
     /// # Safety
     ///
     /// `addr..addr + bytes.len()` must be mapped code.
@@ -123,11 +128,11 @@ mod imp {
         #[cfg(not(target_os = "macos"))]
         fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
     }
 
     #[cfg(not(target_os = "macos"))]
     extern "C" {
-        fn munmap(addr: *mut c_void, len: usize) -> c_int;
         fn dl_iterate_phdr(
             callback: extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> c_int,
             data: *mut c_void,
@@ -197,6 +202,7 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     extern "C" {
+        fn _dyld_image_count() -> u32;
         fn _dyld_get_image_header(index: u32) -> *const MachHeader64;
         fn _dyld_get_image_vmaddr_slide(index: u32) -> isize;
         static mach_task_self_: u32;
@@ -211,15 +217,21 @@ mod imp {
     #[cfg(target_os = "macos")]
     pub fn host_image() -> Option<(usize, usize)> {
         const LC_SEGMENT_64: u32 = 0x19;
-        // Image 0 is the main executable.
-        // SAFETY: _dyld reports image 0 as the main executable; we walk its
-        // load commands, which lie right after the header it hands back.
+        const MH_MAGIC_64: u32 = 0xfeed_facf;
+        const MH_EXECUTE: u32 = 2;
+        // With DYLD_INSERT_LIBRARIES, dyld places inserted dylibs before the main
+        // executable in the image list, so index 0 is not guaranteed to be the host.
+        // SAFETY: dyld reports valid Mach-O headers for 0.._dyld_image_count(), and
+        // each image's load commands lie right after its header.
         unsafe {
-            let header = _dyld_get_image_header(0);
-            if header.is_null() {
-                return None;
-            }
-            let slide = _dyld_get_image_vmaddr_slide(0) as usize;
+            let count = _dyld_image_count();
+            let (header, slide) = (0..count).find_map(|index| {
+                let header = _dyld_get_image_header(index);
+                if header.is_null() || (*header).magic != MH_MAGIC_64 || (*header).filetype != MH_EXECUTE {
+                    return None;
+                }
+                Some((header, _dyld_get_image_vmaddr_slide(index) as usize))
+            })?;
             let ncmds = (*header).ncmds;
             let mut cmd = (header as *const u8).add(std::mem::size_of::<MachHeader64>());
             let (mut lo, mut hi) = (usize::MAX, 0usize);
@@ -231,7 +243,7 @@ mod imp {
                 }
                 cmd = cmd.add(seg.cmdsize as usize);
             }
-            (hi > lo).then(|| (lo + slide, hi - lo))
+            (hi > lo).then(|| (lo.wrapping_add(slide), hi - lo))
         }
     }
 
@@ -279,9 +291,77 @@ mod imp {
     }
 
     // No MAP_FIXED_NOREPLACE on macOS, and hardened runtime bars RWX anyway.
+    // Try an unhinted allocation first, then probe address hints within +/-3GB
+    // so AArch64 `adrp` (+/-4GB) still reaches `near`.
     #[cfg(target_os = "macos")]
-    pub fn alloc_exec_near(_near: usize, size: usize) -> usize {
-        alloc_exec(size)
+    fn alloc_macos_near(near: usize, size: usize, exec: bool) -> usize {
+        const STEP: usize = 0x0400_0000; // 64 MiB
+        const RANGE: usize = 0xC000_0000; // 3 GiB (< +/-4 GiB adrp range)
+        let prot = if exec {
+            PROT_READ | PROT_WRITE | PROT_EXEC
+        } else {
+            PROT_READ | PROT_WRITE
+        };
+        let flags = if exec {
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT
+        } else {
+            MAP_PRIVATE | MAP_ANONYMOUS
+        };
+        let record = |p: usize| {
+            if exec {
+                JIT.lock().unwrap_or_else(|e| e.into_inner()).push((p, p + size));
+            }
+            p
+        };
+        let in_range = |p: usize| p.abs_diff(near) <= RANGE;
+        // SAFETY: fresh anonymous mapping without MAP_FIXED never clobbers existing mappings.
+        let first = unsafe { mmap(std::ptr::null_mut(), size, prot, flags, -1, 0) };
+        if first as isize != -1 {
+            if in_range(first as usize) {
+                return record(first as usize);
+            }
+            unsafe { munmap(first, size) };
+        }
+        let base = near & !0x3fff;
+        for i in 1..=(RANGE / STEP) {
+            for cand in [base.wrapping_add(i * STEP), base.saturating_sub(i * STEP)] {
+                if cand == 0 || !in_range(cand) {
+                    continue;
+                }
+                // SAFETY: hint-only mmap without MAP_FIXED.
+                let p = unsafe { mmap(cand as *mut c_void, size, prot, flags, -1, 0) };
+                if p as isize == -1 {
+                    continue;
+                }
+                if in_range(p as usize) {
+                    return record(p as usize);
+                }
+                unsafe { munmap(p, size) };
+            }
+        }
+        if exec {
+            alloc_exec(size)
+        } else {
+            0
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn alloc_exec_near(near: usize, size: usize) -> usize {
+        alloc_macos_near(near, size, true)
+    }
+
+    // Directly writable RW data within +/-3GB of `near` (no MAP_JIT write-protect trap on Apple silicon).
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub fn alloc_data_near(near: usize, size: usize) -> usize {
+        alloc_macos_near(near, size, false)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[allow(dead_code)]
+    pub fn alloc_data_near(near: usize, size: usize) -> usize {
+        alloc_exec_near(near, size)
     }
 
     // Within +/-2GB of `near`, so a relocated rip-relative operand still reaches.
@@ -371,4 +451,35 @@ mod imp {
     }
 }
 
-pub use imp::{alloc_exec, alloc_exec_near, host_image, write_code};
+pub use imp::{alloc_data_near, alloc_exec, alloc_exec_near, host_image, write_code};
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[test]
+    fn host_image_returns_the_main_macho_executable() {
+        let (base, size) = super::host_image().expect("host_image");
+        assert!(size > 0);
+        // SAFETY: host_image returns the mapped Mach-O header of the running executable.
+        let header = unsafe { std::slice::from_raw_parts(base as *const u8, 16) };
+        assert_eq!(&header[0..4], &0xfeed_facfu32.to_le_bytes());
+        assert_eq!(&header[12..16], &2u32.to_le_bytes(), "expected MH_EXECUTE");
+    }
+
+    #[test]
+    fn write_code_patches_host_text_page() {
+        #[inline(never)]
+        extern "C" fn target() -> u32 {
+            0x1111
+        }
+        let addr = target as *const () as usize;
+        // SAFETY: reading and writing back the exact same instruction word in our own __TEXT.
+        unsafe {
+            let orig = *(addr as *const [u8; 4]);
+            assert!(
+                super::write_code(addr, &orig),
+                "mach_vm_protect(VM_PROT_COPY) on __TEXT failed"
+            );
+            assert_eq!(std::hint::black_box(target as extern "C" fn() -> u32)(), 0x1111);
+        }
+    }
+}

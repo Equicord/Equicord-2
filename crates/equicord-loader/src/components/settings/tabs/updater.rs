@@ -21,11 +21,15 @@ const HASH: &str = env!("EQUICORD_GIT_HASH");
 const SOURCE: &str = env!("EQUICORD_SOURCE_DIR");
 #[cfg(windows)]
 const ASSET: &str = "equicord.dll";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const ASSET: &str = "libequicord.dylib";
+#[cfg(target_os = "linux")]
 const ASSET: &str = "libequicord.so";
 #[cfg(windows)]
 const MAGIC: &[u8] = b"MZ";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const MAGIC: &[u8] = b"\xcf\xfa\xed\xfe";
+#[cfg(target_os = "linux")]
 const MAGIC: &[u8] = b"\x7fELF";
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
@@ -55,7 +59,7 @@ extern "system" {
     fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[repr(C)]
 struct DlInfo {
     file: *const core::ffi::c_char,
@@ -64,7 +68,7 @@ struct DlInfo {
     address: *mut core::ffi::c_void,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[link(name = "dl")]
 extern "C" {
     fn dladdr(address: *const core::ffi::c_void, info: *mut DlInfo) -> i32;
@@ -106,7 +110,7 @@ fn module() -> Result<PathBuf, &'static str> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn module() -> Result<PathBuf, &'static str> {
     use std::os::unix::ffi::OsStringExt;
     let mut info = DlInfo {
@@ -125,7 +129,11 @@ fn module() -> Result<PathBuf, &'static str> {
     };
     file.map(|file| PathBuf::from(OsString::from_vec(file)))
         .filter(|path| path.is_absolute())
-        .ok_or("Could not find the loaded libequicord.so.")
+        .ok_or(if cfg!(target_os = "macos") {
+            "Could not find the loaded libequicord.dylib."
+        } else {
+            "Could not find the loaded libequicord.so."
+        })
 }
 
 fn aside(path: &Path) -> std::io::Result<PathBuf> {
@@ -166,6 +174,7 @@ fn run(dir: &Path, argv: &[&str]) -> Result<String, &'static str> {
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("LD_PRELOAD")
+        .env_remove("DYLD_INSERT_LIBRARIES")
         .stdin(Stdio::null());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);

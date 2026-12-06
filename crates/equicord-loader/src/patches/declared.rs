@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use iced_x86::{Decoder, DecoderOptions};
 use serde_json::Value;
 
+use crate::utils::arm64::{self, Ins};
 use crate::utils::image::Image;
 
 struct Site {
@@ -19,7 +20,13 @@ struct Patched {
 
 static PATCHED: Mutex<Vec<Patched>> = Mutex::new(Vec::new());
 
-const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
+const PLATFORM: &str = if cfg!(windows) {
+    "windows"
+} else if cfg!(target_os = "macos") {
+    "macos"
+} else {
+    "linux"
+};
 // A match needs this many fixed bytes in a row. With fewer, close to every
 // address in the code is a candidate.
 const FIXED_RUN: usize = 4;
@@ -94,25 +101,53 @@ fn locate_skip(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, St
         if let Some((addr, _)) = taken.iter().find(|&&(addr, len)| addr < load && start < addr + len) {
             return Err(format!("another plugin declares a patch in this code at {addr:#x}"));
         }
-        let branch = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
-            .into_iter()
-            .filter(|ins| {
-                matches!(
-                    image.read(ins.ip() as usize, 2),
-                    Some([0x70..=0x7F, _] | [0x0F, 0x80..=0x8F])
-                )
-            })
-            .last();
-        let Some(branch) = branch else { continue };
-        let at = branch.ip() as usize;
-        let replace = if branch.near_branch_target() as usize <= load {
-            vec![0x90; branch.len()]
+        let (at, replace) = if image.arm64 {
+            let branch = code
+                .chunks_exact(4)
+                .enumerate()
+                .filter_map(|(i, bytes)| {
+                    let at = start + i * 4;
+                    let word = u32::from_le_bytes(bytes.try_into().unwrap());
+                    match arm64::decode(word, at) {
+                        Ins::BCond { target, .. } | Ins::Cbz { target, .. } | Ins::Tbz { target, .. } => {
+                            Some((at, target))
+                        }
+                        _ => None,
+                    }
+                })
+                .last();
+            let Some((at, target)) = branch else { continue };
+            let replace = if target <= load {
+                arm64::NOP.to_le_bytes().to_vec()
+            } else {
+                let Some(branch) = arm64::encode_b(at, target) else {
+                    continue;
+                };
+                branch.to_le_bytes().to_vec()
+            };
+            (at, replace)
         } else {
-            match image.read(at, 2) {
-                Some([0x70..=0x7F, _]) => vec![0xEB],
-                Some([0x0F, 0x80..=0x8F]) => vec![0x90, 0xE9],
-                _ => continue,
-            }
+            let branch = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+                .into_iter()
+                .filter(|ins| {
+                    matches!(
+                        image.read(ins.ip() as usize, 2),
+                        Some([0x70..=0x7F, _] | [0x0F, 0x80..=0x8F])
+                    )
+                })
+                .last();
+            let Some(branch) = branch else { continue };
+            let at = branch.ip() as usize;
+            let replace = if branch.near_branch_target() as usize <= load {
+                vec![0x90; branch.len()]
+            } else {
+                match image.read(at, 2) {
+                    Some([0x70..=0x7F, _]) => vec![0xEB],
+                    Some([0x0F, 0x80..=0x8F]) => vec![0x90, 0xE9],
+                    _ => continue,
+                }
+            };
+            (at, replace)
         };
         if !sites.iter().any(|(site, _)| *site == at) {
             sites.push((at, replace));
@@ -288,7 +323,7 @@ mod tests {
     fn a_match_without_a_run_of_fixed_bytes_is_refused_before_any_search() {
         let image = Image::new(0, 0);
         for weak in ["??", "E8 ?? ?? ?? ??", "48 8B ?? 05 ?? 90 90 90"] {
-            let patch = json!({ "match": { "windows": weak, "linux": weak }, "replace": "90" });
+            let patch = json!({ "match": { "windows": weak, "linux": weak, "macos": weak }, "replace": "90" });
             let refused = locate(&image, &patch, &[]).err().unwrap();
             assert_eq!(refused, "match needs 4 fixed bytes in a row", "{weak}");
         }
@@ -386,6 +421,65 @@ mod tests {
         let code = image
             .read(site.addr, load - site.addr)
             .ok_or("the code before the load is unreadable")?;
+        if image.arm64 {
+            let instructions: Vec<(usize, crate::utils::arm64::Ins)> = code
+                .chunks_exact(4)
+                .enumerate()
+                .map(|(i, bytes)| {
+                    let at = site.addr + i * 4;
+                    (at, crate::utils::arm64::decode(u32::from_le_bytes(bytes.try_into().unwrap()), at))
+                })
+                .collect();
+            let target = match instructions.first().map(|&(_, ins)| ins) {
+                Some(
+                    crate::utils::arm64::Ins::BCond { target, .. }
+                    | crate::utils::arm64::Ins::Cbz { target, .. }
+                    | crate::utils::arm64::Ins::Tbz { target, .. },
+                ) => target,
+                _ => return Err("the site is not a conditional branch".to_owned()),
+            };
+            if instructions[1..].iter().any(|&(_, ins)| {
+                matches!(
+                    ins,
+                    crate::utils::arm64::Ins::BCond { .. }
+                        | crate::utils::arm64::Ins::Cbz { .. }
+                        | crate::utils::arm64::Ins::Tbz { .. }
+                )
+            }) {
+                return Err("another conditional branch sits between the site and the load".to_owned());
+            }
+            let after = site.addr + 4;
+            if site.replace == crate::utils::arm64::NOP.to_le_bytes() {
+                if !(after < target && target <= load) {
+                    return Err(format!(
+                        "the branch to {target:#x} does not jump toward the load at {load:#x}"
+                    ));
+                }
+                let leaves = instructions.iter().any(|&(at, ins)| {
+                    (after..target).contains(&at)
+                        && match ins {
+                            crate::utils::arm64::Ins::Ret | crate::utils::arm64::Ins::Brk => true,
+                            crate::utils::arm64::Ins::B(dest) => !(site.addr..=load).contains(&dest),
+                            _ => false,
+                        }
+                });
+                return if leaves {
+                    Ok(())
+                } else {
+                    Err("the code the removed branch falls into does not leave before the load".to_owned())
+                };
+            }
+            if target > load
+                && crate::utils::arm64::encode_b(site.addr, target)
+                    .is_some_and(|word| site.replace == word.to_le_bytes())
+            {
+                return Ok(());
+            }
+            return Err(format!(
+                "{:02X?} does not turn the branch to {target:#x} into a jump past the load at {load:#x}",
+                site.replace
+            ));
+        }
         let instructions: Vec<Instruction> = Decoder::with_ip(64, code, site.addr as u64, DecoderOptions::NONE)
             .into_iter()
             .collect();
@@ -467,7 +561,7 @@ mod tests {
     #[test]
     fn skip_finds_the_gate_branch() {
         let patch = json!({ "find": "This app isn't available for your account", "skip": "load" });
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -499,7 +593,10 @@ mod tests {
                 .iter()
                 .map(|byte| format!("{byte:02X}"))
                 .collect();
-            let same = json!({ "match": { "windows": bytes.join(" "), "linux": bytes.join(" ") }, "replace": "90 90" });
+            let same = json!({
+                "match": { "windows": bytes.join(" "), "linux": bytes.join(" "), "macos": bytes.join(" ") },
+                "replace": "90 90"
+            });
             let load =
                 |plugin, patch: &serde_json::Value| super::load(&image, plugin, std::slice::from_ref(patch), false);
             assert_eq!(

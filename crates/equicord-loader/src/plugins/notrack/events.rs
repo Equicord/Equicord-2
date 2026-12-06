@@ -17,6 +17,7 @@ thread_local! {
 }
 
 type Gate = extern "C-unwind" fn(usize, *const u8, usize) -> bool;
+#[cfg(not(target_arch = "aarch64"))]
 type Track = extern "C-unwind" fn(usize, usize, usize, *const u8, usize, *const u64, usize, usize, usize) -> usize;
 const GATE_ARGUMENTS: usize = 3;
 const TRACK_ARGUMENTS: usize = 9;
@@ -67,6 +68,7 @@ extern "C-unwind" fn gate_detour(analytics: usize, name: *const u8, len: usize) 
     original(analytics, name, len)
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 extern "C-unwind" fn track_detour(
     out: usize,
@@ -88,6 +90,47 @@ extern "C-unwind" fn track_detour(
     // SAFETY: set before the entry is patched.
     let original: Track = unsafe { std::mem::transmute(TRACK_TRAMP.load(Ordering::Acquire)) };
     original(out, analytics, flag, name, len, properties, a, b, c)
+}
+
+// On AArch64, the 8 non-sret arguments arrive in x0..x7 and indirect return `out` arrives in x8.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_track_entry",
+    "_eq_track_entry:",
+    "stp x29, x30, [sp, #-80]!",
+    "mov x29, sp",
+    "stp x0, x1, [sp, #16]",
+    "stp x2, x3, [sp, #32]",
+    "stp x4, x5, [sp, #48]",
+    "stp x6, x7, [sp, #64]",
+    "mov x0, x8",
+    "add x1, sp, #16",
+    "bl _eq_track_detour",
+    "ldp x29, x30, [sp], #80",
+    "ret",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C-unwind" {
+    fn eq_track_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C-unwind" fn eq_track_detour(out: *mut u8, args: *const [usize; 8]) -> crate::utils::arm64::Pair {
+    // SAFETY: `eq_track_entry` spilled x0..x7 into `args`.
+    let args = unsafe { *args };
+    let name = args[2] as *const u8;
+    let len = args[3];
+    let properties = args[4] as *const u64;
+    // SAFETY: the event name is a &str and properties is a live serde_json Value.
+    SKIP_NEXT.set(blocked(
+        unsafe { std::slice::from_raw_parts(name, len) },
+        Some(properties),
+    ));
+    let tramp = TRACK_TRAMP.load(Ordering::Acquire);
+    // SAFETY: set before the entry is patched, preserving x8 (`out`) and x0..x7.
+    unsafe { crate::utils::arm64::call_sret(tramp, out, args) }
 }
 
 fn locate(image: &Image) -> Result<[usize; 2], String> {
@@ -116,6 +159,14 @@ fn locate(image: &Image) -> Result<[usize; 2], String> {
         let Some((start, end)) = image.function_bounds(function) else {
             return Vec::new();
         };
+        if image.arm64 {
+            return image
+                .calls_in(start, end)
+                .into_iter()
+                .filter_map(|(_, target)| image.function_bounds(target).filter(|&(from, _)| from == target))
+                .map(|(from, _)| from)
+                .collect();
+        }
         let bytes = image.read(start, end - start).unwrap_or_default();
         Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
             .into_iter()
@@ -145,9 +196,11 @@ fn locate(image: &Image) -> Result<[usize; 2], String> {
             .filter(|&target| target != gate && calls(target).contains(&gate))
             .collect(),
     )?;
+    // On AArch64, `out` is in x8 rather than counted among the 8 GP arg registers x0..x7.
+    let track_args = if image.arm64 { TRACK_ARGUMENTS - 1 } else { TRACK_ARGUMENTS };
     for (what, target, forwarded) in [
         ("event gate", gate, GATE_ARGUMENTS),
-        ("event tracker", track, TRACK_ARGUMENTS),
+        ("event tracker", track, track_args),
     ] {
         arguments::forwards(image, target, forwarded)
             .map_err(|refusal| refusal.describe(&format!("notrack: {what}")))?;
@@ -160,11 +213,15 @@ pub fn install(image: &Image) -> String {
         Ok(found) => found,
         Err(err) => return err,
     };
+    #[cfg(not(target_arch = "aarch64"))]
+    let track_entry = track_detour as *const () as usize;
+    #[cfg(target_arch = "aarch64")]
+    let track_entry = eq_track_entry as *const () as usize;
     // SAFETY: both start functions with the ABIs above, and Phoenix has not started yet.
     match unsafe {
         Hook::install_all(&[
             (gate, gate_detour as *const () as usize, &GATE_TRAMP),
-            (track, track_detour as *const () as usize, &TRACK_TRAMP),
+            (track, track_entry, &TRACK_TRAMP),
         ])
     } {
         Ok(()) => format!("notrack: event gate hooked at {gate:#x}, tracker at {track:#x}"),
@@ -179,7 +236,7 @@ mod tests {
 
     #[test]
     fn locates_the_event_gate() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };

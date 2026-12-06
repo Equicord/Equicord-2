@@ -137,6 +137,12 @@ fn load() -> io::Result<Trace> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The Phoenix log directory is unavailable."))?;
         config.join("discord-phoenix/logs/discord-desktop.log")
     };
+    #[cfg(target_os = "macos")]
+    let path = {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The Phoenix log directory is unavailable."))?;
+        PathBuf::from(home).join("Library/Application Support/libdiscord/logs/discord-desktop.log")
+    };
     let trace = read_trace(File::open(path)?, std::process::id())?;
     crate::log(&format!(
         "startup timings: loaded {} events for the current process",

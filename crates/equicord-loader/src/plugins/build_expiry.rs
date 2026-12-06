@@ -1,6 +1,7 @@
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 use crate::plugins::{Dev, Plugin};
+use crate::utils::arm64::{self, Addressing, Ins};
 use crate::utils::image::{choose, Image, Survivors};
 
 pub static PLUGIN: Plugin = define_plugin! {
@@ -22,6 +23,10 @@ const WINDOW: usize = 0x800;
 const ARG: Register = Register::RDI;
 #[cfg(target_os = "linux")]
 const WINDOW: usize = 0x120;
+#[cfg(target_os = "macos")]
+const ARG: Register = Register::RDI;
+#[cfg(target_os = "macos")]
+const WINDOW: usize = 0x400;
 
 pub fn disable(image: &Image) -> String {
     let (state, never) = match locate(image, ARG) {
@@ -39,6 +44,9 @@ pub fn disable(image: &Image) -> String {
 
 // The expiry state fn shares its callers with the build_expiry.rs column 49 fn, on Linux through the GOT.
 fn locate(image: &Image, arg: Register) -> Result<(usize, Vec<u8>), String> {
+    if image.arm64 {
+        return locate_arm64(image);
+    }
     let functions = image.functions_at_column(b"build_expiry.rs", 49);
     let sibling = choose(functions, Survivors::One, |(start, _)| Ok(start)).named("build expiry: anchor")?;
     let slots = image.pointer_refs(sibling);
@@ -147,6 +155,80 @@ fn locate(image: &Image, arg: Register) -> Result<(usize, Vec<u8>), String> {
     .named("build expiry: locator")
 }
 
+fn locate_arm64(image: &Image) -> Result<(usize, Vec<u8>), String> {
+    let functions = image.functions_at_column(b"build_expiry.rs", 49);
+    let sibling = choose(functions, Survivors::One, |(start, _)| Ok(start)).named("build expiry: anchor")?;
+    let callers = image.call_refs(sibling);
+    let mut targets = Vec::new();
+    for caller in callers {
+        let Some((start, end)) = image.function_bounds(caller) else {
+            continue;
+        };
+        for (_, target) in image.calls_in(start, end) {
+            if image.function_bounds(target).is_some_and(|(from, _)| from == target) {
+                targets.push(target);
+            }
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    choose(targets.iter().copied(), Survivors::One, |target| {
+        let (start, end) = image
+            .function_bounds(target)
+            .filter(|&(from, _)| from == target)
+            .ok_or("no function bounds")?;
+        let bytes = image.read(start, end - start).ok_or("unreadable function")?;
+        let mut regs = [0u64; 32];
+        let mut seen = Vec::new();
+        let mut decoded = Vec::with_capacity(bytes.len() / 4);
+        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+            let at = start + i * 4;
+            let word = u32::from_le_bytes(chunk.try_into().unwrap());
+            let ins = arm64::decode(word, at);
+            match ins {
+                Ins::Mov { rd, imm } if rd < 31 => {
+                    regs[rd as usize] = imm;
+                    seen.push(imm);
+                }
+                Ins::Movk { rd, imm, shift } if rd < 31 => {
+                    let r = rd as usize;
+                    regs[r] = (regs[r] & !(0xffffu64 << shift)) | (u64::from(imm) << shift);
+                    seen.push(regs[r]);
+                }
+                _ => {}
+            }
+            decoded.push((at, word, ins));
+        }
+        if !seen.contains(&EXPIRY) || !seen.contains(&NAG) {
+            return Err("expiry constants missing".to_owned());
+        }
+        // Look for the no-expiry return tail: either `str wzr, [x8]; ret` (sret), `str wzr, [x0]; ret`,
+        // or `mov w0, #0; ret` (register return).
+        let never = decoded
+            .windows(2)
+            .find_map(|pair| match (pair[0], pair[1]) {
+                (
+                    (_, w0, Ins::Store {
+                        rt: 31,
+                        rn: 8 | 0,
+                        offset: 0,
+                        size: 4 | 8,
+                        mode: Addressing::Offset,
+                        simd: false,
+                    }),
+                    (_, w1, Ins::Ret),
+                ) => Some([w0.to_le_bytes(), w1.to_le_bytes()].concat()),
+                ((_, w0, Ins::Mov { rd: 0, imm: 0 }), (_, w1, Ins::Ret)) => {
+                    Some([w0.to_le_bytes(), w1.to_le_bytes()].concat())
+                }
+                _ => None,
+            })
+            .ok_or("no zeroing tail")?;
+        Ok((target, never))
+    })
+    .named("build expiry: locator")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +240,7 @@ mod tests {
         for (variable, arg) in [
             ("EQUICORD_TEST_PE", Register::RCX),
             ("EQUICORD_TEST_ELF", Register::RDI),
+            ("EQUICORD_TEST_MACHO", Register::RDI),
         ] {
             let Some((_memory, image)) = load(variable) else {
                 continue;

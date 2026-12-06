@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use crate::components::artwork;
+use crate::utils::arm64::{self, Addressing, Ins};
 use crate::utils::image::{choose, Image, Survivors};
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
-use locate::direct_calls;
-pub use locate::{abi, anchor, asset_loader, call_target, install, readiness, sidebar, SharedString, Sidebar};
+use locate::{decode_arm64, direct_calls, unwrap_arm64_call};
+pub use locate::{anchor, asset_loader, install, readiness, sidebar, SharedString, Sidebar};
 use locate::{Basics, Builders, RasterArg, Style, BASICS, PREPARED};
 pub use modal::{prepare_modals, remember_workspace, Ask};
 pub use widgets::Choice;
@@ -141,6 +142,9 @@ pub fn render_with_app<R>(app: *mut c_void, render: impl FnOnce() -> R) -> R {
 }
 
 fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize; 2]), String> {
+    if image.arm64 {
+        return prepare_clipboard_arm64(image);
+    }
     let calls = |function: usize| -> Vec<usize> {
         image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {
             direct_calls(image, start, end - start, false).unwrap_or_default()
@@ -271,7 +275,172 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
     }
 }
 
+fn prepare_clipboard_arm64(image: &Image) -> Result<(usize, usize, [usize; 2], [usize; 2]), String> {
+    let calls = |function: usize| -> Vec<usize> {
+        image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {
+            direct_calls(image, start, end - start, false).unwrap_or_default()
+        })
+    };
+    let follow = |mut pc: usize, count: usize| -> Option<Vec<usize>> {
+        let mut found = Vec::new();
+        for _ in 0..64 {
+            if found.len() == count {
+                return Some(found);
+            }
+            let bytes = image.read(pc, 4)?;
+            let word = u32::from_le_bytes(bytes.try_into().ok()?);
+            match arm64::decode(word, pc) {
+                Ins::B(target) => pc = target,
+                Ins::Ret | Ins::Udf | Ins::Brk => return None,
+                Ins::Bl(target) => {
+                    if let Some(real) = unwrap_arm64_call(image, pc, target) {
+                        found.push(real);
+                    }
+                    pc += 4;
+                }
+                _ => pc += 4,
+            }
+        }
+        None
+    };
+    let glue_arm64 = |item: usize| -> Option<[usize; 2]> {
+        let mut drop = None;
+        for (pc, ins) in decode_arm64(image, item, 0x40).ok()? {
+            match ins {
+                Ins::Bl(target) if drop.is_none() => {
+                    if let Some(real) = unwrap_arm64_call(image, pc, target) {
+                        drop = Some(real);
+                    }
+                }
+                Ins::B(target) => {
+                    let second = unwrap_arm64_call(image, pc, target)?;
+                    return Some([drop?, second]);
+                }
+                Ins::Ret | Ins::Udf | Ins::Brk => return None,
+                _ => {}
+            }
+        }
+        None
+    };
+    let text_drops_arm64 = |text: usize| -> Option<[usize; 2]> {
+        let (start, end) = image.function_bounds(text)?;
+        let insns = decode_arm64(image, start, end - start).ok()?;
+        let stores: Vec<usize> = insns
+            .windows(2)
+            .filter_map(|w| {
+                let [(_, Ins::Mov { rd, imm: u64::MAX }), (store_pc, Ins::Store {
+                    rt,
+                    size: 8,
+                    simd: false,
+                    ..
+                })] = w
+                else {
+                    return None;
+                };
+                (*rt == *rd).then_some(store_pc + 4)
+            })
+            .collect();
+        let [after] = stores[..] else { return None };
+        follow(after, 2)?.try_into().ok()
+    };
+    let is_cmn_one = |pc: usize, ins: Ins| -> bool {
+        match ins {
+            Ins::Add {
+                rd: 31,
+                imm: 1,
+                flags: true,
+                ..
+            } => true,
+            Ins::Bl(helper) => decode_arm64(image, helper, 24).is_ok_and(|h| {
+                let Some(ret) = h.iter().position(|&(_, hi)| matches!(hi, Ins::Ret)) else {
+                    return false;
+                };
+                let _ = pc;
+                h[..ret].iter().any(|&(_, hi)| {
+                    matches!(
+                        hi,
+                        Ins::Add {
+                            rd: 31,
+                            imm: 1,
+                            flags: true,
+                            ..
+                        }
+                    )
+                })
+            }),
+            _ => false,
+        }
+    };
+    let from_paste_error: Vec<(usize, usize, [usize; 2], [usize; 2])> = image
+        .find(b"the clipboard holds no text")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .flat_map(|function| {
+            let Some((start, end)) = image.function_bounds(function) else {
+                return Vec::new();
+            };
+            let Ok(insns) = decode_arm64(image, start, end - start) else {
+                return Vec::new();
+            };
+            insns
+                .windows(3)
+                .filter_map(|w| {
+                    let [(read_pc, Ins::Bl(read_target)), (cmp_pc, cmp_ins), (br_pc, Ins::BCond { cond: 0, .. })] = w
+                    else {
+                        return None;
+                    };
+                    if !is_cmn_one(*cmp_pc, *cmp_ins) {
+                        return None;
+                    }
+                    let read = unwrap_arm64_call(image, *read_pc, *read_target)?;
+                    let [text, item] = follow(br_pc + 4, 2)?[..] else {
+                        return None;
+                    };
+                    Some((read, text, glue_arm64(item)?, text_drops_arm64(text)?))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut found: Vec<(usize, usize, [usize; 2], [usize; 2])> = image
+        .find(b"failed to read the clipboard for paste: ")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at - 1))
+        .filter_map(|site| image.function_start(site))
+        .flat_map(|poll| image.pointer_refs(poll))
+        .flat_map(|slot| image.lea_refs(slot - 0x18))
+        .filter_map(|site| {
+            let spawner = calls(image.function_start(site)?);
+            let paste = *spawner.get(1)?;
+            let (start, end) = image.function_bounds(paste)?;
+            let insns = decode_arm64(image, start, end - start).ok()?;
+            let first_bl = insns.iter().position(|&(_, ins)| matches!(ins, Ins::Bl(_)))?;
+            let mut branches = insns[first_bl + 1..].iter().filter_map(|&(_, ins)| match ins {
+                Ins::BCond { cond: 0, target } | Ins::Cbz { nonzero: false, target, .. } => Some(target),
+                _ => None,
+            });
+            let (item, both) = (follow(branches.next()?, 2)?, follow(branches.next()?, 4)?);
+            (both[2..] == item[..]).then_some((
+                *spawner.first()?,
+                *calls(paste).first()?,
+                [item[0], item[1]],
+                [both[0], both[1]],
+            ))
+        })
+        .chain(from_paste_error)
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [clipboard] => Ok(clipboard),
+        _ => Err(format!("clipboard read not unique ({} matches)", found.len())),
+    }
+}
+
 fn prepare_hover(image: &Image, text_block: usize) -> Result<(usize, usize, usize, Option<usize>), String> {
+    if image.arm64 {
+        return prepare_hover_arm64(image, text_block);
+    }
     let (_, args) = locate::abi(image);
     let calls = |function: usize| -> Vec<usize> {
         image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {
@@ -375,6 +544,154 @@ fn prepare_hover(image: &Image, text_block: usize) -> Result<(usize, usize, usiz
     Ok((default, offset, behaviour, scroll))
 }
 
+fn prepare_hover_arm64(image: &Image, text_block: usize) -> Result<(usize, usize, usize, Option<usize>), String> {
+    let calls = |function: usize| -> Vec<usize> {
+        image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {
+            direct_calls(image, start, end - start, false)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|target| !(start..end).contains(target))
+                .collect()
+        })
+    };
+    let mut defaults: Vec<usize> = calls(text_block)
+        .into_iter()
+        .filter_map(|element| {
+            let default = *calls(element).first()?;
+            let (start, end) = image.function_bounds(element)?;
+            let insns = decode_arm64(image, start, end - start).ok()?;
+            // Element constructor allocates or copies StyleRefinement (size 0x280) or passes &mut StyleRefinement to default.
+            let is_style = insns.iter().any(|&(_, ins)| matches!(ins, Ins::Mov { imm, .. } if imm as usize == STYLE_REFINEMENT_SIZE))
+                || decode_arm64(image, default, 0x60).ok()?.iter().any(|&(_, ins)| {
+                    matches!(
+                        ins,
+                        Ins::Store {
+                            rn: 8,
+                            offset: 0x270,
+                            ..
+                        }
+                    )
+                });
+            is_style.then_some(default)
+        })
+        .collect();
+    defaults.sort_unstable();
+    defaults.dedup();
+    let [default] = defaults[..] else {
+        return Err(format!(
+            "StyleRefinement::default not unique ({} matches)",
+            defaults.len()
+        ));
+    };
+
+    // should_insert_hitbox is 3 calls under Interactivity::prepaint (div.rs:59).
+    let mut reached: Vec<usize> = image
+        .functions_at_column(b"div.rs", 59)
+        .into_iter()
+        .map(|(start, _)| start)
+        .collect();
+    for _ in 0..3 {
+        reached = reached.into_iter().flat_map(calls).collect();
+        reached.sort_unstable();
+        reached.dedup();
+    }
+    let ccmp_imm = |word: u32| -> Option<(u8, u8)> {
+        // CCMP (immediate): sf[31] 1 1 1 1010010 imm5[20:16] cond[15:12] 1 0 Rn[9:5] 0 nzcv[3:0]
+        ((word & 0x7FE0_0C10) == 0x7A40_0800).then_some((((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8))
+    };
+    let offsets: Vec<(usize, usize, Option<usize>)> = reached
+        .into_iter()
+        .filter_map(|function| {
+            let bytes = image.read(function, 0x100)?;
+            let mut raw = Vec::new();
+            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+                let pc = function + i * 4;
+                let word = u32::from_le_bytes(chunk.try_into().unwrap());
+                let ins = arm64::decode(word, pc);
+                if matches!(ins, Ins::Ret) {
+                    break;
+                }
+                raw.push((word, ins));
+            }
+            // First check: `ldrb wN, [x0, #behaviour]` followed shortly by `cbnz wN`.
+            let behaviour = raw.iter().take(4).find_map(|&(_, ins)| match ins {
+                Ins::Load {
+                    rn: 0,
+                    offset,
+                    size: 1,
+                    mode: Addressing::Offset,
+                    simd: false,
+                    ..
+                } if offset > 0 => Some(offset as usize),
+                _ => None,
+            })?;
+            // Track base register copy (`mov x8, x0`) and loaded fields per register: reg -> (offset, size).
+            let mut bases = vec![0u8];
+            let mut loaded: [Option<(usize, u8)>; 32] = [None; 32];
+            let mut events: Vec<(usize, u8, u64)> = Vec::new();
+            for &(word, ins) in &raw {
+                match ins {
+                    Ins::MovReg { rd, rm } if bases.contains(&rm) && rd < 31 => bases.push(rd),
+                    Ins::Load {
+                        rt,
+                        rn,
+                        offset,
+                        size,
+                        mode: Addressing::Offset,
+                        simd: false,
+                    } if bases.contains(&rn) && offset >= 0 => {
+                        loaded[usize::from(rt)] = Some((offset as usize, size));
+                    }
+                    Ins::Add {
+                        rd: 31,
+                        rn,
+                        imm,
+                        flags: true,
+                    } if imm <= 0 => {
+                        if let Some((off, sz)) = loaded[usize::from(rn)] {
+                            events.push((off, sz, (-imm) as u64));
+                        }
+                    }
+                    Ins::Cbz { rt, .. } => {
+                        if let Some((off, sz)) = loaded[usize::from(rt)] {
+                            events.push((off, sz, 0));
+                        }
+                    }
+                    _ => {
+                        if let Some((rn, imm5)) = ccmp_imm(word) {
+                            if let Some((off, sz)) = loaded[usize::from(rn)] {
+                                events.push((off, sz, u64::from(imm5)));
+                            }
+                        }
+                    }
+                }
+            }
+            // scroll_offset (u64 == 0) right before tracked_focus_handle (u8 == 2).
+            let scroll = events.windows(2).find_map(|pair| {
+                let [(scroll_off, 8, 0), (_, 1, 2)] = pair else {
+                    return None;
+                };
+                Some(*scroll_off)
+            });
+            // hover_style (u64 == 0) right before group_hover (u8 == 0xff).
+            let hover = events.windows(2).find_map(|pair| {
+                let [(hover_off, 8, 0), (_, 1, 0xff)] = pair else {
+                    return None;
+                };
+                Some(*hover_off)
+            })?;
+            Some((hover, behaviour, scroll))
+        })
+        .collect();
+    let [(offset, behaviour, scroll)] = offsets[..] else {
+        return Err(format!("should_insert_hitbox not unique ({} matches)", offsets.len()));
+    };
+    if offset + 8 > size_of::<Svg>() {
+        return Err("hover style outside the svg".to_owned());
+    }
+    Ok((default, offset, behaviour, scroll))
+}
+
 fn prepare_overlay(image: &Image, style_mut: usize) -> Result<(usize, usize), String> {
     // Phoenix calls deferred() out of line once and boxes the result right after.
     let sites: Vec<usize> = image
@@ -387,6 +704,28 @@ fn prepare_overlay(image: &Image, style_mut: usize) -> Result<(usize, usize), St
     let [site] = sites[..] else {
         return Err(format!("deferred() caller not unique ({} matches)", sites.len()));
     };
+    if image.arm64 {
+        let into_any = *direct_calls(image, site + 4, 0x3c, false)?
+            .first()
+            .ok_or("Deferred into_any missing")?;
+        let loads: Vec<usize> = decode_arm64(image, style_mut, 0x40)?
+            .into_iter()
+            .take_while(|&(_, ins)| !matches!(ins, Ins::Ret))
+            .filter_map(|(_, ins)| match ins {
+                Ins::Load {
+                    offset,
+                    mode: Addressing::Offset,
+                    simd: false,
+                    ..
+                } if offset >= 0 => Some(offset as usize),
+                _ => None,
+            })
+            .collect();
+        return match loads[..] {
+            [.., interactivity, _] if interactivity + 8 <= size_of::<Div>() => Ok((into_any, interactivity)),
+            _ => Err("Div style accessor changed".to_owned()),
+        };
+    }
     let code = image.read(site, 0x40).ok_or("deferred() caller outside image")?;
     let into_any = Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE)
         .into_iter()
@@ -443,6 +782,9 @@ fn entity_id_halves(code: &[Instruction], args: [Register; 4], args32: [Register
 }
 
 fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usize; 2], usize), String> {
+    if image.arm64 {
+        return prepare_dismiss_arm64(image, into_any);
+    }
     let (args, args32) = locate::abi(image);
     let functions = |what: &str, file: &[u8], col: u32| -> Result<Vec<usize>, String> {
         let file_name = String::from_utf8_lossy(file);
@@ -562,7 +904,193 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
     Ok((mouse_down, element_id, views, notify))
 }
 
+fn prepare_dismiss_arm64(image: &Image, into_any: usize) -> Result<(usize, usize, [usize; 2], usize), String> {
+    let functions = |what: &str, file: &[u8], col: u32| -> Result<Vec<usize>, String> {
+        let file_name = String::from_utf8_lossy(file);
+        let locations = image.locations_at_column(file, col);
+        if locations.is_empty() {
+            return Err(format!("{what}: no {file_name} column {col} location"));
+        }
+        let mut functions: Vec<usize> = locations
+            .into_iter()
+            .flat_map(|location| image.lea_refs(location))
+            .filter_map(|site| image.function_start(site))
+            .collect();
+        functions.sort_unstable();
+        functions.dedup();
+        if functions.is_empty() {
+            return Err(format!(
+                "{what}: no function references a {file_name} column {col} location"
+            ));
+        }
+        Ok(functions)
+    };
+    let body = |function: usize| -> Vec<(usize, Ins)> {
+        image
+            .function_bounds(function)
+            .and_then(|(start, end)| decode_arm64(image, start, end - start).ok())
+            .unwrap_or_default()
+    };
+    // App::notify may inline WindowInvalidator::invalidate_view or call it directly; check both.
+    let direct = functions("App::notify", b"src/window.rs", 36)?;
+    let mut notify_cands: Vec<usize> = direct.clone();
+    for &f in &direct {
+        for site in modal::callers(image, f) {
+            if let Some(caller) = image.function_start(site) {
+                notify_cands.push(caller);
+            }
+        }
+    }
+    notify_cands.sort_unstable();
+    notify_cands.dedup();
+    let notify = choose(notify_cands, Survivors::One, |function| {
+        let insns = body(function);
+        let mut has_pair = false;
+        let mut reads_x3 = false;
+        for &(_, ins) in insns.iter().take_while(|&&(_, ins)| !matches!(ins, Ins::Bl(_))) {
+            match ins {
+                Ins::StorePair {
+                    rt: 1,
+                    rt2: 2,
+                    size: 4,
+                    simd: false,
+                    ..
+                } => has_pair = true,
+                Ins::MovReg { rm: 3, .. } | Ins::Store { rt: 3, .. } | Ins::StorePair { rt: 3, .. } | Ins::StorePair { rt2: 3, .. } => {
+                    reads_x3 = true;
+                }
+                _ => {}
+            }
+        }
+        if has_pair && !reads_x3 {
+            Ok(function)
+        } else {
+            Err(format!("{function:#x} does not take (app, w1, w2)"))
+        }
+    })
+    .named("App::notify")?;
+
+    // Window::current_view reads rendered view stack len then ptr from x0.
+    let mut views: Vec<[usize; 2]> = functions("Window::current_view", b"src/window.rs", 52)?
+        .into_iter()
+        .filter_map(|function| {
+            let loads: Vec<usize> = body(function)
+                .into_iter()
+                .take_while(|&(_, ins)| !matches!(ins, Ins::Ret | Ins::B(_)))
+                .filter_map(|(_, ins)| match ins {
+                    Ins::Load {
+                        rn: 0,
+                        offset,
+                        size: 8,
+                        mode: Addressing::Offset,
+                        simd: false,
+                        ..
+                    } if offset >= 0 => Some(offset as usize),
+                    _ => None,
+                })
+                .collect();
+            match loads[..] {
+                [len, ptr] if ptr + 8 == len => Some([ptr, len]),
+                _ => None,
+            }
+        })
+        .collect();
+    views.sort_unstable();
+    views.dedup();
+    let [views] = views[..] else {
+        return Err(format!("Window::current_view not unique ({} matches)", views.len()));
+    };
+
+    // Interactivity::paint drains mouse_down_listeners first: `add xD, xBase, #off; ldr xL, [xBase, #off+0x10]`.
+    let paints = functions("Interactivity::paint", b"elements/div.rs", 35)?;
+    let [paint] = paints[..] else {
+        return Err(format!("Interactivity::paint not unique ({} functions)", paints.len()));
+    };
+    let mouse_down = body(paint)
+        .windows(2)
+        .find_map(|pair| {
+            let [(_, Ins::Add {
+                rn: base,
+                imm,
+                flags: false,
+                ..
+            }), (_, Ins::Load {
+                rn: lbase,
+                offset,
+                size: 8,
+                mode: Addressing::Offset,
+                simd: false,
+                ..
+            })] = pair
+            else {
+                return None;
+            };
+            (*base < 29 && *imm > 0 && *lbase == *base && *offset == *imm + 0x10).then_some(*imm as usize)
+        })
+        .ok_or("mouse_down_listeners missing")?;
+
+    // Drawable<Div>::request_layout first checks the Div's element_id for None (`ldrb wN, [xB, #off]; cmp wN, #0xff`).
+    let code = image.code().ok_or("code section missing")?;
+    let into_body = body(into_any);
+    let element_id = into_body
+        .windows(2)
+        .filter_map(|pair| {
+            let [(_, Ins::Adrp { rd, page }), (_, Ins::Add {
+                rn,
+                imm,
+                flags: false,
+                ..
+            })] = pair
+            else {
+                return None;
+            };
+            (rn == rd && *imm >= 0).then(|| page.wrapping_add(*imm as usize))
+        })
+        .filter_map(|vtable| {
+            let word = |at: usize| {
+                image
+                    .read(at, 8)
+                    .map(|bytes| usize::from_le_bytes(bytes.try_into().unwrap()))
+            };
+            let mut layout = word(vtable + 0x20).filter(|_| word(vtable + 0x10) == Some(8))?;
+            if !(code.base..code.base + code.size).contains(&layout) {
+                return None;
+            }
+            if let Ok(first) = decode_arm64(image, layout, 4) {
+                if let [(_, Ins::B(target))] = first[..] {
+                    layout = target;
+                }
+            }
+            let insns = decode_arm64(image, layout, 0x100).ok()?;
+            insns.windows(2).find_map(|pair| {
+                let [(_, Ins::Load {
+                    rt,
+                    rn,
+                    offset,
+                    size: 1,
+                    mode: Addressing::Offset,
+                    simd: false,
+                }), (_, Ins::Add {
+                    rd: 31,
+                    rn: crn,
+                    imm: -0xff,
+                    flags: true,
+                })] = pair
+                else {
+                    return None;
+                };
+                (*rn < 29 && *offset > 0 && *crn == *rt).then_some(*offset as usize)
+            })
+        })
+        .next()
+        .ok_or("Div element_id missing")?;
+    Ok((mouse_down, element_id, views, notify))
+}
+
 fn prepare_button_fields(image: &Image, button_size: usize) -> Result<(usize, usize), String> {
+    if image.arm64 {
+        return prepare_button_fields_arm64(image, button_size);
+    }
     let stack = |ins: &Instruction| matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP);
     // The sessions page's log out button: the translated label, then icon_button(id, IconName, label).
     let site = anchor(image, b"AUTH_SESSIONS_SESSION_LOG_OUT")?;
@@ -623,8 +1151,148 @@ fn prepare_button_fields(image: &Image, button_size: usize) -> Result<(usize, us
     Ok((icon, disabled))
 }
 
+fn prepare_button_fields_arm64(image: &Image, button_size: usize) -> Result<(usize, usize), String> {
+    // The sessions page's log out button: the translated label, then icon_button(id, IconName, label).
+    let site = anchor(image, b"AUTH_SESSIONS_SESSION_LOG_OUT")?;
+    let [_, icon_button, ..] = direct_calls(image, site, 0x50, false)?[..] else {
+        return Err("icon button builder missing".to_owned());
+    };
+    let inner = direct_calls(image, icon_button, 0x40, true)?;
+    let icon = [icon_button]
+        .into_iter()
+        .chain(inner.into_iter())
+        .find_map(|func| {
+            decode_arm64(image, func, 0x90)
+                .ok()?
+                .into_iter()
+                .find_map(|(_, ins)| match ins {
+                    Ins::Store {
+                        rn,
+                        offset,
+                        size: 2,
+                        mode: Addressing::Offset,
+                        simd: false,
+                        ..
+                    } if rn < 29 && offset > 0 && (offset as usize) + 2 <= button_size => Some(offset as usize),
+                    _ => None,
+                })
+        })
+        .ok_or("icon button icon field missing")?;
+
+    // The payment flow's subscribe button is disabled by the flag that also gives it its tooltip.
+    let site = anchor(image, b"DESKTOP_DEVTOOLS_PAYMENT_FLOW_ALREADY_SUBSCRIBED")?;
+    let start = image.function_start(site).ok_or("payment flow outside a function")?;
+    let insns = decode_arm64(image, start, site - start)?;
+    // Find the last `tbz wFlag, #0, ...` before the tooltip anchor.
+    let (test_idx, flag) = insns
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, &(_, ins))| match ins {
+            Ins::Tbz { rt, bit: 0, nonzero: false, .. } => Some((i, rt)),
+            _ => None,
+        })
+        .ok_or("subscribed flag test missing")?;
+    // Find `strb wFlag, [sp, #abs_off]` before the test, and subtract the button base (`add x24, sp, #base` right before).
+    let store_idx = insns[..test_idx]
+        .iter()
+        .rposition(|&(_, ins)| {
+            matches!(
+                ins,
+                Ins::Store {
+                    rt,
+                    size: 1,
+                    mode: Addressing::Offset,
+                    simd: false,
+                    ..
+                } if rt == flag
+            )
+        })
+        .ok_or("button disabled field missing")?;
+    let (_, Ins::Store { rn: store_base, offset: store_off, .. }) = insns[store_idx] else {
+        unreachable!();
+    };
+    let disabled = if store_base == 31 {
+        // Button sits on the stack; find the nearest `add xR, sp, #buf` strictly below `store_off` within `button_size`.
+        insns[..store_idx]
+            .iter()
+            .rev()
+            .filter_map(|&(_, ins)| match ins {
+                Ins::Add {
+                    rn: 31,
+                    imm,
+                    flags: false,
+                    ..
+                } if imm > 0 && imm < store_off && ((store_off - imm) as usize) < button_size => {
+                    Some((store_off - imm) as usize)
+                }
+                _ => None,
+            })
+            .min()
+            .ok_or("button stack buffer missing")?
+    } else {
+        store_off as usize
+    };
+    if icon + 2 > button_size || disabled >= button_size {
+        return Err("button icon or disabled field outside the button".to_owned());
+    }
+    Ok((icon, disabled))
+}
+
 // Switch::new clears the two flags after the checked byte with one word store; disabled is the first.
 fn prepare_switch_disabled(image: &Image, switch_new: usize, switch_size: usize) -> Result<usize, String> {
+    if image.arm64 {
+        let mut funcs = vec![switch_new];
+        if let Ok(insns) = decode_arm64(image, switch_new, 0x80) {
+            for (_, ins) in insns {
+                if let Ins::Bl(target) = ins {
+                    funcs.push(target);
+                }
+            }
+        }
+        let disabled = funcs
+            .into_iter()
+            .find_map(|func| {
+                let insns = decode_arm64(image, func, 0x90).ok()?;
+                let mut add_bases: [Option<(u8, usize)>; 32] = [None; 32];
+                for &(_, ins) in &insns {
+                    match ins {
+                        Ins::Ret => break,
+                        Ins::Add {
+                            rd,
+                            rn,
+                            imm,
+                            flags: false,
+                        } if rd < 31 && rn < 29 && imm > 0 => {
+                            add_bases[usize::from(rd)] = Some((rn, imm as usize));
+                        }
+                        Ins::Store {
+                            rt: 31,
+                            rn,
+                            offset,
+                            size: 2,
+                            mode: Addressing::Offset,
+                            simd: false,
+                        } => {
+                            if offset > 0 && rn < 29 && (offset as usize) + 2 <= switch_size {
+                                return Some(offset as usize);
+                            }
+                            if offset == 0 {
+                                if let Some((_, base_off)) = add_bases[usize::from(rn)] {
+                                    if base_off + 2 <= switch_size {
+                                        return Some(base_off);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            })
+            .ok_or("switch disabled field missing")?;
+        return Ok(disabled);
+    }
     let code = image.read(switch_new, 0x110).ok_or("switch builder outside image")?;
     let disabled = Decoder::with_ip(64, code, switch_new as u64, DecoderOptions::NONE)
         .into_iter()
@@ -722,20 +1390,47 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
             .into_iter()
             .chain(inner.first().copied())
             .find_map(|function| {
-                let code: Vec<Instruction> =
-                    Decoder::with_ip(64, image.read(function, 0x150)?, function as u64, DecoderOptions::NONE)
+                if image.arm64 {
+                    let insns: Vec<_> = decode_arm64(image, function, 0x150)
+                        .ok()?
                         .into_iter()
-                        .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+                        .take_while(|&(_, ins)| !matches!(ins, Ins::Ret))
                         .collect();
-                code.windows(2).find_map(|window| {
-                    let [tag, check] = window else { return None };
-                    (tag.mnemonic() == Mnemonic::Movzx
-                        && tag.memory_size() == MemorySize::UInt8
-                        && check.mnemonic() == Mnemonic::Cmp
-                        && check.op1_kind() == OpKind::Immediate8
-                        && check.immediate8() == 0xff)
-                        .then(|| tag.memory_displacement64() as usize)
-                })
+                    insns.windows(2).find_map(|window| {
+                        let [(_, Ins::Load {
+                            rt,
+                            rn,
+                            offset,
+                            size: 1,
+                            simd: false,
+                            ..
+                        }), (_, Ins::Add {
+                            rd: 31,
+                            rn: crn,
+                            imm: -0xff,
+                            flags: true,
+                        })] = window
+                        else {
+                            return None;
+                        };
+                        (*rn < 29 && *offset > 0 && *crn == *rt).then_some(*offset as usize)
+                    })
+                } else {
+                    let code: Vec<Instruction> =
+                        Decoder::with_ip(64, image.read(function, 0x150)?, function as u64, DecoderOptions::NONE)
+                            .into_iter()
+                            .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+                            .collect();
+                    code.windows(2).find_map(|window| {
+                        let [tag, check] = window else { return None };
+                        (tag.mnemonic() == Mnemonic::Movzx
+                            && tag.memory_size() == MemorySize::UInt8
+                            && check.mnemonic() == Mnemonic::Cmp
+                            && check.op1_kind() == OpKind::Immediate8
+                            && check.immediate8() == 0xff)
+                            .then(|| tag.memory_displacement64() as usize)
+                    })
+                }
             })
             .ok_or_else(|| "GPUI setter field missing".to_owned())
     };
@@ -745,17 +1440,97 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
         return Err("Developer Mode switch layout changed".to_owned());
     }
     let remove = anchor(image, b"forum-reaction-remove")?;
-    let code = image.read(remove, 0x40).ok_or("forum reaction button outside image")?;
-    let button_scale = Decoder::with_ip(64, code, remove as u64, DecoderOptions::NONE)
-        .into_iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Mov
-                && ins.memory_size() == MemorySize::UInt8
-                && ins.op1_kind() == OpKind::Immediate8
-                && ins.immediate8() == 1
-        })
-        .ok_or("forum reaction button size missing")?
-        .memory_displacement64() as usize;
+    let arm64_button_byte_store = |site: usize| -> Option<usize> {
+        let insns = decode_arm64(image, site, 0x40).ok()?;
+        let mut buf: Option<i64> = None;
+        let mut saw_new = false;
+        let mut one_regs: Vec<u8> = Vec::new();
+        for &(pc, ins) in &insns {
+            match ins {
+                Ins::Add {
+                    rd: 8,
+                    rn: 31,
+                    imm,
+                    flags: false,
+                } if !saw_new && imm > 0 => buf = Some(imm),
+                Ins::Bl(target) => {
+                    if !saw_new {
+                        if let Ok(h) = decode_arm64(image, target, 24) {
+                            for &(_, hins) in &h {
+                                if let Ins::Add {
+                                    rd: 8,
+                                    rn: 31,
+                                    imm,
+                                    flags: false,
+                                } = hins
+                                {
+                                    buf = Some(imm);
+                                }
+                            }
+                        }
+                        if unwrap_arm64_call(image, pc, target) == Some(builders.button_new) {
+                            saw_new = true;
+                        }
+                    } else if let Ok(h) = decode_arm64(image, target, 24) {
+                        let mut h_one = Vec::new();
+                        for &(_, hins) in &h {
+                            match hins {
+                                Ins::Mov { rd, imm: 1 } => h_one.push(rd),
+                                Ins::Store {
+                                    rt,
+                                    rn: 31,
+                                    offset,
+                                    size: 1,
+                                    mode: Addressing::Offset,
+                                    simd: false,
+                                } if h_one.contains(&rt) => {
+                                    if let Some(b) = buf {
+                                        if offset > b && ((offset - b) as usize) < builders.button_size {
+                                            return Some((offset - b) as usize);
+                                        }
+                                    }
+                                }
+                                Ins::Ret | Ins::B(_) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Ins::Mov { rd, imm: 1 } if saw_new => one_regs.push(rd),
+                Ins::Store {
+                    rt,
+                    rn: 31,
+                    offset,
+                    size: 1,
+                    mode: Addressing::Offset,
+                    simd: false,
+                } if saw_new && one_regs.contains(&rt) => {
+                    if let Some(b) = buf {
+                        if offset > b && ((offset - b) as usize) < builders.button_size {
+                            return Some((offset - b) as usize);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    let button_scale = if image.arm64 {
+        arm64_button_byte_store(remove).ok_or("forum reaction button size missing")?
+    } else {
+        let code = image.read(remove, 0x40).ok_or("forum reaction button outside image")?;
+        Decoder::with_ip(64, code, remove as u64, DecoderOptions::NONE)
+            .into_iter()
+            .find(|ins| {
+                ins.mnemonic() == Mnemonic::Mov
+                    && ins.memory_size() == MemorySize::UInt8
+                    && ins.op1_kind() == OpKind::Immediate8
+                    && ins.immediate8() == 1
+            })
+            .ok_or("forum reaction button size missing")?
+            .memory_displacement64() as usize
+    };
     if button_scale >= builders.button_size {
         return Err("forum reaction button size outside its buffer".to_owned());
     }
@@ -765,16 +1540,20 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
         .into_iter()
         .flat_map(|at| image.lea_refs(at))
         .filter_map(|site| {
-            Decoder::with_ip(64, image.read(site, 0x40)?, site as u64, DecoderOptions::NONE)
-                .into_iter()
-                .skip_while(|ins| locate::call_target(image, ins) != Some(builders.button_new))
-                .find(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && ins.memory_size() == MemorySize::UInt8
-                        && ins.op1_kind() == OpKind::Immediate8
-                        && ins.immediate8() == 1
-                })
-                .map(|ins| ins.memory_displacement64() as usize)
+            if image.arm64 {
+                arm64_button_byte_store(site)
+            } else {
+                Decoder::with_ip(64, image.read(site, 0x40)?, site as u64, DecoderOptions::NONE)
+                    .into_iter()
+                    .skip_while(|ins| locate::call_target(image, ins) != Some(builders.button_new))
+                    .find(|ins| {
+                        ins.mnemonic() == Mnemonic::Mov
+                            && ins.memory_size() == MemorySize::UInt8
+                            && ins.op1_kind() == OpKind::Immediate8
+                            && ins.immediate8() == 1
+                    })
+                    .map(|ins| ins.memory_displacement64() as usize)
+            }
         })
         .filter(|&at| at < builders.button_size && at != button_scale)
         .collect();
@@ -860,13 +1639,27 @@ impl Gpui {
         // None is a first word of usize::MAX. Phoenix's own drops free the item and text,
         // since only Phoenix's allocator can.
         unsafe {
-            let read: extern "C" fn(*mut [usize; 3], usize) = transmute(read);
-            read(&mut item, app);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let read: extern "C" fn(*mut [usize; 3], usize) = transmute(read);
+                read(&mut item, app);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(read, item.as_mut_ptr().cast(), [app, 0, 0, 0, 0, 0, 0, 0]);
             if item[0] == usize::MAX {
                 return None;
             }
-            let text: extern "C" fn(*mut [usize; 3], *const [usize; 3]) = transmute(text);
-            text(&mut string, &item);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let text: extern "C" fn(*mut [usize; 3], *const [usize; 3]) = transmute(text);
+                text(&mut string, &item);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                text,
+                string.as_mut_ptr().cast(),
+                [item.as_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
             let pasted = (string[0] != usize::MAX).then(|| {
                 let pasted =
                     String::from_utf8_lossy(std::slice::from_raw_parts(string[1] as *const u8, string[2])).into_owned();
@@ -946,8 +1739,26 @@ impl Gpui {
         // SAFETY: prepared builders consume native button and div buffers. The icon,
         // disabled and full width offsets were checked against the button size.
         unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
-            new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
+                new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                builders.button_new,
+                button.0.as_mut_ptr(),
+                [
+                    id.as_ptr() as usize,
+                    id.len(),
+                    &text as *const SharedString as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
             button.0[builders.button_variant] = variant;
             button.0[controls.button_scale] = size;
             if let (true, Some(at)) = (wide, controls.button_wide) {
@@ -962,16 +1773,54 @@ impl Gpui {
             if !disabled {
                 self.callback(button.0.as_mut_ptr().add(builders.button_click), action, vtable);
             }
-            let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
+            let child_fn = BASICS.get().unwrap().div_child_button;
             if disabled && BUTTON_FIELDS.get().is_none() {
                 let mut dimmed = self.style(self.div(), |style| {
                     style.put(style.layout.opacity, 1u32);
                     style.put(style.layout.opacity + 4, 0.5f32);
                 });
-                child(out.0.as_mut_ptr(), dimmed.0.as_mut_ptr(), button.0.as_mut_ptr());
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(child_fn);
+                    child(out.0.as_mut_ptr(), dimmed.0.as_mut_ptr(), button.0.as_mut_ptr());
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    child_fn,
+                    out.0.as_mut_ptr(),
+                    [
+                        dimmed.0.as_mut_ptr() as usize,
+                        button.0.as_mut_ptr() as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
                 return self.child(parent, out);
             }
-            child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(child_fn);
+                child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                child_fn,
+                out.0.as_mut_ptr(),
+                [
+                    parent.0.as_mut_ptr() as usize,
+                    button.0.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
         }
         out
     }
@@ -980,8 +1829,17 @@ impl Gpui {
         let mut out = Div([0; 0x88]);
         // SAFETY: the native builder moves the div into the return buffer.
         unsafe {
-            let flex: extern "C" fn(*mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_flex);
-            flex(out.0.as_mut_ptr(), div.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let flex: extern "C" fn(*mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_flex);
+                flex(out.0.as_mut_ptr(), div.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().div_flex,
+                out.0.as_mut_ptr(),
+                [div.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
         }
         out
     }
@@ -1061,12 +1919,32 @@ impl Gpui {
         let mut element = [0u64; 4];
         // SAFETY: all builders and their buffers follow the native bundled SVG path.
         unsafe {
-            let new: extern "C" fn(*mut u8, *const u8) = transmute(svg.new);
-            let path: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(svg.path);
-            let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(svg.into_any);
             let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
-            new(initial.0.as_mut_ptr(), basics.location as *const u8);
-            path(art.0.as_mut_ptr(), initial.0.as_mut_ptr(), asset.as_ptr(), asset.len());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const u8) = transmute(svg.new);
+                let path: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(svg.path);
+                new(initial.0.as_mut_ptr(), basics.location as *const u8);
+                path(art.0.as_mut_ptr(), initial.0.as_mut_ptr(), asset.as_ptr(), asset.len());
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                arm64::call_sret(svg.new, initial.0.as_mut_ptr(), [basics.location, 0, 0, 0, 0, 0, 0, 0]);
+                arm64::call_sret(
+                    svg.path,
+                    art.0.as_mut_ptr(),
+                    [
+                        initial.0.as_mut_ptr() as usize,
+                        asset.as_ptr() as usize,
+                        asset.len(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+            }
             let ptr = art.0.as_ptr().add(svg.style_box).cast::<*mut u8>().read_unaligned();
             let style = Style {
                 ptr,
@@ -1079,9 +1957,14 @@ impl Gpui {
             if let (Some(color), Some(&(default, offset, _, _))) = (hover, HOVER.get()) {
                 // gpui owns the Box<StyleRefinement> and frees it with the element.
                 let allocate: extern "C" fn(usize, usize) -> *mut u8 = transmute(controls.allocate);
-                let default: extern "C" fn(*mut u8) = transmute(default);
                 let refinement = allocate(8, STYLE_REFINEMENT_SIZE);
-                default(refinement);
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let default: extern "C" fn(*mut u8) = transmute(default);
+                    default(refinement);
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(default, refinement, [0; 8]);
                 let hover = Style {
                     ptr: refinement,
                     layout: &controls.layout,
@@ -1094,7 +1977,17 @@ impl Gpui {
                     .cast::<*mut u8>()
                     .write_unaligned(refinement);
             }
-            into_any(element.as_mut_ptr(), art.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(svg.into_any);
+                into_any(element.as_mut_ptr(), art.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                svg.into_any,
+                element.as_mut_ptr().cast(),
+                [art.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
             push(div.0.as_mut_ptr().add(basics.children), element.as_mut_ptr());
         }
         div
@@ -1156,9 +2049,17 @@ impl Gpui {
         // SAFETY: the decoded builders construct and consume the host Img. The last
         // argument is what the balance card passes there: its Location, or the App.
         unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, usize) = transmute(raster.construct);
-            let add: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(raster.add);
-            new(img.0.as_mut_ptr(), asset.as_ptr(), asset.len(), fourth);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const u8, usize, usize) = transmute(raster.construct);
+                new(img.0.as_mut_ptr(), asset.as_ptr(), asset.len(), fourth);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                raster.construct,
+                img.0.as_mut_ptr(),
+                [asset.as_ptr() as usize, asset.len(), fourth, 0, 0, 0, 0, 0],
+            );
             let ptr = img.0.as_ptr().add(raster.style_box).cast::<*mut u8>().read_unaligned();
             let style = Style {
                 ptr,
@@ -1168,7 +2069,26 @@ impl Gpui {
             if radius > 0.0 {
                 style.px::<4>(controls.layout.corner_radii, radius);
             }
-            add(out.0.as_mut_ptr(), layer.0.as_mut_ptr(), img.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let add: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(raster.add);
+                add(out.0.as_mut_ptr(), layer.0.as_mut_ptr(), img.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                raster.add,
+                out.0.as_mut_ptr(),
+                [
+                    layer.0.as_mut_ptr() as usize,
+                    img.0.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
         }
         out
     }
@@ -1207,9 +2127,27 @@ impl Gpui {
         let mut child = SharedString::new(text);
         // SAFETY: the native builder appends the borrowed string element and moves the Div to out.
         unsafe {
-            let add: extern "C" fn(*mut u8, *mut u8, *mut SharedString) =
-                transmute(BASICS.get().unwrap().div_child_text);
-            add(out.0.as_mut_ptr(), line.0.as_mut_ptr(), &mut child);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let add: extern "C" fn(*mut u8, *mut u8, *mut SharedString) =
+                    transmute(BASICS.get().unwrap().div_child_text);
+                add(out.0.as_mut_ptr(), line.0.as_mut_ptr(), &mut child);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().div_child_text,
+                out.0.as_mut_ptr(),
+                [
+                    line.0.as_mut_ptr() as usize,
+                    &mut child as *mut SharedString as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
         }
         out
     }
@@ -1309,8 +2247,18 @@ impl Gpui {
         let ptr = switch.0.as_mut_ptr();
         // SAFETY: the identified optional strings and callback are empty in Switch::new.
         unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, u8) -> *mut u8 = transmute(controls.builders.switch_new);
-            new(ptr, id.as_ptr(), id.len(), checked as u8);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const u8, usize, u8) -> *mut u8 =
+                    transmute(controls.builders.switch_new);
+                new(ptr, id.as_ptr(), id.len(), checked as u8);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                controls.builders.switch_new,
+                ptr,
+                [id.as_ptr() as usize, id.len(), usize::from(checked), 0, 0, 0, 0, 0],
+            );
             if !title.is_empty() {
                 ptr.add(controls.switch_label)
                     .cast::<SharedString>()
@@ -1327,8 +2275,17 @@ impl Gpui {
                 [change as usize, id.as_ptr() as usize, id.len()],
                 &SWITCH_CALLBACK,
             );
-            let into_div: extern "C" fn(*mut u8, *mut u8) -> *mut u8 = transmute(controls.builders.switch_into_div);
-            into_div(out.0.as_mut_ptr(), ptr);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let into_div: extern "C" fn(*mut u8, *mut u8) -> *mut u8 = transmute(controls.builders.switch_into_div);
+                into_div(out.0.as_mut_ptr(), ptr);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                controls.builders.switch_into_div,
+                out.0.as_mut_ptr(),
+                [ptr as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
         }
         if !disabled || SWITCH_DISABLED.get().is_some() {
             return out;
@@ -1344,8 +2301,13 @@ impl Gpui {
         let mut d = Div([0u8; 0x88]);
         // SAFETY: calling Discord's div_new with its native ABI.
         unsafe {
-            let f: extern "C" fn(*mut u8, *const u8) -> *mut u8 = transmute(basics.div_new);
-            f(d.0.as_mut_ptr(), basics.location as *const u8);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let f: extern "C" fn(*mut u8, *const u8) -> *mut u8 = transmute(basics.div_new);
+                f(d.0.as_mut_ptr(), basics.location as *const u8);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(basics.div_new, d.0.as_mut_ptr(), [basics.location, 0, 0, 0, 0, 0, 0, 0]);
         }
         d
     }
@@ -1354,8 +2316,17 @@ impl Gpui {
         let mut out = Div([0u8; 0x88]);
         // SAFETY: div_flex_col(sret, self); copies the 0x88 handle self->sret.
         unsafe {
-            let f: extern "C" fn(*mut u8, *mut u8) -> *mut u8 = transmute(BASICS.get().unwrap().flex_col);
-            f(out.0.as_mut_ptr(), d.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let f: extern "C" fn(*mut u8, *mut u8) -> *mut u8 = transmute(BASICS.get().unwrap().flex_col);
+                f(out.0.as_mut_ptr(), d.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().flex_col,
+                out.0.as_mut_ptr(),
+                [d.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
         }
         out
     }
@@ -1367,9 +2338,27 @@ impl Gpui {
                 let mut out = Div([0; 0x88]);
                 let mut text = *text;
                 unsafe {
-                    let add: extern "C" fn(*mut u8, *mut u8, *mut SharedString) =
-                        transmute(BASICS.get().unwrap().div_child_text);
-                    add(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), &mut text);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let add: extern "C" fn(*mut u8, *mut u8, *mut SharedString) =
+                            transmute(BASICS.get().unwrap().div_child_text);
+                        add(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), &mut text);
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    arm64::call_sret(
+                        BASICS.get().unwrap().div_child_text,
+                        out.0.as_mut_ptr(),
+                        [
+                            parent.0.as_mut_ptr() as usize,
+                            &mut text as *mut SharedString as usize,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                    );
                 }
                 parent = out;
             }
@@ -1378,9 +2367,27 @@ impl Gpui {
         let mut out = Div([0u8; 0x88]);
         // SAFETY: text_block(sret, *const SharedString, *const SharedString).
         unsafe {
-            let f: extern "C" fn(*mut u8, *const SharedString, *const SharedString) -> *mut u8 =
-                transmute(BASICS.get().unwrap().text_block);
-            f(out.0.as_mut_ptr(), title, subtitle);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let f: extern "C" fn(*mut u8, *const SharedString, *const SharedString) -> *mut u8 =
+                    transmute(BASICS.get().unwrap().text_block);
+                f(out.0.as_mut_ptr(), title, subtitle);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().text_block,
+                out.0.as_mut_ptr(),
+                [
+                    title as *const SharedString as usize,
+                    subtitle as *const SharedString as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
         }
         out
     }
@@ -1390,8 +2397,26 @@ impl Gpui {
         // SAFETY: div_child_div(sret, self, child); child is converted and pushed
         // into self's children, then self is copied to sret.
         unsafe {
-            let f: extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8 = transmute(BASICS.get().unwrap().div_child);
-            f(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), child.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let f: extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8 = transmute(BASICS.get().unwrap().div_child);
+                f(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), child.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().div_child,
+                out.0.as_mut_ptr(),
+                [
+                    parent.0.as_mut_ptr() as usize,
+                    child.0.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
         }
         out
     }
@@ -1399,8 +2424,17 @@ impl Gpui {
     pub fn into_any(&self, mut d: Div, sret: *mut u8) {
         // SAFETY: sret points at the 32-byte AnyElement slot handed to the hook.
         unsafe {
-            let f: extern "C" fn(*mut u8, *mut u8) -> *mut u8 = transmute(BASICS.get().unwrap().into_any);
-            f(sret, d.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let f: extern "C" fn(*mut u8, *mut u8) -> *mut u8 = transmute(BASICS.get().unwrap().into_any);
+                f(sret, d.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().into_any,
+                sret,
+                [d.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
         }
     }
 }
@@ -1433,7 +2467,7 @@ mod tests {
 
     #[test]
     fn locates_hover_style() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1482,7 +2516,7 @@ mod tests {
 
     #[test]
     fn locates_dismiss() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1499,7 +2533,7 @@ mod tests {
 
     #[test]
     fn locates_overlay() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1513,7 +2547,7 @@ mod tests {
 
     #[test]
     fn locates_clipboard() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1528,7 +2562,7 @@ mod tests {
 
     #[test]
     fn locates_controls() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
@@ -1545,7 +2579,7 @@ mod tests {
 
     #[test]
     fn locates_button_and_switch_fields() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };

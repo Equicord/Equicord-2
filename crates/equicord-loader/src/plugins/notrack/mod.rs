@@ -9,7 +9,6 @@ use crate::api::settings_model::{self, Choices, Literal, Setting, ANALYTICS};
 use crate::plugins::{Dev, Plugin};
 use crate::utils::hook::Hook;
 
-#[cfg(any(windows, target_os = "linux"))]
 pub mod events;
 
 #[cfg(windows)]
@@ -27,8 +26,15 @@ extern "C" {
 
 #[cfg(windows)]
 const HOST_NOT_FOUND: c_int = 11001;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const HOST_NOT_FOUND: c_int = 8;
+#[cfg(all(not(windows), not(target_os = "macos")))]
 const HOST_NOT_FOUND: c_int = -2;
+
+#[cfg(target_os = "macos")]
+const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
 
 const BADGES: &str = "plugins.NoTrack.allowBadgeTracking";
 
@@ -155,7 +161,7 @@ pub fn install() -> String {
         let target = unsafe { GetProcAddress(module, name.as_ptr().cast()) } as usize;
         // SAFETY: dlsym with RTLD_DEFAULT for a known libc export.
         #[cfg(not(windows))]
-        let target = unsafe { dlsym(std::ptr::null_mut(), name.as_ptr()) } as usize;
+        let target = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) } as usize;
         let name = name.to_string_lossy();
         if target == 0 {
             if i == 0 {

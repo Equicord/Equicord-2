@@ -6,8 +6,9 @@ use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use super::locate::{abi, branch_target, call_target};
+use super::locate::{abi, branch_target, call_target, decode_arm64, unwrap_arm64_call};
 use super::{anchor, direct_calls, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
+use crate::utils::arm64::{self, Addressing, Ins};
 use crate::utils::image::{choose, Image, Survivors};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -236,13 +237,31 @@ unsafe extern "C" fn on_workspace(
         let [title, message] = *strings;
         match *layout {
             Confirm::Labels { cancel, variant } => {
-                let builder: extern "C" fn(*mut u8, *const SharedString, *const SharedString, *const SharedString) =
-                    transmute(modals.builder);
-                builder(
+                let (t, m, c) = (
+                    SharedString::new(title),
+                    SharedString::new(message),
+                    SharedString::new("Close"),
+                );
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let builder: extern "C" fn(*mut u8, *const SharedString, *const SharedString, *const SharedString) =
+                        transmute(modals.builder);
+                    builder(body.as_mut_ptr(), &t, &m, &c);
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    modals.builder,
                     body.as_mut_ptr(),
-                    &SharedString::new(title),
-                    &SharedString::new(message),
-                    &SharedString::new("Close"),
+                    [
+                        &t as *const SharedString as usize,
+                        &m as *const SharedString as usize,
+                        &c as *const SharedString as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
                 );
                 body[cancel] = 0xff;
                 body[variant] = 0;
@@ -253,9 +272,27 @@ unsafe extern "C" fn on_workspace(
                     IntlRecord::new("EQUICORD_INFO_BODY", message),
                     IntlRecord::new("EQUICORD_INFO_CLOSE", "Close"),
                 ];
-                let builder: extern "C" fn(*mut u8, *const IntlRecord, *const IntlRecord, *const IntlRecord) =
-                    transmute(modals.builder);
-                builder(body.as_mut_ptr(), &records[0], &records[1], &records[2]);
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let builder: extern "C" fn(*mut u8, *const IntlRecord, *const IntlRecord, *const IntlRecord) =
+                        transmute(modals.builder);
+                    builder(body.as_mut_ptr(), &records[0], &records[1], &records[2]);
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    modals.builder,
+                    body.as_mut_ptr(),
+                    [
+                        &records[0] as *const IntlRecord as usize,
+                        &records[1] as *const IntlRecord as usize,
+                        &records[2] as *const IntlRecord as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
                 let drop: extern "C" fn(*mut u8) = transmute(cancel_drop);
                 drop(body.as_mut_ptr());
                 info_records(&mut body);
@@ -312,13 +349,31 @@ unsafe extern "C" fn on_ask_workspace(
         let ask = &*ask;
         match layout {
             Confirm::Labels { .. } => {
-                let builder: extern "C" fn(*mut u8, *const SharedString, *const SharedString, *const SharedString) =
-                    transmute(modals.builder);
-                builder(
+                let (t, m, c) = (
+                    SharedString::new(ask.title),
+                    SharedString::new(ask.message),
+                    SharedString::new(ask.confirm),
+                );
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let builder: extern "C" fn(*mut u8, *const SharedString, *const SharedString, *const SharedString) =
+                        transmute(modals.builder);
+                    builder(body.as_mut_ptr(), &t, &m, &c);
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    modals.builder,
                     body.as_mut_ptr(),
-                    &SharedString::new(ask.title),
-                    &SharedString::new(ask.message),
-                    &SharedString::new(ask.confirm),
+                    [
+                        &t as *const SharedString as usize,
+                        &m as *const SharedString as usize,
+                        &c as *const SharedString as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
                 );
             }
             Confirm::Records { .. } => {
@@ -327,9 +382,27 @@ unsafe extern "C" fn on_ask_workspace(
                     IntlRecord::new("EQUICORD_CONFIRM_BODY", ask.message),
                     IntlRecord::new("EQUICORD_CONFIRM_ACTION", ask.confirm),
                 ];
-                let builder: extern "C" fn(*mut u8, *const IntlRecord, *const IntlRecord, *const IntlRecord) =
-                    transmute(modals.builder);
-                builder(body.as_mut_ptr(), &records[0], &records[1], &records[2]);
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let builder: extern "C" fn(*mut u8, *const IntlRecord, *const IntlRecord, *const IntlRecord) =
+                        transmute(modals.builder);
+                    builder(body.as_mut_ptr(), &records[0], &records[1], &records[2]);
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    modals.builder,
+                    body.as_mut_ptr(),
+                    [
+                        &records[0] as *const IntlRecord as usize,
+                        &records[1] as *const IntlRecord as usize,
+                        &records[2] as *const IntlRecord as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
             }
         }
         let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(modals.api);
@@ -364,12 +437,13 @@ fn info_records(body: &mut [u8; 0x100]) {
 
 unsafe extern "C" fn on_close(_action: *const usize, _window: *mut c_void, _app: *mut c_void) {}
 
+#[cfg(target_arch = "x86_64")]
 extern "C" {
     fn eq_call_pair(arg: *const [u64; 2], target: usize, out: *mut [u64; 2]);
 }
 
 // Calls a one argument function that returns a pair in rax:rdx.
-#[cfg(windows)]
+#[cfg(all(target_arch = "x86_64", windows))]
 core::arch::global_asm!(
     ".globl eq_call_pair",
     ".p2align 4",
@@ -384,7 +458,7 @@ core::arch::global_asm!(
     "    pop rbx",
     "    ret",
 );
-#[cfg(not(windows))]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 core::arch::global_asm!(
     ".globl eq_call_pair",
     ".p2align 4",
@@ -397,6 +471,11 @@ core::arch::global_asm!(
     "    pop rbx",
     "    ret",
 );
+#[cfg(target_arch = "aarch64")]
+unsafe fn eq_call_pair(arg: *const [u64; 2], target: usize, out: *mut [u64; 2]) {
+    let pair = crate::utils::arm64::call_sret(target, std::ptr::null_mut(), [arg as usize, 0, 0, 0, 0, 0, 0, 0]);
+    *out = [pair.0 as u64, pair.1 as u64];
+}
 
 unsafe extern "C" fn on_profile(action: *const usize, _event: *const c_void, window: *mut c_void, app: *mut c_void) {
     let mut data = [unsafe { *action }, window as usize];
@@ -420,21 +499,44 @@ unsafe extern "C" fn on_profile_workspace(
     // SAFETY: what the profile card's View Full Profile does: an empty context, then
     // the slot in mode 0, which opens the profile and returns its view to drop.
     unsafe {
-        let build: extern "C" fn(*mut u8, u8, *const u8) = transmute(profile.context);
-        build(context.0.as_mut_ptr(), 0, std::ptr::null());
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let build: extern "C" fn(*mut u8, u8, *const u8) = transmute(profile.context);
+            build(context.0.as_mut_ptr(), 0, std::ptr::null());
+        }
+        #[cfg(target_arch = "aarch64")]
+        arm64::call_sret(profile.context, context.0.as_mut_ptr(), [0; 8]);
         context.0[profile.flag] = 1;
-        let open: extern "C" fn(*mut u8, *mut c_void, *const u8, u64, u64, u64, u8, *mut c_void, *mut c_void) =
-            transmute(open);
-        open(
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let open: extern "C" fn(*mut u8, *mut c_void, *const u8, u64, u64, u64, u8, *mut c_void, *mut c_void) =
+                transmute(open);
+            open(
+                view.0.as_mut_ptr(),
+                workspace,
+                context.0.as_ptr(),
+                user as u64,
+                0,
+                0,
+                0,
+                window as *mut c_void,
+                app,
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        arm64::call_sret(
+            open,
             view.0.as_mut_ptr(),
-            workspace,
-            context.0.as_ptr(),
-            user as u64,
-            0,
-            0,
-            0,
-            window as *mut c_void,
-            app,
+            [
+                workspace as usize,
+                context.0.as_ptr() as usize,
+                user,
+                0,
+                0,
+                0,
+                window,
+                app as usize,
+            ],
         );
         if view.0.as_ptr().cast::<u32>().read_unaligned() == 0 {
             return;
@@ -450,6 +552,57 @@ unsafe extern "C" fn on_profile_workspace(
 // first use, since it scans all code for those calls.
 fn profile_drop(profile: &Profile) -> Option<usize> {
     let image = Image::loaded(profile.image.0, profile.image.1);
+    if image.arm64 {
+        let mut drops: Vec<usize> = callers(&image, profile.wrapper)
+            .into_iter()
+            .filter_map(|at| {
+                let start = image.function_start(at)?;
+                let insns = decode_arm64(&image, start, (at + 0x40).saturating_sub(start)).ok()?;
+                let call = insns.iter().position(|&(pc, _)| pc == at)?;
+                let sret = insns[..call].iter().rev().find_map(|&(_, ins)| match ins {
+                    Ins::Add {
+                        rd: 8,
+                        rn,
+                        imm,
+                        flags: false,
+                    } if rn == 29 || rn == 31 => Some((rn, imm)),
+                    _ => None,
+                })?;
+                let after = &insns[call + 1..];
+                let next = after.iter().position(|&(_, ins)| matches!(ins, Ins::Bl(_)))?;
+                if next == 0
+                    || after[..next]
+                        .iter()
+                        .any(|&(_, ins)| matches!(ins, Ins::BCond { .. } | Ins::Cbz { .. } | Ins::Tbz { .. }))
+                {
+                    return None;
+                }
+                let matches_slot = matches!(
+                    after[next - 1].1,
+                    Ins::Add {
+                        rd: 0,
+                        rn,
+                        imm,
+                        flags: false,
+                    } if (rn, imm) == sret
+                );
+                if !matches_slot {
+                    return None;
+                }
+                let (pc, Ins::Bl(target)) = after[next] else {
+                    return None;
+                };
+                unwrap_arm64_call(&image, pc, target)
+            })
+            .collect();
+        drops.sort_unstable();
+        drops.dedup();
+        let [drop] = drops[..] else {
+            crate::log("settings: profile view drop not found, opened profiles leak their view");
+            return None;
+        };
+        return Some(drop);
+    }
     let (args, _) = abi(&image);
     let code = image.code()?;
     let bytes = code.read(code.base, code.size)?;
@@ -519,9 +672,61 @@ fn update_workspace(app: *mut c_void, data: *mut c_void, vtable: &'static Callba
 }
 
 // Direct calls of target and, on Linux, calls through its GOT slot.
+// On arm64, also expands calls through LLVM machine-outlined tail-call thunks (`b target`).
 pub(super) fn callers(image: &Image, target: usize) -> Vec<usize> {
-    let slots = image.pointer_refs(target);
+    if image.arm64 {
+        let mut out = Vec::new();
+        for at in image.call_refs(target) {
+            let Ok(word) = decode_arm64(image, at, 4) else {
+                continue;
+            };
+            match word.first().copied() {
+                Some((_, Ins::Bl(_))) => out.push(at),
+                Some((_, Ins::B(_))) => {
+                    // Walk back across any short outlined prefix ending in `b target`.
+                    for back in 0..10 {
+                        let thunk = at.saturating_sub(back * 4);
+                        if back > 0 {
+                            let Ok(prev) = decode_arm64(image, thunk, 4) else {
+                                break;
+                            };
+                            if matches!(
+                                prev.first().map(|&(_, ins)| ins),
+                                Some(
+                                    Ins::Ret
+                                        | Ins::B(_)
+                                        | Ins::Bl(_)
+                                        | Ins::Br(_)
+                                        | Ins::Blr(_)
+                                        | Ins::BCond { .. }
+                                        | Ins::Cbz { .. }
+                                        | Ins::Tbz { .. }
+                                        | Ins::StorePair { rt: 29, rt2: 30, .. }
+                                )
+                            ) {
+                                break;
+                            }
+                        }
+                        for site in image.call_refs(thunk) {
+                            if let Ok(insns) = decode_arm64(image, site, 4) {
+                                if matches!(insns.first(), Some((_, Ins::Bl(_))))
+                                    && unwrap_arm64_call(image, site, thunk) == Some(target)
+                                {
+                                    out.push(site);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        return out;
+    }
     let mut callers = image.call_refs(target);
+    let slots = image.pointer_refs(target);
     if let Some(code) = image.code().filter(|_| !slots.is_empty()) {
         let bytes = code.read(code.base, code.size).unwrap_or_default();
         for at in memchr::memchr_iter(0xFF, &bytes[..bytes.len().saturating_sub(6)]) {
@@ -567,12 +772,28 @@ unsafe extern "C" fn on_open_view(
     // SAFETY: upgrade writes an Option<AnyEntity>, a zero first word is None. The
     // modal takes ownership of the strong handle and drops it when it closes.
     unsafe {
-        let upgrade: extern "C" fn(*mut usize, *const [u8; 0x20]) = transmute(views.upgrade);
-        upgrade(view.as_mut_ptr(), &weak);
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let upgrade: extern "C" fn(*mut usize, *const [u8; 0x20]) = transmute(views.upgrade);
+            upgrade(view.as_mut_ptr(), &weak);
+        }
+        #[cfg(target_arch = "aarch64")]
+        arm64::call_sret(
+            views.upgrade,
+            view.as_mut_ptr().cast(),
+            [&weak as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
+        );
         if view[0] == 0 {
             return;
         }
-        view[4] = render_view as *const () as usize;
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            view[4] = render_view as *const () as usize;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            view[4] = eq_render_view_entry as *const () as usize;
+        }
         view[5] = WORKSPACE_TYPE.as_ptr() as usize;
         view[6] = WORKSPACE_TYPE.len();
         let open: extern "C" fn(*mut c_void, *const SharedString, *const usize, *mut c_void) = transmute(open);
@@ -583,6 +804,31 @@ unsafe extern "C" fn on_open_view(
             app,
         );
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn eq_render_view_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_render_view_entry",
+    ".p2align 2",
+    "_eq_render_view_entry:",
+    "    mov x3, x8",
+    "    b _eq_render_view_arm64",
+);
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+unsafe extern "C" fn eq_render_view_arm64(
+    view: *const u8,
+    window: *mut c_void,
+    app: *mut c_void,
+    sret: *mut u8,
+) {
+    render_view(sret, view, window, app);
 }
 
 unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_void, _app: *mut c_void) -> *mut u8 {
@@ -609,13 +855,48 @@ unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_
     RENDER_WINDOW.store(0, Ordering::Relaxed);
     // SAFETY: the Modal builders move their inputs; both buffers fit the Modal.
     unsafe {
-        let new: extern "C" fn(*mut u8, *const SharedString) = transmute(views.modal_new);
-        new(modal.0.as_mut_ptr(), &SharedString::new(name));
+        let title = SharedString::new(name);
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let new: extern "C" fn(*mut u8, *const SharedString) = transmute(views.modal_new);
+            new(modal.0.as_mut_ptr(), &title);
+        }
+        #[cfg(target_arch = "aarch64")]
+        arm64::call_sret(
+            views.modal_new,
+            modal.0.as_mut_ptr(),
+            [&title as *const SharedString as usize, 0, 0, 0, 0, 0, 0, 0],
+        );
         Gpui.callback(modal.0.as_mut_ptr().add(views.on_close), [0; 3], &VIEW_CLOSE_CALLBACK);
-        let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(views.modal_child);
-        child(built.0.as_mut_ptr(), modal.0.as_mut_ptr(), body.0.as_mut_ptr());
-        let into_any: extern "C" fn(*mut u8, *mut u8) = transmute(views.modal_any);
-        into_any(sret, built.0.as_mut_ptr());
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(views.modal_child);
+            child(built.0.as_mut_ptr(), modal.0.as_mut_ptr(), body.0.as_mut_ptr());
+            let into_any: extern "C" fn(*mut u8, *mut u8) = transmute(views.modal_any);
+            into_any(sret, built.0.as_mut_ptr());
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            arm64::call_sret(
+                views.modal_child,
+                built.0.as_mut_ptr(),
+                [
+                    modal.0.as_mut_ptr() as usize,
+                    body.0.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            arm64::call_sret(
+                views.modal_any,
+                sret,
+                [built.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
+        }
     }
     sret
 }
@@ -640,6 +921,9 @@ unsafe extern "C" fn on_close_view(
 
 // ASM: the host key thunk is `call reader; mov rcx, rax; add rsp; jmp leaf`, the leaf loads two Workspace fields and jumps to the rax:rdx key helper.
 fn prepare_scope(image: &Image) -> Result<usize, String> {
+    if image.arm64 {
+        return prepare_scope_arm64(image);
+    }
     let (args, _) = abi(image);
     let mut readers: Vec<usize> = image
         .find(WORKSPACE_TYPE.as_bytes())
@@ -743,7 +1027,157 @@ fn host_key_thunk(image: &Image, site: usize, args: [Register; 4]) -> Result<usi
     Ok(start)
 }
 
+fn prepare_scope_arm64(image: &Image) -> Result<usize, String> {
+    let mut readers: Vec<usize> = image
+        .find(WORKSPACE_TYPE.as_bytes())
+        .into_iter()
+        .flat_map(|name| image.lea_refs(name))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    readers.sort_unstable();
+    readers.dedup();
+    let reads_pair = |func: usize| -> bool {
+        let check_body = |addr: usize, len: usize| -> bool {
+            let Ok(insns) = decode_arm64(image, addr, len) else {
+                return false;
+            };
+            let mut has0 = false;
+            let mut has8 = false;
+            for &(_, ins) in &insns {
+                match ins {
+                    Ins::Load {
+                        rn: 0,
+                        offset: 0,
+                        size: 8,
+                        simd: false,
+                        ..
+                    } => has0 = true,
+                    Ins::Load {
+                        rn: 0,
+                        offset: 8,
+                        size: 8 | 4,
+                        simd: false,
+                        ..
+                    }
+                    | Ins::LoadPair {
+                        rn: 0,
+                        offset: 8,
+                        simd: false,
+                        ..
+                    } => has8 = true,
+                    Ins::LoadPair {
+                        rn: 0,
+                        offset: 0,
+                        size: 8,
+                        simd: false,
+                        ..
+                    } => {
+                        has0 = true;
+                        has8 = true;
+                    }
+                    Ins::Bl(_) | Ins::B(_) | Ins::Ret => break,
+                    _ => {}
+                }
+            }
+            has0 && has8
+        };
+        if check_body(func, 0x30) {
+            return true;
+        }
+        decode_arm64(image, func, 0x24).ok().is_some_and(|insns| {
+            insns.iter().any(|&(_, ins)| match ins {
+                Ins::Bl(helper) => check_body(helper, 0x20),
+                _ => false,
+            })
+        })
+    };
+    choose(readers, Survivors::One, |reader| {
+        let lookup = *direct_calls(image, reader, 0x24, false)?
+            .first()
+            .ok_or("no entity lookup")?;
+        if !reads_pair(lookup) {
+            return Err(format!("{lookup:#x} does not read an app and an entity id"));
+        }
+        choose(callers(image, reader), Survivors::One, |site| {
+            host_key_thunk_arm64(image, site)
+        })
+        .named("host key thunk")
+    })
+    .named("workspace host key fn")
+}
+
+fn host_key_thunk_arm64(image: &Image, site: usize) -> Result<usize, String> {
+    let start = image.function_start(site).ok_or("thunk outside a function")?;
+    if site - start > 16 {
+        return Err(format!("{site:#x} is not a read then jump thunk"));
+    }
+    let thunk = decode_arm64(image, start, (site + 16) - start)?;
+    let call = thunk
+        .iter()
+        .position(|&(pc, _)| pc == site)
+        .ok_or("thunk call not decoded")?;
+    let leaf = match &thunk[call..] {
+        [_, (_, Ins::LoadPair { rt: 29, rt2: 30, .. }), (_, Ins::B(leaf)), ..] if call <= 2 => *leaf,
+        _ => return Err(format!("{site:#x} is not a read then jump thunk")),
+    };
+    let helper = match decode_arm64(image, leaf, 0x20)?.as_slice() {
+        [(_, Ins::Load {
+            rt,
+            rn: 0,
+            size: 8,
+            simd: false,
+            ..
+        }), (_, Ins::Add {
+            rd: 1,
+            rn: 0,
+            flags: false,
+            ..
+        }), (_, Ins::MovReg { rd: 0, rm }), (_, Ins::B(helper)), ..]
+            if rm == rt =>
+        {
+            *helper
+        }
+        _ => return Err(format!("{leaf:#x} is not a Workspace field leaf")),
+    };
+    let pair = decode_arm64(image, helper, 0x30)?
+        .into_iter()
+        .take_while(|&(_, ins)| !matches!(ins, Ins::Ret))
+        .any(|(_, ins)| matches!(ins, Ins::MovReg { rd: 1, rm: 0 }));
+    if !pair {
+        return Err(format!("{helper:#x} does not return a pair"));
+    }
+    let used = callers(image, start).into_iter().any(|caller| {
+        decode_arm64(image, caller, 0x1c).is_ok_and(|after| {
+            after.iter().skip(1).take(5).any(|&(_, ins)| match ins {
+                Ins::MovReg { rm: 1, .. } | Ins::Store { rt: 1, .. } | Ins::StorePair { rt: 1, .. }
+                | Ins::StorePair { rt2: 1, .. } => true,
+                Ins::Bl(helper) => decode_arm64(image, helper, 0x18).is_ok_and(|h| {
+                    h.iter()
+                        .take_while(|&&(_, hi)| !matches!(hi, Ins::Ret))
+                        .any(|&(_, hi)| {
+                            matches!(
+                                hi,
+                                Ins::MovReg { rm: 1, .. }
+                                    | Ins::Store { rt: 1, .. }
+                                    | Ins::StorePair { rt: 1, .. }
+                                    | Ins::StorePair { rt2: 1, .. }
+                            )
+                        })
+                }),
+                _ => false,
+            })
+        })
+    });
+    if !used {
+        return Err(format!("no caller of {start:#x} reads the second word of the key"));
+    }
+    Ok(start)
+}
+
 fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
+    if image.arm64 {
+        return prepare_avatars_arm64(image);
+    }
     let (_, args32) = abi(image);
     // Avatar::new(&str) is called right before this lea, then the image calls.
     let site = anchor(image, b"a11y-preview-status")?;
@@ -861,6 +1295,228 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
     })
 }
 
+fn prepare_avatars_arm64(image: &Image) -> Result<Avatars, String> {
+    let site = anchor(image, b"a11y-preview-status")?;
+    let (start, end) = image.function_bounds(site).ok_or("avatar preview function missing")?;
+    let (before, after): (Vec<_>, Vec<_>) = decode_arm64(image, start, end - start)?
+        .into_iter()
+        .filter_map(|(pc, ins)| match ins {
+            Ins::Bl(target) => unwrap_arm64_call(image, pc, target).map(|real| (pc, real)),
+            _ => None,
+        })
+        .filter(|&(_, target)| !(start..end).contains(&target))
+        .partition(|&(at, _)| at < site);
+    let (Some(&(_, new)), [_, (_, from_string), setters @ ..]) = (before.last(), after.as_slice()) else {
+        return Err("avatar preview calls missing".to_owned());
+    };
+    // Avatar::new sets the ring (none) and the size index (3, 32px) with `add xA, xBase, #off; mov wB, #0x3ff; strh wB, [xA]`
+    // or `mov wB, #0x3ff; strh wB, [xBase, #off]`.
+    let new_insns = decode_arm64(image, new, 0x100)?;
+    let mut add_bases: [Option<usize>; 32] = [None; 32];
+    let mut imm_0x3ff: [bool; 32] = [false; 32];
+    let mut size = None;
+    for &(_, ins) in &new_insns {
+        match ins {
+            Ins::Add {
+                rd,
+                rn,
+                imm,
+                flags: false,
+            } if rd < 31 && rn < 29 && imm > 0 => {
+                add_bases[usize::from(rd)] = Some(imm as usize);
+                imm_0x3ff[usize::from(rd)] = false;
+            }
+            Ins::Mov { rd, imm } if rd < 31 => {
+                imm_0x3ff[usize::from(rd)] = imm == 0x3ff;
+                add_bases[usize::from(rd)] = None;
+            }
+            Ins::Store {
+                rt,
+                rn,
+                offset,
+                size: 2,
+                mode: Addressing::Offset,
+                simd: false,
+            } if rt < 31 && imm_0x3ff[usize::from(rt)] => {
+                if offset > 0 && rn < 29 {
+                    size = Some(offset as usize + 1);
+                    break;
+                }
+                if offset == 0 {
+                    if let Some(base_off) = add_bases[usize::from(rn)] {
+                        size = Some(base_off + 1);
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let size = size.ok_or("Avatar size field missing")?;
+
+    let name = b"mana_gpui::components::avatar::Avatar";
+    let mut converts: Vec<usize> = after
+        .iter()
+        .map(|&(_, target)| target)
+        .filter(|&at| {
+            decode_arm64(image, at, 0xc0).is_ok_and(|body| {
+                body.windows(2).any(|pair| {
+                    let [(_, Ins::Adrp { rd, page }), (_, Ins::Add {
+                        rn,
+                        imm,
+                        flags: false,
+                        ..
+                    })] = pair
+                    else {
+                        return false;
+                    };
+                    rn == rd
+                        && *imm >= 0
+                        && image.read(page.wrapping_add(*imm as usize), name.len()) == Some(&name[..])
+                })
+            })
+        })
+        .collect();
+    converts.sort_unstable();
+    converts.dedup();
+    let [into_any] = converts.as_slice() else {
+        return Err(format!(
+            "Avatar into AnyElement not unique ({} matches)",
+            converts.len()
+        ));
+    };
+    let into_any = *into_any;
+
+    let copied_len = |setter: usize| -> Option<usize> {
+        let insns = decode_arm64(image, setter, 0x100).ok()?;
+        let find_w2 = |code: &[(usize, Ins)]| -> Option<usize> {
+            code.windows(6).find_map(|w| {
+                let (_, Ins::Mov { rd: 2, imm }) = w[0] else {
+                    return None;
+                };
+                w[1..]
+                    .iter()
+                    .any(|&(_, ins)| matches!(ins, Ins::Bl(_) | Ins::B(_)))
+                    .then_some(imm as usize)
+            })
+        };
+        if let Some(len) = find_w2(&insns) {
+            return Some(len);
+        }
+        insns.iter().find_map(|&(_, ins)| match ins {
+            Ins::Bl(helper) | Ins::B(helper) => decode_arm64(image, helper, 0x24).ok().and_then(|h| find_w2(&h)),
+            _ => None,
+        })
+    };
+    let (flag, source, avatar_len) = setters
+        .windows(2)
+        .find_map(|pair| Some((pair[0].1, pair[1].1, copied_len(pair[1].1)?)))
+        .ok_or("Avatar size missing from its source setter")?;
+    if size >= avatar_len || avatar_len > size_of::<AvatarBuffer>() {
+        return Err(format!(
+            "Avatar is 0x{avatar_len:x} bytes with its size index at 0x{size:x}, expected at most 0x{:x}",
+            size_of::<AvatarBuffer>()
+        ));
+    }
+
+    let url = crate::api::users::avatar_url_builder(image)?;
+    let one_bits = 1.0f32.to_bits() as u64;
+    let options = callers(image, url).into_iter().any(|site| {
+        let Some(start) = image.function_start(site) else {
+            return false;
+        };
+        let Ok(before) = decode_arm64(image, start, site - start) else {
+            return false;
+        };
+        let near = &before[before.len().saturating_sub(16)..];
+        // Collect instructions from `near` plus any tiny outlined helper it calls.
+        let mut flat = Vec::new();
+        for &(_, ins) in near {
+            if let Ins::Bl(helper) = ins {
+                if let Ok(h) = decode_arm64(image, helper, 0x24) {
+                    for &(_, hi) in &h {
+                        if matches!(hi, Ins::Ret | Ins::B(_)) {
+                            break;
+                        }
+                        flat.push(hi);
+                    }
+                }
+            } else {
+                flat.push(ins);
+            }
+        }
+        let mut scale_base_off = None;
+        let mut one_regs = Vec::new();
+        for &ins in &flat {
+            match ins {
+                Ins::Mov { rd, imm } if imm == one_bits => one_regs.push(rd),
+                Ins::Store {
+                    rt,
+                    rn,
+                    offset,
+                    size: 4,
+                    mode: Addressing::Offset,
+                    simd: false,
+                } if one_regs.contains(&rt) && offset >= 4 => {
+                    scale_base_off = Some((rn, offset - 4));
+                }
+                Ins::StorePair {
+                    rt2,
+                    rn,
+                    offset,
+                    size: 4,
+                    mode: Addressing::Offset,
+                    simd: false,
+                    ..
+                } if one_regs.contains(&rt2) && offset >= 0 => {
+                    scale_base_off = Some((rn, offset));
+                }
+                _ => {}
+            }
+        }
+        let Some((base, off)) = scale_base_off else {
+            return false;
+        };
+        flat.iter().any(|&ins| {
+            matches!(
+                ins,
+                Ins::Store {
+                    rn,
+                    offset,
+                    size: 2,
+                    mode: Addressing::Offset,
+                    simd: false,
+                    ..
+                } if rn == base && offset == off + 8
+            )
+        })
+    });
+    if !options {
+        return Err("avatar url options changed".to_owned());
+    }
+
+    let mut sessions: Vec<usize> = image
+        .find(b"call for an ended sign-in; using its connection")
+        .into_iter()
+        .flat_map(|string| image.lea_refs(string))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    sessions.dedup();
+    let [session] = sessions[..] else {
+        return Err(format!("session_lookup not unique ({} matches)", sessions.len()));
+    };
+    Ok(Avatars {
+        session,
+        url,
+        image: *from_string,
+        image_flag: flag,
+        new,
+        source,
+        into_any,
+        size,
+    })
+}
+
 // The profile card's View Full Profile calls an app API slot through a wrapper that
 // reads it right after the getter.
 fn prepare_profile(image: &Image, api: usize) -> Result<Profile, String> {
@@ -869,6 +1525,9 @@ fn prepare_profile(image: &Image, api: usize) -> Result<Profile, String> {
 }
 
 fn profile_at(image: &Image, api: usize, site: usize) -> Result<Profile, String> {
+    if image.arm64 {
+        return profile_at_arm64(image, api, site);
+    }
     let calls = direct_calls(image, site, 0x50, false)?;
     let [_, card, ..] = calls.as_slice() else {
         return Err("profile card calls missing".to_owned());
@@ -996,9 +1655,182 @@ fn profile_slot(image: &Image, api: usize, wrapper: usize, args: [Register; 4]) 
     Ok((wrapper, slot))
 }
 
+fn profile_at_arm64(image: &Image, api: usize, site: usize) -> Result<Profile, String> {
+    let calls = direct_calls(image, site, 0x50, false)?;
+    let [_, card, ..] = calls.as_slice() else {
+        return Err("profile card calls missing".to_owned());
+    };
+    let [context] = direct_calls(image, *card, 0x80, true)?[..] else {
+        return Err("profile context missing".to_owned());
+    };
+    let body = decode_arm64(image, context, 0x300)?;
+    let flag = body
+        .windows(2)
+        .find_map(|pair| {
+            let [(_, Ins::Store {
+                rt: r0,
+                rn: b0,
+                offset: o0,
+                size: 1,
+                mode: Addressing::Offset,
+                simd: false,
+            }), (_, Ins::Store {
+                rt: 31,
+                rn: b1,
+                offset: o1,
+                size: 1 | 2,
+                mode: Addressing::Offset,
+                simd: false,
+            })] = pair
+            else {
+                return None;
+            };
+            (*r0 < 31 && *b0 < 29 && *b1 == *b0 && *o0 >= 0 && *o1 > *o0).then_some(*o1 as usize)
+        })
+        .ok_or("profile context flag missing")?;
+    let tests_context = |wrapper: usize| {
+        decode_arm64(image, wrapper, 0x30).is_ok_and(|head| {
+            head.windows(2).any(|w| {
+                matches!(
+                    w,
+                    [(_, Ins::Load {
+                        rt,
+                        rn: 0,
+                        offset,
+                        size: 1,
+                        mode: Addressing::Offset,
+                        simd: false,
+                    }), (_, Ins::Cbz {
+                        rt: crt,
+                        nonzero: true,
+                        ..
+                    })] if *rt == *crt && *offset as usize == flag + 1
+                )
+            })
+        })
+    };
+    let mut wrappers: Vec<usize> = callers(image, context)
+        .into_iter()
+        .filter_map(|at| direct_calls(image, at, 0x40, true).ok()?.get(1).copied())
+        .chain(
+            callers(image, api)
+                .into_iter()
+                .filter_map(|at| image.function_start(at))
+                .filter(|&wrapper| tests_context(wrapper)),
+        )
+        .collect();
+    wrappers.sort_unstable();
+    wrappers.dedup();
+    let (wrapper, slot) = choose(wrappers, Survivors::One, |wrapper| {
+        profile_slot_arm64(image, api, wrapper)
+    })
+    .named("profile card wrapper")?;
+    if slot > 0x4000 || flag >= 0x58 {
+        return Err("profile layout changed".to_owned());
+    }
+    Ok(Profile {
+        slot,
+        context,
+        flag,
+        wrapper,
+        image: (image.base, image.size),
+    })
+}
+
+fn profile_slot_arm64(image: &Image, api: usize, wrapper: usize) -> Result<(usize, usize), String> {
+    let insns = decode_arm64(image, wrapper, 0x100)?;
+    let getter = insns
+        .iter()
+        .position(|&(pc, ins)| matches!(ins, Ins::Bl(target) if unwrap_arm64_call(image, pc, target) == Some(api)))
+        .ok_or("profile getter missing")?;
+    let slot = insns[getter..]
+        .iter()
+        .find_map(|&(_, ins)| match ins {
+            Ins::Load {
+                rn: 0,
+                offset,
+                size: 8,
+                mode: Addressing::Offset,
+                simd: false,
+                ..
+            } if offset > 0 => Some(offset as usize),
+            _ => None,
+        })
+        .ok_or("profile slot missing")?;
+    let call = getter
+        + 1
+        + insns[getter + 1..]
+            .iter()
+            .position(|&(_, ins)| matches!(ins, Ins::Br(_) | Ins::Blr(_)))
+            .ok_or("profile slot call missing")?;
+    // Verify the wrapper sets x8 (sret) and x3..x7 plus calls an outlined helper for x0..x2 (9 args total).
+    let mut regs = [false; 9];
+    for &(_, ins) in &insns[getter..call] {
+        match ins {
+            Ins::MovReg { rd, .. } | Ins::Mov { rd, .. } | Ins::Add { rd, .. } if rd <= 8 => {
+                regs[usize::from(rd)] = true;
+            }
+            Ins::Bl(helper) => {
+                if let Ok(h) = decode_arm64(image, helper, 0x24) {
+                    for &(_, hi) in &h {
+                        match hi {
+                            Ins::MovReg { rd, .. } | Ins::Mov { rd, .. } | Ins::Add { rd, .. } if rd <= 8 => {
+                                regs[usize::from(rd)] = true;
+                            }
+                            Ins::Ret | Ins::B(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let count = regs.iter().filter(|&&set| set).count();
+    if count != 9 {
+        return Err(format!("profile slot takes {count} arguments, expected 9"));
+    }
+    Ok((wrapper, slot))
+}
+
 // Discord sets a tooltip on the devtools "Already subscribed" button with
 // tooltip_text then tooltip; their stores give the field offsets.
 fn prepare_tooltip(image: &Image) -> Result<(usize, usize), String> {
+    if image.arm64 {
+        let site = anchor(image, b"DESKTOP_DEVTOOLS_PAYMENT_FLOW_ALREADY_SUBSCRIBED")?;
+        let calls = direct_calls(image, site, 0x70, false)?;
+        let [_, text_fn, position_fn, ..] = calls.as_slice() else {
+            return Err("tooltip setters missing".to_owned());
+        };
+        let text = decode_arm64(image, *text_fn, 0x40)?
+            .into_iter()
+            .find_map(|(_, ins)| match ins {
+                Ins::Add {
+                    rn: 0,
+                    imm,
+                    flags: false,
+                    ..
+                } if imm > 0 => Some(imm as usize),
+                _ => None,
+            });
+        let position = decode_arm64(image, *position_fn, 0x60)?
+            .into_iter()
+            .find_map(|(_, ins)| match ins {
+                Ins::Store {
+                    rt: 31,
+                    rn,
+                    offset,
+                    size: 1,
+                    mode: Addressing::Offset,
+                    simd: false,
+                } if rn < 29 && offset > 0 => Some(offset as usize),
+                _ => None,
+            });
+        return match (text, position) {
+            (Some(text), Some(position)) => Ok((text, position)),
+            _ => Err("tooltip fields missing".to_owned()),
+        };
+    }
     let (args, _) = abi(image);
     let site = anchor(image, b"DESKTOP_DEVTOOLS_PAYMENT_FLOW_ALREADY_SUBSCRIBED")?;
     let calls = direct_calls(image, site, 0x70, false)?;
@@ -1046,28 +1878,115 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
         .collect();
     copies.sort_unstable();
     copies.dedup();
-    let field_new = match copies.as_slice() {
-        [.., (start, end)] if copies.iter().all(|copy| copy.1 - copy.0 == end - start) => *start,
-        _ => return Err(format!("FieldState constructor not found ({} matches)", copies.len())),
+    let field_new = if image.arm64 {
+        // On arm64, LLVM Machine Outliner produces slightly different byte sizes per CGU,
+        // so filter to standalone `(app, window) -> handle` wrappers (small functions that
+        // call state_new near entry and only read x0, x1, x8).
+        let mut arm_copies: Vec<usize> = callers(image, state_new)
+            .into_iter()
+            .filter(|&at| direct_calls(image, at, 0x40, false).is_ok_and(|calls| calls.get(1) == Some(&drop)))
+            .filter_map(|at| {
+                let (start, end) = image.function_bounds(at)?;
+                if end - start > 0x220 || at - start > 0x80 {
+                    return None;
+                }
+                let head = decode_arm64(image, start, 0x28).ok()?;
+                let mut flat = Vec::new();
+                for &(_, ins) in &head {
+                    if let Ins::Bl(helper) = ins {
+                        if let Ok(h) = decode_arm64(image, helper, 0x24) {
+                            for &(_, hi) in &h {
+                                if matches!(hi, Ins::Ret | Ins::B(_)) {
+                                    break;
+                                }
+                                flat.push(hi);
+                            }
+                        }
+                        break;
+                    }
+                    flat.push(ins);
+                }
+                let saves_args = flat.iter().any(|&i| matches!(i, Ins::MovReg { rm: 0, .. }))
+                    && flat.iter().any(|&i| matches!(i, Ins::MovReg { rm: 1, .. }))
+                    && flat.iter().any(|&i| matches!(i, Ins::MovReg { rm: 8, .. }))
+                    && !flat.iter().any(|&i| matches!(i, Ins::MovReg { rm: 2, .. }));
+                saves_args.then_some(start)
+            })
+            .collect();
+        arm_copies.sort_unstable();
+        arm_copies.dedup();
+        *arm_copies
+            .last()
+            .ok_or_else(|| format!("FieldState constructor not found ({} matches)", arm_copies.len()))?
+    } else {
+        match copies.as_slice() {
+            [.., (start, end)] if copies.iter().all(|copy| copy.1 - copy.0 == end - start) => *start,
+            _ => return Err(format!("FieldState constructor not found ({} matches)", copies.len())),
+        }
     };
-    let setter = code(image, field_value, 0xc0)?;
-    let value_at = setter
-        .iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Lea
-                && !matches!(ins.memory_base(), Register::RBP | Register::RSP | Register::RIP)
-        })
-        .map(|ins| ins.memory_displacement64() as usize)
-        .ok_or("FieldState value field missing")?;
-    let field_size = setter
-        .iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_register() == Register::ECX
-                && ins.op1_kind() == OpKind::Immediate32
-        })
-        .map(|ins| ins.immediate32() as usize)
-        .ok_or("FieldState size missing")?;
+    let (value_at, field_size) = if image.arm64 {
+        let setter = decode_arm64(image, field_value, 0xc0)?;
+        let mut value_at = None;
+        let mut field_size = None;
+        for &(_, ins) in &setter {
+            match ins {
+                Ins::Add {
+                    rn,
+                    imm,
+                    flags: false,
+                    ..
+                } if value_at.is_none() && rn < 29 && imm > 0 => value_at = Some(imm as usize),
+                Ins::Mov { rd: 2, imm } if field_size.is_none() && imm > 0 && imm < 0x1000 => {
+                    field_size = Some(imm as usize);
+                }
+                Ins::Bl(helper) => {
+                    if let Ok(h) = decode_arm64(image, helper, 0x24) {
+                        for &(_, hi) in &h {
+                            match hi {
+                                Ins::Add {
+                                    rn,
+                                    imm,
+                                    flags: false,
+                                    ..
+                                } if value_at.is_none() && rn < 29 && imm > 0 => value_at = Some(imm as usize),
+                                Ins::Mov { rd: 2, imm } if field_size.is_none() && imm > 0 && imm < 0x1000 => {
+                                    field_size = Some(imm as usize);
+                                }
+                                Ins::Ret | Ins::B(_) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Ins::Ret => break,
+                _ => {}
+            }
+        }
+        (
+            value_at.ok_or("FieldState value field missing")?,
+            field_size.ok_or("FieldState size missing")?,
+        )
+    } else {
+        let setter = code(image, field_value, 0xc0)?;
+        let value_at = setter
+            .iter()
+            .find(|ins| {
+                ins.mnemonic() == Mnemonic::Lea
+                    && !matches!(ins.memory_base(), Register::RBP | Register::RSP | Register::RIP)
+            })
+            .map(|ins| ins.memory_displacement64() as usize)
+            .ok_or("FieldState value field missing")?;
+        let field_size = setter
+            .iter()
+            .find(|ins| {
+                ins.mnemonic() == Mnemonic::Mov
+                    && ins.op0_register() == Register::ECX
+                    && ins.op1_kind() == OpKind::Immediate32
+            })
+            .map(|ins| ins.immediate32() as usize)
+            .ok_or("FieldState size missing")?;
+        (value_at, field_size)
+    };
     let (input_new, input_child) = match anchor(image, b"ti-helper") {
         // Discord's text input story: its three fields, the layout, TextInput::new, label,
         // description, helper, then the Div child.
@@ -1139,10 +2058,19 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
 }
 
 fn text_input_size(image: &Image, input_child: usize) -> Result<usize, String> {
-    let (_, args32) = abi(image);
     let into_any = *direct_calls(image, input_child, 0x40, false)?
         .first()
         .ok_or("TextInput into AnyElement missing")?;
+    if image.arm64 {
+        return decode_arm64(image, into_any, 0x30)?
+            .into_iter()
+            .find_map(|(_, ins)| match ins {
+                Ins::Mov { rd: 2, imm } if imm > 0 && imm < 0x1000 => Some(imm as usize),
+                _ => None,
+            })
+            .ok_or_else(|| "TextInput size missing".to_owned());
+    }
+    let (_, args32) = abi(image);
     code(image, into_any, 0x20)?
         .iter()
         .find(|ins| {
@@ -1158,15 +2086,30 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
     let setter = *direct_calls(image, site, 0x40, false)?
         .first()
         .ok_or("FieldState placeholder setter missing")?;
-    let moves_state = code(image, setter, 0x180)?
-        .iter()
-        .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-        .any(|ins| {
-            ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_register() == Register::ECX
-                && ins.op1_kind() == OpKind::Immediate32
-                && ins.immediate32() as usize == inputs.field_size
-        });
+    let moves_state = if image.arm64 {
+        decode_arm64(image, setter, 0x180)?
+            .into_iter()
+            .take_while(|&(_, ins)| !matches!(ins, Ins::Ret))
+            .any(|(_, ins)| match ins {
+                Ins::Mov { rd: 2, imm } => imm as usize == inputs.field_size,
+                Ins::Bl(helper) => decode_arm64(image, helper, 0x24).is_ok_and(|h| {
+                    h.iter()
+                        .take_while(|&&(_, hi)| !matches!(hi, Ins::Ret))
+                        .any(|&(_, hi)| matches!(hi, Ins::Mov { rd: 2, imm } if imm as usize == inputs.field_size))
+                }),
+                _ => false,
+            })
+    } else {
+        code(image, setter, 0x180)?
+            .iter()
+            .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+            .any(|ins| {
+                ins.mnemonic() == Mnemonic::Mov
+                    && ins.op0_register() == Register::ECX
+                    && ins.op1_kind() == OpKind::Immediate32
+                    && ins.immediate32() as usize == inputs.field_size
+            })
+    };
     match setter != inputs.field_value && moves_state {
         true => Ok(setter),
         false => Err("FieldState placeholder setter not found".to_owned()),
@@ -1174,6 +2117,9 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
 }
 
 fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
+    if image.arm64 {
+        return prepare_views_arm64(image, api);
+    }
     let (args, args32) = abi(image);
     // Download Apps builds its Modal: new, on_close, child, in that order.
     let footer = anchor(image, b"download-apps-footer")?;
@@ -1331,6 +2277,221 @@ fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
     Ok(views)
 }
 
+fn prepare_views_arm64(image: &Image, api: usize) -> Result<Views, String> {
+    let footer = anchor(image, b"download-apps-footer")?;
+    let calls = direct_calls(image, footer, 0x1a0, false)?;
+    let [_, _, _, modal_new, setter, modal_child, ..] = calls.as_slice() else {
+        return Err("Download Apps modal calls missing".to_owned());
+    };
+    let modal_size = decode_arm64(image, *modal_child, 0x80)?
+        .into_iter()
+        .take_while(|&(_, ins)| !matches!(ins, Ins::Ret))
+        .find_map(|(_, ins)| match ins {
+            Ins::Mov { rd: 2, imm } if imm > 0 && imm < 0x10000 => Some(imm as usize),
+            Ins::Bl(helper) => decode_arm64(image, helper, 0x24).ok().and_then(|h| {
+                h.into_iter()
+                    .take_while(|&(_, hi)| !matches!(hi, Ins::Ret | Ins::B(_)))
+                    .find_map(|(_, hi)| match hi {
+                        Ins::Mov { rd: 2, imm } if imm > 0 && imm < 0x10000 => Some(imm as usize),
+                        _ => None,
+                    })
+            }),
+            _ => None,
+        })
+        .ok_or("Modal size missing")?;
+
+    // on_close setter stores Rc ptr then loads vtable via adrp+add and stores vtable at [base, #on_close+8]
+    // (possibly inside an outlined helper).
+    let setter_insns = decode_arm64(image, *setter, 0x100)?;
+    let mut lea: Option<(u8, usize)> = None;
+    let mut stores: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < setter_insns.len() {
+        let (_, ins) = setter_insns[i];
+        match ins {
+            Ins::Adrp { rd, page } => {
+                if let Some(&(_, Ins::Add {
+                    rd: rd2,
+                    rn,
+                    imm,
+                    flags: false,
+                })) = setter_insns.get(i + 1)
+                {
+                    if rn == rd && imm >= 0 {
+                        lea = Some((rd2, page.wrapping_add(imm as usize)));
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            Ins::Store {
+                rt,
+                rn,
+                offset,
+                size: 8,
+                mode: Addressing::Offset,
+                simd: false,
+            } if rn < 29 && offset > 0 => {
+                let vtable = lea.filter(|&(r, _)| r == rt).map_or(0, |(_, addr)| addr);
+                stores.push((offset as usize, vtable));
+            }
+            Ins::Bl(helper) => {
+                if let Ok(h) = decode_arm64(image, helper, 0x24) {
+                    for &(_, hi) in &h {
+                        match hi {
+                            Ins::Store {
+                                rt,
+                                rn,
+                                offset,
+                                size: 8,
+                                mode: Addressing::Offset,
+                                simd: false,
+                            } if rn < 29 && offset > 0 => {
+                                let vtable = lea.filter(|&(r, _)| r == rt).map_or(0, |(_, addr)| addr);
+                                stores.push((offset as usize, vtable));
+                            }
+                            Ins::Ret | Ins::B(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let (on_close, vtable) = stores
+        .iter()
+        .find_map(|&(at, _)| {
+            stores
+                .iter()
+                .find(|&&(next, vtable)| next == at + 8 && vtable != 0)
+                .map(|&(_, vtable)| (at, vtable))
+        })
+        .ok_or("Modal on_close field missing")?;
+    let call = image
+        .read(vtable + 0x20, 8)
+        .map(|bytes| usize::from_le_bytes(bytes.try_into().unwrap()))
+        .ok_or("on_close vtable outside image")?;
+    let close_fn = match decode_arm64(image, call, 8)?.as_slice() {
+        [(_, Ins::MovReg { rd: 1, rm: 2 }), (_, Ins::B(target))] => *target,
+        _ => return Err("on_close shim changed".to_owned()),
+    };
+    let close_code = decode_arm64(image, close_fn, 0x200)?;
+    let getter = close_code
+        .iter()
+        .position(|&(pc, ins)| matches!(ins, Ins::Bl(target) if unwrap_arm64_call(image, pc, target) == Some(api)))
+        .ok_or("close getter missing")?;
+    let close = close_code[getter..]
+        .iter()
+        .find_map(|&(_, ins)| match ins {
+            Ins::Load {
+                rn: 0,
+                offset,
+                size: 8,
+                mode: Addressing::Offset,
+                simd: false,
+                ..
+            } if offset > 0 => Some(offset as usize),
+            _ => None,
+        })
+        .ok_or("close slot missing")?;
+
+    // DownloadAppsModal wrapper: `cbz x0, ...; ldr xN, [x0, #open]` before the type name.
+    let mut opens: Vec<usize> = image
+        .find(b"discord_desktop_user_settings::nav::download_apps::DownloadAppsModal")
+        .into_iter()
+        .flat_map(|string| image.lea_refs(string))
+        .filter_map(|site| {
+            let start = image.function_start(site)?;
+            decode_arm64(image, start, site - start)
+                .ok()?
+                .windows(2)
+                .rev()
+                .find_map(|w| {
+                    let [(_, Ins::Cbz {
+                        rt: 0,
+                        nonzero: false,
+                        ..
+                    }), (_, Ins::Load {
+                        rn: 0,
+                        offset,
+                        size: 8,
+                        mode: Addressing::Offset,
+                        simd: false,
+                        ..
+                    })] = w
+                    else {
+                        return None;
+                    };
+                    (*offset > 0).then_some(*offset as usize)
+                })
+        })
+        .collect();
+    opens.sort_unstable();
+    opens.dedup();
+    let [open] = opens[..] else {
+        return Err(format!("view slot not unique ({} matches)", opens.len()));
+    };
+
+    let settings = image
+        .function_start(anchor(image, b"Server Settings opened from a live app workspace")?)
+        .ok_or("Server Settings opener missing")?;
+    let upgrade = *direct_calls(image, settings, 0x100, false)?
+        .first()
+        .ok_or("upgrade missing")?;
+
+    let mut converts: Vec<usize> = hosted_type(image, "modal::Modal")?
+        .into_iter()
+        .flat_map(|string| image.lea_refs(string))
+        .filter_map(|site| {
+            let start = image.function_start(site)?;
+            let body = decode_arm64(image, start, site - start).ok()?;
+            if body
+                .iter()
+                .any(|&(_, ins)| matches!(ins, Ins::BCond { .. } | Ins::Cbz { .. } | Ins::Tbz { .. }))
+            {
+                return None;
+            }
+            body.iter()
+                .any(|&(_, ins)| match ins {
+                    Ins::Mov { rd: 2, imm } => imm as usize == modal_size,
+                    Ins::Bl(helper) => decode_arm64(image, helper, 0x24).is_ok_and(|h| {
+                        h.iter()
+                            .take_while(|&&(_, hi)| !matches!(hi, Ins::Ret | Ins::B(_)))
+                            .any(|&(_, hi)| matches!(hi, Ins::Mov { rd: 2, imm } if imm as usize == modal_size))
+                    }),
+                    _ => false,
+                })
+                .then_some(start)
+        })
+        .collect();
+    converts.sort_unstable();
+    converts.dedup();
+    let [modal_any] = converts[..] else {
+        return Err(format!("Modal into AnyElement not unique ({} matches)", converts.len()));
+    };
+
+    let views = Views {
+        open,
+        close,
+        upgrade,
+        modal_new: *modal_new,
+        modal_child: *modal_child,
+        modal_any,
+        modal_size,
+        on_close,
+    };
+    if views.modal_size > size_of::<ModalBuffer>()
+        || views.on_close + 0x10 > views.modal_size
+        || open > 0x4000
+        || close > 0x4000
+    {
+        return Err("view modal layout changed".to_owned());
+    }
+    Ok(views)
+}
+
 fn hosted_type(image: &Image, path: &str) -> Result<Vec<usize>, String> {
     const CRATE_NAME: usize = 64;
     let found = image.find(format!("::hosted::{path}").as_bytes());
@@ -1359,6 +2520,9 @@ fn code(image: &Image, start: usize, len: usize) -> Result<Vec<Instruction>, Str
 }
 
 fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
+    if image.arm64 {
+        return modals_arm64(image, settings_section);
+    }
     let (args, _) = abi(image);
     // The settings section reads its user view entity, clones the view's
     // workspace handle and updates that view through update_entity.
@@ -1511,6 +2675,287 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         wrapper,
         body,
     })
+}
+
+fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String> {
+    let section = decode_arm64(image, settings_section, 0x1000)?;
+    let calls: Vec<(usize, usize)> = section
+        .iter()
+        .enumerate()
+        .filter_map(|(at, &(pc, ins))| match ins {
+            Ins::Bl(target) => unwrap_arm64_call(image, pc, target).map(|real| (at, real)),
+            _ => None,
+        })
+        .collect();
+    // Settings user view field: function loads a 32-bit field at [x0, #off], cbz, and adds #off to base.
+    let settings = calls
+        .iter()
+        .find_map(|&(_, target)| {
+            let body = decode_arm64(image, target, 0x60).ok()?;
+            let mut zero_tested = Vec::new();
+            for pair in body.windows(2) {
+                if let [(_, Ins::Load {
+                    rt,
+                    rn: 0,
+                    offset,
+                    size: 4,
+                    mode: Addressing::Offset,
+                    simd: false,
+                }), (_, Ins::Cbz {
+                    rt: crt,
+                    nonzero: false,
+                    ..
+                })] = pair
+                {
+                    if *offset > 0 && *crt == *rt {
+                        zero_tested.push(*offset as usize);
+                    }
+                }
+            }
+            zero_tested.into_iter().find(|&off| {
+                body.iter().any(|&(_, ins)| {
+                    matches!(
+                        ins,
+                        Ins::Add {
+                            rd: 0,
+                            rn,
+                            imm,
+                            flags: false,
+                        } if rn < 29 && imm as usize == off
+                    )
+                })
+            })
+        })
+        .ok_or("settings user view field missing")?;
+
+    // (read, workspace): pair where second function is `add x0, x0, #off; b clone`.
+    let (read, workspace) = calls
+        .windows(2)
+        .find_map(|pair| {
+            let body = decode_arm64(image, pair[1].1, 8).ok()?;
+            let [(_, Ins::Add {
+                rd: 0,
+                rn: 0,
+                imm,
+                flags: false,
+            }), (_, Ins::B(_))] = body.as_slice()
+            else {
+                return None;
+            };
+            (*imm > 0).then_some((pair[0].1, *imm as usize))
+        })
+        .ok_or("settings workspace handle missing")?;
+
+    let entity = entity_lookup_arm64(image, read).map(|lookup| EntityRead {
+        read,
+        workspace,
+        lookup,
+    });
+
+    // update_entity: called with x5 set to an adrp+add vtable and w3 set to a small type-name length (<= 128).
+    let updates: Vec<usize> = section
+        .iter()
+        .enumerate()
+        .filter_map(|(at, &(pc, ins))| {
+            let Ins::Bl(raw_target) = ins else {
+                return None;
+            };
+            let real = unwrap_arm64_call(image, pc, raw_target)?;
+            let pre = &section[at.saturating_sub(10)..at];
+            let has_vtable = pre.windows(2).any(|w| {
+                matches!(
+                    w,
+                    [(_, Ins::Adrp { rd: 5, .. }), (_, Ins::Add {
+                        rd: 5,
+                        rn: 5,
+                        flags: false,
+                        ..
+                    })]
+                )
+            });
+            if !has_vtable {
+                return None;
+            }
+            let has_len = pre
+                .iter()
+                .any(|&(_, pi)| matches!(pi, Ins::Mov { rd: 3, imm } if (16..=128).contains(&imm)))
+                || (raw_target != real
+                    && decode_arm64(image, raw_target, 0x24).is_ok_and(|h| {
+                        h.iter()
+                            .any(|&(_, hi)| matches!(hi, Ins::Mov { rd: 3, imm } if (16..=128).contains(&imm)))
+                    }));
+            has_len.then_some(real)
+        })
+        .collect();
+    let update = match updates.as_slice() {
+        [first, rest @ ..] if rest.iter().all(|other| other == first) => *first,
+        _ => return Err("settings update_entity not unique".to_owned()),
+    };
+
+    // Reset Voice and Video Settings builds a confirm body, then hands it to the confirm modal wrapper.
+    let body_key = b"RESET_VOICE_SETTINGS_BODY";
+    let resets: Vec<usize> = image
+        .find(b"RESET_VOICE_AND_VIDEO_SETTINGS")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .chain(
+            image
+                .find(body_key)
+                .into_iter()
+                .flat_map(|at| image.pointer_refs(at))
+                .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
+                .flat_map(|record| image.lea_refs(record)),
+        )
+        .collect();
+    let [reset] = resets[..] else {
+        return Err(format!("reset voice settings not unique ({} matches)", resets.len()));
+    };
+    let (builder, wrapper, api, confirm, body) = direct_calls(image, reset, 0x100, false)?
+        .into_iter()
+        .find_map(|opener| {
+            let calls = direct_calls(image, opener, 0x80, false).ok()?;
+            let [builder, wrapper, ..] = calls.as_slice() else {
+                return None;
+            };
+            let wrapper_code = decode_arm64(image, *wrapper, 0x80).ok()?;
+            let (at, api, confirm) = wrapper_code.windows(3).enumerate().find_map(|(i, w)| {
+                let [(pc, Ins::Bl(target)), (_, Ins::Cbz {
+                    rt: 0,
+                    nonzero: false,
+                    ..
+                }), (_, Ins::Load {
+                    rn: 0,
+                    offset,
+                    size: 8,
+                    mode: Addressing::Offset,
+                    simd: false,
+                    ..
+                })] = w
+                else {
+                    return None;
+                };
+                if *offset <= 0 {
+                    return None;
+                }
+                let api = unwrap_arm64_call(image, *pc, *target)?;
+                Some((i + 2, api, *offset as usize))
+            })?;
+            let rest = &wrapper_code[at + 1..];
+            let body = rest.iter().find_map(|&(_, ins)| match ins {
+                Ins::Mov { rd: 2, imm } if imm > 0 && imm <= 0x100 => Some(imm as usize),
+                Ins::Bl(helper) => decode_arm64(image, helper, 0x24).ok().and_then(|h| {
+                    h.into_iter().find_map(|(_, hi)| match hi {
+                        Ins::Mov { rd: 2, imm } if imm > 0 && imm <= 0x100 => Some(imm as usize),
+                        _ => None,
+                    })
+                }),
+                _ => None,
+            })?;
+            Some((*builder, *wrapper, api, confirm, body))
+        })
+        .ok_or("confirm modal API missing")?;
+    if body > 0x100 || confirm > 0x4000 {
+        return Err("confirm modal API layout changed".to_owned());
+    }
+    Ok(Modals {
+        settings,
+        entity,
+        update,
+        api,
+        confirm,
+        builder,
+        wrapper,
+        body,
+    })
+}
+
+fn entity_lookup_arm64(image: &Image, read: usize) -> Result<EntityLookup, String> {
+    let (_, end) = image
+        .function_bounds(read)
+        .ok_or_else(|| format!("entity read {read:#x} has no function bounds"))?;
+    let insns = decode_arm64(image, read, end - read)?;
+    let mut saw_id = false;
+    let mut entities = None;
+    for &(pc, ins) in &insns {
+        match ins {
+            Ins::LoadPair {
+                rn: 0,
+                offset: 0,
+                size: 4,
+                mode: Addressing::Offset,
+                simd: false,
+                ..
+            } => saw_id = true,
+            Ins::Load {
+                rn: 0,
+                offset: 0 | 4,
+                size: 4,
+                mode: Addressing::Offset,
+                simd: false,
+                ..
+            } => saw_id = true,
+            Ins::Add {
+                rn: 1,
+                imm,
+                flags: false,
+                ..
+            } if imm > 0 && (imm as usize) < ENTITY_MAP_MAX => entities = Some(imm as usize),
+            Ins::Bl(target) => {
+                // LLVM may outline the entity-id load, entities-map add, and tail branch into one helper
+                // (`ldp w8, w2, [x0]; add x0, x1, #entities; mov x1, x8; b lookup`).
+                if !saw_id || entities.is_none() {
+                    if let Ok(h) = decode_arm64(image, target, 0x24) {
+                        for &(_, hi) in &h {
+                            match hi {
+                                Ins::LoadPair {
+                                    rn: 0,
+                                    offset: 0,
+                                    size: 4,
+                                    mode: Addressing::Offset,
+                                    simd: false,
+                                    ..
+                                }
+                                | Ins::Load {
+                                    rn: 0,
+                                    offset: 0 | 4,
+                                    size: 4,
+                                    mode: Addressing::Offset,
+                                    simd: false,
+                                    ..
+                                } => saw_id = true,
+                                Ins::Add {
+                                    rd: 0,
+                                    rn: 1,
+                                    imm,
+                                    flags: false,
+                                } if imm > 0 && (imm as usize) < ENTITY_MAP_MAX => {
+                                    entities = Some(imm as usize);
+                                }
+                                Ins::B(dest) if saw_id => {
+                                    let entities = entities
+                                        .ok_or_else(|| format!("entity read {read:#x}: entity map offset missing"))?;
+                                    let function = unwrap_arm64_call(image, pc, dest)
+                                        .ok_or_else(|| format!("entity read {read:#x}: lookup call left code"))?;
+                                    return Ok(EntityLookup { function, entities });
+                                }
+                                Ins::Ret => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if !saw_id {
+                    return Err(format!("entity read {read:#x}: call before entity id load"));
+                }
+                let entities = entities.ok_or_else(|| format!("entity read {read:#x}: entity map offset missing"))?;
+                let function = unwrap_arm64_call(image, pc, target)
+                    .ok_or_else(|| format!("entity read {read:#x}: lookup call left code"))?;
+                return Ok(EntityLookup { function, entities });
+            }
+            _ => {}
+        }
+    }
+    Err(format!("entity read {read:#x}: no lookup call"))
 }
 
 fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<EntityLookup, String> {
@@ -1672,6 +3117,46 @@ fn confirm_body(image: &Image, modals: &Modals) -> Result<Confirm, String> {
 }
 
 fn confirm_labels(image: &Image, modals: &Modals, labels: usize) -> Result<Confirm, String> {
+    if image.arm64 {
+        let builder_code = decode_arm64(image, modals.builder, 0x100)?;
+        let (at, variant) = builder_code
+            .windows(2)
+            .enumerate()
+            .find_map(|(i, w)| {
+                let [(_, Ins::Mov { rd, imm: 2 }), (_, Ins::Store {
+                    rt,
+                    rn,
+                    offset,
+                    size: 1,
+                    mode: Addressing::Offset,
+                    simd: false,
+                })] = w
+                else {
+                    return None;
+                };
+                (*rt == *rd && *rn < 29 && *offset > 0).then_some((i + 1, *offset as usize))
+            })
+            .ok_or("confirm body variant missing")?;
+        let cancel = builder_code[..at]
+            .iter()
+            .filter_map(|&(_, ins)| match ins {
+                Ins::Store {
+                    rn,
+                    offset,
+                    size: 16,
+                    mode: Addressing::Offset,
+                    simd: true,
+                    ..
+                } if rn < 29 && offset >= 0 && (offset as usize) < variant => Some(offset as usize),
+                _ => None,
+            })
+            .max()
+            .ok_or("confirm body cancel missing")?;
+        if cancel + size_of::<SharedString>() != variant || variant != labels {
+            return Err("confirm modal layout changed".to_owned());
+        }
+        return Ok(Confirm::Labels { cancel, variant });
+    }
     let builder_code = code(image, modals.builder, 0x100)?;
     let at = builder_code
         .iter()
@@ -1702,6 +3187,9 @@ fn confirm_labels(image: &Image, modals: &Modals, labels: usize) -> Result<Confi
 
 // ASM: the body is Option<Message> at 0, three Messages, then the variant byte. The wrapper drops a body it cannot open with a tail jump to the body drop, which drops each Message, then tail jumps to the Option drop.
 fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
+    if image.arm64 {
+        return confirm_records_arm64(image, modals);
+    }
     let (args, _) = abi(image);
     let variant = CONFIRM_RECORDS_BODY - 8;
     let heap = |ins: &Instruction| {
@@ -1824,6 +3312,220 @@ fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
         || option + 4 * message != variant
     {
         return Err(format!("confirm body fields {fields:x?} with the cancel at 0x{option:x} do not fit 0x{CONFIRM_RECORDS_BODY:x} bytes"));
+    }
+    Ok(Confirm::Records { cancel_drop })
+}
+
+fn confirm_records_arm64(image: &Image, modals: &Modals) -> Result<Confirm, String> {
+    let variant = CONFIRM_RECORDS_BODY - 8;
+    let builder = decode_arm64(image, modals.builder, 0x200)?;
+    let end = builder
+        .iter()
+        .position(|&(_, ins)| matches!(ins, Ins::Ret | Ins::B(_)))
+        .unwrap_or(builder.len());
+    let body = &builder[..end];
+    // Confirm builder writes Option::Some discriminant `1` at [out + 0] (inline or via an outlined helper)
+    // and variant byte `2` at [out + variant].
+    let sets_some = |insns: &[(usize, Ins)]| {
+        insns.windows(2).any(|w| {
+            matches!(
+                w,
+                [(_, Ins::Mov { rd, imm: 1 }), (_, Ins::Store {
+                    rt,
+                    rn,
+                    offset: 0,
+                    size: 8,
+                    mode: Addressing::Offset,
+                    simd: false,
+                })] if *rt == *rd && *rn < 29
+            )
+        })
+    };
+    let some = sets_some(body)
+        || body.iter().any(|&(_, ins)| {
+            let Ins::Bl(helper) = ins else { return false };
+            decode_arm64(image, helper, 24).is_ok_and(|h| {
+                let h_end = h.iter().position(|&(_, hi)| matches!(hi, Ins::Ret)).unwrap_or(0);
+                sets_some(&h[..h_end])
+            })
+        });
+    let style = body.windows(2).any(|w| {
+        matches!(
+            w,
+            [(_, Ins::Mov { rd, imm: 2 }), (_, Ins::Store {
+                rt,
+                rn,
+                offset,
+                size: 1,
+                mode: Addressing::Offset,
+                simd: false,
+            })] if *rt == *rd && *rn < 29 && *offset as usize == variant
+        )
+    });
+    if !some || !style {
+        return Err("confirm builder does not set a cancel and the variant".to_owned());
+    }
+    let mut makers: Vec<usize> = body
+        .iter()
+        .filter_map(|&(pc, ins)| match ins {
+            Ins::Bl(target) => unwrap_arm64_call(image, pc, target),
+            _ => None,
+        })
+        .collect();
+    let calls = makers.len();
+    makers.dedup();
+    let [maker] = makers[..] else {
+        return Err(format!(
+            "confirm builder calls {calls} functions, expected one Message maker four times"
+        ));
+    };
+    let reads_hash = decode_arm64(image, maker, 0x80)?.iter().any(|&(_, ins)| {
+        matches!(
+            ins,
+            Ins::Load {
+                rn,
+                offset,
+                size: 8,
+                mode: Addressing::Offset,
+                simd: false,
+                ..
+            } if rn < 29 && offset as usize == size_of::<IntlRecord>() - 8
+        )
+    });
+    if calls != 4 || !reads_hash {
+        return Err("confirm Message maker does not take an intl record".to_owned());
+    }
+    let tail_arm64 = |function: usize, len: usize| -> Result<usize, String> {
+        let (start, end) = image.function_bounds(function).unwrap_or((function, function + len));
+        let insns = decode_arm64(image, function, (end - function).min(len))?;
+        let target = insns
+            .iter()
+            .rev()
+            .find_map(|&(pc, ins)| match ins {
+                Ins::B(dest) if !(start..end).contains(&dest) => Some((pc, dest)),
+                _ => None,
+            })
+            .ok_or_else(|| format!("no tail jump in {function:#x}"))?;
+        // Unwrap any outlined epilogue stub (restores callee-saved regs / releases sp, no `bl`,
+        // tail-branches to the real drop) even if it has its own `LC_FUNCTION_STARTS` entry.
+        let mut dest = target.1;
+        for _ in 0..3 {
+            let Ok(h) = decode_arm64(image, dest, 32) else { break };
+            let mut tail = None;
+            let mut epilogue_only = true;
+            for &(_, hi) in &h {
+                match hi {
+                    Ins::B(next) => {
+                        tail = Some(next);
+                        break;
+                    }
+                    Ins::Load { rn: 31, .. }
+                    | Ins::LoadPair { rn: 31, .. }
+                    | Ins::Add {
+                        rd: 31,
+                        rn: 31,
+                        flags: false,
+                        ..
+                    } => {}
+                    _ => {
+                        epilogue_only = false;
+                        break;
+                    }
+                }
+            }
+            match tail.filter(|_| epilogue_only) {
+                Some(next) => dest = next,
+                None => break,
+            }
+        }
+        Ok(dest)
+    };
+    let body_drop = tail_arm64(modals.wrapper, 0x200)?;
+    let (_, drop_end) = image
+        .function_bounds(body_drop)
+        .filter(|&(start, _)| start == body_drop)
+        .ok_or("confirm body drop has no unwind info")?;
+    let cancel_drop = tail_arm64(body_drop, drop_end - body_drop)?;
+    let drop_code: Vec<_> = decode_arm64(image, body_drop, drop_end - body_drop)?
+        .into_iter()
+        .take_while(|&(_, ins)| !matches!(ins, Ins::B(t) if t == cancel_drop))
+        .collect();
+    let mut fields = Vec::new();
+    let mut message_drop = None;
+    for pair in drop_code.windows(2) {
+        let [(_, set), (call_pc, Ins::Bl(target))] = pair else {
+            continue;
+        };
+        let Some(real) = unwrap_arm64_call(image, *call_pc, *target) else {
+            continue;
+        };
+        let Ins::Add {
+            rd: 0,
+            rn,
+            imm,
+            flags: false,
+        } = *set
+        else {
+            return Err(format!("confirm body drop at {call_pc:#x} has an unknown call"));
+        };
+        if rn >= 29 || imm <= 0 {
+            return Err(format!("confirm body drop at {call_pc:#x} has an unknown offset"));
+        }
+        if *message_drop.get_or_insert(real) != real {
+            return Err("confirm body drop calls two drops".to_owned());
+        }
+        fields.push(imm as usize);
+    }
+    let message_drop = message_drop.ok_or("confirm body drop calls nothing")?;
+    let cancel_insns = decode_arm64(image, cancel_drop, 0x14)?;
+    let option = match cancel_insns.as_slice() {
+        [(_, Ins::Load {
+            rt,
+            rn: 0,
+            offset,
+            size: 8,
+            mode: Addressing::PostIndex,
+            simd: false,
+        }), (_, Ins::Cbz {
+            rt: crt,
+            nonzero: false,
+            ..
+        }), (_, Ins::B(dest)), ..]
+            if *rt == *crt && *offset > 0 && *dest == message_drop =>
+        {
+            *offset as usize
+        }
+        [(_, Ins::Load {
+            rt,
+            rn: 0,
+            offset: 0,
+            size: 8,
+            mode: Addressing::Offset,
+            simd: false,
+        }), (_, Ins::Cbz {
+            rt: crt,
+            nonzero: false,
+            ..
+        }), (_, Ins::Add {
+            rd: 0,
+            rn: 0,
+            imm,
+            flags: false,
+        }), (_, Ins::B(dest)), ..]
+            if *rt == *crt && *imm > 0 && *dest == message_drop =>
+        {
+            *imm as usize
+        }
+        _ => return Err(format!("{cancel_drop:#x} is not the cancel Option drop")),
+    };
+    let message = fields.first().map_or(0, |first| first - option);
+    if option != 8
+        || fields != [option + message, option + 2 * message, option + 3 * message]
+        || option + 4 * message != variant
+    {
+        return Err(format!(
+            "confirm body fields {fields:x?} with the cancel at 0x{option:x} do not fit 0x{CONFIRM_RECORDS_BODY:x} bytes"
+        ));
     }
     Ok(Confirm::Records { cancel_drop })
 }
@@ -1963,8 +3665,26 @@ impl Gpui {
                 scale: 1.0,
                 flags: 0,
             };
-            let avatar_url: extern "C" fn(*mut u64, u64, u64, u64, usize, *const Options) = transmute(avatars.url);
-            avatar_url(url.as_mut_ptr(), user, 0, 0, entry + 0x20, &options);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let avatar_url: extern "C" fn(*mut u64, u64, u64, u64, usize, *const Options) = transmute(avatars.url);
+                avatar_url(url.as_mut_ptr(), user, 0, 0, entry + 0x20, &options);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                avatars.url,
+                url.as_mut_ptr().cast(),
+                [
+                    user as usize,
+                    0,
+                    0,
+                    entry + 0x20,
+                    &options as *const Options as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            );
             if url[0] == u64::MAX {
                 return Err(AvatarOutcome::NotCached);
             }
@@ -1972,14 +3692,39 @@ impl Gpui {
             let flag: extern "C" fn(usize, u8) -> usize = transmute(avatars.image_flag);
             let source = flag(image(url.as_mut_ptr()), 1);
             let (mut avatar, mut built) = (AvatarBuffer([0; 0x200]), AvatarBuffer([0; 0x200]));
-            let new: extern "C" fn(*mut u8, *const u8, usize) = transmute(avatars.new);
-            new(avatar.0.as_mut_ptr(), name.as_ptr(), name.len());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const u8, usize) = transmute(avatars.new);
+                new(avatar.0.as_mut_ptr(), name.as_ptr(), name.len());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                avatars.new,
+                avatar.0.as_mut_ptr(),
+                [name.as_ptr() as usize, name.len(), 0, 0, 0, 0, 0, 0],
+            );
             avatar.0[avatars.size] = size;
-            let set_source: extern "C" fn(*mut u8, *mut u8, usize) = transmute(avatars.source);
-            set_source(built.0.as_mut_ptr(), avatar.0.as_mut_ptr(), source);
             let mut element = [0u64; 4];
-            let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(avatars.into_any);
-            into_any(element.as_mut_ptr(), built.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let set_source: extern "C" fn(*mut u8, *mut u8, usize) = transmute(avatars.source);
+                set_source(built.0.as_mut_ptr(), avatar.0.as_mut_ptr(), source);
+                let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(avatars.into_any);
+                into_any(element.as_mut_ptr(), built.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                arm64::call_sret(
+                    avatars.source,
+                    built.0.as_mut_ptr(),
+                    [avatar.0.as_mut_ptr() as usize, source, 0, 0, 0, 0, 0, 0],
+                );
+                arm64::call_sret(
+                    avatars.into_any,
+                    element.as_mut_ptr().cast(),
+                    [built.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+                );
+            }
             let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
             push(div.0.as_mut_ptr().add(basics.children), element.as_mut_ptr());
         }
@@ -2048,19 +3793,51 @@ impl Gpui {
             }
             if !fields.contains_key(id) {
                 let mut handle = [0u8; 0x20];
-                let new: extern "C" fn(*mut u8, usize, usize) = transmute(inputs.field_new);
-                new(handle.as_mut_ptr(), app, window);
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let new: extern "C" fn(*mut u8, usize, usize) = transmute(inputs.field_new);
+                    new(handle.as_mut_ptr(), app, window);
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(inputs.field_new, handle.as_mut_ptr(), [app, window, 0, 0, 0, 0, 0, 0]);
                 let state = state(&handle);
                 if state.is_null() {
                     return None;
                 }
                 let mut moved = InputBuffer([0; 0x400]);
-                let set: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(inputs.field_value);
-                set(moved.0.as_mut_ptr(), state, value.as_ptr(), value.len());
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let set: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(inputs.field_value);
+                    set(moved.0.as_mut_ptr(), state, value.as_ptr(), value.len());
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    inputs.field_value,
+                    moved.0.as_mut_ptr(),
+                    [state as usize, value.as_ptr() as usize, value.len(), 0, 0, 0, 0, 0],
+                );
                 std::ptr::copy_nonoverlapping(moved.0.as_ptr(), state, inputs.field_size);
                 if let Some(&setter) = PLACEHOLDER.get().filter(|_| !placeholder.is_empty()) {
-                    let set: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(setter);
-                    set(moved.0.as_mut_ptr(), state, placeholder.as_ptr(), placeholder.len());
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let set: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(setter);
+                        set(moved.0.as_mut_ptr(), state, placeholder.as_ptr(), placeholder.len());
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    arm64::call_sret(
+                        setter,
+                        moved.0.as_mut_ptr(),
+                        [
+                            state as usize,
+                            placeholder.as_ptr() as usize,
+                            placeholder.len(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                    );
                     std::ptr::copy_nonoverlapping(moved.0.as_ptr(), state, inputs.field_size);
                 }
                 fields.insert(
@@ -2073,10 +3850,35 @@ impl Gpui {
                 );
             }
             let mut input = InputBuffer([0; 0x400]);
-            let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(inputs.input_new);
-            new(input.0.as_mut_ptr(), &fields[id].handle);
-            let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(inputs.input_child);
-            child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), input.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(inputs.input_new);
+                new(input.0.as_mut_ptr(), &fields[id].handle);
+                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(inputs.input_child);
+                child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), input.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                arm64::call_sret(
+                    inputs.input_new,
+                    input.0.as_mut_ptr(),
+                    [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
+                );
+                arm64::call_sret(
+                    inputs.input_child,
+                    out.0.as_mut_ptr(),
+                    [
+                        parent.0.as_mut_ptr() as usize,
+                        input.0.as_mut_ptr() as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+            }
         }
         drop(fields);
         if let Some(text) = changed {
@@ -2099,8 +3901,26 @@ impl Gpui {
         // SAFETY: prepared builders consume native button and div buffers. On a fresh
         // button both tooltip fields are None, so writing them drops nothing.
         unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
-            new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &label);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
+                new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &label);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                builders.button_new,
+                button.0.as_mut_ptr(),
+                [
+                    id.as_ptr() as usize,
+                    id.len(),
+                    &label as *const SharedString as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
             button
                 .0
                 .as_mut_ptr()
@@ -2115,8 +3935,26 @@ impl Gpui {
                 [user as usize, 0, 0],
                 &PROFILE_CALLBACK,
             );
-            let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
+                child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().div_child_button,
+                out.0.as_mut_ptr(),
+                [
+                    parent.0.as_mut_ptr() as usize,
+                    button.0.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
         }
         Some(out)
     }
@@ -2132,8 +3970,26 @@ impl Gpui {
         let text = SharedString::new("\u{2003}");
         // SAFETY: prepared builders consume native button and div buffers.
         unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
-            new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
+                new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                builders.button_new,
+                button.0.as_mut_ptr(),
+                [
+                    id.as_ptr() as usize,
+                    id.len(),
+                    &text as *const SharedString as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
             button.0[builders.button_variant] = 3;
             button.0[controls.button_scale] = 1;
             self.callback(
@@ -2141,8 +3997,26 @@ impl Gpui {
                 [content as usize, name.as_ptr() as usize, name.len()],
                 &VIEW_CALLBACK,
             );
-            let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
+                child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().div_child_button,
+                out.0.as_mut_ptr(),
+                [
+                    parent.0.as_mut_ptr() as usize,
+                    button.0.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
         }
         Some(out)
     }
@@ -2193,8 +4067,26 @@ impl Gpui {
         let text = SharedString::new("\u{2003}");
         // SAFETY: prepared builders consume native button and div buffers.
         unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
-            new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
+                new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                builders.button_new,
+                button.0.as_mut_ptr(),
+                [
+                    id.as_ptr() as usize,
+                    id.len(),
+                    &text as *const SharedString as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
             button.0[builders.button_variant] = 3;
             button.0[controls.button_scale] = 1;
             self.callback(
@@ -2202,8 +4094,26 @@ impl Gpui {
                 [content as usize, name.as_ptr() as usize, name.len()],
                 &INFO_CALLBACK,
             );
-            let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
+                child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().div_child_button,
+                out.0.as_mut_ptr(),
+                [
+                    parent.0.as_mut_ptr() as usize,
+                    button.0.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
         }
         Some(out)
     }
@@ -2925,6 +4835,11 @@ mod tests {
     }
 
     #[test]
+    fn locates_macos_modal_functions() {
+        locates("EQUICORD_TEST_MACHO");
+    }
+
+    #[test]
     fn names_a_hosted_type_under_any_crate() {
         let mut memory = vec![0u8; 0x300];
         memory[0x200..0x222].copy_from_slice(b"Inputleyline::hosted::modal::Modal");
@@ -2967,7 +4882,7 @@ mod tests {
 
     #[test]
     fn locates_the_placeholder_setter() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };

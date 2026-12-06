@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use iced_x86::{Code, Decoder, DecoderOptions};
 
-use crate::utils::arm64::{self, Ins};
+use crate::utils::arm64::{self, Addressing, Ins};
 use crate::utils::sys;
 
 pub struct Image {
@@ -180,6 +180,7 @@ impl Image {
             sections.clone_from(&mapped);
         } else if int(0, 4) == Some(0xfeedfacf) {
             const LC_SEGMENT_64: usize = 0x19;
+            const LC_UUID: usize = 0x1b;
             const LC_FUNCTION_STARTS: usize = 0x26;
             mapped.clear();
             arm64 = int(4, 4) == Some(0x0100000c);
@@ -188,6 +189,16 @@ impl Image {
                 let (Some(kind), Some(len)) = (int(header, 4), int(header + 4, 4)) else {
                     break;
                 };
+                if kind == LC_UUID {
+                    if let Some(uuid) = whole.read(base + header + 8, 16) {
+                        let word = |i: usize| u32::from_le_bytes(uuid[i..i + 4].try_into().unwrap());
+                        build = Some(Build {
+                            stamp: word(0) ^ word(12),
+                            size: word(4),
+                            checksum: word(8),
+                        });
+                    }
+                }
                 if kind == LC_FUNCTION_STARTS {
                     starts = int(header + 8, 4).zip(int(header + 12, 4));
                 }
@@ -418,8 +429,8 @@ impl Image {
             Query::Find(needle) => within(&self.literals, needle.len()),
             Query::Pointed(_, rest) => within(&self.literals, 8 + rest.len()),
             Query::Code(needle) => within(&code, needle.len()),
-            Query::Lea(_) => within(&code, 7),
-            Query::Call(_) => within(&code, 5),
+            Query::Lea(_) => within(&code, if self.arm64 { 4 } else { 7 }),
+            Query::Call(_) => within(&code, if self.arm64 { 4 } else { 5 }),
             Query::Column(..) => within(&self.literals, 24),
         } {
             return false;
@@ -429,12 +440,70 @@ impl Image {
             Query::Pointed(target, rest) => self.read(at, 8 + rest.len()).is_some_and(|bytes| {
                 bytes[..8] == (self.base + *target as usize).to_le_bytes() && bytes[8..] == rest[..]
             }),
+            Query::Lea(target) if self.arm64 => {
+                let want = self.base + *target as usize;
+                let word = |addr: usize| {
+                    self.read(addr, 4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                };
+                let Some(first) = word(at) else {
+                    return false;
+                };
+                match arm64::decode(first, at) {
+                    Ins::Adr { target: got, .. } => got == want,
+                    Ins::Adrp { rd, page } => {
+                        for j in 1..9 {
+                            let pc = at + j * 4;
+                            if !within(&code, j * 4 + 4) {
+                                break;
+                            }
+                            let Some(w) = word(pc) else {
+                                break;
+                            };
+                            match arm64::decode(w, pc) {
+                                Ins::Add {
+                                    rn, imm, flags: false, ..
+                                } if rn == rd && page.wrapping_add(imm as usize) == want => return true,
+                                Ins::Load {
+                                    rn,
+                                    offset,
+                                    mode: Addressing::Offset,
+                                    ..
+                                }
+                                | Ins::Store {
+                                    rn,
+                                    offset,
+                                    mode: Addressing::Offset,
+                                    ..
+                                } if rn == rd && page.wrapping_add(offset as usize) == want => return true,
+                                ins if arm64::writes_gpr(w, rd)
+                                    || matches!(
+                                        ins,
+                                        Ins::Bl(_) | Ins::B(_) | Ins::Br(_) | Ins::Blr(_) | Ins::Ret
+                                    ) =>
+                                {
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            }
             Query::Lea(target) => self.read(at, 7).is_some_and(|code| {
                 matches!(code[0], 0x48 | 0x4C)
                     && code[1] == 0x8D
                     && code[2] & 0xC7 == 0x05
                     && reaches(at + 7, &code[3..], *target)
             }),
+            Query::Call(target) if self.arm64 => {
+                let want = self.base + *target as usize;
+                self.read(at, 4)
+                    .map(|b| arm64::decode(u32::from_le_bytes(b.try_into().unwrap()), at))
+                    .is_some_and(|ins| matches!(ins, Ins::Bl(got) | Ins::B(got) if got == want))
+            }
             Query::Call(target) => self
                 .read(at, 5)
                 .is_some_and(|code| matches!(code[0], 0xE8 | 0xE9) && reaches(at + 5, &code[1..], *target)),
@@ -612,21 +681,32 @@ impl Image {
                                     Ins::Add {
                                         rn, imm, flags: false, ..
                                     } if rn == rd => found(at, page.wrapping_add(imm as usize)),
-                                    Ins::Load { rn, offset, .. } | Ins::Store { rn, offset, .. } if rn == rd => {
-                                        found(at, page + offset)
+                                    Ins::Load {
+                                        rn,
+                                        offset,
+                                        mode: Addressing::Offset,
+                                        ..
                                     }
+                                    | Ins::Store {
+                                        rn,
+                                        offset,
+                                        mode: Addressing::Offset,
+                                        ..
+                                    } if rn == rd && offset >= 0 => found(at, page.wrapping_add(offset as usize)),
                                     _ => {}
                                 }
                                 let reads = matches!(
                                     ins,
                                     Ins::Store { .. }
                                         | Ins::StorePair { .. }
+                                        | Ins::StoreIndexed { .. }
                                         | Ins::BCond { .. }
                                         | Ins::Cbz { .. }
                                         | Ins::Tbz { .. }
                                 );
                                 if (word(j) & 31 == rd as u32 && !reads)
-                                    || matches!(ins, Ins::B(_) | Ins::Bl(_) | Ins::Ret)
+                                    || matches!(ins, Ins::LoadPair { rt2, simd: false, .. } if rt2 == rd)
+                                    || matches!(ins, Ins::B(_) | Ins::Bl(_) | Ins::Br(_) | Ins::Blr(_) | Ins::Ret)
                                 {
                                     break;
                                 }
@@ -809,6 +889,104 @@ impl Image {
                         .zip(file)
                         .all(|(&have, &want)| have == want || separator(have) && separator(want))
             })
+    }
+
+    #[allow(dead_code)]
+    pub fn macho_got_symbol(&self, symbol: &[u8]) -> Option<usize> {
+        const LC_SYMTAB: usize = 0x2;
+        const LC_DYSYMTAB: usize = 0xb;
+        const LC_SEGMENT_64: usize = 0x19;
+        const S_NON_LAZY_SYMBOL_POINTERS: usize = 6;
+        if self.read(self.base, 4) != Some(&0xfeedfacfu32.to_le_bytes()[..]) {
+            return None;
+        }
+        let int = |offset: usize, len: usize| -> Option<usize> {
+            let bytes = self.read(self.base + offset, len)?;
+            let mut raw = [0u8; 8];
+            raw[..len].copy_from_slice(bytes);
+            Some(usize::from_le_bytes(raw))
+        };
+        let ncmds = int(0x10, 4)?;
+        let mut header = 0x20;
+        let mut text_vm: Option<usize> = None;
+        let mut files: Vec<(usize, usize, usize)> = Vec::new();
+        let mut got_sections: Vec<(usize, usize, usize)> = Vec::new();
+        let mut symtab: Option<(usize, usize, usize, usize)> = None;
+        let mut indirect: Option<(usize, usize)> = None;
+        for _ in 0..ncmds {
+            let (kind, len) = (int(header, 4)?, int(header + 4, 4)?);
+            match kind {
+                LC_SYMTAB => {
+                    symtab = Some((
+                        int(header + 8, 4)?,
+                        int(header + 12, 4)?,
+                        int(header + 16, 4)?,
+                        int(header + 20, 4)?,
+                    ));
+                }
+                LC_DYSYMTAB => {
+                    indirect = Some((int(header + 0x38, 4)?, int(header + 0x3c, 4)?));
+                }
+                LC_SEGMENT_64 if self.read(self.base + header + 8, 16) != Some(b"__PAGEZERO\0\0\0\0\0\0") => {
+                    let (vaddr, offset, filesz, nsects) = (
+                        int(header + 0x18, 8)?,
+                        int(header + 0x28, 8)?,
+                        int(header + 0x30, 8)?,
+                        int(header + 0x40, 4)?,
+                    );
+                    let rva = vaddr.checked_sub(*text_vm.get_or_insert(vaddr))?;
+                    files.push((offset, filesz, rva));
+                    for section in (0..nsects).map(|i| header + 0x48 + i * 0x50) {
+                        let flags = int(section + 0x40, 4)?;
+                        if flags & 0xff == S_NON_LAZY_SYMBOL_POINTERS {
+                            let (addr, size, reserved1) = (
+                                int(section + 0x20, 8)?,
+                                int(section + 0x28, 8)?,
+                                int(section + 0x44, 4)?,
+                            );
+                            if let Some(sec_rva) = addr.checked_sub(*text_vm.as_ref()?) {
+                                got_sections.push((sec_rva, size, reserved1));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            header += len;
+        }
+        let (symoff, nsyms, stroff, strsize) = symtab?;
+        let (indoff, nind) = indirect?;
+        let file_to_va = |file_off: usize| -> Option<usize> {
+            files
+                .iter()
+                .find(|&&(off, filesz, _)| (off..off + filesz).contains(&file_off))
+                .map(|&(off, _, rva)| self.base + rva + (file_off - off))
+        };
+        let sym_base = file_to_va(symoff)?;
+        let str_base = file_to_va(stroff)?;
+        let ind_base = file_to_va(indoff)?;
+        for (sec_rva, size, reserved1) in got_sections {
+            for i in 0..(size / 8) {
+                let idx_pos = reserved1.checked_add(i)?;
+                if idx_pos >= nind {
+                    break;
+                }
+                let sym_idx = u32::from_le_bytes(self.read(ind_base + idx_pos * 4, 4)?.try_into().ok()?) as usize;
+                if sym_idx >= nsyms {
+                    continue;
+                }
+                let strx = u32::from_le_bytes(self.read(sym_base + sym_idx * 16, 4)?.try_into().ok()?) as usize;
+                if strx + symbol.len() >= strsize {
+                    continue;
+                }
+                if self.read(str_base + strx, symbol.len() + 1)
+                    .is_some_and(|bytes| &bytes[..symbol.len()] == symbol && bytes[symbol.len()] == 0)
+                {
+                    return Some(self.base + sec_rva + i * 8);
+                }
+            }
+        }
+        None
     }
 
     pub fn function_start(&self, addr: usize) -> Option<usize> {

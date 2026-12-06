@@ -300,13 +300,13 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     host.set(
         "getUser",
         Function::new(ctx.clone(), |id: String| {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             return id
                 .parse()
                 .ok()
                 .and_then(crate::api::users::get)
                 .map(|user| user.to_string());
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             return {
                 let _ = id;
                 None::<String>

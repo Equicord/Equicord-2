@@ -1,15 +1,12 @@
 #[cfg(windows)]
 pub mod ctrl_q;
-#[cfg(any(windows, target_os = "linux"))]
 pub mod declared;
 pub mod gate;
-#[cfg(any(windows, target_os = "linux"))]
 pub mod gateway;
 #[cfg(windows)]
 pub mod krisp;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod messages;
-#[cfg(any(windows, target_os = "linux"))]
 pub mod relaunch;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod typing;

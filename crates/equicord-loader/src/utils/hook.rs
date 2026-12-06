@@ -225,7 +225,11 @@ impl Hook {
         if target & 3 != 0 {
             return Err(format!("unaligned target {target:#x}"));
         }
-        let head = std::slice::from_raw_parts(target as *const u32, PATCH_WORDS + SCAN_WORDS);
+        // Stay within the current 16 KiB Apple Silicon page when scanning beyond the entry so
+        // functions near a segment end or small allocations cannot fault.
+        let page_end = (target & !0x3fff) + 0x4000;
+        let max_words = ((page_end - target) / 4).clamp(PATCH_WORDS, PATCH_WORDS + SCAN_WORDS);
+        let head = std::slice::from_raw_parts(target as *const u32, max_words);
         let end = target + PATCH_WORDS * 4;
         if let Some(site) = aarch64::branch_into(&head[PATCH_WORDS..], end as u64, target as u64, end as u64) {
             return Err(format!("branch at {site:#x} targets the patched entry"));
@@ -343,8 +347,39 @@ pub fn self_test() -> String {
 #[cfg(test)]
 mod tests {
     use super::aarch64::{abs_jmp, branch_into, relocate};
-    #[cfg(target_arch = "x86_64")]
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_failed_hook_takes_the_earlier_ones_of_its_group_with_it_arm64() {
+        extern "C" fn detour() -> u32 {
+            7
+        }
+        // mov w0, #0x1234; nop; nop; nop; ret
+        const HOOKABLE: [u8; 20] = [
+            0x80, 0x46, 0x82, 0x52, 0x1F, 0x20, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5, 0xC0, 0x03,
+            0x5F, 0xD6,
+        ];
+        // ret; nop; nop; nop (too short: ends inside patched range)
+        const TOO_SHORT: [u8; 16] = [
+            0xC0, 0x03, 0x5F, 0xD6, 0x1F, 0x20, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5,
+        ];
+        static SLOTS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        // SAFETY: the code is ours, in memory allocated executable, and nothing else runs it.
+        unsafe {
+            let (first, second) = (crate::utils::sys::alloc_exec(64), crate::utils::sys::alloc_exec(64));
+            assert!(crate::utils::sys::write_code(first, &HOOKABLE));
+            assert!(crate::utils::sys::write_code(second, &TOO_SHORT));
+            let detour = detour as *const () as usize;
+            let (position, err) =
+                super::Hook::install_all(&[(first, detour, &SLOTS[0]), (second, detour, &SLOTS[1])]).unwrap_err();
+            assert_eq!(position, 1);
+            assert!(err.starts_with(&format!("hook at {second:#x} failed")), "{err}");
+            assert_eq!(std::slice::from_raw_parts(first as *const u8, HOOKABLE.len()), &HOOKABLE);
+            assert_eq!(std::slice::from_raw_parts(second as *const u8, TOO_SHORT.len()), &TOO_SHORT);
+            let _ = Ordering::Acquire;
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]

@@ -594,7 +594,7 @@ fn erase() {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn backend_icon(index: usize) -> Option<&'static str> {
     // A bit per downloaded icon, and one for the download having started.
     static ICONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -614,7 +614,7 @@ fn backend_icon(index: usize) -> Option<&'static str> {
     (ICONS.load(Ordering::Acquire) & 1 << index != 0).then_some(BACKENDS[index].2)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn backend_icon(_: usize) -> Option<&'static str> {
     None
 }

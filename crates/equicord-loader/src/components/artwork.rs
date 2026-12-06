@@ -37,6 +37,7 @@ struct Loaded {
     len: usize,
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 unsafe extern "C" fn load(sret: *mut Loaded, path: *const u8, len: usize) -> *mut Loaded {
     let runtime = RUNTIME.read().map(|runtime| runtime.clone()).unwrap_or_default();
     for (name, asset) in ASSETS.into_iter().chain(runtime) {
@@ -66,7 +67,54 @@ unsafe extern "C" fn load(sret: *mut Loaded, path: *const u8, len: usize) -> *mu
     unsafe { original(sret, path, len) }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_artwork_entry",
+    "_eq_artwork_entry:",
+    "mov x2, x8",
+    "b _eq_artwork_load",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn eq_artwork_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+unsafe extern "C" fn eq_artwork_load(
+    path: *const u8,
+    len: usize,
+    sret: *mut Loaded,
+) -> crate::utils::arm64::Pair {
+    let runtime = RUNTIME.read().map(|runtime| runtime.clone()).unwrap_or_default();
+    for (name, asset) in ASSETS.into_iter().chain(runtime) {
+        if len != name.len() || unsafe { std::slice::from_raw_parts(path, len) } != name.as_bytes() {
+            continue;
+        }
+        if name == DONATIONS && !LOADED.swap(true, Ordering::Relaxed) {
+            crate::log("settings: donation artwork loaded");
+        }
+        // SAFETY: the host owns the returned Vec and frees it with this allocator.
+        unsafe {
+            let allocate: extern "C" fn(usize, usize) -> *mut u8 =
+                core::mem::transmute(ALLOCATE.load(Ordering::Relaxed));
+            let bytes = allocate(1, asset.len());
+            core::ptr::copy_nonoverlapping(asset.as_ptr(), bytes, asset.len());
+            sret.write(Loaded {
+                capacity: asset.len(),
+                bytes,
+                len: asset.len(),
+            });
+        }
+        return crate::utils::arm64::Pair(0, 0);
+    }
+    let tramp = LOAD.load(Ordering::Acquire);
+    // SAFETY: the hook trampoline shares the asset loader's ABI (sret in x8, path/len in x0/x1).
+    unsafe { crate::utils::arm64::call_sret(tramp, sret.cast(), [path as usize, len, 0, 0, 0, 0, 0, 0]) }
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn add(path: &'static str, bytes: &'static [u8]) {
     if let Ok(mut runtime) = RUNTIME.write() {
         runtime.push((path, bytes));
@@ -76,7 +124,11 @@ pub fn add(path: &'static str, bytes: &'static [u8]) {
 pub fn prepare(image: &Image, allocator: usize) -> Result<(), String> {
     let loader = gpui::asset_loader(image)?;
     ALLOCATE.store(allocator, Ordering::Relaxed);
+    #[cfg(not(target_arch = "aarch64"))]
+    let entry = load as *const () as usize;
+    #[cfg(target_arch = "aarch64")]
+    let entry = eq_artwork_entry as *const () as usize;
     // SAFETY: this is the native asset loader, matched by bundle identity and call shape.
-    unsafe { Hook::install(loader, load as *const () as usize, &LOAD) }?;
+    unsafe { Hook::install(loader, entry, &LOAD) }?;
     Ok(())
 }

@@ -52,6 +52,17 @@ pub(super) fn open(target: &OsStr) {
     });
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn open(target: &OsStr) {
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command.arg(target).env_remove("DYLD_INSERT_LIBRARIES");
+    std::thread::spawn(move || {
+        if let Err(error) = command.status() {
+            log(&format!("settings: opening target failed: {error}"));
+        }
+    });
+}
+
 fn open_settings_folder() {
     let path = home().join("settings");
     match std::fs::create_dir_all(&path) {

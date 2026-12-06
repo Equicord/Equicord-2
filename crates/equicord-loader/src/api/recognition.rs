@@ -17,6 +17,7 @@ static FLAGS: AtomicU8 = AtomicU8::new(0);
     target_os = "linux",
     link(name = "libsqlite3.so.0", kind = "dylib", modifiers = "+verbatim")
 )]
+#[cfg_attr(target_os = "macos", link(name = "sqlite3"))]
 extern "C" {
     fn sqlite3_open_v2(path: *const c_char, db: *mut *mut c_void, flags: i32, vfs: *const c_char) -> i32;
     fn sqlite3_close(db: *mut c_void) -> i32;
@@ -138,6 +139,11 @@ pub fn download(url: &str) -> Option<Vec<u8>> {
     std::fs::read(OsString::from_wide(&path[..len])).ok()
 }
 
+#[cfg(target_os = "macos")]
+pub fn download(url: &str) -> Option<Vec<u8>> {
+    crate::api::rest::download_https(url)
+}
+
 pub fn start() {
     #[cfg(windows)]
     let root = {
@@ -157,6 +163,13 @@ pub fn start() {
         };
         config.join("discord-phoenix")
     };
+    #[cfg(target_os = "macos")]
+    let root = {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        PathBuf::from(home).join("Library/Application Support/libdiscord")
+    };
     let Some(memory) = Db::open(c":memory:", 2 | 4) else {
         return;
     };
@@ -165,7 +178,7 @@ pub fn start() {
     };
     FLAGS.store(flags, Ordering::Relaxed);
     // Public registries are downloaded whole. The account ID stays in this process.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     std::thread::spawn(move || {
         let Some(memory) = Db::open(c":memory:", 2 | 4) else {
             return;

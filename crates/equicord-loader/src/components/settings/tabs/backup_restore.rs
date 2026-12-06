@@ -2,7 +2,7 @@
 use std::ffi::c_void;
 use std::ffi::OsString;
 use std::io::Read;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::ffi::OsStringExt;
 #[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -161,6 +161,44 @@ fn pick(save: Option<&str>) -> Option<PathBuf> {
         Ok(output) => output,
         Err(err) => {
             report(format!("Could not open the file picker (zenity): {err}"));
+            return None;
+        }
+    };
+    let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    (output.status.success() && !path.is_empty()).then(|| PathBuf::from(OsString::from_vec(path.to_vec())))
+}
+
+#[cfg(target_os = "macos")]
+fn pick(save: Option<&str>) -> Option<PathBuf> {
+    let script = if let Some(kind) = save {
+        let date = std::process::Command::new("/bin/date")
+            .env_remove("DYLD_INSERT_LIBRARIES")
+            .arg("+%F")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_default();
+        format!(
+            "POSIX path of (choose file name with prompt \"Export Equicord Backup\" default name \"equicord-{kind}-backup-{date}.json\")"
+        )
+    } else if let Some(dir) = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support/Equicord/settings"))
+        .filter(|dir| dir.is_dir())
+    {
+        format!(
+            "POSIX path of (choose file of type {{\"public.json\"}} default location POSIX file \"{}\")",
+            dir.display().to_string().replace('\"', "\\\"")
+        )
+    } else {
+        "POSIX path of (choose file of type {\"public.json\"})".to_owned()
+    };
+    let output = match std::process::Command::new("/usr/bin/osascript")
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .args(["-e", &script])
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => {
+            report(format!("Could not open the file picker: {err}"));
             return None;
         }
     };

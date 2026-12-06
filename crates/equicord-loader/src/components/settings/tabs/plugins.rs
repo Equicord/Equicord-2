@@ -1,4 +1,4 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,9 +7,9 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 use crate::api::settings_model::{self, Literal, Setting};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::api::{recognition, rest};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::components::artwork;
 use crate::components::gpui::{Choice, Div, Gpui};
 use crate::patches::relaunch;
@@ -85,7 +85,7 @@ static REFUSED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 // The asset path once the avatar is downloaded. The first call starts the
 // download: GET /users/<id>/profile for the hash, then the CDN, or Discord's default avatar.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn avatar(id: u64) -> Option<&'static str> {
     static AVATARS: Mutex<BTreeMap<u64, Option<&'static str>>> = Mutex::new(BTreeMap::new());
     let mut avatars = AVATARS.lock().unwrap_or_else(|err| err.into_inner());
@@ -126,7 +126,7 @@ fn avatar(id: u64) -> Option<&'static str> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn avatar(_id: u64) -> Option<&'static str> {
     None
 }

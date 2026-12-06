@@ -339,9 +339,14 @@ impl Gpui {
                 unsafe {
                     let controls = &CONTROLS.get().unwrap().builders;
                     let allocate: extern "C" fn(usize, usize) -> *mut u8 = transmute(controls.allocate);
-                    let default: extern "C" fn(*mut u8) = transmute(default);
                     let refinement = allocate(8, STYLE_REFINEMENT_SIZE);
-                    default(refinement);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let default: extern "C" fn(*mut u8) = transmute(default);
+                        default(refinement);
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    crate::utils::arm64::call_sret(default, refinement, [0; 8]);
                     Style {
                         ptr: refinement,
                         layout: &controls.layout,
@@ -468,9 +473,18 @@ impl Gpui {
         // SAFETY: Deferred is the child AnyElement and a priority, and its into_any moves it into
         // an AnyElement that the Div's children own.
         unsafe {
-            let into_any: extern "C" fn(*mut u64, *mut u64) = transmute(deferred);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let into_any: extern "C" fn(*mut u64, *mut u64) = transmute(deferred);
+                into_any(element.as_mut_ptr(), child.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            crate::utils::arm64::call_sret(
+                deferred,
+                element.as_mut_ptr().cast(),
+                [child.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
             let push: extern "C" fn(*mut u8, *mut u64) = transmute(BASICS.get().unwrap().push);
-            into_any(element.as_mut_ptr(), child.as_mut_ptr());
             push(
                 select.0.as_mut_ptr().add(BASICS.get().unwrap().children),
                 element.as_mut_ptr(),

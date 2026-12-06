@@ -9,9 +9,10 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use crate::components::gpui::SharedString;
+use crate::api::SharedString;
 use crate::log;
 use crate::plugins::natives;
+use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 
@@ -43,7 +44,25 @@ static SHOW: Vtable = Vtable {
 type PushEffect = extern "C-unwind" fn(*mut c_void, *mut c_void);
 
 extern "C-unwind" fn detour(app: *mut c_void, effect: *mut c_void) {
+    // SAFETY: set before the entry is patched.
+    let original: PushEffect = unsafe { transmute(TRAMPOLINE.load(Ordering::Acquire)) };
     if PENDING.load(Ordering::Relaxed) && PENDING.swap(false, Ordering::Acquire) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // On macOS arm64, App::defer is inlined as Effect::Defer (tag 4, 64-byte Effect) -> App::push_effect.
+            let mut deferred: [usize; 8] = [
+                4,
+                NonNull::<u8>::dangling().as_ptr() as usize,
+                &SHOW as *const Vtable as usize,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            original(app, deferred.as_mut_ptr().cast());
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         // SAFETY: App::defer takes the app and a boxed FnOnce(&mut App), which runs
         // when effects flush, after any leased window is back.
         unsafe {
@@ -52,8 +71,6 @@ extern "C-unwind" fn detour(app: *mut c_void, effect: *mut c_void) {
             defer(app, NonNull::dangling().as_ptr(), &SHOW);
         }
     }
-    // SAFETY: set before the entry is patched.
-    let original: PushEffect = unsafe { transmute(TRAMPOLINE.load(Ordering::Acquire)) };
     original(app, effect);
 }
 
@@ -78,6 +95,9 @@ pub fn show(text: &'static str) {
 
 // Boot warning -> toast helper -> push -> boxed closure -> App::defer -> App::push_effect.
 fn locate(image: &Image) -> Result<[usize; 3], String> {
+    if image.arm64 {
+        return locate_arm64(image);
+    }
     let calls = |at: usize| -> Vec<usize> {
         let (start, end) = image.function_bounds(at).unwrap_or((at, at));
         image
@@ -113,6 +133,154 @@ fn locate(image: &Image) -> Result<[usize; 3], String> {
     Ok([toast, defer, push_effect])
 }
 
+fn locate_arm64(image: &Image) -> Result<[usize; 3], String> {
+    let sites: Vec<usize> = image
+        .find(b"DESKTOP_SECRETS_SESSION_ONLY_WARNING")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .collect();
+    let [site] = sites[..] else {
+        return Err(format!("boot warning not unique ({} matches)", sites.len()));
+    };
+    let (_, end) = image.function_bounds(site).ok_or("boot warning has no bounds")?;
+    // The toast call takes toast kind `2` (warning) in w3 shortly before `bl toast`.
+    let toast = image
+        .calls_in(site, end)
+        .into_iter()
+        .find_map(|(call_at, target)| {
+            let back = call_at.saturating_sub(24).max(site);
+            let bytes = image.read(back, call_at - back)?;
+            let sets_warning = bytes.chunks_exact(4).enumerate().any(|(i, chunk)| {
+                let word = u32::from_le_bytes(chunk.try_into().unwrap());
+                matches!(arm64::decode(word, back + i * 4), Ins::Mov { rd: 3, imm: 2 })
+            });
+            sets_warning.then_some(target)
+        })
+        .ok_or("toast helper not found")?;
+
+    // Walk callees from `toast` (handling LLVM AArch64 outlined epilogue/tail-call helpers) to
+    // find App::defer, which constructs Effect::Defer (discriminant 4 on the stack) and passes it
+    // to App::push_effect.
+    let code_range = image.code().map(|c| c.base..c.base + c.size);
+    let unwrap_tail = |mut target: usize| -> usize {
+        for _ in 0..3 {
+            let Some(range) = code_range.as_ref().filter(|r| r.contains(&target)) else {
+                break;
+            };
+            if image.function_bounds(target).is_some_and(|(from, _)| from == target) {
+                // Still follow a 1-instruction branch island.
+                let Some(bytes) = image.read(target, 4) else { break };
+                let word = u32::from_le_bytes(bytes.try_into().unwrap());
+                if let Ins::B(dest) = arm64::decode(word, target) {
+                    target = dest;
+                    continue;
+                }
+                break;
+            }
+            let len = (range.end - target).min(40);
+            let Some(bytes) = image.read(target, len) else { break };
+            let mut jumped = None;
+            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+                let pc = target + i * 4;
+                let word = u32::from_le_bytes(chunk.try_into().unwrap());
+                match arm64::decode(word, pc) {
+                    Ins::B(dest) => {
+                        jumped = Some(dest);
+                        break;
+                    }
+                    Ins::Ret | Ins::Bl(_) | Ins::Blr(_) | Ins::Br(_) => break,
+                    _ => {}
+                }
+            }
+            match jumped {
+                Some(dest) => target = dest,
+                None => break,
+            }
+        }
+        target
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([(toast, 0usize)]);
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    while let Some((func, depth)) = queue.pop_front() {
+        if depth > 4 || !visited.insert(func) {
+            continue;
+        }
+        let Some((from, to)) = image.function_bounds(func).filter(|&(from, _)| from == func) else {
+            continue;
+        };
+        let Some(bytes) = image.read(from, to - from) else {
+            continue;
+        };
+        let words: Vec<(usize, Ins)> = bytes
+            .chunks_exact(4)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let at = from + i * 4;
+                (at, arm64::decode(u32::from_le_bytes(chunk.try_into().unwrap()), at))
+            })
+            .collect();
+        // App::defer writes discriminant 4 into Effect on the stack, sets x1 = sp (+ imm), and
+        // calls or tail-branches to App::push_effect.
+        let mut matched = false;
+        if words.len() <= 16
+            && words.iter().any(|&(_, ins)| matches!(ins, Ins::Mov { rd: 8, imm: 4 }))
+        {
+            if let Some(&(_, Ins::B(push_effect))) = words.last() {
+                if !(from..to).contains(&push_effect) {
+                    found.push((func, unwrap_tail(push_effect)));
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            for (i, &(_, ins)) in words.iter().enumerate() {
+                if !matches!(ins, Ins::Mov { rd: 8, imm: 4 }) {
+                    continue;
+                }
+                let window = &words[i + 1..words.len().min(i + 7)];
+                let passes_sp = window.iter().any(|&(_, w)| {
+                    matches!(
+                        w,
+                        Ins::Add {
+                            rd: 1,
+                            rn: 31,
+                            flags: false,
+                            ..
+                        }
+                    )
+                });
+                if !passes_sp {
+                    continue;
+                }
+                if let Some(push_effect) = window.iter().find_map(|&(_, w)| match w {
+                    Ins::Bl(t) | Ins::B(t) if !(from..to).contains(&t) => Some(unwrap_tail(t)),
+                    _ => None,
+                }) {
+                    found.push((func, push_effect));
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        for (_, target) in image.calls_in(from, to) {
+            let target = unwrap_tail(target);
+            if !(from..to).contains(&target) {
+                queue.push_back((target, depth + 1));
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    let [(defer, push_effect)] = found[..] else {
+        return Err(format!("App::push_effect not unique ({} matches)", found.len()));
+    };
+    Ok([toast, defer, push_effect])
+}
+
 pub fn install(image: &Image) -> String {
     let [toast, defer, push_effect] = match locate(image) {
         Ok(found) => found,
@@ -142,10 +310,12 @@ mod tests {
 
     #[test]
     fn locates_the_toast_path() {
-        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let found = super::locate(&image).unwrap();
-        Pins::open(&image, "notifications").addresses("toast_path", found);
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            let found = super::locate(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            Pins::open(&image, "notifications").addresses("toast_path", found);
+        }
     }
 }

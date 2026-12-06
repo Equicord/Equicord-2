@@ -269,11 +269,14 @@ for (const dir of dirs) {
             issues.push(`name mismatch: ported="${ported.name}" vs orig="${original.name}"`);
         }
         for (const [key, origType] of original.settings) {
-            if (!ported.settings.has(key)) {
+            const lookupKey = key === "enabled" && !ported.settings.has("enabled") && ported.settings.has("servicesEnabled")
+                ? "servicesEnabled"
+                : key;
+            if (!ported.settings.has(lookupKey)) {
                 issues.push(`missing setting "${key}" (orig type: ${origType})`);
                 continue;
             }
-            const portType = ported.settings.get(key);
+            const portType = ported.settings.get(lookupKey);
             const compatible =
                 portType === origType ||
                 (origType === "bigint" && portType === "string") ||

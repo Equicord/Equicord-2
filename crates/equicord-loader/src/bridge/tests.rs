@@ -5100,3 +5100,101 @@ fn batch10_experiments_spotifycrack_tables_blur_and_quickreact_plugins() {
     settings_model::set("plugins.SpotifyCrack.keepSpotifyActivityOnIdle", false);
     crate::api::state::reset();
 }
+
+#[test]
+fn batch11_tabs_rpc_spoilers_voicebuttons_and_friendcodes_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let _ = crate::api::gateway::drain_queued_sends();
+    let rest_log = rig.record_rest();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "owner_id": "100",
+            "channels": [{ "id": "c1", "guild_id": "g1", "name": "general", "type": 0 }],
+            "stickers": [{ "id": "s1", "name": "wave" }],
+            "voice_states": [{ "user_id": "100", "guild_id": "g1", "channel_id": "vc1", "self_mute": false, "self_deaf": false }]
+        }]
+    }).to_string());
+    crate::api::state::ingest("MESSAGE_CREATE", &json!({
+        "id": "ms1",
+        "channel_id": "c1",
+        "content": "secret ||spoiler text|| here"
+    }).to_string());
+
+    for p in [
+        "BetterFolders",
+        "ChannelTabs",
+        "ExpressionManager",
+        "MusicRichPresence",
+        "RichPresence",
+        "RPCEditor",
+        "SteamStatusSync",
+        "PartyMode",
+        "PermissionFreeWill",
+        "SuperReactionTweaks",
+        "VoiceChatDoubleClick",
+        "VolumeBooster",
+        "ZipPreview",
+        "FriendCodes",
+        "JumpToTop",
+        "RevealAllSpoilers",
+        "ShowAllMessageButtons",
+        "ForceOwnerCrown",
+        "PinIcon",
+        "VoiceButtons",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    for (plugin, key) in [
+        ("ChannelTabs", "tabSet"),
+        ("ChannelTabs", "keybindsSection"),
+        ("ChannelTabs", "animations"),
+        ("RichPresence", "serviceSettings"),
+        ("RPCEditor", "replacedAppIds"),
+    ] {
+        assert_valid_ui_node(&rig.render_ui(plugin, key).unwrap(), &format!("{plugin}.{key}"));
+    }
+
+    // RPCEditor rewrites matching application_id in outgoing PRESENCE_UPDATE
+    assert!(matches!(rig.before("equicord:send", &json!({ "channelId": "c1", "content": "/rpcedit 555 CustomApp 3", "nonce": "1" }).to_string()), Some(Verdict::Drop)));
+    let rpc_in = json!({ "op": 3, "name": "PRESENCE_UPDATE", "d": { "status": "online", "activities": [{ "application_id": "555", "name": "Old", "type": 0 }] } }).to_string();
+    let Some(Verdict::Replace(rpc_out)) = rig.before("equicord:out:PRESENCE_UPDATE", &rpc_in) else {
+        panic!("RPCEditor should rewrite matching activity");
+    };
+    let rv: Value = serde_json::from_str(&rpc_out).unwrap();
+    assert_eq!(rv["d"]["activities"][0]["name"], "CustomApp");
+    assert_eq!(rv["d"]["activities"][0]["type"], 3);
+
+    // RevealAllSpoilers updates cached message removing || markers
+    assert!(matches!(rig.before("equicord:send", &json!({ "channelId": "c1", "content": "/unspoiler ms1", "nonce": "2" }).to_string()), Some(Verdict::Drop)));
+    assert_eq!(crate::api::state::query("message", "c1", "ms1")["content"], "secret spoiler text here");
+
+    // MusicRichPresence + VoiceButtons queue real gateway frames; FriendCodes calls REST POST
+    for cmd in [
+        "/tab open c1",
+        "/tab list",
+        "/stickerurl wave",
+        "/nowplaying Daft Punk | Harder Better",
+        "/friendcode create",
+        "/top",
+        "/owner g1",
+        "/vcmute self",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "3" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    rig.pump();
+
+    let sent = crate::api::gateway::drain_queued_sends();
+    assert!(sent.iter().any(|s| serde_json::from_str::<Value>(s).unwrap()["op"] == 3), "MusicRichPresence should queue op 3");
+    assert!(sent.iter().any(|s| serde_json::from_str::<Value>(s).unwrap()["op"] == 4), "VoiceButtons should queue op 4");
+    let calls = rest_log.lock().unwrap();
+    assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/users/@me/invites"), "{calls:?}");
+    crate::api::state::reset();
+}

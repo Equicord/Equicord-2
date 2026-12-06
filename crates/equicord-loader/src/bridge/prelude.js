@@ -6,6 +6,7 @@
     const requests = new Map();
     const localWsCallbacks = new Map();
     const contextMenuHandlers = new Map();
+    const extensionHandlers = new Map();
     const modalConfirmHandlers = new Map();
     let nextModalId = 1;
     let plugin = null;
@@ -852,22 +853,52 @@
         ui: (() => {
             const makeSlot = slot => Object.freeze({
                 add(id, meta = {}, target = "") {
+                    const itemId = String(id);
+                    const tgt = String(target ?? "");
+                    const key = `${slot}\0${tgt}\0${itemId}`;
                     const res = JSON.parse(host.extensionOp("register", JSON.stringify({
                         slot,
-                        target: String(target ?? ""),
-                        id: String(id),
+                        target: tgt,
+                        id: itemId,
                         meta: meta ?? {},
                     })));
                     if (res.error !== undefined) throw new Error(res.error);
+                    const prev = extensionHandlers.get(key);
+                    if (prev) {
+                        prev();
+                        extensionHandlers.delete(key);
+                    }
+                    if (typeof meta?.onClick === "function") {
+                        const handler = meta.onClick;
+                        const unsub = listen("after")("equicord:extension-click", payload => {
+                            if (!payload) return;
+                            if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
+                            guard(`ui:${slot}:${itemId}`, () => handler(payload));
+                        });
+                        extensionHandlers.set(key, unsub);
+                    }
                     return () => {
-                        host.extensionOp("unregister", JSON.stringify({ slot, target: String(target ?? ""), id: String(id) }));
+                        const unsub = extensionHandlers.get(key);
+                        if (unsub) {
+                            unsub();
+                            extensionHandlers.delete(key);
+                        }
+                        host.extensionOp("unregister", JSON.stringify({ slot, target: tgt, id: itemId }));
                     };
                 },
                 remove(id, target = "") {
+                    const itemId = String(id);
+                    const tgt = String(target ?? "");
+                    const key = `${slot}\0${tgt}\0${itemId}`;
+                    const unsub = extensionHandlers.get(key);
+                    if (unsub) {
+                        unsub();
+                        extensionHandlers.delete(key);
+                    }
                     const res = JSON.parse(host.extensionOp("unregister", JSON.stringify({
                         slot,
-                        target: String(target ?? ""),
-                        id: String(id),
+                        target: tgt,
+                        id: itemId,
                     })));
                     return Boolean(res.ok);
                 },
@@ -1000,27 +1031,59 @@
                 },
             });
         })(),
-        notices: Object.freeze({
-            show(def) {
-                const payload = typeof def === "string" ? { message: def } : (def ?? {});
-                const res = JSON.parse(host.noticeOp("show", JSON.stringify(payload)));
-                if (res.error !== undefined) throw new Error(res.error);
-                return res.id;
-            },
-            pop() {
-                return JSON.parse(host.noticeOp("pop", "{}")) ?? undefined;
-            },
-            dismiss(id) {
-                const res = JSON.parse(host.noticeOp("dismiss", JSON.stringify({ id: String(id) })));
-                return Boolean(res.ok);
-            },
-            current() {
-                return JSON.parse(host.noticeOp("current", "{}")) ?? undefined;
-            },
-            list() {
-                return JSON.parse(host.noticeOp("list", "{}"));
-            },
-        }),
+        notices: (() => {
+            const noticeCallbacks = new Map();
+            return Object.freeze({
+                show(def) {
+                    const raw = typeof def === "string" ? { message: def } : (def ?? {});
+                    const onOkClick = typeof raw.onOkClick === "function"
+                        ? raw.onOkClick
+                        : (typeof raw.onClick === "function" ? raw.onClick : null);
+                    const { onOkClick: _a, onClick: _b, ...payload } = raw;
+                    const res = JSON.parse(host.noticeOp("show", JSON.stringify(payload)));
+                    if (res.error !== undefined) throw new Error(res.error);
+                    if (onOkClick && res.id) {
+                        const id = String(res.id);
+                        const unsub = listen("after")("equicord:notice-action", event => {
+                            if (!event || String(event.id) !== id) return;
+                            unsub();
+                            noticeCallbacks.delete(id);
+                            guard(`notice:${id}`, () => onOkClick(event));
+                        });
+                        noticeCallbacks.set(id, unsub);
+                    }
+                    return res.id;
+                },
+                pop() {
+                    const popped = JSON.parse(host.noticeOp("pop", "{}")) ?? undefined;
+                    if (popped?.id) {
+                        const id = String(popped.id);
+                        const unsub = noticeCallbacks.get(id);
+                        if (unsub) {
+                            unsub();
+                            noticeCallbacks.delete(id);
+                        }
+                    }
+                    return popped;
+                },
+                dismiss(id) {
+                    const key = String(id);
+                    const unsub = noticeCallbacks.get(key);
+                    if (unsub) {
+                        unsub();
+                        noticeCallbacks.delete(key);
+                    }
+                    const res = JSON.parse(host.noticeOp("dismiss", JSON.stringify({ id: key })));
+                    return Boolean(res.ok);
+                },
+                current() {
+                    return JSON.parse(host.noticeOp("current", "{}")) ?? undefined;
+                },
+                list() {
+                    return JSON.parse(host.noticeOp("list", "{}"));
+                },
+            });
+        })(),
         styles: Object.freeze({
             getQuickCss() {
                 return JSON.parse(host.styleOp("getQuickCss", "{}")).value ?? "";
@@ -1246,6 +1309,7 @@
             registeredCommands.clear();
             localWsCallbacks.clear();
             contextMenuHandlers.clear();
+            extensionHandlers.clear();
             modalConfirmHandlers.clear();
         },
         before(event, json) {

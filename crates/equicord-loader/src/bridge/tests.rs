@@ -6031,3 +6031,78 @@ equicord.definePlugin({
     settings_model::put("plugins.ModalBadgeTest.confirmed", json!(""));
     plugins::unregister("ModalBadgeTest");
 }
+
+#[test]
+fn chat_bar_and_notice_banner_callbacks_round_trip() {
+    let mut rig = Rig::new();
+    let body = r##"
+const settings = equicord.definePluginSettings({
+    clicked: { type: equicord.OptionType.STRING, description: "last clicked", default: "" },
+    noticeAck: { type: equicord.OptionType.STRING, description: "notice ack", default: "" },
+});
+equicord.definePlugin({
+    name: "BannerChatBarTest",
+    description: "Tests live chat bar onClick and global notice banner onOkClick",
+    settings,
+    start() {
+        this._rm = equicord.ui.chatButtons.add("quick-ping", {
+            label: "Quick Ping",
+            onClick: payload => {
+                settings.store.clicked = payload.slot + ":" + payload.owner + ":" + payload.id;
+            },
+        });
+        equicord.notices.show({
+            type: "WARNING",
+            message: "Banner test message",
+            buttonText: "Acknowledge",
+            onOkClick: payload => {
+                settings.store.noticeAck = payload.owner + ":" + payload.type;
+            },
+        });
+    },
+    stop() {
+        this._rm?.();
+    },
+});
+"##;
+    settings_model::put("plugins.BannerChatBarTest.clicked", json!(""));
+    settings_model::put("plugins.BannerChatBarTest.noticeAck", json!(""));
+    rig.load("BannerChatBarTest", body);
+
+    let visible = crate::api::extensions::visible_for_slot("chat_button");
+    assert!(visible
+        .iter()
+        .any(|e| e.owner == "BannerChatBarTest" && e.id == "quick-ping"));
+
+    // Simulate clicking the live chat bar button.
+    rig.after(
+        "equicord:extension-click",
+        &json!({ "slot": "chat_button", "owner": "BannerChatBarTest", "id": "quick-ping" }).to_string(),
+    );
+    assert_eq!(
+        settings_model::value("plugins.BannerChatBarTest.clicked"),
+        Some(json!("chat_button:BannerChatBarTest:quick-ping"))
+    );
+
+    // Verify queued notice and simulate clicking its native action button.
+    let notice = crate::api::notices::current_notice().expect("queued notice");
+    assert_eq!(notice.owner, "BannerChatBarTest");
+    assert_eq!(notice.button_text, "Acknowledge");
+    rig.after(
+        "equicord:notice-action",
+        &json!({ "id": notice.id, "owner": notice.owner, "type": notice.kind }).to_string(),
+    );
+    assert_eq!(
+        settings_model::value("plugins.BannerChatBarTest.noticeAck"),
+        Some(json!("BannerChatBarTest:WARNING"))
+    );
+    assert!(crate::api::notices::dismiss(&notice.id));
+
+    rig.disable("BannerChatBarTest");
+    assert!(crate::api::extensions::visible_for_slot("chat_button")
+        .iter()
+        .all(|e| e.owner != "BannerChatBarTest"));
+    settings_model::put("plugins.BannerChatBarTest.clicked", json!(""));
+    settings_model::put("plugins.BannerChatBarTest.noticeAck", json!(""));
+    plugins::unregister("BannerChatBarTest");
+}

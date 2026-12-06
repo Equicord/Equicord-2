@@ -68,6 +68,31 @@ pub fn current() -> Option<Value> {
     q.front().cloned().map(to_json)
 }
 
+pub fn current_notice() -> Option<Notice> {
+    let q = QUEUE.read().unwrap_or_else(|e| e.into_inner());
+    q.front().cloned()
+}
+
+pub fn trigger_action(id: &str) -> bool {
+    let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
+    let Some(pos) = q.iter().position(|n| n.id == id) else {
+        return false;
+    };
+    let Some(notice) = q.remove(pos) else {
+        return false;
+    };
+    drop(q);
+    crate::bridge::dispatch_event(
+        "equicord:notice-action",
+        json!({
+            "id": notice.id,
+            "owner": notice.owner,
+            "type": notice.kind,
+        }),
+    );
+    true
+}
+
 pub fn list() -> Value {
     let q = QUEUE.read().unwrap_or_else(|e| e.into_inner());
     Value::Array(q.iter().cloned().map(to_json).collect())

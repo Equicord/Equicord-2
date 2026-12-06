@@ -22,8 +22,14 @@ definePlugin({
 
     start() {
         removeBtn = ui.chatButtons.add("character-counter", {
-            label: "Character Counter",
+            label: "Char Count",
             colorEffects: settings.store.colorEffects,
+            onClick() {
+                ui.modals.alert(
+                    "Character Counter",
+                    "Use /charcount <text> in chat to inspect exact character count (out of 2000), word count, and UTF-8 byte length.",
+                );
+            },
         });
     },
 

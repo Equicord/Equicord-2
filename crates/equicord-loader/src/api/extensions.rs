@@ -87,6 +87,14 @@ pub fn all_entries() -> Vec<ExtensionEntry> {
         .clone()
 }
 
+pub fn visible_for_slot(slot: &str) -> Vec<ExtensionEntry> {
+    let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+    reg.iter()
+        .filter(|e| e.slot == slot && !is_hidden(&e.slot, &e.owner, &e.id))
+        .cloned()
+        .collect()
+}
+
 pub fn total_count() -> usize {
     REGISTRY.read().unwrap_or_else(|e| e.into_inner()).len()
 }

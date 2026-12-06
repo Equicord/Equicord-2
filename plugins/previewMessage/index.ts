@@ -10,7 +10,14 @@ definePlugin({
 
     start() {
         removeBtn = ui.chatButtons.add("preview-message", {
-            label: "Preview Message",
+            label: "Preview",
+            tooltip: "Preview message draft",
+            onClick() {
+                ui.modals.alert(
+                    "Preview Message",
+                    "Use /preview <message> in chat to render a local preview without sending it to the channel.",
+                );
+            },
         });
     },
 

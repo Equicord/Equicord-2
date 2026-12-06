@@ -111,6 +111,16 @@ fn on_attach() {
         || "badges: host image not found".to_owned(),
         components::badges::install,
     ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "banner: host image not found".to_owned(),
+        components::banner::install,
+    ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "chat_bar: host image not found".to_owned(),
+        components::chat_bar::install,
+    ));
     #[cfg(any(windows, target_os = "macos"))]
     status.push(host.as_ref().map_or_else(
         || "messages: host image not found".to_owned(),

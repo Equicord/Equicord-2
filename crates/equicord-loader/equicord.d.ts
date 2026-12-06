@@ -318,7 +318,7 @@ declare namespace Equicord {
     }
 
     interface UiSlotRegistry {
-        add(id: string, meta?: Record<string, any>, target?: string): () => void;
+        add(id: string, meta?: { label?: string; tooltip?: string; icon?: string; onClick?: (event: { slot: string; owner: string; id: string; label: string; }) => void; [k: string]: any; }, target?: string): () => void;
         remove(id: string, target?: string): boolean;
         list(target?: string): UiExtensionEntry[];
     }
@@ -416,7 +416,13 @@ declare const equicord: {
     };
     /** Global app notice banner queue (@api/Notices). */
     readonly notices: {
-        show(notice: string | { type?: string; message: string; buttonText?: string; }): string;
+        show(notice: string | {
+            type?: string;
+            message: string;
+            buttonText?: string;
+            onOkClick?: (event: { id: string; owner: string; type: string; }) => void;
+            onClick?: (event: { id: string; owner: string; type: string; }) => void;
+        }): string;
         pop(): Equicord.AppNotice | undefined;
         dismiss(id: string): boolean;
         current(): Equicord.AppNotice | undefined;

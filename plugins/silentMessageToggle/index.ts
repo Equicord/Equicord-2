@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
 
 const settings = definePluginSettings({
     silent: {
@@ -24,9 +24,28 @@ const settings = definePluginSettings({
     },
 });
 
+let removeBtn: (() => void) | null = null;
+
+function registerButton() {
+    removeBtn?.();
+    const active = Boolean(settings.store.silent);
+    removeBtn = ui.chatButtons.add("silent-message", {
+        label: active ? "Silent: ON" : "Silent",
+        tooltip: active ? "Disable silent message mode" : "Send next message silently (@silent)",
+        onClick() {
+            settings.store.silent = !settings.store.silent;
+            registerButton();
+            native.showToast?.(
+                settings.store.silent ? "Silent message mode enabled" : "Silent message mode disabled",
+                "info",
+            );
+        },
+    });
+}
+
 definePlugin({
     name: "SilentMessageToggle",
-    description: "Adds a setting to toggle sending a silent message.",
+    description: "Adds a chat bar button and setting to toggle sending a silent message.",
     authors: [
         { name: "Nuckyz", id: "235834946571337729" },
         { name: "CatNoir", id: "260371016348336128" },
@@ -36,10 +55,18 @@ definePlugin({
     settings,
     start() {
         if (settings.store.persistState !== "restarts") settings.store.silent = false;
+        registerButton();
+    },
+    stop() {
+        removeBtn?.();
+        removeBtn = null;
     },
     onBeforeMessageSend(_, msg) {
         if (!settings.store.silent) return;
-        if (settings.store.autoDisable) settings.store.silent = false;
+        if (settings.store.autoDisable) {
+            settings.store.silent = false;
+            registerButton();
+        }
         msg.flags |= 4096;
     },
 });

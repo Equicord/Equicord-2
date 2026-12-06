@@ -180,6 +180,7 @@ struct AvatarBuffer([u8; 0x200]);
 static RENDER_APP: AtomicUsize = AtomicUsize::new(0);
 pub(super) static RENDER_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static WORKSPACE: AtomicU64 = AtomicU64::new(0);
+static UPDATE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 // Byte copy of the settings view's api Workspace handle, refreshed on every settings render.
 static WEAK: Mutex<[u8; 0x20]> = Mutex::new([0; 0x20]);
 static SHOWN: Mutex<Option<(&'static str, Content)>> = Mutex::new(None);
@@ -212,10 +213,14 @@ unsafe extern "C" fn on_info(action: *const [usize; 3], _event: *const c_void, _
     }
     let mut strings = [title, message];
     let name = "discord_desktop_app_api::workspace::Workspace";
+    let target = match UPDATE_TRAMP.load(Ordering::Acquire) {
+        0 => modals.update,
+        tramp => tramp,
+    };
     // SAFETY: update_entity leases the workspace and calls our closure with it and the app.
     unsafe {
         let update: extern "C" fn(*mut c_void, *const u64, *const u8, usize, *mut &'static str, *const CallbackVtable) =
-            transmute(modals.update);
+            transmute(target);
         update(
             app,
             &id,
@@ -807,6 +812,47 @@ fn code_from(image: &Image, start: usize, end: usize) -> Option<Vec<Instruction>
     )
 }
 
+extern "C" fn detour_update_entity(
+    app: *mut c_void,
+    entity_id: *const u64,
+    type_name: *const u8,
+    type_len: usize,
+    data: *mut c_void,
+    vtable: *const CallbackVtable,
+) {
+    if type_len == WORKSPACE_TYPE.len() && !entity_id.is_null() && !type_name.is_null() {
+        // SAFETY: `type_name` points to a valid UTF-8 type name of `type_len` bytes, and `entity_id`
+        // points to a live GPUI `EntityId` (u64) passed to `App::update_entity`.
+        unsafe {
+            let slice = std::slice::from_raw_parts(type_name, type_len);
+            if slice == WORKSPACE_TYPE.as_bytes() {
+                let id = entity_id.read_unaligned();
+                if id != 0 {
+                    let prev = WORKSPACE.swap(id, Ordering::Relaxed);
+                    if prev == 0 {
+                        crate::log(&format!("modals: captured live Workspace entity id {id:#x}"));
+                    }
+                }
+            }
+        }
+    }
+    let tramp = UPDATE_TRAMP.load(Ordering::Acquire);
+    if tramp != 0 {
+        // SAFETY: `tramp` is the relocated original `App::update_entity` entry point.
+        unsafe {
+            let orig: extern "C" fn(
+                *mut c_void,
+                *const u64,
+                *const u8,
+                usize,
+                *mut c_void,
+                *const CallbackVtable,
+            ) = transmute(tramp);
+            orig(app, entity_id, type_name, type_len, data, vtable);
+        }
+    }
+}
+
 fn update_workspace(app: *mut c_void, data: *mut c_void, vtable: &'static CallbackVtable) {
     let (Some(modals), id) = (MODALS.get(), WORKSPACE.load(Ordering::Relaxed)) else {
         return;
@@ -814,10 +860,14 @@ fn update_workspace(app: *mut c_void, data: *mut c_void, vtable: &'static Callba
     if id == 0 {
         return;
     }
+    let target = match UPDATE_TRAMP.load(Ordering::Acquire) {
+        0 => modals.update,
+        tramp => tramp,
+    };
     // SAFETY: update_entity leases the workspace and calls the closure with it and the app.
     unsafe {
         let update: extern "C" fn(*mut c_void, *const u64, *const u8, usize, *mut c_void, *const CallbackVtable) =
-            transmute(modals.update);
+            transmute(target);
         update(app, &id, WORKSPACE_TYPE.as_ptr(), WORKSPACE_TYPE.len(), data, vtable);
     }
 }
@@ -3852,6 +3902,24 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
             let _ = VIEWS.set(views);
         }
         Err(err) => crate::log(&format!("settings: view modals unavailable: {err}")),
+    }
+    // SAFETY: `modals.update` is Phoenix's 6-arg `App::update_entity` with standard C ABI;
+    // `detour_update_entity` passively captures the Workspace entity ID and forwards all arguments.
+    match unsafe {
+        crate::utils::hook::Hook::install(
+            modals.update,
+            detour_update_entity as *const () as usize,
+            &UPDATE_TRAMP,
+        )
+    } {
+        Ok(hook) => {
+            std::mem::forget(hook);
+            crate::log(&format!(
+                "modals: hooked App::update_entity at {:#x} for live Workspace capture",
+                modals.update - image.base
+            ));
+        }
+        Err(err) => crate::log(&format!("modals: live Workspace capture hook skipped: {err}")),
     }
     MODALS.set(modals).map_err(|_| "modals already prepared".to_owned())
 }

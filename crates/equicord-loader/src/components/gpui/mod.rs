@@ -134,6 +134,10 @@ static IMAGE_SKIP_LOGGED: OnceLock<()> = OnceLock::new();
 
 pub use modal::with_window;
 
+pub fn is_ready() -> bool {
+    BASICS.get().is_some() && CONTROLS.get().is_some()
+}
+
 pub fn render_with_app<R>(app: *mut c_void, render: impl FnOnce() -> R) -> R {
     IMAGE_APP.store(app as usize, Ordering::Relaxed);
     let rendered = render();
@@ -1705,6 +1709,32 @@ impl Gpui {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn button_for_icon(
+        &self,
+        parent: Div,
+        arg: &'static str,
+        label: &'static str,
+        variant: u8,
+        size: u8,
+        icon: Option<&'static str>,
+        click: fn(&'static str),
+    ) -> Div {
+        let action = [click as usize, arg.as_ptr() as usize, arg.len()];
+        self.any_button_with(
+            parent,
+            arg,
+            label,
+            variant,
+            size,
+            false,
+            icon,
+            false,
+            action,
+            &BUTTON_FOR_CALLBACK,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn button_for_with(
         &self,
         parent: Div,
@@ -2445,6 +2475,17 @@ impl Gpui {
             );
         }
         out
+    }
+
+    pub fn push_any(&self, mut parent: Div, mut element: [u64; 4]) -> Div {
+        let basics = BASICS.get().unwrap();
+        // SAFETY: `element` is an initialized 32-byte GPUI AnyElement moved into `parent`'s
+        // children vector via Phoenix's native `Vec<AnyElement>::push`.
+        unsafe {
+            let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
+            push(parent.0.as_mut_ptr().add(basics.children), element.as_mut_ptr());
+        }
+        parent
     }
 
     pub fn into_any(&self, mut d: Div, sret: *mut u8) {

@@ -5458,3 +5458,98 @@ fn batch14_search_fix_toggle_video_theme_library_equissant_and_client_tweaks() {
 
     crate::api::state::reset();
 }
+
+#[test]
+fn batch15_animalese_client_theme_font_loader_keyboard_sounds_and_media_plugins() {
+    static PLAYED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    PLAYED.lock().unwrap().clear();
+    plugins::natives::register("playAudio", |args| {
+        PLAYED.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    for p in [
+        "Animalese",
+        "AutoZipper",
+        "BetterAudioPlayer",
+        "BetterSettings",
+        "BetterYouTubeEmbeds",
+        "ClientTheme",
+        "ClipsEnhancements",
+        "ClipUpload",
+        "ConsoleJanitor",
+        "ConsoleShortcuts",
+        "CrashHandler",
+        "CursorBuddy",
+        "DragFavoriteEmotes",
+        "FontLoader",
+        "GifProviderSwitcher",
+        "KeyboardNavigation",
+        "KeyboardSounds",
+        "LimitlessScreenshare",
+        "LoginWithQR",
+        "MediaPlaybackSpeed",
+        "MicLoopbackTester",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    for (plugin, key) in [
+        ("ClientTheme", "color"),
+        ("ClientTheme", "resetColor"),
+        ("ClipsEnhancements", "clipsLink"),
+        ("ConsoleJanitor", "allowLevel"),
+        ("CursorBuddy", "onekoSection"),
+        ("CursorBuddy", "onekoColorSettings"),
+        ("CursorBuddy", "fathorseSection"),
+        ("FontLoader", "fontSearch"),
+        ("GifProviderSwitcher", "provider"),
+        ("KeyboardNavigation", "hotkey"),
+        ("LimitlessScreenshare", "fpsComponent"),
+        ("LimitlessScreenshare", "resolutionComponent"),
+        ("LoginWithQR", "scanQr"),
+    ] {
+        assert_valid_ui_node(&rig.render_ui(plugin, key).unwrap(), &format!("{plugin}.{key}"));
+    }
+
+    // ClientTheme + FontLoader style registration
+    rig.ui_action("FontLoader", "fontSearch", "set-font", Some("Inter"));
+    let styles_list = crate::api::styles::list_styles();
+    let arr = styles_list.as_array().unwrap();
+    assert!(arr.iter().any(|s| s["owner"] == "ClientTheme"), "ClientTheme should register style");
+    assert!(arr.iter().any(|s| s["owner"] == "FontLoader"), "FontLoader should register style");
+    rig.ui_action("FontLoader", "fontSearch", "clear-font", None);
+
+    // ClipUpload context menu + MicLoopbackTester user area
+    assert!(
+        crate::api::extensions::list(Some("context_menu"), Some("channel-attach"))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["owner"] == "ClipUpload")
+    );
+    assert!(
+        crate::api::extensions::list(Some("user_area"), None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["owner"] == "MicLoopbackTester")
+    );
+
+    // Animalese plays wav on incoming message; KeyboardSounds plays click on outgoing message
+    rig.after("MESSAGE_CREATE", r#"{"id":"m1","channel_id":"c1","author":{"id":"200","bot":false},"content":"hello"}"#);
+    assert_eq!(rig.send("typing test"), "typing test");
+    let played = PLAYED.lock().unwrap().clone();
+    assert!(played.iter().any(|u| u.contains("animalese")), "{played:?}");
+    assert!(played.iter().any(|u| u.contains("keyboardSounds")), "{played:?}");
+
+    // ConsoleShortcuts /shortcutlist
+    let sc = json!({ "channelId": "c1", "content": "/shortcutlist", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &sc), Some(Verdict::Drop)));
+
+    crate::api::state::reset();
+}

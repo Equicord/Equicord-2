@@ -16,9 +16,16 @@ concurrency:
 
 jobs:
     Test:
-        name: Test
-        runs-on: windows-latest
+        name: Test (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
         timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                os:
+                    - windows-latest
+                    - ubuntu-latest
+                    - macos-latest
 
         steps:
             - name: Checkout repository
@@ -51,7 +58,7 @@ jobs:
               run: pnpm --dir plugins run bundle
 
             - name: Lint
-              run: cargo clippy --workspace --all-targets
+              run: cargo clippy --workspace --all-targets -- -D warnings
 
             - name: Run tests
               run: cargo test --workspace

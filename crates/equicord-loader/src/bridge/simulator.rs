@@ -24,6 +24,9 @@ impl WireFrame {
 }
 
 static MIRROR_TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MIRROR_AUDIO: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MIRROR_SPEAK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MIRROR_OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Stateful mirror of Discord's backend + Phoenix's client pipeline (Gateway + REST + Send).
 /// Runs the real multi-threaded `equicord-js` worker loop and calls the exact same
@@ -110,9 +113,30 @@ impl PhoenixMirror {
         }));
 
         MIRROR_TOASTS.lock().unwrap().clear();
+        MIRROR_AUDIO.lock().unwrap().clear();
+        MIRROR_SPEAK.lock().unwrap().clear();
+        MIRROR_OPENED.lock().unwrap().clear();
         plugins::natives::register("showToast", |args| {
             if let Some(msg) = args[0].as_str() {
                 MIRROR_TOASTS.lock().unwrap().push(msg.to_owned());
+            }
+            Ok(Value::Null)
+        });
+        plugins::natives::register("playAudio", |args| {
+            if let Some(url) = args[0].as_str() {
+                MIRROR_AUDIO.lock().unwrap().push(url.to_owned());
+            }
+            Ok(Value::Null)
+        });
+        plugins::natives::register("speak", |args| {
+            if let Some(txt) = args[0].as_str() {
+                MIRROR_SPEAK.lock().unwrap().push(txt.to_owned());
+            }
+            Ok(Value::Null)
+        });
+        plugins::natives::register("openExternal", |args| {
+            if let Some(url) = args[0].as_str() {
+                MIRROR_OPENED.lock().unwrap().push(url.to_owned());
             }
             Ok(Value::Null)
         });
@@ -686,6 +710,12 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
         ("ToastNotifications", "exampleButton"),
         ("CustomCommands", "tagComponent"),
         ("Translate", "manageTranslateSettings"),
+        ("VcNarrator", "voice"),
+        ("ExitSounds", "soundGuildId"),
+        ("ExitSounds", "soundId"),
+        ("Streaks", "account"),
+        ("SongLink", "servicesComponent"),
+        ("MessageLinkEmbeds", "clearMessageCache"),
     ] {
         let tree = render_ui(plugin, key).unwrap_or_else(|| panic!("{plugin}.{key} failed to render"));
         assert!(tree["type"].is_string(), "invalid UiNode from {plugin}.{key}: {tree}");

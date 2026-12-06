@@ -94,6 +94,7 @@ pub fn setting_keys() -> Vec<(String, Literal)> {
 }
 
 pub fn register_native() {
+    natives::register_os();
     register(&notrack::PLUGIN);
     #[cfg(windows)]
     register(&devtools::PLUGIN);

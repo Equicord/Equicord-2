@@ -197,6 +197,9 @@ declare namespace Equicord {
     interface Natives {
         setSilentTyping?(enabled: boolean): void;
         showToast?(text: string): void;
+        playAudio?(url: string, volume?: number): void;
+        speak?(text: string, rate?: number, volume?: number, voice?: string): void;
+        openExternal?(url: string): void;
     }
 }
 

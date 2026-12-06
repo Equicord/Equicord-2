@@ -1,0 +1,116 @@
+const { OptionType, definePlugin, definePluginSettings } = equicord;
+
+// Zero-width binary steganography with XOR key stream (no external runtime dependencies).
+const ZW0 = "\u200c"; // bit 0
+const ZW1 = "\u200d"; // bit 1
+const ZW_START = "\u2060";
+const ZW_END = "\u2061";
+const MAGIC = "IC1:";
+const STEGO_RE = /\u2060([\u200c\u200d]+)\u2061/;
+
+const settings = definePluginSettings({
+    savedPasswords: {
+        type: OptionType.STRING,
+        default: "password, Password",
+        description: "Saved Passwords (Seperated with a , )",
+    },
+});
+
+function xorBytes(data: Uint8Array, password: string): Uint8Array {
+    const key = new TextEncoder().encode(password || "password");
+    const out = new Uint8Array(data.length);
+    for (let i = 0; i < data.length; i++) {
+        out[i] = data[i] ^ key[i % key.length] ^ ((i * 31) & 0xff);
+    }
+    return out;
+}
+
+function encodeStego(secret: string, password: string): string {
+    const plain = new TextEncoder().encode(MAGIC + secret);
+    const cipher = xorBytes(plain, password);
+    let bits = "";
+    for (let i = 0; i < cipher.length; i++) {
+        const b = cipher[i];
+        for (let bit = 7; bit >= 0; bit--) {
+            bits += (b >> bit) & 1 ? ZW1 : ZW0;
+        }
+    }
+    return ZW_START + bits + ZW_END;
+}
+
+function decodeStego(encoded: string, password: string): string | null {
+    if (encoded.length % 8 !== 0 || encoded.length === 0) return null;
+    const bytes = new Uint8Array(encoded.length / 8);
+    for (let i = 0; i < bytes.length; i++) {
+        let val = 0;
+        for (let bit = 0; bit < 8; bit++) {
+            val = (val << 1) | (encoded[i * 8 + bit] === ZW1 ? 1 : 0);
+        }
+        bytes[i] = val;
+    }
+    try {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(xorBytes(bytes, password));
+        if (!text.startsWith(MAGIC)) return null;
+        return text.slice(MAGIC.length);
+    } catch {
+        return null;
+    }
+}
+
+function tryDecrypt(content: string): string | null {
+    const match = STEGO_RE.exec(content);
+    if (!match) return null;
+    const passwords = settings.store.savedPasswords
+        .split(",")
+        .map(p => p.trim())
+        .filter(Boolean);
+    if (!passwords.includes("password")) passwords.push("password");
+    for (const pw of passwords) {
+        const plain = decodeStego(match[1], pw);
+        if (plain !== null) return plain;
+    }
+    return null;
+}
+
+definePlugin({
+    name: "InvisibleChat",
+    description: "Encrypt your Messages in a non-suspicious way!",
+    authors: [{ name: "Samm-Cheese", id: "372148345894076416" }],
+    tags: ["Chat"],
+    settings,
+
+    onBeforeMessageSend(_channelId, message) {
+        // Usage: /encrypt <cover> | <secret> [| <password>]
+        const m = message.content?.match(/^\/encrypt\s+([\s\S]+)$/i);
+        if (!m) return;
+        const parts = m[1].split("|").map(s => s.trim());
+        const cover = parts[0] || "hello world";
+        const secret = parts[1];
+        if (!secret) return;
+        const defaultPw = settings.store.savedPasswords.split(",")[0]?.trim() || "password";
+        const pw = parts[2] || defaultPw;
+        const hidden = encodeStego(secret, pw);
+        const spaceIdx = cover.indexOf(" ");
+        message.content =
+            spaceIdx !== -1
+                ? cover.slice(0, spaceIdx) + hidden + cover.slice(spaceIdx)
+                : cover + hidden;
+    },
+
+    gatewayBefore: {
+        MESSAGE_CREATE(msg: Record<string, any>) {
+            if (typeof msg?.content !== "string") return;
+            const revealed = tryDecrypt(msg.content);
+            if (revealed === null) return;
+            if (!Array.isArray(msg.embeds)) msg.embeds = [];
+            msg.embeds.push({
+                type: "rich",
+                title: "Decrypted Message",
+                color: 0x45f5f5,
+                description: revealed,
+                footer: { text: "InvisibleChat" },
+            });
+            return msg;
+        },
+    },
+});

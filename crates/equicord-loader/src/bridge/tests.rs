@@ -2765,3 +2765,365 @@ fn fix_images_quality_dearrow_translate_i_remember_you_and_voice_stats() {
     assert!(rig.storage("VoiceStats")["totals"]["200"].as_u64().unwrap_or(0) >= 1);
     plugins::unregister("VoiceStats");
 }
+
+#[test]
+fn moyai_vc_narrator_exit_sounds_and_hop_on_drive_os_natives() {
+    static PLAYED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static SPOKEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    PLAYED.lock().unwrap().clear();
+    SPOKEN.lock().unwrap().clear();
+    OPENED.lock().unwrap().clear();
+    plugins::natives::register("playAudio", |args| {
+        PLAYED.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+    plugins::natives::register("speak", |args| {
+        SPOKEN.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+    plugins::natives::register("openExternal", |args| {
+        OPENED.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+
+    let mut rig = Rig::new();
+
+    // Moyai: normal + HD + ignores bots & blocked
+    settings_model::put("plugins.Moyai.quality", json!("HD"));
+    rig.builtin("Moyai");
+    rig.after("READY", r#"{"relationships":[{"id":"999","type":2}]}"#);
+    rig.after("MESSAGE_CREATE", r#"{"author":{"id":"200","bot":false},"content":"bro 🗿"}"#);
+    rig.after("MESSAGE_CREATE", r#"{"author":{"id":"201","bot":true},"content":"🗿"}"#);
+    rig.after("MESSAGE_CREATE", r#"{"author":{"id":"999","bot":false},"content":"🗿"}"#);
+    rig.after("MESSAGE_REACTION_ADD", r#"{"user_id":"200","emoji":{"name":"🗿"}}"#);
+    assert_eq!(PLAYED.lock().unwrap().len(), 2);
+    assert!(PLAYED.lock().unwrap()[0].ends_with("moyai.wav"));
+    settings_model::put("plugins.Moyai.quality", json!("Normal"));
+    plugins::unregister("Moyai");
+
+    // VcNarrator: join/leave/move/mute + UI test button
+    rig.builtin("VcNarrator");
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"100","username":"Me"},"guilds":[{"channels":[{"id":"vc1","name":"General"},{"id":"vc2","name":"Gaming"}],"members":[{"user":{"id":"200","username":"Alice"}}]}]}"#,
+    );
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":"vc1","self_mute":false,"self_deaf":false}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"200","channel_id":"vc1","self_mute":false,"self_deaf":false}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"200","channel_id":"vc2","self_mute":false,"self_deaf":false}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":"vc1","self_mute":true,"self_deaf":false}"#);
+    let tree = rig.render_ui("VcNarrator", "voice").expect("VcNarrator UI");
+    assert_valid_ui_node(&tree, "VcNarrator.voice");
+    rig.ui_action("VcNarrator", "voice", "test", None);
+    let lines = SPOKEN.lock().unwrap().clone();
+    assert!(lines.contains(&"You joined".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"Alice joined".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"Alice moved to Gaming".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"You muted".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"Equicord joined".to_owned()), "{lines:?}");
+    plugins::unregister("VcNarrator");
+
+    // ExitSounds: leaving VC triggers POST /channels/*/send-soundboard-sound + playAudio
+    PLAYED.lock().unwrap().clear();
+    let rest = rig.record_rest();
+    rig.builtin("ExitSounds");
+    rig.ui_action("ExitSounds", "soundGuildId", "setGuild", Some("g1"));
+    rig.ui_action("ExitSounds", "soundId", "setSound", Some("55555"));
+    assert_valid_ui_node(&rig.render_ui("ExitSounds", "soundGuildId").unwrap(), "ExitSounds.soundGuildId");
+    assert_valid_ui_node(&rig.render_ui("ExitSounds", "soundId").unwrap(), "ExitSounds.soundId");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":"vc1"}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":null}"#);
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "POST");
+        assert_eq!(calls[0]["path"], "/channels/vc1/send-soundboard-sound");
+        assert_eq!(calls[0]["body"]["sound_id"], "55555");
+    }
+    assert!(PLAYED.lock().unwrap().iter().any(|u| u.ends_with("/55555")));
+    plugins::unregister("ExitSounds");
+
+    // HopOn: matching message calls openExternal, self message ignored
+    settings_model::put("plugins.HopOn.regex", json!("hop on (?:val|fn)"));
+    settings_model::put("plugins.HopOn.url", json!("https://example.com/launch"));
+    rig.builtin("HopOn");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+    rig.after("MESSAGE_CREATE", r#"{"author":{"id":"100"},"content":"hop on fn"}"#);
+    rig.after("MESSAGE_CREATE", r#"{"author":{"id":"200"},"content":"yo hop on fn!"}"#);
+    assert_eq!(OPENED.lock().unwrap().as_slice(), ["https://example.com/launch"]);
+    settings_model::put("plugins.HopOn.regex", json!("hop on (?:fortnite|fn)"));
+    plugins::unregister("HopOn");
+}
+
+#[test]
+fn voice_channel_log_voice_rejoin_auto_dnd_streamer_mode_and_call_timer() {
+    static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    TOASTS.lock().unwrap().clear();
+    plugins::natives::register("showToast", |args| {
+        TOASTS.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+
+    let mut rig = Rig::new();
+
+    // VoiceChannelLog
+    rig.builtin("VoiceChannelLog");
+    rig.after("READY", r#"{"guilds":[{"channels":[{"id":"vc1","name":"Lounge"}],"members":[{"user":{"id":"200","username":"Alice"}}]}]}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"200","channel_id":"vc1","self_video":false,"self_stream":false}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"200","channel_id":"vc1","self_video":true,"self_stream":true}"#);
+    let entries = rig.storage("VoiceChannelLog")["entries"].as_array().unwrap().clone();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["kind"], "join");
+    assert_eq!(entries[1]["kind"], "video");
+    assert_eq!(entries[2]["kind"], "stream");
+    plugins::unregister("VoiceChannelLog");
+
+    // VoiceRejoin: saves active session and schedules rejoin toast on next READY if channel occupied
+    rig.builtin("VoiceRejoin");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":"vc1","guild_id":"g1"}"#);
+    assert_eq!(rig.storage("VoiceRejoin")["lastVoiceSession"]["channelId"], "vc1");
+    rig.after("READY", r#"{"user":{"id":"100"},"guilds":[{"voice_states":[{"user_id":"200","channel_id":"vc1"}]}]}"#);
+    rig.engine.fire_all_timers();
+    assert!(TOASTS.lock().unwrap().iter().any(|t| t.contains("vc1")));
+    plugins::unregister("VoiceRejoin");
+
+    // AutoDNDWhilePlaying: game activity sets DND, stopping restores online
+    let rest = rig.record_rest();
+    settings_model::put("plugins.AutoDNDWhilePlaying.statusToSet", json!("dnd"));
+    rig.builtin("AutoDNDWhilePlaying");
+    rig.after("READY", r#"{"user":{"id":"100"},"sessions":[{"status":"online","activities":[]}]}"#);
+    rig.after("PRESENCE_UPDATE", r#"{"user":{"id":"100"},"status":"online","activities":[{"type":0,"name":"Elden Ring"}]}"#);
+    rig.after("PRESENCE_UPDATE", r#"{"user":{"id":"100"},"status":"dnd","activities":[]}"#);
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["body"]["status"], "dnd");
+        assert_eq!(calls[1]["body"]["status"], "online");
+    }
+    plugins::unregister("AutoDNDWhilePlaying");
+
+    // StreamerModeOn + CallTimer
+    TOASTS.lock().unwrap().clear();
+    rig.builtin("StreamerModeOn");
+    rig.builtin("CallTimer");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+    rig.after("STREAM_CREATE", r#"{"stream_key":"guild:g1:vc1:100"}"#);
+    rig.after("STREAM_DELETE", r#"{"stream_key":"guild:g1:vc1:100"}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":"vc1"}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":null}"#);
+    let toasts = TOASTS.lock().unwrap().clone();
+    assert!(toasts.iter().any(|t| t.contains("Streamer Mode enabled")), "{toasts:?}");
+    assert!(toasts.iter().any(|t| t.contains("Streamer Mode disabled")), "{toasts:?}");
+    assert!(toasts.iter().any(|t| t.contains("Call ended")), "{toasts:?}");
+    plugins::unregister("StreamerModeOn");
+    plugins::unregister("CallTimer");
+}
+
+#[test]
+fn streaks_message_fetch_timer_in_role_save_favorite_gifs_and_song_link() {
+    static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    TOASTS.lock().unwrap().clear();
+    plugins::natives::register("showToast", |args| {
+        TOASTS.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+
+    let mut rig = Rig::new();
+
+    // Streaks: mutual DM exchange today increments streak to 1 and renders in UI
+    rig.builtin("Streaks");
+    rig.after("READY", r#"{"user":{"id":"100"},"private_channels":[{"id":"dm1","type":1,"recipients":[{"id":"200","username":"Alice"}]}]}"#);
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"dm1","author":{"id":"100","username":"Me"}}"#);
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"dm1","author":{"id":"200","username":"Alice"}}"#);
+    assert_eq!(rig.storage("Streaks")["dmStreaks"]["200"]["count"], 1);
+    let tree = rig.render_ui("Streaks", "account").expect("Streaks UI");
+    assert_valid_ui_node(&tree, "Streaks.account");
+    assert!(tree.to_string().contains("Alice: 1d"), "{tree}");
+    rig.ui_action("Streaks", "account", "clear", None);
+    assert_eq!(rig.storage("Streaks")["dmStreaks"], json!({}));
+    plugins::unregister("Streaks");
+
+    // MessageFetchTimer
+    rig.builtin("MessageFetchTimer");
+    let _ = rig.before("equicord:rest-before", r#"{"method":"GET","url":"/channels/12345/messages?limit=50","body":null}"#);
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"12345"}"#);
+    assert!(rig.storage("MessageFetchTimer")["timings"]["12345"].is_number());
+    plugins::unregister("MessageFetchTimer");
+
+    // InRole
+    TOASTS.lock().unwrap().clear();
+    rig.builtin("InRole");
+    rig.after(
+        "READY",
+        &json!({
+            "guilds": [{
+                "id": "g1",
+                "channels": [{ "id": "1", "name": "general" }],
+                "roles": [{ "id": "r1", "name": "Moderators" }],
+                "members": [
+                    { "user": { "id": "200", "username": "Alice" }, "roles": ["r1"] },
+                    { "user": { "id": "300", "username": "Bob" }, "roles": [] }
+                ]
+            }]
+        })
+        .to_string(),
+    );
+    let cmd = json!({ "channelId": "1", "content": "/inrole Moderators", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &cmd), Some(Verdict::Drop)));
+    assert!(TOASTS.lock().unwrap().iter().any(|t| t.contains("Moderators (1)") && t.contains("Alice")));
+    plugins::unregister("InRole");
+
+    // SaveFavoriteGIFs
+    rig.builtin("SaveFavoriteGIFs");
+    let add = json!({ "channelId": "1", "content": "/savegifs add https://cdn.example.com/cat.gif", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &add), Some(Verdict::Drop)));
+    assert_eq!(rig.storage("SaveFavoriteGIFs")["favoriteGifs"], json!(["https://cdn.example.com/cat.gif"]));
+    plugins::unregister("SaveFavoriteGIFs");
+
+    // SongLink (mocked api.song.link -> /songlink REST post + UI toggle + incoming embed)
+    let posted = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = posted.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        let path = req["path"].as_str().unwrap_or("");
+        if path.starts_with("https://api.song.link/") {
+            let text = json!({
+                "entityUniqueId": "SPOTIFY::1",
+                "pageUrl": "https://song.link/s/1",
+                "entitiesByUniqueId": { "SPOTIFY::1": { "title": "Track One", "artistName": "Artist" } },
+                "linksByPlatform": {
+                    "spotify": { "url": "https://open.spotify.com/track/1" },
+                    "appleMusic": { "url": "https://music.apple.com/song/1" }
+                }
+            })
+            .to_string();
+            return Ok(crate::api::rest::Response {
+                status: 200,
+                headers: std::collections::BTreeMap::new(),
+                bytes: text.as_bytes().to_vec(),
+                text,
+            });
+        }
+        sink.lock().unwrap().push(req.clone());
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            bytes: b"{}".to_vec(),
+            text: "{}".to_owned(),
+        })
+    }));
+    rig.builtin("SongLink");
+    let sl_tree = rig.render_ui("SongLink", "servicesComponent").expect("SongLink UI");
+    assert_valid_ui_node(&sl_tree, "SongLink.servicesComponent");
+    let sl_cmd = json!({ "channelId": "88", "content": "/songlink https://open.spotify.com/track/1", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &sl_cmd), Some(Verdict::Drop)));
+    rig.pump();
+    {
+        let calls = posted.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["path"], "/channels/88/messages");
+        let content = calls[0]["body"]["content"].as_str().unwrap();
+        assert!(content.contains("Track One") && content.contains("Apple Music"), "{content}");
+    }
+    plugins::unregister("SongLink");
+    crate::api::rest::clear_test_mock();
+}
+
+#[test]
+fn invisible_chat_fake_nitro_message_link_embeds_valid_user_valid_reply_and_show_me_your_name() {
+    let mut rig = Rig::new();
+
+    // InvisibleChat: /encrypt round-trips cleanly through gatewayBefore.MESSAGE_CREATE
+    rig.builtin("InvisibleChat");
+    let encrypted = rig.send("/encrypt hello world | top secret");
+    assert!(encrypted.starts_with("hello") && encrypted.ends_with(" world") && encrypted.contains('\u{2060}'));
+    let inc = json!({ "content": encrypted, "embeds": [] }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &inc) else {
+        panic!("expected InvisibleChat decryption embed");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["embeds"][0]["title"], "Decrypted Message");
+    assert_eq!(parsed["embeds"][0]["description"], "top secret");
+    plugins::unregister("InvisibleChat");
+
+    // FakeNitro: rewrites external & animated emojis on send, stickers on REST POST
+    rig.builtin("FakeNitro");
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"100","premium_type":0},"guilds":[{"id":"g1","channels":[{"id":"1"}],"emojis":[{"id":"111","name":"local"}],"stickers":[{"id":"999","name":"Wave"}]}]}"#,
+    );
+    let sent = rig.send("hi <:local:111> <:ext:222> <a:spin:333>");
+    assert!(sent.contains("<:local:111>"), "local static emoji kept: {sent}");
+    assert!(sent.contains("[ext](https://cdn.discordapp.com/emojis/222.webp?size=48"), "{sent}");
+    assert!(sent.contains("[spin](https://cdn.discordapp.com/emojis/333.gif?size=48"), "{sent}");
+    let sticker_req = json!({ "method": "POST", "url": "/channels/1/messages", "body": { "content": "", "sticker_ids": ["999"] } }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("equicord:rest-before", &sticker_req) else {
+        panic!("expected FakeNitro sticker rewrite");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert!(parsed["body"].get("sticker_ids").is_none());
+    assert!(parsed["body"]["content"].as_str().unwrap().contains("stickers/999.webp?size=160"));
+    plugins::unregister("FakeNitro");
+
+    // MessageLinkEmbeds + ValidUser + ValidReply
+    crate::api::rest::set_test_mock(Some(|req: &Value| {
+        let path = req["path"].as_str().unwrap_or("");
+        let text = if path == "/users/777777777777777777" {
+            json!({ "id": "777777777777777777", "username": "resolved_user" }).to_string()
+        } else if path.contains("/channels/10/messages") {
+            json!([{ "id": "99", "channel_id": "10", "author": { "id": "200", "username": "Alice" }, "content": "original linked msg" }]).to_string()
+        } else {
+            "{}".to_owned()
+        };
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    rig.builtin("MessageLinkEmbeds");
+    rig.builtin("ValidUser");
+    rig.builtin("ValidReply");
+    // 1st message triggers prefetches; pump resolves them; 2nd message gets hydrated immediately
+    let linked_msg = json!({
+        "id": "m100",
+        "channel_id": "10",
+        "content": "look https://discord.com/channels/1/10/99 and <@777777777777777777>",
+        "mentions": [],
+        "embeds": [],
+        "message_reference": { "channel_id": "10", "message_id": "99" }
+    })
+    .to_string();
+    let _ = rig.before("MESSAGE_CREATE", &linked_msg);
+    rig.pump();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &linked_msg) else {
+        panic!("expected hydrated link embed + user mention + reply");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["embeds"][0]["description"], "original linked msg");
+    assert_eq!(parsed["mentions"][0]["username"], "resolved_user");
+    assert_eq!(parsed["referenced_message"]["content"], "original linked msg");
+    assert_valid_ui_node(&rig.render_ui("MessageLinkEmbeds", "clearMessageCache").unwrap(), "MessageLinkEmbeds.clearMessageCache");
+    for p in ["MessageLinkEmbeds", "ValidUser", "ValidReply"] {
+        plugins::unregister(p);
+    }
+    crate::api::rest::clear_test_mock();
+
+    // ShowMeYourName
+    rig.builtin("ShowMeYourName");
+    let msg = json!({
+        "author": { "id": "200", "username": "jdoe", "global_name": "John" },
+        "member": { "nick": "Johnny" }
+    })
+    .to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &msg) else {
+        panic!("expected ShowMeYourName rewrite");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["member"]["nick"], "Johnny [John] (@jdoe)");
+    plugins::unregister("ShowMeYourName");
+}

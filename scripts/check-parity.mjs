@@ -223,9 +223,9 @@ function parseOriginalPlugin(dirPath) {
     const all = readAllTs(dirPath);
     const indexPath = ["index.tsx", "index.ts"].map((f) => path.join(dirPath, f)).find((f) => fs.existsSync(f));
     const idxSrc = indexPath ? fs.readFileSync(indexPath, "utf8") : all;
-    const dpMatch = idxSrc.match(/definePlugin\s*\(\s*\{/);
+    const dpMatch = idxSrc.match(/export\s+default\s+definePlugin\s*\(\s*\{/) ?? idxSrc.match(/definePlugin\s*\(\s*\{/);
     const dpBody = dpMatch ? extractBalanced(idxSrc, dpMatch.index + dpMatch[0].length - 1) ?? idxSrc : idxSrc;
-    const name = dpBody.match(/\bname\s*:\s*["'`]([^"'`]+)["'`]/)?.[1]?.trim() ?? "";
+    const name = (dpBody.match(/^\s*name\s*:\s*["']([^"']+)["']/m) ?? dpBody.match(/\bname\s*:\s*["']([^"']+)["']/))?.[1]?.trim() ?? "";
 
     const settings = new Map();
     for (const m of all.matchAll(/definePluginSettings\s*\(\s*\{/g)) {

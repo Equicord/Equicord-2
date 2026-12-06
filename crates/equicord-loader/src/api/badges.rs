@@ -131,6 +131,79 @@ pub fn clear_owner(owner: &str) {
     with_write(|reg| reg.plugin_badges.retain(|b| b.owner != owner));
 }
 
+#[derive(Clone, Debug)]
+pub struct NativeBadge {
+    pub description: String,
+    pub icon_src: String,
+    pub position: u8,
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn native_entries_for_user(user_id: &str) -> Vec<NativeBadge> {
+    with_read(|reg| {
+        let mut out: Vec<NativeBadge> = Vec::new();
+        if let Some(list) = reg.equicord_donors.get(user_id) {
+            for b in list {
+                out.push(NativeBadge {
+                    description: if b.tooltip.is_empty() {
+                        "Equicord Donor".to_owned()
+                    } else {
+                        b.tooltip.clone()
+                    },
+                    icon_src: b.badge.clone(),
+                    position: 0,
+                });
+            }
+        }
+        if let Some(list) = reg.vencord_donors.get(user_id) {
+            for b in list {
+                out.push(NativeBadge {
+                    description: if b.tooltip.is_empty() {
+                        "Vencord Donor".to_owned()
+                    } else {
+                        b.tooltip.clone()
+                    },
+                    icon_src: b.badge.clone(),
+                    position: 0,
+                });
+            }
+        }
+        if user_id
+            .parse::<u64>()
+            .ok()
+            .is_some_and(|id| CONTRIBUTORS.binary_search(&id).is_ok())
+        {
+            out.push(NativeBadge {
+                description: "Equicord Contributor".to_owned(),
+                icon_src: CONTRIBUTOR_ICON.to_owned(),
+                position: 0,
+            });
+        }
+        for pos in [0u8, 1u8] {
+            for b in &reg.plugin_badges {
+                if b.position != pos || b.icon_src.is_empty() {
+                    continue;
+                }
+                if let Some(ids) = &b.user_ids {
+                    if !ids.iter().any(|id| id == user_id) {
+                        continue;
+                    }
+                }
+                out.push(NativeBadge {
+                    description: if b.description.is_empty() {
+                        b.owner.clone()
+                    } else {
+                        b.description.clone()
+                    },
+                    icon_src: b.icon_src.clone(),
+                    position: b.position,
+                });
+            }
+        }
+        out
+    })
+}
+
 pub fn get_for_user(user_id: &str) -> Value {
     with_read(|reg| {
         let mut out: Vec<Value> = Vec::new();

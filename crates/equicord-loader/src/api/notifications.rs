@@ -17,11 +17,14 @@ use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 
+type AppTask = Box<dyn FnOnce(*mut c_void) + Send>;
+
 static TOAST: AtomicUsize = AtomicUsize::new(0);
 static DEFER: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static QUEUE: Mutex<Vec<(&'static str, u8)>> = Mutex::new(Vec::new());
+static APP_TASKS: Mutex<Vec<AppTask>> = Mutex::new(Vec::new());
 
 // Box<dyn FnOnce(&mut App)> of a zero-sized closure.
 #[repr(C)]
@@ -77,13 +80,32 @@ extern "C-unwind" fn detour(app: *mut c_void, effect: *mut c_void) {
 
 extern "C-unwind" fn show_queued(_closure: *mut u8, app: *mut c_void) {
     let items = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|err| err.into_inner()));
-    // SAFETY: the helper takes a target (tag 0 is every window), the app, a
-    // SharedString it moves and the toast kind.
-    let toast: extern "C-unwind" fn(*const [usize; 3], *mut c_void, *const SharedString, u8) =
-        unsafe { transmute(TOAST.load(Ordering::Relaxed)) };
-    for (text, kind) in items {
-        toast(&[0; 3], app, &SharedString::new(text), kind);
+    let tasks = std::mem::take(&mut *APP_TASKS.lock().unwrap_or_else(|err| err.into_inner()));
+    let toast_fn = TOAST.load(Ordering::Relaxed);
+    if toast_fn != 0 && !items.is_empty() {
+        // SAFETY: the helper takes a target (tag 0 is every window), the app, a
+        // SharedString it moves and the toast kind.
+        let toast: extern "C-unwind" fn(*const [usize; 3], *mut c_void, *const SharedString, u8) =
+            unsafe { transmute(toast_fn) };
+        for (text, kind) in items {
+            toast(&[0; 3], app, &SharedString::new(text), kind);
+        }
     }
+    for task in tasks {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(app)));
+    }
+}
+
+pub fn run_on_app(task: impl FnOnce(*mut c_void) + Send + 'static) -> bool {
+    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    APP_TASKS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(Box::new(task));
+    PENDING.store(true, Ordering::Release);
+    true
 }
 
 const LOG_KEY: &str = "notification-log";

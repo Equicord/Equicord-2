@@ -405,6 +405,11 @@ declare const equicord: {
         readonly serverList: Equicord.UiSlotRegistry;
         readonly nicknameIcons: Equicord.UiSlotRegistry;
         readonly profileSections: Equicord.UiSlotRegistry;
+        readonly modals: {
+            alert(title: string | { title: string; body?: string; message?: string; }, body?: string): boolean;
+            confirm(options: string | { title?: string; body?: string; message?: string; confirmText?: string; onConfirm?: (event: { id: number; owner: string; }) => void; }): { id: number; native: boolean; };
+            open(options: string | { title?: string; body?: string; message?: string; confirmText?: string; onConfirm?: (event: { id: number; owner: string; }) => void; }): boolean | { id: number; native: boolean; };
+        };
         list(slot?: string, target?: string): Equicord.UiExtensionEntry[];
         counts(): Record<string, number>;
         setHidden(slot: string, id: string, hidden: boolean, owner?: string): boolean;

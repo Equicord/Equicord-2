@@ -6,6 +6,8 @@
     const requests = new Map();
     const localWsCallbacks = new Map();
     const contextMenuHandlers = new Map();
+    const modalConfirmHandlers = new Map();
+    let nextModalId = 1;
     let plugin = null;
     let nextRequest = 1;
 
@@ -943,6 +945,44 @@
                 serverList: makeSlot("server_list"),
                 nicknameIcons: makeSlot("nickname_icon"),
                 profileSections: makeSlot("profile_section"),
+                modals: Object.freeze({
+                    alert(title, body = "") {
+                        const opts = typeof title === "object" && title !== null ? title : { title: String(title ?? ""), body: String(body ?? "") };
+                        const res = JSON.parse(host.modalOp("alert", JSON.stringify({
+                            title: String(opts.title ?? "Equicord"),
+                            body: String(opts.body ?? opts.message ?? ""),
+                        })));
+                        return Boolean(res.ok);
+                    },
+                    confirm(opts) {
+                        const o = typeof opts === "string" ? { title: manifest.name, body: opts } : (opts ?? {});
+                        const id = nextModalId++;
+                        if (typeof o.onConfirm === "function") {
+                            const handler = o.onConfirm;
+                            const unsub = listen("after")("equicord:modal-confirm", payload => {
+                                if (!payload || payload.owner !== manifest.name || payload.id !== id) return;
+                                unsub();
+                                modalConfirmHandlers.delete(id);
+                                guard(`modal:${id}`, () => handler(payload));
+                            });
+                            modalConfirmHandlers.set(id, unsub);
+                        }
+                        const res = JSON.parse(host.modalOp("confirm", JSON.stringify({
+                            id,
+                            title: String(o.title ?? manifest.name),
+                            body: String(o.body ?? o.message ?? ""),
+                            confirmText: o.confirmText ? String(o.confirmText) : "Confirm",
+                        })));
+                        return { id, native: Boolean(res.native) };
+                    },
+                    open(opts) {
+                        const o = typeof opts === "string" ? { title: manifest.name, body: opts } : (opts ?? {});
+                        if (typeof o.onConfirm === "function" || o.confirmText) {
+                            return this.confirm(o);
+                        }
+                        return this.alert(o);
+                    },
+                }),
                 list(slot = "", target = "") {
                     return JSON.parse(host.extensionOp("list", JSON.stringify({ slot: String(slot), target: String(target) })));
                 },
@@ -1206,6 +1246,7 @@
             registeredCommands.clear();
             localWsCallbacks.clear();
             contextMenuHandlers.clear();
+            modalConfirmHandlers.clear();
         },
         before(event, json) {
             let value = JSON.parse(json);

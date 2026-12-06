@@ -443,6 +443,151 @@ fn info_records(body: &mut [u8; 0x100]) {
 
 unsafe extern "C" fn on_close(_action: *const usize, _window: *mut c_void, _app: *mut c_void) {}
 
+struct PluginConfirm {
+    id: u64,
+    owner: &'static str,
+    title: &'static str,
+    message: &'static str,
+    confirm: &'static str,
+}
+
+static PLUGIN_CONFIRM_OPEN_CALLBACK: CallbackVtable = CallbackVtable::new(on_plugin_confirm_workspace as *const c_void);
+static PLUGIN_CONFIRMED_CALLBACK: CallbackVtable = CallbackVtable::new(on_plugin_confirmed as *const c_void);
+
+unsafe extern "C" fn on_plugin_confirm_workspace(
+    req: *const PluginConfirm,
+    workspace: *mut c_void,
+    _vtable: *const c_void,
+    app: *mut c_void,
+) {
+    let (Some(modals), Some(layout)) = (MODALS.get(), CONFIRM.get()) else {
+        return;
+    };
+    let mut body = [0u8; 0x100];
+    let mut confirmed = [0usize; 2];
+    // SAFETY: the confirm body builder and the app API slot take these buffers and the leased workspace.
+    unsafe {
+        let req = &*req;
+        match layout {
+            Confirm::Labels { .. } => {
+                let (t, m, c) = (
+                    SharedString::new(req.title),
+                    SharedString::new(req.message),
+                    SharedString::new(req.confirm),
+                );
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let builder: extern "C" fn(*mut u8, *const SharedString, *const SharedString, *const SharedString) =
+                        transmute(modals.builder);
+                    builder(body.as_mut_ptr(), &t, &m, &c);
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    modals.builder,
+                    body.as_mut_ptr(),
+                    [
+                        &t as *const SharedString as usize,
+                        &m as *const SharedString as usize,
+                        &c as *const SharedString as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+            }
+            Confirm::Records { .. } => {
+                let records = [
+                    IntlRecord::new("EQUICORD_PLUGIN_CONFIRM_TITLE", req.title),
+                    IntlRecord::new("EQUICORD_PLUGIN_CONFIRM_BODY", req.message),
+                    IntlRecord::new("EQUICORD_PLUGIN_CONFIRM_ACTION", req.confirm),
+                ];
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let builder: extern "C" fn(*mut u8, *const IntlRecord, *const IntlRecord, *const IntlRecord) =
+                        transmute(modals.builder);
+                    builder(body.as_mut_ptr(), &records[0], &records[1], &records[2]);
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    modals.builder,
+                    body.as_mut_ptr(),
+                    [
+                        &records[0] as *const IntlRecord as usize,
+                        &records[1] as *const IntlRecord as usize,
+                        &records[2] as *const IntlRecord as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+            }
+        }
+        let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(modals.api);
+        let table = api(app);
+        if table.is_null() {
+            return;
+        }
+        let open: extern "C" fn(*mut c_void, *const u8, *mut Callback, *const CallbackVtable, *mut c_void) =
+            transmute(table.add(modals.confirm).cast::<usize>().read());
+        let action = [req.id as usize, req.owner.as_ptr() as usize, req.owner.len()];
+        Gpui.callback(confirmed.as_mut_ptr().cast(), action, &PLUGIN_CONFIRMED_CALLBACK);
+        open(
+            workspace,
+            body.as_ptr(),
+            confirmed[0] as *mut Callback,
+            &PLUGIN_CONFIRMED_CALLBACK,
+            app,
+        );
+    }
+}
+
+unsafe extern "C" fn on_plugin_confirmed(action: *const [usize; 3], _window: *mut c_void, _app: *mut c_void) {
+    // SAFETY: action captures (id, owner_ptr, owner_len) where owner is a leaked &'static str.
+    let (id, owner) = unsafe {
+        let [id, ptr, len] = *action;
+        (
+            id as u64,
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr as *const u8, len)),
+        )
+    };
+    crate::bridge::dispatch_event(
+        "equicord:modal-confirm",
+        serde_json::json!({ "id": id, "owner": owner }),
+    );
+}
+
+pub fn open_plugin_info(title: String, message: String) -> bool {
+    if MODALS.get().is_none() || CONFIRM.get().is_none() || WORKSPACE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let title: &'static str = Box::leak(title.into_boxed_str());
+    let message: &'static str = Box::leak(message.into_boxed_str());
+    crate::api::notifications::run_on_app(move |app| {
+        let mut strings = [title, message];
+        update_workspace(app, strings.as_mut_ptr().cast(), &OPEN_CALLBACK);
+    })
+}
+
+pub fn open_plugin_confirm(id: u64, owner: String, title: String, message: String, confirm: String) -> bool {
+    if MODALS.get().is_none() || CONFIRM.get().is_none() || WORKSPACE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let req = PluginConfirm {
+        id,
+        owner: Box::leak(owner.into_boxed_str()),
+        title: Box::leak(title.into_boxed_str()),
+        message: Box::leak(message.into_boxed_str()),
+        confirm: Box::leak(confirm.into_boxed_str()),
+    };
+    crate::api::notifications::run_on_app(move |app| {
+        update_workspace(app, (&req as *const PluginConfirm).cast_mut().cast(), &PLUGIN_CONFIRM_OPEN_CALLBACK);
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
 extern "C" {
     fn eq_call_pair(arg: *const [u64; 2], target: usize, out: *mut [u64; 2]);

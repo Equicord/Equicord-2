@@ -78,6 +78,8 @@ definePlugin({
             }
             const formatted = JSON.stringify(sanitize(data), null, 2);
             native.copyToClipboard?.(formatted);
+            const preview = formatted.length > 600 ? `${formatted.slice(0, 600)}\n... (${formatted.length} bytes copied)` : formatted;
+            ui.modals.alert(`View Raw — ${kind}`, preview);
             native.showToast?.(`ViewRaw: copied ${formatted.length}B ${kind} JSON`, 1);
         };
         cleanups.push(

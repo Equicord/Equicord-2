@@ -5954,3 +5954,80 @@ equicord.definePlugin({
     settings_model::put("plugins.CtxMenuClickTest.lastClick", json!(""));
     plugins::unregister("CtxMenuClickTest");
 }
+
+#[test]
+fn plugin_modals_alert_confirm_and_native_badges() {
+    let mut rig = Rig::new();
+    let body = r##"
+const settings = equicord.definePluginSettings({
+    confirmed: { type: equicord.OptionType.STRING, description: "confirmed", default: "" },
+});
+equicord.definePlugin({
+    name: "ModalBadgeTest",
+    description: "Tests ui.modals.alert/confirm and native badge ordering",
+    settings,
+    start() {
+        equicord.ui.modals.alert("Heads up", "Modal alert fallback works");
+        const res = equicord.ui.modals.confirm({
+            title: "Confirm Action",
+            body: "Proceed?",
+            confirmText: "Yes",
+            onConfirm: payload => {
+                settings.store.confirmed = payload.owner + "#" + payload.id;
+            },
+        });
+        this._modalId = res.id;
+        equicord.badges.add({
+            id: "start-badge",
+            description: "Start Badge",
+            iconSrc: "https://equicord.org/assets/favicon.png",
+            position: 0,
+            userIds: ["999000111222333444"],
+        });
+        equicord.badges.add({
+            id: "end-badge",
+            description: "End Badge",
+            iconSrc: "https://equicord.org/assets/favicon.png",
+            position: 1,
+            userIds: ["999000111222333444"],
+        });
+    },
+});
+"##;
+    settings_model::put("plugins.ModalBadgeTest.confirmed", json!(""));
+    rig.load("ModalBadgeTest", body);
+
+    // Mismatched modal id must not fire.
+    rig.after(
+        "equicord:modal-confirm",
+        &json!({ "id": 999, "owner": "ModalBadgeTest" }).to_string(),
+    );
+    assert_eq!(
+        settings_model::value("plugins.ModalBadgeTest.confirmed"),
+        Some(json!(""))
+    );
+
+    // Matching modal id fires onConfirm.
+    rig.after(
+        "equicord:modal-confirm",
+        &json!({ "id": 1, "owner": "ModalBadgeTest" }).to_string(),
+    );
+    assert_eq!(
+        settings_model::value("plugins.ModalBadgeTest.confirmed"),
+        Some(json!("ModalBadgeTest#1"))
+    );
+
+    // Native badge resolver preserves START before END and filters by user_id.
+    let list = crate::api::badges::native_entries_for_user("999000111222333444");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].description, "Start Badge");
+    assert_eq!(list[0].position, 0);
+    assert_eq!(list[1].description, "End Badge");
+    assert_eq!(list[1].position, 1);
+    assert!(crate::api::badges::native_entries_for_user("111000111222333444").is_empty());
+
+    rig.disable("ModalBadgeTest");
+    assert!(crate::api::badges::native_entries_for_user("999000111222333444").is_empty());
+    settings_model::put("plugins.ModalBadgeTest.confirmed", json!(""));
+    plugins::unregister("ModalBadgeTest");
+}

@@ -756,6 +756,65 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             .to_string()
         })?,
     )?;
+    let owner = name.to_owned();
+    host.set(
+        "modalOp",
+        Function::new(ctx.clone(), move |op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            let title = payload["title"].as_str().unwrap_or("Equicord").to_owned();
+            let body = payload["body"]
+                .as_str()
+                .or_else(|| payload["message"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            match op.as_str() {
+                "alert" => {
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    let opened = crate::components::gpui::open_plugin_info(title.clone(), body.clone());
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                    let opened = false;
+                    if !opened {
+                        let toast = if body.is_empty() {
+                            title
+                        } else {
+                            format!("{title}: {body}")
+                        };
+                        crate::api::notifications::show_with_kind(Box::leak(toast.into_boxed_str()), 0);
+                    }
+                    json!({ "ok": true, "native": opened })
+                }
+                "confirm" => {
+                    let id = payload["id"].as_u64().unwrap_or(0);
+                    let confirm = payload["confirmText"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Confirm")
+                        .to_owned();
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    let opened = crate::components::gpui::open_plugin_confirm(
+                        id,
+                        owner.clone(),
+                        title.clone(),
+                        body.clone(),
+                        confirm,
+                    );
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                    let opened = false;
+                    if !opened {
+                        let toast = if body.is_empty() {
+                            title
+                        } else {
+                            format!("{title}: {body}")
+                        };
+                        crate::api::notifications::show_with_kind(Box::leak(toast.into_boxed_str()), 0);
+                    }
+                    json!({ "ok": true, "native": opened, "id": id })
+                }
+                _ => Value::Null,
+            }
+            .to_string()
+        })?,
+    )?;
     host.set("natives", Function::new(ctx.clone(), || plugins::natives::names())?)?;
     host.set(
         "callNative",

@@ -91,7 +91,6 @@ fn send(task: Task) -> bool {
     sender.is_some_and(|sender| sender.send(task).is_ok())
 }
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub fn dispatch_event(event: &str, data: Value) {
     send(Task::After {
         event: event.to_owned(),

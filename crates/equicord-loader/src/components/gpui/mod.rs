@@ -14,7 +14,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 use locate::{decode_arm64, direct_calls, unwrap_arm64_call};
 pub use locate::{anchor, asset_loader, install, readiness, sidebar, SharedString, Sidebar};
 use locate::{Basics, Builders, RasterArg, Style, BASICS, PREPARED};
-pub use modal::{prepare_modals, remember_workspace, Ask};
+pub use modal::{open_plugin_confirm, open_plugin_info, prepare_modals, remember_workspace, Ask};
 pub use widgets::Choice;
 
 #[repr(C, align(16))]

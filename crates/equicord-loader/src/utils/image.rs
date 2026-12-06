@@ -813,6 +813,7 @@ impl Image {
             })
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn function_start(&self, addr: usize) -> Option<usize> {
         self.function_bounds(addr).map(|(start, _)| start)
     }
@@ -905,12 +906,14 @@ impl Image {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub enum Survivors {
     One,
     Agree,
 }
 
 #[derive(Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub enum Chosen<T> {
     One(T),
     Ambiguous(usize),
@@ -919,6 +922,7 @@ pub enum Chosen<T> {
 }
 
 impl<T> Chosen<T> {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn named(self, name: &str) -> Result<T, String> {
         match self {
             Chosen::One(found) => Ok(found),
@@ -931,6 +935,7 @@ impl<T> Chosen<T> {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn choose<C, T: PartialEq>(
     candidates: impl IntoIterator<Item = C>,
     survivors: Survivors,

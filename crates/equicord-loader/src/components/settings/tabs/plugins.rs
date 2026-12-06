@@ -946,6 +946,8 @@ pub fn render(g: &Gpui) -> Div {
         .filter(|plugin| !plugin.required && plugin.enabled())
         .count();
     let user = plugins.iter().filter(|plugin| plugin.userplugin).count();
+    let cmd_count = crate::api::commands::list().as_array().map_or(0, Vec::len);
+    let ext_count = crate::api::extensions::total_count();
     let page = g.child(g.stack(16.0), management(g, enabled));
     let stats = halves(
         g,
@@ -956,7 +958,14 @@ pub fn render(g: &Gpui) -> Div {
                 ("Total Plugins", count(plugins.len())),
             ],
         ),
-        tile(g, &[("Total Userplugins", count(user))]),
+        tile(
+            g,
+            &[
+                ("Total Userplugins", count(user)),
+                ("Slash Commands", count(cmd_count)),
+                ("UI Elements", count(ext_count)),
+            ],
+        ),
     );
     let page = g.child(page, stats);
     let search = SEARCH.lock().unwrap_or_else(|err| err.into_inner()).clone();

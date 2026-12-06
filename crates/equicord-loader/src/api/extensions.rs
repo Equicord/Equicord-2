@@ -68,6 +68,29 @@ pub fn clear_owner(owner: &str) {
     reg.retain(|e| e.owner != owner);
 }
 
+pub fn hidden_key(slot: &str, owner: &str, id: &str) -> String {
+    format!("uiElements.hidden.{slot}.{owner}.{id}")
+}
+
+pub fn is_hidden(slot: &str, owner: &str, id: &str) -> bool {
+    crate::api::settings_model::get_or(&hidden_key(slot, owner, id), false)
+}
+
+pub fn set_hidden(slot: &str, owner: &str, id: &str, hidden: bool) {
+    crate::api::settings_model::set(&hidden_key(slot, owner, id), hidden);
+}
+
+pub fn all_entries() -> Vec<ExtensionEntry> {
+    REGISTRY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn total_count() -> usize {
+    REGISTRY.read().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 pub fn list(slot: Option<&str>, target: Option<&str>) -> Value {
     let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
     let items: Vec<Value> = reg
@@ -81,6 +104,7 @@ pub fn list(slot: Option<&str>, target: Option<&str>) -> Value {
                 "id": e.id,
                 "owner": e.owner,
                 "meta": e.meta,
+                "hidden": is_hidden(&e.slot, &e.owner, &e.id),
             })
         })
         .collect();
@@ -131,7 +155,17 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v["id"] == "silent-btn"));
+            .any(|v| v["id"] == "silent-btn" && v["hidden"] == false));
+
+        set_hidden("chat_button", "ExtTestPlugin", "silent-btn", true);
+        assert!(is_hidden("chat_button", "ExtTestPlugin", "silent-btn"));
+        let buttons_hidden = list(Some("chat_button"), None);
+        assert!(buttons_hidden
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == "silent-btn" && v["hidden"] == true));
+        set_hidden("chat_button", "ExtTestPlugin", "silent-btn", false);
 
         clear_owner("ExtTestPlugin");
         assert!(list(None, None)

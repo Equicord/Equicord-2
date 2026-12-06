@@ -544,6 +544,14 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                     payload["target"].as_str().filter(|s| !s.is_empty()),
                 ),
                 "counts" => crate::api::extensions::counts(),
+                "setHidden" => {
+                    let slot = payload["slot"].as_str().unwrap_or_default();
+                    let target_owner = payload["owner"].as_str().unwrap_or(&owner);
+                    let id = payload["id"].as_str().unwrap_or_default();
+                    let hidden = payload["hidden"].as_bool().unwrap_or(false);
+                    crate::api::extensions::set_hidden(slot, target_owner, id, hidden);
+                    json!({ "ok": true })
+                }
                 _ => Value::Null,
             }
             .to_string()

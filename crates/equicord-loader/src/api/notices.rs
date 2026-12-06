@@ -32,6 +32,13 @@ pub fn show(owner: &str, def: &Value) -> Result<String, String> {
     if q.len() >= 32 {
         q.pop_front();
     }
+    let toast_kind = match kind.to_ascii_uppercase().as_str() {
+        "WARNING" | "WARN" => 2,
+        "DANGER" | "CRITICAL" | "ERROR" => 3,
+        "SUCCESS" => 1,
+        _ => 0,
+    };
+    let live_text = format!("[{owner}] {message}");
     q.push_back(Notice {
         id: id.clone(),
         owner: owner.to_owned(),
@@ -39,6 +46,8 @@ pub fn show(owner: &str, def: &Value) -> Result<String, String> {
         message,
         button_text,
     });
+    drop(q);
+    crate::api::notifications::show_with_kind(Box::leak(live_text.into_boxed_str()), toast_kind);
     Ok(id)
 }
 

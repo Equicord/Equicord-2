@@ -21,7 +21,7 @@ static TOAST: AtomicUsize = AtomicUsize::new(0);
 static DEFER: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static PENDING: AtomicBool = AtomicBool::new(false);
-static QUEUE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static QUEUE: Mutex<Vec<(&'static str, u8)>> = Mutex::new(Vec::new());
 
 // Box<dyn FnOnce(&mut App)> of a zero-sized closure.
 #[repr(C)]
@@ -76,13 +76,13 @@ extern "C-unwind" fn detour(app: *mut c_void, effect: *mut c_void) {
 }
 
 extern "C-unwind" fn show_queued(_closure: *mut u8, app: *mut c_void) {
-    let texts = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|err| err.into_inner()));
+    let items = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|err| err.into_inner()));
     // SAFETY: the helper takes a target (tag 0 is every window), the app, a
     // SharedString it moves and the toast kind.
     let toast: extern "C-unwind" fn(*const [usize; 3], *mut c_void, *const SharedString, u8) =
         unsafe { transmute(TOAST.load(Ordering::Relaxed)) };
-    for text in texts {
-        toast(&[0; 3], app, &SharedString::new(text), 0);
+    for (text, kind) in items {
+        toast(&[0; 3], app, &SharedString::new(text), kind);
     }
 }
 
@@ -133,12 +133,31 @@ fn persist_entry(title: &str, body: &str, icon: Option<&str>, image: Option<&str
     let _ = datastore::set(None, LOG_KEY.to_owned(), Value::Array(entries));
 }
 
-pub fn show(text: &'static str) {
-    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
-        return log(&format!("notification: {text}"));
+pub fn parse_kind(value: &Value) -> u8 {
+    if let Some(n) = value.as_u64() {
+        return (n as u8).min(3);
     }
-    QUEUE.lock().unwrap_or_else(|err| err.into_inner()).push(text);
+    match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("success" | "positive") => 1,
+        Some("warning" | "warn") => 2,
+        Some("critical" | "danger" | "error") => 3,
+        _ => 0,
+    }
+}
+
+pub fn show_with_kind(text: &'static str, kind: u8) {
+    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+        return log(&format!("notification[{kind}]: {text}"));
+    }
+    QUEUE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push((text, kind.min(3)));
     PENDING.store(true, Ordering::Release);
+}
+
+pub fn show(text: &'static str) {
+    show_with_kind(text, 0);
 }
 
 pub fn show_rich(data: &Value) {
@@ -391,7 +410,8 @@ pub fn install(image: &Image) -> String {
         Ok(_) => {
             natives::register("showToast", |args| {
                 let text = args[0].as_str().ok_or("expected a string")?;
-                show(Box::leak(text.to_owned().into_boxed_str()));
+                let kind = parse_kind(&args[1]);
+                show_with_kind(Box::leak(text.to_owned().into_boxed_str()), kind);
                 Ok(Value::Null)
             });
             format!("notifications: hooked at {push_effect:#x}")
@@ -404,6 +424,19 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::Pins;
+
+    #[test]
+    fn parses_toast_kinds() {
+        use serde_json::json;
+        assert_eq!(super::parse_kind(&json!(null)), 0);
+        assert_eq!(super::parse_kind(&json!(1)), 1);
+        assert_eq!(super::parse_kind(&json!(2)), 2);
+        assert_eq!(super::parse_kind(&json!(99)), 3);
+        assert_eq!(super::parse_kind(&json!("success")), 1);
+        assert_eq!(super::parse_kind(&json!("warning")), 2);
+        assert_eq!(super::parse_kind(&json!("critical")), 3);
+        assert_eq!(super::parse_kind(&json!("danger")), 3);
+    }
 
     #[test]
     fn locates_the_toast_path() {

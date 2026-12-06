@@ -177,6 +177,25 @@ fn on_attach() {
     });
 }
 
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_owned())
+}
+
+fn attach() {
+    if let Err(panic) = std::panic::catch_unwind(on_attach) {
+        let why = panic_text(panic.as_ref());
+        std::thread::spawn(move || {
+            log(&format!(
+                "attach stopped by a panic, what was hooked before it stays hooked: {why}"
+            ));
+        });
+    }
+}
+
 #[cfg(windows)]
 #[no_mangle]
 pub extern "system" fn DllMain(_module: *mut std::ffi::c_void, reason: u32, _reserved: *mut std::ffi::c_void) -> i32 {
@@ -184,7 +203,7 @@ pub extern "system" fn DllMain(_module: *mut std::ffi::c_void, reason: u32, _res
     if reason == DLL_PROCESS_ATTACH {
         if first_loader_in_this_process() {
             patches::relaunch::wait_for_previous();
-            on_attach();
+            attach();
         } else {
             std::thread::spawn(|| log("already loaded into this process, the second copy stays idle"));
         }
@@ -231,7 +250,7 @@ static CTOR: extern "C" fn() = {
         }) {
             return;
         }
-        on_attach();
+        attach();
     }
     ctor
 };
@@ -254,7 +273,7 @@ static CTOR: extern "C" fn() = {
         }
         std::env::remove_var("DYLD_INSERT_LIBRARIES");
         log("macOS: attaching to the re-exec'd Phoenix image");
-        on_attach();
+        attach();
     }
     ctor
 };
@@ -292,5 +311,18 @@ pub(crate) fn log(message: &str) {
             .as_millis();
         let line = format!("[loader] {message} (pid {}, unix_ms {timestamp})\n", std::process::id());
         let _ = file.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    #[test]
+    fn a_panic_is_named_by_its_message() {
+        let literal = std::panic::catch_unwind(|| panic!("no code section")).unwrap_err();
+        assert_eq!(super::panic_text(literal.as_ref()), "no code section");
+        let formatted = std::panic::catch_unwind(|| panic!("index {} of {}", 7, 3)).unwrap_err();
+        assert_eq!(super::panic_text(formatted.as_ref()), "index 7 of 3");
+        let other = std::panic::catch_unwind(|| std::panic::panic_any(5u8)).unwrap_err();
+        assert_eq!(super::panic_text(other.as_ref()), "no message");
     }
 }

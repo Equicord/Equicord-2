@@ -1,0 +1,102 @@
+// Global top-of-app notice banner queue matching Equicord's @api/Notices.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
+
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug)]
+pub struct Notice {
+    pub id: String,
+    pub owner: String,
+    pub kind: String, // "GENERIC" | "WARNING" | "DANGER" | "INFO"
+    pub message: String,
+    pub button_text: String,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static QUEUE: RwLock<VecDeque<Notice>> = RwLock::new(VecDeque::new());
+
+pub fn show(owner: &str, def: &Value) -> Result<String, String> {
+    let message = def["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("notice.message is required")?
+        .to_owned();
+    let kind = def["type"].as_str().unwrap_or("GENERIC").to_owned();
+    let button_text = def["buttonText"].as_str().unwrap_or("OK").to_owned();
+    let id = format!("notice-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 32 {
+        q.pop_front();
+    }
+    q.push_back(Notice {
+        id: id.clone(),
+        owner: owner.to_owned(),
+        kind,
+        message,
+        button_text,
+    });
+    Ok(id)
+}
+
+pub fn pop() -> Option<Value> {
+    let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
+    q.pop_front().map(to_json)
+}
+
+pub fn dismiss(id: &str) -> bool {
+    let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
+    let before = q.len();
+    q.retain(|n| n.id != id);
+    q.len() != before
+}
+
+pub fn current() -> Option<Value> {
+    let q = QUEUE.read().unwrap_or_else(|e| e.into_inner());
+    q.front().cloned().map(to_json)
+}
+
+pub fn list() -> Value {
+    let q = QUEUE.read().unwrap_or_else(|e| e.into_inner());
+    Value::Array(q.iter().cloned().map(to_json).collect())
+}
+
+pub fn clear_owner(owner: &str) {
+    let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
+    q.retain(|n| n.owner != owner);
+}
+
+fn to_json(n: Notice) -> Value {
+    json!({
+        "id": n.id,
+        "owner": n.owner,
+        "type": n.kind,
+        "message": n.message,
+        "buttonText": n.button_text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_queue_fifo_dismiss_and_cleanup() {
+        let id1 = show("NoticeTest", &json!({ "message": "First", "buttonText": "Got it" })).unwrap();
+        let id2 = show("NoticeTest", &json!({ "type": "WARNING", "message": "Second" })).unwrap();
+        assert_eq!(current().unwrap()["id"], id1);
+        assert!(dismiss(&id1));
+        assert_eq!(current().unwrap()["id"], id2);
+        assert_eq!(pop().unwrap()["message"], "Second");
+        let _ = show("NoticeTest", &json!({ "message": "Third" })).unwrap();
+        clear_owner("NoticeTest");
+        assert!(list()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["owner"] != "NoticeTest"));
+    }
+}

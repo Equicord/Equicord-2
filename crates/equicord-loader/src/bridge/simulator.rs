@@ -251,6 +251,15 @@ impl PhoenixMirror {
         out
     }
 
+    /// Drains any outbound frames queued by plugins calling `equicord.gateway.send(op, d)`.
+    #[allow(dead_code)]
+    fn drain_sent_gateway(&self) -> Vec<Value> {
+        gateway::drain_queued_sends()
+            .into_iter()
+            .map(|raw| serde_json::from_str(&raw).expect("valid queued gateway JSON"))
+            .collect()
+    }
+
     /// Mirrors Phoenix's own client store updates from the post-hook Gateway frame.
     fn apply_client_state(&mut self, event: &str, d: &Value) {
         match event {

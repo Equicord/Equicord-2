@@ -17,6 +17,7 @@ gateway.frame_handler = 0x93c1240
 gateway_outbound.alloc = 0x3a23018
 gateway_outbound.drop_string = 0x93b3640
 gateway_outbound.encode = 0x93c76a0
+gateway_outbound.events_push = 0x93bf880
 gateway_outbound.push_fg = 0x93c8600
 gpui.builders.allocate = 0x7426b0
 gpui.builders.button_new = 0x5e62528

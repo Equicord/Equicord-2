@@ -489,6 +489,138 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 .to_string()
         })?,
     )?;
+    host.set(
+        "sendGateway",
+        Function::new(ctx.clone(), |op: u8, d_json: String| {
+            let d: Value = serde_json::from_str(&d_json).unwrap_or(Value::Null);
+            match crate::api::gateway::enqueue_send(op, &d) {
+                Ok(()) => json!({ "ok": true }),
+                Err(error) => json!({ "error": error }),
+            }
+            .to_string()
+        })?,
+    )?;
+    host.set(
+        "updateMessage",
+        Function::new(ctx.clone(), |channel_id: String, message_id: String, patch_json: String| {
+            let patch: Value = serde_json::from_str(&patch_json).unwrap_or_default();
+            let updated = crate::api::state::patch_message(&channel_id, &message_id, &patch);
+            let mut event_payload = patch;
+            if let Some(obj) = event_payload.as_object_mut() {
+                obj.insert("id".to_owned(), Value::from(message_id));
+                obj.insert("channel_id".to_owned(), Value::from(channel_id));
+            }
+            super::send(Task::After {
+                event: "MESSAGE_UPDATE".to_owned(),
+                data: event_payload.to_string(),
+            });
+            updated
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "extensionOp",
+        Function::new(ctx.clone(), move |op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            match op.as_str() {
+                "register" => {
+                    let slot = payload["slot"].as_str().unwrap_or_default();
+                    let target = payload["target"].as_str().unwrap_or_default();
+                    let id = payload["id"].as_str().unwrap_or_default();
+                    let meta = payload["meta"].clone();
+                    match crate::api::extensions::register(&owner, slot, target, id, meta) {
+                        Ok(()) => json!({ "ok": true }),
+                        Err(error) => json!({ "error": error }),
+                    }
+                }
+                "unregister" => {
+                    let slot = payload["slot"].as_str().unwrap_or_default();
+                    let target = payload["target"].as_str().unwrap_or_default();
+                    let id = payload["id"].as_str().unwrap_or_default();
+                    json!({ "ok": crate::api::extensions::unregister(&owner, slot, target, id) })
+                }
+                "list" => crate::api::extensions::list(
+                    payload["slot"].as_str().filter(|s| !s.is_empty()),
+                    payload["target"].as_str().filter(|s| !s.is_empty()),
+                ),
+                "counts" => crate::api::extensions::counts(),
+                _ => Value::Null,
+            }
+            .to_string()
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "noticeOp",
+        Function::new(ctx.clone(), move |op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            match op.as_str() {
+                "show" => match crate::api::notices::show(&owner, &payload) {
+                    Ok(id) => json!({ "id": id }),
+                    Err(error) => json!({ "error": error }),
+                },
+                "pop" => crate::api::notices::pop().unwrap_or(Value::Null),
+                "dismiss" => json!({
+                    "ok": payload["id"].as_str().is_some_and(crate::api::notices::dismiss)
+                }),
+                "current" => crate::api::notices::current().unwrap_or(Value::Null),
+                "list" => crate::api::notices::list(),
+                _ => Value::Null,
+            }
+            .to_string()
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "styleOp",
+        Function::new(ctx.clone(), move |op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            match op.as_str() {
+                "getQuickCss" => json!({ "value": crate::api::styles::get_quick_css() }),
+                "setQuickCss" => match crate::api::styles::set_quick_css(payload["css"].as_str().unwrap_or_default()) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(error) => json!({ "error": error }),
+                },
+                "listThemes" => json!({ "value": crate::api::styles::list_themes() }),
+                "readTheme" => match crate::api::styles::read_theme(payload["name"].as_str().unwrap_or_default()) {
+                    Ok(css) => json!({ "value": css }),
+                    Err(error) => json!({ "error": error }),
+                },
+                "writeTheme" => match crate::api::styles::write_theme(
+                    payload["name"].as_str().unwrap_or_default(),
+                    payload["css"].as_str().unwrap_or_default(),
+                ) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(error) => json!({ "error": error }),
+                },
+                "deleteTheme" => match crate::api::styles::delete_theme(payload["name"].as_str().unwrap_or_default()) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(error) => json!({ "error": error }),
+                },
+                "register" => match crate::api::styles::register_style(
+                    &owner,
+                    payload["id"].as_str().unwrap_or_default(),
+                    payload["css"].as_str().unwrap_or_default(),
+                ) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(error) => json!({ "error": error }),
+                },
+                "setEnabled" => json!({
+                    "ok": crate::api::styles::set_style_enabled(
+                        &owner,
+                        payload["id"].as_str().unwrap_or_default(),
+                        payload["enabled"].as_bool().unwrap_or(true),
+                    )
+                }),
+                "unregister" => json!({
+                    "ok": crate::api::styles::unregister_style(&owner, payload["id"].as_str().unwrap_or_default())
+                }),
+                "list" => json!({ "value": crate::api::styles::list_styles() }),
+                _ => Value::Null,
+            }
+            .to_string()
+        })?,
+    )?;
     host.set("natives", Function::new(ctx.clone(), || plugins::natives::names())?)?;
     host.set(
         "callNative",
@@ -681,6 +813,9 @@ impl Engine {
         self.shared.timers.borrow_mut().retain(|_, owner| owner != name);
         crate::api::commands::clear_owner(name);
         crate::api::badges::clear_owner(name);
+        crate::api::extensions::clear_owner(name);
+        crate::api::notices::clear_owner(name);
+        crate::api::styles::clear_owner(name);
     }
 
     fn stop(&mut self, index: usize) {

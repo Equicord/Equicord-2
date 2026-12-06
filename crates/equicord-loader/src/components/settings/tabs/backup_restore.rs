@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use super::plugins::intern;
-use crate::api::{datastore, notifications};
+use crate::api::{datastore, notifications, styles};
 use crate::api::settings_model::{self, Literal, TOGGLES};
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::log;
@@ -326,6 +326,11 @@ fn import_clipboard(_: &'static str) {
             if let Some(ds) = json.get("dataStore") {
                 let _ = datastore::import_entries(ds);
             }
+            if let Some(css) = json.get("quickCss").and_then(|v| v.as_str()) {
+                if !css.is_empty() {
+                    let _ = styles::set_quick_css(css);
+                }
+            }
             settings_model::import(&json, keys).map_err(|err| err.to_string())
         });
     finish_import(imported);
@@ -357,6 +362,11 @@ fn import_settings(label: &'static str) {
                 if let Some(ds) = json.get("dataStore") {
                     let _ = datastore::import_entries(ds);
                 }
+                if let Some(css) = json.get("quickCss").and_then(|v| v.as_str()) {
+                    if !css.is_empty() {
+                        let _ = styles::set_quick_css(css);
+                    }
+                }
             }
             settings_model::import(&json, keys).map_err(|err| err.to_string())
         });
@@ -380,6 +390,10 @@ fn export_settings(label: &'static str) {
             let ds = datastore::export_entries();
             if ds.as_array().is_some_and(|arr| !arr.is_empty()) {
                 exported["dataStore"] = ds;
+            }
+            let css = styles::get_quick_css();
+            if !css.is_empty() {
+                exported["quickCss"] = serde_json::Value::from(css);
             }
         }
         let text = serde_json::to_string_pretty(&exported).unwrap_or_default();

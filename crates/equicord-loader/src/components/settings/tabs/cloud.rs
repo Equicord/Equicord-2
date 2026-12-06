@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::plugins::intern;
-use crate::api::{datastore, gateway, notifications};
+use crate::api::{datastore, gateway, notifications, styles};
 use crate::api::rest::{self, Response};
 use crate::api::settings_model::{self, Literal, TOGGLES};
 use crate::components::gpui::{Ask, Choice, Div, Gpui, SharedString};
@@ -201,7 +201,7 @@ fn json(response: &Response) -> Value {
     serde_json::from_str(&response.text).unwrap_or_default()
 }
 
-fn decode_b64_json(encoded: &str) -> Option<Value> {
+fn decode_b64_text(encoded: &str) -> Option<String> {
     let digits = encoded.trim_end_matches('=');
     let mut bytes = Vec::with_capacity(digits.len() / 4 * 3 + 2);
     let mut word = 0u32;
@@ -217,7 +217,12 @@ fn decode_b64_json(encoded: &str) -> Option<Value> {
         3 => bytes.extend_from_slice(&((word >> 2) as u16).to_be_bytes()),
         _ => {}
     }
-    serde_json::from_slice(&bytes).ok()
+    String::from_utf8(bytes).ok()
+}
+
+fn decode_b64_json(encoded: &str) -> Option<Value> {
+    let text = decode_b64_text(encoded)?;
+    serde_json::from_str(&text).ok()
 }
 
 // The "settings" entry of a sync response, decoded.
@@ -239,6 +244,10 @@ fn apply_datastore_downloads(response: &Value) -> usize {
                 if let Ok(count) = datastore::import_entries(&val) {
                     applied += count;
                 }
+            }
+        } else if key == "quickCss" {
+            if let Some(css) = decode_b64_text(raw) {
+                let _ = styles::set_quick_css(&css);
             }
         } else if let Some(ds_key) = key.strip_prefix("dataStore/") {
             if let Some(val) = decode_b64_json(raw) {
@@ -480,6 +489,13 @@ fn push_v2(base: String, auth: String) {
                 "value": encode(ds_entries.to_string().as_bytes()),
             }));
         }
+        let quick_css = styles::get_quick_css();
+        if !quick_css.is_empty() {
+            uploads.push(json!({
+                "key": "quickCss",
+                "value": encode(quick_css.as_bytes()),
+            }));
+        }
         let body = json!({
             "client_manifest": response["server_manifest"],
             "uploads": uploads,
@@ -519,7 +535,10 @@ fn push_v1(base: String, auth: String) {
             return report("The cloud sent settings that could not be read.".to_owned());
         };
         merge(&mut blob["settings"], settings_model::export(keys())["settings"].take());
-        if !blob["quickCss"].is_string() {
+        let local_css = styles::get_quick_css();
+        if !local_css.is_empty() {
+            blob["quickCss"] = Value::from(local_css);
+        } else if !blob["quickCss"].is_string() {
             blob["quickCss"] = Value::from("");
         }
         let body = miniz_oxide::deflate::compress_to_vec(blob.to_string().as_bytes(), 6);
@@ -589,6 +608,11 @@ fn pull_v1(base: String, auth: String) {
             let res = settings_model::import(&settings, keys());
             if let Some(ds) = settings.get("dataStore") {
                 let _ = datastore::import_entries(ds);
+            }
+            if let Some(css) = settings.get("quickCss").and_then(Value::as_str) {
+                if !css.is_empty() {
+                    let _ = styles::set_quick_css(css);
+                }
             }
             APPLYING_PULL.store(false, Ordering::Release);
             report(match res {

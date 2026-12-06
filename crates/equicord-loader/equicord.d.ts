@@ -291,6 +291,35 @@ declare namespace Equicord {
         readonly name: string;
         d: any;
     }
+
+    interface UiExtensionEntry {
+        readonly slot: string;
+        readonly target: string;
+        readonly id: string;
+        readonly owner: string;
+        readonly meta: Record<string, any>;
+    }
+
+    interface UiSlotRegistry {
+        add(id: string, meta?: Record<string, any>, target?: string): () => void;
+        remove(id: string, target?: string): boolean;
+        list(target?: string): UiExtensionEntry[];
+    }
+
+    interface AppNotice {
+        readonly id: string;
+        readonly owner: string;
+        readonly type: string;
+        readonly message: string;
+        readonly buttonText: string;
+    }
+
+    interface PluginStylesheet {
+        readonly owner: string;
+        readonly id: string;
+        readonly css: string;
+        readonly enabled: boolean;
+    }
 }
 
 declare const equicord: {
@@ -342,6 +371,47 @@ declare const equicord: {
         push(): void;
         pull(): void;
     };
+    /** Unified generic UI extension points registry (context menus, message/chat/header/user-area slots). */
+    readonly ui: {
+        readonly contextMenus: {
+            add(navId: string, item: { id?: string; label: string; subtext?: string; icon?: string; danger?: boolean; disabled?: boolean; [k: string]: any; }): () => void;
+            remove(navId: string, id: string): boolean;
+            list(navId?: string): Equicord.UiExtensionEntry[];
+        };
+        readonly messageDecorations: Equicord.UiSlotRegistry;
+        readonly messageAccessories: Equicord.UiSlotRegistry;
+        readonly messagePopover: Equicord.UiSlotRegistry;
+        readonly chatButtons: Equicord.UiSlotRegistry;
+        readonly userArea: Equicord.UiSlotRegistry;
+        readonly headerBar: Equicord.UiSlotRegistry;
+        readonly memberList: Equicord.UiSlotRegistry;
+        readonly serverList: Equicord.UiSlotRegistry;
+        readonly nicknameIcons: Equicord.UiSlotRegistry;
+        readonly profileSections: Equicord.UiSlotRegistry;
+        list(slot?: string, target?: string): Equicord.UiExtensionEntry[];
+        counts(): Record<string, number>;
+    };
+    /** Global app notice banner queue (@api/Notices). */
+    readonly notices: {
+        show(notice: string | { type?: string; message: string; buttonText?: string; }): string;
+        pop(): Equicord.AppNotice | undefined;
+        dismiss(id: string): boolean;
+        current(): Equicord.AppNotice | undefined;
+        list(): Equicord.AppNotice[];
+    };
+    /** QuickCSS, local themes, and plugin stylesheet registry (@api/Styles + @api/Themes). */
+    readonly styles: {
+        getQuickCss(): string;
+        setQuickCss(css: string): void;
+        listThemes(): string[];
+        readTheme(name: string): string;
+        writeTheme(name: string, css: string): void;
+        deleteTheme(name: string): void;
+        register(id: string, css: string): () => void;
+        setEnabled(id: string, enabled: boolean): boolean;
+        unregister(id: string): boolean;
+        list(): Equicord.PluginStylesheet[];
+    };
     /** Shared live Discord client state hydrated once in Rust from Gateway events. */
     readonly stores: {
         me(): Record<string, any> | undefined;
@@ -379,6 +449,8 @@ declare const equicord: {
             opOrName: string | number,
             handler: (data: any, frame: Equicord.OutboundGatewayFrame) => void,
         ): () => void;
+        /** Queues an outgoing Discord Gateway frame `{"op": op, "d": d}` to send on the live session. */
+        send(op: number, d?: any): void;
     };
     /** Rejects when the status is not 2xx. The error has the response fields on it. */
     readonly RestAPI: {
@@ -402,6 +474,8 @@ declare const equicord: {
         ): () => void;
         /** Delivers an ephemeral local bot/system message in the channel (currently routed via toast). */
         sendBotMessage(channelId: string, message: string | { title?: string; content: string; }): void;
+        /** Patches a cached message in shared stores and notifies local MESSAGE_UPDATE listeners. */
+        updateMessage(channelId: string, messageId: string, patch: Record<string, any>): boolean;
     };
     /** Users Phoenix has cached, and the signed in user. Undefined for anyone else. */
     readonly users: {

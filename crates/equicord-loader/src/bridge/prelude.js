@@ -685,6 +685,10 @@
             onSend: (opOrName, handler) => listen("after")(outboundKey(opOrName), frame => {
                 handler(frame.d, frame);
             }),
+            send(op, d = null) {
+                const res = JSON.parse(host.sendGateway(Number(op) | 0, JSON.stringify(d === undefined ? null : d)));
+                if (res.error !== undefined) throw new Error(res.error);
+            },
         }),
         RestAPI: Object.freeze({
             get: request("GET"), post: request("POST"), put: request("PUT"), patch: request("PATCH"), del: request("DELETE"),
@@ -705,6 +709,9 @@
                 return message;
             }),
             sendBotMessage,
+            updateMessage(channelId, messageId, patch = {}) {
+                return Boolean(host.updateMessage(String(channelId), String(messageId), JSON.stringify(patch ?? {})));
+            },
         }),
         users: Object.freeze({
             get(id) {
@@ -836,6 +843,144 @@
             },
             pull() {
                 host.cloudOp("pull");
+            },
+        }),
+        ui: (() => {
+            const makeSlot = slot => Object.freeze({
+                add(id, meta = {}, target = "") {
+                    const res = JSON.parse(host.extensionOp("register", JSON.stringify({
+                        slot,
+                        target: String(target ?? ""),
+                        id: String(id),
+                        meta: meta ?? {},
+                    })));
+                    if (res.error !== undefined) throw new Error(res.error);
+                    return () => {
+                        host.extensionOp("unregister", JSON.stringify({ slot, target: String(target ?? ""), id: String(id) }));
+                    };
+                },
+                remove(id, target = "") {
+                    const res = JSON.parse(host.extensionOp("unregister", JSON.stringify({
+                        slot,
+                        target: String(target ?? ""),
+                        id: String(id),
+                    })));
+                    return Boolean(res.ok);
+                },
+                list(target = "") {
+                    return JSON.parse(host.extensionOp("list", JSON.stringify({ slot, target: String(target ?? "") })));
+                },
+            });
+            return Object.freeze({
+                contextMenus: Object.freeze({
+                    add(navId, item) {
+                        const id = String(item?.id ?? `${navId}-${Math.random().toString(36).slice(2, 8)}`);
+                        const res = JSON.parse(host.extensionOp("register", JSON.stringify({
+                            slot: "context_menu",
+                            target: String(navId),
+                            id,
+                            meta: item ?? {},
+                        })));
+                        if (res.error !== undefined) throw new Error(res.error);
+                        return () => {
+                            host.extensionOp("unregister", JSON.stringify({ slot: "context_menu", target: String(navId), id }));
+                        };
+                    },
+                    remove(navId, id) {
+                        const res = JSON.parse(host.extensionOp("unregister", JSON.stringify({
+                            slot: "context_menu",
+                            target: String(navId),
+                            id: String(id),
+                        })));
+                        return Boolean(res.ok);
+                    },
+                    list(navId = "") {
+                        return JSON.parse(host.extensionOp("list", JSON.stringify({
+                            slot: "context_menu",
+                            target: String(navId ?? ""),
+                        })));
+                    },
+                }),
+                messageDecorations: makeSlot("message_decoration"),
+                messageAccessories: makeSlot("message_accessory"),
+                messagePopover: makeSlot("message_popover"),
+                chatButtons: makeSlot("chat_button"),
+                userArea: makeSlot("user_area"),
+                headerBar: makeSlot("header_bar"),
+                memberList: makeSlot("member_list"),
+                serverList: makeSlot("server_list"),
+                nicknameIcons: makeSlot("nickname_icon"),
+                profileSections: makeSlot("profile_section"),
+                list(slot = "", target = "") {
+                    return JSON.parse(host.extensionOp("list", JSON.stringify({ slot: String(slot), target: String(target) })));
+                },
+                counts() {
+                    return JSON.parse(host.extensionOp("counts", "{}"));
+                },
+            });
+        })(),
+        notices: Object.freeze({
+            show(def) {
+                const payload = typeof def === "string" ? { message: def } : (def ?? {});
+                const res = JSON.parse(host.noticeOp("show", JSON.stringify(payload)));
+                if (res.error !== undefined) throw new Error(res.error);
+                return res.id;
+            },
+            pop() {
+                return JSON.parse(host.noticeOp("pop", "{}")) ?? undefined;
+            },
+            dismiss(id) {
+                const res = JSON.parse(host.noticeOp("dismiss", JSON.stringify({ id: String(id) })));
+                return Boolean(res.ok);
+            },
+            current() {
+                return JSON.parse(host.noticeOp("current", "{}")) ?? undefined;
+            },
+            list() {
+                return JSON.parse(host.noticeOp("list", "{}"));
+            },
+        }),
+        styles: Object.freeze({
+            getQuickCss() {
+                return JSON.parse(host.styleOp("getQuickCss", "{}")).value ?? "";
+            },
+            setQuickCss(css) {
+                const res = JSON.parse(host.styleOp("setQuickCss", JSON.stringify({ css: String(css ?? "") })));
+                if (res.error !== undefined) throw new Error(res.error);
+            },
+            listThemes() {
+                return JSON.parse(host.styleOp("listThemes", "{}")).value ?? [];
+            },
+            readTheme(name) {
+                const res = JSON.parse(host.styleOp("readTheme", JSON.stringify({ name: String(name) })));
+                if (res.error !== undefined) throw new Error(res.error);
+                return res.value;
+            },
+            writeTheme(name, css) {
+                const res = JSON.parse(host.styleOp("writeTheme", JSON.stringify({ name: String(name), css: String(css ?? "") })));
+                if (res.error !== undefined) throw new Error(res.error);
+            },
+            deleteTheme(name) {
+                const res = JSON.parse(host.styleOp("deleteTheme", JSON.stringify({ name: String(name) })));
+                if (res.error !== undefined) throw new Error(res.error);
+            },
+            register(id, css) {
+                const res = JSON.parse(host.styleOp("register", JSON.stringify({ id: String(id), css: String(css ?? "") })));
+                if (res.error !== undefined) throw new Error(res.error);
+                return () => {
+                    host.styleOp("unregister", JSON.stringify({ id: String(id) }));
+                };
+            },
+            setEnabled(id, enabled) {
+                const res = JSON.parse(host.styleOp("setEnabled", JSON.stringify({ id: String(id), enabled: Boolean(enabled) })));
+                return Boolean(res.ok);
+            },
+            unregister(id) {
+                const res = JSON.parse(host.styleOp("unregister", JSON.stringify({ id: String(id) })));
+                return Boolean(res.ok);
+            },
+            list() {
+                return JSON.parse(host.styleOp("list", "{}")).value ?? [];
             },
         }),
     });

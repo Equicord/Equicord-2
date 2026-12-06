@@ -1,12 +1,15 @@
 pub mod badges;
 pub mod commands;
 pub mod datastore;
+pub mod extensions;
 pub mod gateway;
+pub mod notices;
 pub mod notifications;
 pub mod recognition;
 pub mod rest;
 pub mod settings_model;
 pub mod state;
+pub mod styles;
 pub mod users;
 
 // GPUI's `SharedString` (`&'static str` variant: tag = 0x18).

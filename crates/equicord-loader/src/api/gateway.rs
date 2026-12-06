@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::value::RawValue;
 
@@ -47,6 +47,32 @@ struct Entry {
 
 static ENTRIES: RwLock<Vec<Entry>> = RwLock::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static OUTBOUND_PENDING: AtomicBool = AtomicBool::new(false);
+static OUTBOUND_QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const MAX_QUEUED_SENDS: usize = 64;
+
+pub fn has_queued_sends() -> bool {
+    OUTBOUND_PENDING.load(Ordering::Acquire)
+}
+
+pub fn enqueue_send(op: u8, d: &serde_json::Value) -> Result<(), String> {
+    let wire = serde_json::json!({ "op": op, "d": d }).to_string();
+    let mut q = OUTBOUND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= MAX_QUEUED_SENDS {
+        q.pop_front();
+    }
+    q.push_back(wire);
+    OUTBOUND_PENDING.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn drain_queued_sends() -> Vec<String> {
+    if !OUTBOUND_PENDING.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
+    let mut q = OUTBOUND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    q.drain(..).collect()
+}
 
 fn add(owner: Owner, event: &str, handler: Handler) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);

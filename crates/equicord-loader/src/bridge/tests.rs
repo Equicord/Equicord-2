@@ -3889,3 +3889,92 @@ fn outbound_gateway_intercept_rewrites_drops_and_observes_frames() {
     );
     let _ = id_wire;
 }
+
+#[test]
+fn gateway_send_ui_extensions_notices_styles_and_message_updater_work_end_to_end() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let _ = crate::api::gateway::drain_queued_sends();
+
+    // Seed one message in the shared Rust client store.
+    crate::api::state::ingest(
+        "MESSAGE_CREATE",
+        &json!({ "id": "m50", "channel_id": "c9", "content": "before patch" }).to_string(),
+    );
+
+    rig.load(
+        "TestBackendMilestone4",
+        r#"equicord.definePlugin({
+            start() {
+                equicord.gateway.send(4, { guild_id: "g1", channel_id: "vc9", self_mute: false, self_deaf: false });
+                equicord.ui.contextMenus.add("message", { id: "copy-id", label: "Copy ID" });
+                equicord.ui.chatButtons.add("silent-toggle", { label: "Silent" });
+                equicord.ui.userArea.add("fake-deafen", { label: "Fake Deafen" });
+                const noticeId = equicord.notices.show({ type: "INFO", message: "Backend ready", buttonText: "Nice" });
+                equicord.styles.setQuickCss("/* quick */ .a { color: #fff; }");
+                equicord.styles.writeTheme("neon", "/* neon */");
+                equicord.styles.register("main-css", ".btn { opacity: 1; }");
+                const updated = equicord.messages.updateMessage("c9", "m50", { content: "after patch" });
+
+                equicord.storage.set("out", {
+                    menus: equicord.ui.contextMenus.list("message").map(x => x.id),
+                    counts: equicord.ui.counts(),
+                    noticeId,
+                    currentNotice: equicord.notices.current()?.message,
+                    quickCss: equicord.styles.getQuickCss(),
+                    themes: equicord.styles.listThemes(),
+                    stylesCount: equicord.styles.list().filter(s => s.owner === "TestBackendMilestone4").length,
+                    updated,
+                    patchedContent: equicord.stores.message("c9", "m50")?.content,
+                });
+            },
+            gateway: {
+                MESSAGE_UPDATE(m) {
+                    if (m.id === "m50") equicord.storage.set("sawUpdate", m.content);
+                }
+            }
+        })"#,
+    );
+    rig.pump();
+
+    let out = rig.storage("TestBackendMilestone4")["out"].clone();
+    assert_eq!(out["menus"], json!(["copy-id"]));
+    assert_eq!(out["counts"]["context_menu"], json!(1));
+    assert_eq!(out["counts"]["chat_button"], json!(1));
+    assert_eq!(out["counts"]["user_area"], json!(1));
+    assert_eq!(out["currentNotice"], json!("Backend ready"));
+    assert_eq!(out["quickCss"], json!("/* quick */ .a { color: #fff; }"));
+    assert_eq!(out["themes"], json!(["neon.theme.css"]));
+    assert_eq!(out["stylesCount"], json!(1));
+    assert_eq!(out["updated"], json!(true));
+    assert_eq!(out["patchedContent"], json!("after patch"));
+    assert_eq!(rig.storage("TestBackendMilestone4")["sawUpdate"], json!("after patch"));
+
+    // Verify outbound gateway frame queued cleanly.
+    let queued = crate::api::gateway::drain_queued_sends();
+    assert_eq!(queued.len(), 1);
+    let wire: Value = serde_json::from_str(&queued[0]).unwrap();
+    assert_eq!(wire["op"], 4);
+    assert_eq!(wire["d"]["channel_id"], "vc9");
+
+    // Disabling the plugin auto-cleans its UI extensions, notices, and plugin stylesheets.
+    settings_model::set("plugins.TestBackendMilestone4.enabled", false);
+    rig.engine
+        .handle(Task::Setting("plugins.TestBackendMilestone4.enabled".to_owned()));
+    assert!(crate::api::extensions::list(None, None)
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["owner"] != "TestBackendMilestone4"));
+    assert!(crate::api::notices::list()
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|n| n["owner"] != "TestBackendMilestone4"));
+    assert!(crate::api::styles::list_styles()
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["owner"] != "TestBackendMilestone4"));
+    crate::api::state::reset();
+}

@@ -458,3 +458,24 @@ pub fn query(op: &str, arg1: &str, arg2: &str) -> Value {
         _ => Value::Null,
     }
 }
+
+/// Applies a partial JSON patch onto a cached message in-place (for `@api/MessageUpdater` parity).
+pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool {
+    let mut updated = false;
+    with_state_mut(|state| {
+        if let Some(list) = state.messages.get_mut(channel_id) {
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|m| m.get("id").and_then(Value::as_str) == Some(message_id))
+            {
+                if let (Some(dst), Some(src)) = (existing.as_object_mut(), patch.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                    updated = true;
+                }
+            }
+        }
+    });
+    updated
+}

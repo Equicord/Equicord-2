@@ -15,6 +15,16 @@ definePlugin({
         removeMenu = ui.contextMenus.add("user-context", {
             id: "vc-copy-user-mention",
             label: "Copy User Mention",
+            onClick: () => {
+                const id = stores.me()?.id;
+                if (!id) {
+                    native.showToast?.("CopyUserMention: use /copymention <userId>", 0);
+                    return;
+                }
+                const mention = `<@${id}>`;
+                native.copyToClipboard?.(mention);
+                native.showToast?.(`Copied mention ${mention}`, 1);
+            },
         });
     },
 

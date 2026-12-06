@@ -53,7 +53,27 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.contextMenus.add("message", { id: "vc-quote-message", label: "Quote" }),
+            ui.contextMenus.add("message", {
+                id: "vc-quote-message",
+                label: "Quote",
+                onClick: () => {
+                    let msg: any;
+                    for (const c of stores.channels()) {
+                        const recent = stores.messages(c.id, 1)[0];
+                        if (recent?.content) { msg = recent; break; }
+                    }
+                    if (!msg?.content) {
+                        native.showToast?.("Quoter: no cached text message yet", 2);
+                        return;
+                    }
+                    const author = msg.author?.global_name || msg.author?.username || "Unknown";
+                    const year = msg.timestamp ? String(msg.timestamp).slice(0, 4) : String(new Date().getFullYear());
+                    const wm = settings.store.showWatermark && settings.store.watermark ? `\n— ${settings.store.watermark}` : "";
+                    const formatted = `> "${msg.content}"\n— **${author}**, ${year}${wm}`;
+                    native.copyToClipboard?.(formatted);
+                    native.showToast?.("Quoter: copied formatted quote to clipboard", 1);
+                },
+            }),
             ui.messagePopover.add("quoter", { label: "Quote" }),
         );
     },

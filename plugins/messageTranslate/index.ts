@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
 const settings = definePluginSettings({
     targetLanguage: {
@@ -74,7 +74,15 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.contextMenus.add("channel-context", { id: "vc-toggle-auto-translate", label: "Toggle Auto Translate" }),
+            ui.contextMenus.add("channel-context", {
+                id: "vc-toggle-auto-translate",
+                label: "Toggle Auto Translate",
+                onClick: () => {
+                    const next = !settings.store.autoTranslate;
+                    settings.store.autoTranslate = next;
+                    native.showToast?.(`Auto Translate: ${next ? "ON" : "OFF"}`, next ? 1 : 0);
+                },
+            }),
             ui.messagePopover.add("message-translate", { label: "Translate Message" }),
         );
     },

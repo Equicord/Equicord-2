@@ -56,14 +56,38 @@ definePlugin({
     settings,
 
     start() {
+        const copyRaw = (kind: string) => () => {
+            let data: any;
+            if (kind === "user") {
+                data = stores.me();
+            } else if (kind === "guild") {
+                data = stores.guilds()[0];
+            } else if (kind === "channel") {
+                const chans = stores.channels();
+                data = chans[0];
+            } else {
+                const chans = stores.channels();
+                for (const c of chans) {
+                    const recent = stores.messages(c.id, 1)[0];
+                    if (recent) { data = recent; break; }
+                }
+            }
+            if (!data) {
+                native.showToast?.(`ViewRaw: no cached ${kind} data yet`, 2);
+                return;
+            }
+            const formatted = JSON.stringify(sanitize(data), null, 2);
+            native.copyToClipboard?.(formatted);
+            native.showToast?.(`ViewRaw: copied ${formatted.length}B ${kind} JSON`, 1);
+        };
         cleanups.push(
             ui.messagePopover.add("view-raw", { label: "View Raw", clickMethod: settings.store.clickMethod }),
-            ui.contextMenus.add("guild-context", { id: "vc-view-guild-raw", label: "View Raw" }),
-            ui.contextMenus.add("channel-context", { id: "vc-view-channel-raw", label: "View Raw" }),
-            ui.contextMenus.add("user-context", { id: "vc-view-user-raw", label: "View Raw" }),
+            ui.contextMenus.add("guild-context", { id: "vc-view-guild-raw", label: "View Raw", onClick: copyRaw("guild") }),
+            ui.contextMenus.add("channel-context", { id: "vc-view-channel-raw", label: "View Raw", onClick: copyRaw("channel") }),
+            ui.contextMenus.add("user-context", { id: "vc-view-user-raw", label: "View Raw", onClick: copyRaw("user") }),
         );
         if (settings.store.messageContextMenu) {
-            cleanups.push(ui.contextMenus.add("message", { id: "vc-view-message-raw", label: "View Raw" }));
+            cleanups.push(ui.contextMenus.add("message", { id: "vc-view-message-raw", label: "View Raw", onClick: copyRaw("message") }));
         }
     },
 

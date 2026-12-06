@@ -68,6 +68,12 @@ fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
     if !request["path"].as_str().unwrap_or_default().starts_with("https://") {
         return done(Err("url must start with https://".to_owned()));
     }
+    #[cfg(test)]
+    {
+        if let Some(mock) = MOCK_REST.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            return done(mock(request));
+        }
+    }
     #[cfg(windows)]
     native::external(request, body, done);
     #[cfg(target_os = "macos")]

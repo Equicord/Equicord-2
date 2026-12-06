@@ -50,7 +50,10 @@ for (const bucket of ["plugins", "equicordplugins"]) {
     for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const full = path.join(base, entry.name);
-        origDirs.set(entry.name.toLowerCase(), { bucket, dir: entry.name, path: full });
+        const info = { bucket, dir: entry.name, path: full };
+        origDirs.set(entry.name.toLowerCase(), info);
+        const stripped = entry.name.replace(/\.(desktop|discordDesktop|web|browser|dev)$/, "").toLowerCase();
+        if (!origDirs.has(stripped)) origDirs.set(stripped, info);
     }
 }
 

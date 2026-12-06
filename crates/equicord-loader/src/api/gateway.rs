@@ -75,6 +75,14 @@ pub fn remove(id: u64) {
     }
 }
 
+pub fn has_before(event: &str) -> bool {
+    ENTRIES.read().is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| matches!(entry.handler, Handler::Before(_)) && entry.event == event)
+    })
+}
+
 #[cfg(test)]
 pub fn registered(event: &str) -> usize {
     ENTRIES

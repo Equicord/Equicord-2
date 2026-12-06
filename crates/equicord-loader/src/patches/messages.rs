@@ -314,9 +314,23 @@ static REFUSED: FutureVtable = FutureVtable {
     poll: refuse,
 };
 
+const GET_METHOD: u8 = 1;
 const POST_METHOD: u8 = 2;
+const PUT_METHOD: u8 = 3;
+const DELETE_METHOD: u8 = 4;
 const PATCH: u8 = 8;
 const JSON_TYPE: &str = "application/json";
+
+fn method_name(code: u8) -> Option<&'static str> {
+    match code {
+        GET_METHOD => Some("GET"),
+        POST_METHOD => Some("POST"),
+        PUT_METHOD => Some("PUT"),
+        DELETE_METHOD => Some("DELETE"),
+        PATCH => Some("PATCH"),
+        _ => None,
+    }
+}
 
 extern "C" fn edit(
     _client: usize,
@@ -333,89 +347,132 @@ extern "C" fn edit(
         let (Some(layout), Some(&static_bytes)) = (LAYOUT.get(), STATIC_BYTES.get()) else {
             return false;
         };
-        let sending = *method == POST_METHOD;
+        let method_code = *method;
+        let sending = method_code == POST_METHOD;
+        let has_rest_hook = gateway::has_before("equicord:rest-before");
         let typed = |at: usize| *options.add(at / 8) != u64::MAX;
-        if body.is_null()
-            || !sending && *method != PATCH
-            || typed(layout.content_type)
-            || layout.parts_content_type.is_some_and(typed)
-        {
-            return false;
+        let custom_body = typed(layout.content_type) || layout.parts_content_type.is_some_and(typed);
+
+        if !has_rest_hook {
+            if body.is_null() || (!sending && method_code != PATCH) || custom_body {
+                return false;
+            }
+            if sending && FLAGGED.lock().map_or(true, |flagged| flagged.is_empty()) {
+                return false;
+            }
         }
-        if sending && FLAGGED.lock().map_or(true, |flagged| flagged.is_empty()) {
-            return false;
-        }
+
         let route = std::str::from_utf8(std::slice::from_raw_parts(route, len)).unwrap_or_default();
-        let Some((channel, message)) = route.strip_prefix("/channels/").and_then(|ids| match sending {
-            true => Some((ids.strip_suffix("/messages")?, None)),
-            false => ids
+        let message_route = route.strip_prefix("/channels/").and_then(|ids| match method_code {
+            POST_METHOD => Some((ids.strip_suffix("/messages")?, None)),
+            PATCH => ids
                 .split_once("/messages/")
                 .map(|(channel, message)| (channel, Some(message))),
-        }) else {
-            return false;
-        };
-        if [Some(channel), message]
-            .into_iter()
-            .flatten()
-            .any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        let mut built = [0u64; 13];
-        let defaults = rest::defaults(layout);
-        #[cfg(target_arch = "aarch64")]
-        arm64::call_sret(
-            BODY.load(Ordering::Relaxed),
-            built.as_mut_ptr().cast(),
-            [body as usize, defaults.as_ptr() as usize, 0, 0, 0, 0, 0, 0],
-        );
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let build: extern "C-unwind" fn(*mut u64, *const u64, *const u64) =
-                std::mem::transmute(BODY.load(Ordering::Relaxed));
-            build(built.as_mut_ptr(), body, defaults.as_ptr());
-        }
-        if built[0] != u64::MAX || built[1] != 1 {
+            _ => None,
+        });
+        let valid_message_route = message_route.filter(|&(channel, message)| {
+            ![Some(channel), message]
+                .into_iter()
+                .flatten()
+                .any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !has_rest_hook && valid_message_route.is_none() {
             return false;
         }
-        let mut json: Value = serde_json::from_str(&rest::take_bytes(built.as_mut_ptr().add(2))).unwrap_or_default();
-        let Some(message) = message else {
-            let nonce = json["nonce"].as_str().and_then(|nonce| nonce.parse::<u64>().ok());
+
+        let mut json: Option<Value> = None;
+        if !body.is_null() && !custom_body {
+            let mut built = [0u64; 13];
+            let defaults = rest::defaults(layout);
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BODY.load(Ordering::Relaxed),
+                built.as_mut_ptr().cast(),
+                [body as usize, defaults.as_ptr() as usize, 0, 0, 0, 0, 0, 0],
+            );
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let build: extern "C-unwind" fn(*mut u64, *const u64, *const u64) =
+                    std::mem::transmute(BODY.load(Ordering::Relaxed));
+                build(built.as_mut_ptr(), body, defaults.as_ptr());
+            }
+            if built[0] == u64::MAX && built[1] == 1 {
+                json = serde_json::from_str(&rest::take_bytes(built.as_mut_ptr().add(2))).ok();
+            }
+        }
+
+        let mut dirty = false;
+
+        // Apply any flags queued by onBeforeMessageSend for this POST /channels/<id>/messages.
+        if let (Some((_, None)), Some(ref mut payload)) = (valid_message_route, json.as_mut()) {
+            let nonce = payload["nonce"].as_str().and_then(|nonce| nonce.parse::<u64>().ok());
             let flags = FLAGGED.lock().ok().and_then(|mut flagged| {
                 let at = flagged.iter().position(|&(other, _)| Some(other) == nonce)?;
                 Some(flagged.remove(at).1)
             });
             if let Some(flags) = flags {
-                json["flags"] = (json["flags"].as_u64().unwrap_or(0) | flags).into();
-                let body: &'static [u8] = Vec::leak(json.to_string().into_bytes());
+                payload["flags"] = (payload["flags"].as_u64().unwrap_or(0) | flags).into();
+                dirty = true;
+            }
+        }
+
+        // Run generic onBeforeRestRequest interceptors.
+        if has_rest_hook {
+            if let Some(name) = method_name(method_code) {
+                let data = json!({
+                    "method": name,
+                    "url": route,
+                    "body": json.as_ref().unwrap_or(&Value::Null),
+                });
+                match gateway::local("equicord:rest-before", data.to_string()) {
+                    Some(Verdict::Drop) => {
+                        log(&format!("rest: a plugin cancelled {name} {route}"));
+                        out.write([&REFUSED as *const FutureVtable as usize; 2]);
+                        return true;
+                    }
+                    Some(Verdict::Replace(next)) => {
+                        let next: Value = serde_json::from_str(&next).unwrap_or_default();
+                        if !next["body"].is_null() && json.as_ref() != Some(&next["body"]) {
+                            json = Some(next["body"].clone());
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Run message edit interceptors for PATCH /channels/<id>/messages/<msg_id>.
+        if let (Some((channel, Some(message))), Some(ref mut payload)) = (valid_message_route, json.as_mut()) {
+            if let Some(content) = payload["content"].as_str().map(str::to_owned) {
+                let data = json!({ "channelId": channel, "messageId": message, "content": content });
+                match gateway::local("equicord:edit", data.to_string()) {
+                    Some(Verdict::Drop) => {
+                        log("messages: a plugin cancelled an edit");
+                        out.write([&REFUSED as *const FutureVtable as usize; 2]);
+                        return true;
+                    }
+                    Some(Verdict::Replace(next)) => {
+                        let next: Value = serde_json::from_str(&next).unwrap_or_default();
+                        if let Some(next) = next["content"].as_str().filter(|next| *next != content) {
+                            payload["content"] = next.into();
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if dirty && !custom_body {
+            if let Some(payload) = json {
+                // Phoenix's static Bytes vtable needs data that lives forever.
+                let body: &'static [u8] = Vec::leak(payload.to_string().into_bytes());
                 let options = std::slice::from_raw_parts_mut(options, layout.size / 8);
                 rest::put_body(options, layout, JSON_TYPE, body, static_bytes);
             }
-            return false;
-        };
-        let Some(content) = json["content"].as_str().map(str::to_owned) else {
-            return false;
-        };
-        let data = json!({ "channelId": channel, "messageId": message, "content": content });
-        match gateway::local("equicord:edit", data.to_string()) {
-            Some(Verdict::Drop) => {
-                log("messages: a plugin cancelled an edit");
-                out.write([&REFUSED as *const FutureVtable as usize; 2]);
-                true
-            }
-            Some(Verdict::Replace(next)) => {
-                let next: Value = serde_json::from_str(&next).unwrap_or_default();
-                if let Some(next) = next["content"].as_str().filter(|next| *next != content) {
-                    json["content"] = next.into();
-                    // Phoenix's static Bytes vtable needs data that lives forever.
-                    let body: &'static [u8] = Vec::leak(json.to_string().into_bytes());
-                    let options = std::slice::from_raw_parts_mut(options, layout.size / 8);
-                    rest::put_body(options, layout, JSON_TYPE, body, static_bytes);
-                }
-                false
-            }
-            _ => false,
         }
+        false
     }))
     .unwrap_or(false)
 }

@@ -550,6 +550,11 @@
         gateway: Object.freeze({ before: listen("before"), on: listen("after") }),
         RestAPI: Object.freeze({
             get: request("GET"), post: request("POST"), put: request("PUT"), patch: request("PATCH"), del: request("DELETE"),
+            onBeforeRequest: handler => listen("before")("equicord:rest-before", req => {
+                const res = handler(req);
+                if (res === false || res?.cancel) return false;
+                return req;
+            }),
         }),
         native: Object.freeze(native),
         messages: Object.freeze({
@@ -610,6 +615,7 @@
             }
             if (plugin.onBeforeMessageSend) equicord.messages.onBeforeSend(plugin.onBeforeMessageSend.bind(plugin));
             if (plugin.onBeforeMessageEdit) equicord.messages.onBeforeEdit(plugin.onBeforeMessageEdit.bind(plugin));
+            if (plugin.onBeforeRestRequest) equicord.RestAPI.onBeforeRequest(plugin.onBeforeRestRequest.bind(plugin));
             const result = plugin.start?.();
             if (result instanceof Promise) result.catch(error => log.error("start:", error));
         },

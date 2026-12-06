@@ -131,6 +131,14 @@ declare namespace Equicord {
         onBeforeMessageSend?(channelId: string, message: Equicord.OutgoingMessage): void | Equicord.Cancel;
         /** Runs before a message edit is saved. Change message.content to rewrite it, return { cancel: true } to stop it. */
         onBeforeMessageEdit?(channelId: string, messageId: string, message: Equicord.EditedMessage): void | Equicord.Cancel;
+        /** Runs before any Discord REST request is sent. Mutate request.body to rewrite JSON, return { cancel: true } to cancel. */
+        onBeforeRestRequest?(request: Equicord.OutgoingRestRequest): void | Equicord.Cancel;
+    }
+
+    interface OutgoingRestRequest {
+        readonly method: "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
+        readonly url: string;
+        body: any;
     }
 
     interface OutgoingMessage {
@@ -228,6 +236,8 @@ declare const equicord: {
         readonly put: Equicord.Request;
         readonly patch: Equicord.Request;
         readonly del: Equicord.Request;
+        /** Runs before any outgoing Discord REST request. Mutate request.body or return { cancel: true }. */
+        onBeforeRequest(handler: (request: Equicord.OutgoingRestRequest) => void | Equicord.Cancel): () => void;
     };
     readonly native: Equicord.Natives;
     readonly messages: {

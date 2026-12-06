@@ -3127,3 +3127,289 @@ fn invisible_chat_fake_nitro_message_link_embeds_valid_user_valid_reply_and_show
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["member"]["nick"], "Johnny [John] (@jdoe)");
     plugins::unregister("ShowMeYourName");
 }
+
+#[test]
+fn better_time_mention_client_side_block_hide_servers_whitelisted_emojis_and_url_cleaners() {
+    let mut rig = Rig::new();
+
+    // BetterTimeMention
+    rig.builtin("BetterTimeMention");
+    let dur = rig.send("meeting in @time 24m and @time UTC 02:45");
+    assert!(dur.contains("<t:") && dur.contains(":R>") && dur.contains(":t>"), "{dur}");
+    plugins::unregister("BetterTimeMention");
+
+    // ClientSideBlock
+    settings_model::put("plugins.ClientSideBlock.usersToBlock", json!("555"));
+    settings_model::set("plugins.ClientSideBlock.hideBlockedMessages", true);
+    settings_model::put("plugins.ClientSideBlock.blockedReplyDisplay", json!("hideReply"));
+    rig.builtin("ClientSideBlock");
+    assert!(matches!(
+        rig.before("MESSAGE_CREATE", r#"{"author":{"id":"555"},"content":"annoying"}"#),
+        Some(Verdict::Drop)
+    ));
+    assert!(matches!(
+        rig.before("TYPING_START", r#"{"user_id":"555"}"#),
+        Some(Verdict::Drop)
+    ));
+    let reply = json!({
+        "author": { "id": "200" },
+        "content": "replying",
+        "message_reference": { "message_id": "1" },
+        "referenced_message": { "author": { "id": "555" }, "content": "hidden" }
+    })
+    .to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &reply) else {
+        panic!("expected ClientSideBlock reply scrub");
+    };
+    assert!(serde_json::from_str::<Value>(&out).unwrap().get("referenced_message").is_none());
+    settings_model::put("plugins.ClientSideBlock.usersToBlock", json!(""));
+    settings_model::put("plugins.ClientSideBlock.blockedReplyDisplay", json!("displayText"));
+    plugins::unregister("ClientSideBlock");
+
+    // HideServers (UI add/unhide + READY/GUILD_CREATE filtering)
+    rig.builtin("HideServers");
+    rig.ui_action("HideServers", "guildsList", "draft", Some("g_hide"));
+    rig.ui_action("HideServers", "guildsList", "add", None);
+    assert_valid_ui_node(&rig.render_ui("HideServers", "guildsList").unwrap(), "HideServers.guildsList");
+    assert_valid_ui_node(&rig.render_ui("HideServers", "resetHidden").unwrap(), "HideServers.resetHidden");
+    let ready = json!({ "guilds": [{ "id": "g_keep", "name": "Keep" }, { "id": "g_hide", "name": "Hide" }] }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("READY", &ready) else {
+        panic!("expected HideServers READY filter");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["guilds"].as_array().unwrap().len(), 1);
+    assert!(matches!(
+        rig.before("GUILD_CREATE", r#"{"id":"g_hide","name":"Hide"}"#),
+        Some(Verdict::Drop)
+    ));
+    rig.ui_action("HideServers", "resetHidden", "reset", None);
+    plugins::unregister("HideServers");
+
+    // WhitelistedEmojis (UI add/reset + MESSAGE_CREATE filtering)
+    rig.builtin("WhitelistedEmojis");
+    rig.ui_action("WhitelistedEmojis", "whiteListedEmojis", "draft", Some("111"));
+    rig.ui_action("WhitelistedEmojis", "whiteListedEmojis", "add", None);
+    assert_valid_ui_node(&rig.render_ui("WhitelistedEmojis", "whiteListedEmojis").unwrap(), "WhitelistedEmojis.list");
+    assert_valid_ui_node(&rig.render_ui("WhitelistedEmojis", "exportEmojis").unwrap(), "WhitelistedEmojis.export");
+    assert_valid_ui_node(&rig.render_ui("WhitelistedEmojis", "importEmojis").unwrap(), "WhitelistedEmojis.import");
+    assert_valid_ui_node(&rig.render_ui("WhitelistedEmojis", "resetEmojis").unwrap(), "WhitelistedEmojis.reset");
+    let em = json!({ "content": "ok <:keep:111> <:drop:222> 🔥" }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &em) else {
+        panic!("expected WhitelistedEmojis filter");
+    };
+    let text = serde_json::from_str::<Value>(&out).unwrap()["content"].as_str().unwrap().to_owned();
+    assert!(text.contains("<:keep:111>") && !text.contains("<:drop:222>") && !text.contains('🔥'), "{text}");
+    rig.ui_action("WhitelistedEmojis", "resetEmojis", "reset", None);
+    plugins::unregister("WhitelistedEmojis");
+
+    // NoMaskedUrlPaste + NormalizeMessageLinks
+    rig.builtin("NoMaskedUrlPaste");
+    rig.builtin("NormalizeMessageLinks");
+    assert_eq!(
+        rig.send("[https://canary.discord.com/channels/1/2/3](https://canary.discord.com/channels/1/2/3)"),
+        "https://discord.com/channels/1/2/3"
+    );
+    plugins::unregister("NoMaskedUrlPaste");
+    plugins::unregister("NormalizeMessageLinks");
+}
+
+#[test]
+fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_pause_invites_and_export() {
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+
+    // StopAutoUnread: drops pure message_notifications=0 channel override PATCH
+    rig.builtin("StopAutoUnread");
+    let bump = json!({
+        "method": "PATCH",
+        "url": "/users/@me/guilds/123/settings",
+        "body": { "channel_overrides": { "456": { "message_notifications": 0 } } }
+    })
+    .to_string();
+    assert!(matches!(rig.before("equicord:rest-before", &bump), Some(Verdict::Drop)));
+    plugins::unregister("StopAutoUnread");
+
+    // StatusPresets: save via UI, apply via /status <name>
+    rig.builtin("StatusPresets");
+    rig.ui_action("StatusPresets", "StatusPresets", "draftName", Some("focus"));
+    rig.ui_action("StatusPresets", "StatusPresets", "draftText", Some("Deep work"));
+    rig.ui_action("StatusPresets", "StatusPresets", "draftStatus", Some("dnd"));
+    rig.ui_action("StatusPresets", "StatusPresets", "save", None);
+    assert_valid_ui_node(&rig.render_ui("StatusPresets", "StatusPresets").unwrap(), "StatusPresets.ui");
+    let st = json!({ "channelId": "1", "content": "/status focus", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &st), Some(Verdict::Drop)));
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "PATCH");
+        assert_eq!(calls[0]["path"], "/users/@me/settings");
+        assert_eq!(calls[0]["body"]["status"], "dnd");
+        assert_eq!(calls[0]["body"]["custom_status"]["text"], "Deep work");
+    }
+    plugins::unregister("StatusPresets");
+
+    // ReadAllNotificationsButton: /readall -> POST /read-states/ack-bulk
+    rest.lock().unwrap().clear();
+    rig.builtin("ReadAllNotificationsButton");
+    rig.after(
+        "READY",
+        r#"{"read_state":{"entries":[{"id":"c1","last_message_id":"10"}]},"guilds":[{"channels":[{"id":"c1","last_message_id":"15"}]}]}"#,
+    );
+    let ra = json!({ "channelId": "c1", "content": "/readall", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &ra), Some(Verdict::Drop)));
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "POST");
+        assert_eq!(calls[0]["path"], "/read-states/ack-bulk");
+        assert_eq!(calls[0]["body"]["read_states"][0]["channel_id"], "c1");
+        assert_eq!(calls[0]["body"]["read_states"][0]["message_id"], "15");
+    }
+    plugins::unregister("ReadAllNotificationsButton");
+
+    // UnsuppressEmbeds: /unsuppress clears SUPPRESS_EMBEDS (4)
+    rest.lock().unwrap().clear();
+    rig.builtin("UnsuppressEmbeds");
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"1","id":"999","flags":4}"#);
+    let un = json!({ "channelId": "1", "content": "/unsuppress", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &un), Some(Verdict::Drop)));
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "PATCH");
+        assert_eq!(calls[0]["path"], "/channels/1/messages/999");
+        assert_eq!(calls[0]["body"]["flags"], 0);
+    }
+    plugins::unregister("UnsuppressEmbeds");
+
+    // PauseInvitesForever: /pauseinvites -> PATCH /guilds/g1 with INVITES_DISABLED
+    rest.lock().unwrap().clear();
+    rig.builtin("PauseInvitesForever");
+    rig.after("READY", r#"{"guilds":[{"id":"g1","features":["COMMUNITY"],"channels":[{"id":"1"}]}]}"#);
+    let pi = json!({ "channelId": "1", "content": "/pauseinvites", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &pi), Some(Verdict::Drop)));
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "PATCH");
+        assert_eq!(calls[0]["path"], "/guilds/g1");
+        assert!(calls[0]["body"]["features"].as_array().unwrap().contains(&json!("INVITES_DISABLED")));
+    }
+    plugins::unregister("PauseInvitesForever");
+
+    // BetterForwards: converts message_reference.type == 1 forward to quoted resend
+    rig.builtin("BetterForwards");
+    rig.after("MESSAGE_CREATE", r#"{"id":"orig1","content":"nsfw hello","attachments":[]}"#);
+    let fwd = json!({
+        "method": "POST",
+        "url": "/channels/2/messages",
+        "body": { "content": "", "message_reference": { "type": 1, "message_id": "orig1" } }
+    })
+    .to_string();
+    let Some(Verdict::Replace(out)) = rig.before("equicord:rest-before", &fwd) else {
+        panic!("expected BetterForwards rewrite");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert!(parsed["body"].get("message_reference").is_none());
+    assert_eq!(parsed["body"]["content"], "> nsfw hello");
+    plugins::unregister("BetterForwards");
+}
+
+#[test]
+fn gateway_enrichment_batch3_latency_tidal_magnet_highlighter_universal_mention_image_link_and_better_invites() {
+    let mut rig = Rig::new();
+
+    // MessageLatency: id 5s after nonce triggers latency tag
+    // Discord snowflake = (ms - 1420070400000) << 22
+    let nonce = ((1_700_000_000_000u64 - 1_420_070_400_000u64) << 22).to_string();
+    let id = ((1_700_000_005_000u64 - 1_420_070_400_000u64) << 22).to_string();
+    rig.builtin("MessageLatency");
+    let slow = json!({ "id": id, "nonce": nonce, "author": { "id": "200" }, "content": "delayed" }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &slow) else {
+        panic!("expected MessageLatency tag");
+    };
+    assert!(serde_json::from_str::<Value>(&out).unwrap()["content"].as_str().unwrap().contains("5.0s latency"));
+    plugins::unregister("MessageLatency");
+
+    // RichMagnetLinks + ImageLink + UrlHighlighter
+    rig.builtin("RichMagnetLinks");
+    rig.builtin("ImageLink");
+    rig.builtin("UrlHighlighter");
+    rig.ui_action("UrlHighlighter", "patterns", "draftPattern", Some("*github.com*"));
+    rig.ui_action("UrlHighlighter", "patterns", "draftLabel", Some("GitHub"));
+    rig.ui_action("UrlHighlighter", "patterns", "add", None);
+    assert_valid_ui_node(&rig.render_ui("UrlHighlighter", "patterns").unwrap(), "UrlHighlighter.patterns");
+
+    let mag = json!({
+        "content": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu+ISO&tr=udp://t1",
+        "embeds": []
+    })
+    .to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &mag) else {
+        panic!("expected RichMagnetLinks embed");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["embeds"][0]["title"], "🧲 Ubuntu ISO");
+
+    let img_only = json!({ "content": "https://cdn.example.com/cat.png", "embeds": [{ "type": "image" }] }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &img_only) else {
+        panic!("expected ImageLink zero-width space");
+    };
+    assert!(serde_json::from_str::<Value>(&out).unwrap()["content"].as_str().unwrap().ends_with('\u{200b}'));
+
+    let gh = json!({ "content": "see https://github.com/Equicord/Equicord-2" }).to_string();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &gh) else {
+        panic!("expected UrlHighlighter badge");
+    };
+    assert!(serde_json::from_str::<Value>(&out).unwrap()["content"].as_str().unwrap().contains("`[GitHub]`"));
+    for p in ["RichMagnetLinks", "ImageLink", "UrlHighlighter"] {
+        plugins::unregister(p);
+    }
+
+    // UniversalMention (globalMention resolves user from another guild)
+    settings_model::set("plugins.UniversalMention.globalMention", true);
+    rig.builtin("UniversalMention");
+    rig.after(
+        "READY",
+        r#"{"guilds":[{"id":"g1","channels":[{"id":"1"}],"members":[]},{"id":"g2","channels":[],"members":[{"user":{"id":"888","username":"jake"}}]}]}"#,
+    );
+    assert_eq!(rig.send("hey @jake check this"), "hey <@888> check this");
+    settings_model::set("plugins.UniversalMention.globalMention", false);
+    plugins::unregister("UniversalMention");
+
+    // TidalEmbeds + BetterInvites (mocked HTTPS + REST)
+    crate::api::rest::set_test_mock(Some(|req: &Value| {
+        let path = req["path"].as_str().unwrap_or("");
+        let text = if path.starts_with("https://oembed.tidal.com/") {
+            json!({ "title": "Midnight City", "author_name": "M83", "thumbnail_url": "https://resources.tidal.com/img.jpg" }).to_string()
+        } else if path.starts_with("/invites/equicord") {
+            json!({ "code": "equicord", "guild": { "name": "Equicord" }, "inviter": { "username": "thororen" }, "approximate_member_count": 5000, "approximate_presence_count": 1200 }).to_string()
+        } else {
+            "{}".to_owned()
+        };
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    rig.builtin("TidalEmbeds");
+    rig.builtin("BetterInvites");
+    let m = json!({ "content": "https://tidal.com/browse/track/12345 and https://discord.gg/equicord", "embeds": [] }).to_string();
+    let _ = rig.before("MESSAGE_CREATE", &m);
+    rig.pump();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &m) else {
+        panic!("expected TidalEmbeds + BetterInvites embeds");
+    };
+    let embeds = serde_json::from_str::<Value>(&out).unwrap()["embeds"].as_array().unwrap().clone();
+    assert_eq!(embeds.len(), 2);
+    assert!(embeds.iter().any(|e| e["title"] == "Midnight City"));
+    assert!(embeds.iter().any(|e| e["title"] == "Invite: Equicord"));
+    plugins::unregister("TidalEmbeds");
+    plugins::unregister("BetterInvites");
+    crate::api::rest::clear_test_mock();
+}

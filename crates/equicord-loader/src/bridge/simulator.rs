@@ -716,6 +716,14 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
         ("Streaks", "account"),
         ("SongLink", "servicesComponent"),
         ("MessageLinkEmbeds", "clearMessageCache"),
+        ("HideServers", "guildsList"),
+        ("HideServers", "resetHidden"),
+        ("WhitelistedEmojis", "whiteListedEmojis"),
+        ("WhitelistedEmojis", "exportEmojis"),
+        ("WhitelistedEmojis", "importEmojis"),
+        ("WhitelistedEmojis", "resetEmojis"),
+        ("StatusPresets", "StatusPresets"),
+        ("UrlHighlighter", "patterns"),
     ] {
         let tree = render_ui(plugin, key).unwrap_or_else(|| panic!("{plugin}.{key} failed to render"));
         assert!(tree["type"].is_string(), "invalid UiNode from {plugin}.{key}: {tree}");

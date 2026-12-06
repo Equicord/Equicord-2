@@ -5553,3 +5553,130 @@ fn batch15_animalese_client_theme_font_loader_keyboard_sounds_and_media_plugins(
 
     crate::api::state::reset();
 }
+
+#[test]
+fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let rest_log = rig.record_rest();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "private_channels": [
+            { "id": "dm1", "type": 1, "recipients": [{ "id": "200", "username": "alice" }] }
+        ],
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [
+                { "id": "c1", "guild_id": "g1", "name": "general", "type": 0 }
+            ]
+        }]
+    }).to_string());
+
+    for p in [
+        "BetterBackreading",
+        "BetterImageEditor",
+        "CollapsibleUI",
+        "CustomSounds",
+        "Dragify",
+        "GifMaker",
+        "MessageLoggerEnhanced",
+        "MiddleClickTweaks",
+        "MoreStickers",
+        "MusicControls",
+        "OrbolayBridge",
+        "QuickThemeSwitcher",
+        "RemixRevived",
+        "ShikiCodeblocks",
+        "SidebarChat",
+        "Snowfall",
+        "SongSpotlight",
+        "VCPanelSettings",
+        "VoiceMessages",
+        "VoiceMessageTranscriber",
+        "XSOverlay",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    for (plugin, key) in [
+        ("BetterBackreading", "clearSavedHistory"),
+        ("BetterImageEditor", "forgetFraming"),
+        ("BetterImageEditor", "transfer"),
+        ("BetterImageEditor", "clearLibrary"),
+        ("CustomSounds", "overrides"),
+        ("MessageLoggerEnhanced", "imageCacheDir"),
+        ("MessageLoggerEnhanced", "logsDir"),
+        ("MessageLoggerEnhanced", "importLogs"),
+        ("MessageLoggerEnhanced", "exportLogs"),
+        ("MessageLoggerEnhanced", "openLogs"),
+        ("MessageLoggerEnhanced", "openImageCacheFolder"),
+        ("MessageLoggerEnhanced", "clearLogs"),
+        ("MoreStickers", "packs"),
+        ("MusicControls", "purgeLyricsCache"),
+        ("MusicControls", "spotifySectionTitle"),
+        ("MusicControls", "tdalSectionTitle"),
+        ("MusicControls", "installTidalWithWS"),
+        ("OrbolayBridge", "openConfig"),
+        ("SongSpotlight", "manager"),
+        ("VCPanelSettings", "title1"),
+        ("VCPanelSettings", "title2"),
+        ("VCPanelSettings", "title3"),
+        ("VoiceMessageTranscriber", "deleteModalFiles"),
+    ] {
+        assert_valid_ui_node(&rig.render_ui(plugin, key).unwrap(), &format!("{plugin}.{key}"));
+    }
+
+    // Verify UI extension slots across Batch 16
+    for (slot, owner) in [
+        ("chat_button", "BetterBackreading"),
+        ("header_bar", "CollapsibleUI"),
+        ("header_bar", "SidebarChat"),
+        ("user_area", "MusicControls"),
+        ("user_area", "VCPanelSettings"),
+        ("profile_section", "SongSpotlight"),
+        ("context_menu", "GifMaker"),
+        ("context_menu", "RemixRevived"),
+        ("context_menu", "VoiceMessages"),
+    ] {
+        assert!(
+            crate::api::extensions::list(Some(slot), None)
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["owner"] == owner),
+            "{owner} should register {slot}"
+        );
+    }
+
+    // MessageLoggerEnhanced logs edited + deleted messages; XSOverlay forwards notifications
+    crate::api::notifications::clear_log();
+    rig.after("MESSAGE_CREATE", r#"{"id":"m1","channel_id":"dm1","author":{"id":"200","username":"alice","bot":false},"content":"before"}"#);
+    rig.after("MESSAGE_UPDATE", r#"{"id":"m1","channel_id":"dm1","content":"after"}"#);
+    rig.after("MESSAGE_DELETE", r#"{"id":"m1","channel_id":"dm1"}"#);
+    rig.after("CALL_UPDATE", r#"{"channel_id":"dm1","ringing":["100"]}"#);
+
+    let mle_logs = rig.storage("MessageLoggerEnhanced")["loggedMessages"].as_array().unwrap().clone();
+    assert_eq!(mle_logs.len(), 2, "expected edit + delete entries: {mle_logs:?}");
+    assert_eq!(mle_logs[0]["kind"], "edited");
+    assert_eq!(mle_logs[1]["kind"], "deleted");
+
+    let notifs = crate::api::notifications::log_entries();
+    let arr = notifs.as_array().unwrap();
+    assert!(arr.iter().any(|n| n["title"].as_str().unwrap_or("").contains("alice") && n["body"].as_str().unwrap_or("").contains("before")), "{notifs}");
+    assert!(arr.iter().any(|n| n["title"].as_str().unwrap_or("").contains("XSOverlay: Incoming call")), "{notifs}");
+
+    // Dragify /draginvite + /mlelogs + /themeswitch
+    for cmd in ["/draginvite c1", "/mlelogs", "/themeswitch"] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    rig.pump();
+    let calls = rest_log.lock().unwrap();
+    assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/channels/c1/invites"), "{calls:?}");
+
+    crate::api::notifications::clear_log();
+    crate::api::state::reset();
+}

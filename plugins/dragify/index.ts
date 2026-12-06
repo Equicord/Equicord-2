@@ -1,0 +1,100 @@
+const { OptionType, definePlugin, definePluginSettings, RestAPI, messages } = equicord;
+
+const settings = definePluginSettings({
+    userOutput: {
+        type: OptionType.SELECT,
+        description: "User drop output.",
+        options: [
+            { label: "Mention user", value: "mention", default: true },
+            { label: "User ID", value: "id" },
+        ],
+    },
+    channelOutput: {
+        type: OptionType.SELECT,
+        description: "Channel drop output.",
+        options: [
+            { label: "#channel mention", value: "mention", default: true },
+            { label: "Channel link", value: "link" },
+        ],
+    },
+    inviteExpireAfter: {
+        type: OptionType.SELECT,
+        description: "Invite expiration.",
+        options: [
+            { label: "30 minutes", value: 1800 },
+            { label: "1 hour", value: 3600 },
+            { label: "6 hours", value: 21600 },
+            { label: "12 hours", value: 43200 },
+            { label: "1 day", value: 86400 },
+            { label: "7 days", value: 604800 },
+            { label: "Never", value: 0, default: true },
+        ],
+    },
+    inviteMaxUses: {
+        type: OptionType.SELECT,
+        description: "Invite max uses.",
+        options: [
+            { label: "No limit", value: 0, default: true },
+            { label: "1 use", value: 1 },
+            { label: "5 uses", value: 5 },
+            { label: "10 uses", value: 10 },
+            { label: "25 uses", value: 25 },
+            { label: "50 uses", value: 50 },
+            { label: "100 uses", value: 100 },
+        ],
+    },
+    inviteTemporaryMembership: {
+        type: OptionType.BOOLEAN,
+        default: false,
+        description: "Grant temporary membership.",
+    },
+    reuseExistingInvites: {
+        type: OptionType.BOOLEAN,
+        default: false,
+        description: "Reuse existing invite instead of creating a new one.",
+    },
+    allowChatBodyDrop: {
+        type: OptionType.BOOLEAN,
+        default: false,
+        restartNeeded: true,
+        description: "Allow dropping into the main chat body to insert text.",
+    },
+});
+
+definePlugin({
+    name: "Dragify",
+    description: "Drop users, channels, or servers into chat to insert mentions or invites.",
+    tags: ["Chat", "Servers", "Utility", "Voice"],
+    authors: [{ name: "justjxke", id: "852558183087472640" }],
+    settings,
+
+    commands: [
+        {
+            name: "draginvite",
+            description: "Create a channel invite using Dragify settings (usage: /draginvite [channelId])",
+            execute(ctx) {
+                const targetChannel = ctx.args[0] || ctx.channelId;
+                void RestAPI.post({
+                    url: `/channels/${targetChannel}/invites`,
+                    body: {
+                        max_age: Number(settings.store.inviteExpireAfter) || 0,
+                        max_uses: Number(settings.store.inviteMaxUses) || 0,
+                        temporary: Boolean(settings.store.inviteTemporaryMembership),
+                        unique: !settings.store.reuseExistingInvites,
+                    },
+                })
+                    .then(res => {
+                        const code = res?.body?.code;
+                        messages.sendBotMessage(
+                            ctx.channelId,
+                            code ? `Created invite: https://discord.gg/${code}` : "Invite created."
+                        );
+                    })
+                    .catch(() => {
+                        messages.sendBotMessage(ctx.channelId, "Failed to create invite.");
+                    });
+                return { cancel: true };
+            },
+        },
+    ],
+});

@@ -1050,32 +1050,36 @@ mod tests {
         assert_eq!(sidebar.entry, 0x40);
         assert_eq!(sidebar.table_end, sidebar.table + 0x180);
         assert_eq!(sidebar.native_starts, Vec::<usize>::new());
-        assert!(!sidebar.table_starts.is_empty());
+        assert!(!sidebar.table_reads.is_empty());
         assert!(!sidebar.bounds.is_empty());
         assert!(!sidebar.icon_sites.is_empty());
         let reloc = sidebar.table + 0x10_0000;
         let icon_table = reloc + 0x1c0;
-        let writes = super::arm64_table_writes(&image, &sidebar, reloc, icon_table).unwrap();
-        for &site in &sidebar.table_starts {
-            let adrp_w = writes.iter().find(|w| w.0 == site).unwrap();
-            let add_w = writes.iter().find(|w| w.0 == site + 4).unwrap();
-            let Ins::Adrp { rd, page } = arm64::decode(u32::from_le_bytes(adrp_w.1.as_slice().try_into().unwrap()), site) else {
+        let plan = super::arm64_section_plan(&image, &sidebar, reloc, icon_table).unwrap();
+        for read in &sidebar.table_reads {
+            let site = read.start;
+            let adrp_w = plan.iter().find(|w| w.at == site).unwrap();
+            let add_w = plan.iter().find(|w| w.at == site + 4).unwrap();
+            let Ins::Adrp { rd, page } = arm64::decode(u32::from_le_bytes(adrp_w.value.as_slice().try_into().unwrap()), site) else {
                 panic!("expected adrp at {site:#x}");
             };
-            let Ins::Add { rn, imm, .. } = arm64::decode(u32::from_le_bytes(add_w.1.as_slice().try_into().unwrap()), site + 4) else {
+            let Ins::Add { rn, imm, .. } = arm64::decode(u32::from_le_bytes(add_w.value.as_slice().try_into().unwrap()), site + 4) else {
                 panic!("expected add at {:#x}", site + 4);
             };
             assert_eq!(rn, rd);
             assert_eq!(page.wrapping_add(imm as usize), reloc);
         }
-        let tests = super::arm64_last_section_writes(&image, &sidebar).unwrap();
+        let tests: Vec<_> = plan
+            .iter()
+            .filter(|w| matches!(w.site, super::Site::LastSectionTest))
+            .collect();
         assert!(!tests.is_empty());
-        for (at, next, orig) in tests {
-            let Ins::Add { rd: 31, imm: orig_imm, flags: true, .. } = arm64::decode(u32::from_le_bytes(orig.as_slice().try_into().unwrap()), at) else {
-                panic!("expected orig cmp at {at:#x}");
+        for w in tests {
+            let Ins::Add { rd: 31, imm: orig_imm, flags: true, .. } = arm64::decode(u32::from_le_bytes(w.original.as_slice().try_into().unwrap()), w.at) else {
+                panic!("expected orig cmp at {:#x}", w.at);
             };
-            let Ins::Add { rd: 31, imm: next_imm, flags: true, .. } = arm64::decode(u32::from_le_bytes(next.as_slice().try_into().unwrap()), at) else {
-                panic!("expected next cmp at {at:#x}");
+            let Ins::Add { rd: 31, imm: next_imm, flags: true, .. } = arm64::decode(u32::from_le_bytes(w.value.as_slice().try_into().unwrap()), w.at) else {
+                panic!("expected next cmp at {:#x}", w.at);
             };
             assert_eq!((-orig_imm, -next_imm), (5, 6));
         }

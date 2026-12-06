@@ -744,7 +744,7 @@ impl Arm64Reader<'_, '_> {
         }
         false
     }
-    fn start_body(&mut self, base: Option<i64>) {
+    fn start_body(&mut self, base: FramePointer) {
         self.phase = Phase::Body {
             entry: Frame {
                 depth: self.frame.depth,
@@ -772,14 +772,15 @@ impl Arm64Reader<'_, '_> {
         offset: i64,
         bytes: i64,
         at: usize,
-        base_before: Option<i64>,
+        base_before: FramePointer,
     ) -> Result<(), Refusal> {
         let below = match rn {
             31 if matches!(self.phase, Phase::Restored { .. }) => return Err(Refusal::StackReadAfterRestore(at)),
             31 => self.frame.depth,
             29 => match base_before {
-                Some(base) => base,
-                None => return Ok(()),
+                FramePointer::At(base) => base,
+                FramePointer::Absent => return Ok(()),
+                FramePointer::Mixed => return Err(Refusal::MixedFramePointer(at)),
             },
             _ => return Ok(()),
         };
@@ -790,7 +791,7 @@ impl Arm64Reader<'_, '_> {
         Ok(())
     }
 
-    fn check_memory(&mut self, ins: Ins, at: usize, base_before: Option<i64>) -> Result<(), Refusal> {
+    fn check_memory(&mut self, ins: Ins, at: usize, base_before: FramePointer) -> Result<(), Refusal> {
         match ins {
             Ins::Load {
                 rn,
@@ -833,7 +834,7 @@ impl Arm64Reader<'_, '_> {
                 self.count_access(rn, effective, i64::from(size) * 2, at, base_before)
             }
             Ins::LoadIndexed { rn, .. } | Ins::StoreIndexed { rn, .. } => {
-                if rn == 31 || (rn == 29 && base_before.is_some()) {
+                if rn == 31 || (rn == 29 && !matches!(base_before, FramePointer::Absent)) {
                     return Err(Refusal::IndexedStackRead(at));
                 }
                 Ok(())
@@ -1056,7 +1057,7 @@ impl Arm64Reader<'_, '_> {
                         imm,
                         flags: false,
                     } => {
-                        self.frame.base = Some(self.frame.depth - imm);
+                        self.frame.base = FramePointer::At(self.frame.depth - imm);
                         return Ok(1);
                     }
                     Ins::Add {
@@ -1083,7 +1084,7 @@ impl Arm64Reader<'_, '_> {
         }
         let base_before = self.frame.base;
         if arm64::writes_gpr(word, 29) {
-            self.frame.base = None;
+            self.frame.base = FramePointer::Absent;
         }
 
         // Pre-index on SP updates depth before memory access; post-index updates after.
@@ -1107,8 +1108,8 @@ impl Arm64Reader<'_, '_> {
                 imm,
                 flags: false,
             } => match base_before {
-                Some(base) => self.frame.depth = base - imm,
-                None => self.phase = Phase::Restored { entry },
+                FramePointer::At(base) => self.frame.depth = base - imm,
+                FramePointer::Absent | FramePointer::Mixed => self.phase = Phase::Restored { entry },
             },
             Ins::Add {
                 rd: 29,
@@ -1116,7 +1117,7 @@ impl Arm64Reader<'_, '_> {
                 imm,
                 flags: false,
             } => {
-                self.frame.base = Some(self.frame.depth - imm);
+                self.frame.base = FramePointer::At(self.frame.depth - imm);
             }
             Ins::Load {
                 rn: 31,
@@ -1236,7 +1237,7 @@ fn read_arm64<'a>(
         probe: &probe,
         outlined: &outlined,
         phase: Phase::Prologue,
-        frame: Frame { depth: 0, base: None },
+        frame: Frame { depth: 0, base: FramePointer::Absent },
         highest: 8,
     };
     let mut index = 0;

@@ -2052,7 +2052,7 @@ fn sidebar_arm64(image: &Image, developer_mode: usize, icons: &[&str]) -> Result
     last_section_tests.sort_unstable();
     bounds.sort_unstable();
     bounds.dedup();
-    if !bounds.iter().any(|&bound| bound < row_loop && bound + 0x20 > row_loop) {
+    if !bounds.iter().any(|bound| bound.at < row_loop && bound.at + 0x20 > row_loop) {
         return Err("settings row loop bound missing".to_owned());
     }
 

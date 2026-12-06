@@ -5367,3 +5367,94 @@ fn batch13_dev_banner_quickswitcher_home_typing_and_client_tweaks() {
 
     crate::api::state::reset();
 }
+
+#[test]
+fn batch14_search_fix_toggle_video_theme_library_equissant_and_client_tweaks() {
+    static PLAYED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    PLAYED.lock().unwrap().clear();
+    plugins::natives::register("playAudio", |args| {
+        PLAYED.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let _ = crate::api::gateway::drain_queued_sends();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [
+                { "id": "c1", "guild_id": "g1", "name": "general", "type": 0 },
+                { "id": "vc1", "guild_id": "g1", "name": "Voice 1", "type": 2 }
+            ]
+        }]
+    }).to_string());
+
+    for p in [
+        "NoMiddleClickPaste",
+        "NoMosaic",
+        "NoOnboardingDelay",
+        "NoRoleHeaders",
+        "NoRPC",
+        "NoSystemBadge",
+        "NoTypingAnimation",
+        "PlainFolderIcon",
+        "ReactErrorDecoder",
+        "SearchFix",
+        "StartupTimings",
+        "StickerPaste",
+        "StreamingCodecDisabler",
+        "ThemeAttributes",
+        "ThemeLibrary",
+        "Title",
+        "ToggleVideoBind",
+        "UnlimitedAccounts",
+        "UnlockedAvatarZoom",
+        "Equissant",
+        "IconViewer",
+        "SekaiStickers",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    // ThemeLibrary UiNode validation
+    let tl_ui = rig.render_ui("ThemeLibrary", "buttons").expect("ThemeLibrary.buttons");
+    assert_valid_ui_node(&tl_ui, "ThemeLibrary.buttons");
+
+    // SekaiStickers registers chat_button slot
+    assert!(
+        crate::api::extensions::list(Some("chat_button"), None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["owner"] == "SekaiStickers"),
+        "SekaiStickers should register chat_button extension"
+    );
+
+    // SearchFix blocks offset > 5000 and allows offset <= 5000
+    let bad_search = json!({ "method": "GET", "url": "/guilds/g1/messages/search?offset=5500", "body": null }).to_string();
+    assert!(matches!(rig.before("equicord:rest-before", &bad_search), Some(Verdict::Drop)));
+    let ok_search = json!({ "method": "GET", "url": "/guilds/g1/messages/search?offset=100", "body": null }).to_string();
+    assert!(matches!(rig.before("equicord:rest-before", &ok_search), Some(Verdict::Replace(_))));
+
+    // ToggleVideoBind flips self_video on gateway op 4
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","guild_id":"g1","channel_id":"vc1","self_mute":false,"self_deaf":false,"self_video":false}"#);
+    for cmd in ["/togglevideo", "/croissant", "/timings", "/searchfix"] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    rig.pump();
+
+    let sent = crate::api::gateway::drain_queued_sends();
+    assert!(sent.iter().any(|s| {
+        let v: Value = serde_json::from_str(s).unwrap();
+        v["op"] == 4 && v["d"]["self_video"] == true
+    }), "ToggleVideoBind should queue op 4 with self_video=true");
+    assert!(PLAYED.lock().unwrap().iter().any(|u| u.contains("croissant.mp3")), "Equissant should play croissant audio");
+
+    crate::api::state::reset();
+}

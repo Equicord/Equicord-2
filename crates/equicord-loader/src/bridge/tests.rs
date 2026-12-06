@@ -3413,3 +3413,226 @@ fn gateway_enrichment_batch3_latency_tidal_magnet_highlighter_universal_mention_
     plugins::unregister("BetterInvites");
     crate::api::rest::clear_test_mock();
 }
+
+#[test]
+fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
+    let mut rig = Rig::new();
+
+    // NoPushToTalk + ShowHiddenChannels + ShowResourceChannels + ShowHiddenThings + OverrideForumDefaults + NoPendingCount + NoServerEmojis + NoProfileThemes
+    rig.builtin("NoPushToTalk");
+    rig.builtin("ShowHiddenChannels");
+    rig.builtin("ShowResourceChannels");
+    rig.builtin("ShowHiddenThings");
+    rig.builtin("OverrideForumDefaults");
+    rig.builtin("NoPendingCount");
+    rig.builtin("NoServerEmojis");
+    rig.builtin("NoProfileThemes");
+    settings_model::put("plugins.OverrideForumDefaults.defaultLayout", json!(2));
+    settings_model::put("plugins.OverrideForumDefaults.defaultSortOrder", json!(1));
+
+    let ready = json!({
+        "user": { "id": "100", "theme_colors": [1, 2] },
+        "users": [{ "id": "200", "theme_colors": [3, 4], "banner_color": "#ff0000" }],
+        "relationships": [{ "id": "300", "type": 3 }, { "id": "200", "type": 1 }],
+        "guilds": [{
+            "id": "g1",
+            "roles": [{ "id": "r1", "permissions": "0" }],
+            "emojis": [{ "id": "e1", "name": "pepe" }],
+            "channels": [
+                { "id": "c_hidden", "name": "mods", "type": 0, "permission_overwrites": [{ "id": "g1", "deny": "33555456" }] },
+                { "id": "c_res", "name": "rules", "type": 0, "flags": 128 },
+                { "id": "c_forum", "name": "help", "type": 15, "default_forum_layout": 1, "default_sort_order": 0 }
+            ]
+        }]
+    })
+    .to_string();
+    let Some(Verdict::Replace(out)) = rig.before("READY", &ready) else {
+        panic!("expected combined Batch 4 READY rewrite");
+    };
+    let v: Value = serde_json::from_str(&out).unwrap();
+    // Self theme preserved, other user theme stripped
+    assert_eq!(v["user"]["theme_colors"], json!([1, 2]));
+    assert!(v["users"][0].get("theme_colors").is_none());
+    // Pending friend request (type 3) hidden, friend (type 1) kept
+    assert_eq!(v["relationships"].as_array().unwrap().len(), 1);
+    // Server emojis cleared
+    assert!(v["guilds"][0]["emojis"].as_array().unwrap().is_empty());
+    // Hidden channel revealed + VAD deny cleared
+    let hidden_ch = &v["guilds"][0]["channels"][0];
+    assert_eq!(hidden_ch["name"], "🔒-mods");
+    assert_eq!(hidden_ch["permission_overwrites"][0]["deny"], "0");
+    // Resource channel flag (128) cleared
+    assert_eq!(v["guilds"][0]["channels"][1]["flags"], 0);
+    // Forum defaults overridden
+    assert_eq!(v["guilds"][0]["channels"][2]["default_forum_layout"], 2);
+    assert_eq!(v["guilds"][0]["channels"][2]["default_sort_order"], 1);
+    // Role permissions granted USE_VAD + MODERATE_MEMBERS + MANAGE_GUILD
+    let perms: u64 = v["guilds"][0]["roles"][0]["permissions"].as_str().unwrap().parse().unwrap();
+    assert_ne!(perms & (1 << 25), 0);
+    assert_ne!(perms & (1 << 40), 0);
+    assert_ne!(perms & (1 << 5), 0);
+
+    settings_model::put("plugins.OverrideForumDefaults.defaultLayout", json!(1));
+    settings_model::put("plugins.OverrideForumDefaults.defaultSortOrder", json!(0));
+    for p in [
+        "NoPushToTalk",
+        "ShowHiddenChannels",
+        "ShowResourceChannels",
+        "ShowHiddenThings",
+        "OverrideForumDefaults",
+        "NoPendingCount",
+        "NoServerEmojis",
+        "NoProfileThemes",
+    ] {
+        plugins::unregister(p);
+    }
+
+    // BetterPollDetails + AlwaysTrust + BetterGifAltText + ShowTimeoutDuration + PlatformIndicators + UserMessagesPronouns
+    crate::api::rest::set_test_mock(Some(|req: &Value| {
+        let text = if req["path"].as_str().unwrap_or("").contains("pronoundb.org") {
+            json!({ "200": { "sets": { "en": ["they"] } } }).to_string()
+        } else {
+            "{}".to_owned()
+        };
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    rig.builtin("BetterPollDetails");
+    rig.builtin("AlwaysTrust");
+    rig.builtin("BetterGifAltText");
+    rig.builtin("ShowTimeoutDuration");
+    rig.builtin("PlatformIndicators");
+    rig.builtin("UserMessagesPronouns");
+
+    let future_iso = "2099-01-01T00:00:00.000Z";
+    rig.after(
+        "READY",
+        &json!({
+            "user": { "id": "100" },
+            "guilds": [{
+                "id": "g1",
+                "members": [{ "user": { "id": "200" }, "communication_disabled_until": future_iso }],
+                "presences": [{ "user": { "id": "200" }, "client_status": { "desktop": "online", "mobile": "online" } }]
+            }]
+        })
+        .to_string(),
+    );
+
+    let msg = json!({
+        "guild_id": "g1",
+        "author": { "id": "200", "username": "alex" },
+        "member": { "nick": "Alex" },
+        "attachments": [{ "filename": "happy_cat_dance.gif", "content_type": "image/gif", "flags": 8 }],
+        "poll": {
+            "answers": [{ "answer_id": 1, "poll_media": { "text": "Yes" } }, { "answer_id": 2, "poll_media": { "text": "No" } }],
+            "results": { "answer_counts": [{ "id": 1, "count": 3 }, { "id": 2, "count": 1 }] }
+        }
+    })
+    .to_string();
+    let _ = rig.before("MESSAGE_CREATE", &msg); // prefetches PronounDB
+    rig.pump();
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &msg) else {
+        panic!("expected enriched Batch 4 message");
+    };
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["poll"]["answers"][0]["poll_media"]["text"], "Yes (3 votes, 75%)");
+    assert_eq!(parsed["attachments"][0]["flags"], 0);
+    assert_eq!(parsed["attachments"][0]["description"], "GIF - happy cat dance");
+    let nick = parsed["member"]["nick"].as_str().unwrap();
+    assert!(nick.contains("[timed out:") && nick.contains("🖥📱") && nick.contains("(they/them)"), "{nick}");
+
+    for p in [
+        "BetterPollDetails",
+        "AlwaysTrust",
+        "BetterGifAltText",
+        "ShowTimeoutDuration",
+        "PlatformIndicators",
+        "UserMessagesPronouns",
+    ] {
+        plugins::unregister(p);
+    }
+    crate::api::rest::clear_test_mock();
+}
+
+#[test]
+fn batch4_commands_plus_reacts_search_cancel_friend_custom_status_and_voice_chat_utils() {
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    OPENED.lock().unwrap().clear();
+    plugins::natives::register("openExternal", |args| {
+        OPENED.lock().unwrap().push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+
+    // BetterPlusReacts: ++🔥 reacts to 2nd-to-last message
+    rig.builtin("BetterPlusReacts");
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"1","id":"m1"}"#);
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"1","id":"m2"}"#);
+    let react = json!({ "channelId": "1", "content": "++🔥", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &react), Some(Verdict::Drop)));
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "PUT");
+        assert!(calls[0]["path"].as_str().unwrap().starts_with("/channels/1/messages/m1/reactions/"));
+    }
+    plugins::unregister("BetterPlusReacts");
+
+    // ReverseImageSearch + ReplaceGoogleSearch
+    rig.builtin("ReverseImageSearch");
+    settings_model::put("plugins.ReplaceGoogleSearch.replacementEngine", json!("DuckDuckGo"));
+    rig.builtin("ReplaceGoogleSearch");
+    rig.after(
+        "MESSAGE_CREATE",
+        r#"{"channel_id":"1","attachments":[{"filename":"pic.png","content_type":"image/png","url":"https://cdn.discordapp.com/attachments/1/2/pic.png"}]}"#,
+    );
+    let ris = json!({ "channelId": "1", "content": "/ris tineye", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &ris), Some(Verdict::Drop)));
+    let srch = json!({ "channelId": "1", "content": "/search equicord rust", "nonce": "2" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &srch), Some(Verdict::Drop)));
+    {
+        let urls = OPENED.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].starts_with("https://www.tineye.com/search?url="), "{}", urls[0]);
+        assert_eq!(urls[1], "https://duckduckgo.com/?q=equicord%20rust");
+    }
+    settings_model::put("plugins.ReplaceGoogleSearch.replacementEngine", json!("off"));
+    plugins::unregister("ReverseImageSearch");
+    plugins::unregister("ReplaceGoogleSearch");
+
+    // CancelFriendRequest + CustomStatusTimeouts + VoiceChatUtilities
+    rest.lock().unwrap().clear();
+    rig.builtin("CancelFriendRequest");
+    rig.builtin("CustomStatusTimeouts");
+    rig.builtin("VoiceChatUtilities");
+    rig.after(
+        "READY",
+        &json!({
+            "user": { "id": "100" },
+            "relationships": [{ "id": "404", "type": 4, "user": { "username": "pending_pal" } }],
+            "guilds": [{ "id": "g1", "voice_states": [{ "user_id": "100", "channel_id": "vc1" }, { "user_id": "200", "channel_id": "vc1" }] }]
+        })
+        .to_string(),
+    );
+    for cmd in ["/cancelfriendrequest pending_pal", "/customstatus 30m Working", "/vcmuteall"] {
+        let p = json!({ "channelId": "1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &p), Some(Verdict::Drop)));
+    }
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert!(calls.iter().any(|c| c["method"] == "DELETE" && c["path"] == "/users/@me/relationships/404"));
+        assert!(calls.iter().any(|c| c["method"] == "PATCH" && c["path"] == "/users/@me/settings" && c["body"]["custom_status"]["text"] == "Working"));
+        assert!(calls.iter().any(|c| c["method"] == "PATCH" && c["path"] == "/guilds/g1/members/200" && c["body"]["mute"] == true));
+    }
+    for p in ["CancelFriendRequest", "CustomStatusTimeouts", "VoiceChatUtilities"] {
+        plugins::unregister(p);
+    }
+}

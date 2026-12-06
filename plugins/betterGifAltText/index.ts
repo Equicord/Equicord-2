@@ -1,0 +1,60 @@
+const { definePlugin } = equicord;
+
+function altFromUrl(url: unknown): string | null {
+    if (typeof url !== "string" || !url) return null;
+    try {
+        const cleaned = url.split("?")[0].split("#")[0];
+        let name = decodeURIComponent(cleaned.slice(cleaned.lastIndexOf("/") + 1));
+        name = name.replace(/\.(gif|mp4|webm|webp)$/i, "");
+        name = name.replace(/[-_]+/g, " ").replace(/\b\d{6,}\b/g, "").replace(/\s+/g, " ").trim();
+        if (!name || name.length < 2) return null;
+        return `GIF - ${name}`;
+    } catch {
+        return null;
+    }
+}
+
+function improveGifAlt(msg: Record<string, any>): boolean {
+    let changed = false;
+    if (Array.isArray(msg?.attachments)) {
+        for (const att of msg.attachments) {
+            if (!att) continue;
+            const isGif = att.content_type === "image/gif" || /\.gif$/i.test(att.filename ?? "");
+            if (isGif && (!att.description || att.description === "GIF")) {
+                const alt = altFromUrl(att.filename || att.url);
+                if (alt) {
+                    att.description = alt;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (Array.isArray(msg?.embeds)) {
+        for (const emb of msg.embeds) {
+            if (emb?.type === "gifv" && (!emb.title || emb.title === "GIF")) {
+                const alt = altFromUrl(emb.url || emb.video?.url);
+                if (alt) {
+                    emb.title = alt;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+definePlugin({
+    name: "BetterGifAltText",
+    description: "Change GIF alt text from simply being 'GIF' to containing the gif tags / filename",
+    authors: [{ name: "V", id: "343383572805058560" }],
+    tags: ["Media", "Accessibility", "Customisation"],
+
+    gatewayBefore: {
+        MESSAGE_CREATE(msg: Record<string, any>) {
+            if (improveGifAlt(msg)) return msg;
+        },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            if (improveGifAlt(msg)) return msg;
+        },
+    },
+});

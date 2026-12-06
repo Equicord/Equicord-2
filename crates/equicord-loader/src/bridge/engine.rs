@@ -631,6 +631,7 @@ impl Engine {
                     });
                 }
             }
+            Task::Alive => {}
             Task::Setting(key) => {
                 for index in 0..self.loaded.len() {
                     let plugin = self.loaded[index].plugin;
@@ -721,6 +722,7 @@ impl Engine {
                         super::after_taken();
                     }
                     self.handle(task);
+                    super::task_done();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,

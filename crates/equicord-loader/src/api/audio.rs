@@ -21,6 +21,67 @@ struct PlayerEntry {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static PLAYERS: Mutex<Option<HashMap<u64, PlayerEntry>>> = Mutex::new(None);
+static VOLUME_SCALES: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
+static URL_REWRITES: Mutex<Option<Vec<(String, String, String)>>> = Mutex::new(None);
+
+pub fn set_volume_scale(owner: &str, scale: f64) {
+    let mut guard = VOLUME_SCALES.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(owner.to_owned(), scale.clamp(0.0, 2.0));
+}
+
+pub fn set_url_rewrite(owner: &str, needle: &str, replacement: &str) -> Result<(), String> {
+    let needle = needle.trim();
+    let replacement = replacement.trim();
+    if needle.is_empty() {
+        return Err("match pattern is required".to_owned());
+    }
+    if !replacement.starts_with("https://") {
+        return Err("replacement URL must start with https://".to_owned());
+    }
+    let mut guard = URL_REWRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let list = guard.get_or_insert_with(Vec::new);
+    list.retain(|(o, n, _)| !(o == owner && n == needle));
+    list.push((owner.to_owned(), needle.to_owned(), replacement.to_owned()));
+    Ok(())
+}
+
+pub fn clear_rules(owner: &str) {
+    if let Ok(mut g) = VOLUME_SCALES.lock() {
+        if let Some(m) = g.as_mut() {
+            m.remove(owner);
+        }
+    }
+    if let Ok(mut g) = URL_REWRITES.lock() {
+        if let Some(list) = g.as_mut() {
+            list.retain(|(o, _, _)| o != owner);
+        }
+    }
+}
+
+pub fn resolve_global(url: &str, volume: f64) -> (String, f64) {
+    let mut resolved_url = url.to_owned();
+    if let Ok(g) = URL_REWRITES.lock() {
+        if let Some(list) = g.as_ref() {
+            for (_, needle, replacement) in list {
+                if resolved_url.contains(needle.as_str()) {
+                    resolved_url = replacement.clone();
+                    break;
+                }
+            }
+        }
+    }
+    let mut resolved_vol = volume;
+    if let Ok(g) = VOLUME_SCALES.lock() {
+        if let Some(map) = g.as_ref() {
+            for scale in map.values() {
+                resolved_vol *= *scale;
+            }
+        }
+    }
+    (resolved_url, resolved_vol.clamp(0.0, 2.0))
+}
 
 #[cfg(test)]
 type PlayMock = Box<dyn Fn(&Value) + Send + Sync>;
@@ -133,15 +194,15 @@ pub fn play(owner: &str, id: u64, override_url: Option<&str>, override_volume: O
     })
     .ok_or_else(|| "audio player not found".to_owned())?;
 
-    let url = override_url
+    let raw_url = override_url
         .map(str::trim)
         .filter(|u| !u.is_empty())
         .map(str::to_owned)
         .unwrap_or(snapshot.url);
+    let (url, volume) = resolve_global(&raw_url, override_volume.unwrap_or(snapshot.volume));
     if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") && !url.starts_with("http://localhost") {
         return Err("audio player only allows https:// or localhost URLs".to_owned());
     }
-    let volume = override_volume.unwrap_or(snapshot.volume).clamp(0.0, 2.0);
     let speed = override_speed.unwrap_or(snapshot.speed).clamp(0.25, 4.0);
     let looping = snapshot.looping;
 
@@ -174,11 +235,7 @@ pub fn play(owner: &str, id: u64, override_url: Option<&str>, override_volume: O
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{:016x}.{}", hash_url(&url), audio_ext(&url)));
         if !path.exists() {
-            #[cfg(target_os = "macos")]
-            let downloaded = crate::api::rest::download_https(&url);
-            #[cfg(not(target_os = "macos"))]
-            let downloaded: Option<Vec<u8>> = None;
-            let Some(bytes) = downloaded else {
+            let Some(bytes) = crate::api::rest::download_https(&url) else {
                 return;
             };
             if bytes.is_empty() || std::fs::write(&path, bytes).is_err() {
@@ -332,6 +389,7 @@ pub fn list() -> Value {
 }
 
 pub fn clear_owner(owner: &str) {
+    clear_rules(owner);
     let to_kill: Vec<Arc<Mutex<Option<Child>>>> = with_players(|m| {
         let ids: Vec<u64> = m
             .iter()

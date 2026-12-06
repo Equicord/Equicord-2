@@ -2,6 +2,18 @@ const { OptionType, definePlugin, definePluginSettings, storage, native, audio, 
 
 const OVERRIDES_KEY = "soundOverrides";
 
+function syncRules() {
+    audio.clearRules();
+    const overrides = storage.get<Record<string, string>>(OVERRIDES_KEY, {});
+    for (const [needle, replacement] of Object.entries(overrides)) {
+        if (needle && replacement?.startsWith("https://")) {
+            try {
+                audio.setUrlRewrite(needle, replacement);
+            } catch { }
+        }
+    }
+}
+
 const settings = definePluginSettings({
     soundpack: {
         type: OptionType.SELECT,
@@ -31,13 +43,12 @@ const settings = definePluginSettings({
         onAction(action: string) {
             if (action === "reset") {
                 storage.set(OVERRIDES_KEY, {});
+                syncRules();
                 native.showToast?.("All overrides reset successfully!");
             }
         },
     },
 });
-
-let unregisterProc: (() => void) | null = null;
 
 definePlugin({
     name: "CustomSounds",
@@ -50,19 +61,11 @@ definePlugin({
     settings,
 
     start() {
-        unregisterProc = audio.registerProcessor("custom-sounds", input => {
-            const overrides = storage.get<Record<string, string>>(OVERRIDES_KEY, {});
-            for (const [needle, replacement] of Object.entries(overrides)) {
-                if (needle && replacement && input.url.includes(needle)) {
-                    return { url: replacement };
-                }
-            }
-        });
+        syncRules();
     },
 
     stop() {
-        unregisterProc?.();
-        unregisterProc = null;
+        audio.clearRules();
     },
 
     commands: [
@@ -75,9 +78,11 @@ definePlugin({
                     const overrides = { ...storage.get<Record<string, string>>(OVERRIDES_KEY, {}) };
                     overrides[ctx.args[1]] = ctx.args[2];
                     storage.set(OVERRIDES_KEY, overrides);
+                    syncRules();
                     messages.sendBotMessage(ctx.channelId, `Custom sound override saved for "${ctx.args[1]}".`);
                 } else if (sub === "clear") {
                     storage.set(OVERRIDES_KEY, {});
+                    syncRules();
                     messages.sendBotMessage(ctx.channelId, "Cleared all custom sound overrides.");
                 } else {
                     const count = Object.keys(storage.get<Record<string, string>>(OVERRIDES_KEY, {})).length;

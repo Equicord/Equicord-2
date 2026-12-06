@@ -407,6 +407,7 @@ declare const equicord: {
         readonly profileSections: Equicord.UiSlotRegistry;
         list(slot?: string, target?: string): Equicord.UiExtensionEntry[];
         counts(): Record<string, number>;
+        setHidden(slot: string, id: string, hidden: boolean, owner?: string): boolean;
     };
     /** Global app notice banner queue (@api/Notices). */
     readonly notices: {
@@ -530,6 +531,12 @@ declare const equicord: {
             delete(): void;
         };
         list(): Array<{ id: number; owner: string; url: string; volume: number; speed: number; loop: boolean; playing: boolean; }>;
+        /** Apply a cross-plugin global volume multiplier (0.0..2.0) for all Equicord audio playback. */
+        setVolumeScale(scale: number): void;
+        /** Register a cross-plugin URL rewrite rule (matching substring -> https:// replacement URL). */
+        setUrlRewrite(match: string, url: string): void;
+        /** Clear all cross-plugin volume scales and URL rewrites registered by this plugin. */
+        clearRules(): void;
     };
     /** Strict localhost-only UDP & RFC 6455 WebSocket client for desktop companion apps (XSOverlay, Orbolay, Tidal). */
     readonly localSocket: {

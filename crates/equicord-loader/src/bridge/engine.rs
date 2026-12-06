@@ -691,6 +691,22 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 "delete" => json!({ "ok": crate::api::audio::delete(&owner, payload["id"].as_u64().unwrap_or(0)) }),
                 "isPlaying" => json!({ "value": crate::api::audio::is_playing(&owner, payload["id"].as_u64().unwrap_or(0)) }),
                 "list" => json!({ "value": crate::api::audio::list() }),
+                "setVolumeScale" => {
+                    crate::api::audio::set_volume_scale(&owner, payload["scale"].as_f64().unwrap_or(1.0));
+                    json!({ "ok": true })
+                }
+                "setUrlRewrite" => match crate::api::audio::set_url_rewrite(
+                    &owner,
+                    payload["match"].as_str().unwrap_or_default(),
+                    payload["url"].as_str().unwrap_or_default(),
+                ) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(error) => json!({ "error": error }),
+                },
+                "clearRules" => {
+                    crate::api::audio::clear_rules(&owner);
+                    json!({ "ok": true })
+                }
                 _ => Value::Null,
             }
             .to_string()

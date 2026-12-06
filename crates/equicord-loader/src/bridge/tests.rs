@@ -5860,5 +5860,26 @@ fn backend_user_settings_audio_processors_local_socket_and_debug_info() {
     assert!(dbg["summary"].as_str().unwrap().contains("Equicord"));
     assert!(dbg["os"].is_string() && dbg["arch"].is_string());
 
+    // 5. Cross-plugin audio rules (NotificationVolume + CustomSounds affect any plugin's audio)
+    settings_model::put("plugins.NotificationVolume.notificationVolume", json!(50));
+    rig.builtin("NotificationVolume");
+    rig.builtin("CustomSounds");
+    let set_cmd = json!({
+        "channelId": "dm1",
+        "content": "/customsound set moyai https://cdn.example.com/custom-boom.wav",
+        "nonce": "9"
+    })
+    .to_string();
+    assert!(matches!(rig.before("equicord:send", &set_cmd), Some(Verdict::Drop)));
+    let (resolved_url, resolved_vol) = crate::api::audio::resolve_global("https://example.com/moyai.wav", 1.0);
+    assert_eq!(resolved_url, "https://cdn.example.com/custom-boom.wav");
+    assert!((resolved_vol - 0.5).abs() < 1e-6, "got {resolved_vol}");
+    rig.disable("NotificationVolume");
+    rig.disable("CustomSounds");
+    let (after_url, after_vol) = crate::api::audio::resolve_global("https://example.com/moyai.wav", 1.0);
+    assert_eq!(after_url, "https://example.com/moyai.wav");
+    assert!((after_vol - 1.0).abs() < 1e-6);
+    settings_model::put("plugins.NotificationVolume.notificationVolume", json!(100));
+
     crate::api::state::reset();
 }

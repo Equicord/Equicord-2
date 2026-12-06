@@ -51,12 +51,13 @@ fn audio_ext(url: &str) -> &'static str {
 }
 
 fn play_audio(args: &Value) -> Result<Value, String> {
-    let url = args[0].as_str().ok_or("playAudio expects a URL string")?.trim().to_owned();
-    if !url.starts_with("https://") {
+    let raw_url = args[0].as_str().ok_or("playAudio expects a URL string")?.trim();
+    if !raw_url.starts_with("https://") {
         return Err("playAudio only allows https:// URLs".to_owned());
     }
-    let volume = args[1].as_f64().unwrap_or(1.0).clamp(0.0, 2.0);
-    if volume <= 0.0 {
+    let raw_volume = args[1].as_f64().unwrap_or(1.0).clamp(0.0, 2.0);
+    let (url, volume) = crate::api::audio::resolve_global(raw_url, raw_volume);
+    if !url.starts_with("https://") || volume <= 0.0 {
         return Ok(Value::Null);
     }
     std::thread::spawn(move || {
@@ -64,11 +65,7 @@ fn play_audio(args: &Value) -> Result<Value, String> {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{:016x}.{}", hash_url(&url), audio_ext(&url)));
         if !path.exists() {
-            #[cfg(target_os = "macos")]
-            let downloaded = crate::api::rest::download_https(&url);
-            #[cfg(not(target_os = "macos"))]
-            let downloaded: Option<Vec<u8>> = None;
-            let Some(bytes) = downloaded else {
+            let Some(bytes) = crate::api::rest::download_https(&url) else {
                 return;
             };
             if bytes.is_empty() || std::fs::write(&path, bytes).is_err() {

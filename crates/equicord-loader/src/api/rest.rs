@@ -82,9 +82,46 @@ fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
     done(Err("RestAPI is not available on this platform yet".to_owned()));
 }
 
-#[cfg(target_os = "macos")]
 pub fn download_https(url: &str) -> Option<Vec<u8>> {
-    macos_http::download(url)
+    if !url.starts_with("https://") {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_http::download(url)
+    }
+    #[cfg(windows)]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let req = serde_json::json!({ "method": "GET", "path": url });
+        native::external(&req, None, Box::new(move |res| {
+            let bytes = res.ok().filter(|r| (200..300).contains(&r.status)).map(|r| r.bytes);
+            let _ = tx.try_send(bytes);
+        }));
+        rx.recv_timeout(std::time::Duration::from_secs(15)).ok().flatten()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "15",
+                "--max-filesize",
+                "10485760",
+                "--",
+                url,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]

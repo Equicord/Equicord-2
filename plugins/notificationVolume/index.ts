@@ -1,15 +1,22 @@
 const { OptionType, definePlugin, definePluginSettings, audio } = equicord;
 
+function applyScale(val?: number) {
+    const raw = typeof val === "number" ? val : Number(settings.store.notificationVolume);
+    const scale = Math.max(0, Math.min(2, (Number.isFinite(raw) ? raw : 100) / 100));
+    audio.setVolumeScale(scale);
+}
+
 const settings = definePluginSettings({
     notificationVolume: {
         type: OptionType.SLIDER,
         description: "Notification volume",
         markers: [0, 25, 50, 75, 100],
         default: 100,
+        onChange(v: number) {
+            applyScale(v);
+        },
     },
 });
-
-let unregister: (() => void) | null = null;
 
 definePlugin({
     name: "NotificationVolume",
@@ -19,14 +26,10 @@ definePlugin({
     settings,
 
     start() {
-        unregister = audio.registerProcessor("notification-volume", input => {
-            const scale = Math.max(0, Math.min(2, (Number(settings.store.notificationVolume) || 0) / 100));
-            return { volume: input.volume * scale };
-        });
+        applyScale();
     },
 
     stop() {
-        unregister?.();
-        unregister = null;
+        audio.clearRules();
     },
 });

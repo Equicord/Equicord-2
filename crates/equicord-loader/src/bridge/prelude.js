@@ -918,6 +918,15 @@
                 counts() {
                     return JSON.parse(host.extensionOp("counts", "{}"));
                 },
+                setHidden(slot, id, hidden, owner = "") {
+                    const res = JSON.parse(host.extensionOp("setHidden", JSON.stringify({
+                        slot: String(slot),
+                        id: String(id),
+                        hidden: Boolean(hidden),
+                        owner: owner ? String(owner) : undefined,
+                    })));
+                    return Boolean(res.ok);
+                },
             });
         })(),
         notices: Object.freeze({
@@ -1073,6 +1082,16 @@
                 },
                 list() {
                     return JSON.parse(host.audioOp("list", "{}")).value ?? [];
+                },
+                setVolumeScale(scale) {
+                    host.audioOp("setVolumeScale", JSON.stringify({ scale: Number(scale) }));
+                },
+                setUrlRewrite(match, url) {
+                    const res = JSON.parse(host.audioOp("setUrlRewrite", JSON.stringify({ match: String(match), url: String(url) })));
+                    if (res.error !== undefined) throw new Error(res.error);
+                },
+                clearRules() {
+                    host.audioOp("clearRules", "{}");
                 },
             });
         })(),

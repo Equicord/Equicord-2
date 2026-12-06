@@ -72,7 +72,7 @@ devkit binary:
 
 # Run clippy
 lint: bundle
-    cargo clippy --workspace --all-targets
+    cargo clippy --workspace --all-targets -- -D warnings
 
 # Run clippy and apply its fixes
 lint-fix: bundle

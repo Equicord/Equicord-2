@@ -4863,3 +4863,135 @@ fn batch8_tools_palette_themes_search_and_media_plugins() {
     );
     crate::api::state::reset();
 }
+
+#[test]
+fn batch9_server_profile_tone_color_and_quote_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me", "avatar": "av1" },
+        "users": [{ "id": "200", "username": "alice", "avatar": "a_gif1" }],
+        "relationships": [{ "id": "200", "type": 1 }],
+        "private_channels": [{ "id": "gdm1", "type": 3, "name": "Squad", "recipients": [{ "id": "200", "username": "alice" }] }],
+        "guilds": [{
+            "id": "g1",
+            "name": "Equicord Lab",
+            "icon": "ico1",
+            "member_count": 128,
+            "channels": [
+                { "id": "c1", "guild_id": "g1", "name": "general", "type": 0 },
+                { "id": "vc1", "guild_id": "g1", "name": "voice", "type": 2 }
+            ],
+            "voice_states": [{ "user_id": "200", "guild_id": "g1", "channel_id": "vc1" }],
+            "presences": [{ "user": { "id": "200" }, "status": "online" }]
+        }]
+    }).to_string());
+    crate::api::state::ingest("MESSAGE_CREATE", &json!({
+        "id": "1200000000000000000",
+        "channel_id": "c1",
+        "author": { "id": "200", "username": "alice" },
+        "content": "be excellent to each other",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "attachments": [{ "url": "https://cdn.discordapp.com/voice.ogg", "content_type": "audio/ogg" }]
+    }).to_string());
+
+    for p in [
+        "MemberCount",
+        "MutualGroupDMs",
+        "MessageColors",
+        "MessageTranslate",
+        "ToneIndicators",
+        "Quoter",
+        "ViewIcons",
+        "VoiceDownload",
+        "ServerListIndicators",
+        "ServerSearch",
+        "OpenInApp",
+        "ReplyTimestamp",
+        "WigglyText",
+        "TypingTweaks",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    // WigglyText registers keyframe stylesheet and transforms /wiggly text
+    assert!(crate::api::styles::list_styles().as_array().unwrap().iter().any(|s| s["id"] == "wiggly-text-keyframes"));
+    assert_eq!(rig.send("/wiggly groovy"), "~groovy~");
+
+    for cmd in [
+        "/membercount g1",
+        "/mutualgdms 200",
+        "/color #5865f2",
+        "/tone /genq",
+        "/quote 1200000000000000000",
+        "/avatar 200",
+        "/servericon g1",
+        "/voicedl 1200000000000000000",
+        "/serverstats",
+        "/findserver Equicord",
+        "/openapp https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+        "/replytime 1200000000000000000",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch9_gateway_and_rest_plugins_watching_typing_unreads_friends_connections_and_profilesets() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let rest_log = rig.record_rest();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me", "global_name": "Jake" },
+        "users": [{ "id": "200", "username": "alice" }],
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [{ "id": "c1", "guild_id": "g1", "name": "general", "type": 0 }]
+        }]
+    }).to_string());
+
+    for p in [
+        "WhosWatching",
+        "TypingIndicator",
+        "UnreadCountBadge",
+        "SortFriends",
+        "ShowConnections",
+        "ProfileSets",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    // Feed live gateway events to WhosWatching, TypingIndicator, UnreadCountBadge, SortFriends
+    rig.after("STREAM_CREATE", r#"{"stream_key":"guild:g1:vc1:100","viewer_ids":["200"]}"#);
+    rig.after("TYPING_START", r#"{"channel_id":"c1","user_id":"200"}"#);
+    rig.after("MESSAGE_CREATE", r#"{"id":"m1","channel_id":"c1","author":{"id":"200"},"content":"hi"}"#);
+    rig.after("RELATIONSHIP_ADD", r#"{"id":"200","type":3}"#);
+
+    for cmd in [
+        "/viewers",
+        "/whostyping c1",
+        "/unreads",
+        "/pendingreqs",
+        "/connections 200",
+        "/profileset save dev Hello Rust",
+        "/profileset apply dev",
+        "/profileset list",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    rig.after("MESSAGE_ACK", r#"{"channel_id":"c1"}"#);
+    rig.pump();
+
+    let calls = rest_log.lock().unwrap();
+    assert!(calls.iter().any(|r| r["method"] == "GET" && r["path"] == "/users/200/profile"), "{calls:?}");
+    assert!(calls.iter().any(|r| r["method"] == "PATCH" && r["path"] == "/users/@me/profile" && r["body"]["bio"] == "Hello Rust"), "{calls:?}");
+    crate::api::state::reset();
+}

@@ -626,6 +626,41 @@
         list: () => JSON.parse(host.listCommands() || "[]"),
     });
 
+    const OUTBOUND_OP_NAMES = {
+        1: "HEARTBEAT",
+        2: "IDENTIFY",
+        3: "PRESENCE_UPDATE",
+        4: "VOICE_STATE_UPDATE",
+        5: "VOICE_SERVER_PING",
+        6: "RESUME",
+        8: "REQUEST_GUILD_MEMBERS",
+        13: "CALL_CONNECT",
+        14: "LAZY_REQUEST",
+        18: "STREAM_CREATE",
+        19: "STREAM_DELETE",
+        20: "STREAM_WATCH",
+        21: "STREAM_PING",
+        22: "STREAM_SET_PAUSED",
+        28: "REQUEST_FORUM_UNREADS",
+        30: "REMOTE_COMMAND",
+        31: "REQUEST_SOUNDBOARD_SOUNDS",
+        34: "REQUEST_LAST_MESSAGES",
+        35: "SEARCH_RECENT_MEMBERS",
+        37: "GUILD_SUBSCRIPTIONS_BULK",
+        38: "GUILD_CHANNELS_RESYNC",
+        39: "REQUEST_CHANNEL_MEMBER_COUNT",
+        41: "UPDATE_TIME_SPENT_SESSION_ID",
+    };
+
+    const outboundKey = opOrName => {
+        if (opOrName === "*" || opOrName === undefined || opOrName === null) return "equicord:out:*";
+        if (typeof opOrName === "number") return `equicord:out:${OUTBOUND_OP_NAMES[opOrName] ?? "UNKNOWN"}`;
+        const str = String(opOrName).trim();
+        if (str === "*") return "equicord:out:*";
+        if (/^\d+$/.test(str)) return `equicord:out:${OUTBOUND_OP_NAMES[Number(str)] ?? "UNKNOWN"}`;
+        return `equicord:out:${str.toUpperCase()}`;
+    };
+
     const equicord = Object.freeze({
         name: manifest.name,
         manifest: Object.freeze(manifest),
@@ -636,7 +671,21 @@
         storage,
         stores,
         commands,
-        gateway: Object.freeze({ before: listen("before"), on: listen("after") }),
+        gateway: Object.freeze({
+            before: listen("before"),
+            on: listen("after"),
+            beforeSend: (opOrName, handler) => listen("before")(outboundKey(opOrName), frame => {
+                const res = handler(frame.d, frame);
+                if (res === false) return false;
+                if (res !== undefined) {
+                    return { ...frame, d: res };
+                }
+                return frame;
+            }),
+            onSend: (opOrName, handler) => listen("after")(outboundKey(opOrName), frame => {
+                handler(frame.d, frame);
+            }),
+        }),
         RestAPI: Object.freeze({
             get: request("GET"), post: request("POST"), put: request("PUT"), patch: request("PATCH"), del: request("DELETE"),
             onBeforeRequest: handler => listen("before")("equicord:rest-before", req => {
@@ -816,6 +865,16 @@
             if (plugin.onBeforeMessageSend) equicord.messages.onBeforeSend(plugin.onBeforeMessageSend.bind(plugin));
             if (plugin.onBeforeMessageEdit) equicord.messages.onBeforeEdit(plugin.onBeforeMessageEdit.bind(plugin));
             if (plugin.onBeforeRestRequest) equicord.RestAPI.onBeforeRequest(plugin.onBeforeRestRequest.bind(plugin));
+            if (plugin.gatewaySendBefore) {
+                for (const [op, handler] of Object.entries(plugin.gatewaySendBefore)) {
+                    equicord.gateway.beforeSend(op, handler.bind(plugin));
+                }
+            }
+            if (plugin.gatewaySend) {
+                for (const [op, handler] of Object.entries(plugin.gatewaySend)) {
+                    equicord.gateway.onSend(op, handler.bind(plugin));
+                }
+            }
             if (Array.isArray(plugin.commands)) {
                 for (const cmd of plugin.commands) registerCommand(cmd);
             }
@@ -835,7 +894,9 @@
         before(event, json) {
             let value = JSON.parse(json);
             let changed = false;
-            const wildcard = event.startsWith("equicord:") ? [] : handlers.before.get("*") ?? [];
+            const wildcard = event.startsWith("equicord:out:")
+                ? (event === "equicord:out:*" ? [] : handlers.before.get("equicord:out:*") ?? [])
+                : (event.startsWith("equicord:") ? [] : handlers.before.get("*") ?? []);
             for (const entry of [...handlers.before.get(event) ?? [], ...wildcard]) {
                 const result = guard(event, () => entry.handler(value, event));
                 if (result === false) return false;
@@ -850,7 +911,10 @@
             return changed ? JSON.stringify(value) : undefined;
         },
         after(event, json) {
-            const listed = [...handlers.after.get(event) ?? [], ...handlers.after.get("*") ?? []];
+            const wildcard = event.startsWith("equicord:out:")
+                ? (event === "equicord:out:*" ? [] : handlers.after.get("equicord:out:*") ?? [])
+                : (event.startsWith("equicord:") ? [] : handlers.after.get("*") ?? []);
+            const listed = [...handlers.after.get(event) ?? [], ...wildcard];
             for (const { handler } of listed) guard(event, () => handler(JSON.parse(json), event));
         },
         timer(id) {

@@ -3819,3 +3819,73 @@ fn datastore_notifications_badges_and_cloud_apis_work_end_to_end() {
         .iter()
         .all(|b| b["owner"] != "TestBackendMilestone2"));
 }
+
+#[test]
+fn outbound_gateway_intercept_rewrites_drops_and_observes_frames() {
+    let mut rig = Rig::new();
+
+    rig.load(
+        "TestOutboundGateway",
+        r#"equicord.definePlugin({
+            gatewaySendBefore: {
+                IDENTIFY(d) {
+                    d.properties.browser = "Discord iOS";
+                    return d;
+                },
+                PRESENCE_UPDATE(d) {
+                    if (d.status === "invisible") return false;
+                    d.activities = [{ name: "Equicord Rust", type: 0 }];
+                    return d;
+                },
+                4(d) {
+                    d.self_deaf = true;
+                    return d;
+                },
+            },
+            gatewaySend: {
+                "*"(d, frame) {
+                    const seen = equicord.storage.get("seen", []);
+                    seen.push(`${frame.op}:${frame.name}`);
+                    equicord.storage.set("seen", seen);
+                }
+            }
+        })"#,
+    );
+
+    // 1. IDENTIFY (op 2) rewrite (PlatformSpoofer style)
+    let id_wire = json!({ "op": 2, "d": { "token": "redacted", "properties": { "browser": "Discord Client" } } }).to_string();
+    let id_key = "equicord:out:IDENTIFY";
+    let Some(Verdict::Replace(rewritten)) = rig.before(id_key, &json!({ "op": 2, "name": "IDENTIFY", "d": { "token": "redacted", "properties": { "browser": "Discord Client" } } }).to_string()) else {
+        panic!("expected IDENTIFY rewrite");
+    };
+    let parsed: Value = serde_json::from_str(&rewritten).unwrap();
+    assert_eq!(parsed["d"]["properties"]["browser"], "Discord iOS");
+
+    // 2. PRESENCE_UPDATE (op 3) rewrite & drop
+    let pres = json!({ "op": 3, "name": "PRESENCE_UPDATE", "d": { "status": "online", "activities": [] } }).to_string();
+    let Some(Verdict::Replace(pres_out)) = rig.before("equicord:out:PRESENCE_UPDATE", &pres) else {
+        panic!("expected PRESENCE_UPDATE rewrite");
+    };
+    let pres_val: Value = serde_json::from_str(&pres_out).unwrap();
+    assert_eq!(pres_val["d"]["activities"][0]["name"], "Equicord Rust");
+
+    let drop_pres = json!({ "op": 3, "name": "PRESENCE_UPDATE", "d": { "status": "invisible", "activities": [] } }).to_string();
+    assert!(matches!(rig.before("equicord:out:PRESENCE_UPDATE", &drop_pres), Some(Verdict::Drop)));
+
+    // 3. VOICE_STATE_UPDATE (op 4 registered by numeric opcode!)
+    let voice = json!({ "op": 4, "name": "VOICE_STATE_UPDATE", "d": { "guild_id": "g1", "channel_id": "c1", "self_deaf": false } }).to_string();
+    let Some(Verdict::Replace(voice_out)) = rig.before("equicord:out:VOICE_STATE_UPDATE", &voice) else {
+        panic!("expected VOICE_STATE_UPDATE rewrite");
+    };
+    let voice_val: Value = serde_json::from_str(&voice_out).unwrap();
+    assert_eq!(voice_val["d"]["self_deaf"], true);
+
+    // 4. Wildcard onSend observer
+    rig.after("equicord:out:IDENTIFY", &json!({ "op": 2, "name": "IDENTIFY", "d": {} }).to_string());
+    rig.after("equicord:out:VOICE_STATE_UPDATE", &voice);
+    assert_eq!(
+        rig.storage("TestOutboundGateway")["seen"],
+        json!(["2:IDENTIFY", "4:VOICE_STATE_UPDATE"])
+    );
+    let _ = id_wire;
+}

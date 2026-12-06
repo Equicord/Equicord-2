@@ -218,6 +218,158 @@ pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
     })
 }
 
+pub fn op_name(op: u8) -> &'static str {
+    match op {
+        1 => "HEARTBEAT",
+        2 => "IDENTIFY",
+        3 => "PRESENCE_UPDATE",
+        4 => "VOICE_STATE_UPDATE",
+        5 => "VOICE_SERVER_PING",
+        6 => "RESUME",
+        8 => "REQUEST_GUILD_MEMBERS",
+        13 => "CALL_CONNECT",
+        14 => "LAZY_REQUEST",
+        18 => "STREAM_CREATE",
+        19 => "STREAM_DELETE",
+        20 => "STREAM_WATCH",
+        21 => "STREAM_PING",
+        22 => "STREAM_SET_PAUSED",
+        28 => "REQUEST_FORUM_UNREADS",
+        30 => "REMOTE_COMMAND",
+        31 => "REQUEST_SOUNDBOARD_SOUNDS",
+        34 => "REQUEST_LAST_MESSAGES",
+        35 => "SEARCH_RECENT_MEMBERS",
+        37 => "GUILD_SUBSCRIPTIONS_BULK",
+        38 => "GUILD_CHANNELS_RESYNC",
+        39 => "REQUEST_CHANNEL_MEMBER_COUNT",
+        41 => "UPDATE_TIME_SPENT_SESSION_ID",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn has_outbound_listeners() -> bool {
+    ENTRIES
+        .read()
+        .is_ok_and(|entries| entries.iter().any(|e| e.event.starts_with("equicord:out:")))
+}
+
+fn outbound_handlers(key: &str) -> Vec<Handler> {
+    ENTRIES
+        .read()
+        .map(|entries| {
+            let named = |entry: &&Entry| entry.event == key;
+            let wildcard = |entry: &&Entry| {
+                entry.event == "equicord:out:*"
+                    && !entries.iter().filter(named).any(|other| {
+                        other.owner == entry.owner
+                            && matches!(
+                                (&other.handler, &entry.handler),
+                                (Handler::Before(_), Handler::Before(_)) | (Handler::After(_), Handler::After(_))
+                            )
+                    })
+            };
+            entries
+                .iter()
+                .filter(|entry| named(entry) || wildcard(entry))
+                .map(|entry| entry.handler.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub enum OutboundVerdict {
+    Pass,
+    Replace(String),
+    Drop,
+}
+
+pub struct OutboundDispatch {
+    event: String,
+    payload: String,
+    after: Vec<After>,
+    pub verdict: OutboundVerdict,
+}
+
+impl OutboundDispatch {
+    pub fn finish(self) {
+        if matches!(self.verdict, OutboundVerdict::Drop) {
+            return;
+        }
+        for handler in self.after {
+            handler(&self.event, &self.payload);
+        }
+    }
+}
+
+// Parses just the opcode of an outbound JSON frame (e.g. `{"op":3,"d":{...}}`).
+pub fn outbound_op(bytes: &[u8]) -> Option<u8> {
+    let envelope: BTreeMap<&str, &RawValue> = serde_json::from_slice(bytes).ok()?;
+    serde_json::from_str::<u8>(envelope.get("op")?.get()).ok()
+}
+
+// Runs outbound before/after handlers on a JSON wire frame `{"op":N,"d":...}`.
+// None means nobody listens to outbound frames for this op.
+pub fn outbound(frame: &[u8]) -> Option<OutboundDispatch> {
+    if !has_outbound_listeners() {
+        return None;
+    }
+    let mut envelope: BTreeMap<&str, &RawValue> = serde_json::from_slice(frame).ok()?;
+    let op: u8 = serde_json::from_str(envelope.get("op")?.get()).ok()?;
+    let name = op_name(op);
+    let key = format!("equicord:out:{name}");
+    let handlers = outbound_handlers(&key);
+    if handlers.is_empty() {
+        return None;
+    }
+    let d_raw = envelope.get("d").map_or("null", |raw| raw.get());
+    let mut current_d = d_raw.to_owned();
+    let mut changed = false;
+    let mut after = Vec::new();
+    let make_payload = |d: &str| format!(r#"{{"op":{op},"name":"{name}","d":{d}}}"#);
+
+    for handler in handlers {
+        match handler {
+            Handler::After(handler) => after.push(handler),
+            Handler::Before(handler) => match handler(&key, &make_payload(&current_d)) {
+                Verdict::Pass => {}
+                Verdict::Drop => {
+                    return Some(OutboundDispatch {
+                        event: key,
+                        payload: make_payload(&current_d),
+                        after: Vec::new(),
+                        verdict: OutboundVerdict::Drop,
+                    });
+                }
+                Verdict::Replace(next) => {
+                    if let Ok(parsed) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(&next) {
+                        if let Some(next_d) = parsed.get("d") {
+                            current_d = next_d.get().to_owned();
+                            changed = true;
+                        }
+                    } else {
+                        log(&format!("gateway: an outbound handler returned invalid JSON for {name}"));
+                    }
+                }
+            },
+        }
+    }
+
+    let verdict = if changed {
+        let raw = RawValue::from_string(current_d.clone()).ok()?;
+        envelope.insert("d", &raw);
+        let wire = serde_json::to_string(&envelope).ok()?;
+        OutboundVerdict::Replace(wire)
+    } else {
+        OutboundVerdict::Pass
+    };
+    Some(OutboundDispatch {
+        event: key,
+        payload: make_payload(&current_d),
+        after,
+        verdict,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +483,44 @@ mod tests {
             ["mine before kind", "other before wildcard", "mine after wildcard"]
         );
         ids.into_iter().for_each(remove);
+    }
+
+    #[test]
+    fn outbound_frames_rewrite_drop_and_observe() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let wire = br#"{"op":3,"d":{"status":"online","activities":[],"afk":false}}"#;
+        assert!(outbound(wire).is_none());
+
+        let owner = Owner::new();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let sink = seen.clone();
+        let id_before = before(owner, "equicord:out:PRESENCE_UPDATE", |_, data| {
+            let mut v: Value = serde_json::from_str(data).unwrap();
+            v["d"]["status"] = json!("dnd");
+            Verdict::Replace(v.to_string())
+        });
+        let id_after = after(owner, "equicord:out:*", move |_, data| {
+            *sink.lock().unwrap() = data.to_owned();
+        });
+
+        let dispatch = outbound(wire).unwrap();
+        let OutboundVerdict::Replace(rewritten) = &dispatch.verdict else {
+            panic!("expected Replace");
+        };
+        let parsed: Value = serde_json::from_str(rewritten).unwrap();
+        assert_eq!(parsed["op"], 3);
+        assert_eq!(parsed["d"]["status"], "dnd");
+        dispatch.finish();
+        let obs: Value = serde_json::from_str(&seen.lock().unwrap()).unwrap();
+        assert_eq!(obs["name"], "PRESENCE_UPDATE");
+        assert_eq!(obs["d"]["status"], "dnd");
+
+        remove(id_before);
+        let id_drop = before(owner, "equicord:out:PRESENCE_UPDATE", |_, _| Verdict::Drop);
+        let dropped = outbound(wire).unwrap();
+        assert!(matches!(dropped.verdict, OutboundVerdict::Drop));
+        remove(id_drop);
+        remove(id_after);
+        assert!(outbound(wire).is_none());
     }
 }

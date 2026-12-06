@@ -127,6 +127,10 @@ declare namespace Equicord {
         gateway?: Record<string, Listener>;
         /** Runs before Discord sees the event. Keep it fast, it holds the event for at most 100 ms. */
         gatewayBefore?: Record<string, Interceptor>;
+        /** Outbound gateway observers keyed by opcode name/number (e.g. "PRESENCE_UPDATE", "VOICE_STATE_UPDATE", "IDENTIFY", "*"). */
+        gatewaySend?: Record<string, (data: any, frame: OutboundGatewayFrame) => void>;
+        /** Outbound gateway interceptors keyed by opcode name/number. Return modified data, false to drop, or void. */
+        gatewaySendBefore?: Record<string, (data: any, frame: OutboundGatewayFrame) => any | false>;
         /** Runs before a message is sent. Change message.content to rewrite it, return { cancel: true } to stop it. */
         onBeforeMessageSend?(channelId: string, message: Equicord.OutgoingMessage): void | Equicord.Cancel;
         /** Runs before a message edit is saved. Change message.content to rewrite it, return { cancel: true } to stop it. */
@@ -281,6 +285,12 @@ declare namespace Equicord {
         readonly url: string;
         readonly busy: boolean;
     }
+
+    interface OutboundGatewayFrame {
+        readonly op: number;
+        readonly name: string;
+        d: any;
+    }
 }
 
 declare const equicord: {
@@ -359,6 +369,16 @@ declare const equicord: {
     readonly gateway: {
         on(event: string, handler: Equicord.Listener): () => void;
         before(event: string, handler: Equicord.Interceptor): () => void;
+        /** Intercepts outgoing Discord Gateway frames (IDENTIFY, PRESENCE_UPDATE, VOICE_STATE_UPDATE, etc.). */
+        beforeSend(
+            opOrName: string | number,
+            handler: (data: any, frame: Equicord.OutboundGatewayFrame) => any | false,
+        ): () => void;
+        /** Observes outgoing Discord Gateway frames after send. */
+        onSend(
+            opOrName: string | number,
+            handler: (data: any, frame: Equicord.OutboundGatewayFrame) => void,
+        ): () => void;
     };
     /** Rejects when the status is not 2xx. The error has the response fields on it. */
     readonly RestAPI: {

@@ -426,6 +426,10 @@ unsafe fn text(field: *const u8) -> Option<String> {
 // None before Phoenix has a client, or when the user is not cached.
 #[cfg(any(windows, target_os = "macos"))]
 pub fn get(id: u64) -> Option<Value> {
+    let client = crate::api::rest::core();
+    if client == 0 {
+        return None;
+    }
     let store = STORE
         .get_or_init(|| {
             let store = Image::host()
@@ -437,10 +441,6 @@ pub fn get(id: u64) -> Option<Value> {
             store.ok()
         })
         .as_ref()?;
-    let client = crate::api::rest::core();
-    if client == 0 {
-        return None;
-    }
     // SAFETY: the same calls the avatar URL builder makes. The guard holds the read
     // lock until release, and the record is only read while it is held.
     unsafe {

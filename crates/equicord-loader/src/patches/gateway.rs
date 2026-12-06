@@ -1,20 +1,38 @@
-// Phoenix's gateway session hands every inflated frame to one function. The frame
-// is {ptr, len}, or {null, &Vec {cap, ptr, len}}. The slice form is only borrowed.
+// Phoenix's gateway session hands every inflated inbound frame to one function
+// (`frame_handler`), and sends outbound frames through `SendQueue::push_foreground`
+// (for client commands) and `encode_outbound_message` (for all frames including
+// IDENTIFY/HEARTBEAT/RESUME).
 
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::api::gateway;
+#[cfg(not(target_arch = "aarch64"))]
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+
+use crate::api::gateway::{self, OutboundVerdict};
 use crate::log;
 use crate::utils::arguments;
+#[cfg(target_arch = "aarch64")]
+use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 
 type Handle = extern "C-unwind" fn(*mut u8, *mut u8, *const [usize; 2], u64, u8, *mut u8) -> *mut u8;
+type PushFg = extern "C-unwind" fn(*mut u8, *mut [usize; 3]);
+#[cfg(not(target_arch = "aarch64"))]
+type EncodeOutbound = extern "C-unwind" fn(*mut u8, *const u8, *mut [usize; 3]) -> *mut u8;
+type PhoenixAlloc = extern "C" fn(usize, usize) -> *mut u8;
+type PhoenixDropString = extern "C-unwind" fn(*mut [usize; 3]);
+
 const ARGUMENTS: usize = 6;
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static ETF_SEEN: AtomicBool = AtomicBool::new(false);
+
+static OUT_PUSH_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static OUT_ENCODE_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static PHOENIX_ALLOC: AtomicUsize = AtomicUsize::new(0);
+static PHOENIX_DROP_STRING: AtomicUsize = AtomicUsize::new(0);
 
 // Phoenix panics may unwind through here.
 extern "C-unwind" fn detour(
@@ -55,8 +73,146 @@ extern "C-unwind" fn detour(
         }
         None => original(out, session, frame, now, compressed, events),
     };
-    let _ = catch_unwind(std::panic::AssertUnwindSafe(|| dispatch.finish()));
+    let _ = catch_unwind(AssertUnwindSafe(|| dispatch.finish()));
     result
+}
+
+// SAFETY: `text` must point to a valid Phoenix Rust `String` laid out as `[cap, ptr, len]`.
+unsafe fn phoenix_string_bytes<'a>(text: *const [usize; 3]) -> &'a [u8] {
+    let [_, ptr, len] = *text;
+    if ptr == 0 || len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr as *const u8, len)
+    }
+}
+
+// Replaces `*text` with a fresh Phoenix-allocated `String` containing `next` and drops
+// the old Phoenix `String` with Phoenix's own destructor.
+// SAFETY: `text` must point to a valid Phoenix `String`; alloc/drop must be initialized.
+unsafe fn replace_phoenix_string(text: *mut [usize; 3], next: &str) {
+    let alloc_addr = PHOENIX_ALLOC.load(Ordering::Acquire);
+    let drop_addr = PHOENIX_DROP_STRING.load(Ordering::Acquire);
+    if alloc_addr == 0 || drop_addr == 0 || next.is_empty() {
+        return;
+    }
+    let alloc: PhoenixAlloc = std::mem::transmute(alloc_addr);
+    let drop_string: PhoenixDropString = std::mem::transmute(drop_addr);
+    let ptr = alloc(next.len(), 1);
+    if ptr.is_null() {
+        return;
+    }
+    std::ptr::copy_nonoverlapping(next.as_ptr(), ptr, next.len());
+    drop_string(text);
+    *text = [next.len(), ptr as usize, next.len()];
+}
+
+extern "C-unwind" fn push_fg_detour(queue: *mut u8, text: *mut [usize; 3]) {
+    // SAFETY: installed before any gateway session runs.
+    let original: PushFg = unsafe { std::mem::transmute(OUT_PUSH_TRAMP.load(Ordering::Acquire)) };
+    if !gateway::has_outbound_listeners() {
+        return original(queue, text);
+    }
+    // SAFETY: `text` is a valid Phoenix `String` being pushed into `SendQueue`.
+    let bytes = unsafe { phoenix_string_bytes(text) };
+    let Some(dispatch) = catch_unwind(|| gateway::outbound(bytes)).ok().flatten() else {
+        return original(queue, text);
+    };
+    match &dispatch.verdict {
+        OutboundVerdict::Drop => {
+            log("gateway: a plugin dropped an outbound command");
+            let drop_addr = PHOENIX_DROP_STRING.load(Ordering::Acquire);
+            if drop_addr != 0 {
+                // SAFETY: caller transferred ownership of `text` to `push_foreground`.
+                let drop_string: PhoenixDropString = unsafe { std::mem::transmute(drop_addr) };
+                drop_string(text);
+                return;
+            }
+            original(queue, text);
+        }
+        OutboundVerdict::Replace(next) => {
+            // SAFETY: replaces `*text` using Phoenix's allocator and destructor.
+            unsafe { replace_phoenix_string(text, next) };
+            original(queue, text);
+            let _ = catch_unwind(AssertUnwindSafe(|| dispatch.finish()));
+        }
+        OutboundVerdict::Pass => {
+            original(queue, text);
+            let _ = catch_unwind(AssertUnwindSafe(|| dispatch.finish()));
+        }
+    }
+}
+
+fn should_intercept_at_encode(bytes: &[u8]) -> bool {
+    // Foreground commands already ran through `push_fg_detour`; intercept protocol frames
+    // (HEARTBEAT=1, IDENTIFY=2, RESUME=6) and background queue commands (30, 38) here.
+    matches!(gateway::outbound_op(bytes), Some(1 | 2 | 6 | 30 | 38))
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_gateway_encode_entry",
+    "_eq_gateway_encode_entry:",
+    "mov x2, x8",
+    "b _eq_gateway_encode_detour",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C-unwind" {
+    fn eq_gateway_encode_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C-unwind" fn eq_gateway_encode_detour(
+    session: *const u8,
+    text: *mut [usize; 3],
+    out: *mut u8,
+) -> arm64::Pair {
+    let tramp = OUT_ENCODE_TRAMP.load(Ordering::Acquire);
+    let call = || unsafe { arm64::call_sret(tramp, out, [session as usize, text as usize, 0, 0, 0, 0, 0, 0]) };
+    if !gateway::has_outbound_listeners() {
+        return call();
+    }
+    // SAFETY: `text` is a valid Phoenix `String`.
+    let bytes = unsafe { phoenix_string_bytes(text) };
+    if !should_intercept_at_encode(bytes) {
+        return call();
+    }
+    let Some(dispatch) = catch_unwind(|| gateway::outbound(bytes)).ok().flatten() else {
+        return call();
+    };
+    if let OutboundVerdict::Replace(next) = &dispatch.verdict {
+        // SAFETY: replaces `*text` using Phoenix's allocator and destructor.
+        unsafe { replace_phoenix_string(text, next) };
+    }
+    let res = call();
+    let _ = catch_unwind(AssertUnwindSafe(|| dispatch.finish()));
+    res
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+extern "C-unwind" fn encode_detour(out: *mut u8, session: *const u8, text: *mut [usize; 3]) -> *mut u8 {
+    // SAFETY: installed before any gateway session runs.
+    let original: EncodeOutbound = unsafe { std::mem::transmute(OUT_ENCODE_TRAMP.load(Ordering::Acquire)) };
+    if !gateway::has_outbound_listeners() {
+        return original(out, session, text);
+    }
+    // SAFETY: `text` is a valid Phoenix `String`.
+    let bytes = unsafe { phoenix_string_bytes(text) };
+    if !should_intercept_at_encode(bytes) {
+        return original(out, session, text);
+    }
+    let Some(dispatch) = catch_unwind(|| gateway::outbound(bytes)).ok().flatten() else {
+        return original(out, session, text);
+    };
+    if let OutboundVerdict::Replace(next) = &dispatch.verdict {
+        // SAFETY: replaces `*text` using Phoenix's allocator and destructor.
+        unsafe { replace_phoenix_string(text, next) };
+    }
+    let res = original(out, session, text);
+    let _ = catch_unwind(AssertUnwindSafe(|| dispatch.finish()));
+    res
 }
 
 fn frame(image: &Image) -> Result<usize, String> {
@@ -88,15 +244,197 @@ fn frame(image: &Image) -> Result<usize, String> {
     Ok(target)
 }
 
+#[derive(Debug, PartialEq)]
+struct Outbound {
+    encode: usize,
+    push_fg: usize,
+    alloc: usize,
+    drop_string: usize,
+}
+
+fn locate_alloc_in_encode_wire(image: &Image, (start, end): (usize, usize)) -> Result<usize, String> {
+    let bytes = image.read(start, end - start).ok_or("gateway: encode_wire unreadable")?;
+    #[cfg(target_arch = "aarch64")]
+    if image.arm64 {
+        let insns: Vec<(usize, Ins)> = bytes
+            .chunks_exact(4)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let at = start + i * 4;
+                (at, arm64::decode(u32::from_le_bytes(chunk.try_into().unwrap()), at))
+            })
+            .collect();
+        let mut found = Vec::new();
+        for (i, &(_, ins)) in insns.iter().enumerate() {
+            let Ins::Bl(target) = ins else { continue };
+            if (start..end).contains(&target) {
+                continue;
+            }
+            let before = &insns[i.saturating_sub(4)..i];
+            let after = &insns[i + 1..insns.len().min(i + 8)];
+            let sets_one_one = before.iter().any(|&(_, w)| matches!(w, Ins::Mov { rd: 0, imm: 1 }))
+                && before.iter().any(|&(_, w)| matches!(w, Ins::Mov { rd: 1, imm: 1 }));
+            let writes_etf = after.iter().any(|&(_, w)| matches!(w, Ins::Mov { imm: 0x83, .. }));
+            if sets_one_one && writes_etf {
+                found.push(target);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        let [alloc] = found[..] else {
+            return Err(format!("gateway: alloc not unique ({} matches)", found.len()));
+        };
+        return Ok(alloc);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    if !image.arm64 {
+        let code: Vec<_> = Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        let mut found = Vec::new();
+        for (i, ins) in code.iter().enumerate() {
+            if ins.mnemonic() != Mnemonic::Call || ins.op0_kind() != OpKind::NearBranch64 {
+                continue;
+            }
+            let target = ins.near_branch_target() as usize;
+            if (start..end).contains(&target) {
+                continue;
+            }
+            let after = &code[i + 1..code.len().min(i + 10)];
+            let writes_etf = after.iter().any(|w| {
+                w.mnemonic() == Mnemonic::Mov
+                    && matches!(w.op1_kind(), OpKind::Immediate8 | OpKind::Immediate32)
+                    && (w.immediate8() == 0x83 || w.immediate32() == 0x83)
+            });
+            if writes_etf {
+                found.push(target);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        let [alloc] = found[..] else {
+            return Err(format!("gateway: alloc not unique ({} matches)", found.len()));
+        };
+        return Ok(alloc);
+    }
+    Err("gateway: alloc locator unsupported for image arch".to_owned())
+}
+
+fn locate_outbound(image: &Image) -> Result<Outbound, String> {
+    // 1. "<token>" -> log_outbound_frame -> unique caller encode_outbound_message.
+    let mut loggers: Vec<(usize, usize)> = image
+        .find(b"<token>")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|lea| image.function_bounds(lea))
+        .collect();
+    loggers.sort_unstable();
+    loggers.dedup();
+    let [(log_start, _)] = loggers[..] else {
+        return Err(format!(
+            "gateway: outbound logger not unique ({} matches)",
+            loggers.len()
+        ));
+    };
+    let mut encoders: Vec<(usize, usize)> = image
+        .call_refs(log_start)
+        .into_iter()
+        .filter_map(|site| image.function_bounds(site))
+        .collect();
+    encoders.sort_unstable();
+    encoders.dedup();
+    let [(enc_start, enc_end)] = encoders[..] else {
+        return Err(format!(
+            "gateway: outbound encoder not unique ({} matches)",
+            encoders.len()
+        ));
+    };
+    let enc_calls: Vec<usize> = image
+        .calls_in(enc_start, enc_end)
+        .into_iter()
+        .map(|(_, target)| target)
+        .filter(|target| !(enc_start..enc_end).contains(target))
+        .collect();
+    let log_pos = enc_calls
+        .iter()
+        .position(|&t| t == log_start)
+        .ok_or("gateway: logger call missing in encoder")?;
+    let encode_wire = *enc_calls
+        .get(log_pos + 1)
+        .ok_or("gateway: encode_wire callee missing")?;
+    let drop_string = *enc_calls
+        .get(log_pos + 2)
+        .ok_or("gateway: drop_string callee missing")?;
+    let wire_bounds = image
+        .function_bounds(encode_wire)
+        .filter(|&(from, _)| from == encode_wire)
+        .ok_or("gateway: encode_wire bounds missing")?;
+    let alloc = locate_alloc_in_encode_wire(image, wire_bounds)?;
+
+    // 2. "gateway: background request dropped" -> push_command -> push_foreground.
+    let mut cmd_fns: Vec<(usize, usize)> = image
+        .find(b"gateway: background request dropped")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|lea| image.function_bounds(lea))
+        .collect();
+    cmd_fns.sort_unstable();
+    cmd_fns.dedup();
+    let [(cmd_start, cmd_end)] = cmd_fns[..] else {
+        return Err(format!(
+            "gateway: push_command not unique ({} matches)",
+            cmd_fns.len()
+        ));
+    };
+    let cmd_calls: Vec<usize> = image
+        .calls_in(cmd_start, cmd_end)
+        .into_iter()
+        .map(|(_, target)| target)
+        .filter(|target| !(cmd_start..cmd_end).contains(target))
+        .collect();
+    if cmd_calls.len() < 3 || cmd_calls[0] != cmd_calls[2] {
+        return Err("gateway: push_command call shape changed".to_owned());
+    }
+    let push_fg = cmd_calls[1];
+
+    Ok(Outbound {
+        encode: enc_start,
+        push_fg,
+        alloc,
+        drop_string,
+    })
+}
+
 pub fn install(image: &Image) -> String {
     let target = match frame(image) {
         Ok(target) => target,
         Err(error) => return error,
     };
     // SAFETY: target starts the frame handler and the detour matches its ABI.
-    match unsafe { Hook::install(target, detour as *const () as usize, &TRAMPOLINE) } {
+    let inbound_status = match unsafe { Hook::install(target, detour as *const () as usize, &TRAMPOLINE) } {
         Ok(_) => format!("gateway: hooked at {target:#x}"),
-        Err(err) => format!("gateway: hook failed: {err}"),
+        Err(err) => return format!("gateway: hook failed: {err}"),
+    };
+    match locate_outbound(image) {
+        Ok(out) => {
+            PHOENIX_ALLOC.store(out.alloc, Ordering::Release);
+            PHOENIX_DROP_STRING.store(out.drop_string, Ordering::Release);
+            #[cfg(target_arch = "aarch64")]
+            let enc_detour = eq_gateway_encode_entry as *const () as usize;
+            #[cfg(not(target_arch = "aarch64"))]
+            let enc_detour = encode_detour as *const () as usize;
+            // SAFETY: both targets start their respective Phoenix functions and detours match their ABIs.
+            let push_ok = unsafe { Hook::install(out.push_fg, push_fg_detour as *const () as usize, &OUT_PUSH_TRAMP) };
+            let enc_ok = unsafe { Hook::install(out.encode, enc_detour, &OUT_ENCODE_TRAMP) };
+            match (push_ok, enc_ok) {
+                (Ok(_), Ok(_)) => format!(
+                    "{inbound_status}, outbound hooked at {:#x} and {:#x}",
+                    out.push_fg, out.encode
+                ),
+                (Err(e), _) | (_, Err(e)) => format!("{inbound_status} (outbound hook failed: {e})"),
+            }
+        }
+        Err(err) => format!("{inbound_status} (outbound unavailable: {err})"),
     }
 }
 
@@ -113,6 +451,21 @@ mod tests {
             };
             let frame = super::frame(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
             Pins::open(&image, "gateway").address("frame_handler", frame);
+        }
+    }
+
+    #[test]
+    fn locates_the_outbound_gateway_hooks() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            let out = super::locate_outbound(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            let mut pins = Pins::open(&image, "gateway_outbound");
+            pins.address("encode", out.encode);
+            pins.address("push_fg", out.push_fg);
+            pins.address("alloc", out.alloc);
+            pins.address("drop_string", out.drop_string);
         }
     }
 }

@@ -229,6 +229,28 @@ impl PhoenixMirror {
         WireFrame { raw: parsed, dropped }
     }
 
+    /// Mirrors `patches/gateway.rs::{push_fg_detour, encode_detour}`: serializes an outbound
+    /// client frame `{"op": op, "d": d}`, feeds raw wire bytes through `api::gateway::outbound()`,
+    /// and returns `Some(parsed_wire_frame)` if sent or `None` if dropped by a plugin.
+    #[allow(dead_code)]
+    fn send_gateway(&mut self, op: u8, d: Value) -> Option<Value> {
+        let wire = json!({ "op": op, "d": d }).to_string();
+        let Some(dispatch) = gateway::outbound(wire.as_bytes()) else {
+            return Some(json!({ "op": op, "d": d }));
+        };
+        let out = match &dispatch.verdict {
+            gateway::OutboundVerdict::Drop => None,
+            gateway::OutboundVerdict::Pass => Some(json!({ "op": op, "d": d })),
+            gateway::OutboundVerdict::Replace(next) => Some(
+                serde_json::from_str(next)
+                    .unwrap_or_else(|e| panic!("gateway::outbound produced invalid JSON for op {op}: {e}")),
+            ),
+        };
+        dispatch.finish();
+        self.sync();
+        out
+    }
+
     /// Mirrors Phoenix's own client store updates from the post-hook Gateway frame.
     fn apply_client_state(&mut self, event: &str, d: &Value) {
         match event {

@@ -717,13 +717,21 @@ impl Engine {
                 .get(&(kind.to_owned(), event.to_owned()))
                 .map(|(_, names)| names)
         };
+        let wildcard = if event.starts_with("equicord:out:") {
+            Some("equicord:out:*")
+        } else if !event.starts_with("equicord:") {
+            Some("*")
+        } else {
+            None
+        };
         self.loaded
             .iter()
             .enumerate()
             .filter(|(_, loaded)| {
                 loaded.running
-                    && [event, "*"]
+                    && [Some(event), wildcard]
                         .into_iter()
+                        .flatten()
                         .filter_map(listed)
                         .flatten()
                         .any(|name| name == loaded.plugin.name)

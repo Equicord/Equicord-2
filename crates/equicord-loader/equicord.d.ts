@@ -232,6 +232,23 @@ declare namespace Equicord {
         openExternal?(url: string): void;
         copyToClipboard?(text: string): boolean;
         readClipboard?(): string;
+        getDebugInfo?(): {
+            equicordVersion: string;
+            gitHash: string;
+            os: string;
+            arch: string;
+            exe: string;
+            totalPlugins: number;
+            enabledCount: number;
+            enabledPlugins: string[];
+            userplugins: string[];
+            extensionCounts: Record<string, number>;
+            badgeCount: number;
+            noticeCount: number;
+            styleCount: number;
+            commandCount: number;
+            summary: string;
+        };
     }
 
     interface DataStoreHandle {
@@ -485,6 +502,51 @@ declare const equicord: {
     readonly files: {
         pickJson(): Promise<string | null>;
         saveJson(defaultName: string, content: string): Promise<boolean>;
+    };
+    /** Cached Discord user settings from Gateway READY / USER_SETTINGS_UPDATE + REST PATCH helper. */
+    readonly userSettings: {
+        get<T = any>(key: string, fallback?: T): T;
+        getAll(): Record<string, any>;
+        getProto(): string | null;
+        update(patch: Record<string, any>): Promise<Equicord.Response>;
+        onChange(handler: (data: Record<string, any>, event: string) => void): () => void;
+    };
+    /** Managed audio player handles & URL/volume processor chain (@api/AudioPlayer parity). */
+    readonly audio: {
+        registerProcessor(
+            id: string,
+            fn: (input: { url: string; volume: number; speed: number; }) => string | Partial<{ url: string; volume: number; speed: number; }> | void,
+        ): () => void;
+        unregisterProcessor(id: string): boolean;
+        resolve(url: string, opts?: { volume?: number; speed?: number; }): { url: string; volume: number; speed: number; };
+        createPlayer(url: string, opts?: { volume?: number; speed?: number; loop?: boolean; persistent?: boolean; }): {
+            readonly id: number;
+            play(): void;
+            stop(): void;
+            setVolume(volume: number): void;
+            setSpeed(speed: number): void;
+            setUrl(url: string): void;
+            isPlaying(): boolean;
+            delete(): void;
+        };
+        list(): Array<{ id: number; owner: string; url: string; volume: number; speed: number; loop: boolean; playing: boolean; }>;
+    };
+    /** Strict localhost-only UDP & RFC 6455 WebSocket client for desktop companion apps (XSOverlay, Orbolay, Tidal). */
+    readonly localSocket: {
+        sendUdp(port: number, payload: string | Record<string, any>): number;
+        connectWs(
+            url: string,
+            callbacks?: {
+                onOpen?: () => void;
+                onMessage?: (data: string) => void;
+                onClose?: (code?: number) => void;
+                onError?: (message?: string) => void;
+            },
+        ): {
+            readonly id: number;
+            send(payload: string | Record<string, any>): void;
+            close(): boolean;
+        };
     };
 };
 

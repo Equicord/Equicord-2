@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, stores, notifications } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, notifications, localSocket } = equicord;
 
 const settings = definePluginSettings({
     webSocketPort: {
@@ -75,12 +75,79 @@ const settings = definePluginSettings({
     },
 });
 
+let wsHandle: ReturnType<typeof localSocket.connectWs> | null = null;
+let wsOpen = false;
+
+function forwardToXSOverlay(title: string, content: string) {
+    const baseTimeout = Number(settings.store.timeout) || 3;
+    const timeout = settings.store.lengthBasedTimeout
+        ? Math.min(10, baseTimeout + Math.floor(content.length / 40))
+        : baseTimeout;
+    const notif = {
+        type: 1,
+        timeout,
+        height: 110,
+        opacity: Number(settings.store.opacity) || 1,
+        volume: Number(settings.store.volume) || 0.2,
+        audioPath: settings.store.soundPath || "default",
+        title,
+        content,
+        useBase64Icon: false,
+        icon: "default",
+        sourceApp: "Equicord",
+    };
+    const port = Math.max(1, Math.min(65535, Number(settings.store.webSocketPort) || 42070));
+    try {
+        if (settings.store.preferUDP) {
+            localSocket.sendUdp(port, notif);
+        } else if (wsHandle && wsOpen) {
+            wsHandle.send({
+                sender: "Equicord",
+                target: "xsoverlay",
+                command: "SendNotification",
+                jsonData: JSON.stringify(notif),
+                rawData: null,
+            });
+        }
+    } catch {
+        // XSOverlay not running locally; ignore silently
+    }
+}
+
 definePlugin({
     name: "XSOverlay",
     description: "Forwards discord notifications to XSOverlay, for easy viewing in VR",
     tags: ["Notifications"],
     authors: [{ name: "nyako", id: "118437263754395652" }],
     settings,
+
+    start() {
+        if (!settings.store.preferUDP) {
+            const port = Math.max(1, Math.min(65535, Number(settings.store.webSocketPort) || 42070));
+            try {
+                wsHandle = localSocket.connectWs(`ws://127.0.0.1:${port}/?client=Equicord`, {
+                    onOpen() {
+                        wsOpen = true;
+                    },
+                    onClose() {
+                        wsOpen = false;
+                        wsHandle = null;
+                    },
+                    onError() {
+                        wsOpen = false;
+                    },
+                });
+            } catch {
+                wsHandle = null;
+            }
+        }
+    },
+
+    stop() {
+        wsOpen = false;
+        wsHandle?.close();
+        wsHandle = null;
+    },
 
     gateway: {
         CALL_UPDATE(data: Record<string, any>) {
@@ -89,11 +156,10 @@ definePlugin({
             const ringing: string[] = Array.isArray(data?.ringing) ? data.ringing.map(String) : [];
             if (!ringing.includes(me)) return;
             const ch = stores.channel(String(data.channel_id ?? ""));
-            notifications.show({
-                title: "XSOverlay: Incoming call",
-                body: `${ch?.name || "Call"} is calling you...`,
-                color: settings.store.pingColor,
-            });
+            const title = "XSOverlay: Incoming call";
+            const body = `${ch?.name || "Call"} is calling you...`;
+            forwardToXSOverlay(title, body);
+            notifications.show({ title, body, color: settings.store.pingColor });
         },
         MESSAGE_CREATE(data: Record<string, any>) {
             if (!data?.content) return;
@@ -107,11 +173,10 @@ definePlugin({
             if (!isGuild && ch?.type === 3 && !settings.store.groupDmNotifications) return;
             if (!isGuild && ch?.type !== 3 && !settings.store.dmNotifications) return;
             const author = String(data?.author?.username ?? "User");
-            notifications.show({
-                title: isGuild ? `${author} (#${ch?.name || cid})` : author,
-                body: String(data.content).slice(0, 200),
-                color: settings.store.pingColor,
-            });
+            const title = isGuild ? `${author} (#${ch?.name || cid})` : author;
+            const body = String(data.content).slice(0, 200);
+            forwardToXSOverlay(title, body);
+            notifications.show({ title, body, color: settings.store.pingColor });
         },
     },
 });

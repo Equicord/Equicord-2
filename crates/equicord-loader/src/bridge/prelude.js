@@ -4,6 +4,7 @@
     const handlers = { before: new Map(), after: new Map() };
     const timers = new Map();
     const requests = new Map();
+    const localWsCallbacks = new Map();
     let plugin = null;
     let nextRequest = 1;
 
@@ -983,6 +984,124 @@
                 return JSON.parse(host.styleOp("list", "{}")).value ?? [];
             },
         }),
+        userSettings: Object.freeze({
+            get(key, fallback) {
+                const res = JSON.parse(host.userSettingsOp("get", JSON.stringify({ key: String(key) })));
+                return res.value === null || res.value === undefined ? fallback : res.value;
+            },
+            getAll() {
+                return JSON.parse(host.userSettingsOp("getAll", "{}")).value ?? {};
+            },
+            getProto() {
+                return JSON.parse(host.userSettingsOp("getProto", "{}")).value ?? null;
+            },
+            update(patch) {
+                const body = patch && typeof patch === "object" ? patch : {};
+                host.userSettingsOp("applyPatch", JSON.stringify({ patch: body }));
+                return equicord.RestAPI.patch({ url: "/users/@me/settings", body });
+            },
+            onChange(handler) {
+                const off1 = listen("after")("USER_SETTINGS_UPDATE", data => handler(data, "USER_SETTINGS_UPDATE"));
+                const off2 = listen("after")("USER_SETTINGS_PROTO_UPDATE", data => handler(data, "USER_SETTINGS_PROTO_UPDATE"));
+                return () => { off1(); off2(); };
+            },
+        }),
+        audio: (() => {
+            const processors = new Map();
+            const resolveAudio = (url, opts = {}) => {
+                let state = { url: String(url), volume: Number(opts?.volume ?? 1), speed: Number(opts?.speed ?? 1) };
+                for (const fn of processors.values()) {
+                    try {
+                        const next = fn(state);
+                        if (typeof next === "string" && next) state = { ...state, url: next };
+                        else if (next && typeof next === "object") state = { ...state, ...next };
+                    } catch { }
+                }
+                return state;
+            };
+            return Object.freeze({
+                registerProcessor(id, fn) {
+                    const key = String(id);
+                    processors.set(key, fn);
+                    return () => { processors.delete(key); };
+                },
+                unregisterProcessor(id) {
+                    return processors.delete(String(id));
+                },
+                resolve: resolveAudio,
+                createPlayer(url, opts = {}) {
+                    let curUrl = String(url);
+                    let curVol = Number(opts?.volume ?? 1);
+                    let curSpeed = Number(opts?.speed ?? 1);
+                    let curLoop = Boolean(opts?.loop);
+                    const created = JSON.parse(host.audioOp("create", JSON.stringify({
+                        url: curUrl, volume: curVol, speed: curSpeed, loop: curLoop,
+                    })));
+                    if (created.error !== undefined) throw new Error(created.error);
+                    const id = created.id;
+                    return Object.freeze({
+                        id,
+                        play() {
+                            const resolved = resolveAudio(curUrl, { volume: curVol, speed: curSpeed });
+                            const res = JSON.parse(host.audioOp("play", JSON.stringify({
+                                id, url: resolved.url, volume: resolved.volume, speed: resolved.speed,
+                            })));
+                            if (res.error !== undefined) throw new Error(res.error);
+                        },
+                        stop() {
+                            return Boolean(JSON.parse(host.audioOp("stop", JSON.stringify({ id }))).ok);
+                        },
+                        setVolume(v) {
+                            curVol = Number(v);
+                            host.audioOp("update", JSON.stringify({ id, volume: curVol }));
+                        },
+                        setSpeed(s) {
+                            curSpeed = Number(s);
+                            host.audioOp("update", JSON.stringify({ id, speed: curSpeed }));
+                        },
+                        setUrl(u) {
+                            curUrl = String(u);
+                            host.audioOp("update", JSON.stringify({ id, url: curUrl }));
+                        },
+                        isPlaying() {
+                            return Boolean(JSON.parse(host.audioOp("isPlaying", JSON.stringify({ id }))).value);
+                        },
+                        delete() {
+                            return Boolean(JSON.parse(host.audioOp("delete", JSON.stringify({ id }))).ok);
+                        },
+                    });
+                },
+                list() {
+                    return JSON.parse(host.audioOp("list", "{}")).value ?? [];
+                },
+            });
+        })(),
+        localSocket: Object.freeze({
+            sendUdp(port, payload) {
+                const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+                const res = JSON.parse(host.localSocketOp("sendUdp", JSON.stringify({ port: Number(port) | 0, data })));
+                if (res.error !== undefined) throw new Error(res.error);
+                return Number(res.bytes ?? 0);
+            },
+            connectWs(url, callbacks = {}) {
+                const res = JSON.parse(host.localSocketOp("connectWs", JSON.stringify({ url: String(url) })));
+                if (res.error !== undefined) throw new Error(res.error);
+                const id = res.id;
+                localWsCallbacks.set(id, callbacks ?? {});
+                return Object.freeze({
+                    id,
+                    send(payload) {
+                        const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+                        const out = JSON.parse(host.localSocketOp("sendWs", JSON.stringify({ id, data })));
+                        if (out.error !== undefined) throw new Error(out.error);
+                    },
+                    close() {
+                        localWsCallbacks.delete(id);
+                        return Boolean(JSON.parse(host.localSocketOp("closeWs", JSON.stringify({ id }))).ok);
+                    },
+                });
+            },
+        }),
     });
 
     const define = (name, value) => Object.defineProperty(globalThis, name, { value, enumerable: false });
@@ -1035,6 +1154,7 @@
             for (const id of timers.keys()) host.clearTimer(id);
             timers.clear();
             registeredCommands.clear();
+            localWsCallbacks.clear();
         },
         before(event, json) {
             let value = JSON.parse(json);
@@ -1114,6 +1234,18 @@
             const def = plugin?.settings?.def[key];
             if (typeof def?.onAction === "function") {
                 guard(`uiAction ${key}:${action}`, () => def.onAction(action, value));
+            }
+        },
+        localWsEvent(id, kind, json) {
+            const cb = localWsCallbacks.get(id);
+            if (!cb) return;
+            const parsed = JSON.parse(json);
+            if (kind === "open") guard("localWs.open", () => cb.onOpen?.());
+            else if (kind === "message") guard("localWs.message", () => cb.onMessage?.(parsed.data));
+            else if (kind === "error") guard("localWs.error", () => cb.onError?.(parsed.message));
+            else if (kind === "close") {
+                localWsCallbacks.delete(id);
+                guard("localWs.close", () => cb.onClose?.(parsed.code));
             }
         },
     };

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, native, audio, messages } = equicord;
 
 const OVERRIDES_KEY = "soundOverrides";
 
@@ -37,6 +37,8 @@ const settings = definePluginSettings({
     },
 });
 
+let unregisterProc: (() => void) | null = null;
+
 definePlugin({
     name: "CustomSounds",
     description: "Customize Discord's sounds.",
@@ -46,4 +48,43 @@ definePlugin({
         { name: "TheKodeToad", id: "706152404072267788" },
     ],
     settings,
+
+    start() {
+        unregisterProc = audio.registerProcessor("custom-sounds", input => {
+            const overrides = storage.get<Record<string, string>>(OVERRIDES_KEY, {});
+            for (const [needle, replacement] of Object.entries(overrides)) {
+                if (needle && replacement && input.url.includes(needle)) {
+                    return { url: replacement };
+                }
+            }
+        });
+    },
+
+    stop() {
+        unregisterProc?.();
+        unregisterProc = null;
+    },
+
+    commands: [
+        {
+            name: "customsound",
+            description: "Set or clear a custom sound override (usage: /customsound set <match> <https-url> | clear)",
+            execute(ctx) {
+                const sub = (ctx.args[0] || "").toLowerCase();
+                if (sub === "set" && ctx.args[1] && ctx.args[2]?.startsWith("https://")) {
+                    const overrides = { ...storage.get<Record<string, string>>(OVERRIDES_KEY, {}) };
+                    overrides[ctx.args[1]] = ctx.args[2];
+                    storage.set(OVERRIDES_KEY, overrides);
+                    messages.sendBotMessage(ctx.channelId, `Custom sound override saved for "${ctx.args[1]}".`);
+                } else if (sub === "clear") {
+                    storage.set(OVERRIDES_KEY, {});
+                    messages.sendBotMessage(ctx.channelId, "Cleared all custom sound overrides.");
+                } else {
+                    const count = Object.keys(storage.get<Record<string, string>>(OVERRIDES_KEY, {})).length;
+                    messages.sendBotMessage(ctx.channelId, `CustomSounds: ${count} override(s). Usage: /customsound set <match> <https-url>`);
+                }
+                return { cancel: true };
+            },
+        },
+    ],
 });

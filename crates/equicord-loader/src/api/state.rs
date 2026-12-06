@@ -48,6 +48,8 @@ pub fn interested(event: &str) -> bool {
         event,
         "READY"
             | "USER_UPDATE"
+            | "USER_SETTINGS_UPDATE"
+            | "USER_SETTINGS_PROTO_UPDATE"
             | "SESSIONS_REPLACE"
             | "GUILD_CREATE"
             | "GUILD_UPDATE"
@@ -72,6 +74,7 @@ pub fn reset() {
     if let Ok(mut guard) = STATE.write() {
         *guard = None;
     }
+    crate::api::user_settings::reset();
 }
 
 fn record_user(state: &mut ClientState, user: &Value) {
@@ -259,6 +262,7 @@ pub fn ingest(event: &str, data_json: &str) {
     let Ok(data) = serde_json::from_str::<Value>(data_json) else {
         return;
     };
+    crate::api::user_settings::ingest(event, &data);
     with_state_mut(|state| match event {
         "READY" => {
             state.users.clear();

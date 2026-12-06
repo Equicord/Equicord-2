@@ -64,6 +64,12 @@ pub enum Task {
         value: Option<String>,
         reply: SyncSender<()>,
     },
+    LocalWsEvent {
+        plugin: String,
+        id: u64,
+        kind: String,
+        data: String,
+    },
 }
 
 pub struct Source {

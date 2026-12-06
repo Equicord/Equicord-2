@@ -291,10 +291,61 @@ fn read_clipboard(_args: &Value) -> Result<Value, String> {
     Ok(Value::String(text.unwrap_or_default()))
 }
 
+fn get_debug_info(_args: &Value) -> Result<Value, String> {
+    let all = crate::plugins::all();
+    let enabled: Vec<&str> = all.iter().filter(|p| p.enabled()).map(|p| p.name).collect();
+    let userplugins: Vec<&str> = all.iter().filter(|p| p.userplugin).map(|p| p.name).collect();
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let version = env!("CARGO_PKG_VERSION");
+    let git_hash = option_env!("EQUICORD_GIT_HASH").unwrap_or("unknown");
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let extension_counts = crate::api::extensions::counts();
+    let badge_count = crate::api::badges::list_plugin_badges()
+        .as_array()
+        .map_or(0, Vec::len);
+    let notice_count = crate::api::notices::list().as_array().map_or(0, Vec::len);
+    let style_count = crate::api::styles::list_styles().as_array().map_or(0, Vec::len);
+    let command_count = crate::api::commands::list().as_array().map_or(0, Vec::len);
+    let summary = format!(
+        "**Equicord {version}** (`{git_hash}`) on `{os}/{arch}` ({exe})\n\
+         Plugins: {}/{} enabled ({} userplugin(s))\n\
+         Active registrations: {} command(s), {} badge(s), {} style(s), {} notice(s)",
+        enabled.len(),
+        all.len(),
+        userplugins.len(),
+        command_count,
+        badge_count,
+        style_count,
+        notice_count,
+    );
+    Ok(serde_json::json!({
+        "equicordVersion": version,
+        "gitHash": git_hash,
+        "os": os,
+        "arch": arch,
+        "exe": exe,
+        "totalPlugins": all.len(),
+        "enabledCount": enabled.len(),
+        "enabledPlugins": enabled,
+        "userplugins": userplugins,
+        "extensionCounts": extension_counts,
+        "badgeCount": badge_count,
+        "noticeCount": notice_count,
+        "styleCount": style_count,
+        "commandCount": command_count,
+        "summary": summary,
+    }))
+}
+
 pub fn register_os() {
     register("playAudio", play_audio);
     register("speak", speak);
     register("openExternal", open_external);
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);
+    register("getDebugInfo", get_debug_info);
 }

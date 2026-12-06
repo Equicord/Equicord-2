@@ -621,6 +621,117 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             .to_string()
         })?,
     )?;
+    host.set(
+        "userSettingsOp",
+        Function::new(ctx.clone(), |op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            match op.as_str() {
+                "get" => json!({ "value": crate::api::user_settings::get(payload["key"].as_str().unwrap_or_default()) }),
+                "getAll" => json!({ "value": crate::api::user_settings::get_all() }),
+                "getProto" => json!({ "value": crate::api::user_settings::get_proto() }),
+                "applyPatch" => {
+                    crate::api::user_settings::apply_local_patch(&payload["patch"]);
+                    json!({ "ok": true })
+                }
+                _ => Value::Null,
+            }
+            .to_string()
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "audioOp",
+        Function::new(ctx.clone(), move |op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            match op.as_str() {
+                "create" => {
+                    let url = payload["url"].as_str().unwrap_or_default();
+                    let vol = payload["volume"].as_f64().unwrap_or(1.0);
+                    let speed = payload["speed"].as_f64().unwrap_or(1.0);
+                    let looping = payload["loop"].as_bool().unwrap_or(false);
+                    match crate::api::audio::create(&owner, url, vol, speed, looping) {
+                        Ok(id) => json!({ "id": id }),
+                        Err(error) => json!({ "error": error }),
+                    }
+                }
+                "update" => {
+                    let id = payload["id"].as_u64().unwrap_or(0);
+                    let ok = crate::api::audio::update(
+                        &owner,
+                        id,
+                        payload["url"].as_str(),
+                        payload["volume"].as_f64(),
+                        payload["speed"].as_f64(),
+                        payload["loop"].as_bool(),
+                    );
+                    json!({ "ok": ok })
+                }
+                "play" => {
+                    let id = payload["id"].as_u64().unwrap_or(0);
+                    match crate::api::audio::play(
+                        &owner,
+                        id,
+                        payload["url"].as_str(),
+                        payload["volume"].as_f64(),
+                        payload["speed"].as_f64(),
+                    ) {
+                        Ok(()) => json!({ "ok": true }),
+                        Err(error) => json!({ "error": error }),
+                    }
+                }
+                "stop" => json!({ "ok": crate::api::audio::stop(&owner, payload["id"].as_u64().unwrap_or(0)) }),
+                "delete" => json!({ "ok": crate::api::audio::delete(&owner, payload["id"].as_u64().unwrap_or(0)) }),
+                "isPlaying" => json!({ "value": crate::api::audio::is_playing(&owner, payload["id"].as_u64().unwrap_or(0)) }),
+                "list" => json!({ "value": crate::api::audio::list() }),
+                _ => Value::Null,
+            }
+            .to_string()
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "localSocketOp",
+        Function::new(ctx.clone(), move |op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            match op.as_str() {
+                "sendUdp" => {
+                    let port = payload["port"].as_u64().unwrap_or(0) as u16;
+                    let data = payload["data"].as_str().unwrap_or_default();
+                    match crate::api::local_net::send_udp(port, data.as_bytes()) {
+                        Ok(bytes) => json!({ "ok": true, "bytes": bytes }),
+                        Err(error) => json!({ "error": error }),
+                    }
+                }
+                "connectWs" => {
+                    let url = payload["url"].as_str().unwrap_or_default();
+                    let plugin_name = owner.clone();
+                    let sink = std::sync::Arc::new(move |id: u64, kind: &str, data: Value| {
+                        super::send(Task::LocalWsEvent {
+                            plugin: plugin_name.clone(),
+                            id,
+                            kind: kind.to_owned(),
+                            data: data.to_string(),
+                        });
+                    });
+                    match crate::api::local_net::connect_ws(&owner, url, sink) {
+                        Ok(id) => json!({ "id": id }),
+                        Err(error) => json!({ "error": error }),
+                    }
+                }
+                "sendWs" => {
+                    let id = payload["id"].as_u64().unwrap_or(0);
+                    let data = payload["data"].as_str().unwrap_or_default();
+                    match crate::api::local_net::send_ws(&owner, id, data) {
+                        Ok(()) => json!({ "ok": true }),
+                        Err(error) => json!({ "error": error }),
+                    }
+                }
+                "closeWs" => json!({ "ok": crate::api::local_net::close_ws(&owner, payload["id"].as_u64().unwrap_or(0)) }),
+                _ => Value::Null,
+            }
+            .to_string()
+        })?,
+    )?;
     host.set("natives", Function::new(ctx.clone(), || plugins::natives::names())?)?;
     host.set(
         "callNative",
@@ -648,6 +759,8 @@ impl Drop for Engine {
             crate::api::extensions::clear_owner(name);
             crate::api::notices::clear_owner(name);
             crate::api::styles::clear_owner(name);
+            crate::api::audio::clear_owner(name);
+            crate::api::local_net::clear_owner(name);
         }
     }
 }
@@ -824,6 +937,8 @@ impl Engine {
         crate::api::extensions::clear_owner(name);
         crate::api::notices::clear_owner(name);
         crate::api::styles::clear_owner(name);
+        crate::api::audio::clear_owner(name);
+        crate::api::local_net::clear_owner(name);
     }
 
     fn stop(&mut self, index: usize) {
@@ -1028,6 +1143,19 @@ impl Engine {
                     });
                 }
                 let _ = reply.try_send(());
+            }
+            Task::LocalWsEvent { plugin, id, kind, data } => {
+                if let Some(index) = self
+                    .loaded
+                    .iter()
+                    .position(|loaded| loaded.plugin.name == plugin && loaded.running)
+                {
+                    self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge
+                            .get::<_, Function>("localWsEvent")?
+                            .call::<_, ()>((id as f64, kind.as_str(), data.as_str()))
+                    });
+                }
             }
         }
     }

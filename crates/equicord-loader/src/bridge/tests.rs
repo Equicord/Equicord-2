@@ -5680,3 +5680,185 @@ fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
     crate::api::notifications::clear_log();
     crate::api::state::reset();
 }
+
+#[test]
+fn backend_user_settings_audio_processors_local_socket_and_debug_info() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let _ = crate::api::gateway::drain_queued_sends();
+    let rest_log = rig.record_rest();
+
+    // 1. userSettings: READY + USER_SETTINGS_UPDATE + update() PATCH
+    crate::api::state::ingest(
+        "READY",
+        &json!({
+            "user": { "id": "100", "username": "me" },
+            "user_settings": { "theme": "dark", "status": "online", "animate_emoji": true },
+            "user_settings_proto": "CgIIAQ==",
+            "private_channels": [{ "id": "dm1", "type": 1, "recipients": [{ "id": "200", "username": "alice" }] }]
+        })
+        .to_string(),
+    );
+    crate::api::state::ingest("USER_SETTINGS_UPDATE", r#"{"status":"dnd"}"#);
+
+    rig.load(
+        "BackendApiTester",
+        r#"
+        const { definePlugin, userSettings, audio, localSocket, storage } = equicord;
+        definePlugin({
+            name: "BackendApiTester",
+            description: "Tests Phase 1 backend APIs",
+            start() {
+                storage.set("theme", userSettings.get("theme"));
+                storage.set("status", userSettings.get("status"));
+                storage.set("proto", userSettings.getProto());
+                storage.set("fallback", userSettings.get("missing_key", "def"));
+                void userSettings.update({ status: "idle" });
+                storage.set("afterPatch", userSettings.get("status"));
+
+                // Audio processor + managed player
+                audio.registerProcessor("rewrite", inp => ({ url: inp.url.replace("old.wav", "new.wav"), volume: inp.volume * 0.5 }));
+                const p = audio.createPlayer("https://example.com/old.wav", { volume: 1.0, speed: 1.25 });
+                p.play();
+                storage.set("playerId", p.id);
+                p.delete();
+
+                // Non-localhost WS must be rejected
+                let rejected = false;
+                try { localSocket.connectWs("ws://8.8.8.8:8080/"); } catch { rejected = true; }
+                storage.set("rejectedExternal", rejected);
+            }
+        });
+        "#,
+    );
+
+    let played = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+    let played_sink = played.clone();
+    crate::api::audio::set_test_mock(Some(move |v: &Value| {
+        played_sink.lock().unwrap().push(v.clone());
+    }));
+
+    // Re-trigger via a second plugin so audio mock captures play() cleanly
+    rig.load(
+        "AudioPlayTester",
+        r#"
+        const { definePlugin, audio } = equicord;
+        definePlugin({
+            name: "AudioPlayTester",
+            description: "Tests audio mock playback",
+            start() {
+                audio.registerProcessor("scale", inp => ({ url: inp.url.replace("old.wav", "new.wav"), volume: inp.volume * 0.5 }));
+                const p = audio.createPlayer("https://example.com/old.wav", { volume: 1.0, speed: 1.5 });
+                p.play();
+                p.delete();
+            }
+        });
+        "#,
+    );
+    rig.pump();
+    crate::api::audio::clear_test_mock();
+
+    let st = rig.storage("BackendApiTester");
+    assert_eq!(st["theme"], "dark");
+    assert_eq!(st["status"], "dnd");
+    assert_eq!(st["proto"], "CgIIAQ==");
+    assert_eq!(st["fallback"], "def");
+    assert_eq!(st["afterPatch"], "idle");
+    assert_eq!(st["rejectedExternal"], true);
+    {
+        let calls = rest_log.lock().unwrap();
+        assert!(
+            calls.iter().any(|r| r["method"] == "PATCH" && r["path"] == "/users/@me/settings" && r["body"]["status"] == "idle"),
+            "{calls:?}"
+        );
+    }
+    {
+        let plays = played.lock().unwrap();
+        assert_eq!(plays.len(), 1, "{plays:?}");
+        assert_eq!(plays[0]["url"], "https://example.com/new.wav");
+        assert_eq!(plays[0]["volume"], 0.5);
+        assert_eq!(plays[0]["speed"], 1.5);
+    }
+
+    // 2. Localhost UDP test via real XSOverlay plugin
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+    let udp_port = udp.local_addr().unwrap().port();
+    udp.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    settings_model::set("plugins.XSOverlay.preferUDP", true);
+    settings_model::put("plugins.XSOverlay.webSocketPort", json!(udp_port));
+    rig.builtin("XSOverlay");
+    rig.after("MESSAGE_CREATE", r#"{"id":"m99","channel_id":"dm1","author":{"id":"200","username":"alice","bot":false},"content":"hello VR!"}"#);
+    let mut buf = [0u8; 4096];
+    let (n, _) = udp.recv_from(&mut buf).expect("XSOverlay should send localhost UDP datagram");
+    let pkt: Value = serde_json::from_slice(&buf[..n]).expect("valid XSOverlay JSON");
+    assert_eq!(pkt["sourceApp"], "Equicord");
+    assert_eq!(pkt["content"], "hello VR!");
+    rig.disable("XSOverlay");
+    settings_model::set("plugins.XSOverlay.preferUDP", false);
+    settings_model::put("plugins.XSOverlay.webSocketPort", json!(42070));
+
+    // 3. Localhost RFC 6455 WebSocket test via real OrbolayBridge plugin
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp");
+    let ws_port = listener.local_addr().unwrap().port();
+    let got_reg = std::sync::Arc::new(Mutex::new(String::new()));
+    let got_reg_srv = got_reg.clone();
+    let server_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().expect("accept ws");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut req = vec![0u8; 1024];
+        let _ = stream.read(&mut req);
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+        stream.write_all(resp.as_bytes()).unwrap();
+        // Read first masked client text frame (REGISTER_CONFIG)
+        let mut h = [0u8; 2];
+        stream.read_exact(&mut h).unwrap();
+        let len = (h[1] & 0x7f) as usize;
+        let mut mask = [0u8; 4];
+        stream.read_exact(&mut mask).unwrap();
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).unwrap();
+        for (i, b) in body.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        *got_reg_srv.lock().unwrap() = String::from_utf8_lossy(&body).into_owned();
+        // Send unmasked server text frame instructing OrbolayBridge to DISCONNECT
+        let cmd = br#"{"cmd":"DISCONNECT"}"#;
+        let mut frame = vec![0x81u8, cmd.len() as u8];
+        frame.extend_from_slice(cmd);
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    });
+
+    settings_model::put("plugins.OrbolayBridge.port", json!(ws_port));
+    rig.builtin("OrbolayBridge");
+    // Pump incoming LocalWsEvent tasks until server finishes
+    for _ in 0..30 {
+        rig.pump();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    server_thread.join().unwrap();
+    let reg_json: Value = serde_json::from_str(&got_reg.lock().unwrap()).expect("REGISTER_CONFIG JSON");
+    assert_eq!(reg_json["cmd"], "REGISTER_CONFIG");
+    assert_eq!(reg_json["userId"], "100");
+    let gw_sent = crate::api::gateway::drain_queued_sends();
+    assert!(
+        gw_sent.iter().any(|s| {
+            let v: Value = serde_json::from_str(s).unwrap();
+            v["op"] == 4 && v["d"]["channel_id"].is_null()
+        }),
+        "OrbolayBridge DISCONNECT should queue gateway op 4 disconnect: {gw_sent:?}"
+    );
+    rig.disable("OrbolayBridge");
+    assert_eq!(crate::api::local_net::active_count(), 0);
+    settings_model::put("plugins.OrbolayBridge.port", json!(6888));
+
+    // 4. native.getDebugInfo()
+    plugins::natives::register_os();
+    let dbg = plugins::natives::call("getDebugInfo", &json!([])).expect("getDebugInfo");
+    assert!(dbg["summary"].as_str().unwrap().contains("Equicord"));
+    assert!(dbg["os"].is_string() && dbg["arch"].is_string());
+
+    crate::api::state::reset();
+}

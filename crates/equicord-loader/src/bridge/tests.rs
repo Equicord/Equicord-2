@@ -4326,3 +4326,215 @@ fn batch5_context_menu_and_inspection_utility_plugins() {
     }
     crate::api::state::reset();
 }
+
+#[test]
+fn batch6_message_mutator_and_decoder_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me", "email": "secret@example.com" },
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [{ "id": "c1", "guild_id": "g1", "name": "general", "type": 0 }]
+        }]
+    }).to_string());
+    crate::api::state::ingest("MESSAGE_CREATE", &json!({
+        "id": "100000000000000001",
+        "channel_id": "c1",
+        "author": { "id": "200", "username": "bob" },
+        "content": "SGVsbG8gV29ybGQ="
+    }).to_string());
+    crate::api::state::ingest("MESSAGE_CREATE", &json!({
+        "id": "100000000000000002",
+        "channel_id": "c1",
+        "author": { "id": "300", "username": "carol" },
+        "content": "reply here",
+        "message_reference": { "message_id": "100000000000000001" }
+    }).to_string());
+
+    for p in [
+        "HideMessages",
+        "HideMedia",
+        "EditUsers",
+        "DecodeBase64",
+        "UnitConverter",
+        "ViewRaw",
+        "CopyUserMention",
+        "QuickMention",
+        "FindReply",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    // HideMessages drops hidden message IDs on MESSAGE_CREATE
+    let hide_cmd = json!({ "channelId": "c1", "content": "/hidemsg m-drop", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &hide_cmd), Some(Verdict::Drop)));
+    assert!(matches!(
+        rig.before("MESSAGE_CREATE", r#"{"id":"m-drop","channel_id":"c1","content":"bye"}"#),
+        Some(Verdict::Drop)
+    ));
+
+    // HideMedia strips attachments & embeds on hidden message IDs
+    let media_cmd = json!({ "channelId": "c1", "content": "/hidemedia m-media", "nonce": "2" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &media_cmd), Some(Verdict::Drop)));
+    let Some(Verdict::Replace(stripped)) = rig.before(
+        "MESSAGE_CREATE",
+        r#"{"id":"m-media","channel_id":"c1","content":"pic","attachments":[{"id":"a1"}],"embeds":[{"title":"e"}]}"#,
+    ) else {
+        panic!("HideMedia should strip attachments/embeds");
+    };
+    let sv: Value = serde_json::from_str(&stripped).unwrap();
+    assert_eq!(sv["attachments"], json!([]));
+    assert_eq!(sv["embeds"], json!([]));
+
+    // EditUsers rewrites incoming MESSAGE_CREATE author name & member nick
+    let edit_cmd = json!({ "channelId": "c1", "content": "/edituser 200 CustomBob", "nonce": "3" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &edit_cmd), Some(Verdict::Drop)));
+    let Some(Verdict::Replace(renamed)) = rig.before(
+        "MESSAGE_CREATE",
+        r#"{"id":"m-bob","channel_id":"c1","author":{"id":"200","username":"bob","global_name":"Bob"},"member":{"nick":"OldNick"},"content":"hi"}"#,
+    ) else {
+        panic!("EditUsers should rewrite author username and member nick");
+    };
+    let rv: Value = serde_json::from_str(&renamed).unwrap();
+    assert_eq!(rv["author"]["global_name"], "CustomBob");
+    assert_eq!(rv["member"]["nick"], "CustomBob");
+
+    // Exercise remaining commands cleanly
+    for cmd in [
+        "/decodeb64 100000000000000001",
+        "/convert 100km 25C",
+        "/viewraw user",
+        "/copymention 200",
+        "/qmention 100000000000000001",
+        "/findreply 100000000000000001",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "4" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch6_rest_action_plugins_repeat_embeds_duplicate_delete_and_last_active() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let rest_log = rig.record_rest();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [
+                { "id": "cat1", "guild_id": "g1", "name": "Ops", "type": 4, "permission_overwrites": [] },
+                { "id": "c1", "guild_id": "g1", "parent_id": "cat1", "name": "general", "type": 0 }
+            ]
+        }]
+    }).to_string());
+    crate::api::state::ingest("MESSAGE_CREATE", &json!({
+        "id": "m1",
+        "channel_id": "c1",
+        "author": { "id": "200", "username": "bob" },
+        "content": "hello world",
+        "flags": 4
+    }).to_string());
+
+    for p in [
+        "RepeatMessages",
+        "ShowMessageEmbeds",
+        "DuplicateCategory",
+        "FastDeleteChannels",
+        "LastActive",
+    ] {
+        rig.builtin(p);
+    }
+
+    for cmd in [
+        "/repeat m1 reply",
+        "/showembeds m1",
+        "/dupcategory cat1",
+        "/delchannel c9",
+        "/lastactive 200",
+        "/lastactive 999",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    rig.pump();
+
+    let calls = rest_log.lock().unwrap();
+    assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/channels/c1/messages" && r["body"]["message_reference"]["message_id"] == "m1"), "{calls:?}");
+    assert!(calls.iter().any(|r| r["method"] == "PATCH" && r["path"] == "/channels/c1/messages/m1" && r["body"]["flags"] == 0), "{calls:?}");
+    assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/guilds/g1/channels"), "{calls:?}");
+    assert!(calls.iter().any(|r| r["method"] == "DELETE" && r["path"] == "/channels/c9"), "{calls:?}");
+    assert!(calls.iter().any(|r| r["method"] == "GET" && r["path"].as_str().is_some_and(|p| p.starts_with("/guilds/g1/messages/search"))), "{calls:?}");
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch6_badges_timezones_voice_and_profile_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    crate::api::datastore::set(
+        None,
+        "global-badges-cache".to_owned(),
+        json!({ "200": [{ "tooltip": "Equicord Contributor", "badge": "https://cdn.example/b.png", "mod": "equicord" }] }),
+    )
+    .unwrap();
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me", "accent_color": 0x5865f2 },
+        "relationships": [{ "id": "200", "type": 1, "since": "2020-01-01T00:00:00.000Z" }],
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [{ "id": "vc1", "guild_id": "g1", "name": "Voice 1", "type": 2 }],
+            "voice_states": [{ "user_id": "200", "guild_id": "g1", "channel_id": "vc1" }]
+        }]
+    }).to_string());
+
+    for p in [
+        "GlobalBadges",
+        "FriendshipRanks",
+        "Timezones",
+        "UserVoiceShow",
+        "CopyProfileColors",
+        "KeepCurrentChannel",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    // Validate UiNode components on GlobalBadges & Timezones
+    assert_valid_ui_node(&rig.render_ui("GlobalBadges", "apiUrlPermission").unwrap(), "GlobalBadges.apiUrlPermission");
+    assert_valid_ui_node(&rig.render_ui("GlobalBadges", "showClientMods").unwrap(), "GlobalBadges.showClientMods");
+    assert_valid_ui_node(&rig.render_ui("Timezones", "databaseUrlPermission").unwrap(), "Timezones.databaseUrlPermission");
+    assert_valid_ui_node(&rig.render_ui("Timezones", "setDatabaseTimezone").unwrap(), "Timezones.setDatabaseTimezone");
+    assert_valid_ui_node(&rig.render_ui("Timezones", "resetDatabaseTimezone").unwrap(), "Timezones.resetDatabaseTimezone");
+
+    // Verify GlobalBadges + FriendshipRanks registered profile badges for user 200
+    let badges = crate::api::badges::get_for_user("200");
+    let ids: Vec<&str> = badges.as_array().unwrap().iter().filter_map(|b| b["id"].as_str()).collect();
+    assert!(ids.contains(&"global-badge-200-0"), "missing global badge in {ids:?}");
+    assert!(ids.contains(&"friendship-rank-200"), "missing friendship rank badge in {ids:?}");
+
+    // KeepCurrentChannel records channel on message send
+    let _ = rig.send("hello");
+    for cmd in [
+        "/globalbadges 200",
+        "/friendrank 200",
+        "/tz 100 UTC",
+        "/tz 100",
+        "/whereis 200",
+        "/profilecolors 100",
+        "/lastchannel",
+    ] {
+        let payload = json!({ "channelId": "vc1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    crate::api::state::reset();
+}

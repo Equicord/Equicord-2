@@ -5198,3 +5198,93 @@ fn batch11_tabs_rpc_spoilers_voicebuttons_and_friendcodes_plugins() {
     assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/users/@me/invites"), "{calls:?}");
     crate::api::state::reset();
 }
+
+#[test]
+fn batch12_questify_randomvoice_equitweaks_irc_affinity_and_declutter_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let _ = crate::api::gateway::drain_queued_sends();
+    let rest_log = rig.record_rest();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [
+                { "id": "c1", "guild_id": "g1", "name": "general", "type": 0 },
+                { "id": "vc1", "guild_id": "g1", "name": "Voice 1", "type": 2, "user_limit": 5 }
+            ]
+        }]
+    }).to_string());
+
+    settings_model::set("plugins.EquiTweaks.noBulletPoints", true);
+    for p in [
+        "GitHubRepos",
+        "IrcColors",
+        "LoadingQuotes",
+        "NoUnblockToJump",
+        "NotificationVolume",
+        "NotificationTitle",
+        "SecretRingToneEnabler",
+        "ImplicitRelationships",
+        "IdleAutoRestart",
+        "ImageFilename",
+        "ImageZoom",
+        "PictureInPicture",
+        "EquicordHelper",
+        "EquiTweaks",
+        "HideChatButtons",
+        "GreetStickerPicker",
+        "Questify",
+        "RandomVoice",
+        "MessageClickActions",
+        "Declutter",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    for (plugin, key) in [
+        ("Questify", "settingsSearch"),
+        ("Questify", "questFeatures"),
+        ("RandomVoice", "keybind"),
+        ("MessageClickActions", "reactEmoji"),
+        ("Declutter", "userProfileHeader"),
+        ("Declutter", "accessibilityNotice"),
+    ] {
+        assert_valid_ui_node(&rig.render_ui(plugin, key).unwrap(), &format!("{plugin}.{key}"));
+    }
+
+    // EquiTweaks noBulletPoints escapes leading markdown list dashes
+    assert_eq!(rig.send("- item one"), "\\- item one");
+
+    // ImplicitRelationships tracks chat affinity
+    rig.after("MESSAGE_CREATE", r#"{"id":"m1","channel_id":"dm1","author":{"id":"200","username":"alice"},"content":"hey"}"#);
+
+    for cmd in [
+        "/irccolor 200",
+        "/loadingquote",
+        "/affinity",
+        "/supportinfo",
+        "/refreshcmds",
+        "/quests",
+        "/randomvc",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    rig.pump();
+
+    // RandomVoice should queue op 4 joining vc1; Questify should query GET /quests/@me
+    let sent = crate::api::gateway::drain_queued_sends();
+    assert!(sent.iter().any(|s| {
+        let v: Value = serde_json::from_str(s).unwrap();
+        v["op"] == 4 && v["d"]["channel_id"] == "vc1"
+    }), "RandomVoice should queue op 4 for vc1");
+    let calls = rest_log.lock().unwrap();
+    assert!(calls.iter().any(|r| r["method"] == "GET" && r["path"] == "/quests/@me"), "{calls:?}");
+
+    settings_model::set("plugins.EquiTweaks.noBulletPoints", false);
+    crate::api::state::reset();
+}

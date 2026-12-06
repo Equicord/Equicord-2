@@ -391,7 +391,7 @@ declare const equicord: {
     /** Unified generic UI extension points registry (context menus, message/chat/header/user-area slots). */
     readonly ui: {
         readonly contextMenus: {
-            add(navId: string, item: { id?: string; label: string; subtext?: string; icon?: string; danger?: boolean; disabled?: boolean; [k: string]: any; }): () => void;
+            add(navId: string, item: { id?: string; label: string; subtext?: string; icon?: string; danger?: boolean; disabled?: boolean; onClick?: (event: { slot: string; target: string; owner: string; id: string; label: string; }) => void; [k: string]: any; }): () => void;
             remove(navId: string, id: string): boolean;
             list(navId?: string): Equicord.UiExtensionEntry[];
         };

@@ -1,0 +1,525 @@
+// Live native injection of `equicord.ui.contextMenus` items into Phoenix's Message
+// Context Menu (`join_menu_groups`). Uses string and call-graph anchors (no hex byte
+// signatures) to locate `join_menu_groups`, `Vec<MenuEntry>::grow_one`, and the leaf
+// `MenuItem::new` builder.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(target_arch = "aarch64")]
+use std::ffi::c_void;
+#[cfg(target_arch = "aarch64")]
+use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(target_arch = "aarch64")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_arch = "aarch64")]
+use std::sync::Mutex;
+
+#[cfg(target_arch = "aarch64")]
+use serde_json::json;
+
+#[cfg(target_arch = "aarch64")]
+use crate::api::{extensions, notifications, SharedString};
+#[cfg(target_arch = "aarch64")]
+use crate::bridge;
+#[cfg(target_arch = "aarch64")]
+use crate::log;
+use crate::utils::arm64::{self, Ins};
+#[cfg(target_arch = "aarch64")]
+use crate::utils::hook::Hook;
+use crate::utils::image::Image;
+
+const ENTRY_SIZE: usize = 0x210;
+#[cfg(target_arch = "aarch64")]
+const ITEM_OFFSET: usize = 0x20;
+#[cfg(target_arch = "aarch64")]
+const ITEM_SIZE: usize = 0x1e0;
+#[cfg(target_arch = "aarch64")]
+const MAX_INJECTED_ITEMS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Targets {
+    pub join_menu_groups: usize,
+    pub grow_one: usize,
+    pub menu_item_new: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+static JOIN_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static GROW_ONE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static MENU_ITEM_NEW: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct RawVecMenuEntry {
+    cap: usize,
+    ptr: *mut u8,
+    len: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[repr(C, align(8))]
+struct MenuEntry([u8; ENTRY_SIZE]);
+
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct MenuAction {
+    owner: &'static str,
+    id: &'static str,
+    label: &'static str,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct RcMenuCallback {
+    strong: usize,
+    weak: usize,
+    action: MenuAction,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct MenuCallbackVtable {
+    drop: usize,
+    size: usize,
+    align: usize,
+    call_once: *const c_void,
+    call_mut: *const c_void,
+    call: *const c_void,
+}
+
+#[cfg(target_arch = "aarch64")]
+// SAFETY: contains only immutable function pointers and layout constants.
+unsafe impl Sync for MenuCallbackVtable {}
+
+#[cfg(target_arch = "aarch64")]
+static MENU_CALLBACK_VTABLE: MenuCallbackVtable = MenuCallbackVtable {
+    drop: 0,
+    size: size_of::<MenuAction>(),
+    align: align_of::<MenuAction>(),
+    call_once: on_menu_click as *const c_void,
+    call_mut: on_menu_click as *const c_void,
+    call: on_menu_click as *const c_void,
+};
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" fn on_menu_click(action: *const MenuAction, _window: *mut c_void, _app: *mut c_void) {
+    if action.is_null() {
+        return;
+    }
+    // SAFETY: action points inside a leaked RcMenuCallback whose strings are &'static str.
+    let act = unsafe { &*action };
+    let payload = json!({
+        "slot": "context_menu",
+        "target": "message",
+        "owner": act.owner,
+        "id": act.id,
+        "label": act.label,
+    });
+    bridge::dispatch_event("equicord:context-menu-click", payload);
+    let msg = format!("{}: {}", act.owner, act.label);
+    notifications::show_with_kind(Box::leak(msg.into_boxed_str()), 0);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn intern_str(s: &str) -> &'static str {
+    static STRINGS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    let mut guard = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if let Some(&existing) = set.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
+#[cfg(target_arch = "aarch64")]
+fn callback_for(owner: &str, id: &str, label: &str) -> *const RcMenuCallback {
+    static CACHE: Mutex<Option<HashMap<(String, String, String), usize>>> = Mutex::new(None);
+    let key = (owner.to_owned(), id.to_owned(), label.to_owned());
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(&ptr) = map.get(&key) {
+        // Refresh refcount headroom in case the menu is opened thousands of times.
+        let cb = ptr as *mut RcMenuCallback;
+        // SAFETY: cb is a leaked RcMenuCallback owned for process lifetime.
+        unsafe {
+            if (*cb).strong < (1usize << 30) {
+                (*cb).strong = 1usize << 40;
+            }
+        }
+        return ptr as *const RcMenuCallback;
+    }
+    let boxed = Box::new(RcMenuCallback {
+        strong: 1usize << 40,
+        weak: 1,
+        action: MenuAction {
+            owner: intern_str(owner),
+            id: intern_str(id),
+            label: intern_str(label),
+        },
+    });
+    let ptr = Box::into_raw(boxed) as usize;
+    map.insert(key, ptr);
+    ptr as *const RcMenuCallback
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_context_menu_entry",
+    ".p2align 2",
+    "_eq_context_menu_entry:",
+    "    mov x1, x8",
+    "    b _eq_context_menu_detour",
+    ".globl _eq_call_join_tramp",
+    ".p2align 2",
+    "_eq_call_join_tramp:",
+    "    mov x9, x0",
+    "    mov x0, x1",
+    "    mov x8, x2",
+    "    br x9",
+    ".globl _eq_call_menu_item_new",
+    ".p2align 2",
+    "_eq_call_menu_item_new:",
+    "    mov x9, x0",
+    "    mov x0, x1",
+    "    mov w1, w2",
+    "    mov w2, w3",
+    "    mov x8, x4",
+    "    br x9",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn eq_context_menu_entry();
+    fn eq_call_join_tramp(tramp: usize, groups: *mut u8, out: *mut RawVecMenuEntry);
+    fn eq_call_menu_item_new(fn_ptr: usize, label: *const SharedString, color: u8, disabled: u8, out: *mut u8);
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn push_entry(vec: *mut RawVecMenuEntry, entry: &MenuEntry) {
+    let v = unsafe { &mut *vec };
+    if v.len == v.cap {
+        let grow: extern "C" fn(*mut RawVecMenuEntry) =
+            unsafe { core::mem::transmute(GROW_ONE.load(Ordering::Relaxed)) };
+        grow(vec);
+    }
+    if v.ptr.is_null() || v.len >= v.cap {
+        return;
+    }
+    let dst = unsafe { v.ptr.add(v.len * ENTRY_SIZE) };
+    unsafe { core::ptr::copy_nonoverlapping(entry.0.as_ptr(), dst, ENTRY_SIZE) };
+    v.len += 1;
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_context_menu_detour(groups: *mut u8, out: *mut RawVecMenuEntry) {
+    let tramp = JOIN_TRAMP.load(Ordering::Acquire);
+    // SAFETY: tramp is the original join_menu_groups entry; ABI passes groups in x0 and sret in x8.
+    unsafe { eq_call_join_tramp(tramp, groups, out) };
+    if out.is_null() {
+        return;
+    }
+    let item_new = MENU_ITEM_NEW.load(Ordering::Relaxed);
+    if item_new == 0 || GROW_ONE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let items: Vec<_> = extensions::all_entries()
+            .into_iter()
+            .filter(|e| {
+                e.slot == "context_menu"
+                    && (e.target == "message" || e.target.is_empty())
+                    && !extensions::is_hidden(&e.slot, &e.owner, &e.id)
+            })
+            .take(MAX_INJECTED_ITEMS)
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        // Append a native Separator (discriminant = 4) before Equicord items when the menu is non-empty.
+        // SAFETY: out was populated by join_menu_groups above.
+        if unsafe { (*out).len > 0 } {
+            let mut sep = MenuEntry([0u8; ENTRY_SIZE]);
+            sep.0[0..8].copy_from_slice(&4u64.to_le_bytes());
+            unsafe { push_entry(out, &sep) };
+        }
+        for ext in items {
+            let label = ext.meta["label"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ext.id);
+            let label_static = intern_str(label);
+            let color: u8 = if ext.meta["danger"].as_bool() == Some(true) { 2 } else { 0 };
+            let disabled: u8 = u8::from(ext.meta["disabled"].as_bool() == Some(true));
+            let cb_ptr = callback_for(&ext.owner, &ext.id, label_static);
+
+            let mut entry = MenuEntry([0u8; ENTRY_SIZE]);
+            entry.0[0..8].copy_from_slice(&2u64.to_le_bytes()); // MenuEntry::Action
+            entry.0[8..16].copy_from_slice(&0u64.to_le_bytes()); // Rc callback variant
+            entry.0[16..24].copy_from_slice(&(cb_ptr as usize as u64).to_le_bytes());
+            entry.0[24..32]
+                .copy_from_slice(&(&MENU_CALLBACK_VTABLE as *const MenuCallbackVtable as usize as u64).to_le_bytes());
+            let shared = SharedString::new(label_static);
+            let item_buf = entry.0[ITEM_OFFSET..ITEM_OFFSET + ITEM_SIZE].as_mut_ptr();
+            // SAFETY: item_new is Phoenix's leaf MenuItem::new taking (&SharedString, color, disabled) -> sret [u8; 0x1e0].
+            unsafe {
+                eq_call_menu_item_new(item_new, &shared, color, disabled, item_buf);
+                push_entry(out, &entry);
+            }
+        }
+    }));
+}
+
+fn unwrap_arm64_tail(image: &Image, mut target: usize) -> usize {
+    let Some(code) = image.code() else {
+        return target;
+    };
+    let range = code.base..code.base + code.size;
+    for _ in 0..4 {
+        if !range.contains(&target) {
+            break;
+        }
+        let len = (range.end - target).min(24);
+        let Some(bytes) = image.read(target, len) else {
+            break;
+        };
+        let mut next = None;
+        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+            let pc = target + i * 4;
+            let word = u32::from_le_bytes(chunk.try_into().unwrap());
+            match arm64::decode(word, pc) {
+                Ins::B(dest) => {
+                    next = Some(dest);
+                    break;
+                }
+                Ins::Ret | Ins::Bl(_) | Ins::Blr(_) | Ins::Br(_) => break,
+                _ => {}
+            }
+        }
+        match next {
+            Some(dest) if dest != target => target = dest,
+            _ => break,
+        }
+    }
+    target
+}
+
+fn decode_func_arm64(image: &Image, func: usize) -> Option<((usize, usize), Vec<(usize, Ins)>)> {
+    let (from, to) = image.function_bounds(func)?;
+    if from != func || to <= from || to - from > 0x20_000 {
+        return None;
+    }
+    let bytes = image.read(from, to - from)?;
+    let words = bytes
+        .chunks_exact(4)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let at = from + i * 4;
+            (at, arm64::decode(u32::from_le_bytes(chunk.try_into().unwrap()), at))
+        })
+        .collect();
+    Some(((from, to), words))
+}
+
+fn is_leaf_menu_item_new(image: &Image, func: usize) -> bool {
+    let Some(((_, _), words)) = decode_func_arm64(image, func) else {
+        return false;
+    };
+    if words.len() < 15 || words.len() > 80 {
+        return false;
+    }
+    let has_calls = words
+        .iter()
+        .any(|&(_, ins)| matches!(ins, Ins::Bl(_) | Ins::Blr(_) | Ins::B(_)));
+    if has_calls {
+        return false;
+    }
+    let stores_ff = words.iter().any(|&(_, ins)| matches!(ins, Ins::Mov { imm: 0xff, .. }));
+    let stores_color = words.iter().any(|&(_, ins)| {
+        matches!(
+            ins,
+            Ins::Store {
+                rt: 1,
+                rn: 8,
+                offset: 0x1d0,
+                size: 1,
+                ..
+            }
+        )
+    });
+    let stores_disabled = words.iter().any(|&(_, ins)| {
+        matches!(
+            ins,
+            Ins::Store {
+                rt: 2,
+                rn: 8,
+                offset: 0x1d1,
+                size: 1,
+                ..
+            }
+        )
+    });
+    stores_ff && stores_color && stores_disabled
+}
+
+fn locate_arm64(image: &Image) -> Result<Targets, String> {
+    let link_refs: Vec<usize> = image
+        .find(b"COPY_MESSAGE_LINK")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .collect();
+    let id_refs: Vec<usize> = image
+        .find(b"COPY_ID_MESSAGE")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .collect();
+
+    // Find the unique message menu builder function referencing both COPY_MESSAGE_LINK and COPY_ID_MESSAGE.
+    let mut candidates = Vec::new();
+    for &link_site in &link_refs {
+        let Some((from, to)) = image.function_bounds(link_site) else {
+            continue;
+        };
+        if let Some(&id_site) = id_refs.iter().find(|&&s| (from..to).contains(&s)) {
+            candidates.push((from, to, id_site));
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup_by_key(|c| c.0);
+    let [(menu_from, menu_to, id_site)] = candidates[..] else {
+        return Err(format!(
+            "message menu builder not unique ({} candidates)",
+            candidates.len()
+        ));
+    };
+
+    // 1. Locate `join_menu_groups` and `Vec<MenuEntry>::grow_one` from the callees of message_menu.
+    let mut joins = Vec::new();
+    for (_, raw_target) in image.calls_in(menu_from, menu_to) {
+        let target = unwrap_arm64_tail(image, raw_target);
+        let Some(((f_from, f_to), words)) = decode_func_arm64(image, target) else {
+            continue;
+        };
+        let has_stride = words
+            .iter()
+            .any(|&(_, ins)| matches!(ins, Ins::Mov { imm, .. } if imm as usize == ENTRY_SIZE));
+        let has_sep = words.iter().any(|&(_, ins)| matches!(ins, Ins::Mov { imm: 4, .. }));
+        let has_groups = words.iter().any(|&(_, ins)| matches!(ins, Ins::Mov { imm: 5, .. }));
+        if !(has_stride && has_sep && has_groups) {
+            continue;
+        }
+        // `grow_one` is called right before writing the separator tag into the Vec buffer.
+        let grow = words.windows(8).find_map(|win| {
+            let bl = win.iter().find_map(|&(_, ins)| match ins {
+                Ins::Bl(t) if !(f_from..f_to).contains(&t) => Some(unwrap_arm64_tail(image, t)),
+                _ => None,
+            })?;
+            let writes_sep = win
+                .iter()
+                .any(|&(_, ins)| matches!(ins, Ins::StoreIndexed { size: 8, .. }));
+            writes_sep.then_some(bl)
+        });
+        if let Some(grow_one) = grow {
+            joins.push((target, grow_one));
+        }
+    }
+    joins.sort_unstable();
+    joins.dedup();
+    let [(join_menu_groups, grow_one)] = joins[..] else {
+        return Err(format!("join_menu_groups not unique ({} matches)", joins.len()));
+    };
+
+    // 2. Locate leaf `MenuItem::new` by BFS over callees shortly after `COPY_ID_MESSAGE`.
+    let scan_to = (id_site + 0x90).min(menu_to);
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    for (_, raw_target) in image.calls_in(id_site, scan_to) {
+        queue.push_back((unwrap_arm64_tail(image, raw_target), 0usize));
+    }
+    let mut item_news = Vec::new();
+    while let Some((func, depth)) = queue.pop_front() {
+        if depth > 3 || !visited.insert(func) {
+            continue;
+        }
+        if is_leaf_menu_item_new(image, func) {
+            item_news.push(func);
+            continue;
+        }
+        if let Some((from, to)) = image.function_bounds(func).filter(|&(f, _)| f == func) {
+            for (_, raw_target) in image.calls_in(from, to) {
+                let next = unwrap_arm64_tail(image, raw_target);
+                if !(from..to).contains(&next) {
+                    queue.push_back((next, depth + 1));
+                }
+            }
+        }
+    }
+    item_news.sort_unstable();
+    item_news.dedup();
+    let [menu_item_new] = item_news[..] else {
+        return Err(format!("MenuItem::new not unique ({} matches)", item_news.len()));
+    };
+
+    Ok(Targets {
+        join_menu_groups,
+        grow_one,
+        menu_item_new,
+    })
+}
+
+pub fn locate(image: &Image) -> Result<Targets, String> {
+    if image.arm64 {
+        locate_arm64(image)
+    } else {
+        Err("x86_64 context menu locator pending PE/ELF verification".to_owned())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn install(image: &Image) -> String {
+    let targets = match locate(image) {
+        Ok(found) => found,
+        Err(err) => return format!("context_menu: {err}"),
+    };
+    GROW_ONE.store(targets.grow_one, Ordering::Relaxed);
+    MENU_ITEM_NEW.store(targets.menu_item_new, Ordering::Relaxed);
+    // SAFETY: targets.join_menu_groups starts with a relocatable stack-frame prologue and
+    // matches eq_context_menu_entry's ARM64 ABI (x0 = groups, x8 = sret RawVecMenuEntry).
+    match unsafe { Hook::install(targets.join_menu_groups, eq_context_menu_entry as *const () as usize, &JOIN_TRAMP) } {
+        Ok(_) => format!(
+            "context_menu: hooked message menu at {:#x} (grow={:#x}, item_new={:#x})",
+            targets.join_menu_groups, targets.grow_one, targets.menu_item_new
+        ),
+        Err(err) => {
+            log(&format!("context_menu: hook failed: {err}"));
+            format!("context_menu: hook failed: {err}")
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn install(_image: &Image) -> String {
+    "context_menu: x86_64 hook pending PE/ELF verification".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::utils::image::testing::load;
+
+    #[test]
+    fn locates_message_context_menu_hooks() {
+        let Some((_memory, image)) = load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let found = super::locate(&image).expect("context_menu locator should resolve on macOS Mach-O");
+        assert_ne!(found.join_menu_groups, 0);
+        assert_ne!(found.grow_one, 0);
+        assert_ne!(found.menu_item_new, 0);
+        assert_ne!(found.join_menu_groups, found.grow_one);
+        assert_ne!(found.join_menu_groups, found.menu_item_new);
+    }
+}

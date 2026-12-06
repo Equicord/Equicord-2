@@ -5883,3 +5883,74 @@ fn backend_user_settings_audio_processors_local_socket_and_debug_info() {
 
     crate::api::state::reset();
 }
+
+#[test]
+fn context_menu_onclick_fires_and_cleans_up() {
+    let mut rig = Rig::new();
+    let body = r#"
+const settings = equicord.definePluginSettings({
+    lastClick: { type: equicord.OptionType.STRING, description: "last", default: "" },
+});
+equicord.definePlugin({
+    name: "CtxMenuClickTest",
+    description: "Tests ui.contextMenus.add onClick dispatch and cleanup",
+    settings,
+    start() {
+        this._clicks = [];
+        this._dispose = equicord.ui.contextMenus.add("message", {
+            id: "copy-raw",
+            label: "Copy Raw",
+            onClick: payload => {
+                this._clicks.push(payload.id + ":" + payload.target);
+                settings.store.lastClick = this._clicks.join(",");
+            },
+        });
+    },
+    stop() {
+        this._dispose?.();
+    },
+});
+"#;
+    settings_model::put("plugins.CtxMenuClickTest.lastClick", json!(""));
+    rig.load("CtxMenuClickTest", body);
+    rig.after(
+        "equicord:context-menu-click",
+        &json!({
+            "slot": "context_menu",
+            "target": "message",
+            "owner": "CtxMenuClickTest",
+            "id": "copy-raw",
+            "label": "Copy Raw",
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        settings_model::value("plugins.CtxMenuClickTest.lastClick"),
+        Some(json!("copy-raw:message"))
+    );
+
+    // Mismatched owner or target must not trigger the handler.
+    rig.after(
+        "equicord:context-menu-click",
+        &json!({
+            "slot": "context_menu",
+            "target": "user-context",
+            "owner": "CtxMenuClickTest",
+            "id": "copy-raw",
+            "label": "Copy Raw",
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        settings_model::value("plugins.CtxMenuClickTest.lastClick"),
+        Some(json!("copy-raw:message"))
+    );
+
+    // Stopping the plugin unregisters the context menu entry and handler.
+    rig.disable("CtxMenuClickTest");
+    assert!(crate::api::extensions::all_entries()
+        .into_iter()
+        .all(|e| e.owner != "CtxMenuClickTest"));
+    settings_model::put("plugins.CtxMenuClickTest.lastClick", json!(""));
+    plugins::unregister("CtxMenuClickTest");
+}

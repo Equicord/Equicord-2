@@ -5,6 +5,7 @@
     const timers = new Map();
     const requests = new Map();
     const localWsCallbacks = new Map();
+    const contextMenuHandlers = new Map();
     let plugin = null;
     let nextRequest = 1;
 
@@ -875,23 +876,53 @@
             return Object.freeze({
                 contextMenus: Object.freeze({
                     add(navId, item) {
-                        const id = String(item?.id ?? `${navId}-${Math.random().toString(36).slice(2, 8)}`);
+                        const target = String(navId);
+                        const id = String(item?.id ?? `${target}-${Math.random().toString(36).slice(2, 8)}`);
+                        const key = `${target}\0${id}`;
                         const res = JSON.parse(host.extensionOp("register", JSON.stringify({
                             slot: "context_menu",
-                            target: String(navId),
+                            target,
                             id,
                             meta: item ?? {},
                         })));
                         if (res.error !== undefined) throw new Error(res.error);
+                        const prevUnsub = contextMenuHandlers.get(key);
+                        if (prevUnsub) {
+                            prevUnsub();
+                            contextMenuHandlers.delete(key);
+                        }
+                        if (typeof item?.onClick === "function") {
+                            const handler = item.onClick;
+                            const unsub = listen("after")("equicord:context-menu-click", payload => {
+                                if (!payload) return;
+                                if (payload.owner !== manifest.name || payload.id !== id) return;
+                                if (target && payload.target && payload.target !== target) return;
+                                guard(`contextMenu:${id}`, () => handler(payload));
+                            });
+                            contextMenuHandlers.set(key, unsub);
+                        }
                         return () => {
-                            host.extensionOp("unregister", JSON.stringify({ slot: "context_menu", target: String(navId), id }));
+                            const unsub = contextMenuHandlers.get(key);
+                            if (unsub) {
+                                unsub();
+                                contextMenuHandlers.delete(key);
+                            }
+                            host.extensionOp("unregister", JSON.stringify({ slot: "context_menu", target, id }));
                         };
                     },
                     remove(navId, id) {
+                        const target = String(navId);
+                        const itemId = String(id);
+                        const key = `${target}\0${itemId}`;
+                        const unsub = contextMenuHandlers.get(key);
+                        if (unsub) {
+                            unsub();
+                            contextMenuHandlers.delete(key);
+                        }
                         const res = JSON.parse(host.extensionOp("unregister", JSON.stringify({
                             slot: "context_menu",
-                            target: String(navId),
-                            id: String(id),
+                            target,
+                            id: itemId,
                         })));
                         return Boolean(res.ok);
                     },
@@ -1174,6 +1205,7 @@
             timers.clear();
             registeredCommands.clear();
             localWsCallbacks.clear();
+            contextMenuHandlers.clear();
         },
         before(event, json) {
             let value = JSON.parse(json);

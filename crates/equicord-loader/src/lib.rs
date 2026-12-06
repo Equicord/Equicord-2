@@ -96,6 +96,11 @@ fn on_attach() {
         || "notifications: host image not found".to_owned(),
         api::notifications::install,
     ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "context_menu: host image not found".to_owned(),
+        components::context_menu::install,
+    ));
     #[cfg(any(windows, target_os = "macos"))]
     status.push(host.as_ref().map_or_else(
         || "messages: host image not found".to_owned(),

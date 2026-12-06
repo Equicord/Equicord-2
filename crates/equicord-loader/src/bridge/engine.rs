@@ -218,10 +218,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                     gateway::before(state.owner, &event, super::ask)
                 } else {
                     gateway::after(state.owner, &event, |event, data| {
-                        super::send(Task::After {
-                            event: event.to_owned(),
-                            data: data.to_owned(),
-                        });
+                        super::send_after(event, data);
                     })
                 };
                 (id, Vec::new())
@@ -719,7 +716,12 @@ impl Engine {
                 None => tasks.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match task {
-                Ok(task) => self.handle(task),
+                Ok(task) => {
+                    if matches!(task, Task::After { .. }) {
+                        super::after_taken();
+                    }
+                    self.handle(task);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }

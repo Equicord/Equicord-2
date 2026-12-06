@@ -4995,3 +4995,108 @@ fn batch9_gateway_and_rest_plugins_watching_typing_unreads_friends_connections_a
     assert!(calls.iter().any(|r| r["method"] == "PATCH" && r["path"] == "/users/@me/profile" && r["body"]["bio"] == "Hello Rust"), "{calls:?}");
     crate::api::state::reset();
 }
+
+#[test]
+fn batch10_experiments_spotifycrack_tables_blur_and_quickreact_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let rest_log = rig.record_rest();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [{
+                "id": "c1", "guild_id": "g1", "name": "general", "type": 0, "nsfw": true,
+                "permission_overwrites": [{ "id": "r1", "type": 0, "allow": "1024", "deny": "0" }]
+            }],
+            "roles": [{ "id": "r1", "name": "Dev", "position": 1 }],
+            "members": [{ "user": { "id": "200", "username": "alice" }, "roles": ["r1"] }],
+            "presences": [{ "user": { "id": "200" }, "status": "online", "activities": [{ "name": "Rust", "details": "Coding" }] }]
+        }]
+    }).to_string());
+
+    settings_model::set("plugins.SpotifyCrack.keepSpotifyActivityOnIdle", true);
+    for p in [
+        "AccountPanelServerProfile",
+        "AddAttachments",
+        "AdvancedPermissions",
+        "AlwaysAnimate",
+        "AlwaysExpandRoles",
+        "BannersEverywhere",
+        "BetterActivities",
+        "BetterRoleDot",
+        "BlurNSFW",
+        "ChannelBadges",
+        "ClickableRoles",
+        "CustomTimestamps",
+        "Experiments",
+        "MarkdownTables",
+        "MentionAvatars",
+        "MessageLinkTooltip",
+        "MessagePeek",
+        "MoreQuickReactions",
+        "RoleColorEverywhere",
+        "SpotifyCrack",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    // Validate ComponentOption UiNode trees
+    assert_valid_ui_node(&rig.render_ui("BetterActivities", "divider").unwrap(), "BetterActivities.divider");
+    assert_valid_ui_node(&rig.render_ui("CustomTimestamps", "formats").unwrap(), "CustomTimestamps.formats");
+
+    // Experiments injects staff/dev bit on READY
+    let Some(Verdict::Replace(ready_out)) = rig.before("READY", r#"{"user":{"id":"100","flags":0}}"#) else {
+        panic!("Experiments should set user.flags |= 1 on READY");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&ready_out).unwrap()["user"]["flags"], 1);
+
+    // SpotifyCrack remembers Spotify activity and keeps it when going idle
+    let spot = json!({
+        "op": 3, "name": "PRESENCE_UPDATE",
+        "d": { "status": "online", "afk": false, "activities": [{ "name": "Spotify", "type": 2 }] }
+    }).to_string();
+    let _ = rig.before("equicord:out:PRESENCE_UPDATE", &spot);
+    let idle = json!({
+        "op": 3, "name": "PRESENCE_UPDATE",
+        "d": { "status": "idle", "afk": true, "activities": [] }
+    }).to_string();
+    let Some(Verdict::Replace(kept)) = rig.before("equicord:out:PRESENCE_UPDATE", &idle) else {
+        panic!("SpotifyCrack should retain Spotify activity when idle");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&kept).unwrap()["d"]["activities"][0]["name"], "Spotify");
+
+    // BlurNSFW registered its CSS stylesheet
+    assert!(crate::api::styles::list_styles().as_array().unwrap().iter().any(|s| s["id"] == "blur-nsfw"));
+
+    // MarkdownTables aligns pipe table
+    let tbl = rig.send("/table Name|Score; Alice|100");
+    assert!(tbl.contains("| Name") && tbl.contains("| Alice"), "unexpected table: {tbl}");
+
+    // MessagePeek tracks incoming DM message
+    rig.after("MESSAGE_CREATE", r#"{"id":"m5","channel_id":"dm9","author":{"username":"alice"},"content":"hello peek"}"#);
+
+    for cmd in [
+        "/advperms c1",
+        "/activities 200",
+        "/channeltype c1",
+        "/rolemembers Dev",
+        "/fmtdate 1700000000",
+        "/peeklink https://discord.com/channels/100/111/222",
+        "/dmpeeks",
+        "/qreact m1 🔥 <:cat:123>",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    rig.pump();
+
+    let calls = rest_log.lock().unwrap();
+    assert!(calls.iter().any(|r| r["method"] == "GET" && r["path"].as_str().is_some_and(|p| p.starts_with("/channels/111/messages?around=222"))), "{calls:?}");
+    assert!(calls.iter().any(|r| r["method"] == "PUT" && r["path"] == "/channels/c1/messages/m1/reactions/cat%3A123/@me"), "{calls:?}");
+    settings_model::set("plugins.SpotifyCrack.keepSpotifyActivityOnIdle", false);
+    crate::api::state::reset();
+}

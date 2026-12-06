@@ -356,4 +356,6 @@ pub fn start() {
 }
 
 #[cfg(test)]
+mod simulator;
+#[cfg(test)]
 mod tests;

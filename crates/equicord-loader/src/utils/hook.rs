@@ -288,11 +288,13 @@ impl Hook {
             match Hook::install(target, detour, slot) {
                 Ok(hook) => installed.push(hook),
                 Err(err) => {
-                    installed.iter().rev().for_each(|hook| hook.remove());
-                    return Err((
-                        position,
-                        format!("hook at {target:#x} failed, the earlier ones were removed: {err}"),
-                    ));
+                    let kept = installed.iter().rev().filter(|hook| !hook.remove()).count();
+                    let earlier = if kept == 0 {
+                        "the earlier ones were removed".to_owned()
+                    } else {
+                        format!("{kept} of the earlier ones could not be removed")
+                    };
+                    return Err((position, format!("hook at {target:#x} failed, {earlier}: {err}")));
                 }
             }
         }
@@ -306,8 +308,9 @@ impl Hook {
     /// # Safety
     ///
     /// No thread may be executing inside the overwritten prologue.
-    pub unsafe fn remove(&self) {
-        sys::write_code(self.target, &self.stolen);
+    #[must_use]
+    pub unsafe fn remove(&self) -> bool {
+        sys::write_code(self.target, &self.stolen)
     }
 }
 
@@ -346,7 +349,9 @@ pub fn self_test() -> String {
         let (detoured, passthrough) = std::thread::spawn(move || (hooked(), original()))
             .join()
             .unwrap_or_default();
-        hook.remove();
+        if !hook.remove() {
+            return "hook: self-test could not restore its stub".to_owned();
+        }
         if detoured == 0x5678 && passthrough == 0x1234 {
             "hook: self-test ok".to_owned()
         } else {
@@ -389,7 +394,7 @@ mod tests {
             assert_eq!(SLOTS[0].load(Ordering::Relaxed), 0);
             let hook = super::Hook::install(after, detour, &SLOTS[1]).unwrap();
             assert_ne!(std::slice::from_raw_parts(after as *const u8, 15), &LOOPS_TO_EIGHT);
-            hook.remove();
+            assert!(hook.remove());
         }
     }
 
@@ -441,7 +446,7 @@ mod tests {
             let hooked: extern "sysv64" fn(u32) -> u32 = std::mem::transmute(code);
             let original: extern "sysv64" fn(u32) -> u32 = std::mem::transmute(hook.trampoline());
             assert_eq!((hooked(8), original(8), original(4)), (108, 8, 1));
-            hook.remove();
+            assert!(hook.remove());
 
             let short = crate::utils::sys::alloc_exec(64);
             assert!(crate::utils::sys::write_code(

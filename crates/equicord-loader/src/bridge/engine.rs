@@ -27,6 +27,8 @@ const STACK_LIMIT: usize = 1 << 20;
 // A plugin that keeps hitting the time limit is stopped.
 const MAX_STRIKES: u32 = 3;
 
+type Subscriptions = HashMap<(String, String), (u64, Vec<String>)>;
+
 #[derive(Default)]
 struct Shared {
     owner: gateway::Owner,
@@ -34,7 +36,7 @@ struct Shared {
     interrupted: Cell<bool>,
     next_timer: Cell<u32>,
     timers: RefCell<BTreeMap<(Instant, u32), String>>,
-    subscriptions: RefCell<HashMap<(String, String), (u64, Vec<String>)>>,
+    subscriptions: RefCell<Subscriptions>,
     settings: RefCell<HashMap<String, Value>>,
 }
 
@@ -313,7 +315,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             };
         })?,
     )?;
-    host.set("natives", Function::new(ctx.clone(), || plugins::natives::names())?)?;
+    host.set("natives", Function::new(ctx.clone(), plugins::natives::names)?)?;
     host.set(
         "callNative",
         Function::new(ctx.clone(), |name: String, args: String| {

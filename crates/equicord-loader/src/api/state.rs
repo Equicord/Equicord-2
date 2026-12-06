@@ -92,6 +92,10 @@ fn record_channel(state: &mut ClientState, ch: &Value, guild_id: Option<&str>) {
         "topic": ch.get("topic").and_then(Value::as_str).unwrap_or(""),
         "rate_limit_per_user": ch.get("rate_limit_per_user").and_then(Value::as_u64).unwrap_or(0),
         "last_message_id": ch.get("last_message_id").cloned().unwrap_or(Value::Null),
+        "parent_id": ch.get("parent_id").cloned().unwrap_or(Value::Null),
+        "user_limit": ch.get("user_limit").and_then(Value::as_u64).unwrap_or(0),
+        "nsfw": ch.get("nsfw").and_then(Value::as_bool).unwrap_or(false),
+        "permission_overwrites": ch.get("permission_overwrites").cloned().unwrap_or_else(|| json!([])),
     });
     if let Some(gid) = guild_id.or_else(|| ch.get("guild_id").and_then(Value::as_str)) {
         entry["guild_id"] = Value::String(gid.to_owned());
@@ -105,6 +109,7 @@ fn record_channel(state: &mut ClientState, ch: &Value, guild_id: Option<&str>) {
             }
         }
         entry["recipient_ids"] = Value::Array(ids);
+        entry["recipients"] = Value::Array(recipients.clone());
     }
     state.channels.insert(id.to_owned(), entry);
 }
@@ -139,13 +144,24 @@ fn record_guild(state: &mut ClientState, guild: &Value) {
             record_presence(state, p);
         }
     }
+    let props = guild.get("properties");
+    let field = |key: &str| {
+        guild
+            .get(key)
+            .or_else(|| props.and_then(|p| p.get(key)))
+            .cloned()
+    };
     let summary = json!({
         "id": gid,
-        "name": guild.get("name").and_then(Value::as_str).unwrap_or(""),
-        "icon": guild.get("icon").cloned().unwrap_or(Value::Null),
-        "owner_id": guild.get("owner_id").cloned().unwrap_or(Value::Null),
-        "features": guild.get("features").cloned().unwrap_or_else(|| json!([])),
+        "name": field("name").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
+        "icon": field("icon").unwrap_or(Value::Null),
+        "owner_id": field("owner_id").unwrap_or(Value::Null),
+        "features": field("features").unwrap_or_else(|| json!([])),
         "roles": guild.get("roles").cloned().unwrap_or_else(|| json!([])),
+        "emojis": guild.get("emojis").cloned().unwrap_or_else(|| json!([])),
+        "stickers": guild.get("stickers").cloned().unwrap_or_else(|| json!([])),
+        "members": guild.get("members").cloned().unwrap_or_else(|| json!([])),
+        "member_count": guild.get("member_count").cloned().unwrap_or(Value::Null),
         "channel_ids": channel_ids,
     });
     state.guilds.insert(gid.to_owned(), summary);

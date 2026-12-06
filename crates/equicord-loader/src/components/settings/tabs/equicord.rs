@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::plugins::intern;
-use crate::api::{recognition, settings_model};
+use crate::api::{notices, notifications, recognition, settings_model};
 use crate::components::artwork;
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::patches::relaunch;
@@ -100,6 +100,14 @@ fn invite() {
 
 fn contributors() {
     open(OsStr::new("https://github.com/Equicord/Equicord/graphs/contributors"));
+}
+
+fn clear_notification_log(_: &'static str) {
+    notifications::clear_log();
+}
+
+fn dismiss_top_notice(_: &'static str) {
+    let _ = notices::pop();
 }
 
 pub fn render(g: &Gpui) -> Div {
@@ -263,5 +271,54 @@ pub fn render(g: &Gpui) -> Div {
     let content = g.child(content, actions);
     let content = g.child(content, g.divider());
     let content = g.child(content, client);
+
+    // Active Notice banner (if any plugin posted via equicord.notices.show)
+    let mut content = content;
+    if let Some(current) = notices::current() {
+        let msg = current["message"].as_str().unwrap_or("Notice").to_owned();
+        let btn = current["buttonText"].as_str().unwrap_or("Dismiss").to_owned();
+        let notice_card = g.child(
+            g.child(g.card(6.0, 12.0, SURFACE, true), g.text("Active Notice", 14.0, 600.0, TEXT)),
+            g.text(intern(msg), 13.0, 0.0, MUTED),
+        );
+        let notice_card = g.child(
+            notice_card,
+            g.button_for(g.div(), "eq-dismiss-notice", intern(btn), 1, dismiss_top_notice),
+        );
+        content = g.child(content, notice_card);
+    }
+
+    // Persistent Notification Log viewer (matching Equicord's Notification Log)
+    let log_val = notifications::log_entries();
+    let entries = log_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut notif_card = g.child(
+        g.card(6.0, 12.0, SURFACE, true),
+        g.text(
+            intern(format!("Notification Log ({})", entries.len())),
+            14.0,
+            600.0,
+            TEXT,
+        ),
+    );
+    if entries.is_empty() {
+        notif_card = g.child(notif_card, g.text("No notifications recorded yet.", 13.0, 0.0, MUTED));
+    } else {
+        for entry in entries.iter().take(5) {
+            let title = entry["title"].as_str().unwrap_or("Equicord");
+            let body = entry["body"].as_str().unwrap_or("");
+            let line = if body.is_empty() {
+                title.to_owned()
+            } else {
+                format!("{title}: {body}")
+            };
+            notif_card = g.child(notif_card, g.text(intern(line), 13.0, 0.0, MUTED));
+        }
+        notif_card = g.child(
+            notif_card,
+            g.button_for(g.div(), "eq-clear-notif-log", "Clear Notification Log", 4, clear_notification_log),
+        );
+    }
+    content = g.child(content, notif_card);
+
     g.center(g.child(content, build_card))
 }

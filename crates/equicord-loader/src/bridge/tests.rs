@@ -4538,3 +4538,186 @@ fn batch6_badges_timezones_voice_and_profile_plugins() {
     }
     crate::api::state::reset();
 }
+
+#[test]
+fn batch7_profile_badges_roles_tags_and_mutuals_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    crate::api::datastore::set(None, "Decor_usersCache".to_owned(), json!({ "200": "hash_abc" })).unwrap();
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "owner_id": "100",
+            "channels": [{ "id": "c1", "guild_id": "g1", "name": "general", "type": 0 }],
+            "roles": [{ "id": "r1", "name": "Admin", "position": 10, "permissions": "8" }],
+            "members": [{ "user": { "id": "200", "username": "bob" }, "roles": ["r1"], "joined_at": "2024-01-15T00:00:00Z" }]
+        }]
+    }).to_string());
+
+    for p in [
+        "ReviewDB",
+        "CustomUserColors",
+        "PinDMs",
+        "ShowBadgesInChat",
+        "MoreUserTags",
+        "ShowRolesInChat",
+        "BetterMutualServers",
+        "Decor",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    // Validate all ComponentOption UiNode trees
+    for (plugin, key) in [
+        ("ReviewDB", "authorize"),
+        ("ReviewDB", "buttons"),
+        ("ShowBadgesInChat", "badgeSettings"),
+        ("MoreUserTags", "tagSettings"),
+        ("Decor", "changeDecoration"),
+    ] {
+        let tree = rig.render_ui(plugin, key).expect("expected UiNode");
+        assert_valid_ui_node(&tree, &format!("{plugin}.{key}"));
+    }
+
+    for cmd in [
+        "/usercolor 200 #ff00aa",
+        "/usercolor 200",
+        "/usercolor 200 clear",
+        "/pindm pin c1",
+        "/pindm list",
+        "/pindm unpin c1",
+        "/chatbadges 100",
+        "/usertags 100",
+        "/usertags 200",
+        "/chatroles 200",
+        "/mutuals 200",
+        "/decor 200",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch7_chat_commands_aliases_translate_and_media_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "users": [{ "id": "200", "username": "bob", "avatar": "abc123" }]
+    }).to_string());
+
+    for p in [
+        "FavoriteEmojiFirst",
+        "TranslatePlus",
+        "PetPet",
+        "PreviewMessage",
+        "TriviaAI",
+        "OpenInMpv",
+        "CustomFolderIcons",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    for (plugin, key) in [
+        ("FavoriteEmojiFirst", "aliases"),
+        ("FavoriteEmojiFirst", "clearAll"),
+        ("TriviaAI", "endpointPermission"),
+        ("CustomFolderIcons", "folderIcons"),
+    ] {
+        let tree = rig.render_ui(plugin, key).expect("expected UiNode");
+        assert_valid_ui_node(&tree, &format!("{plugin}.{key}"));
+    }
+
+    // FavoriteEmojiFirst: define alias :cat: -> <:blobcat:123> and verify expansion on send
+    let alias_cmd = json!({ "channelId": "c1", "content": "/emojialias cat <:blobcat:123>", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &alias_cmd), Some(Verdict::Drop)));
+    assert_eq!(rig.send("look :cat: here"), "look <:blobcat:123> here");
+
+    // PetPet rewrites message content to headpet gif URL
+    let pet_out = rig.send("/petpet 200");
+    assert!(pet_out.contains("popcat.xyz/pet?image="), "unexpected petpet output: {pet_out}");
+
+    // Exercise TranslatePlus (Toki Pona offline gloss), PreviewMessage, TriviaAI, OpenInMpv, CustomFolderIcons
+    for cmd in [
+        "/translateplus toki pona mi olin e sina",
+        "/preview **hello** world",
+        "/trivia what is 2+2",
+        "/mpv https://example.com/clip.mp4",
+        "/foldericon f1 https://example.com/icon.png",
+        "/foldericon f1 clear",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "2" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch7_rest_and_navigation_plugins_husk_quickreply_dms_and_newplugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let rest_log = rig.record_rest();
+
+    crate::api::datastore::set(None, "NewPluginsManager_knownPlugins".to_owned(), json!(["OldPlugin"])).unwrap();
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "relationships": [{ "id": "999", "type": 2 }],
+        "private_channels": [{ "id": "dm1", "type": 1, "recipients": [{ "id": "200", "username": "alice" }] }],
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [{ "id": "c1", "guild_id": "g1", "name": "general", "type": 0 }],
+            "emojis": [{ "id": "e99", "name": "husk", "animated": false }]
+        }]
+    }).to_string());
+    crate::api::state::ingest("MESSAGE_CREATE", &json!({
+        "id": "m10",
+        "channel_id": "c1",
+        "author": { "id": "200", "username": "alice" },
+        "content": "ping"
+    }).to_string());
+    crate::api::state::ingest("MESSAGE_CREATE", &json!({
+        "id": "m11",
+        "channel_id": "c1",
+        "author": { "id": "999", "username": "blocked_user" },
+        "content": "ignored"
+    }).to_string());
+
+    for p in ["Husk", "QuickReply", "RecentDMSwitcher", "AutoJumpToMessage", "NewPluginsManager"] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    // NewPluginsManager should detect newly registered plugins vs ["OldPlugin"] and emit a Notice
+    assert!(crate::api::notices::current().is_some(), "NewPluginsManager should show a notice");
+
+    // RecentDMSwitcher & AutoJumpToMessage track incoming DM message
+    assert_valid_ui_node(&rig.render_ui("RecentDMSwitcher", "clearRdms").unwrap(), "RecentDMSwitcher.clearRdms");
+    rig.after("MESSAGE_CREATE", r#"{"id":"m-dm","channel_id":"dm1","author":{"id":"200"},"content":"hey"}"#);
+
+    for cmd in ["/husk m10", "/qreply hello back", "/recentdms", "/jumpunread", "/newplugins"] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    rig.pump();
+
+    let calls = rest_log.lock().unwrap();
+    assert!(
+        calls.iter().any(|r| r["method"] == "PUT" && r["path"] == "/channels/c1/messages/m10/reactions/husk%3Ae99/@me"),
+        "{calls:?}"
+    );
+    // QuickReply must skip blocked user's m11 and reply to alice's m10!
+    assert!(
+        calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/channels/c1/messages" && r["body"]["message_reference"]["message_id"] == "m10"),
+        "{calls:?}"
+    );
+    crate::api::state::reset();
+}

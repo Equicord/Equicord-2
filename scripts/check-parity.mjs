@@ -264,7 +264,8 @@ for (const dir of dirs) {
         if (!isStarter) issues.push(`no matching original directory in ${origRoot}`);
     } else {
         const original = parseOriginalPlugin(orig.path);
-        if (original.name && ported.name && original.name !== ported.name) {
+        const expectedName = original.name?.replaceAll("+", "Plus");
+        if (expectedName && ported.name && expectedName !== ported.name) {
             issues.push(`name mismatch: ported="${ported.name}" vs orig="${original.name}"`);
         }
         for (const [key, origType] of original.settings) {

@@ -4721,3 +4721,145 @@ fn batch7_rest_and_navigation_plugins_husk_quickreply_dms_and_newplugins() {
     );
     crate::api::state::reset();
 }
+
+#[test]
+fn batch8_content_warning_ghosted_drafts_and_collections_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "users": [{ "id": "200", "username": "alice" }],
+        "private_channels": [{ "id": "dm1", "type": 1, "recipients": [{ "id": "200", "username": "alice" }] }]
+    }).to_string());
+
+    for p in [
+        "ContentWarning",
+        "Ghosted",
+        "DraftNavigator",
+        "GifCollections",
+        "FavoriteAnything",
+        "FriendTags",
+        "BetterBanReasons",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    for (plugin, key) in [
+        ("ContentWarning", "flagged"),
+        ("GifCollections", "collectionsSort"),
+        ("GifCollections", "importGifs"),
+        ("GifCollections", "exportGifs"),
+        ("GifCollections", "resetCollections"),
+        ("FriendTags", "tagConfiguration"),
+        ("BetterBanReasons", "reasons"),
+    ] {
+        assert_valid_ui_node(&rig.render_ui(plugin, key).unwrap(), &format!("{plugin}.{key}"));
+    }
+
+    // ContentWarning wraps matching MESSAGE_CREATE content in spoilers
+    let cw_add = json!({ "channelId": "dm1", "content": "/cw add spider", "nonce": "1" }).to_string();
+    assert!(matches!(rig.before("equicord:send", &cw_add), Some(Verdict::Drop)));
+    let Some(Verdict::Replace(wrapped)) = rig.before("MESSAGE_CREATE", r#"{"id":"m1","channel_id":"dm1","content":"huge spider ahead"}"#) else {
+        panic!("ContentWarning should spoiler-wrap trigger word");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&wrapped).unwrap()["content"], "||huge spider ahead||");
+
+    // Ghosted tracks unanswered DM and clears once user replies in that DM
+    rig.after("MESSAGE_CREATE", r#"{"id":"m2","channel_id":"dm1","author":{"id":"200","bot":false},"content":"hello?"}"#);
+    assert!(matches!(rig.before("equicord:send", &json!({ "channelId": "dm1", "content": "/ghosted", "nonce": "2" }).to_string()), Some(Verdict::Drop)));
+    let reply = json!({ "channelId": "dm1", "content": "hey sorry!", "nonce": "3" }).to_string();
+    let _ = rig.before("equicord:send", &reply);
+
+    for cmd in [
+        "/draft save my unsent draft",
+        "/draft list unsent",
+        "/draft clear",
+        "/gifcol add cats https://example.com/c.gif",
+        "/gifcol list",
+        "/gifcol remove cats",
+        "/fav add https://example.com/pic.png",
+        "/fav list",
+        "/fav remove https://example.com/pic.png",
+        "/friendtag add squad 200",
+        "/friendtag find squad",
+        "/banreason add Spamming links",
+        "/banreason copy 1",
+    ] {
+        let payload = json!({ "channelId": "dm1", "content": cmd, "nonce": "4" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    crate::api::state::reset();
+}
+
+#[test]
+fn batch8_tools_palette_themes_search_and_media_plugins() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let rest_log = rig.record_rest();
+
+    crate::api::state::ingest("READY", &json!({
+        "user": { "id": "100", "username": "me" },
+        "users": [{ "id": "200", "username": "alice" }, { "id": "999", "username": "evil_bot" }],
+        "relationships": [{ "id": "999", "type": 2 }],
+        "guilds": [{
+            "id": "g1",
+            "name": "Lab",
+            "channels": [{ "id": "c1", "guild_id": "g1", "name": "general", "type": 0 }],
+            "roles": [{ "id": "r1", "name": "Admin", "color": 0xff5500, "icon": "ico1" }],
+            "presences": [{ "user": { "id": "200" }, "status": "online", "activities": [{ "name": "Custom", "state": "check https://equicord.org" }] }],
+            "voice_states": [{ "user_id": "200", "guild_id": "g1", "channel_id": "vc1", "self_stream": true }]
+        }]
+    }).to_string());
+
+    for p in [
+        "CommandPalette",
+        "EquicordToolbox",
+        "FakeProfileThemes",
+        "BetterSearch",
+        "BetterBlockedUsers",
+        "BetterRoleContext",
+        "CopyStatusUrls",
+        "CopyFileContents",
+        "CharacterCounter",
+        "BiggerStreamPreview",
+        "FullSearchContext",
+        "FileUpload",
+        "VoiceMessagesInBackground",
+    ] {
+        rig.builtin(p);
+    }
+    rig.pump();
+
+    assert_valid_ui_node(&rig.render_ui("CommandPalette", "hotkey").unwrap(), "CommandPalette.hotkey");
+    assert_valid_ui_node(&rig.render_ui("FileUpload", "settingsComponent").unwrap(), "FileUpload.settingsComponent");
+
+    // Track voice message in VoiceMessagesInBackground
+    rig.after("MESSAGE_CREATE", r#"{"id":"mv1","channel_id":"c1","flags":8192,"attachments":[{"url":"https://cdn.discordapp.com/voice.ogg","content_type":"audio/ogg"}]}"#);
+
+    for cmd in [
+        "/palette toolbox",
+        "/toolbox",
+        "/faketheme #112233 #445566",
+        "/search rust",
+        "/blockedlist evil",
+        "/roleinfo Admin",
+        "/statusurls 200",
+        "/charcount hello world",
+        "/streampreview 200",
+        "/uploadstatus",
+        "/playvoice",
+    ] {
+        let payload = json!({ "channelId": "c1", "content": cmd, "nonce": "1" }).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)), "cmd {cmd} failed");
+    }
+    rig.pump();
+
+    let calls = rest_log.lock().unwrap();
+    assert!(
+        calls.iter().any(|r| r["method"] == "GET" && r["path"].as_str().is_some_and(|p| p.starts_with("/guilds/g1/messages/search"))),
+        "{calls:?}"
+    );
+    crate::api::state::reset();
+}

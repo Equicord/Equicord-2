@@ -133,6 +133,7 @@ fn on_attach() {
                     log(&installed.status);
                     api::recognition::start();
                     components::settings::tabs::updater::start();
+                    components::settings::tabs::cloud::start();
                 }
                 Some(Err(err)) => log(&format!("settings: {err}")),
                 None => {}

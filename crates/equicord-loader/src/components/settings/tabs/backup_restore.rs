@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use super::plugins::intern;
-use crate::api::notifications;
+use crate::api::{datastore, notifications};
 use crate::api::settings_model::{self, Literal, TOGGLES};
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::log;
@@ -320,9 +320,14 @@ fn import_clipboard(_: &'static str) {
         .iter()
         .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
     let keys = toggles.chain(plugins::setting_keys());
-    let imported = serde_json::from_str(&text)
+    let imported = serde_json::from_str::<serde_json::Value>(&text)
         .map_err(|err| err.to_string())
-        .and_then(|json| settings_model::import(&json, keys).map_err(|err| err.to_string()));
+        .and_then(|json| {
+            if let Some(ds) = json.get("dataStore") {
+                let _ = datastore::import_entries(ds);
+            }
+            settings_model::import(&json, keys).map_err(|err| err.to_string())
+        });
     finish_import(imported);
 }
 
@@ -347,7 +352,14 @@ fn import_settings(label: &'static str) {
             .filter(|_| label == "Import All Settings")
             .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
         let keys = toggles.chain(plugins::setting_keys());
-        let imported = json.and_then(|json| settings_model::import(&json, keys).map_err(|err| err.to_string()));
+        let imported = json.and_then(|json: serde_json::Value| {
+            if label == "Import All Settings" {
+                if let Some(ds) = json.get("dataStore") {
+                    let _ = datastore::import_entries(ds);
+                }
+            }
+            settings_model::import(&json, keys).map_err(|err| err.to_string())
+        });
         finish_import(imported);
     });
 }
@@ -363,7 +375,14 @@ fn export_settings(label: &'static str) {
             .filter(|_| all)
             .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
         let keys = toggles.chain(plugins::setting_keys());
-        let text = serde_json::to_string_pretty(&settings_model::export(keys)).unwrap_or_default();
+        let mut exported = settings_model::export(keys);
+        if all {
+            let ds = datastore::export_entries();
+            if ds.as_array().is_some_and(|arr| !arr.is_empty()) {
+                exported["dataStore"] = ds;
+            }
+        }
+        let text = serde_json::to_string_pretty(&exported).unwrap_or_default();
         match std::fs::write(&path, text) {
             Ok(()) => {
                 report(format!("Exported to {}.", path.display()));

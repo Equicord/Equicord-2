@@ -4,12 +4,13 @@
 use core::ffi::c_void;
 use core::mem::transmute;
 use core::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::api::SharedString;
+use crate::api::{datastore, settings_model, SharedString};
 use crate::log;
 use crate::plugins::natives;
 use crate::utils::arm64::{self, Ins};
@@ -85,12 +86,108 @@ extern "C-unwind" fn show_queued(_closure: *mut u8, app: *mut c_void) {
     }
 }
 
+const LOG_KEY: &str = "notification-log";
+const DEFAULT_LOG_LIMIT: usize = 50;
+static NEXT_LOG_ID: AtomicU64 = AtomicU64::new(1);
+
+fn log_limit() -> usize {
+    settings_model::value("notifications.logLimit")
+        .and_then(|v| v.as_u64())
+        .map_or(DEFAULT_LOG_LIMIT, |n| n as usize)
+}
+
+fn persist_entry(title: &str, body: &str, icon: Option<&str>, image: Option<&str>, color: Option<&str>) {
+    let limit = log_limit();
+    if limit == 0 {
+        return;
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let seq = NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{timestamp}-{seq}");
+    let mut entries = datastore::get(None, LOG_KEY)
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let mut entry = json!({
+        "id": id,
+        "title": title,
+        "body": body,
+        "timestamp": timestamp,
+    });
+    if let Some(icon) = icon.filter(|s| !s.is_empty()) {
+        entry["icon"] = Value::from(icon);
+    }
+    if let Some(image) = image.filter(|s| !s.is_empty()) {
+        entry["image"] = Value::from(image);
+    }
+    if let Some(color) = color.filter(|s| !s.is_empty()) {
+        entry["color"] = Value::from(color);
+    }
+    entries.insert(0, entry);
+    // Original Equicord treats logLimit == 200 as unlimited.
+    if limit != 200 && entries.len() > limit {
+        entries.truncate(limit);
+    }
+    let _ = datastore::set(None, LOG_KEY.to_owned(), Value::Array(entries));
+}
+
 pub fn show(text: &'static str) {
     if TRAMPOLINE.load(Ordering::Acquire) == 0 {
         return log(&format!("notification: {text}"));
     }
     QUEUE.lock().unwrap_or_else(|err| err.into_inner()).push(text);
     PENDING.store(true, Ordering::Release);
+}
+
+pub fn show_rich(data: &Value) {
+    let (title, body, icon, image, color, no_persist) = if let Some(text) = data.as_str() {
+        ("Equicord", text, None, None, None, false)
+    } else {
+        (
+            data["title"].as_str().unwrap_or_default(),
+            data["body"].as_str().unwrap_or_default(),
+            data["icon"].as_str(),
+            data["image"].as_str(),
+            data["color"].as_str(),
+            data["noPersist"].as_bool().unwrap_or(false),
+        )
+    };
+    let display = match (title.is_empty(), body.is_empty()) {
+        (false, false) => format!("{title}: {body}"),
+        (false, true) => title.to_owned(),
+        (true, false) => body.to_owned(),
+        (true, true) => return,
+    };
+    if !no_persist {
+        persist_entry(title, body, icon, image, color);
+    }
+    show(Box::leak(display.into_boxed_str()));
+}
+
+pub fn log_entries() -> Value {
+    datastore::get(None, LOG_KEY)
+        .filter(Value::is_array)
+        .unwrap_or_else(|| Value::Array(Vec::new()))
+}
+
+pub fn delete_entry(id: &str) -> bool {
+    let mut entries = datastore::get(None, LOG_KEY)
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let before = entries.len();
+    entries.retain(|entry| entry["id"].as_str() != Some(id));
+    if entries.len() != before {
+        let _ = datastore::set(None, LOG_KEY.to_owned(), Value::Array(entries));
+        true
+    } else {
+        false
+    }
+}
+
+pub fn clear_log() {
+    let _ = datastore::set(None, LOG_KEY.to_owned(), Value::Array(Vec::new()));
 }
 
 // Boot warning -> toast helper -> push -> boxed closure -> App::defer -> App::push_effect.

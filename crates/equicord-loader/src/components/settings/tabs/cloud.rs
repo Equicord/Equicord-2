@@ -1,11 +1,12 @@
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::plugins::intern;
-use crate::api::notifications;
+use crate::api::{datastore, gateway, notifications};
 use crate::api::rest::{self, Response};
 use crate::api::settings_model::{self, Literal, TOGGLES};
 use crate::components::gpui::{Ask, Choice, Div, Gpui, SharedString};
@@ -89,6 +90,9 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);
 static INVALID: AtomicBool = AtomicBool::new(false);
 static CUSTOM: AtomicBool = AtomicBool::new(false);
+static APPLYING_PULL: AtomicBool = AtomicBool::new(false);
+static AUTO_STARTED: AtomicBool = AtomicBool::new(false);
+static PUSH_GEN: AtomicU64 = AtomicU64::new(0);
 static USER: Mutex<Option<String>> = Mutex::new(None);
 
 fn report(status: String) {
@@ -197,13 +201,8 @@ fn json(response: &Response) -> Value {
     serde_json::from_str(&response.text).unwrap_or_default()
 }
 
-// The "settings" entry of a sync response, decoded.
-fn downloaded(response: &Value) -> Option<Value> {
-    let entry = response["downloads"]
-        .as_array()?
-        .iter()
-        .find(|entry| entry["key"] == "settings")?;
-    let digits = entry["value"].as_str()?.trim_end_matches('=');
+fn decode_b64_json(encoded: &str) -> Option<Value> {
+    let digits = encoded.trim_end_matches('=');
     let mut bytes = Vec::with_capacity(digits.len() / 4 * 3 + 2);
     let mut word = 0u32;
     for (i, digit) in digits.bytes().enumerate() {
@@ -219,6 +218,37 @@ fn downloaded(response: &Value) -> Option<Value> {
         _ => {}
     }
     serde_json::from_slice(&bytes).ok()
+}
+
+// The "settings" entry of a sync response, decoded.
+fn downloaded(response: &Value) -> Option<Value> {
+    let entry = response["downloads"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["key"] == "settings")?;
+    decode_b64_json(entry["value"].as_str()?)
+}
+
+fn apply_datastore_downloads(response: &Value) -> usize {
+    let mut applied = 0usize;
+    for entry in response["downloads"].as_array().into_iter().flatten() {
+        let Some(key) = entry["key"].as_str() else { continue };
+        let Some(raw) = entry["value"].as_str() else { continue };
+        if key == "dataStore" {
+            if let Some(val) = decode_b64_json(raw) {
+                if let Ok(count) = datastore::import_entries(&val) {
+                    applied += count;
+                }
+            }
+        } else if let Some(ds_key) = key.strip_prefix("dataStore/") {
+            if let Some(val) = decode_b64_json(raw) {
+                if datastore::set(None, ds_key.to_owned(), val).is_ok() {
+                    applied += 1;
+                }
+            }
+        }
+    }
+    applied
 }
 
 // A v1 settings blob: raw DEFLATE around an Equicord export.
@@ -439,9 +469,20 @@ fn push_v2(base: String, auth: String) {
     sync_v2(base.clone(), auth.clone(), body, push_v1, move |response| {
         let mut settings = downloaded(&response).unwrap_or_else(|| json!({}));
         merge(&mut settings, settings_model::export(keys())["settings"].take());
+        let mut uploads = vec![json!({
+            "key": "settings",
+            "value": encode(settings.to_string().as_bytes()),
+        })];
+        let ds_entries = datastore::export_entries();
+        if ds_entries.as_array().is_some_and(|arr| !arr.is_empty()) {
+            uploads.push(json!({
+                "key": "dataStore",
+                "value": encode(ds_entries.to_string().as_bytes()),
+            }));
+        }
         let body = json!({
             "client_manifest": response["server_manifest"],
-            "uploads": [{ "key": "settings", "value": encode(settings.to_string().as_bytes()) }],
+            "uploads": uploads,
         });
         call("POST", format!("{base}/v2/sync"), auth, Some(body), |response| {
             save(|state| state["manifest"] = response["server_manifest"].clone());
@@ -511,12 +552,18 @@ fn pull_v2(base: String, auth: String) {
     let body = json!({ "client_manifest": [], "uploads": [] });
     sync_v2(base, auth, body, pull_v1, |response| {
         save(|state| state["manifest"] = response["server_manifest"].clone());
+        APPLYING_PULL.store(true, Ordering::Release);
         let imported = downloaded(&response).map(|settings| settings_model::import(&settings, keys()));
-        report(match (failure(&response), imported) {
-            (Some(failure), _) => failure,
-            (None, Some(Ok(count))) => format!("Imported {count} settings from the cloud."),
-            (None, Some(Err(err))) => format!("Import failed: {err}."),
-            (None, None) => "There are no settings in the cloud.".to_owned(),
+        let ds_count = apply_datastore_downloads(&response);
+        APPLYING_PULL.store(false, Ordering::Release);
+        report(match (failure(&response), imported, ds_count) {
+            (Some(failure), _, _) => failure,
+            (None, Some(Ok(count)), 0) => format!("Imported {count} settings from the cloud."),
+            (None, Some(Ok(count)), ds) => format!("Imported {count} settings and {ds} DataStore entries from the cloud."),
+            (None, Some(Err(err)), _) => format!("Import failed: {err}."),
+            (None, None, ds) if ds > 0 => format!("Imported {ds} DataStore entries from the cloud."),
+            (None, None, 0) => "There are no settings in the cloud.".to_owned(),
+            (None, None, _) => "There are no settings in the cloud.".to_owned(),
         });
     });
 }
@@ -538,12 +585,78 @@ fn pull_v1(base: String, auth: String) {
             if let Some(written) = response.headers.get("etag").and_then(|etag| etag.parse::<u64>().ok()) {
                 save(|state| state["written"] = Value::from(written));
             }
-            report(match settings_model::import(&settings, keys()) {
+            APPLYING_PULL.store(true, Ordering::Release);
+            let res = settings_model::import(&settings, keys());
+            if let Some(ds) = settings.get("dataStore") {
+                let _ = datastore::import_entries(ds);
+            }
+            APPLYING_PULL.store(false, Ordering::Release);
+            report(match res {
                 Ok(count) => format!("Imported {count} settings from the cloud."),
                 Err(err) => format!("Import failed: {err}."),
             });
         }),
     });
+}
+
+fn should_auto_sync(want: &str) -> bool {
+    if !settings_model::get_or(AUTHENTICATED, false) || !settings_model::get_or(SYNC, false) {
+        return false;
+    }
+    let dir = direction();
+    dir == "both" || dir == want
+}
+
+pub fn start() {
+    if AUTO_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Debounced auto-push whenever local settings change.
+    settings_model::on_change(|key| {
+        if key.starts_with("cloud.") || APPLYING_PULL.load(Ordering::Acquire) {
+            return;
+        }
+        if !should_auto_sync("push") {
+            return;
+        }
+        let gen = PUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            if PUSH_GEN.load(Ordering::Acquire) == gen && should_auto_sync("push") {
+                log("cloud: auto-pushing changed settings");
+                push();
+            }
+        });
+    });
+    // Auto-pull once READY arrives (client authenticated with Discord).
+    static PULLED: AtomicBool = AtomicBool::new(false);
+    gateway::after(gateway::Owner::new(), "READY", |_, _| {
+        if PULLED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if should_auto_sync("pull") {
+            log("cloud: auto-pulling settings on READY");
+            pull();
+        }
+    });
+}
+
+pub fn status() -> Value {
+    json!({
+        "authenticated": settings_model::get_or(AUTHENTICATED, false),
+        "settingsSync": settings_model::get_or(SYNC, false),
+        "direction": direction(),
+        "url": url(),
+        "busy": BUSY.load(Ordering::Acquire),
+    })
+}
+
+pub fn trigger_push() {
+    push();
+}
+
+pub fn trigger_pull() {
+    pull();
 }
 
 fn delete_settings() {

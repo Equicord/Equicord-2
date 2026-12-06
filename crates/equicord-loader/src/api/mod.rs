@@ -1,4 +1,6 @@
+pub mod badges;
 pub mod commands;
+pub mod datastore;
 pub mod gateway;
 pub mod notifications;
 pub mod recognition;

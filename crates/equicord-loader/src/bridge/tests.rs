@@ -3738,3 +3738,84 @@ fn shared_stores_commands_registry_and_send_bot_message_work_end_to_end() {
     assert_eq!(crate::api::commands::list(), json!([]));
     crate::api::state::reset();
 }
+
+#[test]
+fn datastore_notifications_badges_and_cloud_apis_work_end_to_end() {
+    let mut rig = Rig::new();
+
+    crate::api::badges::ingest_equicord_donors(
+        br#"{"100":[{"tooltip":"Equicord Donor","badge":"https://example.com/donor.png"}]}"#,
+    );
+
+    rig.load(
+        "TestBackendMilestone2",
+        r#"equicord.definePlugin({
+            async start() {
+                await equicord.dataStore.set("greeting", { hi: "rust" });
+                await equicord.dataStore.update("counter", n => (n ?? 0) + 5);
+                const custom = equicord.dataStore.createStore("MyDB", "Cache");
+                await custom.set("isolated", true);
+
+                equicord.notifications.clear();
+                equicord.notifications.show({ title: "Alert", body: "Persisted body", icon: "https://example.com/i.png" });
+                equicord.notifications.show({ title: "Ephemeral", body: "Do not persist", noPersist: true });
+
+                equicord.badges.add({
+                    id: "vip-badge",
+                    description: "VIP",
+                    iconSrc: "https://example.com/vip.png",
+                    position: equicord.badges.BadgePosition.END,
+                    userIds: ["100"],
+                });
+
+                const g = await equicord.dataStore.get("greeting");
+                const c = await equicord.dataStore.get("counter");
+                const iso = await custom.get("isolated");
+                const leaked = await equicord.dataStore.get("isolated");
+                const log = equicord.notifications.getLog();
+                const badges = equicord.badges.get("100");
+                const cloud = equicord.cloud.status();
+
+                equicord.storage.set("snapshot", {
+                    greeting: g,
+                    counter: c,
+                    iso,
+                    leaked: leaked === undefined,
+                    logLen: log.length,
+                    logTitle: log[0]?.title,
+                    badgeIds: badges.map(b => b.id),
+                    cloudDir: cloud.direction,
+                });
+
+                if (log[0]?.id) {
+                    equicord.notifications.delete(log[0].id);
+                }
+                equicord.storage.set("afterDeleteLen", equicord.notifications.getLog().length);
+            }
+        })"#,
+    );
+
+    let snap = rig.storage("TestBackendMilestone2")["snapshot"].clone();
+    assert_eq!(snap["greeting"], json!({ "hi": "rust" }));
+    assert_eq!(snap["counter"], json!(5));
+    assert_eq!(snap["iso"], json!(true));
+    assert_eq!(snap["leaked"], json!(true));
+    assert_eq!(snap["logLen"], json!(1));
+    assert_eq!(snap["logTitle"], json!("Alert"));
+    let badge_ids = snap["badgeIds"].as_array().unwrap();
+    assert_eq!(badge_ids[0], "equicord-donor:Equicord Donor");
+    assert!(badge_ids.iter().any(|v| v == "vip-badge"));
+    assert_eq!(snap["cloudDir"], json!("both"));
+    assert_eq!(rig.storage("TestBackendMilestone2")["afterDeleteLen"], json!(0));
+
+    // Disabling the plugin removes its registered badges automatically.
+    settings_model::set("plugins.TestBackendMilestone2.enabled", false);
+    rig.engine
+        .handle(Task::Setting("plugins.TestBackendMilestone2.enabled".to_owned()));
+    let remaining = crate::api::badges::list_plugin_badges();
+    assert!(remaining
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["owner"] != "TestBackendMilestone2"));
+}

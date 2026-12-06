@@ -413,6 +413,82 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         "listCommands",
         Function::new(ctx.clone(), || crate::api::commands::list().to_string())?,
     )?;
+    host.set(
+        "dataStoreOp",
+        Function::new(ctx.clone(), |store: Option<String>, op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            match crate::api::datastore::dispatch(store.as_deref(), &op, &payload) {
+                Ok(value) => json!({ "value": value }),
+                Err(error) => json!({ "error": error }),
+            }
+            .to_string()
+        })?,
+    )?;
+    host.set(
+        "notificationOp",
+        Function::new(ctx.clone(), |op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            match op.as_str() {
+                "show" => {
+                    crate::api::notifications::show_rich(&payload);
+                    Value::Null.to_string()
+                }
+                "log" => crate::api::notifications::log_entries().to_string(),
+                "delete" => Value::Bool(
+                    payload["id"]
+                        .as_str()
+                        .is_some_and(crate::api::notifications::delete_entry),
+                )
+                .to_string(),
+                "clear" => {
+                    crate::api::notifications::clear_log();
+                    Value::Null.to_string()
+                }
+                _ => Value::Null.to_string(),
+            }
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "badgeOp",
+        Function::new(ctx.clone(), move |op: String, payload: String| {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+            match op.as_str() {
+                "add" => match crate::api::badges::register(&owner, &payload) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(error) => json!({ "error": error }),
+                },
+                "remove" => json!({
+                    "ok": payload["id"].as_str().is_some_and(|id| crate::api::badges::unregister(&owner, id))
+                }),
+                "get" => crate::api::badges::get_for_user(payload["userId"].as_str().unwrap_or_default()),
+                "list" => crate::api::badges::list_plugin_badges(),
+                _ => Value::Null,
+            }
+            .to_string()
+        })?,
+    )?;
+    host.set(
+        "cloudOp",
+        Function::new(ctx.clone(), |op: String| {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            match op.as_str() {
+                "status" => return crate::components::settings::tabs::cloud::status().to_string(),
+                "push" => {
+                    crate::components::settings::tabs::cloud::trigger_push();
+                    return "true".to_owned();
+                }
+                "pull" => {
+                    crate::components::settings::tabs::cloud::trigger_pull();
+                    return "true".to_owned();
+                }
+                _ => {}
+            }
+            let _ = op;
+            json!({ "authenticated": false, "settingsSync": false, "direction": "manual", "url": "", "busy": false })
+                .to_string()
+        })?,
+    )?;
     host.set("natives", Function::new(ctx.clone(), || plugins::natives::names())?)?;
     host.set(
         "callNative",
@@ -604,6 +680,7 @@ impl Engine {
         }
         self.shared.timers.borrow_mut().retain(|_, owner| owner != name);
         crate::api::commands::clear_owner(name);
+        crate::api::badges::clear_owner(name);
     }
 
     fn stop(&mut self, index: usize) {

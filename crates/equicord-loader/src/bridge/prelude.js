@@ -679,6 +679,116 @@
                 });
             },
         }),
+        dataStore: (() => {
+            const callStore = (storeName, op, payload) => {
+                const res = JSON.parse(host.dataStoreOp(storeName, op, JSON.stringify(payload ?? {})));
+                if (res.error !== undefined) throw new Error(res.error);
+                return res.value;
+            };
+            const makeApi = (storeName = null) => Object.freeze({
+                async get(key) {
+                    const res = callStore(storeName, "get", { key: String(key) });
+                    return res.found ? res.value : undefined;
+                },
+                async set(key, value) {
+                    callStore(storeName, "set", { key: String(key), value: value === undefined ? null : value });
+                },
+                async getMany(keys) {
+                    const arr = callStore(storeName, "getMany", { keys: Array.from(keys, String) });
+                    return arr.map(v => (v === null ? undefined : v));
+                },
+                async setMany(entries) {
+                    callStore(storeName, "setMany", {
+                        entries: Array.from(entries, ([k, v]) => [String(k), v === undefined ? null : v]),
+                    });
+                },
+                async update(key, updater) {
+                    const res = callStore(storeName, "get", { key: String(key) });
+                    const next = await updater(res.found ? res.value : undefined);
+                    callStore(storeName, "set", { key: String(key), value: next === undefined ? null : next });
+                },
+                async del(key) {
+                    callStore(storeName, "del", { key: String(key) });
+                },
+                async delMany(keys) {
+                    callStore(storeName, "delMany", { keys: Array.from(keys, String) });
+                },
+                async clear() {
+                    callStore(storeName, "clear", {});
+                },
+                async keys() {
+                    return callStore(storeName, "keys", {});
+                },
+                async values() {
+                    return callStore(storeName, "values", {});
+                },
+                async entries() {
+                    return callStore(storeName, "entries", {});
+                },
+            });
+            const def = makeApi(null);
+            return Object.freeze({
+                ...def,
+                createStore(dbName, storeName) {
+                    return makeApi(`${String(dbName)}__${String(storeName)}`);
+                },
+            });
+        })(),
+        notifications: Object.freeze({
+            show(data) {
+                const payload = typeof data === "string"
+                    ? { title: "Equicord", body: data }
+                    : {
+                        title: String(data?.title ?? ""),
+                        body: String(data?.body ?? ""),
+                        icon: data?.icon ? String(data.icon) : undefined,
+                        image: data?.image ? String(data.image) : undefined,
+                        color: data?.color ? String(data.color) : undefined,
+                        noPersist: Boolean(data?.noPersist),
+                    };
+                host.notificationOp("show", JSON.stringify(payload));
+            },
+            getLog() {
+                return JSON.parse(host.notificationOp("log", "{}"));
+            },
+            delete(id) {
+                return Boolean(JSON.parse(host.notificationOp("delete", JSON.stringify({ id: String(id) }))));
+            },
+            clear() {
+                host.notificationOp("clear", "{}");
+            },
+        }),
+        badges: Object.freeze({
+            BadgePosition: Object.freeze({ START: 0, END: 1 }),
+            add(badge) {
+                const res = JSON.parse(host.badgeOp("add", JSON.stringify(badge ?? {})));
+                if (res.error !== undefined) throw new Error(res.error);
+                return () => {
+                    host.badgeOp("remove", JSON.stringify({ id: String(badge.id) }));
+                };
+            },
+            remove(id) {
+                const res = JSON.parse(host.badgeOp("remove", JSON.stringify({ id: String(id) })));
+                return Boolean(res.ok);
+            },
+            get(userId) {
+                return JSON.parse(host.badgeOp("get", JSON.stringify({ userId: String(userId) })));
+            },
+            list() {
+                return JSON.parse(host.badgeOp("list", "{}"));
+            },
+        }),
+        cloud: Object.freeze({
+            status() {
+                return JSON.parse(host.cloudOp("status"));
+            },
+            push() {
+                host.cloudOp("push");
+            },
+            pull() {
+                host.cloudOp("pull");
+            },
+        }),
     });
 
     const define = (name, value) => Object.defineProperty(globalThis, name, { value, enumerable: false });

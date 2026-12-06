@@ -229,6 +229,58 @@ declare namespace Equicord {
         copyToClipboard?(text: string): boolean;
         readClipboard?(): string;
     }
+
+    interface DataStoreHandle {
+        get<T = any>(key: string): Promise<T | undefined>;
+        set(key: string, value: any): Promise<void>;
+        getMany<T = any>(keys: string[]): Promise<(T | undefined)[]>;
+        setMany(entries: [string, any][]): Promise<void>;
+        update<T = any>(key: string, updater: (oldValue: T | undefined) => T | Promise<T>): Promise<void>;
+        del(key: string): Promise<void>;
+        delMany(keys: string[]): Promise<void>;
+        clear(): Promise<void>;
+        keys(): Promise<string[]>;
+        values<T = any>(): Promise<T[]>;
+        entries<T = any>(): Promise<[string, T][]>;
+    }
+
+    interface NotificationData {
+        title?: string;
+        body?: string;
+        icon?: string;
+        image?: string;
+        color?: string;
+        noPersist?: boolean;
+    }
+
+    interface NotificationLogEntry {
+        readonly id: string;
+        readonly title: string;
+        readonly body: string;
+        readonly timestamp: number;
+        readonly icon?: string;
+        readonly image?: string;
+        readonly color?: string;
+    }
+
+    interface ProfileBadge {
+        id: string;
+        description?: string;
+        iconSrc?: string;
+        link?: string;
+        position?: 0 | 1;
+        userIds?: string[];
+        readonly owner?: string;
+        readonly source?: string;
+    }
+
+    interface CloudStatus {
+        readonly authenticated: boolean;
+        readonly settingsSync: boolean;
+        readonly direction: string;
+        readonly url: string;
+        readonly busy: boolean;
+    }
 }
 
 declare const equicord: {
@@ -254,6 +306,31 @@ declare const equicord: {
         get<T = any>(key: string, fallback?: T): T;
         set(key: string, value: Equicord.Json): void;
         delete(key: string): void;
+    };
+    /** Persistent file-backed key-value store matching Equicord's @api/DataStore. */
+    readonly dataStore: Equicord.DataStoreHandle & {
+        createStore(dbName: string, storeName: string): Equicord.DataStoreHandle;
+    };
+    /** Rich notifications with persistent Notification Log. */
+    readonly notifications: {
+        show(data: string | Equicord.NotificationData): void;
+        getLog(): Equicord.NotificationLogEntry[];
+        delete(id: string): boolean;
+        clear(): void;
+    };
+    /** Profile badge registry (donor, contributor, and plugin badges). */
+    readonly badges: {
+        readonly BadgePosition: { readonly START: 0; readonly END: 1; };
+        add(badge: Equicord.ProfileBadge): () => void;
+        remove(id: string): boolean;
+        get(userId: string): Equicord.ProfileBadge[];
+        list(): Equicord.ProfileBadge[];
+    };
+    /** Cloud sync status and manual triggers. */
+    readonly cloud: {
+        status(): Equicord.CloudStatus;
+        push(): void;
+        pull(): void;
     };
     /** Shared live Discord client state hydrated once in Rust from Gateway events. */
     readonly stores: {

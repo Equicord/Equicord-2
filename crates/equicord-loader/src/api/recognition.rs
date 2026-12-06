@@ -184,18 +184,21 @@ pub fn start() {
             return;
         };
         let id = _id.to_string();
-        for (url, flag) in [
-            ("https://badge.equicord.org/badges.json", EQUICORD_DONOR),
-            ("https://badges.vencord.dev/badges.json", VENCORD_DONOR),
+        for (url, flag, is_equicord) in [
+            ("https://badge.equicord.org/badges.json", EQUICORD_DONOR, true),
+            ("https://badges.vencord.dev/badges.json", VENCORD_DONOR, false),
         ] {
-            if flags & flag != 0 {
-                continue;
-            }
             if let Some(data) = download(url) {
-                if memory.int(
-                    c"SELECT EXISTS(SELECT 1 FROM json_each(?1) WHERE key=?2)",
-                    &[&data, id.as_bytes()],
-                ) == Some(1)
+                if is_equicord {
+                    crate::api::badges::ingest_equicord_donors(&data);
+                } else {
+                    crate::api::badges::ingest_vencord_donors(&data);
+                }
+                if flags & flag == 0
+                    && memory.int(
+                        c"SELECT EXISTS(SELECT 1 FROM json_each(?1) WHERE key=?2)",
+                        &[&data, id.as_bytes()],
+                    ) == Some(1)
                 {
                     FLAGS.fetch_or(flag, Ordering::Relaxed);
                 }

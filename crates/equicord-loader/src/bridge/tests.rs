@@ -229,6 +229,63 @@ fn an_endless_loop_is_interrupted_and_stopped_after_three_strikes() {
 }
 
 #[test]
+fn a_loop_among_many_listeners_is_still_stopped_after_three_strikes() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestCrowdLoop",
+        "equicord.definePlugin({ gatewayBefore: { CROWD: () => { for (;;); } } })",
+    );
+    for name in ["TestCrowdA", "TestCrowdB", "TestCrowdC", "TestCrowdD", "TestCrowdE"] {
+        rig.load(name, "equicord.definePlugin({ gatewayBefore: { CROWD: () => {} } })");
+    }
+    for _ in 0..4 {
+        rig.before("CROWD", "{}");
+    }
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(
+        log.matches("TestCrowdLoop: took too long and was interrupted").count(),
+        3
+    );
+    assert_eq!(log.matches("TestCrowdLoop: stopped until the next restart").count(), 1);
+    assert_eq!(log.matches("not counted against it").count(), 0);
+}
+
+#[test]
+fn a_loop_starved_by_another_plugin_gets_no_strike_and_is_stopped_after_ten_in_a_row() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestGreedy",
+        "equicord.definePlugin({ gatewayBefore: { SHORT: () => { const end = Date.now() + 60; while (Date.now() < end); } } })",
+    );
+    rig.load(
+        "TestStarved",
+        "equicord.definePlugin({ gatewayBefore: { SHORT: () => { for (;;); } } })",
+    );
+    for _ in 0..9 {
+        rig.before("SHORT", "{}");
+    }
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(log.matches("TestStarved: stopped until the next restart").count(), 0);
+    rig.before("SHORT", "{}");
+    let started = Instant::now();
+    rig.before("SHORT", "{}");
+    assert!(started.elapsed() < Duration::from_millis(95));
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(log.matches("TestStarved: took too long and was interrupted").count(), 0);
+    assert_eq!(
+        log.matches("TestStarved: interrupted before it had run for 50 ms")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.matches("TestStarved: stopped until the next restart, it was interrupted 10 times in a row")
+            .count(),
+        1
+    );
+    assert_eq!(log.matches("TestGreedy: stopped").count(), 0);
+}
+
+#[test]
 fn work_left_in_promise_jobs_counts_against_the_time_limit() {
     let mut rig = Rig::new();
     rig.load(

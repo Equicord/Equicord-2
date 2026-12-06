@@ -26,6 +26,8 @@ const MEMORY_LIMIT: usize = 256 << 20;
 const STACK_LIMIT: usize = 1 << 20;
 // A plugin that keeps hitting the time limit is stopped.
 const MAX_STRIKES: u32 = 3;
+const OWN_TIME: Duration = Duration::from_millis(50);
+const MAX_EXCUSED: u32 = 10;
 
 #[derive(Default)]
 struct Shared {
@@ -44,6 +46,7 @@ struct Loaded {
     bridge: Persistent<Object<'static>>,
     running: bool,
     strikes: u32,
+    excused: u32,
 }
 
 pub struct Engine {
@@ -432,6 +435,7 @@ impl Engine {
             bridge,
             running: false,
             strikes: 0,
+            excused: 0,
         });
         self.sync(self.loaded.len() - 1);
         Ok(())
@@ -467,6 +471,7 @@ impl Engine {
         limit: Duration,
         run: impl for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> rquickjs::Result<T>,
     ) -> Option<T> {
+        let began = Instant::now();
         let deadline = self.arm(limit);
         let loaded = &self.loaded[index];
         let result = loaded.context.with(|ctx| {
@@ -478,13 +483,32 @@ impl Engine {
         let interrupted = self.shared.interrupted.get();
         self.disarm();
         let loaded = &mut self.loaded[index];
-        if interrupted {
+        if interrupted && began.elapsed() < OWN_TIME {
+            loaded.excused += 1;
+            if loaded.excused == 1 {
+                log(&format!(
+                    "{}: interrupted before it had run for {} ms, the event's time was used up, so this is no strike",
+                    loaded.plugin.name,
+                    OWN_TIME.as_millis()
+                ));
+            }
+            if loaded.excused == MAX_EXCUSED {
+                loaded.strikes = MAX_STRIKES;
+                log(&format!(
+                    "{}: stopped until the next restart, it was interrupted {MAX_EXCUSED} times in a row",
+                    loaded.plugin.name
+                ));
+                self.stop(index);
+            }
+        } else if interrupted {
             loaded.strikes += 1;
             log(&format!("{}: took too long and was interrupted", loaded.plugin.name));
             if loaded.strikes == MAX_STRIKES {
                 log(&format!("{}: stopped until the next restart", loaded.plugin.name));
                 self.stop(index);
             }
+        } else {
+            loaded.excused = 0;
         }
         match result {
             Ok(value) => Some(value),

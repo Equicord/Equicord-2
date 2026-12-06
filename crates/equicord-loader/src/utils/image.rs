@@ -905,9 +905,8 @@ impl Image {
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub fn read_i32(&self, addr: usize) -> i32 {
-        // SAFETY: callers pass an address within this mapped image.
-        unsafe { std::ptr::read_unaligned(addr as *const i32) }
+    pub fn read_i32(&self, addr: usize) -> Option<i32> {
+        Some(i32::from_le_bytes(self.read(addr, 4)?.try_into().ok()?))
     }
 
     /// # Safety

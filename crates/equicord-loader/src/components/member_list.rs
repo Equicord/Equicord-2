@@ -102,7 +102,16 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
     if orig[0] == 0 {
         return;
     }
-    let entries = crate::api::extensions::visible_for_slot("member_list");
+    let mut entries = crate::api::extensions::visible_for_slot("member_list");
+    let nickname_icons = crate::api::extensions::visible_for_slot("nickname_icon");
+    for icon_entry in nickname_icons {
+        if !entries
+            .iter()
+            .any(|e| e.owner == icon_entry.owner && e.id == icon_entry.id)
+        {
+            entries.push(icon_entry);
+        }
+    }
     if entries.is_empty() {
         return;
     }
@@ -122,12 +131,17 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
     });
     let mut has_buttons = false;
     for entry in entries.iter().take(MAX_MEMBER_LIST_ITEMS) {
+        let slot_name = if entry.slot == "nickname_icon" {
+            "nickname_icon"
+        } else {
+            "member_list"
+        };
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
             let owner = intern(&entry.owner);
             let id = intern(&entry.id);
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 &g,
-                "member_list",
+                slot_name,
                 owner,
                 id,
                 &entry.meta["node"],
@@ -135,7 +149,7 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
             outer = g.child(outer, rendered);
             continue;
         }
-        let arg = intern(&format!("member_list\x1f{}\x1f{}", entry.owner, entry.id));
+        let arg = intern(&format!("{slot_name}\x1f{}\x1f{}", entry.owner, entry.id));
         let icon = g.valid_icon(&entry.meta).map(intern);
         let has_label = entry.meta["label"]
             .as_str()

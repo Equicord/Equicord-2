@@ -23,6 +23,7 @@ static MESSAGE_ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ROW_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 const MAX_DECORATIONS: usize = 6;
+const MAX_NICKNAME_ICONS: usize = 4;
 const MAX_ACCESSORIES: usize = 4;
 const ROW_ID_SLOTS: usize = 64;
 
@@ -30,6 +31,8 @@ const ROW_ID_SLOTS: usize = 64;
 static ROW_MSG_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
 #[cfg(target_arch = "aarch64")]
 static ROW_CH_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
+#[cfg(target_arch = "aarch64")]
+static ROW_AUTHOR_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
 
 // Offsets verified in Phoenix's `MessageRow::render` (`0x3ff4590` / `0x3ff5204`):
 // `self + 0x7d0` -> `Arc<Message>`, `+ 0x1e8` -> `message_id`, `+ 0x1f0` -> `channel_id`.
@@ -86,20 +89,22 @@ fn on_message_slot_click(arg: &'static str) {
     let row_slot = parts.next().and_then(|s| s.parse::<usize>().ok());
     let ctx = crate::api::extensions::live_context();
     #[cfg(target_arch = "aarch64")]
-    let (row_msg_id, row_ch_id) = match row_slot {
+    let (row_msg_id, row_ch_id, row_author_id) = match row_slot {
         Some(idx) if idx < ROW_ID_SLOTS => (
             ROW_MSG_IDS[idx].load(Ordering::Relaxed),
             ROW_CH_IDS[idx].load(Ordering::Relaxed),
+            ROW_AUTHOR_IDS[idx].load(Ordering::Relaxed),
         ),
-        _ => (0, 0),
+        _ => (0, 0, 0),
     };
     #[cfg(not(target_arch = "aarch64"))]
-    let (row_msg_id, row_ch_id) = {
+    let (row_msg_id, row_ch_id, row_author_id) = {
         let _ = row_slot;
-        (0u64, 0u64)
+        (0u64, 0u64, 0u64)
     };
     let msg_id = if row_msg_id != 0 { row_msg_id } else { ctx.message_id };
     let ch_id = if row_ch_id != 0 { row_ch_id } else { ctx.channel_id };
+    let user_id = if row_author_id != 0 { row_author_id } else { ctx.user_id };
     let mut payload = json!({
         "slot": slot,
         "owner": owner,
@@ -114,7 +119,53 @@ fn on_message_slot_click(arg: &'static str) {
     if ctx.guild_id != 0 {
         payload["guildId"] = json!(ctx.guild_id.to_string());
     }
+    if user_id != 0 {
+        payload["userId"] = json!(user_id.to_string());
+    }
     crate::bridge::dispatch_event("equicord:extension-click", payload);
+}
+
+/// Extract a trailing 17..=20-digit Discord snowflake from an extension `id` such as
+/// `"songlink-123456789012345678"` or `"translation:123456789012345678"`.
+fn trailing_snowflake(id: &str) -> Option<&str> {
+    let sep = id.rfind(['-', ':', '/'])?;
+    let suffix = &id[sep + 1..];
+    if (17..=20).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        Some(suffix)
+    } else {
+        None
+    }
+}
+
+/// Determine whether a `message_decoration`, `message_accessory`, or `nickname_icon` entry
+/// applies to a specific rendered `MessageRow`.
+///
+/// Targeted entries (via `entry.target`, `meta.messageId`, `meta.userId`, or a trailing snowflake
+/// in `entry.id`) render ONLY on matching rows; global entries render on every row.
+fn entry_matches_row(
+    entry: &crate::api::extensions::ExtensionEntry,
+    row_msg_id: &str,
+    row_ch_id: &str,
+    row_author_id: &str,
+) -> bool {
+    let target = entry.target.trim();
+    if !target.is_empty() {
+        return (!row_msg_id.is_empty() && target == row_msg_id)
+            || (!row_ch_id.is_empty() && target == row_ch_id)
+            || (!row_author_id.is_empty() && target == row_author_id);
+    }
+    if let Some(mid) = entry.meta["messageId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return !row_msg_id.is_empty() && mid == row_msg_id;
+    }
+    if let Some(uid) = entry.meta["userId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return !row_author_id.is_empty() && uid == row_author_id;
+    }
+    if let Some(sf) = trailing_snowflake(&entry.id) {
+        return (!row_msg_id.is_empty() && sf == row_msg_id)
+            || (!row_ch_id.is_empty() && sf == row_ch_id)
+            || (!row_author_id.is_empty() && sf == row_author_id);
+    }
+    true
 }
 
 fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize) -> String {
@@ -146,13 +197,13 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     if orig[0] == 0 {
         return;
     }
-    let decorations = crate::api::extensions::visible_for_slot("message_decoration");
-    let accessories = crate::api::extensions::visible_for_slot("message_accessory");
-    if decorations.is_empty() && accessories.is_empty() {
+    let all_decorations = crate::api::extensions::visible_for_slot("message_decoration");
+    let all_nickname_icons = crate::api::extensions::visible_for_slot("nickname_icon");
+    let all_accessories = crate::api::extensions::visible_for_slot("message_accessory");
+    if all_decorations.is_empty() && all_nickname_icons.is_empty() && all_accessories.is_empty() {
         return;
     }
 
-    let row_slot = ROW_SEQ.fetch_add(1, Ordering::Relaxed) % ROW_ID_SLOTS;
     // Extract this row's own message & channel snowflakes from `MessageRow` (`self + 0x7d0`).
     let mut row_msg_id = 0u64;
     let mut row_ch_id = 0u64;
@@ -170,8 +221,39 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             }
         }
     }
+    let row_msg_str = if row_msg_id != 0 { row_msg_id.to_string() } else { String::new() };
+    let row_ch_str = if row_ch_id != 0 { row_ch_id.to_string() } else { String::new() };
+    let row_author_str = if row_msg_id != 0 && row_ch_id != 0 {
+        crate::api::state::query("message", &row_ch_str, &row_msg_str)["author"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let row_author_id = row_author_str.parse::<u64>().unwrap_or(0);
+
+    let decorations: Vec<_> = all_decorations
+        .into_iter()
+        .filter(|e| entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str))
+        .collect();
+    let nickname_icons: Vec<_> = all_nickname_icons
+        .into_iter()
+        .filter(|e| entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str))
+        .filter(|e| !decorations.iter().any(|d| d.owner == e.owner && d.id == e.id))
+        .collect();
+    let accessories: Vec<_> = all_accessories
+        .into_iter()
+        .filter(|e| entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str))
+        .collect();
+    if decorations.is_empty() && nickname_icons.is_empty() && accessories.is_empty() {
+        return;
+    }
+
+    let row_slot = ROW_SEQ.fetch_add(1, Ordering::Relaxed) % ROW_ID_SLOTS;
     ROW_MSG_IDS[row_slot].store(row_msg_id, Ordering::Relaxed);
     ROW_CH_IDS[row_slot].store(row_ch_id, Ordering::Relaxed);
+    ROW_AUTHOR_IDS[row_slot].store(row_author_id, Ordering::Relaxed);
 
     let g = Gpui;
     let mut outer = g.style(g.flex_col(g.flex(g.div())), |style| {
@@ -179,7 +261,7 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         style.px::<2>(style.layout.gap, 2.0);
     });
 
-    if !decorations.is_empty() {
+    if !nickname_icons.is_empty() || !decorations.is_empty() {
         let mut strip = g.style(g.flex(g.div()), |style| {
             style.width(1.0);
             style.put(style.layout.flex_wrap, 1u8);
@@ -187,6 +269,50 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             style.px::<1>(style.layout.padding + 24, 72.0); // align with message body column
             style.put(style.layout.align_items, 4u8);
         });
+        for entry in nickname_icons.iter().take(MAX_NICKNAME_ICONS) {
+            if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
+                let owner = intern(&entry.owner);
+                let id = intern(&entry.id);
+                let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                    &g,
+                    "nickname_icon",
+                    owner,
+                    id,
+                    &entry.meta["node"],
+                );
+                strip = g.child(strip, rendered);
+                continue;
+            }
+            let arg = intern(&format!("nickname_icon\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id));
+            let icon = g.valid_icon(&entry.meta).map(intern);
+            let has_label = entry.meta["label"]
+                .as_str()
+                .or_else(|| entry.meta["text"].as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
+                && entry.meta["showLabel"].as_bool() != Some(true);
+            if let (Some(icon_path), true) = (icon, icon_only) {
+                let tooltip = intern(&short_label(entry, 32));
+                let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+                let btn = g.slot_icon_button(
+                    arg,
+                    tooltip,
+                    icon_path,
+                    20.0,
+                    14.0,
+                    4.0,
+                    color,
+                    hover,
+                    bg,
+                    on_message_slot_click,
+                );
+                strip = g.child(strip, btn);
+            } else {
+                let label = intern(&short_label(entry, 18));
+                let variant = Gpui::slot_button_variant(&entry.meta);
+                strip = g.button_for_icon(strip, arg, label, variant, 0, icon, on_message_slot_click);
+            }
+        }
         for entry in decorations.iter().take(MAX_DECORATIONS) {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
                 let owner = intern(&entry.owner);
@@ -347,6 +473,56 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::extensions::ExtensionEntry;
+
+    fn entry(slot: &str, target: &str, id: &str, meta: serde_json::Value) -> ExtensionEntry {
+        ExtensionEntry {
+            slot: slot.to_owned(),
+            target: target.to_owned(),
+            id: id.to_owned(),
+            owner: "TestPlugin".to_owned(),
+            meta,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn filters_message_row_entries_by_target_and_snowflake() {
+        let m1 = "123456789012345678";
+        let m2 = "987654321098765432";
+        let ch = "222222222222222222";
+        let author = "333333333333333333";
+
+        // Global untargeted entry matches every row
+        let global = entry("message_decoration", "", "pin-icon", json!({}));
+        assert!(entry_matches_row(&global, m1, ch, author));
+        assert!(entry_matches_row(&global, m2, ch, author));
+
+        // Explicit target=messageId matches ONLY that message row
+        let targeted = entry("message_accessory", m1, "zip-preview", json!({}));
+        assert!(entry_matches_row(&targeted, m1, ch, author));
+        assert!(!entry_matches_row(&targeted, m2, ch, author));
+
+        // Trailing snowflake in id (e.g. `songlink-<msgId>`) matches ONLY that message row
+        let id_scoped = entry("message_accessory", "", &format!("songlink-{m1}"), json!({}));
+        assert!(entry_matches_row(&id_scoped, m1, ch, author));
+        assert!(!entry_matches_row(&id_scoped, m2, ch, author));
+
+        // Explicit target=authorId (`nickname_icon`) matches ONLY that author's rows
+        let nick = entry("nickname_icon", author, "owner-crown", json!({}));
+        assert!(entry_matches_row(&nick, m1, ch, author));
+        assert!(!entry_matches_row(&nick, m1, ch, "444444444444444444"));
+
+        // Explicit meta.messageId matches ONLY that message row
+        let meta_scoped = entry("message_accessory", "", "custom", json!({ "messageId": m2 }));
+        assert!(!entry_matches_row(&meta_scoped, m1, ch, author));
+        assert!(entry_matches_row(&meta_scoped, m2, ch, author));
+
+        // Explicit target=channelId matches messages in that channel only
+        let ch_scoped = entry("message_accessory", ch, "phantom", json!({}));
+        assert!(entry_matches_row(&ch_scoped, m1, ch, author));
+        assert!(!entry_matches_row(&ch_scoped, m1, "555555555555555555", author));
+    }
 
     #[test]
     fn locates_message_row_hook() {

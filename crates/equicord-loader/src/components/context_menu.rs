@@ -205,8 +205,11 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
     if has("Copy Image") || has("Save Image") || has("Copy Image Link") || has("Open Image") {
         return Some("image-context");
     }
-    if has("Copy Role ID") {
+    if has("Copy Role ID") || has("Edit Role") || has("Delete Role") {
         return Some("dev-context");
+    }
+    if has("Copy Category ID") || has("Edit Category") || has("Delete Category") {
+        return Some("channel-category-context");
     }
     if has("Copy Channel ID")
         || has("Mute Channel")
@@ -227,6 +230,15 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
     {
         return Some("guild-context");
     }
+    if has("Watch Stream")
+        || has("Stop Watching")
+        || has("Stream Volume")
+        || has("Mute Stream")
+        || has("Stream Quality")
+        || has("Hide Stream Preview")
+    {
+        return Some("stream-context");
+    }
     if has("Copy User ID")
         || has("Remove Friend")
         || has("Add Friend")
@@ -235,7 +247,79 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
     {
         return Some("user-context");
     }
+    if has("Upload a File")
+        || has("Create Poll")
+        || has("Create Thread")
+        || has("Send Voice Message")
+        || has("Use Apps")
+    {
+        return Some("channel-attach");
+    }
+    if has("Copy Emoji")
+        || has("Open Emoji Image Link")
+        || has("Copy Emoji Link")
+        || has("Copy Sticker ID")
+        || has("Copy Sticker Image Link")
+        || has("Remove from Frequently Used")
+    {
+        return Some("expression-picker");
+    }
+    if has("Favorite GIF") || has("Unfavorite GIF") || has("Copy GIF Link") || has("Open GIF Link") {
+        return Some("gif-picker");
+    }
+    if has("Accept Quest") || has("Claim Reward") || has("Copy Quest Link") || has("Hide Quest") {
+        return Some("quests-entry");
+    }
+    if has("Favorite Sound") || has("Unfavorite Sound") || has("Play Sound") || has("Sound Volume") {
+        return Some("sound-button-context");
+    }
+    if has("Toggle Detection") || has("Remove Game") || has("Toggle Overlay") {
+        return Some("registered-game-overflow-menu");
+    }
+    if has("Hide Member List") || has("Show Member List") || has("Collapsible UI") {
+        return Some("vc-collapsible-ui-toolbar-menu");
+    }
+    if has("Switch Accounts")
+        || has("Set Custom Status")
+        || has("Edit Custom Status")
+        || (has("Online") && has("Idle") && has("Do Not Disturb"))
+    {
+        return Some("account");
+    }
+    if has("User Settings") || has("Log Out") || (has("Appearance") && has("Voice & Video")) {
+        return Some("user-settings-cog");
+    }
+    if has("Spellcheck")
+        || has("Add to Dictionary")
+        || (has("Paste") && (has("Cut") || has("Copy") || has("Select All")))
+    {
+        return Some("textarea-context");
+    }
     None
+}
+
+fn target_matches_menu(menu_target: &str, entry_target: &str) -> bool {
+    match menu_target {
+        "message" => matches!(entry_target, "message" | "" | "message-actions"),
+        "user-context" => matches!(
+            entry_target,
+            "user-context" | "user-profile-actions" | "user-profile-overflow-menu"
+        ),
+        "channel-category-context" => {
+            matches!(entry_target, "channel-category-context" | "channel-context")
+        }
+        "channel-context" => matches!(
+            entry_target,
+            "channel-context" | "channel-category-context" | "gdm-context" | "thread-context"
+        ),
+        "guild-context" => matches!(entry_target, "guild-context" | "guild-header-popout"),
+        "image-context" => matches!(entry_target, "image-context" | "attachment-context"),
+        "dev-context" => matches!(
+            entry_target,
+            "dev-context" | "role-context" | "guild-settings-role-context"
+        ),
+        other => entry_target == other,
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -348,29 +432,8 @@ extern "C" fn eq_menu_from_entries_detour(entries: *mut RawVecMenuEntry, out: *m
             let items: Vec<_> = extensions::all_entries()
                 .into_iter()
                 .filter(|e| {
-                    let target_matches = match target {
-                        "message" => matches!(e.target.as_str(), "message" | "" | "message-actions"),
-                        "user-context" => matches!(
-                            e.target.as_str(),
-                            "user-context" | "user-profile-actions" | "user-profile-overflow-menu"
-                        ),
-                        "channel-context" => matches!(
-                            e.target.as_str(),
-                            "channel-context" | "gdm-context" | "thread-context"
-                        ),
-                        "guild-context" => matches!(
-                            e.target.as_str(),
-                            "guild-context" | "guild-header-popout"
-                        ),
-                        "image-context" => matches!(
-                            e.target.as_str(),
-                            "image-context" | "attachment-context"
-                        ),
-                        "dev-context" => matches!(e.target.as_str(), "dev-context" | "role-context"),
-                        other => e.target == other,
-                    };
                     e.slot == "context_menu"
-                        && target_matches
+                        && target_matches_menu(target, e.target.as_str())
                         && !extensions::is_hidden(&e.slot, &e.owner, &e.id)
                 })
                 .take(MAX_INJECTED_ITEMS)
@@ -399,7 +462,12 @@ extern "C" fn eq_menu_from_entries_detour(entries: *mut RawVecMenuEntry, out: *m
                     0
                 };
                 let disabled: u8 = u8::from(ext.meta["disabled"].as_bool() == Some(true));
-                let cb_ptr = callback_for(target, &ext.owner, &ext.id, label_static);
+                let cb_target = if ext.target.is_empty() {
+                    target
+                } else {
+                    intern_str(&ext.target)
+                };
+                let cb_ptr = callback_for(cb_target, &ext.owner, &ext.id, label_static);
 
                 let mut entry = MenuEntry([0u8; ENTRY_SIZE]);
                 entry.0[0..8].copy_from_slice(&2u64.to_le_bytes()); // MenuEntry::Action
@@ -950,11 +1018,49 @@ mod tests {
         assert_eq!(classify_menu(&s(&["Reply", "Copy Message Link", "Delete Message"])), Some("message"));
         assert_eq!(classify_menu(&s(&["Profile", "Message", "Copy User ID"])), Some("user-context"));
         assert_eq!(classify_menu(&s(&["Mute Channel", "Edit Channel", "Copy Channel ID"])), Some("channel-context"));
+        assert_eq!(classify_menu(&s(&["Edit Category", "Delete Category", "Copy Category ID"])), Some("channel-category-context"));
         assert_eq!(classify_menu(&s(&["Server Settings", "Mute Server", "Leave Server"])), Some("guild-context"));
         assert_eq!(classify_menu(&s(&["Copy Image", "Save Image", "Copy Image Link"])), Some("image-context"));
         assert_eq!(classify_menu(&s(&["Copy Role ID"])), Some("dev-context"));
-        assert_eq!(classify_menu(&s(&["Online", "Idle", "Do Not Disturb"])), None);
+        assert_eq!(classify_menu(&s(&["Watch Stream", "Stream Volume"])), Some("stream-context"));
+        assert_eq!(classify_menu(&s(&["Upload a File", "Create Poll", "Create Thread"])), Some("channel-attach"));
+        assert_eq!(classify_menu(&s(&["Copy Emoji", "Open Emoji Image Link"])), Some("expression-picker"));
+        assert_eq!(classify_menu(&s(&["Favorite GIF", "Copy GIF Link"])), Some("gif-picker"));
+        assert_eq!(classify_menu(&s(&["Accept Quest", "Claim Reward"])), Some("quests-entry"));
+        assert_eq!(classify_menu(&s(&["Play Sound", "Favorite Sound"])), Some("sound-button-context"));
+        assert_eq!(classify_menu(&s(&["Toggle Detection", "Remove Game"])), Some("registered-game-overflow-menu"));
+        assert_eq!(classify_menu(&s(&["Hide Member List"])), Some("vc-collapsible-ui-toolbar-menu"));
+        assert_eq!(classify_menu(&s(&["Online", "Idle", "Do Not Disturb"])), Some("account"));
+        assert_eq!(classify_menu(&s(&["Appearance", "Voice & Video", "Log Out"])), Some("user-settings-cog"));
+        assert_eq!(classify_menu(&s(&["Cut", "Copy", "Paste"])), Some("textarea-context"));
+        assert_eq!(classify_menu(&s(&["Unrelated Option"])), None);
         assert_eq!(classify_menu(&[]), None);
+
+        // Verify all 24 Equicord plugin context-menu targets match at least one classified menu.
+        for (menu, expected_targets) in [
+            ("message", &["message", "message-actions"][..]),
+            ("user-context", &["user-context", "user-profile-actions", "user-profile-overflow-menu"][..]),
+            ("channel-context", &["channel-context", "channel-category-context", "gdm-context", "thread-context"][..]),
+            ("channel-category-context", &["channel-category-context", "channel-context"][..]),
+            ("guild-context", &["guild-context", "guild-header-popout"][..]),
+            ("image-context", &["image-context"][..]),
+            ("dev-context", &["dev-context", "guild-settings-role-context"][..]),
+            ("stream-context", &["stream-context"][..]),
+            ("channel-attach", &["channel-attach"][..]),
+            ("expression-picker", &["expression-picker"][..]),
+            ("gif-picker", &["gif-picker"][..]),
+            ("quests-entry", &["quests-entry"][..]),
+            ("sound-button-context", &["sound-button-context"][..]),
+            ("registered-game-overflow-menu", &["registered-game-overflow-menu"][..]),
+            ("vc-collapsible-ui-toolbar-menu", &["vc-collapsible-ui-toolbar-menu"][..]),
+            ("account", &["account"][..]),
+            ("user-settings-cog", &["user-settings-cog"][..]),
+            ("textarea-context", &["textarea-context"][..]),
+        ] {
+            for &entry_target in expected_targets {
+                assert!(target_matches_menu(menu, entry_target), "{menu} should match {entry_target}");
+            }
+        }
     }
 
     #[test]

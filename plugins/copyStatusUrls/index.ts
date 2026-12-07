@@ -1,18 +1,30 @@
 const { definePlugin, ui, stores, messages, native, RestAPI } = equicord;
 
 const URL_RE = /https?:\/\/[^\s<>()]+/g;
-let removeMenu: (() => void) | null = null;
+const cleanups: (() => void)[] = [];
+
+function cleanExtractedUrl(raw: string): string {
+    return raw.replace(/[.,!?;:'"]+$/, "");
+}
 
 async function extractStatusUrls(userId: string): Promise<string[]> {
     const presence = stores.presence(userId);
-    const activities: Record<string, any>[] = Array.isArray(presence?.activities) ? presence.activities : [];
+    const presenceActivities: Record<string, any>[] = Array.isArray(presence?.activities) ? presence.activities : [];
+    const activities: Record<string, any>[] =
+        presenceActivities.length > 0
+            ? presenceActivities
+            : (String(stores.me()?.id ?? "") === String(userId) && Array.isArray(stores.status()?.activities)
+                ? stores.status().activities
+                : []);
+
     const urls = new Set<string>();
     const buttonUrls = new Set<string>();
     for (const activity of activities) {
+        if (!activity || typeof activity !== "object") continue;
         let metadata = activity.metadata;
         if (!metadata?.button_urls && activity.buttons?.length && activity.session_id && activity.application_id) {
-            const session = encodeURIComponent(activity.session_id);
-            const application = encodeURIComponent(activity.application_id);
+            const session = encodeURIComponent(String(activity.session_id));
+            const application = encodeURIComponent(String(activity.application_id));
             const response = await RestAPI.get({
                 url: `/users/${userId}/sessions/${session}/activities/${application}/metadata`,
             }).catch(() => undefined);
@@ -23,9 +35,14 @@ async function extractStatusUrls(userId: string): Promise<string[]> {
                 if (typeof url === "string" && url) buttonUrls.add(url);
             }
         }
-        if (typeof activity.url === "string" && /^https?:\/\//i.test(activity.url)) urls.add(activity.url);
+        if (typeof activity.url === "string" && /^https?:\/\//i.test(activity.url)) {
+            urls.add(activity.url);
+        }
         if (Number(activity.type) === 4 && typeof activity.state === "string") {
-            for (const url of activity.state.match(URL_RE) ?? []) urls.add(url);
+            for (const raw of activity.state.match(URL_RE) ?? []) {
+                const cleaned = cleanExtractedUrl(raw);
+                if (cleaned) urls.add(cleaned);
+            }
         }
     }
     return [...buttonUrls, ...Array.from(urls).filter(url => !buttonUrls.has(url))];
@@ -38,26 +55,32 @@ definePlugin({
     authors: [{ name: "sadan", id: "521819891141967883" }],
 
     start() {
-        removeMenu = ui.contextMenus.add("user-context", {
-            icon: "icons/Link.svg",
-            id: "vc-copy-status-url",
-            label: "Copy Status URL",
-            async onClick(event) {
-                const userId = event.userId;
-                const urls = userId ? await extractStatusUrls(userId) : [];
-                if (!urls.length) {
-                    native.showToast?.("CopyStatusUrls: no URLs in user status", "info");
-                    return;
-                }
-                const url = urls[0];
-                if (native.copyToClipboard?.(url)) native.showToast?.("Copied URL", "success");
-            },
-        });
+        for (const navId of ["user-context", "user-profile-actions"]) {
+            cleanups.push(
+                ui.contextMenus.add(navId, {
+                    icon: "icons/Link.svg",
+                    id: "vc-copy-status-url",
+                    label: "Copy Status URL",
+                    async onClick(event) {
+                        const userId = event.userId;
+                        const urls = userId ? await extractStatusUrls(userId) : [];
+                        if (!urls.length) {
+                            native.showToast?.("CopyStatusUrls: no URLs in user status", "info");
+                            return;
+                        }
+                        if (native.copyToClipboard?.(urls[0])) {
+                            native.showToast?.("Copied URL", "success");
+                        } else {
+                            native.showToast?.("Error copying URL", "danger");
+                        }
+                    },
+                }),
+            );
+        }
     },
 
     stop() {
-        removeMenu?.();
-        removeMenu = null;
+        while (cleanups.length) cleanups.pop()?.();
     },
 
     commands: [
@@ -71,15 +94,17 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /statusurls <userId>");
                     return { cancel: true };
                 }
-                void extractStatusUrls(userId).then(urls => {
-                    if (!urls.length) {
-                        messages.sendBotMessage(ctx.channelId, `No URLs found in status for ${userId}.`);
-                        return;
-                    }
-                    if (native.copyToClipboard?.(urls.join("\n"))) {
-                        messages.sendBotMessage(ctx.channelId, `Copied ${urls.length} status URL(s): ${urls.join(", ")}`);
-                    }
-                }).catch(() => messages.sendBotMessage(ctx.channelId, "Could not load the user’s activity URLs."));
+                void extractStatusUrls(userId)
+                    .then(urls => {
+                        if (!urls.length) {
+                            messages.sendBotMessage(ctx.channelId, `No URLs found in status for ${userId}.`);
+                            return;
+                        }
+                        if (native.copyToClipboard?.(urls.join("\n"))) {
+                            messages.sendBotMessage(ctx.channelId, `Copied ${urls.length} status URL(s): ${urls.join(", ")}`);
+                        }
+                    })
+                    .catch(() => messages.sendBotMessage(ctx.channelId, "Could not load the user's activity URLs."));
                 return { cancel: true };
             },
         },

@@ -1,10 +1,15 @@
-const { definePlugin, RestAPI, native } = equicord;
+const { definePlugin, RestAPI, messages } = equicord;
 
 interface FriendInvite {
     code: string;
-    expires_at: string;
+    expires_at?: string;
     uses: number;
     max_uses: number;
+}
+
+function formatExpiry(expiresAt?: string): string {
+    const ms = expiresAt ? Date.parse(expiresAt) : NaN;
+    return Number.isFinite(ms) ? `<t:${Math.round(ms / 1000)}:R>` : "unknown";
 }
 
 definePlugin({
@@ -16,36 +21,37 @@ definePlugin({
     ],
     tags: ["Friends", "Commands"],
 
-    onBeforeMessageSend(_channelId, message) {
+    onBeforeMessageSend(channelId, message) {
         const cmd = message.content?.trim().toLowerCase();
         if (cmd === "/create friend invite") {
-            RestAPI.post<FriendInvite>({ url: "/users/@me/invites", body: {} })
+            void RestAPI.post<FriendInvite>({ url: "/users/@me/invites", body: {} })
                 .then(res => {
                     const inv = res.body;
-                    const exp = inv?.expires_at ? Math.round(Date.parse(inv.expires_at) / 1000) : 0;
-                    native.showToast?.(`Friend invite: discord.gg/${inv?.code} (max uses: ${inv?.max_uses ?? "?"}, expires: ${exp})`);
+                    messages.sendBotMessage(channelId, {
+                        content: `discord.gg/${inv?.code} · Expires: ${formatExpiry(inv?.expires_at)} · Max uses: \`${inv?.max_uses ?? "?"}\``,
+                    });
                 })
-                .catch(err => native.showToast?.(`Failed to create friend invite: ${err?.message ?? err}`));
+                .catch(err => messages.sendBotMessage(channelId, { content: `Failed to create friend invite: ${err?.message ?? err}` }));
             return { cancel: true };
         }
         if (cmd === "/view friend invites") {
-            RestAPI.get<FriendInvite[]>({ url: "/users/@me/invites" })
+            void RestAPI.get<FriendInvite[]>({ url: "/users/@me/invites" })
                 .then(res => {
                     const list = Array.isArray(res.body) ? res.body : [];
-                    if (list.length === 0) {
-                        native.showToast?.("You have no active friend invites!");
-                    } else {
-                        const summary = list.map(i => `discord.gg/${i.code} (${i.uses}/${i.max_uses})`).join(", ");
-                        native.showToast?.(`Friend invites: ${summary}`);
-                    }
+                    const lines = list.map(i =>
+                        `_discord.gg/${i.code}_ · Expires: ${formatExpiry(i.expires_at)} · Times used: \`${i.uses}/${i.max_uses}\``,
+                    );
+                    messages.sendBotMessage(channelId, {
+                        content: lines.join("\n") || "You have no active friend invites!",
+                    });
                 })
-                .catch(err => native.showToast?.(`Failed to load friend invites: ${err?.message ?? err}`));
+                .catch(err => messages.sendBotMessage(channelId, { content: `Failed to load friend invites: ${err?.message ?? err}` }));
             return { cancel: true };
         }
         if (cmd === "/revoke friend invites") {
-            RestAPI.del({ url: "/users/@me/invites" })
-                .then(() => native.showToast?.("All friend invites have been revoked."))
-                .catch(err => native.showToast?.(`Failed to revoke friend invites: ${err?.message ?? err}`));
+            void RestAPI.del({ url: "/users/@me/invites" })
+                .then(() => messages.sendBotMessage(channelId, { content: "All friend invites have been revoked." }))
+                .catch(err => messages.sendBotMessage(channelId, { content: `Failed to revoke friend invites: ${err?.message ?? err}` }));
             return { cancel: true };
         }
     },

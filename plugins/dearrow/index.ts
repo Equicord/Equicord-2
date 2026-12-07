@@ -1,24 +1,52 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, messages, stores, ui, native } = equicord;
 
-const embedUrlRe = /(?:youtube\.com\/(?:embed\/|watch\?v=)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
+const embedUrlRe = /(?:youtube\.com\/(?:embed\/|shorts\/|watch\?(?:[^#]*&)?v=)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
 
 interface Branding {
     title?: string;
     thumb?: string;
 }
 
+interface SavedEmbedState {
+    enabled: boolean;
+    originals: Record<number, { title?: string; thumbUrl?: string; thumbProxy?: string }>;
+}
+
 const cache = new Map<string, Branding>();
 const inFlight = new Set<string>();
+const pendingMessages = new Map<string, Array<{ channelId: string; messageId: string }>>();
+const toggledState = new Map<string, SavedEmbedState>();
+let active = false;
+let removePopover: (() => void) | null = null;
+
+function syncPopoverButton(): void {
+    removePopover?.();
+    removePopover = null;
+    if (!active || settings.store.hideButton) return;
+    removePopover = ui.messagePopover.add("dearrow-toggle", {
+        icon: "icons/YoutubeNeutral.svg",
+        tooltip: "Toggle Dearrow on YouTube embed",
+        onClick(event) {
+            if (!event.channelId || !event.messageId) return;
+            void toggleMessageDearrow(event.channelId, event.messageId);
+        },
+    });
+}
 
 const settings = definePluginSettings({
     hideButton: {
         description: "Hides the Dearrow button from YouTube embeds",
         type: OptionType.BOOLEAN,
         default: false,
+        restartNeeded: true,
+        onChange() {
+            syncPopoverButton();
+        },
     },
     replaceElements: {
         description: "Choose which elements of the embed will be replaced",
         type: OptionType.SELECT,
+        restartNeeded: true,
         options: [
             { label: "Everything (Titles & Thumbnails)", value: 0, default: true },
             { label: "Titles", value: 1 },
@@ -29,56 +57,203 @@ const settings = definePluginSettings({
         description: "Dearrow videos automatically",
         type: OptionType.BOOLEAN,
         default: true,
+        restartNeeded: false,
     },
 });
 
-function prefetchBranding(videoId: string): void {
-    if (cache.has(videoId) || inFlight.has(videoId)) return;
+function extractVideoId(embed: Record<string, any>): string | null {
+    if (!embed || embed.provider?.name !== "YouTube") return null;
+    const src = embed.video?.url ?? embed.url;
+    if (typeof src !== "string") return null;
+    return embedUrlRe.exec(src)?.[1] ?? null;
+}
+
+function applyBrandingToEmbeds(embeds: Record<string, any>[], msgKey?: string): boolean {
+    let changed = false;
+    const state = msgKey ? toggledState.get(msgKey) : undefined;
+    for (let i = 0; i < embeds.length; i++) {
+        const embed = embeds[i];
+        const videoId = extractVideoId(embed);
+        if (!videoId) continue;
+        const branding = cache.get(videoId);
+        if (!branding) continue;
+
+        if (msgKey) {
+            const st = state ?? { enabled: true, originals: {} };
+            if (!st.originals[i]) {
+                st.originals[i] = {
+                    title: embed.title,
+                    thumbUrl: embed.thumbnail?.url,
+                    thumbProxy: embed.thumbnail?.proxy_url,
+                };
+            }
+            st.enabled = true;
+            toggledState.set(msgKey, st);
+        }
+
+        if (branding.title && settings.store.replaceElements !== 2 && embed.title !== branding.title) {
+            embed.title = branding.title;
+            changed = true;
+        }
+        if (branding.thumb && settings.store.replaceElements !== 1 && embed.thumbnail) {
+            if (embed.thumbnail.proxy_url !== branding.thumb || embed.thumbnail.url !== branding.thumb) {
+                embed.thumbnail.proxy_url = branding.thumb;
+                embed.thumbnail.url = branding.thumb;
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+function applyPendingForVideo(videoId: string): void {
+    const waiters = pendingMessages.get(videoId);
+    pendingMessages.delete(videoId);
+    if (!waiters || !active || !settings.store.dearrowByDefault) return;
+    for (const { channelId, messageId } of waiters) {
+        const msg = stores.message(channelId, messageId);
+        if (!msg || !Array.isArray(msg.embeds)) continue;
+        const cloned = msg.embeds.map((e: any) => ({
+            ...e,
+            thumbnail: e?.thumbnail ? { ...e.thumbnail } : e?.thumbnail,
+        }));
+        if (applyBrandingToEmbeds(cloned, `${channelId}:${messageId}`)) {
+            messages.updateMessage(channelId, messageId, { embeds: cloned });
+        }
+    }
+}
+
+async function fetchBranding(videoId: string): Promise<Branding | null> {
+    if (cache.has(videoId)) return cache.get(videoId)!;
+    if (inFlight.has(videoId)) return null;
     inFlight.add(videoId);
-    fetch(`https://sponsor.ajay.app/api/branding?videoID=${videoId}`)
-        .then(res => (res.ok ? res.json() : null))
-        .then(data => {
-            if (!data) return;
-            const entry: Branding = {};
-            const titleObj = data.titles?.[0];
-            if (titleObj && titleObj.votes >= 0 && typeof titleObj.title === "string") {
-                entry.title = titleObj.title.replace(/(^|\s)>(\S)/g, "$1$2");
+    try {
+        const res = await fetch(`https://sponsor.ajay.app/api/branding?videoID=${videoId}`);
+        if (!res.ok || !active) return null;
+        const data = await res.json<any>();
+        if (!data || !active) return null;
+        const entry: Branding = {};
+        const titleObj = data.titles?.[0];
+        if (titleObj && titleObj.votes >= 0 && !titleObj.original && typeof titleObj.title === "string") {
+            entry.title = titleObj.title.replace(/(^|\s)>(\S)/g, "$1$2");
+        }
+        const thumbObj = data.thumbnails?.[0];
+        if (thumbObj && thumbObj.votes >= 0 && !thumbObj.original && typeof thumbObj.timestamp === "number") {
+            entry.thumb = `https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=${videoId}&time=${thumbObj.timestamp}`;
+        }
+        if (cache.size >= 500) {
+            const oldest = cache.keys().next().value;
+            if (oldest !== undefined) cache.delete(oldest);
+        }
+        cache.set(videoId, entry);
+        applyPendingForVideo(videoId);
+        return entry;
+    } catch {
+        return null;
+    } finally {
+        inFlight.delete(videoId);
+    }
+}
+
+function prefetchBranding(videoId: string, channelId?: string, messageId?: string): void {
+    if (channelId && messageId) {
+        const list = pendingMessages.get(videoId) ?? [];
+        if (!list.some(item => item.channelId === channelId && item.messageId === messageId)) {
+            list.push({ channelId, messageId });
+            pendingMessages.set(videoId, list);
+        }
+    }
+    if (cache.has(videoId) || inFlight.has(videoId)) return;
+    void fetchBranding(videoId);
+}
+
+async function toggleMessageDearrow(channelId: string, messageId: string): Promise<void> {
+    const msg = stores.message(channelId, messageId);
+    if (!msg || !Array.isArray(msg.embeds)) {
+        native.showToast?.("No YouTube embed on this message.", "info");
+        return;
+    }
+    const ytIndices: Array<{ idx: number; videoId: string }> = [];
+    for (let i = 0; i < msg.embeds.length; i++) {
+        const vid = extractVideoId(msg.embeds[i]);
+        if (vid) ytIndices.push({ idx: i, videoId: vid });
+    }
+    if (!ytIndices.length) {
+        native.showToast?.("No YouTube embed on this message.", "info");
+        return;
+    }
+
+    const msgKey = `${channelId}:${messageId}`;
+    const existing = toggledState.get(msgKey);
+    const cloned = msg.embeds.map((e: any) => ({
+        ...e,
+        thumbnail: e?.thumbnail ? { ...e.thumbnail } : e?.thumbnail,
+    }));
+
+    if (existing?.enabled) {
+        for (const { idx } of ytIndices) {
+            const orig = existing.originals[idx];
+            if (!orig) continue;
+            if (orig.title !== undefined) cloned[idx].title = orig.title;
+            if (cloned[idx].thumbnail) {
+                if (orig.thumbUrl !== undefined) cloned[idx].thumbnail.url = orig.thumbUrl;
+                if (orig.thumbProxy !== undefined) cloned[idx].thumbnail.proxy_url = orig.thumbProxy;
             }
-            const thumbObj = data.thumbnails?.[0];
-            if (thumbObj && thumbObj.votes >= 0 && typeof thumbObj.timestamp === "number") {
-                entry.thumb = `https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=${videoId}&time=${thumbObj.timestamp}`;
-            }
-            if (cache.size >= 500) {
-                const oldest = cache.keys().next().value;
-                if (oldest !== undefined) cache.delete(oldest);
-            }
-            cache.set(videoId, entry);
-        })
-        .catch(() => {})
-        .finally(() => inFlight.delete(videoId));
+        }
+        existing.enabled = false;
+        messages.updateMessage(channelId, messageId, { embeds: cloned });
+        native.showToast?.("Restored original YouTube embed.", "info");
+        return;
+    }
+
+    for (const { videoId } of ytIndices) {
+        if (!cache.has(videoId)) await fetchBranding(videoId);
+    }
+    if (!active) return;
+
+    if (applyBrandingToEmbeds(cloned, msgKey)) {
+        messages.updateMessage(channelId, messageId, { embeds: cloned });
+        native.showToast?.("Applied Dearrow to YouTube embed.", "success");
+    } else {
+        native.showToast?.("No Dearrow branding available for this video.", "info");
+    }
 }
 
 function applyDearrow(msg: Record<string, any>): boolean {
     if (!settings.store.dearrowByDefault || !Array.isArray(msg?.embeds)) return false;
     let changed = false;
-    for (const embed of msg.embeds) {
-        if (!embed || embed.provider?.name !== "YouTube") continue;
-        const src = embed.video?.url ?? embed.url;
-        if (typeof src !== "string") continue;
-        const videoId = embedUrlRe.exec(src)?.[1];
+    const channelId = typeof msg.channel_id === "string" ? msg.channel_id : undefined;
+    const messageId = typeof msg.id === "string" ? msg.id : undefined;
+    const msgKey = channelId && messageId ? `${channelId}:${messageId}` : undefined;
+
+    for (let i = 0; i < msg.embeds.length; i++) {
+        const embed = msg.embeds[i];
+        const videoId = extractVideoId(embed);
         if (!videoId) continue;
 
         const branding = cache.get(videoId);
         if (!branding) {
-            prefetchBranding(videoId);
+            prefetchBranding(videoId, channelId, messageId);
             continue;
+        }
+        if (msgKey) {
+            const st = toggledState.get(msgKey) ?? { enabled: true, originals: {} };
+            if (!st.originals[i]) {
+                st.originals[i] = {
+                    title: embed.title,
+                    thumbUrl: embed.thumbnail?.url,
+                    thumbProxy: embed.thumbnail?.proxy_url,
+                };
+            }
+            st.enabled = true;
+            toggledState.set(msgKey, st);
         }
         if (branding.title && settings.store.replaceElements !== 2 && embed.title !== branding.title) {
             embed.title = branding.title;
             changed = true;
         }
         if (branding.thumb && settings.store.replaceElements !== 1 && embed.thumbnail) {
-            if (embed.thumbnail.proxy_url !== branding.thumb) {
+            if (embed.thumbnail.proxy_url !== branding.thumb || embed.thumbnail.url !== branding.thumb) {
                 embed.thumbnail.proxy_url = branding.thumb;
                 embed.thumbnail.url = branding.thumb;
                 changed = true;
@@ -91,13 +266,23 @@ function applyDearrow(msg: Record<string, any>): boolean {
 definePlugin({
     name: "Dearrow",
     description: "Makes YouTube embed titles and thumbnails less sensationalist, powered by Dearrow",
-    authors: [{ name: "V", id: "343383572805058560" }],
     tags: ["Media", "Utility"],
+    authors: [{ name: "V", id: "343383572805058560" }],
     settings,
 
+    start() {
+        active = true;
+        syncPopoverButton();
+    },
+
     stop() {
+        active = false;
+        removePopover?.();
+        removePopover = null;
         cache.clear();
         inFlight.clear();
+        pendingMessages.clear();
+        toggledState.clear();
     },
 
     gatewayBefore: {

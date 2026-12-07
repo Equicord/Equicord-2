@@ -1,10 +1,30 @@
-const { definePlugin, RestAPI, native } = equicord;
+const { definePlugin, RestAPI, stores, native } = equicord;
 
-const MAX_HISTORY = 25;
-const recentByChannel = new Map<string, string[]>(); // channelId -> message IDs (newest last)
+const MAX_HISTORY = 50;
+const recentByChannel = new Map<string, string[]>(); // channelId -> message IDs (oldest -> newest)
 
 const PLUS_CUSTOM_RE = /^(\++)<a?:([a-zA-Z0-9_]+):(\d+)>$/;
-const PLUS_UNICODE_RE = /^(\++)(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)$/u;
+const PLUS_UNICODE_RE = /^(\++)((?:[\p{Regional_Indicator}]{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F|\u200D\p{Extended_Pictographic})*))$/u;
+
+function compareSnowflake(a: string, b: string): number {
+    if (a.length !== b.length) return a.length - b.length;
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function getOrderedChannelMessageIds(channelId: string): string[] {
+    const seen = new Set<string>();
+    const tracked = recentByChannel.get(channelId);
+    if (tracked) {
+        for (const id of tracked) seen.add(id);
+    }
+    const cached = stores.messages(channelId, MAX_HISTORY);
+    if (Array.isArray(cached)) {
+        for (const m of cached) {
+            if (typeof m?.id === "string") seen.add(m.id);
+        }
+    }
+    return [...seen].sort(compareSnowflake);
+}
 
 definePlugin({
     name: "BetterPlusReacts",
@@ -17,15 +37,31 @@ definePlugin({
     },
 
     gateway: {
-        MESSAGE_CREATE(msg: { channel_id?: string; id?: string }) {
+        MESSAGE_CREATE(msg: { channel_id?: string; id?: string; }) {
             if (typeof msg?.channel_id !== "string" || typeof msg?.id !== "string") return;
             let list = recentByChannel.get(msg.channel_id);
             if (!list) {
                 list = [];
                 recentByChannel.set(msg.channel_id, list);
             }
-            list.push(msg.id);
-            if (list.length > MAX_HISTORY) list.shift();
+            if (!list.includes(msg.id)) {
+                list.push(msg.id);
+                if (list.length > MAX_HISTORY) list.shift();
+            }
+        },
+        MESSAGE_DELETE(data: { channel_id?: string; id?: string; }) {
+            if (typeof data?.channel_id !== "string" || typeof data?.id !== "string") return;
+            const list = recentByChannel.get(data.channel_id);
+            if (!list) return;
+            const idx = list.indexOf(data.id);
+            if (idx !== -1) list.splice(idx, 1);
+        },
+        MESSAGE_DELETE_BULK(data: { channel_id?: string; ids?: string[]; }) {
+            if (typeof data?.channel_id !== "string" || !Array.isArray(data?.ids)) return;
+            const list = recentByChannel.get(data.channel_id);
+            if (!list) return;
+            const drop = new Set(data.ids);
+            recentByChannel.set(data.channel_id, list.filter(id => !drop.has(id)));
         },
     },
 
@@ -47,15 +83,17 @@ definePlugin({
             encodedEmoji = encodeURIComponent(um[2]);
         }
 
-        const list = recentByChannel.get(channelId);
-        if (!list || list.length < count) {
-            native.showToast?.("BetterPlusReacts: not enough cached messages in this channel.");
+        const list = getOrderedChannelMessageIds(channelId);
+        if (list.length < count) {
+            native.showToast?.("BetterPlusReacts: not enough cached messages in this channel.", "warning");
             return { cancel: true };
         }
         const targetId = list[list.length - count];
-        RestAPI.put({
+        void RestAPI.put({
             url: `/channels/${channelId}/messages/${targetId}/reactions/${encodedEmoji}/@me`,
-        }).catch(() => {});
+        }).catch(err => {
+            native.showToast?.(`BetterPlusReacts: failed to add reaction (${err?.status ?? "error"}).`, "warning");
+        });
         return { cancel: true };
     },
 });

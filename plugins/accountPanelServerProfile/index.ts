@@ -1,14 +1,49 @@
 const { OptionType, definePlugin, definePluginSettings, ui, stores, RestAPI, native } = equicord;
 
+const SLOT_ID = "account-panel-server-profile";
+const MENU_VIEW_ID = "vc-ap-view-alternate-popout";
+const MENU_PRIORITIZE_ID = "vc-ap-prioritize-server-profile";
+
+function syncUi(): void {
+    const prioritize = settings.store.prioritizeServerProfile;
+    ui.userArea.update(SLOT_ID, {
+        tooltip: prioritize ? "Server Profile (Prioritized)" : "View Server Profile",
+        active: prioritize,
+        color: prioritize ? "brand" : "default",
+        prioritizeServerProfile: prioritize,
+    });
+    ui.contextMenus.update("account", MENU_VIEW_ID, {
+        label: prioritize ? "View Account Profile" : "View Server Profile",
+        icon: prioritize ? "icons/UserCircle.svg" : "icons/UserSquare.svg",
+    });
+    ui.contextMenus.update("account", MENU_PRIORITIZE_ID, {
+        label: `Prioritize Server Profile: ${prioritize ? "On" : "Off"}`,
+        active: prioritize,
+    });
+}
+
 const settings = definePluginSettings({
     prioritizeServerProfile: {
         type: OptionType.BOOLEAN,
         description: "Prioritize Server Profile when left clicking your account panel",
         default: false,
+        onChange: syncUi,
     },
 });
 
 const cleanups: (() => void)[] = [];
+
+function openAccountProfile(me: Record<string, any>): void {
+    const displayName = me.global_name || me.username || me.id;
+    const lines = [
+        `Display Name: ${displayName}`,
+        me.username ? `Username: @${me.username}` : null,
+        `User ID: ${me.id}`,
+        me.bio ? `Bio: ${me.bio}` : null,
+        `Prioritize Server Profile: ${settings.store.prioritizeServerProfile ? "On" : "Off"}`,
+    ].filter((line): line is string => Boolean(line));
+    ui.modals.alert(`Account Profile — ${displayName}`, lines.join("\n"));
+}
 
 async function openServerProfile(event: Equicord.UiClickEvent): Promise<void> {
     const me = stores.me();
@@ -21,11 +56,7 @@ async function openServerProfile(event: Equicord.UiClickEvent): Promise<void> {
     }
 
     if (!guild) {
-        const displayName = me.global_name || me.username || me.id;
-        ui.modals.alert(
-            "Account Profile",
-            `User: ${displayName} (${me.id})\nNo active server context detected.\nPrioritize Server Profile: ${settings.store.prioritizeServerProfile ? "On" : "Off"}`,
-        );
+        openAccountProfile(me);
         return;
     }
 
@@ -55,6 +86,7 @@ async function openServerProfile(event: Equicord.UiClickEvent): Promise<void> {
         `Display Name: ${member?.nick || me.global_name || me.username || me.id}`,
         member?.nick ? `Nickname: ${member.nick}` : "Nickname: (none)",
         member?.joined_at ? `Joined: ${String(member.joined_at).slice(0, 10)}` : null,
+        member?.premium_since ? `Boosting Since: ${String(member.premium_since).slice(0, 10)}` : null,
         member?.bio ? `Server Bio: ${member.bio}` : null,
         `Roles (${roleNames.length}): ${roleNames.length ? roleNames.join(", ") : "None"}`,
     ].filter((line): line is string => Boolean(line));
@@ -73,21 +105,47 @@ definePlugin({
     settings,
 
     start() {
+        const prioritize = settings.store.prioritizeServerProfile;
         cleanups.push(
-            ui.userArea.add("account-panel-server-profile", {
+            ui.userArea.add(SLOT_ID, {
                 icon: "icons/UserSquare.svg",
+                tooltip: prioritize ? "Server Profile (Prioritized)" : "View Server Profile",
                 label: "Server Profile",
-                prioritizeServerProfile: settings.store.prioritizeServerProfile,
+                active: prioritize,
+                color: prioritize ? "brand" : "default",
+                prioritizeServerProfile: prioritize,
                 onClick(event) {
                     void openServerProfile(event);
                 },
             }),
             ui.contextMenus.add("account", {
-                icon: "icons/UserSquare.svg",
-                id: "vc-view-server-profile",
-                label: "View Server Profile",
+                icon: prioritize ? "icons/UserCircle.svg" : "icons/UserSquare.svg",
+                id: MENU_VIEW_ID,
+                label: prioritize ? "View Account Profile" : "View Server Profile",
                 onClick(event) {
-                    void openServerProfile(event);
+                    if (settings.store.prioritizeServerProfile) {
+                        const me = stores.me();
+                        if (!me?.id) {
+                            native.showToast?.("Account information is not loaded yet.", "warning");
+                            return;
+                        }
+                        openAccountProfile(me);
+                    } else {
+                        void openServerProfile(event);
+                    }
+                },
+            }),
+            ui.contextMenus.add("account", {
+                icon: "icons/Settings.svg",
+                id: MENU_PRIORITIZE_ID,
+                label: `Prioritize Server Profile: ${prioritize ? "On" : "Off"}`,
+                onClick() {
+                    settings.store.prioritizeServerProfile = !settings.store.prioritizeServerProfile;
+                    syncUi();
+                    native.showToast?.(
+                        `Prioritize Server Profile ${settings.store.prioritizeServerProfile ? "enabled" : "disabled"}.`,
+                        "info",
+                    );
                 },
             }),
         );

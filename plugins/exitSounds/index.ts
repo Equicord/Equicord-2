@@ -1,43 +1,98 @@
-const { OptionType, definePlugin, definePluginSettings, storage, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, ui, audio, RestAPI, native } = equicord;
 
 const GUILD_KEY = "soundGuildId";
 const SOUND_KEY = "soundId";
 
 let selfId: string | null = null;
 let currentVoiceChannel: string | null = null;
+let selfDeaf = false;
+let lastFiredChannel: string | null = null;
+let lastFiredAt = 0;
+let removeMenu: (() => void) | null = null;
 
 function playConfiguredExitSound(channelId: string): void {
     const soundId = storage.get<string>(SOUND_KEY, "").trim();
-    if (!soundId) return;
     const guildId = storage.get<string>(GUILD_KEY, "").trim();
+    if (!soundId || selfDeaf) return;
+
+    const now = Date.now();
+    if (lastFiredChannel === channelId && now - lastFiredAt < 1500) return;
+    lastFiredChannel = channelId;
+    lastFiredAt = now;
+
     const body: Record<string, string> = { sound_id: soundId };
     if (guildId) body.source_guild_id = guildId;
 
     RestAPI.post({
         url: `/channels/${channelId}/send-soundboard-sound`,
         body,
-    }).catch(() => {});
-    native.playAudio?.(`https://cdn.discordapp.com/soundboard-sounds/${soundId}`, 0.7);
+    }).catch(() => {
+        native.showToast?.("Oops! Something went wrong.", "critical");
+    });
+}
+
+function previewExitSound(): void {
+    const id = storage.get<string>(SOUND_KEY, "").trim();
+    if (!id) return;
+    const resolved = audio.resolve(`https://cdn.discordapp.com/soundboard-sounds/${id}`, { volume: 0.5 });
+    native.playAudio?.(resolved.url, resolved.volume);
 }
 
 const settings = definePluginSettings({
     soundGuildId: {
         type: OptionType.COMPONENT,
         description: "Select the server containing the sound.",
-        render: (): Equicord.UiNode => ({
-            type: "row",
-            gap: 8,
-            children: [
-                { type: "text", text: "Sound Guild ID", size: 13, weight: 600, color: "muted", width: 136 },
-                {
-                    type: "input",
-                    id: "exit-guild-id",
-                    value: storage.get<string>(GUILD_KEY, ""),
-                    placeholder: "Server ID (optional for default sounds)",
-                    action: "setGuild",
-                },
-            ],
-        }),
+        render: (): Equicord.UiNode => {
+            const currentGuildId = storage.get<string>(GUILD_KEY, "");
+            const guilds = stores.guilds();
+            const options = [
+                { label: "Select a server...", value: "" },
+                ...guilds
+                    .filter(g => typeof g?.id === "string")
+                    .map(g => ({ label: String(g.name || g.id), value: String(g.id) }))
+                    .sort((a, b) => a.label.localeCompare(b.label)),
+            ];
+            if (currentGuildId && !options.some(o => o.value === currentGuildId)) {
+                options.push({ label: `Server (${currentGuildId})`, value: currentGuildId });
+            }
+            return {
+                type: "stack",
+                gap: 6,
+                children: [
+                    ...(guilds.length > 0
+                        ? [{
+                            type: "row" as const,
+                            gap: 8,
+                            children: [
+                                { type: "text" as const, text: "Sound Server", size: 13, weight: 600, color: "muted" as const, width: 136 },
+                                {
+                                    type: "select" as const,
+                                    id: "exit-guild-select",
+                                    value: currentGuildId,
+                                    grow: true,
+                                    options,
+                                    action: "setGuild",
+                                },
+                            ],
+                        }]
+                        : []),
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            { type: "text", text: "Sound Guild ID", size: 13, weight: 600, color: "muted", width: 136 },
+                            {
+                                type: "input",
+                                id: "exit-guild-id",
+                                value: currentGuildId,
+                                placeholder: "Server ID (optional for default sounds)",
+                                action: "setGuild",
+                            },
+                        ],
+                    },
+                ],
+            };
+        },
         onAction: (action, value) => {
             if (action === "setGuild") storage.set(GUILD_KEY, (value ?? "").trim());
         },
@@ -45,27 +100,39 @@ const settings = definePluginSettings({
     soundId: {
         type: OptionType.COMPONENT,
         description: "Enter the ID of the sound you want to play.",
-        render: (): Equicord.UiNode => ({
-            type: "row",
-            gap: 8,
-            children: [
-                { type: "text", text: "Soundboard ID", size: 13, weight: 600, color: "muted", width: 136 },
-                {
-                    type: "input",
-                    id: "exit-sound-id",
-                    value: storage.get<string>(SOUND_KEY, ""),
-                    placeholder: "Soundboard sound ID",
-                    action: "setSound",
-                },
-                { type: "button", id: "exit-preview", label: "Preview", variant: "secondary", size: "small", action: "preview" },
-            ],
-        }),
+        render: (): Equicord.UiNode => {
+            const currentSoundId = storage.get<string>(SOUND_KEY, "");
+            return {
+                type: "row",
+                gap: 8,
+                children: [
+                    { type: "text", text: "Soundboard ID", size: 13, weight: 600, color: "muted", width: 136 },
+                    {
+                        type: "input",
+                        id: "exit-sound-id",
+                        value: currentSoundId,
+                        placeholder: "Enter sound ID...",
+                        action: "setSound",
+                    },
+                    {
+                        type: "button",
+                        id: "exit-preview",
+                        label: "Preview",
+                        tooltip: "Preview exit sound",
+                        icon: "icons/Play.svg",
+                        variant: "secondary",
+                        size: "small",
+                        disabled: !currentSoundId.trim(),
+                        action: "preview",
+                    },
+                ],
+            };
+        },
         onAction: (action, value) => {
             if (action === "setSound") {
                 storage.set(SOUND_KEY, (value ?? "").trim());
             } else if (action === "preview") {
-                const id = storage.get<string>(SOUND_KEY, "").trim();
-                if (id) native.playAudio?.(`https://cdn.discordapp.com/soundboard-sounds/${id}`, 0.7);
+                previewExitSound();
             }
         },
     },
@@ -78,19 +145,71 @@ definePlugin({
     tags: ["Fun", "Voice"],
     settings,
 
+    start() {
+        const me = stores.me();
+        if (typeof me?.id === "string") {
+            selfId = me.id;
+            const vs = stores.voiceState(selfId);
+            currentVoiceChannel = typeof vs?.channel_id === "string" ? vs.channel_id : null;
+            selfDeaf = Boolean(vs?.self_deaf || vs?.deaf);
+        }
+
+        removeMenu = ui.contextMenus.add("sound-button-context", {
+            icon: "icons/Soundboard.svg",
+            id: "set-global-exit-sound",
+            label: "Set as global exit sound",
+            onClick(event) {
+                const soundId = (event.value || "").trim();
+                const guildId = (event.guildId || "").trim();
+                if (!soundId) {
+                    native.showToast?.("ExitSounds: no sound ID in context.", "warning");
+                    return;
+                }
+                storage.set(SOUND_KEY, soundId);
+                if (guildId) storage.set(GUILD_KEY, guildId);
+                native.showToast?.(`ExitSounds: set global exit sound to ${soundId}.`, "success");
+            },
+        });
+    },
+
     stop() {
+        removeMenu?.();
+        removeMenu = null;
         selfId = null;
         currentVoiceChannel = null;
+        selfDeaf = false;
+        lastFiredChannel = null;
+        lastFiredAt = 0;
+    },
+
+    gatewaySendBefore: {
+        VOICE_STATE_UPDATE(data: { channel_id?: string | null; self_deaf?: boolean; }) {
+            if (typeof data?.self_deaf === "boolean") selfDeaf = data.self_deaf;
+            const leaving = data && data.channel_id == null;
+            if (leaving && currentVoiceChannel && !selfDeaf) {
+                playConfiguredExitSound(currentVoiceChannel);
+            }
+        },
     },
 
     gateway: {
-        READY(data: { user?: { id?: string } }) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
+        READY(data: { user?: { id?: string; }; }) {
+            if (typeof data?.user?.id === "string") {
+                selfId = data.user.id;
+                const vs = stores.voiceState(selfId);
+                currentVoiceChannel = typeof vs?.channel_id === "string" ? vs.channel_id : null;
+                selfDeaf = Boolean(vs?.self_deaf || vs?.deaf);
+            }
         },
-        VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null }) {
+        VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; self_deaf?: boolean; deaf?: boolean; }) {
+            if (!selfId) {
+                const me = stores.me();
+                if (typeof me?.id === "string") selfId = me.id;
+            }
             if (!selfId || vs?.user_id !== selfId) return;
+            selfDeaf = Boolean(vs.self_deaf || vs.deaf);
             const next = typeof vs.channel_id === "string" ? vs.channel_id : null;
-            if (currentVoiceChannel && !next) {
+            if (currentVoiceChannel && !next && !selfDeaf) {
                 playConfiguredExitSound(currentVoiceChannel);
             }
             currentVoiceChannel = next;

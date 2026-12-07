@@ -1,45 +1,55 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, native, RestAPI } = equicord;
+
+const DEFAULT_OPTIONS = {
+    width: 256,
+    height: 256,
+    captionMode: "none",
+    captionText: "",
+    captionSize: 40,
+    fontFamily: "Arial",
+    bubbleTipBase: 0.1,
+} as const;
 
 const settings = definePluginSettings({
     lastWidth: {
         type: OptionType.NUMBER,
-        default: 480,
+        default: DEFAULT_OPTIONS.width,
         hidden: true,
         description: "",
     },
     lastHeight: {
         type: OptionType.NUMBER,
-        default: 480,
+        default: DEFAULT_OPTIONS.height,
         hidden: true,
         description: "",
     },
     lastCaptionMode: {
         type: OptionType.STRING,
-        default: "none",
+        default: DEFAULT_OPTIONS.captionMode,
         hidden: true,
         description: "",
     },
     lastCaptionText: {
         type: OptionType.STRING,
-        default: "",
+        default: DEFAULT_OPTIONS.captionText,
         hidden: true,
         description: "",
     },
     lastCaptionSize: {
         type: OptionType.NUMBER,
-        default: 36,
+        default: DEFAULT_OPTIONS.captionSize,
         hidden: true,
         description: "",
     },
     lastFontFamily: {
         type: OptionType.STRING,
-        default: "Impact",
+        default: DEFAULT_OPTIONS.fontFamily,
         hidden: true,
         description: "",
     },
     lastBubbleTipBase: {
         type: OptionType.NUMBER,
-        default: 0.5,
+        default: DEFAULT_OPTIONS.bubbleTipBase,
         hidden: true,
         description: "",
     },
@@ -56,43 +66,146 @@ const settings = definePluginSettings({
 });
 
 const cleanups: Array<() => void> = [];
-const CAPTION_MODES = ["none", "top", "bottom", "speech-bubble"] as const;
+const CAPTION_MODES = ["none", "caption", "speechbubble"] as const;
+const MEDIA_TYPES = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "video/mp4", "video/webm", "video/quicktime"];
+const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|mp4|webm|mov)([?#]|$)/i;
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v)([?#]|$)/i;
+const GIF_EXT_RE = /\.gif([?#]|$)/i;
 
-function extractMediaUrl(event: Equicord.UiClickEvent): string | null {
-    const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+interface MediaInfo {
+    url: string;
+    isVideo: boolean;
+    sourceWidth?: number;
+    sourceHeight?: number;
+}
+
+function ensureGifUrl(url: string): string {
+    if (GIF_EXT_RE.test(url)) return url;
+    try {
+        const parsed = new URL(url);
+        const host = parsed.hostname;
+        if (host.includes("tenor.com")) {
+            const segs = parsed.pathname.split("/").filter(Boolean);
+            const file = segs[segs.length - 1];
+            if (!file || !/\.mp4$/i.test(file)) return url;
+            const id = segs[segs.length - 2];
+            const gifId = id?.replace(/Po$/, "d").replace(/P1$/, "AM");
+            if (!id || gifId === id) return url;
+            segs[segs.length - 2] = gifId;
+            segs[segs.length - 1] = file.replace(/\.mp4$/i, ".gif");
+            parsed.pathname = "/" + segs.join("/");
+            return parsed.href;
+        }
+        if (host.includes("giphy.com")) {
+            const last = parsed.pathname.split("/").filter(Boolean).pop();
+            const gifId = last?.split("-").pop() ?? "";
+            if (/^[A-Za-z0-9]{10,}$/.test(gifId)) return `https://i.giphy.com/${gifId}.gif`;
+        }
+    } catch { /* ignore invalid URL */ }
+    return url;
+}
+
+function stripDiscordFormatParam(url: string): string {
+    try {
+        const parsed = new URL(url);
+        if (/discord(app)?\.(com|net|gg)/i.test(parsed.hostname)) {
+            parsed.searchParams.delete("format");
+            parsed.searchParams.delete("animated");
+            parsed.searchParams.delete("width");
+            parsed.searchParams.delete("height");
+        }
+        return parsed.href;
+    } catch {
+        return url;
+    }
+}
+
+function getInitialSize(sourceWidth?: number, sourceHeight?: number): [number, number] {
+    const maxW = Number(settings.store.maxWidth || 1024);
+    const maxH = Number(settings.store.maxHeight || 576);
+    if (sourceWidth && sourceHeight && sourceWidth > 0 && sourceHeight > 0) {
+        if (sourceWidth <= maxW && sourceHeight <= maxH) return [sourceWidth, sourceHeight];
+        const scale = Math.min(maxW / sourceWidth, maxH / sourceHeight);
+        return [Math.round(sourceWidth * scale), Math.round(sourceHeight * scale)];
+    }
+    return [
+        Math.min(Number(settings.store.lastWidth || DEFAULT_OPTIONS.width), maxW),
+        Math.min(Number(settings.store.lastHeight || DEFAULT_OPTIONS.height), maxH),
+    ];
+}
+
+async function extractMediaInfo(event: Equicord.UiClickEvent, fromGifPicker = false): Promise<MediaInfo | null> {
+    const msg = event.channelId && event.messageId
+        ? (stores.message(event.channelId, event.messageId) ?? await RestAPI.get<Record<string, any>[]>({
+            url: `/channels/${event.channelId}/messages`,
+            query: { around: event.messageId, limit: 1 },
+        }).then(res => res.body?.find(m => m.id === event.messageId)).catch(() => undefined))
+        : undefined;
+
     if (Array.isArray(msg?.attachments)) {
-        for (const a of msg.attachments) {
-            const url = a?.url || a?.proxy_url;
-            if (typeof url === "string" && url) return url;
+        const att = msg.attachments.find((a: any) =>
+            MEDIA_TYPES.some(t => a?.content_type?.startsWith(t))
+            || MEDIA_EXT_RE.test(a?.proxy_url ?? a?.url ?? ""),
+        );
+        const url = att?.proxy_url || att?.url;
+        if (typeof url === "string" && url) {
+            return {
+                url,
+                isVideo: (String(att?.content_type || "").startsWith("video/") || VIDEO_EXT_RE.test(url)) && !GIF_EXT_RE.test(url),
+                sourceWidth: att?.width,
+                sourceHeight: att?.height,
+            };
         }
     }
+
+    const contentUrl = typeof msg?.content === "string"
+        ? msg.content.match(/\bhttps?:\/\/\S+?\.gif(?:[?#][^\s.,;:!?)\]}"'»]*)?(?=$|\s|[,;:!?)\]}>"'»]|\.(?=\s|$))/i)?.[0]
+        : undefined;
+    if (contentUrl) return { url: contentUrl, isVideo: false };
+
     if (Array.isArray(msg?.embeds)) {
         for (const e of msg.embeds) {
-            const url = e?.video?.url || e?.image?.url || e?.thumbnail?.url;
-            if (typeof url === "string" && url) return url;
+            const img = e?.image ?? e?.thumbnail;
+            const iurl = img?.proxy_url ?? img?.url;
+            const gifUrl = [e?.url, iurl].find(u => typeof u === "string" && GIF_EXT_RE.test(u));
+            if (gifUrl) return { url: gifUrl, isVideo: false, sourceWidth: img?.width, sourceHeight: img?.height };
+            const vid = e?.video;
+            const vurl = vid?.proxy_url ?? vid?.url;
+            if (typeof vurl === "string" && vurl) {
+                return { url: vurl, isVideo: true, sourceWidth: vid?.width, sourceHeight: vid?.height };
+            }
+            if (typeof iurl === "string" && iurl) {
+                return { url: iurl, isVideo: false, sourceWidth: img?.width, sourceHeight: img?.height };
+            }
         }
     }
+
     if (event.value && /^https?:\/\/\S+$/i.test(event.value)) {
-        return event.value;
+        const raw = fromGifPicker ? stripDiscordFormatParam(ensureGifUrl(event.value)) : event.value;
+        return { url: raw, isVideo: VIDEO_EXT_RE.test(raw) && !GIF_EXT_RE.test(raw) };
     }
     return null;
 }
 
-function openGifMakerModal(modeLabel: string, event: Equicord.UiClickEvent): void {
-    const mediaUrl = extractMediaUrl(event);
-    const width = Math.min(Number(settings.store.lastWidth || 480), Number(settings.store.maxWidth || 1024));
-    const height = Math.min(Number(settings.store.lastHeight || 480), Number(settings.store.maxHeight || 576));
-    const currentMode = String(settings.store.lastCaptionMode || "none");
+async function openGifMakerModal(modeLabel: string, event: Equicord.UiClickEvent, fromGifPicker = false): Promise<void> {
+    const info = await extractMediaInfo(event, fromGifPicker);
+    const [width, height] = getInitialSize(info?.sourceWidth, info?.sourceHeight);
+    const currentMode = CAPTION_MODES.includes(settings.store.lastCaptionMode as any)
+        ? settings.store.lastCaptionMode
+        : DEFAULT_OPTIONS.captionMode;
     const nextIdx = (CAPTION_MODES.indexOf(currentMode as any) + 1) % CAPTION_MODES.length;
     const nextMode = CAPTION_MODES[nextIdx];
 
-    if (mediaUrl) native.copyToClipboard?.(mediaUrl);
+    if (info?.url) native.copyToClipboard?.(info.url);
 
     const lines = [
-        `Source: ${mediaUrl ? `${mediaUrl} (copied)` : "No media URL detected in context"}`,
+        `Source: ${info?.url ? `${info.url} (${info.isVideo ? "video" : "image"}, copied)` : "No media URL detected in context"}`,
         `Target size: ${width}×${height} (max ${settings.store.maxWidth}×${settings.store.maxHeight})`,
         `Caption mode: ${currentMode} | Font: ${settings.store.lastFontFamily} (${settings.store.lastCaptionSize}px)`,
     ];
+    if (currentMode === "speechbubble") {
+        lines.push(`Speech bubble tip base: ${Math.round(Number(settings.store.lastBubbleTipBase ?? 0.1) * 100)}%`);
+    }
     if (settings.store.lastCaptionText) {
         lines.push(`Last caption: "${settings.store.lastCaptionText}"`);
     }
@@ -127,7 +240,7 @@ definePlugin({
                 id: "vc-gifmaker",
                 label: "Make GIF",
                 onClick(event) {
-                    openGifMakerModal("Make GIF", event);
+                    void openGifMakerModal("Make GIF", event);
                 },
             }),
             ui.contextMenus.add("image-context", {
@@ -135,15 +248,15 @@ definePlugin({
                 id: "vc-gifmaker",
                 label: "Make GIF",
                 onClick(event) {
-                    openGifMakerModal("Make GIF", event);
+                    void openGifMakerModal("Make GIF", event);
                 },
             }),
             ui.contextMenus.add("gif-picker", {
-                icon: "icons/Gif.svg",
+                icon: "icons/Remix.svg",
                 id: "gif-maker-edit",
                 label: "Edit GIF",
                 onClick(event) {
-                    openGifMakerModal("Edit GIF", event);
+                    void openGifMakerModal("Edit GIF", event, true);
                 },
             }),
         );

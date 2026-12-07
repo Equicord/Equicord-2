@@ -34,13 +34,17 @@ definePlugin({
     tags: ["Media", "Utility"],
 
     onBeforeRestRequest(req) {
-        if (req.method !== "POST" || !req.body || typeof req.body !== "object") return;
-        if (/^\/channels\/\d+\/attachments$/.test(req.url) && Array.isArray(req.body.files)) {
+        if ((req.method !== "POST" && req.method !== "PATCH") || !req.body || typeof req.body !== "object") return;
+        if (req.method === "POST" && /^\/channels\/\d+\/attachments(?:\?|$)/.test(req.url) && Array.isArray(req.body.files)) {
             for (const f of req.body.files) {
                 if (f && typeof f.filename === "string") f.filename = fixFilename(f.filename);
             }
-        } else if (/^\/channels\/\d+\/messages$/.test(req.url) && Array.isArray(req.body.attachments)) {
+        } else if (/^\/channels\/\d+\/messages(?:\/\d+)?(?:\?|$)/.test(req.url) && Array.isArray(req.body.attachments)) {
             for (const att of req.body.attachments) {
+                if (att && typeof att.filename === "string") att.filename = fixFilename(att.filename);
+            }
+        } else if (req.method === "POST" && /^\/channels\/\d+\/threads(?:\?|$)/.test(req.url) && Array.isArray(req.body.message?.attachments)) {
+            for (const att of req.body.message.attachments) {
                 if (att && typeof att.filename === "string") att.filename = fixFilename(att.filename);
             }
         }

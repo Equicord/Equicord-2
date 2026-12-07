@@ -1,19 +1,176 @@
-const { OptionType, definePlugin, definePluginSettings, storage, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, messages, native } = equicord;
 
-const FORMAT_KEY = "cozyFormat";
+const FORMATS_KEY = "formats";
+const LEGACY_FORMAT_KEY = "cozyFormat";
+
+interface TimeFormatMeta {
+    key: keyof TimestampFormats;
+    name: string;
+    description: string;
+    default: string;
+    offset: number;
+}
+
+interface TimestampFormats {
+    cozyFormat: string;
+    compactFormat: string;
+    tooltipFormat: string;
+    ariaLabelFormat: string;
+    sameDayFormat: string;
+    lastDayFormat: string;
+    lastWeekFormat: string;
+    sameElseFormat: string;
+}
+
+const TIME_FORMATS: readonly TimeFormatMeta[] = [
+    { key: "cozyFormat", name: "Cozy mode", description: "Time format to use in messages on cozy mode", default: "[calendar]", offset: 0 },
+    { key: "compactFormat", name: "Compact mode", description: "Time format on compact mode and hovering messages", default: "LT", offset: 0 },
+    { key: "tooltipFormat", name: "Tooltip", description: "Time format to use on tooltips", default: "LLLL • [relative]", offset: 0 },
+    { key: "ariaLabelFormat", name: "Aria label", description: "Time format to use on aria labels", default: "[calendar]", offset: 0 },
+    { key: "sameDayFormat", name: "Same day", description: "[calendar] format for today", default: "[Today at] HH:mm:ss", offset: 0 },
+    { key: "lastDayFormat", name: "Last day", description: "[calendar] format for yesterday", default: "[Yesterday at] HH:mm:ss", offset: -86_400_000 },
+    { key: "lastWeekFormat", name: "Last week", description: "[calendar] format for within the last week", default: "ddd DD.MM.YYYY HH:mm:ss", offset: -86_400_000 * 6 },
+    { key: "sameElseFormat", name: "Older date", description: "[calendar] format for older dates", default: "ddd DD.MM.YYYY HH:mm:ss", offset: -86_400_000 * 31 },
+];
+
+const DEFAULT_FORMATS: TimestampFormats = {
+    cozyFormat: "[calendar]",
+    compactFormat: "LT",
+    tooltipFormat: "LLLL • [relative]",
+    ariaLabelFormat: "[calendar]",
+    sameDayFormat: "[Today at] HH:mm:ss",
+    lastDayFormat: "[Yesterday at] HH:mm:ss",
+    lastWeekFormat: "ddd DD.MM.YYYY HH:mm:ss",
+    sameElseFormat: "ddd DD.MM.YYYY HH:mm:ss",
+};
+
+const DAYS_FULL = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const DAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS_FULL = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function getFormats(): TimestampFormats {
+    const saved = storage.get<Partial<TimestampFormats> | null>(FORMATS_KEY, null);
+    const legacy = storage.get<string | null>(LEGACY_FORMAT_KEY, null);
+    return {
+        ...DEFAULT_FORMATS,
+        ...(legacy && !saved?.cozyFormat ? { cozyFormat: legacy } : {}),
+        ...(saved && typeof saved === "object" ? saved : {}),
+    };
+}
+
+function saveFormats(next: TimestampFormats): void {
+    storage.set(FORMATS_KEY, next as unknown as Equicord.Json);
+    storage.set(LEGACY_FORMAT_KEY, next.cozyFormat);
+}
 
 function pad2(n: number): string {
     return String(n).padStart(2, "0");
 }
 
-function formatDate(d: Date, pattern: string): string {
-    return pattern
-        .replaceAll("YYYY", String(d.getFullYear()))
-        .replaceAll("MM", pad2(d.getMonth() + 1))
-        .replaceAll("DD", pad2(d.getDate()))
-        .replaceAll("HH", pad2(d.getHours()))
-        .replaceAll("mm", pad2(d.getMinutes()))
-        .replaceAll("ss", pad2(d.getSeconds()));
+function formatRelative(date: Date, now = new Date()): string {
+    const diffSec = Math.round((now.getTime() - date.getTime()) / 1000);
+    const future = diffSec < 0;
+    const abs = Math.abs(diffSec);
+    let unit: string;
+    if (abs < 60) {
+        unit = abs === 1 ? "a second" : `${abs} seconds`;
+    } else if (abs < 3600) {
+        const m = Math.round(abs / 60);
+        unit = m === 1 ? "a minute" : `${m} minutes`;
+    } else if (abs < 86400) {
+        const h = Math.round(abs / 3600);
+        unit = h === 1 ? "an hour" : `${h} hours`;
+    } else if (abs < 2_592_000) {
+        const d = Math.round(abs / 86400);
+        unit = d === 1 ? "a day" : `${d} days`;
+    } else if (abs < 31_536_000) {
+        const mo = Math.round(abs / 2_592_000);
+        unit = mo === 1 ? "a month" : `${mo} months`;
+    } else {
+        const y = Math.round(abs / 31_536_000);
+        unit = y === 1 ? "a year" : `${y} years`;
+    }
+    return future ? `in ${unit}` : `${unit} ago`;
+}
+
+function formatMomentRaw(d: Date, pattern: string): string {
+    const year = d.getFullYear();
+    const month = d.getMonth();
+    const day = d.getDate();
+    const dow = d.getDay();
+    const h24 = d.getHours();
+    const h12 = h24 % 12 || 12;
+    const min = d.getMinutes();
+    const sec = d.getSeconds();
+    const ampm = h24 < 12 ? "AM" : "PM";
+
+    const tokenRe = /\[([^\]]*)\]|YYYY|YY|MMMM|MMM|MM|M|dddd|ddd|dd|DD|D|HH|H|hh|h|mm|m|ss|s|A|a|LLLL|LLL|LL|LTS|LT|L|X|x/g;
+    return pattern.replace(tokenRe, (tok, escaped: string | undefined) => {
+        if (escaped !== undefined) return escaped;
+        switch (tok) {
+            case "YYYY": return String(year);
+            case "YY": return String(year).slice(-2);
+            case "MMMM": return MONTHS_FULL[month];
+            case "MMM": return MONTHS_SHORT[month];
+            case "MM": return pad2(month + 1);
+            case "M": return String(month + 1);
+            case "dddd": return DAYS_FULL[dow];
+            case "ddd": return DAYS_SHORT[dow];
+            case "dd": return DAYS_SHORT[dow].slice(0, 2);
+            case "DD": return pad2(day);
+            case "D": return String(day);
+            case "HH": return pad2(h24);
+            case "H": return String(h24);
+            case "hh": return pad2(h12);
+            case "h": return String(h12);
+            case "mm": return pad2(min);
+            case "m": return String(min);
+            case "ss": return pad2(sec);
+            case "s": return String(sec);
+            case "A": return ampm;
+            case "a": return ampm.toLowerCase();
+            case "LT": return `${h12}:${pad2(min)} ${ampm}`;
+            case "LTS": return `${h12}:${pad2(min)}:${pad2(sec)} ${ampm}`;
+            case "L": return `${pad2(month + 1)}/${pad2(day)}/${year}`;
+            case "LL": return `${MONTHS_FULL[month]} ${day}, ${year}`;
+            case "LLL": return `${MONTHS_FULL[month]} ${day}, ${year} ${h12}:${pad2(min)} ${ampm}`;
+            case "LLLL": return `${DAYS_FULL[dow]}, ${MONTHS_FULL[month]} ${day}, ${year} ${h12}:${pad2(min)} ${ampm}`;
+            case "X": return String(Math.floor(d.getTime() / 1000));
+            case "x": return String(d.getTime());
+            default: return tok;
+        }
+    });
+}
+
+function formatCalendar(date: Date, fmts: TimestampFormats, now = new Date()): string {
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+    const dayDiff = Math.round((startOfTarget - startOfToday) / 86_400_000);
+    let template: string;
+    if (dayDiff === 0) template = fmts.sameDayFormat || DEFAULT_FORMATS.sameDayFormat;
+    else if (dayDiff === -1) template = fmts.lastDayFormat || DEFAULT_FORMATS.lastDayFormat;
+    else if (dayDiff < -1 && dayDiff >= -6) template = fmts.lastWeekFormat || DEFAULT_FORMATS.lastWeekFormat;
+    else template = fmts.sameElseFormat || DEFAULT_FORMATS.sameElseFormat;
+    return formatMomentRaw(date, template);
+}
+
+function formatTimestamp(date: Date, formatTemplate: string, fmts = getFormats()): string {
+    return formatMomentRaw(date, formatTemplate)
+        .replace("calendar", () => formatCalendar(date, fmts))
+        .replace("relative", () => formatRelative(date));
+}
+
+function renderTimestamp(date: Date, mode: "cozy" | "compact" | "tooltip" | "ariaLabel"): string {
+    const fmts = getFormats();
+    const template = mode === "cozy"
+        ? fmts.cozyFormat
+        : mode === "compact"
+            ? fmts.compactFormat
+            : mode === "tooltip"
+                ? fmts.tooltipFormat
+                : fmts.ariaLabelFormat;
+    return formatTimestamp(date, template || DEFAULT_FORMATS[`${mode}Format`], fmts);
 }
 
 const settings = definePluginSettings({
@@ -21,25 +178,73 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Customize the timestamp formats",
         render(): Equicord.UiNode {
-            const current = storage.get<string>(FORMAT_KEY, "YYYY-MM-DD HH:mm:ss");
-            return {
-                type: "stack",
-                gap: 6,
-                children: [
-                    { type: "text", text: `Preview: ${formatDate(new Date(), current)}`, color: "muted" },
+            const fmts = getFormats();
+            const now = Date.now();
+            const children: Equicord.UiNode[] = [
+                {
+                    type: "card",
+                    gap: 4,
+                    padding: 10,
+                    bordered: true,
+                    children: [
+                        { type: "heading", title: "Live Preview", description: "Supports Moment.js tokens plus [calendar] and [relative]" },
+                        { type: "text", text: `Today (cozy): ${renderTimestamp(new Date(now), "cozy")}`, color: "text" },
+                        { type: "text", text: `Yesterday (cozy): ${renderTimestamp(new Date(now - 86_400_000), "cozy")}`, color: "muted" },
+                        { type: "text", text: `Last week (cozy): ${renderTimestamp(new Date(now - 86_400_000 * 6), "cozy")}`, color: "muted" },
+                        { type: "text", text: `Older (cozy): ${renderTimestamp(new Date(now - 86_400_000 * 31), "cozy")}`, color: "muted" },
+                        { type: "text", text: `Compact: ${renderTimestamp(new Date(now), "compact")} | Tooltip: ${renderTimestamp(new Date(now), "tooltip")}`, color: "muted" },
+                    ],
+                },
+            ];
+
+            for (const meta of TIME_FORMATS) {
+                if (meta.key === "sameDayFormat") {
+                    children.push(
+                        { type: "divider" },
+                        { type: "heading", title: "Calendar formats", description: "How to format the [calendar] value if used in the above timestamps." },
+                    );
+                }
+                children.push(
+                    { type: "text", text: `${meta.name} — ${meta.description}`, weight: 600 },
                     {
                         type: "input",
-                        id: "ct-format",
-                        value: current,
-                        placeholder: "YYYY-MM-DD HH:mm:ss",
-                        action: "set-format",
+                        id: `ct-${meta.key}`,
+                        value: fmts[meta.key],
+                        placeholder: meta.default,
+                        action: `set:${meta.key}`,
                     },
+                );
+            }
+
+            children.push({
+                type: "row",
+                gap: 8,
+                children: [
+                    { type: "button", id: "ct-reset", label: "Reset Defaults", icon: "icons/Retry.svg", variant: "secondary", action: "reset" },
                 ],
-            };
+            });
+
+            return { type: "stack", gap: 6, children };
         },
         onAction(action: string, value?: string) {
+            if (action === "reset") {
+                saveFormats({ ...DEFAULT_FORMATS });
+                native.showToast?.("CustomTimestamps: reset to defaults");
+                return;
+            }
             if (action === "set-format" && typeof value === "string") {
-                storage.set(FORMAT_KEY, value.trim() || "YYYY-MM-DD HH:mm:ss");
+                const fmts = getFormats();
+                fmts.cozyFormat = value.trim() || DEFAULT_FORMATS.cozyFormat;
+                saveFormats(fmts);
+                return;
+            }
+            if (action.startsWith("set:") && typeof value === "string") {
+                const key = action.slice(4) as keyof TimestampFormats;
+                if (key in DEFAULT_FORMATS) {
+                    const fmts = getFormats();
+                    fmts[key] = value.trim() || DEFAULT_FORMATS[key];
+                    saveFormats(fmts);
+                }
             }
         },
     },
@@ -61,12 +266,13 @@ definePlugin({
         {
             name: "fmtdate",
             description: "Format the current time (or a unix timestamp in seconds) using your CustomTimestamps pattern",
-            usage: "/fmtdate [unixSeconds]",
+            usage: "/fmtdate [unixSeconds] [cozy|compact|tooltip|ariaLabel]",
             execute(ctx) {
                 const raw = ctx.args[0];
+                const modeArg = (ctx.args[1] || "cozy") as "cozy" | "compact" | "tooltip" | "ariaLabel";
                 const d = raw && /^\d+$/.test(raw) ? new Date(Number(raw) * 1000) : new Date();
-                const pat = storage.get<string>(FORMAT_KEY, "YYYY-MM-DD HH:mm:ss");
-                messages.sendBotMessage(ctx.channelId, formatDate(d, pat));
+                const mode = modeArg === "compact" || modeArg === "tooltip" || modeArg === "ariaLabel" ? modeArg : "cozy";
+                messages.sendBotMessage(ctx.channelId, renderTimestamp(d, mode));
                 return { cancel: true };
             },
         },

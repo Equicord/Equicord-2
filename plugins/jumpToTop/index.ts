@@ -5,13 +5,17 @@ let removeBtn: (() => void) | undefined;
 async function jumpToTop(channelId?: string, guildId?: string) {
     if (!channelId) throw new Error("Open a channel before jumping to its first message.");
     if (!native.openExternal) throw new Error("Opening Discord links is unavailable on this build.");
-    const { body } = await RestAPI.get<{ id: string }[]>({
+    const ch = stores.channel(channelId);
+    if (ch && (Number(ch.type) === 15 || Number(ch.type) === 16)) {
+        throw new Error("Jump to Top is not available on forum index channels.");
+    }
+    const { body } = await RestAPI.get<{ id: string; }[]>({
         url: `/channels/${channelId}/messages`,
         query: { after: "0", limit: 1 },
     });
-    const first = body[0]?.id;
+    const first = Array.isArray(body) ? body[0]?.id : undefined;
     if (!first) throw new Error("This channel has no messages.");
-    const guild = guildId || stores.channel(channelId)?.guild_id || "@me";
+    const guild = guildId || ch?.guild_id || "@me";
     native.openExternal(`discord://-/channels/${guild}/${channelId}/${first}`);
 }
 

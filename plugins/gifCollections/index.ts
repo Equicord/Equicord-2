@@ -1,13 +1,364 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native, RestAPI } = equicord;
 
 const DATA_COLLECTION_NAME = "gif-collections-collections";
 
+const SortingOptions = {
+    NAME: 1,
+    CREATION_DATE: 2,
+    MODIFIED_DATE: 3,
+} as const;
+
+const VIDEO_EXTENSIONS = new Set(["mp4", "ogg", "webm", "avi", "wmv", "flv", "mov", "mkv", "m4v"]);
+
+interface GifEntry {
+    id: string;
+    src: string;
+    url: string;
+    width: number;
+    height: number;
+    addedAt?: number;
+    channelId?: string;
+    messageId?: string;
+    attachmentId?: string;
+}
+
 interface GifCollection {
+    type: "Category";
     name: string;
-    gifs: string[];
+    src: string;
+    format: 1 | 2;
+    gifs: GifEntry[];
+    createdAt?: number;
+    lastUpdated?: number;
 }
 
 let collections: GifCollection[] = [];
+const menuCleanups: (() => void)[] = [];
+let started = false;
+
+function makeId(prefix: string): string {
+    const rand = Math.random().toString(16).slice(2, 10);
+    return `${prefix}${Date.now().toString(16)}-${rand}`;
+}
+
+function getFormat(url: string): 1 | 2 {
+    try {
+        const pathname = new URL(url).pathname;
+        const dot = pathname.lastIndexOf(".");
+        const ext = dot !== -1 ? pathname.slice(dot + 1).toLowerCase() : "";
+        return VIDEO_EXTENSIONS.has(ext) ? 2 : 1;
+    } catch {
+        return 1;
+    }
+}
+
+function stripPrefix(name: string): string {
+    const prefix = settings.store.collectionPrefix || "gc:";
+    return name.startsWith(prefix) ? name.slice(prefix.length) : name;
+}
+
+function withPrefix(name: string): string {
+    const prefix = settings.store.collectionPrefix || "gc:";
+    return name.startsWith(prefix) ? name : `${prefix}${name}`;
+}
+
+function normalizeGif(raw: any): GifEntry | null {
+    if (typeof raw === "string" && raw.trim()) {
+        const u = raw.trim();
+        return { id: makeId(settings.store.itemPrefix || "gc-item:"), src: u, url: u, width: 256, height: 256, addedAt: Date.now() };
+    }
+    if (raw && typeof raw === "object" && (typeof raw.url === "string" || typeof raw.src === "string")) {
+        const url = String(raw.url || raw.src);
+        const src = String(raw.src || raw.url);
+        return {
+            id: typeof raw.id === "string" && raw.id ? raw.id : makeId(settings.store.itemPrefix || "gc-item:"),
+            src,
+            url,
+            width: typeof raw.width === "number" ? raw.width : 256,
+            height: typeof raw.height === "number" ? raw.height : 256,
+            addedAt: typeof raw.addedAt === "number" ? raw.addedAt : undefined,
+            channelId: typeof raw.channelId === "string" ? raw.channelId : undefined,
+            messageId: typeof raw.messageId === "string" ? raw.messageId : undefined,
+            attachmentId: typeof raw.attachmentId === "string" ? raw.attachmentId : undefined,
+        };
+    }
+    return null;
+}
+
+function normalizeCollections(raw: unknown): GifCollection[] {
+    if (!Array.isArray(raw)) return [];
+    const out: GifCollection[] = [];
+    for (const item of raw) {
+        if (!item || typeof item !== "object" || typeof (item as any).name !== "string") continue;
+        const c = item as any;
+        const gifs = Array.isArray(c.gifs) ? c.gifs.map(normalizeGif).filter((g: GifEntry | null): g is GifEntry => g !== null) : [];
+        const latestSrc = gifs.length ? gifs[gifs.length - 1].src : (c.src || settings.store.defaultEmptyCollectionImage);
+        out.push({
+            type: "Category",
+            name: c.name,
+            src: latestSrc,
+            format: getFormat(latestSrc),
+            gifs,
+            createdAt: typeof c.createdAt === "number" ? c.createdAt : Date.now(),
+            lastUpdated: typeof c.lastUpdated === "number" ? c.lastUpdated : Date.now(),
+        });
+    }
+    return out;
+}
+
+function sortedCollections(): GifCollection[] {
+    const sortType = Number(settings.store.collectionsSortType || SortingOptions.NAME);
+    const sortOrder = settings.store.collectionsSortOrder === "desc" ? -1 : 1;
+    return [...collections].sort((a, b) => {
+        switch (sortType) {
+            case SortingOptions.CREATION_DATE:
+                return ((a.createdAt ?? 0) - (b.createdAt ?? 0)) * sortOrder;
+            case SortingOptions.MODIFIED_DATE:
+                return ((a.lastUpdated ?? 0) - (b.lastUpdated ?? 0)) * sortOrder;
+            case SortingOptions.NAME:
+            default:
+                return stripPrefix(a.name).localeCompare(stripPrefix(b.name)) * sortOrder;
+        }
+    });
+}
+
+function findCollectionByName(name: string): GifCollection | undefined {
+    const lower = name.trim().toLowerCase();
+    const prefixedLower = withPrefix(name.trim()).toLowerCase();
+    return collections.find(c => {
+        const cn = c.name.toLowerCase();
+        return cn === lower || cn === prefixedLower || stripPrefix(c.name).toLowerCase() === lower;
+    });
+}
+
+function saveCollections(): void {
+    void dataStore.set(DATA_COLLECTION_NAME, collections);
+}
+
+function isCdnUrlExpired(url: string): boolean {
+    if (
+        !url?.startsWith("https://cdn.discordapp.com")
+        && !url?.startsWith("https://media.discordapp.net")
+        && !url?.startsWith("https://images-ext-1.discordapp.net")
+        && !url?.startsWith("https://images-ext-2.discordapp.net")
+    ) return false;
+    try {
+        const ex = new URL(url).searchParams.get("ex");
+        if (!ex) return false;
+        return parseInt(ex, 16) * 1000 < Date.now();
+    } catch {
+        return false;
+    }
+}
+
+async function refreshExpiredUrls(): Promise<number> {
+    const expired = new Set<string>();
+    for (const col of collections) {
+        for (const gif of col.gifs) {
+            if (isCdnUrlExpired(gif.src)) expired.add(gif.src);
+            if (isCdnUrlExpired(gif.url)) expired.add(gif.url);
+        }
+    }
+    const urls = [...expired];
+    if (!urls.length) return 0;
+
+    const refreshedMap: Record<string, string> = {};
+    for (let i = 0; i < urls.length; i += 50) {
+        const res = await RestAPI.post<{ refreshed_urls?: Array<{ original: string; refreshed: string }> }>({
+            url: "/attachments/refresh-urls",
+            body: { attachment_urls: urls.slice(i, i + 50) },
+        }).catch(() => undefined);
+        if (res?.ok && Array.isArray(res.body?.refreshed_urls)) {
+            for (const entry of res.body.refreshed_urls) {
+                refreshedMap[entry.original] = entry.refreshed;
+            }
+        }
+    }
+
+    let updated = 0;
+    for (const col of collections) {
+        let colDirty = false;
+        for (const gif of col.gifs) {
+            const newSrc = refreshedMap[gif.src] ?? gif.src;
+            const newUrl = refreshedMap[gif.url] ?? gif.url;
+            if (newSrc !== gif.src || newUrl !== gif.url) {
+                gif.src = newSrc;
+                gif.url = newUrl;
+                updated++;
+                colDirty = true;
+            }
+        }
+        if (colDirty) {
+            const latest = col.gifs[col.gifs.length - 1]?.src ?? settings.store.defaultEmptyCollectionImage;
+            col.src = latest;
+            col.format = getFormat(latest);
+            col.lastUpdated = Date.now();
+        }
+    }
+    if (updated > 0) saveCollections();
+    return updated;
+}
+
+function extractGifFromEvent(event: Equicord.UiClickEvent): GifEntry | null {
+    const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+    if (Array.isArray(msg?.embeds)) {
+        for (const e of msg.embeds) {
+            if (e?.image?.url || e?.image?.proxy_url) {
+                return {
+                    id: makeId(settings.store.itemPrefix || "gc-item:"),
+                    src: e.image.proxy_url || e.image.url,
+                    url: e.image.url || e.image.proxy_url,
+                    width: e.image.width || 256,
+                    height: e.image.height || 256,
+                    addedAt: Date.now(),
+                };
+            }
+            if (e?.video?.proxy_url || e?.video?.url) {
+                const provider = String(e?.provider?.name || "").toLowerCase();
+                const url = (provider === "tenor" || provider === "klipy") && e.url ? e.url : (e.video.url || e.video.proxy_url);
+                return {
+                    id: makeId(settings.store.itemPrefix || "gc-item:"),
+                    src: e.video.proxy_url || e.video.url,
+                    url,
+                    width: e.video.width || 256,
+                    height: e.video.height || 256,
+                    addedAt: Date.now(),
+                };
+            }
+            if (e?.thumbnail?.proxy_url || e?.thumbnail?.url) {
+                return {
+                    id: makeId(settings.store.itemPrefix || "gc-item:"),
+                    src: e.thumbnail.proxy_url || e.thumbnail.url,
+                    url: e.thumbnail.url || e.thumbnail.proxy_url,
+                    width: e.thumbnail.width || 256,
+                    height: e.thumbnail.height || 256,
+                    addedAt: Date.now(),
+                };
+            }
+        }
+    }
+    if (Array.isArray(msg?.attachments)) {
+        for (const a of msg.attachments) {
+            const ct = String(a?.content_type || "");
+            if (ct.startsWith("audio/")) continue;
+            const url = a?.url || a?.proxy_url;
+            if (typeof url === "string" && url) {
+                return {
+                    id: makeId(settings.store.itemPrefix || "gc-item:"),
+                    src: a.proxy_url || a.url,
+                    url: a.url || a.proxy_url,
+                    width: a.width || 50,
+                    height: a.height || 50,
+                    addedAt: Date.now(),
+                    channelId: event.channelId,
+                    messageId: event.messageId,
+                    attachmentId: a.id ? String(a.id) : undefined,
+                };
+            }
+        }
+    }
+    if (event.value && /^https?:\/\/\S+$/i.test(event.value)) {
+        return {
+            id: makeId(settings.store.itemPrefix || "gc-item:"),
+            src: event.value,
+            url: event.value,
+            width: 256,
+            height: 256,
+            addedAt: Date.now(),
+        };
+    }
+    return null;
+}
+
+function doImportCollections(): void {
+    void equicord.files.pickJson().then(raw => {
+        if (!raw) return;
+        try {
+            const parsed = JSON.parse(raw);
+            const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.collections) ? parsed.collections : null;
+            if (!list) {
+                native.showToast?.("Failed to import collections: Invalid collections format", "danger");
+                return;
+            }
+            collections = normalizeCollections(list);
+            saveCollections();
+            native.showToast?.("Collections imported successfully.", "success");
+        } catch (err) {
+            native.showToast?.(`Failed to import collections: ${String(err)}`, "danger");
+        }
+    });
+}
+
+function syncContextMenus(): void {
+    while (menuCleanups.length) menuCleanups.pop()?.();
+    if (!started) return;
+
+    const addGifHandler = (event: Equicord.UiClickEvent) => {
+        const gif = extractGifFromEvent(event);
+        if (!gif) {
+            native.showToast?.("GifCollections: no GIF or image found on this message", "info");
+            return;
+        }
+        const sorted = sortedCollections();
+        const target = sorted[0] ?? (() => {
+            const created: GifCollection = {
+                type: "Category",
+                name: withPrefix("Favorites"),
+                src: gif.src,
+                format: getFormat(gif.src),
+                gifs: [],
+                createdAt: Date.now(),
+                lastUpdated: Date.now(),
+            };
+            collections.push(created);
+            return created;
+        })();
+        if (settings.store.preventDuplicates && target.gifs.some(g => g.url === gif.url)) {
+            native.showToast?.("This GIF is already in the collection", "danger");
+            return;
+        }
+        target.gifs.push(gif);
+        target.src = gif.src;
+        target.format = getFormat(gif.src);
+        target.lastUpdated = Date.now();
+        saveCollections();
+        native.showToast?.(`Added GIF to "${stripPrefix(target.name)}"`, "success");
+    };
+
+    if (settings.store.showCopyImageLink) {
+        menuCleanups.push(
+            ui.contextMenus.add("message", {
+                icon: "icons/Link.svg",
+                id: "copy-image-link",
+                label: "Copy Image Link",
+                onClick(event) {
+                    const gif = extractGifFromEvent(event);
+                    if (!gif) {
+                        native.showToast?.("GifCollections: no image link on this message", "info");
+                        return;
+                    }
+                    native.copyToClipboard?.(gif.url);
+                    native.showToast?.("Image link copied to clipboard", "success");
+                },
+            }),
+        );
+    }
+
+    menuCleanups.push(
+        ui.contextMenus.add("message", {
+            icon: "icons/FolderPlus.svg",
+            id: "add-to-collection",
+            label: "Add To Collection",
+            onClick: addGifHandler,
+        }),
+        ui.contextMenus.add("gif-picker", {
+            icon: "icons/FolderPlus.svg",
+            id: "add-to-collection",
+            label: "Add To Collection",
+            onClick: addGifHandler,
+        }),
+    );
+}
 
 const settings = definePluginSettings({
     itemPrefix: {
@@ -37,6 +388,9 @@ const settings = definePluginSettings({
         description: "Show copy image link option in context menus.",
         type: OptionType.BOOLEAN,
         default: false,
+        onChange() {
+            syncContextMenus();
+        },
     },
     preventDuplicates: {
         description: "Prevent adding the same GIF to a collection multiple times.",
@@ -51,7 +405,7 @@ const settings = definePluginSettings({
     collectionsSortType: {
         description: "The type of sorting for collections.",
         type: OptionType.NUMBER,
-        default: 0,
+        default: SortingOptions.NAME,
         hidden: true,
     },
     collectionsSortOrder: {
@@ -65,31 +419,78 @@ const settings = definePluginSettings({
         description: "Decide how to sort collections.",
         render(): Equicord.UiNode {
             return {
-                type: "text",
-                text: `${collections.length} GIF collection(s) saved. Sort order: ${settings.store.collectionsSortOrder}.`,
-                color: "muted",
+                type: "card",
+                gap: 8,
+                bordered: true,
+                children: [
+                    { type: "heading", title: "Sort Collections", description: `Choose a sorting criteria for your ${collections.length} collection(s)` },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            {
+                                type: "select",
+                                id: "gifcol-sort-type",
+                                value: String(settings.store.collectionsSortType || SortingOptions.NAME),
+                                grow: true,
+                                options: [
+                                    { label: "Sort By: Name", value: String(SortingOptions.NAME) },
+                                    { label: "Sort By: Creation Date", value: String(SortingOptions.CREATION_DATE) },
+                                    { label: "Sort By: Modified Date", value: String(SortingOptions.MODIFIED_DATE) },
+                                ],
+                                action: "sort-type",
+                            },
+                            {
+                                type: "select",
+                                id: "gifcol-sort-order",
+                                value: settings.store.collectionsSortOrder || "asc",
+                                grow: true,
+                                options: [
+                                    { label: "Ascending", value: "asc" },
+                                    { label: "Descending", value: "desc" },
+                                ],
+                                action: "sort-order",
+                            },
+                        ],
+                    },
+                ],
             };
+        },
+        onAction(action: string, value?: string) {
+            if (action === "sort-type" && value) {
+                const parsed = Number(value);
+                if (parsed === SortingOptions.NAME || parsed === SortingOptions.CREATION_DATE || parsed === SortingOptions.MODIFIED_DATE) {
+                    settings.store.collectionsSortType = parsed;
+                }
+            } else if (action === "sort-order" && (value === "asc" || value === "desc")) {
+                settings.store.collectionsSortOrder = value;
+            }
         },
     },
     importGifs: {
         type: OptionType.COMPONENT,
         description: "Import collections.",
         render(): Equicord.UiNode {
-            return { type: "button", id: "import-gifs", label: "Import Collections", variant: "secondary", action: "import" };
+            return {
+                type: "button",
+                id: "import-gifs",
+                label: "Import Collections",
+                icon: "icons/Upload.svg",
+                variant: "secondary",
+                action: "import",
+            };
         },
         onAction(action: string) {
-            if (action === "import") {
-                void equicord.files.pickJson().then(raw => {
-                    if (!raw) return;
-                    try {
-                        const parsed = JSON.parse(raw);
-                        if (Array.isArray(parsed)) {
-                            collections = parsed;
-                            void dataStore.set(DATA_COLLECTION_NAME, collections);
-                            native.showToast?.(`Imported ${collections.length} GIF collection(s)`);
-                        }
-                    } catch { /* ignore invalid json */ }
+            if (action !== "import") return;
+            if (collections.length > 0) {
+                ui.modals.confirm({
+                    title: "Are you sure?",
+                    body: "Importing collections will overwrite your current collections.",
+                    confirmText: "Import",
+                    onConfirm: doImportCollections,
                 });
+            } else {
+                doImportCollections();
             }
         },
     },
@@ -97,11 +498,18 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Export collections.",
         render(): Equicord.UiNode {
-            return { type: "button", id: "export-gifs", label: "Export Collections", variant: "secondary", action: "export" };
+            return {
+                type: "button",
+                id: "export-gifs",
+                label: "Export Collections",
+                icon: "icons/Download.svg",
+                variant: "secondary",
+                action: "export",
+            };
         },
         onAction(action: string) {
             if (action === "export") {
-                void equicord.files.saveJson("gif-collections.json", JSON.stringify(collections, null, 2));
+                void equicord.files.saveJson("gif-collections.json", JSON.stringify({ collections }, null, 4));
             }
         },
     },
@@ -109,14 +517,32 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Reset collections.",
         render(): Equicord.UiNode {
-            return { type: "button", id: "reset-gifs", label: "Reset Collections", variant: "danger", action: "reset" };
+            return {
+                type: "button",
+                id: "reset-gifs",
+                label: "Reset Collections",
+                icon: "icons/Trash.svg",
+                variant: "danger",
+                action: "reset",
+            };
         },
         onAction(action: string) {
-            if (action === "reset") {
+            if (action !== "reset") return;
+            const doReset = () => {
                 collections = [];
-                void dataStore.set(DATA_COLLECTION_NAME, []);
-                native.showToast?.("GifCollections: reset all collections");
+                saveCollections();
+                native.showToast?.("GifCollections: reset all collections", "success");
+            };
+            if (settings.store.stopWarnings) {
+                doReset();
+                return;
             }
+            ui.modals.confirm({
+                title: "Are you sure?",
+                body: "Resetting collections will remove all your collections.",
+                confirmText: "Reset",
+                onConfirm: doReset,
+            });
         },
     },
 });
@@ -129,36 +555,90 @@ definePlugin({
     settings,
 
     async start() {
-        const saved = await dataStore.get<GifCollection[]>(DATA_COLLECTION_NAME);
-        if (Array.isArray(saved)) collections = saved;
+        started = true;
+        const saved = await dataStore.get<unknown>(DATA_COLLECTION_NAME);
+        collections = normalizeCollections(saved);
+        syncContextMenus();
+    },
+
+    stop() {
+        started = false;
+        while (menuCleanups.length) menuCleanups.pop()?.();
     },
 
     commands: [
         {
             name: "gifcol",
-            description: "Manage GIF collections (add, list, remove)",
-            usage: "/gifcol <add|list|remove> [name] [url]",
+            description: "Manage GIF collections (add, list, show, rename, remove, refresh)",
+            usage: "/gifcol <add|list|show|rename|remove|refresh> [name] [url|newName]",
             execute(ctx) {
                 const sub = (ctx.args[0] || "list").toLowerCase();
                 const name = (ctx.args[1] || "").trim();
-                const url = (ctx.args[2] || "").trim();
-                if (sub === "add" && name && url) {
-                    let col = collections.find(c => c.name.toLowerCase() === name.toLowerCase());
+                const arg2 = (ctx.args[2] || "").trim();
+                if (sub === "add" && name && arg2) {
+                    let col = findCollectionByName(name);
                     if (!col) {
-                        col = { name, gifs: [] };
+                        col = {
+                            type: "Category",
+                            name: withPrefix(name),
+                            src: arg2,
+                            format: getFormat(arg2),
+                            gifs: [],
+                            createdAt: Date.now(),
+                            lastUpdated: Date.now(),
+                        };
                         collections.push(col);
                     }
-                    if (!settings.store.preventDuplicates || !col.gifs.includes(url)) {
-                        col.gifs.push(url);
+                    if (settings.store.preventDuplicates && col.gifs.some(g => g.url === arg2)) {
+                        messages.sendBotMessage(ctx.channelId, `This GIF is already in "${stripPrefix(col.name)}".`);
+                        return { cancel: true };
                     }
-                    void dataStore.set(DATA_COLLECTION_NAME, collections);
-                    messages.sendBotMessage(ctx.channelId, `Added GIF to collection "${col.name}" (${col.gifs.length} total).`);
+                    col.gifs.push({
+                        id: makeId(settings.store.itemPrefix || "gc-item:"),
+                        src: arg2,
+                        url: arg2,
+                        width: 256,
+                        height: 256,
+                        addedAt: Date.now(),
+                    });
+                    col.src = arg2;
+                    col.format = getFormat(arg2);
+                    col.lastUpdated = Date.now();
+                    saveCollections();
+                    messages.sendBotMessage(ctx.channelId, `Added GIF to collection "${stripPrefix(col.name)}" (${col.gifs.length} total).`);
                 } else if (sub === "remove" && name) {
-                    collections = collections.filter(c => c.name.toLowerCase() !== name.toLowerCase());
-                    void dataStore.set(DATA_COLLECTION_NAME, collections);
-                    messages.sendBotMessage(ctx.channelId, `Removed GIF collection "${name}".`);
+                    const target = findCollectionByName(name);
+                    if (!target) {
+                        messages.sendBotMessage(ctx.channelId, `Collection "${name}" not found.`);
+                    } else {
+                        collections = collections.filter(c => c !== target);
+                        saveCollections();
+                        messages.sendBotMessage(ctx.channelId, `Removed GIF collection "${stripPrefix(target.name)}".`);
+                    }
+                } else if (sub === "rename" && name && arg2) {
+                    const target = findCollectionByName(name);
+                    if (!target) {
+                        messages.sendBotMessage(ctx.channelId, `Collection "${name}" not found.`);
+                    } else {
+                        target.name = withPrefix(arg2);
+                        target.lastUpdated = Date.now();
+                        saveCollections();
+                        messages.sendBotMessage(ctx.channelId, `Renamed collection to "${stripPrefix(target.name)}".`);
+                    }
+                } else if (sub === "show" && name) {
+                    const target = findCollectionByName(name);
+                    if (!target) {
+                        messages.sendBotMessage(ctx.channelId, `Collection "${name}" not found.`);
+                    } else {
+                        const urls = target.gifs.map((g, i) => `${i + 1}. ${g.url}`);
+                        messages.sendBotMessage(ctx.channelId, urls.length ? `${stripPrefix(target.name)}:\n${urls.join("\n")}` : `Collection "${stripPrefix(target.name)}" is empty.`);
+                    }
+                } else if (sub === "refresh") {
+                    void refreshExpiredUrls().then(count => {
+                        messages.sendBotMessage(ctx.channelId, count ? `Refreshed ${count} expired GIF URL(s).` : "No expired Discord CDN GIF URLs found.");
+                    });
                 } else {
-                    const lines = collections.map(c => `• ${c.name} (${c.gifs.length} GIFs)`);
+                    const lines = sortedCollections().map(c => `• ${stripPrefix(c.name)} (${c.gifs.length} GIFs)`);
                     messages.sendBotMessage(ctx.channelId, lines.length ? lines.join("\n") : "No GIF collections yet.");
                 }
                 return { cancel: true };

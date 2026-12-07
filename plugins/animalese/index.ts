@@ -1,6 +1,7 @@
 const { OptionType, definePlugin, definePluginSettings, native, stores } = equicord;
 
 const BASE_URL = "https://raw.githubusercontent.com/Equicord/Equibored/main/sounds/animalese";
+const URL_PATTERN = /https?:\/\/[^\s]+/;
 
 const settings = definePluginSettings({
     volume: {
@@ -43,6 +44,40 @@ const settings = definePluginSettings({
     },
 });
 
+const pendingTimers = new Set<number>();
+
+function clearPendingPlayback(): void {
+    for (const id of pendingTimers) clearTimeout(id);
+    pendingTimers.clear();
+}
+
+function parseAnimaleseSounds(text: string): string[] {
+    const soundIndices: string[] = [];
+    const lower = text.toLowerCase();
+
+    for (let i = 0; i < lower.length; i++) {
+        const char = lower[i];
+        if (char === "s" && lower[i + 1] === "h") {
+            soundIndices.push("sound27");
+            i++;
+        } else if (char === "t" && lower[i + 1] === "h") {
+            soundIndices.push("sound28");
+            i++;
+        } else if (char === "h" && (lower[i - 1] === "s" || lower[i - 1] === "t")) {
+            continue;
+        } else if (char === "," || char === "?") {
+            soundIndices.push("sound30");
+        } else if (char === lower[i - 1]) {
+            continue;
+        } else if (/[a-z]/.test(char)) {
+            const index = char.charCodeAt(0) - 96;
+            soundIndices.push(`sound${String(index).padStart(2, "0")}`);
+        }
+    }
+
+    return soundIndices;
+}
+
 definePlugin({
     name: "Animalese",
     description: "Plays animal crossing animalese for every message sent (they yap a lot)",
@@ -53,20 +88,46 @@ definePlugin({
     ],
     settings,
 
+    stop() {
+        clearPendingPlayback();
+    },
+
     gateway: {
         MESSAGE_CREATE(data: Record<string, any>) {
-            const content = typeof data?.content === "string" ? data.content.trim() : "";
+            const content = typeof data?.content === "string" ? data.content : "";
             if (!content || data?.author?.bot) return;
-            if (/https?:\/\/[^\s]+/.test(content)) return;
-            const maxLen = Number(settings.store.messageLengthLimit) || 50;
-            if (content.length > maxLen) return;
+            if (URL_PATTERN.test(content)) return;
+
+            const maxLength = Number(settings.store.messageLengthLimit) || 100;
+            if (content.length > maxLength) return;
+
+            const processOwn = settings.store.processOwnMessages ?? true;
             const me = stores.me()?.id;
-            if (!settings.store.processOwnMessages && me && String(data?.author?.id ?? "") === me) return;
-            const firstLetter = content.toLowerCase().match(/[a-z]/)?.[0];
-            if (!firstLetter) return;
-            const idx = String(firstLetter.charCodeAt(0) - 96).padStart(2, "0");
+            if (!processOwn && me && String(data?.author?.id ?? "") === String(me)) return;
+
+            const rawVolume = Number(settings.store.volume);
+            const volume = Number.isFinite(rawVolume) ? rawVolume : 0.5;
+            if (volume <= 0) return;
+
+            const sounds = parseAnimaleseSounds(content);
+            if (!sounds.length) return;
+
             const quality = settings.store.soundQuality || "high";
-            native.playAudio?.(`${BASE_URL}/${quality}/sound${idx}.wav`, Number(settings.store.volume) || 0.5);
+            const rawSpeed = Number(settings.store.speed);
+            const speed = Number.isFinite(rawSpeed) && rawSpeed > 0 ? rawSpeed : 1;
+            const stepMs = Math.max(30, Math.round(90 / speed));
+
+            clearPendingPlayback();
+            native.playAudio?.(`${BASE_URL}/${quality}/${sounds[0]}.wav`, volume);
+
+            for (let i = 1; i < sounds.length; i++) {
+                const sound = sounds[i];
+                const timer = setTimeout(() => {
+                    pendingTimers.delete(timer);
+                    native.playAudio?.(`${BASE_URL}/${quality}/${sound}.wav`, volume);
+                }, i * stepMs);
+                pendingTimers.add(timer);
+            }
         },
     },
 });

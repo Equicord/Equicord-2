@@ -19,11 +19,13 @@ definePlugin({
             onClick(event) {
                 const id = event.userId;
                 if (!id) {
-                    native.showToast?.("CopyUserMention: no user selected", 0);
+                    native.showToast?.("CopyUserMention: no user selected", "warning");
                     return;
                 }
                 const mention = `<@${id}>`;
-                if (native.copyToClipboard?.(mention)) native.showToast?.(`Copied mention ${mention}`, "success");
+                if (native.copyToClipboard?.(mention)) {
+                    native.showToast?.(`Copied mention ${mention}`, "success");
+                }
             },
         });
     },

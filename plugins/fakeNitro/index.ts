@@ -1,15 +1,38 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores } = equicord;
 
 const mediaSizes = [16, 32, 48, 56, 64, 96, 128, 160, 256, 512, 1024] as const;
 const DEFAULT_EMOJI_SIZE = 48;
 const DEFAULT_STICKER_SIZE = 160;
 
-const CUSTOM_EMOJI_RE = /<(a?):([a-zA-Z0-9_]+):(\d+)>/g;
+const CUSTOM_EMOJI_RE = /(?<!\\)<(a?):([a-zA-Z0-9_]+):(\d+)>/g;
+const FAKE_NITRO_EMOJI_RE = /\/emojis\/(\d+?)\.(png|webp|gif)/;
+const FAKE_NITRO_STICKER_RE = /\/stickers\/(\d+?)\./;
+const HYPERLINK_RE = /\[.+?\]\((https?:\/\/.+?)\)/;
+const HYPERLINK_ONLY_RE = new RegExp(`^${HYPERLINK_RE.source}$`);
+const TOKEN_OR_LINK_RE = /\[[^\]]+\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/\S+)/g;
 
-let hasNitro = false;
-const guildEmojis = new Map<string, Set<string>>(); // guildId -> emojiIds
+interface CachedStickerInfo {
+    name: string;
+    format_type: number;
+    guild_id?: string;
+    pack_id?: string;
+    available?: boolean;
+}
+
+interface CachedEmojiInfo {
+    id: string;
+    name: string;
+    animated: boolean;
+    available: boolean;
+    guildId: string;
+}
+
+let realPremiumType = 0;
+let capturedRealPremium = false;
+const guildEmojis = new Map<string, Map<string, CachedEmojiInfo>>();
+const emojiById = new Map<string, CachedEmojiInfo>();
 const channelToGuild = new Map<string, string>();
-const stickerNames = new Map<string, { name: string; format_type?: number }>();
+const stickerInfo = new Map<string, CachedStickerInfo>();
 
 const settings = definePluginSettings({
     enableEmojiBypass: {
@@ -21,6 +44,7 @@ const settings = definePluginSettings({
     emojiSize: {
         description: "Size of the emojis when sending",
         type: OptionType.SELECT,
+        default: DEFAULT_EMOJI_SIZE,
         options: mediaSizes.map(size => ({
             label: `${size}px`,
             value: size,
@@ -42,6 +66,7 @@ const settings = definePluginSettings({
     stickerSize: {
         description: "Size of the stickers when sending",
         type: OptionType.SELECT,
+        default: DEFAULT_STICKER_SIZE,
         options: mediaSizes.map(size => ({
             label: `${size}px`,
             value: size,
@@ -87,6 +112,18 @@ const settings = definePluginSettings({
     },
 });
 
+function canUseEmotes(): boolean {
+    return realPremiumType > 0;
+}
+
+function canUseStickers(): boolean {
+    return realPremiumType > 1;
+}
+
+function getWordBoundary(str: string, offset: number): string {
+    return !str[offset] || /\s/.test(str[offset]) ? "" : " ";
+}
+
 function formatHyperlink(name: string, url: string, useHyperlink: boolean): string {
     if (!useHyperlink) return url;
     const label = (settings.store.hyperLinkText || "{{NAME}}").replace(/\{\{NAME\}\}/g, name);
@@ -94,18 +131,146 @@ function formatHyperlink(name: string, url: string, useHyperlink: boolean): stri
 }
 
 function rewriteEmojis(channelId: string, content: string): string {
-    if (!settings.store.enableEmojiBypass || hasNitro) return content;
-    const guildId = channelToGuild.get(channelId);
+    if (!settings.store.enableEmojiBypass) return content;
+    const guildId = channelToGuild.get(channelId) ?? stores.channel(channelId)?.guild_id;
     const localEmojis = guildId ? guildEmojis.get(guildId) : undefined;
     const size = Number(settings.store.emojiSize) || DEFAULT_EMOJI_SIZE;
 
-    return content.replace(CUSTOM_EMOJI_RE, (full, animated: string, name: string, id: string) => {
+    return content.replace(CUSTOM_EMOJI_RE, (full, animated: string, name: string, id: string, offset: number, origStr: string) => {
         const isAnimated = animated === "a";
-        if (!isAnimated && localEmojis?.has(id)) return full;
+        const cached = emojiById.get(id);
+        const available = cached?.available !== false;
+
+        if (available && (canUseEmotes() || (!isAnimated && Boolean(localEmojis?.has(id))))) {
+            return full;
+        }
+
         const ext = isAnimated ? "gif" : "webp";
-        const url = `https://cdn.discordapp.com/emojis/${id}.${ext}?size=${size}&name=${encodeURIComponent(name)}${isAnimated ? "&animated=true" : ""}`;
-        return formatHyperlink(name, url, settings.store.useEmojiHyperLinks);
+        const url = new URL(`https://cdn.discordapp.com/emojis/${id}.${ext}`);
+        url.searchParams.set("size", String(size));
+        url.searchParams.set("name", name);
+        url.searchParams.set("lossless", "true");
+        if (isAnimated) url.searchParams.set("animated", "true");
+
+        const before = getWordBoundary(origStr, offset - 1);
+        const after = getWordBoundary(origStr, offset + full.length);
+        return `${before}${formatHyperlink(name, url.toString(), settings.store.useEmojiHyperLinks)}${after}`;
     });
+}
+
+function transformIncomingMessage(msg: Record<string, any>): boolean {
+    if (!msg || typeof msg.content !== "string" || !msg.content) return false;
+    if (!settings.store.transformEmojis && !settings.store.transformStickers) return false;
+
+    const content = msg.content;
+    const contentItems = content.trim().split(/\s+/);
+    const isSingleItem = contentItems.length === 1 || HYPERLINK_ONLY_RE.test(content.trim());
+    if (!settings.store.transformCompoundSentence && !isSingleItem) return false;
+
+    let changed = false;
+    const strippedEmbedUrls = new Set<string>();
+    const fakeStickers: { id: string; name: string; format_type: number; }[] = [];
+
+    const nextContent = content.replace(TOKEN_OR_LINK_RE, (full, mdUrl: string | undefined, rawUrl: string | undefined, offset: number) => {
+        const target = mdUrl ?? rawUrl ?? "";
+        if (!target) return full;
+        // Suppressed links wrapped in <...> stay untouched
+        if (offset > 0 && content[offset - 1] === "<") return full;
+
+        if (settings.store.transformStickers) {
+            const stickerMatch = target.match(FAKE_NITRO_STICKER_RE);
+            if (stickerMatch) {
+                const id = stickerMatch[1];
+                const info = stickerInfo.get(id);
+                const parsedName = info?.name ?? URL.parse(target)?.searchParams.get("name") ?? "FakeNitroSticker";
+                fakeStickers.push({
+                    id,
+                    name: parsedName,
+                    format_type: info?.format_type ?? (target.includes(".gif") ? 4 : 1),
+                });
+                strippedEmbedUrls.add(target);
+                changed = true;
+                return "";
+            }
+        }
+
+        if (settings.store.transformEmojis) {
+            const emojiMatch = target.match(FAKE_NITRO_EMOJI_RE);
+            if (emojiMatch) {
+                const [, id, ext] = emojiMatch;
+                const params = URL.parse(target)?.searchParams;
+                const cached = emojiById.get(id);
+                const name = cached?.name ?? params?.get("name") ?? "FakeNitroEmoji";
+                const isAnimated = ext === "gif" || params?.get("animated") === "true" || Boolean(cached?.animated);
+                strippedEmbedUrls.add(target);
+                changed = true;
+                return `<${isAnimated ? "a" : ""}:${name}:${id}>`;
+            }
+        }
+
+        return full;
+    });
+
+    if (!changed) return false;
+
+    msg.content = nextContent.trim();
+
+    if (fakeStickers.length > 0) {
+        const existing = Array.isArray(msg.sticker_items) ? msg.sticker_items : [];
+        const existingIds = new Set(existing.map((s: any) => String(s?.id)));
+        for (const s of fakeStickers) {
+            if (!existingIds.has(s.id)) existing.push(s);
+        }
+        msg.sticker_items = existing;
+    }
+
+    if (strippedEmbedUrls.size > 0 && Array.isArray(msg.embeds) && msg.embeds.length > 0) {
+        msg.embeds = msg.embeds.filter((embed: any) => {
+            if (embed?.type !== "image") return true;
+            const url = embed.url ?? embed.image?.url;
+            if (!url) return true;
+            if (strippedEmbedUrls.has(url)) return false;
+            if (settings.store.transformEmojis && FAKE_NITRO_EMOJI_RE.test(url)) return false;
+            if (settings.store.transformStickers && FAKE_NITRO_STICKER_RE.test(url)) return false;
+            return true;
+        });
+    }
+
+    return true;
+}
+
+function recordGuildEmojis(guildId: string, emojis: any[]): void {
+    const prev = guildEmojis.get(guildId);
+    if (prev) {
+        for (const id of prev.keys()) emojiById.delete(id);
+    }
+    const map = new Map<string, CachedEmojiInfo>();
+    for (const e of emojis) {
+        if (typeof e?.id !== "string") continue;
+        const info: CachedEmojiInfo = {
+            id: e.id,
+            name: String(e.name ?? "emoji"),
+            animated: Boolean(e.animated),
+            available: e.available !== false,
+            guildId,
+        };
+        map.set(e.id, info);
+        emojiById.set(e.id, info);
+    }
+    guildEmojis.set(guildId, map);
+}
+
+function recordGuildStickers(guildId: string, stickers: any[]): void {
+    for (const s of stickers) {
+        if (typeof s?.id !== "string") continue;
+        stickerInfo.set(s.id, {
+            name: String(s.name ?? "sticker"),
+            format_type: Number(s.format_type) || 1,
+            guild_id: typeof s.guild_id === "string" ? s.guild_id : guildId,
+            pack_id: typeof s.pack_id === "string" ? s.pack_id : undefined,
+            available: s.available !== false,
+        });
+    }
 }
 
 function recordGuild(g: Record<string, any>): void {
@@ -115,20 +280,25 @@ function recordGuild(g: Record<string, any>): void {
             if (typeof ch?.id === "string") channelToGuild.set(ch.id, g.id);
         }
     }
-    if (Array.isArray(g.emojis)) {
-        const set = new Set<string>();
-        for (const e of g.emojis) {
-            if (typeof e?.id === "string") set.add(e.id);
-        }
-        guildEmojis.set(g.id, set);
-    }
-    if (Array.isArray(g.stickers)) {
-        for (const s of g.stickers) {
-            if (typeof s?.id === "string") {
-                stickerNames.set(s.id, { name: String(s.name ?? "sticker"), format_type: Number(s.format_type) || 1 });
+    if (Array.isArray(g.emojis)) recordGuildEmojis(g.id, g.emojis);
+    if (Array.isArray(g.stickers)) recordGuildStickers(g.id, g.stickers);
+}
+
+function markSoundboardAvailable(data: any): boolean {
+    if (!data || typeof data !== "object") return false;
+    let changed = false;
+    if (Array.isArray(data.soundboard_sounds)) {
+        for (const s of data.soundboard_sounds) {
+            if (s && s.available === false) {
+                s.available = true;
+                changed = true;
             }
         }
+    } else if (data.available === false) {
+        data.available = true;
+        changed = true;
     }
+    return changed;
 }
 
 definePlugin({
@@ -147,16 +317,30 @@ definePlugin({
     tags: ["Emotes", "Appearance", "Customisation", "Chat"],
     settings,
 
+    start() {
+        const me = stores.me();
+        if (!capturedRealPremium && me && typeof me.premium_type === "number") {
+            realPremiumType = me.premium_type;
+        }
+        for (const g of stores.guilds()) recordGuild(g);
+        for (const ch of stores.channels()) {
+            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
+                channelToGuild.set(ch.id, ch.guild_id);
+            }
+        }
+    },
+
     stop() {
-        hasNitro = false;
+        realPremiumType = 0;
+        capturedRealPremium = false;
         guildEmojis.clear();
+        emojiById.clear();
         channelToGuild.clear();
-        stickerNames.clear();
+        stickerInfo.clear();
     },
 
     gateway: {
-        READY(data: { user?: { premium_type?: number }; guilds?: Record<string, any>[] }) {
-            hasNitro = Boolean(data?.user?.premium_type && data.user.premium_type > 0);
+        READY(data: { guilds?: Record<string, any>[]; }) {
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) recordGuild(g);
             }
@@ -164,16 +348,61 @@ definePlugin({
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
         },
+        GUILD_DELETE(g: { id?: string; }) {
+            if (typeof g?.id !== "string") return;
+            const prev = guildEmojis.get(g.id);
+            if (prev) {
+                for (const id of prev.keys()) emojiById.delete(id);
+                guildEmojis.delete(g.id);
+            }
+        },
+        GUILD_EMOJIS_UPDATE(data: { guild_id?: string; emojis?: any[]; }) {
+            if (typeof data?.guild_id === "string" && Array.isArray(data.emojis)) {
+                recordGuildEmojis(data.guild_id, data.emojis);
+            }
+        },
+        GUILD_STICKERS_UPDATE(data: { guild_id?: string; stickers?: any[]; }) {
+            if (typeof data?.guild_id === "string" && Array.isArray(data.stickers)) {
+                recordGuildStickers(data.guild_id, data.stickers);
+            }
+        },
+        CHANNEL_CREATE(ch: { id?: string; guild_id?: string; }) {
+            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
+                channelToGuild.set(ch.id, ch.guild_id);
+            }
+        },
+        CHANNEL_DELETE(ch: { id?: string; }) {
+            if (typeof ch?.id === "string") channelToGuild.delete(ch.id);
+        },
     },
 
     gatewayBefore: {
         READY(data: Record<string, any>) {
-            // Capture real Nitro status before any bypass overwrites it, and optionally unlock stream quality.
-            hasNitro = Boolean(data?.user?.premium_type && data.user.premium_type > 0);
+            // Capture real Nitro tier BEFORE spoofing premium_type for stream quality bypass.
+            realPremiumType = Number(data?.user?.premium_type ?? 0);
+            capturedRealPremium = true;
             if (settings.store.enableStreamQualityBypass && data?.user && !data.user.premium_type) {
                 data.user.premium_type = 2;
                 return data;
             }
+        },
+        MESSAGE_CREATE(data: Record<string, any>) {
+            if (transformIncomingMessage(data)) return data;
+        },
+        MESSAGE_UPDATE(data: Record<string, any>) {
+            if (transformIncomingMessage(data)) return data;
+        },
+        SOUNDBOARD_SOUNDS_RECEIVED(data: Record<string, any>) {
+            if (markSoundboardAvailable(data)) return data;
+        },
+        GUILD_SOUNDBOARD_SOUND_CREATE(data: Record<string, any>) {
+            if (markSoundboardAvailable(data)) return data;
+        },
+        GUILD_SOUNDBOARD_SOUND_UPDATE(data: Record<string, any>) {
+            if (markSoundboardAvailable(data)) return data;
+        },
+        GUILD_SOUNDBOARD_SOUNDS_UPDATE(data: Record<string, any>) {
+            if (markSoundboardAvailable(data)) return data;
         },
     },
 
@@ -190,19 +419,52 @@ definePlugin({
     },
 
     onBeforeRestRequest(req) {
-        if (!settings.store.enableStickerBypass || hasNitro) return;
-        if (req.method !== "POST" || !/^\/channels\/\d+\/messages$/.test(req.url)) return;
+        if (!settings.store.enableStickerBypass) return;
+        if (req.method !== "POST") return;
+        const chMatch = req.url.match(/^\/channels\/(\d+)\/messages(?:\?|$)/);
+        if (!chMatch) return;
+
         const ids: unknown = req.body?.sticker_ids;
         if (!Array.isArray(ids) || ids.length === 0) return;
+
+        const channelId = chMatch[1];
+        const currentGuildId = channelToGuild.get(channelId) ?? stores.channel(channelId)?.guild_id;
         const size = Number(settings.store.stickerSize) || DEFAULT_STICKER_SIZE;
-        const links = ids.map(rawId => {
+
+        const keptIds: string[] = [];
+        const links: string[] = [];
+
+        for (const rawId of ids) {
             const id = String(rawId);
-            const info = stickerNames.get(id);
-            const url = `https://media.discordapp.net/stickers/${id}.webp?size=${size}`;
-            return formatHyperlink(info?.name ?? "sticker", url, settings.store.useStickerHyperLinks);
-        });
-        delete req.body.sticker_ids;
-        const existing = typeof req.body.content === "string" ? req.body.content.trim() : "";
-        req.body.content = existing ? `${existing}\n${links.join(" ")}` : links.join(" ");
+            const info = stickerInfo.get(id);
+            // Free Discord standard pack stickers and same-guild available stickers don't need bypass
+            if (info?.pack_id) {
+                keptIds.push(id);
+                continue;
+            }
+            if (info?.available !== false && (canUseStickers() || (currentGuildId && info?.guild_id === currentGuildId))) {
+                keptIds.push(id);
+                continue;
+            }
+
+            const ext = info?.format_type === 4 ? "gif" : "png";
+            const url = new URL(`https://media.discordapp.net/stickers/${id}.${ext}`);
+            url.searchParams.set("size", String(size));
+            url.searchParams.set("name", info?.name ?? "sticker");
+            url.searchParams.set("lossless", "true");
+            links.push(formatHyperlink(info?.name ?? "sticker", url.toString(), settings.store.useStickerHyperLinks));
+        }
+
+        if (links.length === 0) return;
+
+        if (keptIds.length > 0) {
+            req.body.sticker_ids = keptIds;
+        } else {
+            delete req.body.sticker_ids;
+        }
+
+        const existing = typeof req.body.content === "string" ? req.body.content : "";
+        const boundary = getWordBoundary(existing, existing.length - 1);
+        req.body.content = `${existing}${boundary}${links.join(" ")}`.trim();
     },
 });

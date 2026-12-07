@@ -3,10 +3,10 @@ const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
 const cleanups: (() => void)[] = [];
 
 function buildLink(guildId: string | null | undefined, channelId: string, messageId: string): string {
-    return `https://discord.com/channels/${guildId || "@me"}/${channelId}/${messageId}`;
+    return `https://discord.com/channels/${guildId && guildId !== "@me" ? guildId : "@me"}/${channelId}/${messageId}`;
 }
 
-function findLastActive(
+async function findLastActive(
     userId: string,
     channelId: string | undefined,
     guildId: string | null | undefined,
@@ -14,41 +14,54 @@ function findLastActive(
 ) {
     if (!userId) {
         if (replyToChannel) messages.sendBotMessage(replyToChannel, "Usage: /lastactive [userId]");
-        else native.showToast?.("LastActive: no target user.", "warning");
+        else native.showToast?.("Channel information not available.", "critical");
         return;
     }
 
-    const resolvedGuildId: string | null = guildId ?? (channelId ? (stores.channel(channelId)?.guild_id ?? null) : null);
+    const rawGuildId = guildId ?? (channelId ? (stores.channel(channelId)?.guild_id ?? null) : null);
+    const isDM = !rawGuildId || rawGuildId === "@me";
+    const resolvedGuildId = isDM ? "@me" : rawGuildId;
 
-    const searchUrl = resolvedGuildId
-        ? `/guilds/${resolvedGuildId}/messages/search`
-        : channelId
-            ? `/channels/${channelId}/messages/search`
-            : null;
+    const searchUrl = isDM
+        ? (channelId ? `/channels/${channelId}/messages/search` : null)
+        : `/guilds/${resolvedGuildId}/messages/search`;
+
     if (!searchUrl) {
-        native.showToast?.("LastActive: open a channel or server first.", "warning");
+        if (replyToChannel) messages.sendBotMessage(replyToChannel, "Channel information not available.");
+        else native.showToast?.("Channel information not available.", "critical");
         return;
     }
 
-    void RestAPI.get({
-        url: searchUrl,
-        query: { author_id: userId, channel_id: channelId, sort_by: "timestamp", sort_order: "desc", offset: 0 },
-    })
-        .then(res => {
-            const msg = res.body?.messages?.flat().find((item: any) => item?.author?.id === userId);
-            if (!msg?.id) {
-                if (replyToChannel) messages.sendBotMessage(replyToChannel, `No recent messages found for user ${userId}.`);
-                else native.showToast?.(`No recent messages found for user ${userId}.`, "info");
-                return;
-            }
-            const url = buildLink(resolvedGuildId, String(msg.channel_id || channelId || ""), String(msg.id));
-            if (replyToChannel) messages.sendBotMessage(replyToChannel, `Last active message by ${userId}: ${url}`);
-            else native.openExternal?.(url.replace("https://discord.com", "discord://-"));
-        })
-        .catch(() => {
-            if (replyToChannel) messages.sendBotMessage(replyToChannel, `Could not search last active message for ${userId}.`);
-            else native.showToast?.(`Could not search last active message for ${userId}.`, "danger");
+    try {
+        const res = await RestAPI.get({
+            url: searchUrl,
+            query: {
+                author_id: userId,
+                channel_id: channelId,
+                sort_by: "timestamp",
+                sort_order: "desc",
+                offset: 0,
+            },
         });
+
+        const msg = res.body?.messages?.flat().find((item: any) => item?.author?.id === userId);
+        if (!msg?.id) {
+            if (replyToChannel) messages.sendBotMessage(replyToChannel, `Couldn't find any recent messages from user ${userId}.`);
+            else native.showToast?.("Couldn't find any recent messages from this user.", "critical");
+            return;
+        }
+
+        const targetChannelId = String(msg.channel_id || channelId || "");
+        const url = buildLink(resolvedGuildId, targetChannelId, String(msg.id));
+        if (replyToChannel) {
+            messages.sendBotMessage(replyToChannel, `Last active message by ${userId}: ${url}`);
+        } else {
+            native.openExternal?.(url.replace("https://discord.com", "discord://-"));
+        }
+    } catch {
+        if (replyToChannel) messages.sendBotMessage(replyToChannel, `Failed to find messages for ${userId}.`);
+        else native.showToast?.("Failed to find messages. Check console for details.", "critical");
+    }
 }
 
 definePlugin({
@@ -58,23 +71,32 @@ definePlugin({
     authors: [{ name: "Crxa", id: "711604934201704469" }],
 
     start() {
+        const onChannelClick = (event: Equicord.UiClickEvent) => {
+            const userId = stores.me()?.id || "";
+            void findLastActive(userId, event.channelId, event.guildId);
+        };
+
         cleanups.push(
+            ui.contextMenus.add("channel-context", {
+                icon: "icons/Clock.svg",
+                id: "vc-last-active-channel",
+                label: "Your Last Message",
+                onClick: onChannelClick,
+            }),
+            ui.contextMenus.add("thread-context", {
+                icon: "icons/Clock.svg",
+                id: "vc-last-active-thread",
+                label: "Your Last Message",
+                onClick: onChannelClick,
+            }),
             ui.contextMenus.add("user-context", {
                 icon: "icons/UserClock.svg",
                 id: "vc-last-active-user",
-                label: "Jump to Last Active Message",
+                label: "User's Last Message",
                 onClick(event) {
                     const userId = event.userId || "";
-                    findLastActive(userId, event.channelId, event.guildId);
-                },
-            }),
-            ui.contextMenus.add("channel-context", {
-                icon: "icons/UserClock.svg",
-                id: "vc-last-active-channel",
-                label: "Jump to My Last Message",
-                onClick(event) {
-                    const userId = stores.me()?.id || "";
-                    findLastActive(userId, event.channelId, event.guildId);
+                    if (!userId) return;
+                    void findLastActive(userId, event.channelId, event.guildId);
                 },
             }),
         );
@@ -91,7 +113,7 @@ definePlugin({
             usage: "/lastactive [userId]",
             execute(ctx) {
                 const userId = ctx.args[0]?.replace(/\D/g, "") || stores.me()?.id || "";
-                findLastActive(userId, ctx.channelId, undefined, ctx.channelId);
+                void findLastActive(userId, ctx.channelId, undefined, ctx.channelId);
                 return { cancel: true };
             },
         },

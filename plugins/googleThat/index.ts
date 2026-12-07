@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, messages } = equicord;
 
 const searchEngines: Record<string, string> = {
     Google: "https://www.google.com/search?q=",
@@ -44,7 +44,6 @@ const settings = definePluginSettings({
         description: "The URL of the Engine you wish to use",
         type: OptionType.STRING,
         default: "",
-        placeholder: "",
     },
 });
 
@@ -73,9 +72,19 @@ definePlugin({
     tags: ["Commands", "Utility"],
     settings,
 
-    onBeforeMessageSend(_channelId, message) {
-        const match = message.content?.match(/^\/googlethat\s+(.+)$/is);
-        if (!match) return;
-        message.content = formatSearchLink(match[1].trim());
-    },
+    commands: [
+        {
+            name: "googlethat",
+            description: "send a search engine link",
+            usage: "/googlethat <input>",
+            execute(ctx) {
+                const input = ctx.rawArgs.trim();
+                if (!input) {
+                    messages.sendBotMessage(ctx.channelId, "Usage: /googlethat <search query>");
+                    return { cancel: true };
+                }
+                return { content: formatSearchLink(input) };
+            },
+        },
+    ],
 });

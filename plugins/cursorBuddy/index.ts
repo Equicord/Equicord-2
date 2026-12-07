@@ -1,5 +1,12 @@
 const { OptionType, definePlugin, definePluginSettings } = equicord;
 
+function normalizeHex(raw: string, fallback: string): string {
+    const trimmed = raw.trim();
+    if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toUpperCase();
+    if (/^[0-9a-f]{6}$/i.test(trimmed)) return `#${trimmed.toUpperCase()}`;
+    return fallback;
+}
+
 const settings = definePluginSettings({
     buddy: {
         description: "Pick a cursor buddy",
@@ -13,17 +20,30 @@ const settings = definePluginSettings({
         description: "Speed of your buddy",
         type: OptionType.NUMBER,
         default: 10,
+        onChange(value: number) {
+            if (!Number.isFinite(value) || value < 0) settings.store.speed = 10;
+        },
     },
     fps: {
         description: "Framerate of your buddy",
         type: OptionType.NUMBER,
         default: 24,
+        onChange(value: number) {
+            if (!Number.isFinite(value) || value <= 0) settings.store.fps = 24;
+        },
     },
     onekoSection: {
         type: OptionType.COMPONENT,
         description: "Oneko settings section",
         render(): Equicord.UiNode {
-            return { type: "heading", title: "Oneko" };
+            return {
+                type: "stack",
+                gap: 6,
+                children: [
+                    { type: "heading", title: "Oneko" },
+                    { type: "divider" },
+                ],
+            };
         },
     },
     onekoColorSettings: {
@@ -32,27 +52,46 @@ const settings = definePluginSettings({
         render(): Equicord.UiNode {
             return {
                 type: "stack",
+                gap: 8,
                 children: [
                     {
-                        type: "input",
-                        id: "oneko-fur",
-                        value: settings.store.furColor,
-                        placeholder: "#FFFFFF",
-                        action: "set-fur",
+                        type: "row",
+                        gap: 12,
+                        children: [
+                            { type: "text", text: "Fur Color", size: 13, weight: 600, color: "muted", width: 120 },
+                            {
+                                type: "input",
+                                id: "oneko-fur",
+                                value: settings.store.furColor,
+                                placeholder: "#FFFFFF",
+                                action: "set-fur",
+                            },
+                        ],
                     },
                     {
-                        type: "input",
-                        id: "oneko-outline",
-                        value: settings.store.outlineColor,
-                        placeholder: "#000000",
-                        action: "set-outline",
+                        type: "row",
+                        gap: 12,
+                        children: [
+                            { type: "text", text: "Outline Color", size: 13, weight: 600, color: "muted", width: 120 },
+                            {
+                                type: "input",
+                                id: "oneko-outline",
+                                value: settings.store.outlineColor,
+                                placeholder: "#000000",
+                                action: "set-outline",
+                            },
+                        ],
                     },
                 ],
             };
         },
         onAction(action: string, value?: string) {
-            if (action === "set-fur" && typeof value === "string") settings.store.furColor = value.trim() || "#FFFFFF";
-            if (action === "set-outline" && typeof value === "string") settings.store.outlineColor = value.trim() || "#000000";
+            if (action === "set-fur" && typeof value === "string") {
+                settings.store.furColor = normalizeHex(value, "#FFFFFF");
+            }
+            if (action === "set-outline" && typeof value === "string") {
+                settings.store.outlineColor = normalizeHex(value, "#000000");
+            }
         },
     },
     furColor: {
@@ -71,13 +110,23 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Fatass Horse settings section",
         render(): Equicord.UiNode {
-            return { type: "heading", title: "Fatass Horse" };
+            return {
+                type: "stack",
+                gap: 6,
+                children: [
+                    { type: "heading", title: "Fatass Horse" },
+                    { type: "divider" },
+                ],
+            };
         },
     },
     size: {
         description: "Size of the fatass horse",
         type: OptionType.NUMBER,
         default: 120,
+        onChange(value: number) {
+            if (!Number.isFinite(value) || value <= 0) settings.store.size = 120;
+        },
     },
     fade: {
         description: "If the horse should fade when the cursor is near",

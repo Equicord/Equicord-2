@@ -1,73 +1,128 @@
 const { definePlugin } = equicord;
 
-const UNIT_SEC: Record<string, number> = {
-    s: 1, sec: 1, secs: 1, second: 1, seconds: 1,
-    m: 60, min: 60, mins: 60, minute: 60, minutes: 60,
-    h: 3600, hr: 3600, hrs: 3600, hour: 3600, hours: 3600,
-    d: 86400, day: 86400, days: 86400,
-    w: 604800, wk: 604800, wks: 604800, week: 604800, weeks: 604800,
-};
+const UNIT = String.raw`seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w`;
+const UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+const DURATION_RE = new RegExp(String.raw`^([+-])?\s*((?:\d+(?:\.\d+)?\s*(?:${UNIT})\s*)+)$`, "i");
+const PART_RE = new RegExp(String.raw`(\d+(?:\.\d+)?)\s*(${UNIT})`, "gi");
 
 const TZ_OFFSETS: Record<string, number> = {
     UTC: 0, GMT: 0,
-    EST: -5, EDT: -4, CST: -6, CDT: -5, MST: -7, MDT: -6, PST: -8, PDT: -7,
-    CET: 1, CEST: 2, EET: 2, EEST: 3, BST: 1, IST: 5.5, JST: 9, KST: 9, AEST: 10, AEDT: 11,
+    EST: -300, EDT: -240, CST: -360, CDT: -300, MST: -420, MDT: -360, PST: -480, PDT: -420,
+    CET: 60, CEST: 120, EET: 120, EEST: 180, BST: 60, IST: 330, JST: 540, KST: 540, AEST: 600, AEDT: 660,
 };
 
-function parseTimeExpr(expr: string, nowMs = Date.now()): { unix: number; style: string } | null {
-    const trimmed = expr.trim();
-    if (!trimmed) return null;
+const ZONE = String.raw`(?:(?<base>utc|gmt)\s*(?:(?<sign>[+-])(?<oh>1[0-4]|0?\d)(?::?(?<om>[0-5]\d))?(?!\d))?|(?<iana>[a-z_]+(?:\/[a-z0-9_+-]+)+)|(?<abbr>[a-z]{2,5}))`;
+const TIME = String.raw`(?<hour>\d{1,2})(?::(?<minute>\d{2})|(?<compactMin>\d{2}))?\s*(?:(?<meridiem>am|pm)\b)?`;
+const ZONED_RES = [
+    new RegExp(`^${ZONE}\\s+${TIME}$`, "i"),
+    new RegExp(`^${TIME}\\s+${ZONE}$`, "i"),
+    new RegExp(`^${ZONE}\\s*${TIME}$`, "i"),
+    new RegExp(`^${TIME}\\s*${ZONE}$`, "i"),
+];
 
-    // Relative duration: "24m", "2 hours", "1h 30m", "+15m", "-10m"
-    const sign = trimmed.startsWith("-") ? -1 : 1;
-    const body = trimmed.replace(/^[+-]\s*/, "");
-    const durParts = [...body.matchAll(/(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w)\b/gi)];
-    if (durParts.length > 0 && durParts.map(m => m[0]).join("").replace(/\s+/g, "").length >= body.replace(/\s+/g, "").length - 2) {
-        let total = 0;
-        for (const m of durParts) {
-            const val = Number(m[1]);
-            const mult = UNIT_SEC[m[2].toLowerCase()];
-            if (!Number.isFinite(val) || !mult) return null;
-            total += val * mult;
-        }
-        return { unix: Math.floor(nowMs / 1000) + Math.round(sign * total), style: "R" };
+const DAY_MS = 86_400_000;
+const MAX_MS = 8.64e15;
+
+function offsetMinutes(zone: Record<string, string | undefined>, ms: number): number | null {
+    if (zone.iana) {
+        const parts = new Intl.DateTimeFormat("en-US", {
+            timeZone: zone.iana,
+            timeZoneName: "longOffset",
+        }).formatToParts(ms);
+        const name = parts.find(p => p.type === "timeZoneName")?.value ?? "";
+        const match = /([+-])(\d{2}):(\d{2})/.exec(name);
+        return match ? (match[1] === "-" ? -1 : 1) * (Number(match[2]) * 60 + Number(match[3])) : 0;
     }
-
-    // Zoned wall-clock time: "UTC 02:45", "0300 GMT+2", "15:00 EST", "GMT-5 14:30"
-    const tzFirst = trimmed.match(/^(?:(UTC|GMT)([+-]\d{1,2}(?::?\d{2})?)?|([A-Z]{2,5}))\s+(\d{1,2}):?(\d{2})$/i);
-    const timeFirst = trimmed.match(/^(\d{1,2}):?(\d{2})\s+(?:(UTC|GMT)([+-]\d{1,2}(?::?\d{2})?)?|([A-Z]{2,5}))$/i);
-    const m = tzFirst ?? timeFirst;
-    if (m) {
-        const hh = Number(tzFirst ? m[4] : m[1]);
-        const mm = Number(tzFirst ? m[5] : m[2]);
-        const baseTz = (tzFirst ? m[1] || m[3] : m[3] || m[5])?.toUpperCase() ?? "UTC";
-        const offsetRaw = (tzFirst ? m[2] : m[4]) ?? "";
-        if (hh > 23 || mm > 59) return null;
-        let offsetHours: number | undefined = TZ_OFFSETS[baseTz];
-        if (offsetRaw) {
-            const om = offsetRaw.match(/^([+-])(\d{1,2})(?::?(\d{2}))?$/);
-            if (!om) return null;
-            const sgn = om[1] === "-" ? -1 : 1;
-            offsetHours = sgn * (Number(om[2]) + Number(om[3] || 0) / 60);
-        }
-        if (offsetHours === undefined) return null;
-        const now = new Date(nowMs);
-        const utcMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hh, mm, 0) - offsetHours * 3_600_000;
-        const target = utcMs < nowMs - 60_000 ? utcMs + 86_400_000 : utcMs;
-        return { unix: Math.floor(target / 1000), style: "t" };
+    if (zone.abbr) {
+        const abbrOffset = TZ_OFFSETS[zone.abbr.toUpperCase()];
+        return abbrOffset === undefined ? null : abbrOffset;
     }
-
+    if (zone.base) {
+        return (zone.sign === "-" ? -1 : 1) * (Number(zone.oh ?? 0) * 60 + Number(zone.om ?? 0));
+    }
     return null;
 }
 
+function parseZonedTime(query: string, nowMs: number): { unix: number; style: string; } | null {
+    let zone: Record<string, string | undefined> | undefined;
+    for (const re of ZONED_RES) {
+        const g = re.exec(query)?.groups;
+        if (!g) continue;
+        // Require either a colon, compact 4-digit time, meridiem, or explicit IANA/UTC/GMT zone to avoid false positives.
+        if (g.abbr && TZ_OFFSETS[g.abbr.toUpperCase()] === undefined) continue;
+        if (g.minute === undefined && g.compactMin === undefined && !g.meridiem && g.abbr) continue;
+        zone = g;
+        break;
+    }
+    if (!zone) return null;
+
+    const meridiem = zone.meridiem?.toLowerCase();
+    let hour = Number(zone.hour);
+    const minute = Number(zone.minute ?? zone.compactMin ?? 0);
+    if (minute > 59 || (meridiem ? hour < 1 || hour > 12 : hour > 23)) return null;
+    if (meridiem) hour = (hour % 12) + (meridiem === "pm" ? 12 : 0);
+
+    let offset: number | null;
+    try {
+        offset = offsetMinutes(zone, nowMs);
+    } catch {
+        return null;
+    }
+    if (offset === null) return null;
+
+    const zoneNow = new Date(nowMs + offset * 60_000);
+    const local = Date.UTC(zoneNow.getUTCFullYear(), zoneNow.getUTCMonth(), zoneNow.getUTCDate(), hour, minute);
+
+    const at = (day: number): number => {
+        const wall = local + day * DAY_MS;
+        const before = offsetMinutes(zone!, wall - DAY_MS) ?? offset!;
+        const after = offsetMinutes(zone!, wall + DAY_MS) ?? offset!;
+        const valid = [before, after].sort((a, b) => b - a).find(o => offsetMinutes(zone!, wall - o * 60_000) === o);
+        return wall - (valid ?? before) * 60_000;
+    };
+
+    const today = at(0);
+    const next = today < nowMs ? at(1) : today;
+    if (Math.abs(next) >= MAX_MS) return null;
+
+    return { unix: Math.round(next / 1000), style: "t" };
+}
+
+function parseTimeExpr(expr: string, nowMs = Date.now()): { unix: number; style: string; } | null {
+    const trimmed = expr.trim();
+    if (!trimmed || trimmed.length > 64) return null;
+
+    const match = DURATION_RE.exec(trimmed);
+    if (match) {
+        let seconds = 0;
+        for (const [, amount, unit] of match[2].matchAll(PART_RE)) {
+            const key = unit[0].toLowerCase();
+            const mult = UNIT_SECONDS[key];
+            const val = Number(amount);
+            if (!Number.isFinite(val) || !mult) return null;
+            seconds += val * mult;
+        }
+        const ms = nowMs + (match[1] === "-" ? -seconds : seconds) * 1000;
+        if (Math.abs(ms) >= MAX_MS) return null;
+        return { unix: Math.round(ms / 1000), style: "R" };
+    }
+
+    return parseZonedTime(trimmed, nowMs);
+}
+
+const ZONE_TOKEN = String.raw`(?:(?:utc|gmt)\s*(?:[+-](?:1[0-4]|0?\d)(?::?[0-5]\d)?(?!\d))?|[a-z_]+(?:\/[a-z0-9_+-]+)+|[A-Z]{2,5})`;
+const TIME_TOKEN = String.raw`\d{1,2}(?::\d{2}|\d{2})?(?:\s*(?:am|pm)\b)?`;
+const DUR_PART = String.raw`\d+(?:\.\d+)?\s*(?:${UNIT})(?![a-z])`;
+const MENTION_RE = new RegExp(
+    String.raw`(?<![a-zA-Z0-9_])@time\s+((?:[+-]?\s*${DUR_PART}(?:\s*${DUR_PART})*)|(?:${ZONE_TOKEN}\s+${TIME_TOKEN})|(?:${TIME_TOKEN}\s+${ZONE_TOKEN}))`,
+    "gi",
+);
+
 function replaceTimeMentions(content: string): string {
-    return content.replace(
-        /@time\s+((?:[+-]?\d+(?:\.\d+)?\s*(?:seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w)(?:\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w))*)|(?:(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?|[A-Z]{2,5})\s+\d{1,2}:?\d{2}|\d{1,2}:?\d{2}\s+(?:(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?|[A-Z]{2,5}))/gi,
-        (full, expr: string) => {
-            const parsed = parseTimeExpr(expr);
-            return parsed ? `<t:${parsed.unix}:${parsed.style}>` : full;
-        },
-    );
+    return content.replace(MENTION_RE, (full, expr: string) => {
+        const parsed = parseTimeExpr(expr);
+        return parsed ? `<t:${parsed.unix}:${parsed.style}>` : full;
+    });
 }
 
 definePlugin({

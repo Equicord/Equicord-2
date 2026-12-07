@@ -1,24 +1,70 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, RestAPI, native, dataStore, styles } = equicord;
+
+const DATASTORE_KEY = "bannersEverywhere";
+const SLOT_ID = "banners-everywhere";
+const STYLE_ID = "banners-everywhere-style";
+
+const MEMBER_LIST_CSS = `.vc-banners-everywhere-memberlist {
+    position: absolute;
+    left: 0;
+    border-radius: var(--radius-sm);
+    opacity: 0.8;
+    -webkit-mask-image: linear-gradient(to right, transparent 20%, #fff);
+    mask-image: linear-gradient(to right, transparent 20%, #fff);
+    object-fit: cover;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
+}
+
+.vc-banners-everywhere-memberlist ~ div {
+    z-index: 1;
+}`;
+
+let bannerCache: Record<string, string> = {};
+let removeSlot: (() => void) | null = null;
+let removeStyle: (() => void) | null = null;
+
+function syncSlot(): void {
+    ui.memberList.update(SLOT_ID, {
+        tooltip: settings.store.animate ? "Member List Banners (Animated)" : "Member List Banners",
+        active: settings.store.animate,
+        color: settings.store.animate ? "brand" : "default",
+        animate: settings.store.animate,
+        preferNameplate: settings.store.preferNameplate,
+    });
+}
+
+function cacheBanner(userId: string, url: string): void {
+    if (!userId || !url || bannerCache[userId] === url) return;
+    bannerCache[userId] = url;
+    void dataStore.set(DATASTORE_KEY, bannerCache);
+}
+
+function formatBannerUrl(url: string): string {
+    return settings.store.animate ? url : url.replace(/\.gif(\?|$)/, ".png$1");
+}
 
 const settings = definePluginSettings({
     animate: {
         description: "Animate banners",
         type: OptionType.BOOLEAN,
         default: false,
+        onChange: syncSlot,
     },
     preferNameplate: {
         description: "prefer nameplate over banner",
         type: OptionType.BOOLEAN,
         default: false,
+        onChange: syncSlot,
     },
 });
-
-let removeSlot: (() => void) | null = null;
 
 async function inspectMemberBanner(event: Equicord.UiClickEvent): Promise<void> {
     const userId = event.userId || stores.me()?.id || "";
     if (!userId) {
         settings.store.animate = !settings.store.animate;
+        syncSlot();
         native.showToast?.(`BannersEverywhere: animate banners ${settings.store.animate ? "enabled" : "disabled"}.`, "info");
         return;
     }
@@ -40,17 +86,26 @@ async function inspectMemberBanner(event: Equicord.UiClickEvent): Promise<void> 
                 bannerHash = guildBanner;
             } else {
                 const fetched = res.body?.user_profile?.banner || res.body?.user?.banner;
-                if (typeof fetched === "string") bannerHash = fetched;
+                if (typeof fetched === "string" && fetched) bannerHash = fetched;
             }
         } catch {
-            // Ignore fetch failure and fall back to settings toggle
+            // Fall back to locally cached banner URL if offline
         }
     }
 
-    ui.memberList.update("banners-everywhere", { animate: settings.store.animate, preferNameplate: settings.store.preferNameplate });
+    syncSlot();
+
+    let bannerUrl = "";
     if (bannerHash) {
-        const ext = bannerHash.startsWith("a_") && settings.store.animate ? "gif" : "png";
-        const bannerUrl = `https://cdn.discordapp.com${bannerPath}/${bannerHash}.${ext}?size=1024`;
+        const rawExt = bannerHash.startsWith("a_") ? "gif" : "png";
+        const rawUrl = `https://cdn.discordapp.com${bannerPath}/${bannerHash}.${rawExt}?size=1024`;
+        cacheBanner(userId, rawUrl);
+        bannerUrl = formatBannerUrl(rawUrl);
+    } else if (bannerCache[userId]) {
+        bannerUrl = formatBannerUrl(bannerCache[userId]);
+    }
+
+    if (bannerUrl) {
         native.copyToClipboard?.(bannerUrl);
         native.showToast?.(`Copied banner URL for ${displayName}.`, "success");
         ui.modals.confirm({
@@ -70,6 +125,7 @@ async function inspectMemberBanner(event: Equicord.UiClickEvent): Promise<void> 
         confirmText: settings.store.animate ? "Disable Banner Animation" : "Enable Banner Animation",
         onConfirm() {
             settings.store.animate = !settings.store.animate;
+            syncSlot();
             native.showToast?.(`BannersEverywhere: animate banners ${settings.store.animate ? "enabled" : "disabled"}.`, "info");
         },
     });
@@ -85,10 +141,16 @@ definePlugin({
     ],
     settings,
 
-    start() {
-        removeSlot = ui.memberList.add("banners-everywhere", {
+    async start() {
+        const saved = await dataStore.get<Record<string, string>>(DATASTORE_KEY).catch(() => undefined);
+        bannerCache = saved && typeof saved === "object" ? { ...saved } : {};
+        removeStyle = styles.register(STYLE_ID, MEMBER_LIST_CSS);
+        removeSlot = ui.memberList.add(SLOT_ID, {
             icon: "icons/Image.svg",
+            tooltip: settings.store.animate ? "Member List Banners (Animated)" : "Member List Banners",
             label: "Member List Banners",
+            active: settings.store.animate,
+            color: settings.store.animate ? "brand" : "default",
             animate: settings.store.animate,
             preferNameplate: settings.store.preferNameplate,
             onClick(event) {
@@ -98,7 +160,19 @@ definePlugin({
     },
 
     stop() {
+        void dataStore.set(DATASTORE_KEY, bannerCache);
         removeSlot?.();
         removeSlot = null;
+        removeStyle?.();
+        removeStyle = null;
+    },
+
+    gateway: {
+        USER_UPDATE(user: Record<string, any>) {
+            if (typeof user?.id === "string" && typeof user?.banner === "string" && user.banner) {
+                const ext = user.banner.startsWith("a_") ? "gif" : "png";
+                cacheBanner(user.id, `https://cdn.discordapp.com/banners/${user.id}/${user.banner}.${ext}?size=1024`);
+            }
+        },
     },
 });

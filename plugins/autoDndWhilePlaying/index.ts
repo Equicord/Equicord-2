@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, userSettings } = equicord;
 
 const settings = definePluginSettings({
     statusToSet: {
@@ -14,18 +14,35 @@ const settings = definePluginSettings({
 });
 
 let selfId: string | null = null;
-let currentStatus = "online";
+let lastStatus: string | null = null;
 let savedStatus: string | null = null;
 let playingGame = false;
+let removeSettingsListener: (() => void) | null = null;
 
 function hasPlayingActivity(activities: unknown): boolean {
     if (!Array.isArray(activities)) return false;
-    return activities.some((a: any) => a && a.type === 0);
+    return activities.some((a: any) => a && Number(a.type) === 0);
 }
 
-function updateStatus(next: string): void {
-    currentStatus = next;
-    RestAPI.patch({ url: "/users/@me/settings", body: { status: next } }).catch(() => {});
+function getCurrentStatus(): string {
+    const fromSettings = userSettings.get<string>("status");
+    if (typeof fromSettings === "string" && fromSettings) return fromSettings;
+    const fromStore = stores.status()?.status;
+    if (typeof fromStore === "string" && fromStore) return fromStore;
+    return lastStatus || "online";
+}
+
+function handleExternalStatusChange(nextStatus: string | undefined): void {
+    if (!nextStatus || typeof nextStatus !== "string") return;
+    if (nextStatus !== lastStatus) {
+        lastStatus = nextStatus;
+        savedStatus = null;
+    }
+}
+
+function setStatus(next: string): void {
+    lastStatus = next;
+    userSettings.update({ status: next }).catch(() => {});
 }
 
 function handleActivities(activities: unknown): void {
@@ -33,15 +50,18 @@ function handleActivities(activities: unknown): void {
     if (nowPlaying === playingGame) return;
     playingGame = nowPlaying;
 
+    const status = getCurrentStatus();
     if (nowPlaying) {
-        if (currentStatus !== settings.store.statusToSet) {
-            savedStatus = currentStatus;
-            updateStatus(settings.store.statusToSet);
+        if (status !== settings.store.statusToSet && status !== "invisible") {
+            savedStatus = status;
+            setStatus(settings.store.statusToSet);
         }
-    } else if (savedStatus && savedStatus !== settings.store.statusToSet) {
-        const restore = savedStatus;
+    } else if (savedStatus) {
+        const toRestore = savedStatus;
         savedStatus = null;
-        updateStatus(restore);
+        if (status !== toRestore) {
+            setStatus(toRestore);
+        }
     }
 }
 
@@ -52,32 +72,71 @@ definePlugin({
     tags: ["Activity", "Utility"],
     settings,
 
+    start() {
+        const me = stores.me();
+        if (typeof me?.id === "string") selfId = me.id;
+        lastStatus = getCurrentStatus();
+        const initial = stores.status();
+        if (Array.isArray(initial?.activities)) {
+            handleActivities(initial.activities);
+        }
+        removeSettingsListener = userSettings.onChange(data => {
+            if (typeof data?.status === "string") {
+                handleExternalStatusChange(data.status);
+            }
+        });
+    },
+
     stop() {
+        removeSettingsListener?.();
+        removeSettingsListener = null;
         if (savedStatus && playingGame) {
-            updateStatus(savedStatus);
+            const toRestore = savedStatus;
+            const status = getCurrentStatus();
+            savedStatus = null;
+            if (status !== toRestore) setStatus(toRestore);
         }
         selfId = null;
+        lastStatus = null;
         savedStatus = null;
         playingGame = false;
     },
 
     gateway: {
-        READY(data: { user?: { id?: string }; sessions?: { status?: string; activities?: unknown }[] }) {
+        READY(data: { user?: { id?: string; }; sessions?: { status?: string; activities?: unknown; }[]; }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
             if (Array.isArray(data?.sessions) && data.sessions.length > 0) {
-                if (typeof data.sessions[0]?.status === "string") currentStatus = data.sessions[0].status;
+                if (typeof data.sessions[0]?.status === "string") {
+                    handleExternalStatusChange(data.sessions[0].status);
+                }
                 handleActivities(data.sessions[0]?.activities);
             }
         },
-        SESSIONS_REPLACE(sessions: { status?: string; activities?: unknown }[]) {
+        SESSIONS_REPLACE(sessions: { status?: string; activities?: unknown; }[]) {
             if (!Array.isArray(sessions) || sessions.length === 0) return;
-            if (typeof sessions[0]?.status === "string") currentStatus = sessions[0].status;
+            if (typeof sessions[0]?.status === "string") {
+                handleExternalStatusChange(sessions[0].status);
+            }
             handleActivities(sessions[0]?.activities);
         },
-        PRESENCE_UPDATE(data: { user?: { id?: string }; status?: string; activities?: unknown }) {
-            if (!selfId || data?.user?.id !== selfId) return;
-            if (typeof data.status === "string") currentStatus = data.status;
+        PRESENCE_UPDATE(data: { user?: { id?: string; }; status?: string; activities?: unknown; }) {
+            const myId = selfId ?? (typeof stores.me()?.id === "string" ? String(stores.me()?.id) : null);
+            if (!myId || data?.user?.id !== myId) return;
+            if (typeof data.status === "string") {
+                handleExternalStatusChange(data.status);
+            }
             if (Array.isArray(data.activities)) handleActivities(data.activities);
+        },
+    },
+
+    gatewaySend: {
+        PRESENCE_UPDATE(data: { status?: string; activities?: unknown; }) {
+            if (typeof data?.status === "string") {
+                handleExternalStatusChange(data.status);
+            }
+            if (Array.isArray(data?.activities)) {
+                handleActivities(data.activities);
+            }
         },
     },
 });

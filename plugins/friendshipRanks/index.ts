@@ -7,27 +7,74 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show a friend icon on messages from friends.",
         default: false,
+        onChange() {
+            syncFriendBadges();
+        },
     },
 });
 
-const RANKS: { minDays: number; title: string; }[] = [
-    { minDays: 1825, title: "Royal (5+ years)" },
-    { minDays: 1095, title: "Besties (3+ years)" },
-    { minDays: 730, title: "BFF (2+ years)" },
-    { minDays: 365, title: "Star (1+ year)" },
-    { minDays: 180, title: "Close Friend (6+ months)" },
-    { minDays: 90, title: "Pal (3+ months)" },
-    { minDays: 30, title: "Buddy (1+ month)" },
-    { minDays: 0, title: "Sprout (Friend)" },
+interface RankInfo {
+    title: string;
+    description: string;
+    requirement: number;
+    iconSrc: string;
+}
+
+const RANKS: RankInfo[] = [
+    {
+        title: "Sprout",
+        description: "Your friendship is just starting",
+        requirement: 0,
+        iconSrc: "https://equicord.org/assets/plugins/friendshipRanks/sprout.png",
+    },
+    {
+        title: "Blooming",
+        description: "Your friendship is getting there! (1 Month)",
+        requirement: 30,
+        iconSrc: "https://equicord.org/assets/plugins/friendshipRanks/blooming.png",
+    },
+    {
+        title: "Burning",
+        description: "Your friendship has reached terminal velocity (3 Months)",
+        requirement: 90,
+        iconSrc: "https://equicord.org/assets/plugins/friendshipRanks/burning.png",
+    },
+    {
+        title: "Fighter",
+        description: "Your friendship is strong (6 Months)",
+        requirement: 182.5,
+        iconSrc: "https://equicord.org/assets/plugins/friendshipRanks/fighter.png",
+    },
+    {
+        title: "Star",
+        description: "Your friendship has been going on for a WHILE (1 Year)",
+        requirement: 365,
+        iconSrc: "https://equicord.org/assets/plugins/friendshipRanks/star.png",
+    },
+    {
+        title: "Royal",
+        description: "Your friendship has gone through thick and thin- a whole 2 years!",
+        requirement: 730,
+        iconSrc: "https://equicord.org/assets/plugins/friendshipRanks/royal.png",
+    },
+    {
+        title: "Besties",
+        description: "How do you even manage this??? (5 Years)",
+        requirement: 1826.25,
+        iconSrc: "https://equicord.org/assets/plugins/friendshipRanks/besties.png",
+    },
 ];
 
-function computeRank(sinceIso?: string): { title: string; days: number; } {
-    if (!sinceIso) return { title: "Sprout (Friend)", days: 0 };
+function computeRank(sinceIso?: string): { rank: RankInfo; days: number; } {
+    if (!sinceIso) return { rank: RANKS[0], days: 0 };
     const ts = Date.parse(sinceIso);
-    if (!Number.isFinite(ts)) return { title: "Sprout (Friend)", days: 0 };
+    if (!Number.isFinite(ts)) return { rank: RANKS[0], days: 0 };
     const days = Math.max(0, Math.floor((Date.now() - ts) / 86_400_000));
-    const tier = RANKS.find(r => days >= r.minDays) ?? RANKS[RANKS.length - 1];
-    return { title: tier.title, days };
+    let matched = RANKS[0];
+    for (const rank of RANKS) {
+        if (days >= rank.requirement) matched = rank;
+    }
+    return { rank: matched, days };
 }
 
 const cleanups: (() => void)[] = [];
@@ -36,11 +83,12 @@ function syncFriendBadges(): void {
     while (cleanups.length) cleanups.pop()?.();
     for (const rel of stores.friends()) {
         if (!rel?.id) continue;
-        const { title, days } = computeRank(rel.since);
+        const { rank, days } = computeRank(rel.since);
         cleanups.push(
             badges.add({
                 id: `friendship-rank-${rel.id}`,
-                description: `Friendship Rank: ${title} (${days}d)`,
+                description: `${rank.title} — ${rank.description} (${days}d)`,
+                iconSrc: rank.iconSrc,
                 userIds: [String(rel.id)],
                 position: badges.BadgePosition.END,
             }),
@@ -50,7 +98,9 @@ function syncFriendBadges(): void {
         cleanups.push(
             ui.messageDecorations.add("friendship-rank-icon", {
                 icon: "icons/Friends.svg",
-                label: "Friend Icon",
+                label: "Friend",
+                tooltip: "Friend",
+                iconOnly: true,
                 async onClick(event) {
                     const msg = await getContextMessage(event);
                     const userId = msg?.author?.id || event.userId;
@@ -62,9 +112,9 @@ function syncFriendBadges(): void {
                             native.showToast?.(`FriendshipRanks: ${name} is not in your friends list`, "info");
                             return;
                         }
-                        const { title, days } = computeRank(rel.since);
+                        const { rank, days } = computeRank(rel.since);
                         const sinceLine = rel.since ? `\nFriends since: ${new Date(rel.since).toLocaleDateString()}` : "";
-                        ui.modals.alert("Friendship Rank", `${name}\nRank: ${title}\nDuration: ${days} day(s)${sinceLine}`);
+                        ui.modals.alert(rank.title, `${name}\n${rank.description}\nDuration: ${days} day(s)${sinceLine}`);
                         return;
                     }
                     const ranked = stores.friends()
@@ -80,7 +130,7 @@ function syncFriendBadges(): void {
                         native.showToast?.("FriendshipRanks: no cached friends found", "info");
                         return;
                     }
-                    const body = ranked.map((r, i) => `${i + 1}. ${r.name} — ${r.title} (${r.days}d)`).join("\n");
+                    const body = ranked.map((r, i) => `${i + 1}. ${r.name} — ${r.rank.title} (${r.days}d)`).join("\n");
                     ui.modals.alert("Friendship Ranks — Top Friends", body);
                 },
             }),
@@ -134,8 +184,8 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, `User ${userId} is not in your friends list.`);
                     return { cancel: true };
                 }
-                const { title, days } = computeRank(rel.since);
-                messages.sendBotMessage(ctx.channelId, `Friendship Rank with ${userId}: ${title} (${days} days).`);
+                const { rank, days } = computeRank(rel.since);
+                messages.sendBotMessage(ctx.channelId, `Friendship Rank with ${userId}: ${rank.title} — ${rank.description} (${days} days).`);
                 return { cancel: true };
             },
         },

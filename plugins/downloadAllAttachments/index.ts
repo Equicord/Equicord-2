@@ -2,6 +2,15 @@ import { getContextMessage } from "../viewRaw/messageContext";
 
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
+const MAX_ZIP_BYTES = 1024 ** 3;
+const MEDIA_EXT_RE = /\.(?:png|jpe?g|gif|webp|avif|bmp|svg|mp4|mov|webm|mkv|mp3|wav|ogg|flac|m4a|opus)$/i;
+
+interface AttachmentEntry {
+    filename: string;
+    url: string;
+    size: number;
+}
+
 const settings = definePluginSettings({
     downloadAllFileTypes: {
         type: OptionType.BOOLEAN,
@@ -12,19 +21,50 @@ const settings = definePluginSettings({
 
 function isMediaAttachment(att: Record<string, any>): boolean {
     const ct = typeof att?.content_type === "string" ? att.content_type : "";
-    return ct.startsWith("image/") || ct.startsWith("video/") || ct.startsWith("audio/");
+    if (ct.startsWith("image/") || ct.startsWith("video/") || ct.startsWith("audio/")) return true;
+    const filename = typeof att?.filename === "string" ? att.filename : "";
+    return MEDIA_EXT_RE.test(filename);
 }
 
-function collectAttachments(msg: Record<string, any>): string[] {
+function uniqueFilenames(originals: string[]): string[] {
+    const used = new Set<string>();
+    return originals.map(original => {
+        const dot = original.lastIndexOf(".");
+        const base = dot > 0 ? original.slice(0, dot) : original;
+        const ext = dot > 0 ? original.slice(dot) : "";
+        let name = original;
+        for (let i = 1; used.has(name.toLowerCase()); i++) name = `${base}_${i}${ext}`;
+        used.add(name.toLowerCase());
+        return name;
+    });
+}
+
+function collectAttachments(msg: Record<string, any>): AttachmentEntry[] {
     const list: any[] = Array.isArray(msg?.attachments) ? msg.attachments : [];
-    const urls: string[] = [];
-    for (const att of list) {
-        if (!att) continue;
-        if (!settings.store.downloadAllFileTypes && !isMediaAttachment(att)) continue;
-        const url = att.url || att.proxy_url;
-        if (typeof url === "string" && url) urls.push(url);
+    const eligible = list.filter(att => att && (settings.store.downloadAllFileTypes || isMediaAttachment(att)));
+    const names = uniqueFilenames(eligible.map((a, i) => (typeof a.filename === "string" && a.filename) || `attachment_${i + 1}`));
+    const results: AttachmentEntry[] = [];
+    for (let i = 0; i < eligible.length; i++) {
+        const att = eligible[i];
+        const url = settings.store.downloadAllFileTypes
+            ? (att.url || att.proxy_url)
+            : (att.proxy_url || att.url);
+        if (typeof url === "string" && url) {
+            results.push({
+                filename: names[i],
+                url,
+                size: typeof att.size === "number" && Number.isFinite(att.size) ? att.size : 0,
+            });
+        }
     }
-    return urls;
+    return results;
+}
+
+function formatBytes(bytes: number): string {
+    if (bytes <= 0) return "unknown size";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
 }
 
 let removePopover: (() => void) | null = null;
@@ -43,22 +83,29 @@ definePlugin({
         removePopover = ui.messagePopover.add("download-all-attachments", {
             icon: "icons/CloudDownload.svg",
             tooltip: "Download All Attachments",
-            label: "DL All",
+            label: "Download All Attachments",
             async onClick(event) {
                 const msg = await getContextMessage(event);
-                const urls = msg ? collectAttachments(msg) : [];
-                if (!urls.length) {
-                    native.showToast?.("DownloadAllAttachments: no eligible attachments on message", "info");
+                const entries = msg ? collectAttachments(msg) : [];
+                if (!entries.length) {
+                    native.showToast?.("No eligible attachments on this message.", "info");
                     return;
                 }
+                const totalBytes = entries.reduce((sum, a) => sum + a.size, 0);
+                if (totalBytes > MAX_ZIP_BYTES) {
+                    native.showToast?.("These attachments are too large to bundle. Save them one by one instead.", "critical");
+                    return;
+                }
+                const urls = entries.map(e => e.url);
+                native.copyToClipboard?.(urls.join("\n"));
+                const summary = entries.map(e => `• ${e.filename} (${formatBytes(e.size)})`).join("\n");
                 ui.modals.confirm({
-                    title: "Message attachments",
-                    body: urls.join("\n"),
-                    confirmText: "Copy Links",
+                    title: `Download ${entries.length} Attachment${entries.length === 1 ? "" : "s"}`,
+                    body: `${summary}\n\nAll ${entries.length} link(s) copied to clipboard. Open them in your browser to download?`,
+                    confirmText: "Download All",
                     onConfirm() {
-                        if (native.copyToClipboard?.(urls.join("\n"))) {
-                            native.showToast?.(`Copied ${urls.length} attachment link(s)`, "success");
-                        }
+                        for (const url of urls) native.openExternal?.(url);
+                        native.showToast?.(`Opened ${entries.length} attachment${entries.length === 1 ? "" : "s"} for download.`, "success");
                     },
                 });
             },
@@ -79,18 +126,19 @@ definePlugin({
                 const msgId = ctx.args[0];
                 const msg = msgId
                     ? stores.message(ctx.channelId, msgId)
-                    : stores.messages(ctx.channelId, 50).reverse().find(m => Array.isArray(m?.attachments) && m.attachments.length > 0);
+                    : stores.messages(ctx.channelId, 50).slice().reverse().find(m => Array.isArray(m?.attachments) && m.attachments.length > 0);
                 if (!msg) {
                     messages.sendBotMessage(ctx.channelId, "No message with attachments found.");
                     return { cancel: true };
                 }
-                const urls = collectAttachments(msg);
-                if (urls.length === 0) {
+                const entries = collectAttachments(msg);
+                if (entries.length === 0) {
                     messages.sendBotMessage(ctx.channelId, "No eligible attachments found (enable downloadAllFileTypes for non-media files).");
                     return { cancel: true };
                 }
+                const urls = entries.map(e => e.url);
                 native.copyToClipboard?.(urls.join("\n"));
-                messages.sendBotMessage(ctx.channelId, `Copied ${urls.length} attachment URL(s) from message ${msg.id}.`);
+                messages.sendBotMessage(ctx.channelId, `Copied ${entries.length} attachment URL(s) from message ${msg.id}.`);
                 return { cancel: true };
             },
         },

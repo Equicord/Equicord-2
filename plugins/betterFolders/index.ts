@@ -1,4 +1,23 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, userSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, userSettings, styles, native } = equicord;
+
+const STYLE_CSS = `
+.vc-betterFolders-sidebar {
+    grid-area: betterFoldersSidebar;
+}
+
+.vc-betterFolders-nested-parent-list {
+    height: auto !important;
+    padding-bottom: 6px !important;
+}
+
+.vc-betterFolders-sidebar-grid {
+    grid-template-columns: [start] min-content [guildsEnd] min-content [sidebarEnd] min-content [channelsEnd] 1fr [end];
+    grid-template-areas:
+        "titleBar titleBar titleBar titleBar"
+        "guildsList betterFoldersSidebar notice notice"
+        "guildsList betterFoldersSidebar channelsList page";
+}
+`;
 
 const FolderIconDisplay = {
     Never: 0,
@@ -6,12 +25,24 @@ const FolderIconDisplay = {
     MoreThanOneFolderExpanded: 2,
 } as const;
 
+function syncServerListButton(sidebarEnabled: boolean): void {
+    ui.serverList.update("better-folders", {
+        sidebar: sidebarEnabled,
+        active: sidebarEnabled,
+        color: sidebarEnabled ? "brand" : "default",
+        tooltip: sidebarEnabled ? "BetterFolders (Sidebar Enabled)" : "BetterFolders (Sidebar Disabled)",
+    });
+}
+
 const settings = definePluginSettings({
     sidebar: {
         type: OptionType.BOOLEAN,
         description: "Display servers from folder on dedicated sidebar",
         restartNeeded: true,
         default: true,
+        onChange(value) {
+            syncServerListButton(value);
+        },
     },
     sidebarAnim: {
         type: OptionType.BOOLEAN,
@@ -62,7 +93,7 @@ const settings = definePluginSettings({
     },
 });
 
-let removeSlot: (() => void) | null = null;
+const cleanups: (() => void)[] = [];
 
 definePlugin({
     name: "BetterFolders",
@@ -76,49 +107,57 @@ definePlugin({
     settings,
 
     start() {
-        removeSlot = ui.serverList.add("better-folders", {
-            icon: "icons/Folder.svg",
-            label: "Folders",
-            sidebar: settings.store.sidebar,
-            onClick() {
-                const rawFolders = userSettings.get<any[]>("guild_folders", []);
-                const namedFolders = Array.isArray(rawFolders)
-                    ? rawFolders.filter(f => f && (f.id != null || (Array.isArray(f.guild_ids) && f.guild_ids.length > 1)))
-                    : [];
-                const guildCount = stores.guilds().length;
-                const folderSummary = namedFolders.length
-                    ? namedFolders.slice(0, 12).map((f, i) => {
-                        const count = Array.isArray(f.guild_ids) ? f.guild_ids.length : 0;
-                        return `• ${f.name || `Folder #${i + 1}`} (${count} server${count === 1 ? "" : "s"})`;
-                    }).join("\n")
-                    : `No server folders detected across ${guildCount} cached server(s).`;
+        cleanups.push(
+            styles.register("better-folders", STYLE_CSS),
+            ui.serverList.add("better-folders", {
+                icon: "icons/Folder.svg",
+                label: "Folders",
+                tooltip: settings.store.sidebar ? "BetterFolders (Sidebar Enabled)" : "BetterFolders (Sidebar Disabled)",
+                active: settings.store.sidebar,
+                color: settings.store.sidebar ? "brand" : "default",
+                sidebar: settings.store.sidebar,
+                onClick() {
+                    const rawFolders = userSettings.get<any[]>("guild_folders", []);
+                    const namedFolders = Array.isArray(rawFolders)
+                        ? rawFolders.filter(f => f && (f.id != null || (Array.isArray(f.guild_ids) && f.guild_ids.length > 1)))
+                        : [];
+                    const guildCount = stores.guilds().length;
+                    const folderSummary = namedFolders.length
+                        ? namedFolders.slice(0, 12).map((f, i) => {
+                            const ids: string[] = Array.isArray(f.guild_ids) ? f.guild_ids.map(String) : [];
+                            const sample = ids
+                                .slice(0, 3)
+                                .map(id => stores.guild(id)?.name ?? id)
+                                .join(", ");
+                            const extra = ids.length > 3 ? `, +${ids.length - 3} more` : "";
+                            return `• ${f.name || `Folder #${i + 1}`} (${ids.length} server${ids.length === 1 ? "" : "s"})${sample ? `: ${sample}${extra}` : ""}`;
+                        }).join("\n")
+                        : `No server folders detected across ${guildCount} cached server(s).`;
 
-                ui.modals.confirm({
-                    title: "Better Folders",
-                    body: [
-                        `Dedicated Sidebar: ${settings.store.sidebar ? "Enabled" : "Disabled"}`,
-                        `Close Others: ${settings.store.closeOthers ? "On" : "Off"} | Force Open: ${settings.store.forceOpen ? "On" : "Off"}`,
-                        `\nFolders (${namedFolders.length}):\n${folderSummary}`,
-                    ].join("\n"),
-                    confirmText: settings.store.sidebar ? "Disable Sidebar" : "Enable Sidebar",
-                    onConfirm() {
-                        settings.store.sidebar = !settings.store.sidebar;
-                        ui.serverList.update("better-folders", {
-                            sidebar: settings.store.sidebar,
-                            tooltip: settings.store.sidebar ? "Folder sidebar enabled" : "Folder sidebar disabled",
-                        });
-                        native.showToast?.(
-                            `BetterFolders sidebar ${settings.store.sidebar ? "enabled" : "disabled"}.`,
-                            "info",
-                        );
-                    },
-                });
-            },
-        });
+                    ui.modals.confirm({
+                        title: "Better Folders",
+                        body: [
+                            `Dedicated Sidebar: ${settings.store.sidebar ? "Enabled" : "Disabled"}`,
+                            `Close Others: ${settings.store.closeOthers ? "On" : "Off"} | Force Open: ${settings.store.forceOpen ? "On" : "Off"}`,
+                            `Close All: ${settings.store.closeAllFolders ? "On" : "Off"} | Close Server Folder: ${settings.store.closeServerFolder ? "On" : "Off"}`,
+                            `\nFolders (${namedFolders.length}):\n${folderSummary}`,
+                        ].join("\n"),
+                        confirmText: settings.store.sidebar ? "Disable Sidebar" : "Enable Sidebar",
+                        onConfirm() {
+                            settings.store.sidebar = !settings.store.sidebar;
+                            syncServerListButton(settings.store.sidebar);
+                            native.showToast?.(
+                                `BetterFolders sidebar ${settings.store.sidebar ? "enabled" : "disabled"}.`,
+                                "info",
+                            );
+                        },
+                    });
+                },
+            }),
+        );
     },
 
     stop() {
-        removeSlot?.();
-        removeSlot = null;
+        while (cleanups.length) cleanups.pop()?.();
     },
 });

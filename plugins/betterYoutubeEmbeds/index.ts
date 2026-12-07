@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native, stores, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, RestAPI, stores, ui } = equicord;
 
 const settings = definePluginSettings({
     fixBlockedEmbeds: {
@@ -22,33 +22,84 @@ const settings = definePluginSettings({
 
 let removeMenu: (() => void) | undefined;
 
-function videoLink(input: unknown) {
+function extractVideoInfo(input: unknown): { id: string; watchUrl: string; nocookieUrl: string; } | undefined {
     if (typeof input !== "string") return;
-    const url = URL.parse(input);
-    if (!url || url.protocol !== "https:") return;
-    if (url.hostname === "youtu.be" && /^\/[\w-]{11}$/.test(url.pathname)) return url.href;
-    if (!["youtube.com", "www.youtube.com", "m.youtube.com"].includes(url.hostname)) return;
-    const id = url.searchParams.get("v") ?? /^\/(?:embed|shorts|live)\/([\w-]{11})$/.exec(url.pathname)?.[1];
-    if (id && /^[\w-]{11}$/.test(id)) return `https://www.youtube.com/watch?v=${id}`;
+    const cleaned = input.trim().replace(/^<+/, "").replace(/[>.,!?;:)'"]+$/, "");
+    const url = URL.parse(cleaned);
+    if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return;
+
+    let id: string | undefined;
+    if (url.hostname === "youtu.be") {
+        id = /^\/([\w-]{11})(?:\/|$)/.exec(url.pathname)?.[1];
+    } else if (["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "www.youtube-nocookie.com"].includes(url.hostname)) {
+        id = url.searchParams.get("v") ?? /^\/(?:embed|shorts|live)\/([\w-]{11})(?:\/|$)/.exec(url.pathname)?.[1];
+    }
+    if (!id || !/^[\w-]{11}$/.test(id)) return;
+
+    const t = url.searchParams.get("t");
+    const suffix = t ? `&t=${encodeURIComponent(t)}` : "";
+    return {
+        id,
+        watchUrl: `https://www.youtube.com/watch?v=${id}${suffix}`,
+        nocookieUrl: `https://www.youtube-nocookie.com/embed/${id}`,
+    };
 }
 
-function showVideo(event: Equicord.UiClickEvent) {
+async function resolveMessage(channelId: string, messageId: string): Promise<Record<string, any> | undefined> {
+    const cached = stores.message(channelId, messageId);
+    if (cached) return cached;
+    try {
+        const res = await RestAPI.get<Record<string, any>[]>({
+            url: `/channels/${channelId}/messages`,
+            query: { around: messageId, limit: 1 },
+        });
+        return Array.isArray(res.body) ? res.body.find(m => m?.id === messageId) : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+async function showVideo(event: Equicord.UiClickEvent) {
     if (!event.channelId || !event.messageId) return;
-    const message = stores.message(event.channelId, event.messageId);
-    if (!message) return;
-    const embed = message.embeds?.find((item: { url?: string }) => videoLink(item.url));
-    const url = videoLink(embed?.url) ?? String(message.content ?? "").split(/\s+/).map(videoLink).find(Boolean);
-    if (!url) {
+    const message = await resolveMessage(event.channelId, event.messageId);
+    if (!message) {
+        native.showToast?.("Could not load message details.", "warning");
+        return;
+    }
+
+    const embed = Array.isArray(message.embeds)
+        ? message.embeds.find((item: { url?: string; video?: { url?: string; }; }) =>
+            extractVideoInfo(item?.url) || extractVideoInfo(item?.video?.url))
+        : undefined;
+
+    const info =
+        extractVideoInfo(embed?.url)
+        ?? extractVideoInfo(embed?.video?.url)
+        ?? String(message.content ?? "").split(/\s+/).map(extractVideoInfo).find(Boolean);
+
+    if (!info) {
         native.showToast?.("This message has no YouTube video.", "info");
         return;
     }
-    const title = embed?.title || "YouTube video";
-    const description = settings.store.youtubeDescription && embed?.description ? `${embed.description}\n\n${url}` : url;
-    if (settings.store.fixBlockedEmbeds) {
-        ui.modals.confirm({ title, body: description, confirmText: "Open on YouTube", onConfirm() { native.openExternal?.(url); } });
-    } else if (settings.store.youtubeDescription) {
-        ui.modals.alert(title, description);
+
+    const title = embed?.title || "YouTube Video";
+    const lines: string[] = [];
+    if (settings.store.youtubeDescription && embed?.description) {
+        lines.push(String(embed.description), "");
     }
+    lines.push(`Watch: ${info.watchUrl}`);
+    if (settings.store.fixBlockedEmbeds) {
+        lines.push(`Privacy Embed: ${info.nocookieUrl}`);
+    }
+
+    ui.modals.confirm({
+        title,
+        body: lines.join("\n"),
+        confirmText: "Open on YouTube",
+        onConfirm() {
+            native.openExternal?.(info.watchUrl);
+        },
+    });
 }
 
 definePlugin({
@@ -62,14 +113,18 @@ definePlugin({
         { name: "arHSM", id: "841509053422632990" },
     ],
     settings,
+
     start() {
         removeMenu = ui.contextMenus.add("message", {
             id: "better-youtube-open",
-            label: "YouTube video details",
-            icon: "icons/Play.svg",
-            onClick: showVideo,
+            label: "YouTube Video Details",
+            icon: "icons/YoutubeNeutral.svg",
+            onClick(event) {
+                void showVideo(event);
+            },
         });
     },
+
     stop() {
         removeMenu?.();
         removeMenu = undefined;

@@ -1,6 +1,29 @@
-const { definePlugin } = equicord;
+const { definePlugin, stores } = equicord;
 
+const SIMPLE_EMBED_TYPES = new Set(["image", "gifv", "video"]);
+const SINGLE_URL_RE = /^https?:\/\/\S+$/i;
 const IMAGE_URL_RE = /^https?:\/\/\S+\.(?:png|jpe?g|gif|webp|avif)(?:\?\S*)?$/i;
+
+function keepImageLinkVisible(msg: Record<string, any>, allowCachedContent: boolean) {
+    if (!msg || typeof msg !== "object") return;
+    if (!Array.isArray(msg.embeds) || msg.embeds.length === 0) return;
+
+    let content = typeof msg.content === "string" ? msg.content : undefined;
+    if (content === undefined && allowCachedContent && msg.channel_id && msg.id) {
+        const cached = stores.message(String(msg.channel_id), String(msg.id));
+        if (typeof cached?.content === "string") content = cached.content;
+    }
+    if (typeof content !== "string" || content.endsWith("\u200b")) return;
+
+    const trimmed = content.trim();
+    const hasInlineEmbed = msg.embeds.some((e: any) => SIMPLE_EMBED_TYPES.has(String(e?.type ?? "")));
+    if (!IMAGE_URL_RE.test(trimmed) && !(hasInlineEmbed && SINGLE_URL_RE.test(trimmed))) return;
+
+    // Discord hides message text when content equals the sole inline media embed URL;
+    // appending a zero-width space keeps the link visibly rendered above the embed.
+    msg.content = `${content}\u200b`;
+    return msg;
+}
 
 definePlugin({
     name: "ImageLink",
@@ -13,15 +36,10 @@ definePlugin({
 
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
-            if (typeof msg?.content !== "string") return;
-            const trimmed = msg.content.trim();
-            if (!IMAGE_URL_RE.test(trimmed)) return;
-            // Discord hides message text when content equals the sole image embed URL;
-            // appending a zero-width space keeps the link visibly rendered above the image.
-            if (Array.isArray(msg.embeds) && msg.embeds.length > 0 && !msg.content.endsWith("\u200b")) {
-                msg.content = `${msg.content}\u200b`;
-                return msg;
-            }
+            return keepImageLinkVisible(msg, false);
+        },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            return keepImageLinkVisible(msg, true);
         },
     },
 });

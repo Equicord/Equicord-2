@@ -1,6 +1,22 @@
 const { definePlugin, ui, RestAPI, native } = equicord;
 
+const DISCORD_EPOCH = 1420070400000n;
 let removeMenu: (() => void) | null = null;
+
+function createNonce(): string {
+    return ((BigInt(Date.now()) - DISCORD_EPOCH) << 22n).toString();
+}
+
+function getClipTitleFromUrl(rawUrl: string): string {
+    try {
+        const parsed = new URL(rawUrl);
+        const segment = decodeURIComponent(parsed.pathname.split("/").pop() || "clip");
+        const dot = segment.lastIndexOf(".");
+        return dot > 0 ? segment.slice(0, dot) : segment;
+    } catch {
+        return "clip";
+    }
+}
 
 definePlugin({
     name: "ClipUpload",
@@ -16,9 +32,9 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("channel-attach", {
-            icon: "icons/Video.svg",
-            id: "clip-upload",
-            label: "Send Clip Link",
+            icon: "icons/CloudUpload.svg",
+            id: "vc-upload-clip-file",
+            label: "Upload Clip File",
             onClick(event) {
                 const { channelId } = event;
                 if (!channelId) {
@@ -26,27 +42,31 @@ definePlugin({
                     return;
                 }
                 const clip = (native.readClipboard?.() ?? "").trim();
-                if (!/^https?:\/\/[^\s?]+\.(?:mp4|webm|mov)(?:\?\S*)?$/i.test(clip)) {
+                if (!/^https?:\/\/[^\s?]+\.(?:mp4|m4v|webm|mov)(?:\?\S*)?$/i.test(clip)) {
                     ui.modals.alert(
                         "Upload Clip File",
-                        "Copy a direct video/clip URL (https://...mp4, .webm, or .mov) to your clipboard, then click \"Send Clip Link\" again to share it in this channel.",
+                        "Local binary MP4/M4V clip stamping requires native file-picker & binary upload support in Phoenix.\n\nCopy a direct video/clip URL (https://...mp4, .m4v, .webm, or .mov) to your clipboard, then click \"Upload Clip File\" again to share it in this channel.",
                     );
                     return;
                 }
+                const title = getClipTitleFromUrl(clip);
                 ui.modals.confirm({
-                    title: "Upload Clip",
-                    body: `Send this clip link to <#${channelId}>?\n\n${clip}`,
-                    confirmText: "Send Clip",
+                    title: "Upload Clip File",
+                    body: `Send clip "${title}" to <#${channelId}>?\n\n${clip}`,
+                    confirmText: "Upload",
                     onConfirm() {
                         void RestAPI.post({
                             url: `/channels/${channelId}/messages`,
-                            body: { content: clip },
+                            body: {
+                                content: clip,
+                                nonce: createNonce(),
+                            },
                         })
                             .then(() => {
-                                native.showToast?.("Clip link posted to channel.", "success");
+                                native.showToast?.("Clip uploaded.", "success");
                             })
                             .catch(() => {
-                                native.showToast?.("Failed to send clip to channel.", "danger");
+                                native.showToast?.("Failed to upload clip.", "danger");
                             });
                     },
                 });

@@ -6,7 +6,7 @@ const BUTTON_ID = "game-activity-toggle";
 const settings = definePluginSettings({
     oldIcon: {
         type: OptionType.BOOLEAN,
-        description: "Use a retro game controller icon.",
+        description: "Use the old icon style before Discord icon redesign",
         default: false,
         onChange: refreshButton,
     },
@@ -15,7 +15,7 @@ const settings = definePluginSettings({
         description: "Where to show the game activity toggle button",
         options: [
             { label: "Next to Mute/Deafen", value: "PANEL", default: true },
-            { label: "Channel header", value: "TOOLBOX" },
+            { label: "Equicord Toolbox", value: "TOOLBOX" },
         ],
         onChange: registerButton,
     },
@@ -44,7 +44,7 @@ function currentSlot() {
 
 function buttonState() {
     return {
-        icon: settings.store.oldIcon ? "icons/MobilePhoneController.svg" : "icons/GameController.svg",
+        icon: settings.store.oldIcon ? "icons/Joystick.svg" : "icons/GameController.svg",
         tooltip: showGameActivity ? "Disable Game Activity" : "Enable Game Activity",
         active: !showGameActivity,
         color: showGameActivity ? "default" : "danger",
@@ -74,14 +74,16 @@ function registerButton() {
 interface Connection {
     id: string;
     type: string;
+    name?: string;
+    revoked?: boolean;
     show_activity?: boolean;
 }
 
 async function toggleSpotify(channelId: string, accountId?: string) {
     const { body: connections } = await RestAPI.get<Connection[]>("/users/@me/connections");
-    const accounts = connections.filter(connection => connection.type === "spotify" && (!accountId || connection.id === accountId));
+    const accounts = connections.filter(connection => connection.type === "spotify" && !connection.revoked && (!accountId || connection.id === accountId));
     if (!accounts.length) throw new Error("No matching Spotify account is connected.");
-    if (accounts.length > 1) throw new Error(`Choose a Spotify account ID: ${accounts.map(account => account.id).join(", ")}.`);
+    if (accounts.length > 1) throw new Error(`Choose a Spotify account ID: ${accounts.map(account => account.name ? `${account.id} (${account.name})` : account.id).join(", ")}.`);
     const account = accounts[0];
     const show = !account.show_activity;
     await RestAPI.patch({ url: `/users/@me/connections/spotify/${account.id}`, body: { show_activity: show } });
@@ -90,7 +92,7 @@ async function toggleSpotify(channelId: string, accountId?: string) {
 
 definePlugin({
     name: "GameActivityToggle",
-    description: "Adds a button next to the microphone and deafen buttons to toggle game activity.",
+    description: "Adds a button next to the mic and deafen button to toggle game activity. Right click it to toggle Spotify activity.",
     tags: ["Activity", "Shortcuts"],
     authors: [
         { name: "Nuckyz", id: "235834946571337729" },

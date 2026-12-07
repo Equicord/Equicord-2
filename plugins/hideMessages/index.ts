@@ -2,17 +2,11 @@ import { getContextMessage } from "../viewRaw/messageContext";
 
 const { OptionType, definePlugin, definePluginSettings, ui, messages, native, stores } = equicord;
 
-const settings = definePluginSettings({
-    hidePopoverButton: {
-        type: OptionType.BOOLEAN,
-        description: "Hide the hide button in the message popover.",
-        default: false,
-    },
-});
-
 const hiddenMessages = new Map<string, { channelId: string; original: Record<string, unknown>; }>();
 const hiddenChannels = new Set<string>();
 const cleanups: (() => void)[] = [];
+let removePopover: (() => void) | null = null;
+let active = false;
 
 async function hideMessage(event: { channelId?: string; messageId?: string; }): Promise<string> {
     const { channelId, messageId } = event;
@@ -20,12 +14,46 @@ async function hideMessage(event: { channelId?: string; messageId?: string; }): 
     if (hiddenMessages.has(messageId)) return "This message is already hidden.";
     const original = await getContextMessage(event);
     if (!original) return "Could not find the selected message.";
-    if (!cleanups.length) return "HideMessages is disabled.";
+    if (!active) return "HideMessages is disabled.";
     if (hiddenMessages.has(messageId)) return "This message is already hidden.";
     hiddenMessages.set(messageId, { channelId, original });
-    messages.updateMessage(channelId, messageId, { content: "[Hidden Message]", attachments: [], embeds: [], components: [], sticker_items: [], message_snapshots: [] });
-    return "Saved the temporary hide for this message.";
+    messages.updateMessage(channelId, messageId, {
+        content: "[Hidden Message]",
+        attachments: [],
+        embeds: [],
+        components: [],
+        sticker_items: [],
+        message_snapshots: [],
+    });
+    return "Temporarily hid message until restart.";
 }
+
+function handleHideClick(event: Equicord.UiClickEvent) {
+    void hideMessage(event).then(result => {
+        if (active) native.showToast?.(result, "info");
+    });
+}
+
+function syncPopoverButton() {
+    removePopover?.();
+    removePopover = null;
+    if (!active || settings.store.hidePopoverButton) return;
+    removePopover = ui.messagePopover.add("hide-message", {
+        icon: "icons/EyeSlash.svg",
+        tooltip: "Hide",
+        label: "Hide",
+        onClick: handleHideClick,
+    });
+}
+
+const settings = definePluginSettings({
+    hidePopoverButton: {
+        type: OptionType.BOOLEAN,
+        description: "Hide the hide button in the message popover.",
+        default: false,
+        onChange: syncPopoverButton,
+    },
+});
 
 function clearHiddenMessages() {
     for (const [messageId, { channelId, original }] of hiddenMessages) {
@@ -43,38 +71,46 @@ definePlugin({
     settings,
 
     start() {
-        const hideMsg = async (event: Equicord.UiClickEvent) => {
-            native.showToast?.(await hideMessage(event), "info");
-        };
+        active = true;
         cleanups.push(
-            ui.contextMenus.add("message", { icon: "icons/EyeSlash.svg", id: "vc-hide-message", label: "Hide Message", onClick: hideMsg }),
+            ui.contextMenus.add("message", {
+                icon: "icons/EyeSlash.svg",
+                id: "vc-hidemessages",
+                label: "Hide",
+                onClick: handleHideClick,
+            }),
             ui.contextMenus.add("user-context", {
                 icon: "icons/EyeSlash.svg",
-                id: "vc-hide-dm",
+                id: "vc-hidemessages-dm",
                 label: "Hide DM",
                 onClick(event) {
                     const channel = event.channelId ? stores.channel(event.channelId) : undefined;
-                    const dm = channel?.type === 1 ? channel : event.userId
-                        ? stores.channels().find(candidate => candidate.type === 1
-                            && (candidate.recipient_ids?.includes(event.userId)
-                                || candidate.recipients?.some((user: { id: string; }) => user.id === event.userId)))
-                        : undefined;
+                    const dm = channel?.type === 1
+                        ? channel
+                        : event.userId
+                            ? stores.channels().find(candidate =>
+                                candidate.type === 1
+                                && (candidate.recipient_ids?.includes(event.userId)
+                                    || candidate.recipients?.some((user: { id: string; }) => user.id === event.userId))
+                            )
+                            : undefined;
                     if (!dm) {
                         native.showToast?.("No direct message channel in context.", "warning");
                         return;
                     }
                     const isHidden = !hiddenChannels.delete(dm.id);
                     if (isHidden) hiddenChannels.add(dm.id);
-                    native.showToast?.(isHidden ? "Paused incoming messages for this DM." : "Resumed incoming messages for this DM.", "info");
+                    native.showToast?.(isHidden ? "Temporarily hid DM until restart." : "Unhid DM.", "info");
                 },
             }),
         );
-        if (!settings.store.hidePopoverButton) {
-            cleanups.push(ui.messagePopover.add("hide-message", { icon: "icons/EyeSlash.svg", tooltip: "Hide Message", label: "Hide", onClick: hideMsg }));
-        }
+        syncPopoverButton();
     },
 
     stop() {
+        active = false;
+        removePopover?.();
+        removePopover = null;
         while (cleanups.length) cleanups.pop()?.();
         clearHiddenMessages();
     },
@@ -101,12 +137,15 @@ definePlugin({
             execute(ctx) {
                 const arg = (ctx.args[0] || "").trim();
                 if (!arg) {
-                    messages.sendBotMessage(ctx.channelId, `Hidden messages: ${hiddenMessages.size}. Usage: /hidemsg <messageId|clear>`);
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        `Hidden messages: ${hiddenMessages.size}, hidden DMs: ${hiddenChannels.size}. Usage: /hidemsg <messageId|clear>`,
+                    );
                     return { cancel: true };
                 }
                 if (arg.toLowerCase() === "clear") {
                     clearHiddenMessages();
-                    messages.sendBotMessage(ctx.channelId, "Cleared all temporarily hidden messages.");
+                    messages.sendBotMessage(ctx.channelId, "Cleared all temporarily hidden messages and DMs.");
                     return { cancel: true };
                 }
                 if (hiddenMessages.has(arg)) {
@@ -128,7 +167,7 @@ definePlugin({
                         message_snapshots: [],
                     });
                 }
-                messages.sendBotMessage(ctx.channelId, "Saved the temporary hide for this message.");
+                messages.sendBotMessage(ctx.channelId, "Temporarily hid message until restart.");
                 return { cancel: true };
             },
         },

@@ -15,6 +15,8 @@ const settings = definePluginSettings({
     },
 });
 
+const BACK_ONLINE_MESSAGE = "Welcome back! Click the button to go online. Click the X to stay idle until reload.";
+
 let manualOnlineConfirmed = false;
 let idleSince: number | null = null;
 let remainNoticeId: string | null = null;
@@ -87,18 +89,25 @@ definePlugin({
             }
 
             // Remain in idle until confirmed
-            if (settings.store.remainInIdle && idleSince !== null && !manualOnlineConfirmed && d.status === "online") {
-                d.status = "idle";
-                d.afk = true;
-                d.since = idleSince;
-                if (!remainNoticeId) {
-                    remainNoticeId = notices.show({
-                        type: "GENERIC",
-                        message: "You are still idle. Use /backonline to confirm returning online.",
-                        buttonText: "Back Online",
-                    });
+            if (idleSince !== null && d.status === "online") {
+                if (!settings.store.remainInIdle) {
+                    idleSince = null;
+                    return;
                 }
-                return d;
+                if (!manualOnlineConfirmed) {
+                    d.status = "idle";
+                    d.afk = true;
+                    d.since = idleSince;
+                    if (!remainNoticeId) {
+                        remainNoticeId = notices.show({
+                            type: "GENERIC",
+                            message: BACK_ONLINE_MESSAGE,
+                            buttonText: "Exit idle",
+                            onOkClick: () => confirmBackOnline(),
+                        });
+                    }
+                    return d;
+                }
             }
         },
     },

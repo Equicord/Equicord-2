@@ -1,7 +1,21 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, ui, native } = equicord;
 
 const DISCORD_EPOCH = 1420070400000n;
+const DISCORD_KT_DELAY = 1471228928;
+const TROLL_LIMIT = 2 * 60 * 1000;
+const MAX_TRACKED = 500;
+
+interface LatencyRecord {
+    delta: string | null;
+    ahead: boolean;
+    isDiscordKotlin: boolean;
+    summary: string;
+    severity: "success" | "warning" | "danger" | "info";
+}
+
 let selfId: string | null = null;
+let removeDeco: (() => void) | null = null;
+const latencyCache = new Map<string, LatencyRecord>();
 
 function snowflakeToMs(id: unknown): number | null {
     if (typeof id !== "string" || !/^\d{17,20}$/.test(id)) return null;
@@ -12,12 +26,88 @@ function snowflakeToMs(id: unknown): number | null {
     }
 }
 
-function formatLatency(deltaMs: number): string {
-    if (settings.store.showMillis || deltaMs < 1000) {
-        return `${Math.round(deltaMs)}ms`;
+function stringDelta(delta: number, showMillis: boolean): string {
+    const diff = {
+        days: Math.floor(delta / (60 * 60 * 24 * 1000)),
+        hours: Math.floor((delta / (60 * 60 * 1000)) % 24),
+        minutes: Math.floor((delta / (60 * 1000)) % 60),
+        seconds: Math.floor((delta / 1000) % 60),
+        milliseconds: Math.floor(delta % 1000),
+    };
+    type DiffKey = keyof typeof diff;
+    const keys: DiffKey[] = ["days", "hours", "minutes", "seconds", "milliseconds"];
+    const str = (k: DiffKey) => diff[k] > 0 ? `${diff[k]} ${diff[k] > 1 ? k : k.slice(0, -1)}` : null;
+
+    const ts = keys.reduce((prev, k) => {
+        const s = str(k);
+        if (!s) return prev;
+        if (!prev) return s;
+        const sep = (showMillis ? k === "milliseconds" : k === "seconds") ? " and " : " ";
+        return prev + sep + s;
+    }, "");
+
+    return ts || "0 seconds";
+}
+
+function computeLatency(msg: Record<string, any>): LatencyRecord | null {
+    if (!msg || msg.nonce == null) return null;
+    if (msg.author?.bot) return null;
+
+    const meId = selfId ?? (typeof stores.me()?.id === "string" ? stores.me()!.id : null);
+    if (settings.store.ignoreSelf && meId && msg.author?.id === meId) return null;
+
+    const idMs = snowflakeToMs(msg.id);
+    const nonceMs = snowflakeToMs(String(msg.nonce));
+    if (idMs === null || nonceMs === null) return null;
+
+    const { detectDiscordKotlin, showMillis } = settings.store;
+    const latencySecs = typeof settings.store.latency === "number" && Number.isFinite(settings.store.latency)
+        ? Math.max(0, settings.store.latency)
+        : 2;
+
+    let isDiscordKotlin = false;
+    let delta = idMs - nonceMs;
+    if (!showMillis) {
+        delta = Math.round(delta / 1000) * 1000;
     }
-    const secs = deltaMs / 1000;
-    return `${secs >= 10 ? Math.round(secs) : secs.toFixed(1)}s`;
+
+    // Old Discord Android (Kotlin) clients have a ~17-day offset
+    if (-delta >= DISCORD_KT_DELAY - 86400000) {
+        isDiscordKotlin = Boolean(detectDiscordKotlin);
+        delta += DISCORD_KT_DELAY;
+    }
+
+    const abs = Math.abs(delta);
+    const ahead = abs !== delta;
+    const latencyMillis = latencySecs * 1000;
+
+    if (abs < latencyMillis && !isDiscordKotlin) return null;
+
+    const formatted = abs >= latencyMillis ? stringDelta(abs, Boolean(showMillis)) : null;
+    const summary = !formatted
+        ? "User is suspected to be on an old Discord Android client"
+        : (ahead
+            ? `This user's clock is ${formatted} ahead.`
+            : `This message was sent with a delay of ${formatted}.`)
+        + (isDiscordKotlin ? " User is suspected to be on an old Discord Android client." : "");
+
+    const severity: LatencyRecord["severity"] = isDiscordKotlin
+        ? "success"
+        : delta >= TROLL_LIMIT || ahead
+            ? "info"
+            : delta >= latencyMillis * 2
+                ? "danger"
+                : "warning";
+
+    return { delta: formatted, ahead, isDiscordKotlin, summary, severity };
+}
+
+function rememberLatency(id: string, record: LatencyRecord): void {
+    if (latencyCache.size >= MAX_TRACKED) {
+        const oldest = latencyCache.keys().next().value;
+        if (oldest !== undefined) latencyCache.delete(oldest);
+    }
+    latencyCache.set(id, record);
 }
 
 const settings = definePluginSettings({
@@ -50,7 +140,36 @@ definePlugin({
     tags: ["Chat", "Utility"],
     settings,
 
+    start() {
+        const me = stores.me();
+        selfId = typeof me?.id === "string" ? me.id : null;
+        removeDeco = ui.messageDecorations.add("message-latency", {
+            icon: "icons/ConnectionAverage.svg",
+            label: "Latency",
+            tooltip: "Inspect message send latency",
+            onClick(event) {
+                const record = event.messageId ? latencyCache.get(event.messageId) : undefined;
+                if (record) {
+                    native.showToast?.(record.summary, record.severity);
+                    return;
+                }
+                if (event.channelId && event.messageId) {
+                    const msg = stores.message(event.channelId, event.messageId);
+                    const computed = msg ? computeLatency(msg) : null;
+                    if (computed) {
+                        native.showToast?.(computed.summary, computed.severity);
+                        return;
+                    }
+                }
+                native.showToast?.("No latency anomaly detected for this message.", "info");
+            },
+        });
+    },
+
     stop() {
+        removeDeco?.();
+        removeDeco = null;
+        latencyCache.clear();
         selfId = null;
     },
 
@@ -63,17 +182,18 @@ definePlugin({
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
             if (!msg || typeof msg.content !== "string") return;
-            if (settings.store.ignoreSelf && selfId && msg.author?.id === selfId) return;
-            const idMs = snowflakeToMs(msg.id);
-            const nonceMs = snowflakeToMs(msg.nonce);
-            if (idMs === null || nonceMs === null) return;
-            const deltaMs = idMs - nonceMs;
-            const thresholdMs = Math.max(0, Number(settings.store.latency) || 2) * 1000;
-            if (deltaMs < thresholdMs) return;
+            const record = computeLatency(msg);
+            if (!record) return;
 
-            const tag = `-# ⏱ ${formatLatency(deltaMs)} latency`;
-            if (!msg.content.includes(tag)) {
-                msg.content = msg.content ? `${msg.content}\n${tag}` : tag;
+            if (typeof msg.id === "string") {
+                rememberLatency(msg.id, record);
+            }
+
+            const shortTag = record.delta
+                ? (record.ahead ? `-# ⏱ ${record.delta} clock ahead` : `-# ⏱ ${record.delta} latency`)
+                : "-# ⏱ Old Discord Android client";
+            if (!msg.content.includes(shortTag)) {
+                msg.content = msg.content ? `${msg.content}\n${shortTag}` : shortTag;
                 return msg;
             }
         },

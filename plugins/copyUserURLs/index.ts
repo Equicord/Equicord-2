@@ -16,11 +16,13 @@ definePlugin({
             onClick(event) {
                 const id = event.userId;
                 if (!id) {
-                    native.showToast?.("CopyUserURLs: no user selected", 0);
+                    native.showToast?.("CopyUserURLs: no user selected", "warning");
                     return;
                 }
                 const url = `<https://discord.com/users/${id}>`;
-                if (native.copyToClipboard?.(url)) native.showToast?.(`Copied ${url}`, "success");
+                if (native.copyToClipboard?.(url)) {
+                    native.showToast?.(`Copied ${url}`, "success");
+                }
             },
         });
     },

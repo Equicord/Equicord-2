@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, native, messages } = equicord;
 
 // Zero-width binary steganography with XOR key stream (no external runtime dependencies).
 const ZW0 = "\u200c"; // bit 0
@@ -15,6 +17,8 @@ const settings = definePluginSettings({
         description: "Saved Passwords (Seperated with a , )",
     },
 });
+
+const cleanups: Array<() => void> = [];
 
 function xorBytes(data: Uint8Array, password: string): Uint8Array {
     const key = new TextEncoder().encode(password || "password");
@@ -57,9 +61,12 @@ function decodeStego(encoded: string, password: string): string | null {
     }
 }
 
-function tryDecrypt(content: string): string | null {
+function tryDecrypt(content: string, customPassword?: string): string | null {
     const match = STEGO_RE.exec(content);
     if (!match) return null;
+    if (customPassword) {
+        return decodeStego(match[1], customPassword);
+    }
     const passwords = settings.store.savedPasswords
         .split(",")
         .map(p => p.trim())
@@ -72,12 +79,104 @@ function tryDecrypt(content: string): string | null {
     return null;
 }
 
+function makeDecryptedEmbed(revealed: string) {
+    return {
+        type: "rich",
+        title: "Decrypted Message",
+        color: 0x45f5f5,
+        description: revealed,
+        footer: { text: "InvisibleChat" },
+    };
+}
+
+function attachDecryptedEmbed(msg: Record<string, any>) {
+    if (typeof msg?.content !== "string") return;
+    const revealed = tryDecrypt(msg.content);
+    if (revealed === null) return;
+    if (!Array.isArray(msg.embeds)) msg.embeds = [];
+    const alreadyDecrypted = msg.embeds.some(
+        (e: any) => e?.title === "Decrypted Message" && e?.footer?.text === "InvisibleChat",
+    );
+    if (alreadyDecrypted) return;
+    msg.embeds.push(makeDecryptedEmbed(revealed));
+    return msg;
+}
+
 definePlugin({
     name: "InvisibleChat",
     description: "Encrypt your Messages in a non-suspicious way!",
     authors: [{ name: "Samm-Cheese", id: "372148345894076416" }],
     tags: ["Chat"],
     settings,
+
+    start() {
+        cleanups.push(
+            ui.chatButtons.add("invisible-chat", {
+                icon: "icons/Lock.svg",
+                tooltip: "Encrypt Message (InvisibleChat)",
+                onClick() {
+                    ui.modals.alert(
+                        "InvisibleChat — Encrypt Message",
+                        "Send an invisible encrypted message in any channel with:\n\n/encrypt <cover text> | <secret message> [| <password>]\n\nExample:\n/encrypt hello world | meet at 5pm\n\nTo decrypt with a non-saved password, run:\n/decrypt <message> | <password>",
+                    );
+                },
+            }),
+            ui.messagePopover.add("invisible-chat-decrypt", {
+                icon: "icons/LockUnlocked.svg",
+                tooltip: "Decrypt Message (InvisibleChat)",
+                async onClick(event) {
+                    const msg = await getContextMessage(event);
+                    const content = typeof msg?.content === "string" ? msg.content : "";
+                    if (!STEGO_RE.test(content)) {
+                        native.showToast?.("InvisibleChat: no hidden message detected.", "info");
+                        return;
+                    }
+                    const revealed = tryDecrypt(content);
+                    if (revealed === null) {
+                        native.showToast?.("InvisibleChat: could not decrypt with saved passwords. Add the password in plugin settings or use /decrypt.", "warning");
+                        return;
+                    }
+                    if (msg?.channel_id && msg?.id) {
+                        const embeds = Array.isArray(msg.embeds) ? [...msg.embeds] : [];
+                        if (!embeds.some((e: any) => e?.title === "Decrypted Message" && e?.footer?.text === "InvisibleChat")) {
+                            embeds.push(makeDecryptedEmbed(revealed));
+                            messages.updateMessage(String(msg.channel_id), String(msg.id), { embeds });
+                        }
+                    }
+                    ui.modals.alert("Decrypted Message", revealed);
+                },
+            }),
+        );
+    },
+
+    stop() {
+        for (const off of cleanups.splice(0)) off();
+    },
+
+    commands: [
+        {
+            name: "decrypt",
+            description: "Decrypt an InvisibleChat message using saved or custom password",
+            usage: "/decrypt <encrypted text> [| <password>]",
+            execute(ctx) {
+                const raw = ctx.rawArgs;
+                if (!raw) {
+                    messages.sendBotMessage(ctx.channelId, "Usage: /decrypt <encrypted text> [| <password>]");
+                    return { cancel: true };
+                }
+                const sepIdx = raw.lastIndexOf("|");
+                const text = sepIdx !== -1 ? raw.slice(0, sepIdx).trim() : raw;
+                const pw = sepIdx !== -1 ? raw.slice(sepIdx + 1).trim() : undefined;
+                const revealed = tryDecrypt(text, pw || undefined);
+                if (revealed === null) {
+                    messages.sendBotMessage(ctx.channelId, "InvisibleChat: failed to decrypt message (wrong password or no hidden payload).");
+                } else {
+                    messages.sendBotMessage(ctx.channelId, `Decrypted message:\n${revealed}`);
+                }
+                return { cancel: true };
+            },
+        },
+    ],
 
     onBeforeMessageSend(_channelId, message) {
         // Usage: /encrypt <cover> | <secret> [| <password>]
@@ -99,18 +198,10 @@ definePlugin({
 
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
-            if (typeof msg?.content !== "string") return;
-            const revealed = tryDecrypt(msg.content);
-            if (revealed === null) return;
-            if (!Array.isArray(msg.embeds)) msg.embeds = [];
-            msg.embeds.push({
-                type: "rich",
-                title: "Decrypted Message",
-                color: 0x45f5f5,
-                description: revealed,
-                footer: { text: "InvisibleChat" },
-            });
-            return msg;
+            return attachDecryptedEmbed(msg);
+        },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            return attachDecryptedEmbed(msg);
         },
     },
 });

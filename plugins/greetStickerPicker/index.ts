@@ -1,22 +1,22 @@
-const { OptionType, RestAPI, definePlugin, definePluginSettings, native, ui } = equicord;
+const { OptionType, RestAPI, definePlugin, definePluginSettings, native, stores, ui } = equicord;
 
 const settings = definePluginSettings({
     greetMode: {
         type: OptionType.SELECT,
         options: [
-            { label: "Greet (Discord limits repeated greets)", value: "Greet", default: true },
-            { label: "Normal Message", value: "Message" },
+            { label: "Greet (you can only greet 3 times)", value: "Greet", default: true },
+            { label: "Normal Message (you can greet spam)", value: "Message" },
         ],
-        description: "Choose the greet mode.",
+        description: "Choose the greet mode",
     },
     multiGreetChoices: {
         type: OptionType.STRING,
-        description: "Sticker IDs to use when sending from a message’s context menu. Separate multiple IDs with commas.",
+        description: "Sticker IDs to use when sending from a message's context menu. Separate multiple IDs with commas.",
         default: "749054660769218631",
     },
     unholyMultiGreetEnabled: {
         type: OptionType.BOOLEAN,
-        description: "Allow up to three stickers in normal message mode.",
+        description: "Allow up to three stickers in normal message mode",
         default: false,
     },
 });
@@ -33,22 +33,35 @@ function sendStickers(channelId: string, rawIds: string, replyId?: string) {
         native.showToast?.(`Choose ${limit === 1 ? "one valid sticker ID" : "up to three valid sticker IDs"}.`, "warning");
         return;
     }
+    const guildId = stores.channel(channelId)?.guild_id;
+    const messageReference = replyId
+        ? {
+            type: 0,
+            channel_id: channelId,
+            message_id: replyId,
+            ...(guildId ? { guild_id: guildId } : {}),
+        }
+        : undefined;
     const body = {
+        ...(normalMessage ? { content: "", tts: false } : {}),
         sticker_ids: ids,
-        ...(replyId ? { message_reference: { type: 0, channel_id: channelId, message_id: replyId }, allowed_mentions: { parse: [], replied_user: true } } : {}),
+        ...(messageReference ? { message_reference: messageReference, allowed_mentions: { parse: [], replied_user: true } } : {}),
     };
     void RestAPI.post({
         url: `/channels/${channelId}/${normalMessage ? "messages" : "greet"}`,
         body,
-    }).catch(() => native.showToast?.("Discord could not send the selected greet sticker.", "warning"));
+    }).catch(() => {
+        if (active) native.showToast?.("Discord could not send the selected greet sticker.", "warning");
+    });
 }
 
 definePlugin({
     name: "GreetStickerPicker",
-    description: "Send selected greet stickers from a message’s context menu or a slash command.",
+    description: "Allows you to use any greet sticker instead of only the random one by right-clicking the 'Wave to say hi!' button",
     tags: ["Emotes", "Customisation"],
     authors: [{ name: "V", id: "343383572805058560" }],
     settings,
+
     start() {
         active = true;
         removeMenu = ui.contextMenus.add("message", {
@@ -68,11 +81,13 @@ definePlugin({
             },
         });
     },
+
     stop() {
         active = false;
         removeMenu?.();
         removeMenu = undefined;
     },
+
     commands: [{
         name: "greetsticker",
         usage: "/greetsticker <sticker ID> [sticker IDs]",

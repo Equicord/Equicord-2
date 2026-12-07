@@ -5,12 +5,38 @@ const DEFAULT_FMT = "{equicordIcon} Equicord {equicordVersion} ({equicordHash})"
 
 function formatBanner(template: string): string {
     const info = native.getDebugInfo?.();
+    const shortHash = info?.gitHash ? info.gitHash.slice(0, 9) : "unknown";
     return template
+        .replace(/\{discordIcon\}/g, "◈")
+        .replace(/\{devbannerIcon\}/g, "⚙")
         .replace(/\{equicordIcon\}/g, "◆")
+        .replace(/\{clientIcon\}/g, "▣")
+        .replace(/\{electronIcon\}/g, "⚛")
+        .replace(/\{chromiumIcon\}/g, "◎")
+        .replace(/\{buildChannel\}/g, "Phoenix")
+        .replace(/\{buildNumber\}/g, info?.equicordVersion || "dev")
+        .replace(/\{buildHash\}/g, shortHash)
+        .replace(/\{equicordName\}/g, "Equicord")
         .replace(/\{equicordVersion\}/g, info?.equicordVersion || "dev")
-        .replace(/\{equicordHash\}/g, info?.gitHash || "unknown")
+        .replace(/\{equicordHash\}/g, shortHash)
+        .replace(/\{equicordPlatform\}/g, info ? `${info.os}/${info.arch}` : "Phoenix")
+        .replace(/\{clientName\}/g, "Discord Phoenix")
+        .replace(/\{clientVersion\}/g, info?.equicordVersion || "dev")
+        .replace(/\{equibopHash\}/g, "Not Supported")
+        .replace(/\{equibopPlatform\}/g, "Phoenix")
+        .replace(/\{electronVersion\}/g, "N/A (GPUI)")
+        .replace(/\{chromiumVersion\}/g, "N/A (GPUI)")
         .replace(/\{os\}/g, info?.os || "unknown")
-        .replace(/\{arch\}/g, info?.arch || "unknown");
+        .replace(/\{arch\}/g, info?.arch || "unknown")
+        .replace(/\\n|\{newline\}/g, "\n");
+}
+
+function updateBannerSlot(): void {
+    const rendered = formatBanner(storage.get<string>(FMT_KEY, DEFAULT_FMT));
+    ui.headerBar.update("discord-dev-banner", {
+        label: rendered.replace(/\n+/g, " | "),
+        tooltip: `${rendered}\nClick to copy & inspect build info`,
+    });
 }
 
 const settings = definePluginSettings({
@@ -19,17 +45,58 @@ const settings = definePluginSettings({
         description: "Developer banner format template",
         restartNeeded: true,
         render(): Equicord.UiNode {
+            const current = storage.get<string>(FMT_KEY, DEFAULT_FMT);
             return {
-                type: "input",
-                id: "dev-banner-fmt",
-                value: storage.get<string>(FMT_KEY, DEFAULT_FMT),
-                placeholder: DEFAULT_FMT,
-                action: "set-format",
+                type: "stack",
+                gap: 8,
+                children: [
+                    {
+                        type: "card",
+                        gap: 4,
+                        padding: 10,
+                        bordered: true,
+                        children: [
+                            { type: "heading", title: "Preview" },
+                            { type: "text", text: formatBanner(current), color: "text" },
+                        ],
+                    },
+                    {
+                        type: "input",
+                        id: "dev-banner-fmt",
+                        value: current,
+                        placeholder: DEFAULT_FMT,
+                        action: "set-format",
+                    },
+                    {
+                        type: "text",
+                        text: "Variables: {equicordIcon} {equicordVersion} {equicordHash} {equicordPlatform} {buildChannel} {buildNumber} {buildHash} {clientName} {os} {arch} {newline}",
+                        color: "muted",
+                    },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            { type: "button", id: "dev-banner-reset", label: "Reset Default", icon: "icons/Retry.svg", variant: "secondary", action: "reset-format" },
+                        ],
+                    },
+                ],
             };
         },
         onAction(action: string, value?: string) {
+            if (action === "reset-format") {
+                storage.set(FMT_KEY, DEFAULT_FMT);
+                updateBannerSlot();
+                native.showToast?.("DiscordDevBanner: reset format to default", "info");
+                return;
+            }
             if (action === "set-format" && typeof value === "string") {
-                storage.set(FMT_KEY, value.trim() || DEFAULT_FMT);
+                const next = value.trim();
+                if (!next) {
+                    native.showToast?.("Format cannot be empty.", "warning");
+                    return;
+                }
+                storage.set(FMT_KEY, next);
+                updateBannerSlot();
             }
         },
     },
@@ -48,22 +115,25 @@ definePlugin({
     settings,
 
     start() {
-        const template = storage.get<string>(FMT_KEY, DEFAULT_FMT);
+        const rendered = formatBanner(storage.get<string>(FMT_KEY, DEFAULT_FMT));
         removeSlot = ui.headerBar.add("discord-dev-banner", {
             icon: "icons/Bug.svg",
-            label: formatBanner(template),
+            label: rendered.replace(/\n+/g, " | "),
+            tooltip: `${rendered}\nClick to copy & inspect build info`,
+            showLabel: true,
+            color: "muted",
             onClick() {
                 const info = native.getDebugInfo?.();
-                const rendered = formatBanner(storage.get<string>(FMT_KEY, DEFAULT_FMT));
+                const currentRendered = formatBanner(storage.get<string>(FMT_KEY, DEFAULT_FMT));
                 const details = info
                     ? [
-                        rendered,
+                        currentRendered,
                         `Version: ${info.equicordVersion} (${info.gitHash})`,
                         `Platform: ${info.os}/${info.arch}`,
                         `Plugins: ${info.enabledCount}/${info.totalPlugins} enabled (${info.userplugins.length} userplugins)`,
                         `Commands: ${info.commandCount} | Styles: ${info.styleCount} | Badges: ${info.badgeCount}`,
                     ].join("\n")
-                    : rendered;
+                    : currentRendered;
                 const copyText = info?.summary || details;
                 native.copyToClipboard?.(copyText);
                 native.showToast?.("Copied build & debug info to clipboard.", "success");

@@ -1,10 +1,49 @@
 const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
 
+const PANEL_ORDER = [
+    { id: "guildBar", label: "Guild Bar", key: "guildBarCollapsed" },
+    { id: "channelList", label: "Channel List", key: "channelListCollapsed" },
+    { id: "membersList", label: "Members List", key: "membersListCollapsed" },
+    { id: "chatButtons", label: "Message Buttons", key: "chatButtonsCollapsed" },
+    { id: "titleBar", label: "Title Bar", key: "titleBarCollapsed" },
+    { id: "headerBar", label: "Header Bar", key: "headerBarCollapsed" },
+    { id: "userArea", label: "User Area", key: "userAreaCollapsed" },
+] as const;
+
+let removeBtn: (() => void) | null = null;
+
+function hasAnyCollapsed(): boolean {
+    const s = settings.store;
+    return (
+        s.guildBarCollapsed ||
+        s.channelListCollapsed ||
+        s.membersListCollapsed ||
+        s.chatButtonsCollapsed ||
+        s.titleBarCollapsed ||
+        s.headerBarCollapsed ||
+        s.userAreaCollapsed
+    );
+}
+
+function syncToolbarButton(): void {
+    const anyCollapsed = hasAnyCollapsed();
+    const collapsedCount = PANEL_ORDER.filter(p => settings.store[p.key]).length;
+    ui.headerBar.update("collapsible-ui", {
+        icon: anyCollapsed ? "icons/PanelClosed.svg" : "icons/PanelOpen.svg",
+        tooltip: anyCollapsed
+            ? `Collapsible UI (${collapsedCount} panel${collapsedCount === 1 ? "" : "s"} collapsed)`
+            : "Collapsible UI",
+        active: anyCollapsed,
+        color: anyCollapsed ? "brand" : "default",
+    });
+}
+
 const settings = definePluginSettings({
     detachUserArea: {
         type: OptionType.BOOLEAN,
         description: "Detach the user area so it can be moved freely when it is not collapsed.",
         default: false,
+        onChange: () => syncToolbarButton(),
     },
     detachedUserAreaX: {
         type: OptionType.NUMBER,
@@ -23,46 +62,51 @@ const settings = definePluginSettings({
         description: "Persist the guild bar as collapsed.",
         default: false,
         hidden: true,
+        onChange: () => syncToolbarButton(),
     },
     channelListCollapsed: {
         type: OptionType.BOOLEAN,
         description: "Persist the channel list as collapsed.",
         default: false,
         hidden: true,
+        onChange: () => syncToolbarButton(),
     },
     membersListCollapsed: {
         type: OptionType.BOOLEAN,
         description: "Persist the members list as collapsed.",
         default: false,
         hidden: true,
+        onChange: () => syncToolbarButton(),
     },
     chatButtonsCollapsed: {
         type: OptionType.BOOLEAN,
         description: "Persist the message button row as collapsed.",
         default: false,
         hidden: true,
+        onChange: () => syncToolbarButton(),
     },
     titleBarCollapsed: {
         type: OptionType.BOOLEAN,
         description: "Persist the title bar as collapsed.",
         default: false,
         hidden: true,
+        onChange: () => syncToolbarButton(),
     },
     headerBarCollapsed: {
         type: OptionType.BOOLEAN,
         description: "Persist the header bar as collapsed.",
         default: false,
         hidden: true,
+        onChange: () => syncToolbarButton(),
     },
     userAreaCollapsed: {
         type: OptionType.BOOLEAN,
         description: "Persist the user area as collapsed.",
         default: false,
         hidden: true,
+        onChange: () => syncToolbarButton(),
     },
 });
-
-let removeBtn: (() => void) | null = null;
 
 definePlugin({
     name: "CollapsibleUI",
@@ -72,53 +116,43 @@ definePlugin({
     settings,
 
     start() {
+        const anyCollapsed = hasAnyCollapsed();
         removeBtn = ui.headerBar.add("collapsible-ui", {
-            icon: "icons/PanelClosed.svg",
-            label: "Collapsible Panels",
+            icon: anyCollapsed ? "icons/PanelClosed.svg" : "icons/PanelOpen.svg",
+            tooltip: "Collapsible UI",
+            active: anyCollapsed,
+            color: anyCollapsed ? "brand" : "default",
             onClick() {
                 const s = settings.store;
-                const anyCollapsed =
-                    s.guildBarCollapsed ||
-                    s.channelListCollapsed ||
-                    s.membersListCollapsed ||
-                    s.chatButtonsCollapsed ||
-                    s.titleBarCollapsed ||
-                    s.headerBarCollapsed ||
-                    s.userAreaCollapsed;
-
-                const statusLines = [
-                    `Guild Bar: ${s.guildBarCollapsed ? "Collapsed" : "Expanded"}`,
-                    `Channel List: ${s.channelListCollapsed ? "Collapsed" : "Expanded"}`,
-                    `Members List: ${s.membersListCollapsed ? "Collapsed" : "Expanded"}`,
-                    `Chat Buttons: ${s.chatButtonsCollapsed ? "Collapsed" : "Expanded"}`,
-                    `Title Bar: ${s.titleBarCollapsed ? "Collapsed" : "Expanded"}`,
-                    `Header Bar: ${s.headerBarCollapsed ? "Collapsed" : "Expanded"}`,
-                    `User Area: ${s.userAreaCollapsed ? "Collapsed" : "Expanded"}${s.detachUserArea ? " (Detached)" : ""}`,
-                ];
+                const currentlyCollapsed = hasAnyCollapsed();
+                const statusLines = PANEL_ORDER.map(panel => {
+                    const collapsed = s[panel.key];
+                    const suffix = panel.id === "userArea" && s.detachUserArea && !collapsed ? " (Detached)" : "";
+                    return `${panel.label}: ${collapsed ? "Collapsed" : "Expanded"}${suffix}`;
+                });
 
                 ui.modals.confirm({
-                    title: "Collapsible Panels",
+                    title: "Collapsible UI",
                     body: statusLines.join("\n"),
-                    confirmText: anyCollapsed ? "Expand All Panels" : "Collapse Sidebars",
+                    confirmText: currentlyCollapsed ? "Expand All Panels" : "Collapse Sidebars",
                     onConfirm() {
-                        if (anyCollapsed) {
-                            s.guildBarCollapsed = false;
-                            s.channelListCollapsed = false;
-                            s.membersListCollapsed = false;
-                            s.chatButtonsCollapsed = false;
-                            s.titleBarCollapsed = false;
-                            s.headerBarCollapsed = false;
-                            s.userAreaCollapsed = false;
+                        if (currentlyCollapsed) {
+                            for (const panel of PANEL_ORDER) {
+                                s[panel.key] = false;
+                            }
+                            syncToolbarButton();
                             native.showToast?.("CollapsibleUI: expanded all panels.", "info");
                         } else {
                             s.channelListCollapsed = true;
                             s.membersListCollapsed = true;
+                            syncToolbarButton();
                             native.showToast?.("CollapsibleUI: collapsed channel & member sidebars.", "info");
                         }
                     },
                 });
             },
         });
+        syncToolbarButton();
     },
 
     stop() {

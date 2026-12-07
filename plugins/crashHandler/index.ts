@@ -18,5 +18,6 @@ definePlugin({
     description: "Utility plugin for handling and possibly recovering from crashes without a restart",
     tags: ["Utility", "Developers"],
     authors: [{ name: "Nuckyz", id: "235834946571337729" }],
+    enabledByDefault: true,
     settings,
 });

@@ -1,18 +1,52 @@
-const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, native, ui } = equicord;
 
 const SOURCE_KEY = "preferredSource";
+
+let removeUserAreaBtn: (() => void) | null = null;
+let running = false;
+
+function toggleButtonState() {
+    const enabled = settings.store.toolboxManagement && settings.store.instantScreenshare;
+    return {
+        icon: "icons/ScreenStream.svg",
+        active: enabled,
+        color: enabled ? "positive" : "muted",
+        tooltip: enabled ? "Instant Screenshare: Enabled (click to toggle)" : "Instant Screenshare: Disabled (click to toggle)",
+    };
+}
+
+function refreshUserAreaButton() {
+    if (running && removeUserAreaBtn) {
+        ui.userArea.update("instant-screenshare-toggle", toggleButtonState());
+    }
+}
 
 const settings = definePluginSettings({
     streamMedia: {
         type: OptionType.COMPONENT,
-        description: "Choose default stream source preset",
+        description: "Media source to stream (resets to main screen if not found)",
         render(): Equicord.UiNode {
             const current = storage.get<string>(SOURCE_KEY, "screen:0");
+            const presets = [
+                { label: "Primary Display (screen:0)", value: "screen:0" },
+                { label: "Secondary Display (screen:1)", value: "screen:1" },
+                { label: "Active Window (window:0)", value: "window:0" },
+                ...(settings.store.includeVideoDevices
+                    ? [{ label: "Video Input / Capture Device (camera:0)", value: "camera:0" }]
+                    : []),
+            ];
             return {
                 type: "stack",
                 gap: 6,
                 children: [
-                    { type: "text", text: "Preferred Instant Screenshare source identifier:", color: "muted" },
+                    { type: "heading", title: "Media source to stream", description: "Resets to main screen if not found" },
+                    {
+                        type: "select",
+                        id: "source-preset",
+                        value: presets.some(p => p.value === current) ? current : "screen:0",
+                        options: presets,
+                        action: "set-source",
+                    },
                     {
                         type: "input",
                         id: "source-id",
@@ -48,6 +82,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Enables automatic screenshare feature",
         default: true,
+        onChange: refreshUserAreaButton,
     },
     keybindScreenshare: {
         type: OptionType.BOOLEAN,
@@ -65,11 +100,14 @@ const settings = definePluginSettings({
         description: "Enable/Disable Instant Screenshare",
         default: true,
         hidden: true,
+        onChange: refreshUserAreaButton,
     },
 });
 
 let lastChannelId: string | null = null;
 let hasStreamed = false;
+let isStreaming = false;
+let streamKey: string | null = null;
 
 function triggerStreamCreate(guildId: string | null, channelId: string): void {
     const type = guildId ? "guild" : "call";
@@ -94,16 +132,47 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         lastChannelId = null;
         hasStreamed = false;
+        isStreaming = false;
+        streamKey = null;
+        removeUserAreaBtn = ui.userArea.add("instant-screenshare-toggle", {
+            ...toggleButtonState(),
+            onClick() {
+                settings.store.toolboxManagement = !settings.store.toolboxManagement;
+                refreshUserAreaButton();
+                native.showToast?.(
+                    `Instant Screenshare ${settings.store.toolboxManagement ? "Enabled" : "Disabled"}`,
+                    "success",
+                );
+            },
+        });
     },
 
     stop() {
+        running = false;
+        removeUserAreaBtn?.();
+        removeUserAreaBtn = null;
         lastChannelId = null;
         hasStreamed = false;
+        isStreaming = false;
+        streamKey = null;
     },
 
     gateway: {
+        STREAM_CREATE(data: Record<string, any>) {
+            if (typeof data?.stream_key === "string") {
+                streamKey = data.stream_key;
+                isStreaming = true;
+            }
+        },
+        STREAM_DELETE(data: Record<string, any>) {
+            if (!streamKey || data?.stream_key === streamKey) {
+                streamKey = null;
+                isStreaming = false;
+            }
+        },
         VOICE_STATE_UPDATE(data: Record<string, any>) {
             const me = stores.me();
             if (!me?.id || data?.user_id !== me.id) return;
@@ -114,11 +183,17 @@ definePlugin({
             if (!channelId) {
                 lastChannelId = null;
                 hasStreamed = false;
+                isStreaming = false;
+                streamKey = null;
                 return;
             }
 
             if (channelId === lastChannelId && hasStreamed) return;
             lastChannelId = channelId;
+
+            // Upstream skips Stage channels (channel type 13)
+            const channel = stores.channel(channelId);
+            if (channel?.type === 13) return;
 
             if (!settings.store.instantScreenshare || !settings.store.toolboxManagement) return;
 
@@ -138,6 +213,7 @@ definePlugin({
                 });
             }
 
+            if (isStreaming && streamKey && streamKey.endsWith(`:${me.id}`)) return;
             triggerStreamCreate(guildId, channelId);
             native.showToast?.("InstantScreenshare: started stream in voice channel");
         },

@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
 
 const cleanups: (() => void)[] = [];
@@ -26,39 +28,53 @@ async function jumpToLast(event: Equicord.UiClickEvent) {
             url: `/channels/${channelId}/messages`,
             query: { limit: 1 },
         });
-        if (body?.[0]?.id) openMessage(guildId, channelId, body[0].id);
+        if (Array.isArray(body) && body[0]?.id) openMessage(guildId, channelId, body[0].id);
         else native.showToast?.("No messages found in this channel.", "info");
     } catch {
         native.showToast?.("Could not load the last message.", "danger");
     }
 }
 
+function channelHasRecipient(channel: Record<string, any> | undefined, userId: string): boolean {
+    if (!channel) return false;
+    if (Array.isArray(channel.recipient_ids) && channel.recipient_ids.includes(userId)) return true;
+    if (Array.isArray(channel.recipients) && channel.recipients.some((r: any) => String(r?.id) === userId)) return true;
+    return false;
+}
+
 function jumpToDm(event: Equicord.UiClickEvent, jump: (context: Equicord.UiClickEvent) => unknown) {
-    const channel = event.channelId && stores.channel(event.channelId);
-    if (!channel || Number(channel.type) !== 1 || !event.userId || !channel.recipient_ids?.includes(event.userId)) {
+    let channel = event.channelId ? stores.channel(event.channelId) : undefined;
+    if ((!channel || Number(channel.type) !== 1 || (event.userId && !channelHasRecipient(channel, event.userId))) && event.userId) {
+        channel = stores.channels().find(ch => Number(ch?.type) === 1 && channelHasRecipient(ch, event.userId!));
+    }
+    if (!channel || channel.guild_id) {
         native.showToast?.("Select a user from their direct message.", "info");
         return;
     }
-    return jump({ ...event, guildId: undefined });
+    return jump({ ...event, channelId: String(channel.id), guildId: undefined });
 }
 
 async function jumpToMessageAuthor(event: Equicord.UiClickEvent, first: boolean) {
     const { channelId, messageId } = event;
-    if (!channelId || !messageId) return;
+    if (!channelId) return;
     const guildId = stores.channel(channelId)?.guild_id ?? event.guildId;
-    const authorId = stores.message(channelId, messageId)?.author?.id ?? event.userId;
-    if (!authorId || !guildId) return;
+    const msg = messageId ? (stores.message(channelId, messageId) ?? await getContextMessage(event)) : undefined;
+    const authorId = msg?.author?.id ?? event.userId;
+    if (!authorId || !guildId) {
+        native.showToast?.("Jump to author's message is only available in server channels.", "info");
+        return;
+    }
 
     try {
         const { body } = await RestAPI.get<{ messages?: { id: string; author?: { id?: string; }; }[][]; }>({
             url: `/guilds/${guildId}/messages/search`,
             query: { channel_id: channelId, author_id: authorId, sort_by: "timestamp", sort_order: first ? "asc" : "desc" },
         });
-        const target = body?.messages?.flat().find(message => message.author?.id === authorId);
-        if (target) openMessage(guildId, channelId, target.id);
-        else native.showToast?.("No messages from this user in this channel.", "info");
+        const target = body?.messages?.flat().find(message => message.author?.id === authorId) ?? body?.messages?.[0]?.[0];
+        if (target?.id) openMessage(guildId, channelId, target.id);
+        else native.showToast?.("No messages found from this user in this channel.", "info");
     } catch {
-        native.showToast?.("Could not search for messages.", "danger");
+        native.showToast?.("Failed to search for messages.", "danger");
     }
 }
 
@@ -72,10 +88,12 @@ definePlugin({
     ],
 
     start() {
-        cleanups.push(
-            ui.contextMenus.add("channel-context", { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-first", label: "Jump To First Message", onClick: jumpToFirst }),
-            ui.contextMenus.add("channel-context", { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-last", label: "Jump To Last Message", onClick: jumpToLast }),
-        );
+        for (const navId of ["channel-context", "gdm-context", "thread-context"]) {
+            cleanups.push(
+                ui.contextMenus.add(navId, { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-first", label: "Jump To First Message", onClick: jumpToFirst }),
+                ui.contextMenus.add(navId, { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-last", label: "Jump To Last Message", onClick: jumpToLast }),
+            );
+        }
         cleanups.push(
             ui.contextMenus.add("user-context", { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-user-first", label: "Jump To First DM", onClick: event => jumpToDm(event, jumpToFirst) }),
             ui.contextMenus.add("user-context", { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-user-last", label: "Jump To Last DM", onClick: event => jumpToDm(event, jumpToLast) }),

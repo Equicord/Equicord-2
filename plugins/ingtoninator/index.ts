@@ -4,7 +4,7 @@ const settings = definePluginSettings({
     showIcon: {
         type: OptionType.BOOLEAN,
         default: true,
-        description: "Show a button to toggle the Ingtoninator.",
+        description: "Show a button to toggle the Ingtoninator plugin",
         onChange: syncButton,
     },
     isEnabled: {
@@ -16,6 +16,7 @@ const settings = definePluginSettings({
 });
 
 let removeButton: (() => void) | undefined;
+let running = false;
 
 function buttonState() {
     const active = settings.store.isEnabled;
@@ -23,10 +24,11 @@ function buttonState() {
 }
 
 function refreshButton() {
-    if (removeButton) ui.chatButtons.update("ingtoninator", buttonState());
+    if (running && removeButton) ui.chatButtons.update("ingtoninator", buttonState());
 }
 
 function syncButton() {
+    if (!running) return;
     if (settings.store.showIcon && !removeButton) {
         removeButton = ui.chatButtons.add("ingtoninator", {
             ...buttonState(),
@@ -51,8 +53,12 @@ definePlugin({
     ],
     tags: ["Fun"],
     settings,
-    start: syncButton,
+    start() {
+        running = true;
+        syncButton();
+    },
     stop() {
+        running = false;
         removeButton?.();
         removeButton = undefined;
     },

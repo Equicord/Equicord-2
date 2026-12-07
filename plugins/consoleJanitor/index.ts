@@ -1,7 +1,17 @@
 const { OptionType, definePlugin, definePluginSettings, storage } = equicord;
 
 const LEVELS_KEY = "allowLevel";
-const DEFAULT_LEVELS: Record<string, boolean> = {
+
+interface AllowLevels {
+    error: boolean;
+    warn: boolean;
+    trace: boolean;
+    log: boolean;
+    info: boolean;
+    debug: boolean;
+}
+
+const DEFAULT_LEVELS: AllowLevels = {
     error: true,
     warn: false,
     trace: false,
@@ -9,6 +19,39 @@ const DEFAULT_LEVELS: Record<string, boolean> = {
     info: false,
     debug: false,
 };
+
+const LEVEL_KEYS: readonly (keyof AllowLevels)[] = ["error", "warn", "trace", "log", "info", "debug"];
+const logAllow = new Set<string>();
+
+function loadAllowLevels(): AllowLevels {
+    return { ...DEFAULT_LEVELS, ...storage.get<Partial<AllowLevels>>(LEVELS_KEY, {}) };
+}
+
+function rebuildWhitelist(raw: string): void {
+    logAllow.clear();
+    for (const part of (raw || "").split(";")) {
+        const trimmed = part.trim();
+        if (trimmed) logAllow.add(trimmed);
+    }
+}
+
+function shouldLog(loggerName: string, level: keyof AllowLevels): boolean {
+    return logAllow.has(loggerName) || loadAllowLevels()[level] === true;
+}
+
+const NOISY_PATTERNS = [
+    'react-spring: The "interpolate" function is deprecated in v10',
+    "Window state not initialized",
+    "is not a valid locale.",
+    "AppCrashedFatalReport: getLastCrash not supported.",
+    "Tried getting Dispatch instance before instantiated",
+    "Unable to determine render window for element",
+    "[analytics] failed to send analytics events query:",
+    "Slow dispatch on",
+];
+
+type ConsoleMethod = "log" | "info" | "warn" | "error" | "debug";
+let origConsole: Partial<Record<ConsoleMethod, (...args: unknown[]) => void>> | null = null;
 
 const settings = definePluginSettings({
     disableLoggers: {
@@ -27,29 +70,37 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "Semicolon (;) separated list of loggers to allow even if others are hidden",
         default: "GatewaySocket; Routing/Utils",
+        onChange(newVal: string) {
+            rebuildWhitelist(newVal);
+        },
     },
     allowLevel: {
         type: OptionType.COMPONENT,
-        description: "Allowed console log levels",
+        description: "Always allow loggers of these types",
         render(): Equicord.UiNode {
-            const levels = { ...DEFAULT_LEVELS, ...storage.get<Record<string, boolean>>(LEVELS_KEY, {}) };
+            const levels = loadAllowLevels();
             return {
                 type: "stack",
-                children: Object.keys(DEFAULT_LEVELS).map(lvl => ({
-                    type: "switch" as const,
-                    id: `cj-lvl-${lvl}`,
-                    label: lvl.toUpperCase(),
-                    value: Boolean(levels[lvl]),
-                    action: `toggle:${lvl}`,
-                })),
+                gap: 6,
+                children: [
+                    { type: "heading", title: "Filter List", description: "Always allow loggers of these types" },
+                    ...LEVEL_KEYS.map(lvl => ({
+                        type: "switch" as const,
+                        id: `cj-lvl-${lvl}`,
+                        label: lvl[0].toUpperCase() + lvl.slice(1),
+                        value: Boolean(levels[lvl]),
+                        action: `toggle:${lvl}`,
+                    })),
+                ],
             };
         },
         onAction(action: string) {
             if (action.startsWith("toggle:")) {
-                const lvl = action.slice(7);
-                const levels = { ...DEFAULT_LEVELS, ...storage.get<Record<string, boolean>>(LEVELS_KEY, {}) };
+                const lvl = action.slice(7) as keyof AllowLevels;
+                if (!LEVEL_KEYS.includes(lvl)) return;
+                const levels = loadAllowLevels();
                 levels[lvl] = !levels[lvl];
-                storage.set(LEVELS_KEY, levels);
+                storage.set(LEVELS_KEY, levels as unknown as Equicord.Json);
             }
         },
     },
@@ -64,4 +115,45 @@ definePlugin({
         { name: "sadan", id: "521819891141967883" },
     ],
     settings,
+
+    start() {
+        rebuildWhitelist(settings.store.whitelistedLoggers);
+        try {
+            const methods: ConsoleMethod[] = ["log", "info", "warn", "error", "debug"];
+            const saved: Partial<Record<ConsoleMethod, (...args: unknown[]) => void>> = {};
+            for (const method of methods) {
+                const fn = console[method];
+                if (typeof fn !== "function") continue;
+                saved[method] = fn;
+                console[method] = (...args: unknown[]) => {
+                    const text = args.map(a => (typeof a === "string" ? a : "")).join(" ");
+                    if (NOISY_PATTERNS.some(pattern => text.includes(pattern))) return;
+                    if (settings.store.disableSpotifyLogger && /\bSpotify\b/.test(text)) return;
+                    if (settings.store.disableLoggers) {
+                        const tagMatch = /^\[([^\]]+)\]/.exec(text.trim());
+                        const loggerName = tagMatch?.[1] ?? "";
+                        if (!shouldLog(loggerName, method)) return;
+                    }
+                    fn.apply(console, args);
+                };
+            }
+            origConsole = saved;
+        } catch {
+            origConsole = null;
+        }
+    },
+
+    stop() {
+        if (origConsole) {
+            try {
+                for (const [method, fn] of Object.entries(origConsole) as [ConsoleMethod, (...args: unknown[]) => void][]) {
+                    if (fn) console[method] = fn;
+                }
+            } catch {
+                // ignore read-only console
+            }
+            origConsole = null;
+        }
+        logAllow.clear();
+    },
 });

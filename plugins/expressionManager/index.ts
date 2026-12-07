@@ -1,24 +1,16 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native, RestAPI } = equicord;
 
-const settings = definePluginSettings({
-    editAndDelete: {
-        type: OptionType.BOOLEAN,
-        description: 'Add "Edit" and "Delete" options to the expression picker context menu',
-        default: true,
-    },
-    stickerCopyAndOpen: {
-        type: OptionType.BOOLEAN,
-        description: 'Add "Copy Sticker Link" and "Open Sticker Link" options to the sticker context menu',
-        default: true,
-    },
-    recents: {
-        type: OptionType.BOOLEAN,
-        description: 'Add "Remove from Recents" option to the context menu of frequently used expressions',
-        default: true,
-    },
-});
+const STICKER_EXT_MAP: Record<number, string> = {
+    1: "png",
+    2: "png",
+    3: "json",
+    4: "gif",
+};
 
-const cleanups: (() => void)[] = [];
+const CUSTOM_EMOJI_RE = /<(a?):([a-zA-Z0-9_]+)(?:~\d+)?:(\d{17,20})>/g;
+const EMOJI_URL_RE = /https:\/\/cdn\.discordapp\.com\/emojis\/(\d{17,20})\.\w+[^\s)"]*/g;
 
 interface FoundExpression {
     kind: "emojis" | "stickers";
@@ -26,59 +18,272 @@ interface FoundExpression {
     name: string;
     url: string;
     guildId?: string;
+    formatType?: number;
 }
 
-const CUSTOM_EMOJI_RE = /<(a?):([a-zA-Z0-9_]+):(\d{17,20})>/g;
+function formatEmojiURL(id: string, size = 128): string {
+    return `https://cdn.discordapp.com/emojis/${id}.webp?size=${size}&lossless=true&animated=true`;
+}
 
-function collectExpressions(event: Equicord.UiClickEvent): FoundExpression[] {
+function formatStickerURL(id: string, formatType = 1, size = 512): string {
+    const ext = STICKER_EXT_MAP[formatType] ?? "png";
+    return `https://media.discordapp.net/stickers/${id}.${ext}?size=${size}&lossless=true&animated=true`;
+}
+
+async function collectExpressions(event: Equicord.UiClickEvent): Promise<FoundExpression[]> {
     const results: FoundExpression[] = [];
+    const seen = new Set<string>();
+    const add = (item: FoundExpression) => {
+        const key = `${item.kind}:${item.id}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        results.push(item);
+    };
+
     const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
-    const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+    const rawMsg = await getContextMessage(event);
+    const msg = rawMsg?.message_snapshots?.[0]?.message ?? rawMsg;
 
     if (msg) {
-        if (Array.isArray(msg.sticker_items)) {
-            for (const s of msg.sticker_items) {
-                if (!s?.id) continue;
-                results.push({
-                    kind: "stickers",
-                    id: String(s.id),
-                    name: String(s.name || s.id),
-                    url: `https://media.discordapp.net/stickers/${s.id}.png`,
+        const stickerItems = Array.isArray(msg.sticker_items) ? msg.sticker_items : Array.isArray(msg.stickerItems) ? msg.stickerItems : [];
+        for (const s of stickerItems) {
+            if (!s?.id) continue;
+            const formatType = Number(s.format_type ?? 1);
+            add({
+                kind: "stickers",
+                id: String(s.id),
+                name: String(s.name || s.id),
+                url: formatStickerURL(String(s.id), formatType, 512),
+                guildId,
+                formatType,
+            });
+        }
+
+        if (typeof msg.content === "string") {
+            for (const m of msg.content.matchAll(CUSTOM_EMOJI_RE)) {
+                add({
+                    kind: "emojis",
+                    id: m[3],
+                    name: m[2],
+                    url: formatEmojiURL(m[3], 128),
                     guildId,
                 });
             }
-        }
-        if (typeof msg.content === "string") {
-            for (const m of msg.content.matchAll(CUSTOM_EMOJI_RE)) {
-                const animated = m[1] === "a";
-                const name = m[2];
-                const id = m[3];
-                results.push({
+            for (const m of msg.content.matchAll(EMOJI_URL_RE)) {
+                const parsedName = URL.parse(m[0])?.searchParams.get("name") || "FakeNitroEmoji";
+                add({
                     kind: "emojis",
-                    id,
-                    name,
-                    url: `https://cdn.discordapp.com/emojis/${id}.${animated ? "gif" : "png"}`,
+                    id: m[1],
+                    name: parsedName,
+                    url: formatEmojiURL(m[1], 128),
                     guildId,
                 });
             }
         }
     }
 
-    if (event.value && guildId && /^\d+$/.test(event.value)) {
-        const guild = stores.guild(guildId);
-        const sticker = guild?.stickers?.find((item: any) => item?.id === event.value);
-        if (sticker) {
-            const format = ({ 1: "png", 2: "png", 3: "json", 4: "gif" } as const)[sticker.format_type as 1 | 2 | 3 | 4] ?? "png";
-            results.push({ kind: "stickers", id: sticker.id, name: sticker.name, url: `https://media.discordapp.net/stickers/${sticker.id}.${format}`, guildId });
+    if (event.value) {
+        const val = String(event.value).trim();
+        const urlEmojiMatch = val.match(/\/emojis\/(\d{17,20})\.\w+/);
+        if (urlEmojiMatch) {
+            const id = urlEmojiMatch[1];
+            const name = URL.parse(val)?.searchParams.get("name") || "Emoji";
+            add({ kind: "emojis", id, name, url: formatEmojiURL(id, 128), guildId });
         }
-        const emoji = guild?.emojis?.find((item: any) => item?.id === event.value);
-        if (emoji) {
-            results.push({ kind: "emojis", id: emoji.id, name: emoji.name, url: `https://cdn.discordapp.com/emojis/${emoji.id}.${emoji.animated ? "gif" : "png"}`, guildId });
+
+        if (/^\d{17,20}$/.test(val)) {
+            const guildsToCheck = guildId ? [stores.guild(guildId), ...stores.guilds()] : stores.guilds();
+            for (const guild of guildsToCheck) {
+                if (!guild) continue;
+                const sticker = Array.isArray(guild.stickers) ? guild.stickers.find((item: any) => String(item?.id) === val) : undefined;
+                if (sticker) {
+                    const formatType = Number(sticker.format_type ?? 1);
+                    add({
+                        kind: "stickers",
+                        id: String(sticker.id),
+                        name: String(sticker.name || sticker.id),
+                        url: formatStickerURL(String(sticker.id), formatType, 512),
+                        guildId: guild.id,
+                        formatType,
+                    });
+                    break;
+                }
+                const emoji = Array.isArray(guild.emojis) ? guild.emojis.find((item: any) => String(item?.id) === val) : undefined;
+                if (emoji) {
+                    add({
+                        kind: "emojis",
+                        id: String(emoji.id),
+                        name: String(emoji.name || emoji.id),
+                        url: formatEmojiURL(String(emoji.id), 128),
+                        guildId: guild.id,
+                    });
+                    break;
+                }
+            }
         }
     }
 
     return results;
 }
+
+const cleanups: (() => void)[] = [];
+
+function clearMenus(): void {
+    while (cleanups.length) cleanups.pop()?.();
+}
+
+function registerMenus(): void {
+    clearMenus();
+
+    const cloneHandler = async (event: Equicord.UiClickEvent) => {
+        const items = (await collectExpressions(event)).filter(i => !(i.kind === "stickers" && i.formatType === 3));
+        if (!items.length) {
+            native.showToast?.("ExpressionManager: no cloneable emoji or sticker found in context", "warning");
+            return;
+        }
+        const urls = items.map(i => i.url);
+        native.copyToClipboard?.(urls.join("\n"));
+        const preview = items.slice(0, 8).map(i => `• ${i.name} (${i.kind === "emojis" ? "emoji" : "sticker"}): ${i.url}`).join("\n");
+        ui.modals.alert(
+            "ExpressionManager — Cloned URLs Copied",
+            `Copied ${items.length} expression CDN URL(s) to clipboard:\n\n${preview}`,
+        );
+    };
+
+    for (const navId of ["expression-picker", "message", "image-context", "forum-tag"]) {
+        cleanups.push(
+            ui.contextMenus.add(navId, {
+                icon: "icons/ReactionPlus.svg",
+                id: "vc-em-clone",
+                label: "Clone Emoji / Sticker",
+                onClick: cloneHandler,
+            }),
+        );
+    }
+
+    if (settings.store.stickerCopyAndOpen) {
+        const copyStickerLink = async (event: Equicord.UiClickEvent) => {
+            const stickers = (await collectExpressions(event)).filter(i => i.kind === "stickers" && i.formatType !== 3);
+            if (!stickers.length) {
+                native.showToast?.("ExpressionManager: no sticker found in context (use /stickerurl <name>)", "warning");
+                return;
+            }
+            native.copyToClipboard?.(stickers.map(s => s.url).join("\n"));
+            native.showToast?.(
+                stickers.length === 1 ? "Link copied!" : `Copied ${stickers.length} sticker links!`,
+                "success",
+            );
+        };
+        const openStickerLink = async (event: Equicord.UiClickEvent) => {
+            const stickers = (await collectExpressions(event)).filter(i => i.kind === "stickers" && i.formatType !== 3);
+            if (!stickers.length) {
+                native.showToast?.("ExpressionManager: no sticker found in context", "warning");
+                return;
+            }
+            native.openExternal?.(stickers[0].url);
+        };
+
+        for (const navId of ["expression-picker", "message"]) {
+            cleanups.push(
+                ui.contextMenus.add(navId, {
+                    icon: "icons/Link.svg",
+                    id: "vc-copy-sticker-link",
+                    label: "Copy Sticker Link",
+                    onClick: copyStickerLink,
+                }),
+                ui.contextMenus.add(navId, {
+                    icon: "icons/LinkExternalSmall.svg",
+                    id: "vc-open-sticker-link",
+                    label: "Open Sticker Link",
+                    onClick: openStickerLink,
+                }),
+            );
+        }
+    }
+
+    if (settings.store.editAndDelete) {
+        cleanups.push(
+            ui.contextMenus.add("expression-picker", {
+                icon: "icons/Pencil.svg",
+                id: "vc-em-edit",
+                label: "Edit Expression",
+                async onClick(event) {
+                    const items = await collectExpressions(event);
+                    const target = items.find(i => i.guildId);
+                    if (!target?.guildId) {
+                        native.showToast?.("ExpressionManager: select a server emoji or sticker to edit", "warning");
+                        return;
+                    }
+                    const nextName = (native.readClipboard?.() ?? "").trim();
+                    if (!/^[a-zA-Z0-9_]{2,32}$/.test(nextName)) {
+                        native.showToast?.("Copy a valid new name (2-32 alphanumeric/underscore chars) to clipboard first.", "info");
+                        return;
+                    }
+                    const kindLabel = target.kind === "emojis" ? "Emoji" : "Sticker";
+                    ui.modals.confirm({
+                        title: `Rename ${target.name}`,
+                        body: `Rename server ${kindLabel.toLowerCase()} "${target.name}" to "${nextName}"?`,
+                        confirmText: "Rename",
+                        onConfirm() {
+                            void RestAPI.patch({
+                                url: `/guilds/${target.guildId}/${target.kind}/${target.id}`,
+                                body: { name: nextName },
+                            })
+                                .then(() => native.showToast?.(`${kindLabel} renamed to "${nextName}".`, "success"))
+                                .catch(() => native.showToast?.(`Failed to rename ${kindLabel.toLowerCase()}.`, "critical"));
+                        },
+                    });
+                },
+            }),
+            ui.contextMenus.add("expression-picker", {
+                icon: "icons/Trash.svg",
+                id: "vc-em-delete",
+                label: "Delete Expression",
+                danger: true,
+                async onClick(event) {
+                    const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
+                    const items = await collectExpressions(event);
+                    const target = items.find(item => item.guildId && (!guildId || item.guildId === guildId));
+                    if (!target?.guildId) {
+                        native.showToast?.("ExpressionManager: no server emoji or sticker found to delete", "warning");
+                        return;
+                    }
+                    const kindLabel = target.kind === "emojis" ? "Emoji" : "Sticker";
+                    ui.modals.confirm({
+                        title: `Delete ${target.name}`,
+                        body: `Are you sure you want to delete this ${kindLabel.toLowerCase()}?`,
+                        confirmText: "Delete",
+                        onConfirm() {
+                            void RestAPI.del(`/guilds/${target.guildId}/${target.kind}/${target.id}`)
+                                .then(() => native.showToast?.(`${kindLabel} deleted successfully.`, "success"))
+                                .catch(() => native.showToast?.(`Failed to delete ${kindLabel}`, "critical"));
+                        },
+                    });
+                },
+            }),
+        );
+    }
+}
+
+const settings = definePluginSettings({
+    editAndDelete: {
+        type: OptionType.BOOLEAN,
+        description: 'Add "Edit" and "Delete" options to the expression picker context menu',
+        default: true,
+        onChange: () => registerMenus(),
+    },
+    stickerCopyAndOpen: {
+        type: OptionType.BOOLEAN,
+        description: 'Add "Copy Sticker Link" and "Open Sticker Link" options to the sticker context menu',
+        default: true,
+        onChange: () => registerMenus(),
+    },
+    recents: {
+        type: OptionType.BOOLEAN,
+        description: 'Add "Remove from Recents" option to the context menu of frequently used expressions',
+        default: true,
+    },
+});
 
 definePlugin({
     name: "ExpressionManager",
@@ -93,92 +298,11 @@ definePlugin({
     settings,
 
     start() {
-        cleanups.push(
-            ui.contextMenus.add("expression-picker", {
-                icon: "icons/ReactionPlus.svg",
-                id: "vc-clone-expression",
-                label: "Clone Emoji / Sticker",
-                onClick(event) {
-                    const items = collectExpressions(event);
-                    if (!items.length) {
-                        native.showToast?.("ExpressionManager: no emoji or sticker found in context", "warning");
-                        return;
-                    }
-                    const urls = items.map(i => i.url);
-                    native.copyToClipboard?.(urls.join("\n"));
-                    const preview = items.slice(0, 8).map(i => `• ${i.name} (${i.kind === "emojis" ? "emoji" : "sticker"}): ${i.url}`).join("\n");
-                    ui.modals.alert(
-                        "ExpressionManager — Cloned URLs Copied",
-                        `Copied ${items.length} expression CDN URL(s) to clipboard:\n\n${preview}`,
-                    );
-                },
-            }),
-        );
-        if (settings.store.stickerCopyAndOpen) {
-            cleanups.push(
-                ui.contextMenus.add("expression-picker", {
-                    icon: "icons/Link.svg",
-                    id: "vc-copy-sticker-link",
-                    label: "Copy Sticker Link",
-                    onClick(event) {
-                        const stickers = collectExpressions(event).filter(i => i.kind === "stickers");
-                        if (!stickers.length) {
-                            native.showToast?.("ExpressionManager: no sticker found in context (use /stickerurl <name>)", "warning");
-                            return;
-                        }
-                        native.copyToClipboard?.(stickers.map(s => s.url).join("\n"));
-                        native.showToast?.(
-                            stickers.length === 1
-                                ? `Copied sticker link (${stickers[0].name})`
-                                : `Copied ${stickers.length} sticker links`,
-                            "success",
-                        );
-                    },
-                }),
-            );
-        }
-        if (settings.store.editAndDelete) {
-            cleanups.push(
-                ui.contextMenus.add("expression-picker", {
-                    icon: "icons/Trash.svg",
-                    id: "vc-delete-expression",
-                    label: "Delete Expression",
-                    danger: true,
-                    onClick(event) {
-                        const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
-                        if (!guildId) {
-                            native.showToast?.("ExpressionManager: open a server expression to delete it", "warning");
-                            return;
-                        }
-                        const items = collectExpressions(event);
-                        const target = items.find(item => item.id === event.value && item.guildId === guildId);
-                        if (!target) {
-                            native.showToast?.("ExpressionManager: no server emoji or sticker found to delete", "warning");
-                            return;
-                        }
-                        const kindLabel = target.kind === "emojis" ? "emoji" : "sticker";
-                        ui.modals.confirm({
-                            title: "Delete Server Expression",
-                            body: `Permanently delete ${kindLabel} "${target.name}" (${target.id}) from server ${guildId}?`,
-                            confirmText: "Delete",
-                            onConfirm() {
-                                void RestAPI.del(`/guilds/${guildId}/${target.kind}/${target.id}`)
-                                    .then(() => {
-                                        native.showToast?.(`ExpressionManager: deleted ${kindLabel} "${target.name}"`, "success");
-                                    })
-                                    .catch(() => {
-                                        native.showToast?.(`ExpressionManager: failed to delete ${kindLabel} "${target.name}"`, "danger");
-                                    });
-                            },
-                        });
-                    },
-                }),
-            );
-        }
+        registerMenus();
     },
 
     stop() {
-        while (cleanups.length) cleanups.pop()?.();
+        clearMenus();
     },
 
     commands: [
@@ -196,7 +320,7 @@ definePlugin({
                     const stickers: any[] = Array.isArray(g?.stickers) ? g.stickers : [];
                     const found = stickers.find(s => String(s?.id) === q || String(s?.name ?? "").toLowerCase() === q);
                     if (found?.id) {
-                        const url = `https://media.discordapp.net/stickers/${found.id}.png`;
+                        const url = formatStickerURL(String(found.id), Number(found.format_type ?? 1), 512);
                         native.copyToClipboard?.(url);
                         messages.sendBotMessage(ctx.channelId, `Copied sticker URL (${found.name}): ${url}`);
                         return { cancel: true };

@@ -1,10 +1,12 @@
-const { definePlugin, storage } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, native, files, messages } = equicord;
 
 interface RememberedUser {
     id: string;
     username: string;
     globalName?: string;
+    guildId?: string;
     guildName?: string;
+    isOwner?: boolean;
     lastSeen: number;
 }
 
@@ -14,6 +16,7 @@ const usersMap = new Map<string, RememberedUser>();
 const guildNames = new Map<string, string>();
 let dirty = false;
 let saveTimer: number | null = null;
+let filterQuery = "";
 
 function loadStored(): void {
     usersMap.clear();
@@ -25,7 +28,9 @@ function loadStored(): void {
                 id,
                 username: entry.username,
                 globalName: typeof entry.globalName === "string" ? entry.globalName : undefined,
+                guildId: typeof entry.guildId === "string" ? entry.guildId : undefined,
                 guildName: typeof entry.guildName === "string" ? entry.guildName : undefined,
+                isOwner: Boolean(entry.isOwner),
                 lastSeen: typeof entry.lastSeen === "number" ? entry.lastSeen : 0,
             });
         }
@@ -40,22 +45,164 @@ function flush(): void {
     storage.set(STORAGE_KEY, obj as unknown as Equicord.Json);
 }
 
-function remember(user: any, guildId?: string): void {
+function remember(user: any, guildId?: string, isOwner?: boolean): void {
     if (!user || typeof user.id !== "string" || !user.username) return;
+    if (user.bot) return;
     if (usersMap.size >= MAX_USERS && !usersMap.has(user.id)) {
         const oldest = usersMap.keys().next().value;
         if (oldest !== undefined) usersMap.delete(oldest);
     }
     const prev = usersMap.get(user.id);
+    const resolvedGuildName = (guildId ? (guildNames.get(guildId) ?? stores.guild(guildId)?.name) : undefined) ?? prev?.guildName;
     usersMap.set(user.id, {
         id: user.id,
         username: user.username,
         globalName: typeof user.global_name === "string" ? user.global_name : prev?.globalName,
-        guildName: (guildId ? guildNames.get(guildId) : undefined) ?? prev?.guildName,
+        guildId: guildId ?? prev?.guildId,
+        guildName: resolvedGuildName,
+        isOwner: Boolean(isOwner || prev?.isOwner),
         lastSeen: Date.now(),
     });
     dirty = true;
 }
+
+function hydrateFromStores(): void {
+    const meId = stores.me()?.id;
+    for (const g of stores.guilds()) {
+        if (typeof g?.id === "string" && typeof g?.name === "string") {
+            guildNames.set(g.id, g.name);
+        }
+        if (typeof g?.owner_id === "string") {
+            const owner = stores.user(g.owner_id);
+            if (owner) remember(owner, g.id, true);
+        }
+        if (meId && g?.owner_id === meId && Array.isArray(g.members)) {
+            for (const m of g.members.slice(0, 1000)) {
+                if (m?.user) remember(m.user, g.id, m.user.id === g.owner_id);
+            }
+        }
+    }
+}
+
+function filteredUsers(query: string): RememberedUser[] {
+    const q = query.trim().toLowerCase();
+    const list = Array.from(usersMap.values()).sort((a, b) => b.lastSeen - a.lastSeen);
+    if (!q) return list;
+    return list.filter(u =>
+        u.username.toLowerCase().includes(q)
+        || (u.globalName?.toLowerCase().includes(q) ?? false)
+        || (u.guildName?.toLowerCase().includes(q) ?? false)
+        || u.id.includes(q),
+    );
+}
+
+const settings = definePluginSettings({
+    rememberedUsers: {
+        type: OptionType.COMPONENT,
+        description: "Browse, search, and export users saved by IRememberYou",
+        render(): Equicord.UiNode {
+            const list = filteredUsers(filterQuery);
+            const shown = list.slice(0, 25);
+            const rows: Equicord.UiNode[] = shown.length === 0
+                ? [{ type: "text", text: usersMap.size === 0 ? "It's empty right now." : "No matching remembered users.", color: "muted" }]
+                : shown.map(u => ({
+                    type: "row" as const,
+                    justify: "between" as const,
+                    gap: 8,
+                    children: [
+                        {
+                            type: "text" as const,
+                            text: `${u.globalName ? `${u.globalName} (@${u.username})` : u.username}${u.isOwner ? " (owner)" : ""} — ${u.guildName || "DM"} (${u.id})`,
+                        },
+                        {
+                            type: "button" as const,
+                            id: `copy-${u.id}`,
+                            label: "Copy ID",
+                            icon: "icons/Copy.svg",
+                            variant: "secondary" as const,
+                            size: "small" as const,
+                            action: `copy:${u.id}`,
+                        },
+                    ],
+                }));
+
+            return {
+                type: "stack",
+                gap: 8,
+                children: [
+                    {
+                        type: "heading",
+                        title: `I Remember You (${usersMap.size} saved)`,
+                        description: "Provides a list of users you have communicated with, mentioned, or who own servers you belong to.",
+                    },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            {
+                                type: "input",
+                                id: "filter-users",
+                                value: filterQuery,
+                                placeholder: "Filter by username, server, or ID",
+                                action: "filter",
+                            },
+                            {
+                                type: "button",
+                                id: "export-users",
+                                label: "Export JSON",
+                                icon: "icons/Download.svg",
+                                variant: "secondary",
+                                size: "small",
+                                action: "export",
+                            },
+                            {
+                                type: "button",
+                                id: "clear-users",
+                                label: "Clear",
+                                icon: "icons/Trash.svg",
+                                variant: "danger_secondary",
+                                size: "small",
+                                action: "clear",
+                            },
+                        ],
+                    },
+                    {
+                        type: "card",
+                        bordered: true,
+                        gap: 4,
+                        children: [
+                            ...rows,
+                            ...(list.length > shown.length
+                                ? [{ type: "text" as const, text: `Showing ${shown.length} of ${list.length} users.`, color: "muted" as const }]
+                                : []),
+                        ],
+                    },
+                ],
+            };
+        },
+        onAction(action: string, value?: string) {
+            if (action === "filter") {
+                filterQuery = value ?? "";
+            } else if (action.startsWith("copy:")) {
+                const id = action.slice(5);
+                native.copyToClipboard?.(id);
+                native.showToast?.("User ID copied to clipboard", "success");
+            } else if (action === "export") {
+                flush();
+                const obj: Record<string, RememberedUser> = {};
+                for (const [id, entry] of usersMap) obj[id] = entry;
+                void files.saveJson("irememberyou-users.json", JSON.stringify(obj, null, 2)).then(saved => {
+                    if (saved) native.showToast?.(`Exported ${usersMap.size} remembered user(s)`, "success");
+                });
+            } else if (action === "clear") {
+                usersMap.clear();
+                dirty = true;
+                flush();
+                native.showToast?.("Cleared remembered users list", "info");
+            }
+        },
+    },
+});
 
 definePlugin({
     name: "IRememberYou",
@@ -66,9 +213,11 @@ definePlugin({
         { name: "_.tt", id: "497966466617049089" },
     ],
     tags: ["Chat", "Servers"],
+    settings,
 
     start() {
         loadStored();
+        hydrateFromStores();
         saveTimer = setInterval(flush, 30_000);
     },
 
@@ -80,6 +229,16 @@ definePlugin({
         }
         usersMap.clear();
         guildNames.clear();
+        filterQuery = "";
+    },
+
+    onBeforeMessageSend(channelId, message) {
+        if (!message.content) return;
+        const guildId = stores.channel(channelId)?.guild_id;
+        for (const m of message.content.matchAll(/<@!?(\d{17,23})>/g)) {
+            const u = stores.user(m[1]);
+            if (u) remember(u, guildId);
+        }
     },
 
     gateway: {
@@ -98,7 +257,7 @@ definePlugin({
                 for (const g of data.guilds) {
                     if (typeof g?.id === "string" && typeof g?.name === "string") guildNames.set(g.id, g.name);
                     if (Array.isArray(g?.members)) {
-                        for (const m of g.members) remember(m?.user, g.id);
+                        for (const m of g.members) remember(m?.user, g.id, m?.user?.id === g.owner_id);
                     }
                 }
             }
@@ -107,11 +266,29 @@ definePlugin({
         GUILD_CREATE(g: Record<string, any>) {
             if (typeof g?.id === "string" && typeof g?.name === "string") guildNames.set(g.id, g.name);
             if (Array.isArray(g?.members)) {
-                for (const m of g.members) remember(m?.user, g.id);
+                for (const m of g.members) remember(m?.user, g.id, m?.user?.id === g.owner_id);
             }
         },
-        MESSAGE_CREATE(msg: { author?: any; guild_id?: string }) {
+        MESSAGE_CREATE(msg: { author?: any; guild_id?: string; }) {
             if (msg?.author) remember(msg.author, msg.guild_id);
         },
     },
+
+    commands: [
+        {
+            name: "remembered",
+            description: "Search locally remembered users by username, server, or ID",
+            usage: "/remembered [query]",
+            execute(ctx) {
+                const list = filteredUsers(ctx.rawArgs).slice(0, 15);
+                if (!list.length) {
+                    messages.sendBotMessage(ctx.channelId, "IRememberYou: no matching remembered users found.");
+                    return { cancel: true };
+                }
+                const lines = list.map(u => `• ${u.username}${u.isOwner ? " (owner)" : ""} [${u.id}] — ${u.guildName || "DM"}`);
+                messages.sendBotMessage(ctx.channelId, `Remembered users (${list.length}/${usersMap.size}):\n${lines.join("\n")}`);
+                return { cancel: true };
+            },
+        },
+    ],
 });

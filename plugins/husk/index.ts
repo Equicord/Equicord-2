@@ -22,17 +22,24 @@ const settings = definePluginSettings({
 
 function resolveHuskEmoji(channelId: string): { name: string; id: string; } {
     const wantedName = (settings.store.emojiName || "husk").trim();
-    const fallbackId = String(settings.store.emojiID || "1026532993923293184").trim();
+    const fallbackId = String(settings.store.emojiID ?? "1026532993923293184").trim();
     if (settings.store.findInServer) {
         const guildId = stores.channel(channelId)?.guild_id;
         const guild = guildId ? stores.guild(guildId) : undefined;
         const emojis: any[] = Array.isArray(guild?.emojis) ? guild.emojis : [];
-        const match = emojis.find(e => typeof e?.name === "string" && e.name.toLowerCase() === wantedName.toLowerCase() && e.id);
-        if (match) return { name: String(match.name), id: String(match.id) };
+        const exact = emojis.find(e => e?.name === wantedName && e.id);
+        if (exact) return { name: String(exact.name), id: String(exact.id) };
+        const ci = emojis.find(e => typeof e?.name === "string" && e.name.toLowerCase() === wantedName.toLowerCase() && e.id);
+        if (ci) return { name: String(ci.name), id: String(ci.id) };
     }
     return { name: wantedName, id: fallbackId };
 }
 
+function encodeReaction(emoji: { name: string; id: string; }): string {
+    return encodeURIComponent(emoji.id ? `${emoji.name}:${emoji.id}` : emoji.name);
+}
+
+let active = false;
 let removePopover: (() => void) | null = null;
 
 definePlugin({
@@ -43,28 +50,31 @@ definePlugin({
     settings,
 
     start() {
+        active = true;
         removePopover = ui.messagePopover.add("husk-react", {
-            icon: "icons/ChatSmile.svg",
-            tooltip: "React with Husk",
+            icon: "icons/EmojiFaceWithCrossedOutEyes.svg",
+            tooltip: "Husk",
             label: "Husk",
             async onClick(event) {
                 const channelId = event.channelId || "";
                 const msg = await getContextMessage(event);
+                if (!active) return;
                 const msgId = msg?.id;
                 if (!channelId || !msgId) {
                     native.showToast?.("Husk: no message in context", "warning");
                     return;
                 }
                 const emoji = resolveHuskEmoji(channelId);
-                const encoded = encodeURIComponent(`${emoji.name}:${emoji.id}`);
+                const encoded = encodeReaction(emoji);
                 void RestAPI.put(`/channels/${channelId}/messages/${msgId}/reactions/${encoded}/@me`)
-                    .then(() => native.showToast?.(`Reacted with :${emoji.name}:`, "success"))
-                    .catch(() => native.showToast?.("Husk: failed to add reaction", "danger"));
+                    .then(() => { if (active) native.showToast?.(`Reacted with :${emoji.name}:`, "success"); })
+                    .catch(() => { if (active) native.showToast?.("Husk: failed to add reaction", "danger"); });
             },
         });
     },
 
     stop() {
+        active = false;
         removePopover?.();
         removePopover = null;
     },
@@ -81,9 +91,9 @@ definePlugin({
                     return { cancel: true };
                 }
                 const emoji = resolveHuskEmoji(ctx.channelId);
-                const encoded = encodeURIComponent(`${emoji.name}:${emoji.id}`);
+                const encoded = encodeReaction(emoji);
                 void RestAPI.put(`/channels/${ctx.channelId}/messages/${msgId}/reactions/${encoded}/@me`).catch(() => {
-                    messages.sendBotMessage(ctx.channelId, "Husk: failed to add reaction.");
+                    if (active) messages.sendBotMessage(ctx.channelId, "Husk: failed to add reaction.");
                 });
                 return { cancel: true };
             },

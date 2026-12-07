@@ -1,44 +1,152 @@
-const { definePlugin, ui, stores, messages, native, RestAPI } = equicord;
+const { definePlugin, ui, stores, messages, native, RestAPI, gateway, styles } = equicord;
 
-let removeSection: (() => void) | null = null;
+const STYLE_CSS = `
+.vc-bms-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--text-muted);
+}
+.vc-bms-role {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+}
+.vc-bms-dot {
+    flex-shrink: 0;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: var(--text-muted);
+}
+`;
+
+interface CachedMember {
+    roles: string[];
+    joinedAt?: string;
+}
+
+const memberCache = new Map<string, CachedMember>(); // `${guildId}:${userId}`
+const requestedMembers = new Set<string>();
+const pendingChunks = new Map<string, Array<() => void>>();
+const cleanups: (() => void)[] = [];
+
+function memberKey(guildId: string, userId: string): string {
+    return `${guildId}:${userId}`;
+}
+
+function storeMember(guildId: string, m: any): void {
+    const uid = String(m?.user?.id ?? m?.user_id ?? "");
+    if (!guildId || !uid) return;
+    const key = memberKey(guildId, uid);
+    memberCache.set(key, {
+        roles: Array.isArray(m.roles) ? m.roles.map(String) : [],
+        joinedAt: typeof m.joined_at === "string" ? m.joined_at : undefined,
+    });
+    const waiters = pendingChunks.get(key);
+    if (waiters) {
+        pendingChunks.delete(key);
+        for (const resolve of waiters) resolve();
+    }
+}
+
+function requestMissingMember(guildId: string, userId: string): Promise<void> {
+    const key = memberKey(guildId, userId);
+    if (memberCache.has(key)) return Promise.resolve();
+
+    return new Promise<void>(resolve => {
+        const timer = setTimeout(() => {
+            const list = pendingChunks.get(key);
+            if (list) {
+                const next = list.filter(fn => fn !== finish);
+                if (next.length) pendingChunks.set(key, next);
+                else pendingChunks.delete(key);
+            }
+            resolve();
+        }, 600);
+
+        const finish = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+
+        const list = pendingChunks.get(key) ?? [];
+        list.push(finish);
+        pendingChunks.set(key, list);
+
+        if (!requestedMembers.has(key)) {
+            requestedMembers.add(key);
+            try {
+                // Gateway Op 8: REQUEST_GUILD_MEMBERS
+                gateway.send(8, { guild_id: guildId, user_ids: [userId], limit: 1 });
+            } catch {
+                finish();
+            }
+        }
+    });
+}
+
+function formatJoinDate(iso?: string): string {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+    return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
 
 async function getMutualServerLines(userId: string): Promise<string[]> {
     const lines: string[] = [];
     let mutualGuilds: Set<string> | undefined;
     try {
-        const { body } = await RestAPI.get<{ mutual_guilds?: { id: string }[] }>({
+        const { body } = await RestAPI.get<{ mutual_guilds?: { id: string; }[]; }>({
             url: `/users/${userId}/profile`,
             query: { with_mutual_guilds: true },
         });
-        if (body?.mutual_guilds) mutualGuilds = new Set(body.mutual_guilds.map(guild => guild.id));
+        if (Array.isArray(body?.mutual_guilds)) {
+            mutualGuilds = new Set(body.mutual_guilds.map(g => String(g.id)));
+        }
     } catch {
         // Cached memberships are still available offline.
     }
-    for (const guild of stores.guilds()) {
-        if (mutualGuilds && !mutualGuilds.has(guild.id)) continue;
+
+    const candidateGuilds = stores.guilds().filter(g => !mutualGuilds || mutualGuilds.has(String(g.id)));
+
+    const missingRequests: Promise<void>[] = [];
+    for (const guild of candidateGuilds) {
+        const guildId = String(guild.id);
         const members: any[] = Array.isArray(guild?.members) ? guild.members : [];
-        let m = members.find(x => String(x?.user?.id ?? x?.user_id ?? "") === userId);
-        if (!m && mutualGuilds) {
-            try {
-                const { body } = await RestAPI.get<Record<string, any>>(`/guilds/${guild.id}/members/${userId}`);
-                m = body;
-            } catch {
-                lines.push(`• ${guild.name || guild.id}`);
-                continue;
-            }
+        const found = members.find(x => String(x?.user?.id ?? x?.user_id ?? "") === userId);
+        if (found) {
+            storeMember(guildId, found);
+        } else if (mutualGuilds && !memberCache.has(memberKey(guildId, userId))) {
+            missingRequests.push(requestMissingMember(guildId, userId));
         }
-        if (!m) continue;
-        const roleIds: string[] = Array.isArray(m.roles) ? m.roles.map(String) : [];
-        const rolesMap = new Map<string, string>();
-        for (const r of Array.isArray(guild.roles) ? guild.roles : []) {
-            if (r?.id) rolesMap.set(String(r.id), String(r.name ?? r.id));
+    }
+    if (missingRequests.length) {
+        await Promise.all(missingRequests);
+    }
+
+    for (const guild of candidateGuilds) {
+        const guildId = String(guild.id);
+        const cached = memberCache.get(memberKey(guildId, userId));
+        if (!cached) {
+            if (mutualGuilds) lines.push(`• ${guild.name || guildId}`);
+            continue;
         }
-        const roleNames = roleIds.map(id => rolesMap.get(id) ?? id).slice(0, 5);
-        const roleLabel = roleIds.length
-            ? `${roleIds.length} role${roleIds.length === 1 ? "" : "s"}: ${roleNames.join(", ")}${roleIds.length > 5 ? ", ..." : ""}`
-            : "0 roles";
-        const joined = m.joined_at ? ` | joined ${String(m.joined_at).slice(0, 10)}` : "";
-        lines.push(`• ${guild.name || guild.id} (${roleLabel}${joined})`);
+        const roleIdSet = new Set(cached.roles);
+        const sortedRoles = (Array.isArray(guild.roles) ? [...guild.roles] : [])
+            .filter((r: any) => r?.id && roleIdSet.has(String(r.id)))
+            .sort((a: any, b: any) => Number(b?.position ?? 0) - Number(a?.position ?? 0));
+
+        const shown = sortedRoles.slice(0, 2).map((r: any) => String(r.name ?? r.id));
+        const hiddenCount = Math.max(0, sortedRoles.length - shown.length);
+        const roleLabel = sortedRoles.length
+            ? `${shown.join(", ")}${hiddenCount > 0 ? ` (+${hiddenCount})` : ""}`
+            : "No roles";
+        const joinedStr = formatJoinDate(cached.joinedAt);
+        const meta = joinedStr ? `Joined ${joinedStr} · ${roleLabel}` : roleLabel;
+        lines.push(`• ${guild.name || guildId} — ${meta}`);
     }
     return lines;
 }
@@ -50,34 +158,58 @@ definePlugin({
     authors: [{ name: "Z1xus", id: "377450600797044746" }],
 
     start() {
-        removeSection = ui.profileSections.add("better-mutual-servers", {
-            icon: "icons/Server.svg",
-            label: "Mutual Servers (Roles & Join Dates)",
-            async onClick(event) {
-                const userId = event.userId || stores.me()?.id || "";
-                if (!userId) {
-                    native.showToast?.("No user selected to inspect mutual servers.", "warning");
-                    return;
-                }
-                const user = stores.user(userId);
-                const displayName = user?.global_name || user?.username || userId;
-                const lines = await getMutualServerLines(userId);
-                if (!lines.length) {
-                    native.showToast?.(`No cached mutual servers found for ${displayName}.`, "info");
-                    return;
-                }
-                ui.profileSections.update("better-mutual-servers", { tooltip: "View roles and join dates in shared servers" });
-                ui.modals.alert(
-                    `Mutual Servers — ${displayName} (${lines.length})`,
-                    lines.join("\n"),
-                );
-            },
-        });
+        cleanups.push(
+            styles.register("better-mutual-servers", STYLE_CSS),
+            ui.profileSections.add("better-mutual-servers", {
+                icon: "icons/Server.svg",
+                label: "Mutual Servers (Roles & Join Dates)",
+                tooltip: "View roles and join dates in shared servers",
+                async onClick(event) {
+                    const userId = event.userId || stores.me()?.id || "";
+                    if (!userId) {
+                        native.showToast?.("No user selected to inspect mutual servers.", "warning");
+                        return;
+                    }
+                    const user = stores.user(userId);
+                    const displayName = user?.global_name || user?.username || userId;
+                    const lines = await getMutualServerLines(userId);
+                    if (!lines.length) {
+                        native.showToast?.(`No mutual servers found for ${displayName}.`, "info");
+                        return;
+                    }
+                    ui.modals.alert(
+                        `Mutual Servers — ${displayName} (${lines.length})`,
+                        lines.join("\n"),
+                    );
+                },
+            }),
+        );
     },
 
     stop() {
-        removeSection?.();
-        removeSection = null;
+        while (cleanups.length) cleanups.pop()?.();
+        for (const waiters of pendingChunks.values()) {
+            for (const fn of waiters) fn();
+        }
+        pendingChunks.clear();
+        requestedMembers.clear();
+        memberCache.clear();
+    },
+
+    gateway: {
+        READY() {
+            requestedMembers.clear();
+        },
+        GUILD_MEMBERS_CHUNK(data: { guild_id?: string; members?: any[]; }) {
+            if (!data?.guild_id || !Array.isArray(data.members)) return;
+            for (const m of data.members) storeMember(String(data.guild_id), m);
+        },
+        GUILD_MEMBER_ADD(data: any) {
+            if (data?.guild_id) storeMember(String(data.guild_id), data);
+        },
+        GUILD_MEMBER_UPDATE(data: any) {
+            if (data?.guild_id) storeMember(String(data.guild_id), data);
+        },
     },
 
     commands: [
@@ -91,12 +223,16 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /mutuals <userId>");
                     return { cancel: true };
                 }
-                void getMutualServerLines(userId).then(lines => {
-                    messages.sendBotMessage(
-                        ctx.channelId,
-                        lines.length ? `Mutual servers for ${userId}:\n${lines.join("\n")}` : `No cached mutual servers found for ${userId}.`,
-                    );
-                });
+                void getMutualServerLines(userId)
+                    .then(lines => {
+                        messages.sendBotMessage(
+                            ctx.channelId,
+                            lines.length ? `Mutual servers for ${userId}:\n${lines.join("\n")}` : `No mutual servers found for ${userId}.`,
+                        );
+                    })
+                    .catch(() => {
+                        messages.sendBotMessage(ctx.channelId, `Failed to load mutual servers for ${userId}.`);
+                    });
                 return { cancel: true };
             },
         },

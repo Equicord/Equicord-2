@@ -1,4 +1,18 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, ui, styles, RestAPI, native } = equicord;
+
+const DISCORD_EPOCH = 1420070400000n;
+
+const STYLE_CSS = `
+.vc-betterforwards-footer {
+    margin-top: 3px;
+    margin-left: -2px;
+}
+.vc-betterforwards-embed-name {
+    overflow: hidden;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+`;
 
 const settings = definePluginSettings({
     resendOnFail: {
@@ -29,7 +43,56 @@ const settings = definePluginSettings({
     },
 });
 
-const cachedMessages = new Map<string, { content: string; attachments: string[] }>();
+interface CachedMessage {
+    channelId: string;
+    content: string;
+    attachments: string[];
+}
+
+const cachedMessages = new Map<string, CachedMessage>();
+const cleanups: (() => void)[] = [];
+
+function extractSnowflakeDate(snowflake: string): string {
+    try {
+        const ms = Number((BigInt(snowflake) >> 22n) + DISCORD_EPOCH);
+        return Number.isFinite(ms) ? new Date(ms).toLocaleString() : "Unknown";
+    } catch {
+        return "Unknown";
+    }
+}
+
+function cacheMessage(msg: Record<string, any>): void {
+    if (typeof msg?.id !== "string") return;
+    if (cachedMessages.size >= 1000 && !cachedMessages.has(msg.id)) {
+        const oldest = cachedMessages.keys().next().value;
+        if (oldest !== undefined) cachedMessages.delete(oldest);
+    }
+    const contentMessage = msg.message_snapshots?.[0]?.message ?? msg;
+    const attachments = Array.isArray(contentMessage.attachments)
+        ? contentMessage.attachments.map((a: any) => a?.url).filter((u: unknown): u is string => typeof u === "string")
+        : [];
+    cachedMessages.set(msg.id, {
+        channelId: typeof msg.channel_id === "string" ? msg.channel_id : "",
+        content: typeof contentMessage.content === "string" ? contentMessage.content : "",
+        attachments,
+    });
+}
+
+function resolveOriginalMessage(channelId: string | undefined, messageId: string): CachedMessage | null {
+    const stored = channelId ? stores.message(channelId, messageId) : undefined;
+    if (stored) {
+        const contentMessage = stored.message_snapshots?.[0]?.message ?? stored;
+        const attachments = Array.isArray(contentMessage.attachments)
+            ? contentMessage.attachments.map((a: any) => a?.url).filter((u: unknown): u is string => typeof u === "string")
+            : [];
+        return {
+            channelId: String(stored.channel_id ?? channelId ?? ""),
+            content: typeof contentMessage.content === "string" ? contentMessage.content : "",
+            attachments,
+        };
+    }
+    return cachedMessages.get(messageId) ?? null;
+}
 
 definePlugin({
     name: "BetterForwards",
@@ -44,51 +107,128 @@ definePlugin({
     tags: ["Chat", "Utility"],
     settings,
 
+    start() {
+        cleanups.push(
+            styles.register("better-forwards", STYLE_CSS),
+            ui.contextMenus.add("message", {
+                id: "vc-better-forwards-origin",
+                label: "View Forward Origin",
+                icon: "icons/ChatArrowRight.svg",
+                async onClick(event) {
+                    if (!event.channelId || !event.messageId) {
+                        native.showToast?.("BetterForwards: no message selected.", "warning");
+                        return;
+                    }
+                    const msg = stores.message(event.channelId, event.messageId);
+                    const ref = msg?.message_reference;
+                    if (!ref || ref.type !== 1) {
+                        native.showToast?.("BetterForwards: this message is not a forward.", "info");
+                        return;
+                    }
+                    const originGuildId = ref.guild_id ? String(ref.guild_id) : undefined;
+                    const originChannelId = String(ref.channel_id ?? "");
+                    const originMessageId = String(ref.message_id ?? "");
+
+                    let guildName = originGuildId ? stores.guild(originGuildId)?.name : undefined;
+                    if (originGuildId && !guildName) {
+                        try {
+                            const res = await RestAPI.get({ url: `/guilds/${originGuildId}/widget.json` });
+                            if (res.ok && typeof res.body?.name === "string") {
+                                guildName = res.body.name;
+                            }
+                        } catch { }
+                    }
+
+                    const originChannel = originChannelId ? stores.channel(originChannelId) : undefined;
+                    const channelLabel = originChannel?.name
+                        ? `#${originChannel.name}`
+                        : (originGuildId ? `Unknown channel (${originChannelId})` : `DM (${originChannelId})`);
+                    const timestamp = originMessageId ? extractSnowflakeDate(originMessageId) : "Unknown";
+                    const jumpUrl = `https://discord.com/channels/${originGuildId ?? "@me"}/${originChannelId}/${originMessageId}`;
+
+                    ui.modals.confirm({
+                        title: "Forwarded Message Origin",
+                        body: [
+                            originGuildId ? `Server: ${guildName ?? `Unknown server (${originGuildId})`}` : "Server: Direct Message",
+                            `Channel: ${channelLabel}`,
+                            `Original Time: ${timestamp}`,
+                            `Message ID: ${originMessageId || "Unknown"}`,
+                        ].join("\n"),
+                        confirmText: "Copy Jump Link",
+                        onConfirm() {
+                            if (native.copyToClipboard?.(jumpUrl)) {
+                                native.showToast?.("Copied original message link", "success");
+                            }
+                        },
+                    });
+                },
+            }),
+        );
+    },
+
     stop() {
+        while (cleanups.length) cleanups.pop()?.();
         cachedMessages.clear();
     },
 
     gateway: {
         MESSAGE_CREATE(msg: Record<string, any>) {
-            if (typeof msg?.id !== "string") return;
-            if (cachedMessages.size >= 1000) {
-                const oldest = cachedMessages.keys().next().value;
-                if (oldest !== undefined) cachedMessages.delete(oldest);
-            }
-            const attachments = Array.isArray(msg.attachments)
-                ? msg.attachments.map((a: any) => a?.url).filter((u: unknown): u is string => typeof u === "string")
-                : [];
-            cachedMessages.set(msg.id, {
-                content: typeof msg.content === "string" ? msg.content : "",
-                attachments,
-            });
+            cacheMessage(msg);
+        },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            cacheMessage(msg);
         },
     },
 
     onBeforeRestRequest(req) {
         if (!settings.store.resendOnFail) return;
         if (req.method !== "POST" || !req.body || typeof req.body !== "object") return;
-        if (!/^\/channels\/\d+\/messages$/.test(req.url)) return;
+        const urlMatch = req.url.match(/^\/channels\/(\d+)\/messages(?:\?|$)/);
+        if (!urlMatch) return;
+        const destChannelId = urlMatch[1];
+
         // Discord message forwards set message_reference.type === 1 (FORWARD).
         const ref = req.body.message_reference;
         if (!ref || ref.type !== 1 || typeof ref.message_id !== "string") return;
-        const orig = cachedMessages.get(ref.message_id);
-        if (!orig) return;
-        const preface = settings.store.forwardPreface === "-#" ? "-# " : "> ";
-        const lines: string[] = [];
-        if (orig.content) {
-            lines.push(
-                orig.content
-                    .split("\n")
-                    .map(line => `${preface}${line}`)
-                    .join("\n"),
-            );
-        }
-        if (orig.attachments.length > 0) lines.push(orig.attachments.join("\n"));
-        if (lines.length === 0) return;
 
-        // Convert to a plain quoted resend so NSFW/cross-channel forward restrictions never block it.
+        // Only rewrite forwards that would fail due to NSFW -> non-NSFW restrictions.
+        const sourceChannelId = typeof ref.channel_id === "string" ? ref.channel_id : undefined;
+        const sourceChannel = sourceChannelId ? stores.channel(sourceChannelId) : undefined;
+        const destChannel = stores.channel(destChannelId);
+        if (!sourceChannel?.nsfw || destChannel?.nsfw) return;
+
+        const orig = resolveOriginalMessage(sourceChannelId, ref.message_id);
+        if (!orig) return;
+
+        const preface = settings.store.forwardPreface === "-#" ? "-#" : ">";
+        const newLine = `\n${preface} `;
+        const trimmedContent = orig.content.trim();
+        const originRef = sourceChannelId || orig.channelId || destChannelId;
+        const prefix = `${newLine}*Forwarded from <#${originRef}>*${trimmedContent ? `${newLine}${trimmedContent.replaceAll("\n", newLine)}` : ""}`;
+        const additionalMessage = typeof req.body.content === "string" ? req.body.content.trim() : "";
+        const suffix = additionalMessage ? `\n${additionalMessage}` : "";
+
+        if (!trimmedContent && orig.attachments.length === 0 && !additionalMessage) return;
+
         delete req.body.message_reference;
-        req.body.content = lines.join("\n");
+        if (orig.attachments.length > 0) {
+            const chunkSize = 5;
+            const firstGroup = orig.attachments.slice(0, chunkSize);
+            let firstText = `${prefix}${newLine}Attachments:${newLine}${firstGroup.join(newLine)}`;
+            if (orig.attachments.length <= chunkSize) firstText += suffix;
+            req.body.content = firstText;
+
+            for (let i = chunkSize; i < orig.attachments.length; i += chunkSize) {
+                const group = orig.attachments.slice(i, i + chunkSize);
+                let chunkText = `${newLine}${group.join(newLine)}`;
+                if (i + chunkSize >= orig.attachments.length) chunkText += suffix;
+                void RestAPI.post({
+                    url: `/channels/${destChannelId}/messages`,
+                    body: { content: chunkText },
+                }).catch(() => { });
+            }
+        } else {
+            req.body.content = prefix + suffix;
+        }
     },
 });

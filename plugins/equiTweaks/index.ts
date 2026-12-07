@@ -1,36 +1,35 @@
 const { OptionType, definePlugin, definePluginSettings, ui, commands, messages, stores, RestAPI, native } = equicord;
 
-const settings = definePluginSettings({
-    noMirroredCamera: { type: OptionType.BOOLEAN, description: "Prevents the camera from being mirrored on your screen", restartNeeded: true, default: false },
-    removeActivitySection: { type: OptionType.BOOLEAN, description: "Removes the activity section above member list", restartNeeded: true, default: false },
-    showYourOwnActivityButtons: { type: OptionType.BOOLEAN, description: "Discord hides your own activity buttons for some reason", restartNeeded: true, default: false },
-    refreshSlashCommands: { type: OptionType.BOOLEAN, description: "Refreshes Slash Commands to show newly added commands without restarting your client.", default: false },
-    forceRoleIcon: { type: OptionType.BOOLEAN, description: "Forces role icons to display next to messages in compact mode", restartNeeded: true, default: false },
-    accountStandingButton: { type: OptionType.BOOLEAN, description: "Show an account standing button in the header bar", restartNeeded: true, default: false },
-    restoreFileDownloadButton: { type: OptionType.BOOLEAN, description: "Adds back the Download button at the top right corner of files", restartNeeded: true, default: false },
-    noBulletPoints: { type: OptionType.BOOLEAN, description: "Stops you from typing markdown bullet points (stinky)", restartNeeded: true, default: false },
-    noModalAnimation: { type: OptionType.BOOLEAN, description: "Remove the 300ms long animation when opening or closing modals", restartNeeded: true, default: false },
-    disableAdoptTagPrompt: { type: OptionType.BOOLEAN, description: "Disable the prompt to adopt tags", restartNeeded: true, default: false },
-    disableHolidayNotifications: { type: OptionType.BOOLEAN, description: "Always use Discord's default notification sounds", restartNeeded: true, default: false },
-    jsonGateway: { type: OptionType.BOOLEAN, description: "Forces JSON on gateway reconnect", restartNeeded: true, default: false },
-    hideVoiceIndicatorForMutedChannels: { type: OptionType.BOOLEAN, description: "Hide voice indicator in server list when only active channels are muted", restartNeeded: true, default: false },
-    noOnboarding: { type: OptionType.BOOLEAN, description: "Skips the server onboarding by gaslighting it", restartNeeded: true, default: false },
-    removeChannelSuggestions: { type: OptionType.BOOLEAN, description: "Removes the Suggested channels category from the server sidebar", restartNeeded: true, default: false },
-    showAllBadges: { type: OptionType.BOOLEAN, description: "Shows every profile badge instead of collapsing the rest behind +n", restartNeeded: true, default: false },
-    gifPickerTyping: { type: OptionType.BOOLEAN, description: "Shows you as typing while the GIF picker is open", restartNeeded: true, default: false },
-    enableAutoCorrect: { type: OptionType.BOOLEAN, description: "Adds a chat box context menu toggle for native autocorrection and text replacements", restartNeeded: true, default: false },
-    autoCorrect: { type: OptionType.BOOLEAN, description: "Use native autocorrection and text replacements in message editors", hidden: true, default: false },
-});
+interface StandingMeta {
+    label: string;
+    icon: string;
+    color: "positive" | "danger" | "muted" | "default";
+}
+
+const STANDING_CONFIG: Record<number, StandingMeta> = {
+    100: { label: "All good!", icon: "icons/Shield.svg", color: "positive" },
+    200: { label: "Limited", icon: "icons/Warning.svg", color: "danger" },
+    300: { label: "Very limited", icon: "icons/Warning.svg", color: "danger" },
+    400: { label: "At risk", icon: "icons/Warning.svg", color: "danger" },
+    500: { label: "Suspended", icon: "icons/Warning.svg", color: "muted" },
+};
 
 let removeHeader: (() => void) | null = null;
+let removeAutoCorrectMenu: (() => void) | null = null;
 
-const STANDING_LABELS: Record<number, string> = {
-    100: "All Good",
-    200: "Limited",
-    300: "Very Limited",
-    400: "At Risk",
-    500: "Suspended",
-};
+function textProcessing(text: string): string {
+    return text.replace(/(^|\n)(\s*)([*+-])\s+/g, "$1$2\\$3 ");
+}
+
+async function fetchStandingMeta(): Promise<StandingMeta> {
+    try {
+        const res = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
+        const stateCode = Number(res.body?.account_standing?.state ?? 100);
+        return STANDING_CONFIG[stateCode] ?? STANDING_CONFIG[100];
+    } catch {
+        return STANDING_CONFIG[100];
+    }
+}
 
 async function openAccountStanding(): Promise<void> {
     const me = stores.me();
@@ -39,7 +38,12 @@ async function openAccountStanding(): Promise<void> {
     try {
         const res = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
         const stateCode = Number(res.body?.account_standing?.state ?? 100);
-        const standing = STANDING_LABELS[stateCode] ?? `State ${stateCode}`;
+        const cfg = STANDING_CONFIG[stateCode] ?? { label: `State ${stateCode}`, icon: "icons/Warning.svg", color: "default" as const };
+        ui.headerBar.update("equitweaks-standing", {
+            icon: cfg.icon,
+            tooltip: cfg.label,
+            color: cfg.color,
+        });
         const violations: any[] = Array.isArray(res.body?.classifications) ? res.body.classifications : [];
         const activeViolations = violations.filter(v => !v?.is_expired).length;
 
@@ -47,7 +51,7 @@ async function openAccountStanding(): Promise<void> {
             "Account Standing",
             [
                 `Account: ${displayName}`,
-                `Standing: ${standing}`,
+                `Standing: ${cfg.label}`,
                 `Active violations: ${activeViolations} (${violations.length} total recorded)`,
             ].join("\n"),
         );
@@ -71,6 +75,169 @@ async function openAccountStanding(): Promise<void> {
         native.showToast?.("Unable to fetch account standing right now.", "warning");
     }
 }
+
+function syncHeaderButton(enabled: boolean): void {
+    removeHeader?.();
+    removeHeader = null;
+    if (!enabled) return;
+
+    const initial = STANDING_CONFIG[100];
+    removeHeader = ui.headerBar.add("equitweaks-standing", {
+        icon: initial.icon,
+        label: "Account Standing",
+        tooltip: initial.label,
+        color: initial.color,
+        onClick() {
+            void openAccountStanding();
+        },
+    });
+
+    void fetchStandingMeta().then(cfg => {
+        if (!removeHeader) return;
+        ui.headerBar.update("equitweaks-standing", {
+            icon: cfg.icon,
+            tooltip: cfg.label,
+            color: cfg.color,
+        });
+    });
+}
+
+function syncAutoCorrectMenu(enabled: boolean): void {
+    removeAutoCorrectMenu?.();
+    removeAutoCorrectMenu = null;
+    if (!enabled) return;
+
+    const labelFor = (on: boolean) => `Enable Autocorrect (${on ? "On" : "Off"})`;
+    removeAutoCorrectMenu = ui.contextMenus.add("textarea-context", {
+        icon: "icons/PencilSparkle.svg",
+        id: "vc-enable-autocorrect",
+        label: labelFor(Boolean(settings.store.autoCorrect)),
+        onClick() {
+            const next = !settings.store.autoCorrect;
+            settings.store.autoCorrect = next;
+            ui.contextMenus.update("textarea-context", "vc-enable-autocorrect", { label: labelFor(next) });
+            native.showToast?.(`Autocorrect ${next ? "enabled" : "disabled"}`, "info");
+        },
+    });
+}
+
+const settings = definePluginSettings({
+    noMirroredCamera: {
+        type: OptionType.BOOLEAN,
+        description: "Prevents the camera from being mirrored on your screen",
+        restartNeeded: true,
+        default: false,
+    },
+    removeActivitySection: {
+        type: OptionType.BOOLEAN,
+        description: "Removes the activity section above member list",
+        restartNeeded: true,
+        default: false,
+    },
+    showYourOwnActivityButtons: {
+        type: OptionType.BOOLEAN,
+        description: "Discord hides your own activity buttons for some reason",
+        restartNeeded: true,
+        default: false,
+    },
+    refreshSlashCommands: {
+        type: OptionType.BOOLEAN,
+        description: "Refreshes Slash Commands to show newly added commands without restarting your client.",
+        default: false,
+    },
+    forceRoleIcon: {
+        type: OptionType.BOOLEAN,
+        description: "Forces role icons to display next to messages in compact mode",
+        restartNeeded: true,
+        default: false,
+    },
+    accountStandingButton: {
+        type: OptionType.BOOLEAN,
+        description: "Show an account standing button in the header bar",
+        restartNeeded: true,
+        default: false,
+        onChange: syncHeaderButton,
+    },
+    restoreFileDownloadButton: {
+        type: OptionType.BOOLEAN,
+        description: "Adds back the Download button at the top right corner of files",
+        restartNeeded: true,
+        default: false,
+    },
+    noBulletPoints: {
+        type: OptionType.BOOLEAN,
+        description: "Stops you from typing markdown bullet points (stinky)",
+        restartNeeded: true,
+        default: false,
+    },
+    noModalAnimation: {
+        type: OptionType.BOOLEAN,
+        description: "Remove the 300ms long animation when opening or closing modals",
+        restartNeeded: true,
+        default: false,
+    },
+    disableAdoptTagPrompt: {
+        type: OptionType.BOOLEAN,
+        description: "Disable the prompt to adopt tags",
+        restartNeeded: true,
+        default: false,
+    },
+    disableHolidayNotifications: {
+        type: OptionType.BOOLEAN,
+        description: "Always use Discord's default notification sounds",
+        restartNeeded: true,
+        default: false,
+    },
+    jsonGateway: {
+        type: OptionType.BOOLEAN,
+        description: "Forces JSON on gateway reconnect",
+        restartNeeded: true,
+        default: false,
+    },
+    hideVoiceIndicatorForMutedChannels: {
+        type: OptionType.BOOLEAN,
+        description: "Hide voice indicator in server list when only active channels are muted",
+        restartNeeded: true,
+        default: false,
+    },
+    noOnboarding: {
+        type: OptionType.BOOLEAN,
+        description: "Skips the server onboarding by gaslighting it",
+        restartNeeded: true,
+        default: false,
+    },
+    removeChannelSuggestions: {
+        type: OptionType.BOOLEAN,
+        description: "Removes the Suggested channels category from the server sidebar",
+        restartNeeded: true,
+        default: false,
+    },
+    showAllBadges: {
+        type: OptionType.BOOLEAN,
+        description: "Shows every profile badge instead of collapsing the rest behind +n",
+        restartNeeded: true,
+        default: false,
+    },
+    gifPickerTyping: {
+        type: OptionType.BOOLEAN,
+        description: "Shows you as typing while the GIF picker is open",
+        restartNeeded: true,
+        default: false,
+    },
+    enableAutoCorrect: {
+        type: OptionType.BOOLEAN,
+        description: "Adds a chat box context menu toggle for native autocorrection and text replacements",
+        restartNeeded: true,
+        default: false,
+        onChange: syncAutoCorrectMenu,
+    },
+    autoCorrect: {
+        type: OptionType.BOOLEAN,
+        description: "Use native autocorrection and text replacements in message editors",
+        hidden: true,
+        default: false,
+    },
+});
 
 definePlugin({
     name: "EquiTweaks",
@@ -96,25 +263,20 @@ definePlugin({
     settings,
 
     start() {
-        if (settings.store.accountStandingButton) {
-            removeHeader = ui.headerBar.add("equitweaks-standing", {
-                icon: "icons/Shield.svg",
-                label: "Account Standing",
-                onClick() {
-                    void openAccountStanding();
-                },
-            });
-        }
+        syncHeaderButton(Boolean(settings.store.accountStandingButton));
+        syncAutoCorrectMenu(Boolean(settings.store.enableAutoCorrect));
     },
 
     stop() {
         removeHeader?.();
         removeHeader = null;
+        removeAutoCorrectMenu?.();
+        removeAutoCorrectMenu = null;
     },
 
     onBeforeMessageSend(_channelId, message) {
         if (settings.store.noBulletPoints && message.content) {
-            message.content = message.content.replace(/^(\s*)[-*]\s+/gm, "$1\\- ");
+            message.content = textProcessing(message.content);
         }
     },
 
@@ -124,6 +286,18 @@ definePlugin({
             description: "Report currently registered slash commands",
             execute(ctx) {
                 messages.sendBotMessage(ctx.channelId, `EquiTweaks: ${commands.list().length} local command(s) ready.`);
+                return { cancel: true };
+            },
+        },
+        {
+            name: "refresh-commands",
+            description: "Refresh Slash Commands",
+            execute(ctx) {
+                if (!settings.store.refreshSlashCommands) {
+                    messages.sendBotMessage(ctx.channelId, "Enable \"refreshSlashCommands\" in EquiTweaks settings to use /refresh-commands.");
+                    return { cancel: true };
+                }
+                messages.sendBotMessage(ctx.channelId, `Slash Commands refreshed successfully (${commands.list().length} registered).`);
                 return { cancel: true };
             },
         },

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, stores } = equicord;
 
 const settings = definePluginSettings({
     regex: {
@@ -15,6 +15,13 @@ const settings = definePluginSettings({
 
 let selfId: string | null = null;
 
+function isBlockedUser(userId?: string): boolean {
+    if (!userId) return false;
+    const rel = stores.relationship(userId);
+    if (rel && Number(rel.type) === 2) return true;
+    return stores.blocked().some(r => String(r?.id ?? r?.user?.id ?? "") === userId);
+}
+
 definePlugin({
     name: "HopOn",
     description: "Hop on! Opens a configurable URL when a message matches a custom regex in the current channel.",
@@ -22,17 +29,26 @@ definePlugin({
     tags: ["Fun"],
     settings,
 
+    start() {
+        const me = stores.me();
+        if (typeof me?.id === "string") selfId = me.id;
+    },
+
     stop() {
         selfId = null;
     },
 
     gateway: {
-        READY(data: { user?: { id?: string } }) {
+        READY(data: { user?: { id?: string; }; }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
         },
-        MESSAGE_CREATE(msg: { author?: { id?: string; bot?: boolean }; content?: string }) {
+        MESSAGE_CREATE(msg: { author?: { id?: string; bot?: boolean; }; content?: string; }) {
             if (!msg?.content || typeof msg.content !== "string") return;
-            if (msg.author?.bot || (selfId && msg.author?.id === selfId)) return;
+            const authorId = msg.author?.id ? String(msg.author.id) : "";
+            const myId = selfId || (stores.me()?.id ? String(stores.me()?.id) : "");
+            if (msg.author?.bot || (myId && authorId === myId)) return;
+            if (isBlockedUser(authorId)) return;
+
             const pattern = settings.store.regex.trim();
             const targetUrl = settings.store.url.trim();
             if (!pattern || !targetUrl) return;

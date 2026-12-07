@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native, RestAPI } = equicord;
 
 const settings = definePluginSettings({
     roleIconFileFormat: {
@@ -20,13 +20,19 @@ function findRole(event: Equicord.UiClickEvent) {
         native.showToast?.("No role ID was provided. Use /roleinfo <roleNameOrId> to select a role.", "info");
         return;
     }
-    const guild = stores.guild(guildId);
-    const role = guild?.roles?.find((item: Record<string, any>) => item.id === event.value);
+    const guild = stores.guild(String(guildId));
+    const role = guild?.roles?.find((item: Record<string, any>) => String(item.id) === event.value);
     if (!guild || !role) {
         native.showToast?.("Could not find the selected role.", "warning");
         return;
     }
     return { guild, guildId: String(guildId), role };
+}
+
+function formatRoleColor(color: unknown): string | null {
+    const num = Number(color ?? 0);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return `#${(num & 0xffffff).toString(16).padStart(6, "0")}`;
 }
 
 definePlugin({
@@ -43,15 +49,31 @@ definePlugin({
     start() {
         cleanups.push(
             ui.contextMenus.add("dev-context", {
-                icon: "icons/Copy.svg",
+                icon: "icons/Pencil.svg",
+                id: "vc-edit-role",
+                label: "Edit Role",
+                onClick(event) {
+                    const target = findRole(event);
+                    if (!target) return;
+                    native.openExternal?.(`discord://-/guilds/${target.guildId}/roles/${target.role.id}`);
+                },
+            }),
+            ui.contextMenus.add("dev-context", {
+                icon: "icons/PaintPalette.svg",
                 id: "vc-copy-role-color",
                 label: "Copy Role Color",
                 onClick(event) {
                     const target = findRole(event);
                     if (!target) return;
                     const { role } = target;
-                    const hex = `#${(Number(role.color) & 0xffffff).toString(16).padStart(6, "0")}`;
-                    if (native.copyToClipboard?.(hex)) native.showToast?.(`Copied role color ${hex} (${role.name}).`, "success");
+                    const hex = formatRoleColor(role.color);
+                    if (!hex) {
+                        native.showToast?.("This role has no custom color.", "info");
+                        return;
+                    }
+                    if (native.copyToClipboard?.(hex)) {
+                        native.showToast?.(`Copied role color ${hex} (${role.name}).`, "success");
+                    }
                 },
             }),
             ui.contextMenus.add("dev-context", {
@@ -81,27 +103,47 @@ definePlugin({
                 },
             }),
             ui.contextMenus.add("dev-context", {
-                icon: "icons/Pencil.svg",
-                id: "vc-edit-role",
-                label: "Edit Role",
-                onClick(event) {
-                    const target = findRole(event);
-                    if (!target) return;
-                    native.openExternal?.(`discord://-/guilds/${target.guildId}/roles/${target.role.id}`);
-                },
-            }),
-            ui.contextMenus.add("dev-context", {
                 icon: "icons/User.svg",
                 id: "vc-view-role-members",
                 label: "View Role Members",
-                onClick(event) {
+                async onClick(event) {
                     const target = findRole(event);
                     if (!target) return;
-                    const members: Record<string, any>[] = target.guild.members ?? [];
-                    const names = members.filter(member => target.role.id === target.guildId || member.roles?.includes(target.role.id))
-                        .map(member => member.nick || member.user?.global_name || member.user?.username || member.user_id)
-                        .filter(Boolean);
-                    ui.modals.alert(`Role Members — ${target.role.name}`, names.join("\n") || "No members found in the local cache.");
+                    const members: Record<string, any>[] = Array.isArray(target.guild.members) ? target.guild.members : [];
+                    const cachedById = new Map<string, string>();
+                    for (const m of members) {
+                        const uid = String(m?.user?.id ?? m?.user_id ?? "");
+                        if (!uid) continue;
+                        const label = m.nick || m.user?.global_name || m.user?.username || uid;
+                        if (String(target.role.id) === target.guildId || (Array.isArray(m.roles) && m.roles.map(String).includes(String(target.role.id)))) {
+                            cachedById.set(uid, label);
+                        }
+                    }
+
+                    try {
+                        const res = await RestAPI.get<string[]>({
+                            url: `/guilds/${target.guildId}/roles/${target.role.id}/member-ids`,
+                        });
+                        if (res.ok && Array.isArray(res.body)) {
+                            for (const rawId of res.body) {
+                                const uid = String(rawId);
+                                if (!cachedById.has(uid)) {
+                                    const u = stores.user(uid);
+                                    cachedById.set(uid, u?.global_name || u?.username || uid);
+                                }
+                            }
+                        }
+                    } catch {
+                        // Fall back to locally cached guild members.
+                    }
+
+                    const names = [...cachedById.values()].sort((a, b) => a.localeCompare(b));
+                    const shown = names.slice(0, 100);
+                    const suffix = names.length > 100 ? `\n...and ${names.length - 100} more` : "";
+                    ui.modals.alert(
+                        `Role Members — ${target.role.name} (${names.length})`,
+                        shown.length ? `${shown.join("\n")}${suffix}` : "No members found for this role.",
+                    );
                 },
             }),
         );
@@ -117,8 +159,12 @@ definePlugin({
             description: "Inspect and copy a role's hex color and icon URL",
             usage: "/roleinfo <roleNameOrId> [guildId]",
             execute(ctx) {
-                const query = (ctx.args[0] || "").trim().toLowerCase();
-                const guildId = ctx.args[1] || stores.channel(ctx.channelId)?.guild_id || "";
+                const args = [...ctx.args];
+                let guildId = String(stores.channel(ctx.channelId)?.guild_id ?? "");
+                if (args.length > 1 && /^\d{17,20}$/.test(args[args.length - 1])) {
+                    guildId = args.pop()!;
+                }
+                const query = args.join(" ").trim().toLowerCase();
                 const guild = guildId ? stores.guild(guildId) : undefined;
                 if (!query || !guild) {
                     messages.sendBotMessage(ctx.channelId, "Usage: /roleinfo <roleNameOrId> [guildId]");
@@ -130,12 +176,15 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, `Role "${query}" not found in server ${guildId}.`);
                     return { cancel: true };
                 }
-                const hex = `#${(Number(role.color ?? 0) & 0xffffff).toString(16).padStart(6, "0")}`;
+                const hex = formatRoleColor(role.color);
                 const iconUrl = role.icon
                     ? `https://cdn.discordapp.com/role-icons/${role.id}/${role.icon}.${settings.store.roleIconFileFormat || "png"}`
                     : "none";
-                native.copyToClipboard?.(hex);
-                messages.sendBotMessage(ctx.channelId, `Role ${role.name} (${role.id}) | Color: ${hex} (copied) | Icon: ${iconUrl}`);
+                if (hex) native.copyToClipboard?.(hex);
+                messages.sendBotMessage(
+                    ctx.channelId,
+                    `Role ${role.name} (${role.id}) | Color: ${hex ? `${hex} (copied)` : "none"} | Icon: ${iconUrl}`,
+                );
                 return { cancel: true };
             },
         },

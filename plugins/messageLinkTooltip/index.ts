@@ -1,6 +1,8 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, userSettings, native } = equicord;
+
+let removeSlot: (() => void) | null = null;
 
 const settings = definePluginSettings({
     onLink: {
@@ -29,16 +31,26 @@ const settings = definePluginSettings({
             { label: "Compact", value: "compact" },
             { label: "Cozy", value: "cozy" },
         ],
+        onChange(value) {
+            if (removeSlot) ui.messageAccessories.update("message-link-tooltip", { display: value });
+        },
     },
 });
 
-const LINK_RE = /https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/channels\/(?:@me|\d+)\/(\d+)\/(\d+)/i;
-let removeSlot: (() => void) | null = null;
+const LINK_RE = /https?:\/\/(?:\w+\.)?discord(?:app)?\.com\/channels\/(?:@me|\d{17,20})\/(\d{17,20})\/(\d{17,20})/i;
+
+function isCompactDisplay(): boolean {
+    if (settings.store.display === "compact") return true;
+    if (settings.store.display === "cozy") return false;
+    return Boolean(userSettings.get("messageDisplayCompact", false));
+}
 
 function summarize(message: Record<string, any>): string {
     const author = message.author?.global_name || message.author?.username || "Unknown author";
-    const content = message.content || "(no text)";
-    return settings.store.display === "cozy" ? `${author}\n\n${content}` : `${author}: ${content}`;
+    const content = message.content || (Array.isArray(message.attachments) && message.attachments.length
+        ? `[${message.attachments.length} attachment(s)]`
+        : "(no text)");
+    return isCompactDisplay() ? `${author}: ${content}` : `${author}\n\n${content}`;
 }
 
 definePlugin({
@@ -52,20 +64,37 @@ definePlugin({
         removeSlot = ui.messageAccessories.add("message-link-tooltip", {
             icon: "icons/Link.svg",
             label: "Message Link Tooltip",
+            tooltip: "Preview linked, replied, or forwarded message",
             display: settings.store.display,
             async onClick(event) {
                 const msg = await getContextMessage(event);
-                const link = settings.store.onLink ? String(msg?.content ?? "").match(LINK_RE) : null;
-                const reference = msg?.message_reference;
-                let preview = settings.store.onForward ? msg?.message_snapshots?.[0]?.message : undefined;
+                if (!msg) {
+                    native.showToast?.("No message data available.", "info");
+                    return;
+                }
+
+                const link = settings.store.onLink ? String(msg.content ?? "").match(LINK_RE) : null;
+                const reference = msg.message_reference;
+                const isForward = reference?.type === 1 || (Array.isArray(msg.message_snapshots) && msg.message_snapshots.length > 0);
+                let preview: Record<string, any> | undefined;
+
                 if (link) {
                     preview = await getContextMessage({ channelId: link[1], messageId: link[2] });
-                } else if (!preview && settings.store.onReply && reference?.message_id) {
-                    preview = msg?.referenced_message ?? await getContextMessage({
+                } else if (isForward && settings.store.onForward) {
+                    if (reference?.channel_id && reference?.message_id) {
+                        preview = await getContextMessage({
+                            channelId: reference.channel_id,
+                            messageId: reference.message_id,
+                        });
+                    }
+                    preview ??= msg.message_snapshots?.[0]?.message;
+                } else if (!isForward && settings.store.onReply && reference?.message_id) {
+                    preview = msg.referenced_message ?? await getContextMessage({
                         channelId: reference.channel_id || event.channelId,
                         messageId: reference.message_id,
                     });
                 }
+
                 if (preview) ui.modals.alert("Linked Message Preview", summarize(preview));
                 else native.showToast?.("No linked message preview available.", "info");
             },

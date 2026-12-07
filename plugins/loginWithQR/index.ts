@@ -1,6 +1,8 @@
 const { OptionType, RestAPI, definePlugin, definePluginSettings, native } = equicord;
 
 const remoteAuth = "/users/@me/remote-auth";
+const tokenRegex = /^https:\/\/discord\.com\/ra\/([\w-]+)$/;
+
 let link = "";
 let active = false;
 let pending = false;
@@ -26,9 +28,9 @@ function cancelHandshake(token: string) {
 
 async function beginSession(input: string) {
     if (!active || pending) return;
-    const fingerprint = /^https:\/\/discord\.com\/ra\/([\w-]+)$/.exec(input.trim())?.[1];
+    const fingerprint = tokenRegex.exec(input.trim())?.[1];
     if (!fingerprint) {
-        native.showToast?.("Paste a login QR link from discord.com.", "warning");
+        native.showToast?.("Paste a login QR link from discord.com (https://discord.com/ra/...).", "warning");
         return;
     }
 
@@ -50,7 +52,9 @@ async function beginSession(input: string) {
         handshake = token;
         expiry = setTimeout(cancelSession, 30_000);
     } catch {
-        if (active && generation === request) native.showToast?.("Could not start Discord QR login. Generate a fresh QR code and try again.", "warning");
+        if (active && generation === request) {
+            native.showToast?.("Could not start Discord QR login. Generate a fresh QR code and try again.", "warning");
+        }
     } finally {
         if (generation === request) pending = false;
     }
@@ -80,29 +84,97 @@ async function approveSession() {
 const settings = definePluginSettings({
     scanQr: {
         type: OptionType.COMPONENT,
-        description: "Approve a Discord login using the link decoded from a QR code.",
+        description: "Scan a QR code",
         render(): Equicord.UiNode {
-            if (handshake) return {
-                type: "stack",
-                children: [
-                    { type: "notice", icon: "icons/QrCode.svg", color: "warn", text: "Approve this login only if you opened Discord on a device you control. Approval gives that device access to your account." },
-                    { type: "row", children: [
-                        { type: "button", id: "qr-approve", label: "Approve login", action: "approve", variant: "danger" },
-                        { type: "button", id: "qr-cancel", label: "Cancel", action: "cancel" },
-                    ] },
-                ],
-            };
+            if (!active) {
+                return {
+                    type: "text",
+                    text: "Enable the plugin to scan a login QR code.",
+                    size: 13,
+                    color: "muted",
+                };
+            }
+            if (handshake) {
+                return {
+                    type: "stack",
+                    gap: 8,
+                    children: [
+                        {
+                            type: "notice",
+                            icon: "icons/QrCode.svg",
+                            color: "warn",
+                            text: "Never scan a login QR code from another user or application. Approval gives that device access to your account.",
+                        },
+                        {
+                            type: "row",
+                            gap: 8,
+                            children: [
+                                {
+                                    type: "button",
+                                    id: "qr-approve",
+                                    label: "Approve login",
+                                    icon: "icons/CheckmarkSmall.svg",
+                                    action: "approve",
+                                    variant: "danger",
+                                    disabled: pending,
+                                },
+                                {
+                                    type: "button",
+                                    id: "qr-cancel",
+                                    label: "Cancel",
+                                    icon: "icons/XSmall.svg",
+                                    action: "cancel",
+                                    variant: "secondary",
+                                },
+                            ],
+                        },
+                    ],
+                };
+            }
             return {
                 type: "stack",
+                gap: 8,
                 children: [
                     { type: "input", id: "qr-link", value: link, placeholder: "https://discord.com/ra/…", action: "link" },
-                    { type: "button", id: "qr-review", label: "Review QR login", action: "review", disabled: !active || pending },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            {
+                                type: "button",
+                                id: "qr-review",
+                                label: "Review QR login",
+                                icon: "icons/QrCode.svg",
+                                variant: "primary",
+                                action: "review",
+                                disabled: !active || pending,
+                            },
+                            {
+                                type: "button",
+                                id: "qr-paste",
+                                label: "Paste from Clipboard",
+                                icon: "icons/ClipboardCheck.svg",
+                                variant: "secondary",
+                                action: "paste",
+                                disabled: !active || pending,
+                            },
+                        ],
+                    },
                 ],
             };
         },
         onAction(action: string, value?: string) {
             if (action === "link") link = value ?? "";
             if (action === "review") void beginSession(link);
+            if (action === "paste") {
+                const clip = native.readClipboard?.()?.trim() ?? "";
+                if (!clip) {
+                    native.showToast?.("Clipboard is empty.", "warning");
+                    return;
+                }
+                link = clip;
+                void beginSession(clip);
+            }
             if (action === "approve") void approveSession();
             if (action === "cancel") cancelSession();
         },
@@ -111,11 +183,13 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "LoginWithQR",
-    description: "Approve a Discord login on another device using its login QR link.",
+    description: "Allows you to login to another device by scanning a login QR code, just like on mobile!",
     tags: ["Utility"],
     authors: [{ name: "Nexpid", id: "853550207039832084" }],
     settings,
-    start() { active = true; },
+    start() {
+        active = true;
+    },
     stop() {
         active = false;
         link = "";

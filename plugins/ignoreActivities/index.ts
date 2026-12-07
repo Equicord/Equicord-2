@@ -12,6 +12,7 @@ interface IgnoredActivity {
 }
 
 const IDS_KEY = "idsList";
+let active = false;
 
 function getIdsRaw(): string {
     const stored = storage.get<string>(IDS_KEY, "");
@@ -22,18 +23,9 @@ function parseIds(): Set<string> {
     return new Set(getIdsRaw().split(",").map(s => s.trim()).filter(Boolean));
 }
 
-function isActivityIgnored(act: Record<string, any>): boolean {
-    const type = typeof act?.type === "number" ? act.type : -1;
-    const appId = typeof act?.application_id === "string" ? act.application_id : "";
-    const ids = parseIds();
-    if (appId && ids.has(appId)) {
+function isActivityTypeIgnored(type: number, appId?: string): boolean {
+    if (appId && parseIds().has(appId)) {
         return Number(settings.store.listMode) === FilterMode.Blacklist;
-    }
-    const ignored = Array.isArray(settings.store.ignoredActivities)
-        ? (settings.store.ignoredActivities as IgnoredActivity[])
-        : [];
-    if (appId && ignored.some(a => a?.id === appId)) {
-        return !(Number(settings.store.listMode) === FilterMode.Whitelist && ids.has(appId));
     }
     switch (type) {
         case 0: return Boolean(settings.store.ignorePlaying);
@@ -45,14 +37,34 @@ function isActivityIgnored(act: Record<string, any>): boolean {
     }
 }
 
+function isActivityIgnored(act: Record<string, any>): boolean {
+    const type = typeof act?.type === "number" ? act.type : -1;
+    const appId = typeof act?.application_id === "string" ? act.application_id : undefined;
+
+    if (isActivityTypeIgnored(type, appId)) return true;
+
+    const ignored = Array.isArray(settings.store.ignoredActivities)
+        ? (settings.store.ignoredActivities as IgnoredActivity[])
+        : [];
+    if (appId != null) {
+        const isInIgnored = ignored.some(a => a?.id === appId);
+        if (isInIgnored) {
+            return !(Number(settings.store.listMode) === FilterMode.Whitelist && parseIds().has(appId));
+        }
+    }
+    return false;
+}
+
 function recalculateActivities(): void {
+    if (!active) return;
     const st = stores.status();
+    const status = st?.status || "online";
     const filtered = (Array.isArray(st?.activities) ? st.activities : []).filter(a => !isActivityIgnored(a));
     gateway.send(3, {
-        status: st?.status || "online",
-        since: null,
+        status,
+        since: status === "idle" ? Date.now() : null,
         activities: filtered,
-        afk: false,
+        afk: status === "idle",
     });
 }
 
@@ -62,18 +74,24 @@ const settings = definePluginSettings({
         description: "Import the application id of the CustomRPC plugin to the filter list",
         render(): Equicord.UiNode {
             return {
-                type: "row",
-                gap: 8,
+                type: "stack",
+                gap: 6,
                 children: [
-                    { type: "text", text: "Filter specific activity application IDs in your presence.", color: "muted" },
-                    { type: "button", id: "recalc", label: "Reapply Filter", variant: "secondary", action: "recalc" },
+                    { type: "text", text: "Import the application id of the CustomRPC plugin to the filter list, or reapply the active presence filter.", color: "muted" },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            { type: "button", id: "recalc", label: "Reapply Filter", icon: "icons/Refresh.svg", variant: "secondary", action: "recalc", disabled: !active },
+                        ],
+                    },
                 ],
             };
         },
         onAction(action: string) {
-            if (action === "recalc") {
+            if (action === "recalc" && active) {
                 recalculateActivities();
-                native.showToast?.("IgnoreActivities: presence filter reapplied");
+                native.showToast?.("IgnoreActivities: presence filter reapplied", "success");
             }
         },
     },
@@ -94,12 +112,16 @@ const settings = definePluginSettings({
                 type: "stack",
                 gap: 6,
                 children: [
-                    { type: "text", text: "Comma separated list of activity IDs to filter:", color: "muted" },
+                    {
+                        type: "heading",
+                        title: "Filter List",
+                        description: "Comma separated list of activity IDs to filter (Useful for filtering specific RPC activities and CustomRPC)",
+                    },
                     {
                         type: "input",
                         id: "ids-list",
                         value: getIdsRaw(),
-                        placeholder: "235834946571337729, 438122941302046720",
+                        placeholder: "235834946571337729, 343383572805058560",
                         action: "set-ids",
                     },
                 ],
@@ -160,6 +182,14 @@ definePlugin({
         { name: "Cookie", id: "721853658941227088" },
     ],
     settings,
+
+    start() {
+        active = true;
+    },
+
+    stop() {
+        active = false;
+    },
 
     gatewaySendBefore: {
         PRESENCE_UPDATE(d: Record<string, any>) {

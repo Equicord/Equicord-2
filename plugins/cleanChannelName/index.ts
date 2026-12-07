@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, ui } = equicord;
 
 const SMALL_CAPS: Record<string, string> = {
     "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
@@ -14,13 +14,32 @@ const settings = definePluginSettings({
     },
 });
 
+const cleanups: (() => void)[] = [];
+
 function getIgnored(): Set<string> {
     const out = new Set<string>();
-    for (const id of settings.store.ignoredChannels.split(",")) {
+    for (const id of String(settings.store.ignoredChannels ?? "").split(",")) {
         const t = id.trim();
         if (t) out.add(t);
     }
     return out;
+}
+
+function toggleIgnoredChannel(channelId: string | undefined): void {
+    if (!channelId) {
+        native.showToast?.("Select a channel or thread first.", "warning");
+        return;
+    }
+    const list = Array.from(getIgnored());
+    const isIgnored = list.includes(channelId);
+    const next = isIgnored ? list.filter(id => id !== channelId) : [...list, channelId];
+    settings.store.ignoredChannels = next.join(",");
+    native.showToast?.(
+        isIgnored
+            ? "Channel will be cleaned by CleanChannelName."
+            : "Channel added to CleanChannelName ignore list (Keep Original Name).",
+        "success",
+    );
 }
 
 function computeClean(name: string, type: number): string {
@@ -47,6 +66,15 @@ function cleanChannel(ch: any, ignored: Set<string>): boolean {
     return false;
 }
 
+function cleanChannelList(list: any[] | undefined, ignored: Set<string>): boolean {
+    if (!Array.isArray(list)) return false;
+    let changed = false;
+    for (const ch of list) {
+        if (cleanChannel(ch, ignored)) changed = true;
+    }
+    return changed;
+}
+
 definePlugin({
     name: "CleanChannelName",
     description: "Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel.",
@@ -54,35 +82,59 @@ definePlugin({
     tags: ["Appearance", "Customisation", "Chat", "Emotes", "Servers"],
     settings,
 
+    start() {
+        cleanups.push(
+            ui.contextMenus.add("channel-context", {
+                id: "vc-clean-channel-name-ignore",
+                label: "Keep Original Name",
+                icon: "icons/Pencil.svg",
+                onClick(event) {
+                    toggleIgnoredChannel(event.channelId);
+                },
+            }),
+            ui.contextMenus.add("thread-context", {
+                id: "vc-clean-channel-name-ignore",
+                label: "Keep Original Name",
+                icon: "icons/Pencil.svg",
+                onClick(event) {
+                    toggleIgnoredChannel(event.channelId);
+                },
+            }),
+        );
+    },
+
+    stop() {
+        while (cleanups.length) cleanups.pop()?.();
+    },
+
     gatewayBefore: {
         READY(data: any) {
             const ignored = getIgnored();
             let changed = false;
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {
-                    if (Array.isArray(g?.channels)) {
-                        for (const ch of g.channels) {
-                            if (cleanChannel(ch, ignored)) changed = true;
-                        }
-                    }
+                    if (cleanChannelList(g?.channels, ignored)) changed = true;
+                    if (cleanChannelList(g?.threads, ignored)) changed = true;
                 }
             }
             if (changed) return data;
         },
         GUILD_CREATE(data: any) {
             const ignored = getIgnored();
-            let changed = false;
-            if (Array.isArray(data?.channels)) {
-                for (const ch of data.channels) {
-                    if (cleanChannel(ch, ignored)) changed = true;
-                }
-            }
-            if (changed) return data;
+            const chChanged = cleanChannelList(data?.channels, ignored);
+            const thChanged = cleanChannelList(data?.threads, ignored);
+            if (chChanged || thChanged) return data;
         },
         CHANNEL_CREATE(data: any) {
             if (cleanChannel(data, getIgnored())) return data;
         },
         CHANNEL_UPDATE(data: any) {
+            if (cleanChannel(data, getIgnored())) return data;
+        },
+        THREAD_CREATE(data: any) {
+            if (cleanChannel(data, getIgnored())) return data;
+        },
+        THREAD_UPDATE(data: any) {
             if (cleanChannel(data, getIgnored())) return data;
         },
     },

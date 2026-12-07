@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, native, notifications } = equicord;
 
 type ListType = "BlackList" | "Whitelist";
 
@@ -17,6 +17,7 @@ interface LoggedMessage {
     author: string;
     content: string;
     channelId: string;
+    guildId?: string;
     timestamp: string;
 }
 
@@ -32,6 +33,24 @@ let selfId: string | null = null;
 const channelGuilds = new Map<string, string>();
 const expanded = new Set<string>();
 let nextId = 1;
+
+function getSelfId(): string | null {
+    return selfId ?? (stores.me()?.id ? String(stores.me()!.id) : null);
+}
+
+function resolveGuildId(msg: Record<string, any>): string | undefined {
+    if (typeof msg.guild_id === "string" && msg.guild_id) return msg.guild_id;
+    const channelId = typeof msg.channel_id === "string" ? msg.channel_id : "";
+    if (!channelId) return undefined;
+    const mapped = channelGuilds.get(channelId);
+    if (mapped) return mapped;
+    const ch = stores.channel(channelId);
+    if (typeof ch?.guild_id === "string" && ch.guild_id) {
+        channelGuilds.set(channelId, ch.guild_id);
+        return ch.guild_id;
+    }
+    return undefined;
+}
 
 function makeId(): string {
     return `kw-${Date.now().toString(36)}-${nextId++}`;
@@ -89,11 +108,12 @@ function matchesEntries(msg: Record<string, any>): boolean {
     const entries = loadEntries();
     if (entries.length === 0) return false;
 
-    const guildId: string | undefined =
-        typeof msg.guild_id === "string" ? msg.guild_id : channelGuilds.get(msg.channel_id);
+    const guildId = resolveGuildId(msg);
     const channelId: string = msg.channel_id ?? "";
-    const authorId: string = msg.author?.id ?? "";
-    const isBot = Boolean(msg.author?.bot);
+    const cached = (!msg.author && channelId && msg.id) ? stores.message(channelId, String(msg.id)) : undefined;
+    const author = msg.author ?? cached?.author;
+    const authorId: string = author?.id ? String(author.id) : "";
+    const isBot = Boolean(author?.bot);
 
     for (const entry of entries) {
         if (!entry.regex) continue;
@@ -135,6 +155,47 @@ function matchesEntries(msg: Record<string, any>): boolean {
     }
 
     return false;
+}
+
+function processIncomingMessage(data: Record<string, any>) {
+    if (!data || !matchesEntries(data)) return;
+    const currentUserId = getSelfId();
+    if (currentUserId) {
+        if (!Array.isArray(data.mentions)) data.mentions = [];
+        if (!data.mentions.some((u: any) => String(u?.id) === currentUserId)) {
+            data.mentions.push({ id: currentUserId });
+        }
+    }
+    const cached = (!data.author && data.channel_id && data.id)
+        ? stores.message(String(data.channel_id), String(data.id))
+        : undefined;
+    const authorObj = data.author ?? cached?.author;
+    const authorId = authorObj?.id ? String(authorObj.id) : "";
+    if (!currentUserId || authorId !== currentUserId) {
+        const author = authorObj?.global_name || authorObj?.username || "Unknown";
+        const content = typeof data.content === "string" ? data.content : (typeof cached?.content === "string" ? cached.content : "");
+        const limit = Math.max(1, Number(settings.store.amountToKeep) || 50);
+        const logs = loadLog();
+        const msgId = String(data.id ?? Date.now());
+        if (!logs.some(l => l.id === msgId)) {
+            logs.unshift({
+                id: msgId,
+                author,
+                content,
+                channelId: String(data.channel_id ?? ""),
+                guildId: resolveGuildId(data),
+                timestamp: String(data.timestamp ?? new Date().toISOString()),
+            });
+            if (logs.length > limit) logs.length = limit;
+            saveLog(logs);
+            notifications.show({
+                title: `Keyword match from ${author}`,
+                body: content.slice(0, 180) || "(embed match)",
+            });
+            native.showToast?.(`Keyword match from ${author}: ${content.slice(0, 120)}`);
+        }
+    }
+    return data;
 }
 
 function renderKeywordsUi(): Equicord.UiNode {
@@ -257,6 +318,7 @@ function renderKeywordsUi(): Equicord.UiNode {
                         type: "button",
                         id: `kw-del-${entry.id}`,
                         label: "Delete Entry",
+                        icon: "icons/Trash.svg",
                         variant: "danger",
                         size: "small",
                         action: `delete:${index}`,
@@ -276,6 +338,7 @@ function renderKeywordsUi(): Equicord.UiNode {
                 type: "button",
                 id: "kw-add",
                 label: "Add Keyword Entry",
+                icon: "icons/PlusLarge.svg",
                 variant: "primary",
                 size: "small",
                 action: "add",
@@ -284,6 +347,7 @@ function renderKeywordsUi(): Equicord.UiNode {
                 type: "button",
                 id: "kw-clear-log",
                 label: `Clear Log (${logs.length})`,
+                icon: "icons/Trash.svg",
                 variant: "danger_secondary",
                 size: "small",
                 disabled: logs.length === 0,
@@ -298,12 +362,45 @@ function renderKeywordsUi(): Equicord.UiNode {
         for (const item of logs.slice(0, 10)) {
             children.push({
                 type: "card",
-                gap: 2,
+                gap: 4,
                 padding: 8,
                 bordered: true,
                 children: [
-                    { type: "text", text: item.author, size: 12, weight: 700, color: "text" },
-                    { type: "text", text: item.content.slice(0, 180), size: 12, color: "muted" },
+                    {
+                        type: "row",
+                        gap: 8,
+                        justify: "between",
+                        children: [
+                            { type: "text", text: item.author, size: 12, weight: 700, color: "text" },
+                            {
+                                type: "row",
+                                gap: 4,
+                                children: [
+                                    ...(item.channelId
+                                        ? [{
+                                            type: "button" as const,
+                                            id: `kw-jump-${item.id}`,
+                                            label: "Jump",
+                                            icon: "icons/ArrowAngleRightUp.svg",
+                                            variant: "secondary" as const,
+                                            size: "small" as const,
+                                            action: `jumpLog:${item.id}`,
+                                        }]
+                                        : []),
+                                    {
+                                        type: "button",
+                                        id: `kw-rmlog-${item.id}`,
+                                        label: "Dismiss",
+                                        icon: "icons/Trash.svg",
+                                        variant: "danger_secondary",
+                                        size: "small",
+                                        action: `deleteLog:${item.id}`,
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                    { type: "text", text: item.content.slice(0, 180) || "(embed match)", size: 12, color: "muted" },
                 ],
             });
         }
@@ -315,6 +412,20 @@ function renderKeywordsUi(): Equicord.UiNode {
 function handleAction(action: string, value?: string): void {
     if (action === "clearLog") {
         saveLog([]);
+        return;
+    }
+    if (action.startsWith("deleteLog:")) {
+        const id = action.slice("deleteLog:".length);
+        saveLog(loadLog().filter(l => l.id !== id));
+        return;
+    }
+    if (action.startsWith("jumpLog:")) {
+        const id = action.slice("jumpLog:".length);
+        const item = loadLog().find(l => l.id === id);
+        if (item?.channelId) {
+            const guild = item.guildId || stores.channel(item.channelId)?.guild_id || "@me";
+            native.openExternal?.(`discord://-/channels/${guild}/${item.channelId}/${item.id}`);
+        }
         return;
     }
     const entries = loadEntries();
@@ -368,6 +479,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Ignore messages from bots",
         default: true,
+        hidden: true,
     },
     amountToKeep: {
         type: OptionType.NUMBER,
@@ -393,13 +505,24 @@ definePlugin({
     tags: ["Chat", "Notifications"],
     settings,
 
+    start() {
+        const me = stores.me();
+        if (me?.id) selfId = String(me.id);
+        for (const ch of stores.channels()) {
+            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
+                channelGuilds.set(ch.id, ch.guild_id);
+            }
+        }
+    },
+
     stop() {
         selfId = null;
         channelGuilds.clear();
+        expanded.clear();
     },
 
     gateway: {
-        READY(data: { user?: { id?: string }; guilds?: { id?: string; channels?: { id?: string }[] }[] }) {
+        READY(data: { user?: { id?: string; }; guilds?: { id?: string; channels?: { id?: string; }[]; }[]; }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {
@@ -410,47 +533,28 @@ definePlugin({
                 }
             }
         },
-        GUILD_CREATE(data: { id?: string; channels?: { id?: string }[] }) {
+        GUILD_CREATE(data: { id?: string; channels?: { id?: string; }[]; }) {
             if (typeof data?.id !== "string" || !Array.isArray(data.channels)) return;
             for (const ch of data.channels) {
                 if (typeof ch?.id === "string") channelGuilds.set(ch.id, data.id);
             }
         },
-        CHANNEL_CREATE(ch: { id?: string; guild_id?: string }) {
+        CHANNEL_CREATE(ch: { id?: string; guild_id?: string; }) {
             if (typeof ch?.id === "string" && typeof ch.guild_id === "string") {
                 channelGuilds.set(ch.id, ch.guild_id);
             }
+        },
+        CHANNEL_DELETE(ch: { id?: string; }) {
+            if (typeof ch?.id === "string") channelGuilds.delete(ch.id);
         },
     },
 
     gatewayBefore: {
         MESSAGE_CREATE(data: Record<string, any>) {
-            if (!data || !matchesEntries(data)) return;
-            if (selfId) {
-                if (!Array.isArray(data.mentions)) data.mentions = [];
-                if (!data.mentions.some((u: any) => u?.id === selfId)) {
-                    data.mentions.push({ id: selfId });
-                }
-            }
-            if (data.author?.id !== selfId) {
-                const author = data.author?.global_name || data.author?.username || "Unknown";
-                const content = typeof data.content === "string" ? data.content : "";
-                const limit = Math.max(1, Number(settings.store.amountToKeep) || 50);
-                const logs = loadLog();
-                if (!logs.some(l => l.id === data.id)) {
-                    logs.unshift({
-                        id: String(data.id ?? Date.now()),
-                        author,
-                        content,
-                        channelId: String(data.channel_id ?? ""),
-                        timestamp: String(data.timestamp ?? new Date().toISOString()),
-                    });
-                    if (logs.length > limit) logs.length = limit;
-                    saveLog(logs);
-                }
-                native.showToast?.(`Keyword match from ${author}: ${content.slice(0, 120)}`);
-            }
-            return data;
+            return processIncomingMessage(data);
+        },
+        MESSAGE_UPDATE(data: Record<string, any>) {
+            return processIncomingMessage(data);
         },
     },
 });

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, stores, native } = equicord;
 
 const settings = definePluginSettings({
     timePeriod: {
@@ -43,6 +43,45 @@ function recordChannel(ch: Record<string, any>): void {
     });
 }
 
+function getChannelMeta(channelId: string): ChannelMeta | undefined {
+    const cached = channelMeta.get(channelId);
+    if (cached) return cached;
+    const storeCh = stores.channel(channelId);
+    if (!storeCh) return undefined;
+    return {
+        isGroupDM: storeCh.type === 3,
+        name: typeof storeCh.name === "string" ? storeCh.name : undefined,
+    };
+}
+
+function getLastMessage(channelId: string): LastMessage | undefined {
+    const cached = lastByChannel.get(channelId);
+    if (cached) return cached;
+    const list = stores.messages(channelId);
+    if (!Array.isArray(list) || list.length === 0) return undefined;
+    let latest: Record<string, any> | undefined;
+    let latestTs = -Infinity;
+    for (const item of list) {
+        if (!item?.id || !item?.author?.id) continue;
+        const ts = typeof item.timestamp === "string" ? Date.parse(item.timestamp) : NaN;
+        const rank = Number.isFinite(ts) ? ts : 0;
+        if (!latest || rank >= latestTs) {
+            latest = item;
+            latestTs = rank;
+        }
+    }
+    if (!latest) return undefined;
+    const entry: LastMessage = {
+        id: String(latest.id),
+        authorId: String(latest.author.id),
+        content: typeof latest.content === "string" ? latest.content : "",
+        hasAttachments: Array.isArray(latest.attachments) && latest.attachments.length > 0,
+        timestampMs: Number.isFinite(latestTs) ? latestTs : Date.now(),
+    };
+    lastByChannel.set(channelId, entry);
+    return entry;
+}
+
 definePlugin({
     name: "MessageBurst",
     description: "Merges messages sent within a time period with your previous sent message if no one else sends a message before you.",
@@ -53,6 +92,8 @@ definePlugin({
     start() {
         lastByChannel.clear();
         channelMeta.clear();
+        const me = stores.me();
+        selfId = typeof me?.id === "string" ? me.id : null;
     },
 
     stop() {
@@ -103,11 +144,12 @@ definePlugin({
     },
 
     onBeforeMessageSend(channelId, message) {
-        if (!selfId || !message.content) return;
-        const last = lastByChannel.get(channelId);
-        if (!last || last.authorId !== selfId) return;
+        const meId = selfId ?? (typeof stores.me()?.id === "string" ? stores.me()!.id : null);
+        if (!meId || !message.content) return;
+        const last = getLastMessage(channelId);
+        if (!last || last.authorId !== meId) return;
 
-        const ch = channelMeta.get(channelId);
+        const ch = getChannelMeta(channelId);
         if (ch?.isGroupDM && ch.name && ch.name === last.content) return;
         if (last.hasAttachments && !settings.store.shouldMergeWithAttachment) return;
 
@@ -116,14 +158,24 @@ definePlugin({
 
         const separator = settings.store.useSpace ? " " : "\n";
         const newContent = last.content + separator + message.content;
-        if (newContent.length > 2000) return;
+        const maxLength = stores.me()?.premium_type === 2 ? 4000 : 2000;
+        if (newContent.length > maxLength) return;
 
+        const prevContent = last.content;
+        const prevTs = last.timestampMs;
         last.content = newContent;
         last.timestampMs = Date.now();
+
         RestAPI.patch({
             url: `/channels/${channelId}/messages/${last.id}`,
             body: { content: newContent },
-        }).catch(() => {});
+        }).catch(() => {
+            if (lastByChannel.get(channelId)?.id === last.id) {
+                last.content = prevContent;
+                last.timestampMs = prevTs;
+            }
+            native.showToast?.("MessageBurst: failed to edit previous message.", "warning");
+        });
 
         return { cancel: true };
     },

@@ -8,10 +8,17 @@ const settings = definePluginSettings({
     },
 });
 
+const CUSTOM_EMOJI_RE = /<(a?):([^:]+):(\d+)>/g;
+const CDN_EMOJI_RE = /https?:\/\/cdn\.discordapp\.com\/emojis\/(\d+)\.(png|webp|gif)(?:\?([^\s]+))?/i;
+
 function formatEmojiMarkdown(name: string, id?: string, animated?: boolean): string {
     const cleanName = name.replace(/~\d+$/, "");
     if (!id) {
-        return settings.store.copyUnicode ? cleanName : `:${cleanName}:`;
+        const isAsciiShortcode = /^[a-z0-9_+-]+$/i.test(cleanName);
+        if (settings.store.copyUnicode && !isAsciiShortcode) {
+            return cleanName;
+        }
+        return `:${cleanName}:`;
     }
     return `<${animated ? "a" : ""}:${cleanName}:${id}>`;
 }
@@ -30,26 +37,51 @@ function findGuildEmoji(query: string): { name: string; id: string; animated: bo
     return null;
 }
 
-const CUSTOM_EMOJI = /^<(a?):([^:]+):(\d+)>$/;
+function extractEmojiMarkdown(input: string): string | undefined {
+    const trimmed = input.trim();
+    if (!trimmed) return undefined;
+
+    const customMatches = [...trimmed.matchAll(CUSTOM_EMOJI_RE)];
+    if (customMatches.length > 0) {
+        return customMatches
+            .map(m => formatEmojiMarkdown(m[2], m[3], m[1] === "a"))
+            .join(" ");
+    }
+
+    const cdnMatch = CDN_EMOJI_RE.exec(trimmed);
+    if (cdnMatch) {
+        const id = cdnMatch[1];
+        const ext = cdnMatch[2].toLowerCase();
+        const query = cdnMatch[3] ?? "";
+        const params = new URLSearchParams(query);
+        const animated = ext === "gif" || params.get("animated") === "true";
+        const guildEmoji = findGuildEmoji(id);
+        return formatEmojiMarkdown(guildEmoji?.name ?? "emoji", id, animated || Boolean(guildEmoji?.animated));
+    }
+
+    const guildEmoji = findGuildEmoji(trimmed);
+    if (guildEmoji) {
+        return formatEmojiMarkdown(guildEmoji.name, guildEmoji.id, guildEmoji.animated);
+    }
+
+    return undefined;
+}
+
 const cleanups: (() => void)[] = [];
 
 function copySelectedEmoji(event: Equicord.UiClickEvent) {
     const message = event.channelId && event.messageId
         ? stores.message(event.channelId, event.messageId)
         : undefined;
-    const selected = event.value?.trim() || String(message?.content ?? "").trim();
-    const markup = CUSTOM_EMOJI.exec(selected);
-    const emoji = event.value && !markup ? findGuildEmoji(selected) : null;
-    const formatted = markup
-        ? formatEmojiMarkdown(markup[2], markup[3], markup[1] === "a")
-        : emoji
-            ? formatEmojiMarkdown(emoji.name, emoji.id, emoji.animated)
-            : undefined;
+    const raw = event.value?.trim() || String(message?.content ?? "").trim();
+    const formatted = extractEmojiMarkdown(raw);
     if (!formatted) {
-        native.showToast?.("Select a custom emoji or a message containing only that emoji.", "info");
+        native.showToast?.("Select a custom emoji or a message containing one.", "info");
         return;
     }
-    if (native.copyToClipboard?.(formatted)) native.showToast?.(`Copied ${formatted}`, "success");
+    if (native.copyToClipboard?.(formatted)) {
+        native.showToast?.("Success! Copied emoji markdown.", "success");
+    }
 }
 
 definePlugin({
@@ -81,17 +113,14 @@ definePlugin({
         {
             name: "copyemoji",
             description: "Copy a custom or unicode emoji as formatted Discord markdown",
-            usage: "/copyemoji <name|id>",
+            usage: "/copyemoji <name|id|emoji>",
             execute(ctx) {
                 const raw = ctx.rawArgs.trim();
                 if (!raw) {
-                    messages.sendBotMessage(ctx.channelId, "Usage: /copyemoji <name|id>");
+                    messages.sendBotMessage(ctx.channelId, "Usage: /copyemoji <name|id|emoji>");
                     return { cancel: true };
                 }
-                const found = findGuildEmoji(raw);
-                const formatted = found
-                    ? formatEmojiMarkdown(found.name, found.id, found.animated)
-                    : formatEmojiMarkdown(raw.replace(/^:|:$/g, ""));
+                const formatted = extractEmojiMarkdown(raw) ?? formatEmojiMarkdown(raw.replace(/^:|:$/g, ""));
                 native.copyToClipboard?.(formatted);
                 messages.sendBotMessage(ctx.channelId, `Copied emoji markdown: ${formatted}`);
                 return { cancel: true };

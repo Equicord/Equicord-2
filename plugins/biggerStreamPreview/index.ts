@@ -1,6 +1,6 @@
 const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
 
-let removeMenu: (() => void) | null = null;
+const cleanups: (() => void)[] = [];
 
 async function openStreamPreview(userId: string): Promise<void> {
     const user = userId ? stores.user(userId) : undefined;
@@ -12,8 +12,9 @@ async function openStreamPreview(userId: string): Promise<void> {
         return;
     }
 
-    const streamKey = vs.guild_id
-        ? `guild:${vs.guild_id}:${vs.channel_id}:${userId}`
+    const guildId = vs.guild_id || stores.channel(vs.channel_id)?.guild_id;
+    const streamKey = guildId
+        ? `guild:${guildId}:${vs.channel_id}:${userId}`
         : `call:${vs.channel_id}:${userId}`;
 
     try {
@@ -45,6 +46,15 @@ async function openStreamPreview(userId: string): Promise<void> {
     );
 }
 
+function handleContextClick(event: Equicord.UiClickEvent): void {
+    const userId = event.userId;
+    if (!userId) {
+        native.showToast?.("Select a streaming user to view their preview.", "warning");
+        return;
+    }
+    void openStreamPreview(userId);
+}
+
 definePlugin({
     name: "BiggerStreamPreview",
     description: "This plugin allows you to enlarge stream previews",
@@ -52,24 +62,24 @@ definePlugin({
     authors: [{ name: "phil", id: "305288513941667851" }],
 
     start() {
-        removeMenu = ui.contextMenus.add("user-context", {
-            icon: "icons/ScreenStream.svg",
-            id: "vc-bigger-stream-preview",
-            label: "View Stream Preview",
-            onClick(event) {
-                const userId = event.userId;
-                if (!userId) {
-                    native.showToast?.("Select a streaming user to view their preview.", "warning");
-                    return;
-                }
-                void openStreamPreview(userId);
-            },
-        });
+        cleanups.push(
+            ui.contextMenus.add("user-context", {
+                icon: "icons/ScreenStream.svg",
+                id: "view-stream-preview",
+                label: "View Stream Preview",
+                onClick: handleContextClick,
+            }),
+            ui.contextMenus.add("stream-context", {
+                icon: "icons/ScreenStream.svg",
+                id: "view-stream-preview",
+                label: "View Stream Preview",
+                onClick: handleContextClick,
+            }),
+        );
     },
 
     stop() {
-        removeMenu?.();
-        removeMenu = null;
+        while (cleanups.length) cleanups.pop()?.();
     },
 
     commands: [
@@ -84,6 +94,7 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, `User ${userId || "?"} is not currently streaming.`);
                 } else {
                     messages.sendBotMessage(ctx.channelId, `User ${userId} is live streaming in <#${vs.channel_id}>.`);
+                    void openStreamPreview(userId);
                 }
                 return { cancel: true };
             },

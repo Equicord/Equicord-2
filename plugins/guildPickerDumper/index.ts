@@ -1,38 +1,69 @@
-const { definePlugin, ui, stores, messages, native } = equicord;
+const { definePlugin, ui, stores, messages, native, RestAPI } = equicord;
 
 const STICKER_EXT: Record<number, string> = {
     1: "png",
-    2: "png",
+    2: "apng",
     3: "json",
     4: "gif",
 };
 
-function dumpGuildAssets(guildId: string, kind: "emojis" | "stickers" | "all"): string[] {
-    const guild = stores.guild(guildId);
-    if (!guild) return [];
+function formatEmojiUrls(emojis: any[]): string[] {
     const urls: string[] = [];
-
-    if (kind === "emojis" || kind === "all") {
-        const emojis: any[] = Array.isArray(guild.emojis) ? guild.emojis : [];
-        for (const e of emojis) {
-            if (!e?.id) continue;
-            const ext = e.animated ? "gif" : "png";
-            urls.push(`https://cdn.discordapp.com/emojis/${e.id}.${ext}?size=512&quality=lossless`);
-        }
+    for (const e of emojis) {
+        if (!e?.id) continue;
+        const ext = e.animated ? "gif" : "png";
+        urls.push(`https://cdn.discordapp.com/emojis/${e.id}.${ext}?size=512&quality=lossless`);
     }
-
-    if (kind === "stickers" || kind === "all") {
-        const stickers: any[] = Array.isArray(guild.stickers) ? guild.stickers : [];
-        for (const s of stickers) {
-            if (!s?.id) continue;
-            const ext = STICKER_EXT[Number(s.format_type)] ?? "png";
-            urls.push(`https://media.discordapp.net/stickers/${s.id}.${ext}`);
-        }
-    }
-
     return urls;
 }
 
+function formatStickerUrls(stickers: any[]): string[] {
+    const urls: string[] = [];
+    for (const s of stickers) {
+        if (!s?.id) continue;
+        const formatType = Number(s.format_type);
+        const ext = STICKER_EXT[formatType] ?? "png";
+        const urlExt = formatType === 2 ? "png" : ext;
+        urls.push(`https://media.discordapp.net/stickers/${s.id}.${urlExt}?size=4096&lossless=true`);
+    }
+    return urls;
+}
+
+function dumpCachedGuildAssets(guildId: string, kind: "emojis" | "stickers" | "all"): string[] {
+    const guild = stores.guild(guildId);
+    if (!guild) return [];
+    const urls: string[] = [];
+    if (kind === "emojis" || kind === "all") {
+        if (Array.isArray(guild.emojis)) urls.push(...formatEmojiUrls(guild.emojis));
+    }
+    if (kind === "stickers" || kind === "all") {
+        if (Array.isArray(guild.stickers)) urls.push(...formatStickerUrls(guild.stickers));
+    }
+    return urls;
+}
+
+async function fetchGuildAssetsFallback(guildId: string, kind: "emojis" | "stickers" | "all"): Promise<string[]> {
+    const urls: string[] = [];
+    if (kind === "emojis" || kind === "all") {
+        try {
+            const res = await RestAPI.get<any[]>({ url: `/guilds/${guildId}/emojis` });
+            if (Array.isArray(res.body)) urls.push(...formatEmojiUrls(res.body));
+        } catch {
+            // ignore
+        }
+    }
+    if (kind === "stickers" || kind === "all") {
+        try {
+            const res = await RestAPI.get<any[]>({ url: `/guilds/${guildId}/stickers` });
+            if (Array.isArray(res.body)) urls.push(...formatStickerUrls(res.body));
+        } catch {
+            // ignore
+        }
+    }
+    return urls;
+}
+
+let active = false;
 const cleanups: (() => void)[] = [];
 
 definePlugin({
@@ -47,13 +78,18 @@ definePlugin({
     ],
 
     start() {
-        const dumpFromEvent = (kind: "emojis" | "stickers") => (event: Equicord.UiClickEvent) => {
+        active = true;
+        const dumpFromEvent = (kind: "emojis" | "stickers") => async (event: Equicord.UiClickEvent) => {
             const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined) || "";
             if (!guildId) {
                 native.showToast?.("GuildPickerDumper: no server in context (use /dumpguild <guildId>)", "warning");
                 return;
             }
-            const urls = dumpGuildAssets(guildId, kind);
+            let urls = dumpCachedGuildAssets(guildId, kind);
+            if (urls.length === 0) {
+                urls = await fetchGuildAssetsFallback(guildId, kind);
+                if (!active) return;
+            }
             const guildName = stores.guild(guildId)?.name || guildId;
             if (urls.length === 0) {
                 native.showToast?.(`GuildPickerDumper: no ${kind} found in ${guildName}`, "info");
@@ -62,13 +98,29 @@ definePlugin({
             native.copyToClipboard?.(urls.join("\n"));
             native.showToast?.(`GuildPickerDumper: copied ${urls.length} ${kind} URL(s) from ${guildName}`, "success");
         };
-        cleanups.push(
-            ui.contextMenus.add("guild-context", { icon: "icons/Download.svg", id: "emoji.download", label: "Copy Emoji Links", onClick: dumpFromEvent("emojis") }),
-            ui.contextMenus.add("guild-context", { icon: "icons/Download.svg", id: "sticker.download", label: "Copy Sticker Links", onClick: dumpFromEvent("stickers") }),
-        );
+
+        for (const navId of ["guild-context", "guild-header-popout"] as const) {
+            cleanups.push(
+                ui.contextMenus.add(navId, {
+                    icon: "icons/Download.svg",
+                    id: "emoji.download",
+                    label: "Download Emojis",
+                    subtext: "Copy emoji CDN links",
+                    onClick: dumpFromEvent("emojis"),
+                }),
+                ui.contextMenus.add(navId, {
+                    icon: "icons/Download.svg",
+                    id: "sticker.download",
+                    label: "Download Stickers",
+                    subtext: "Copy sticker CDN links",
+                    onClick: dumpFromEvent("stickers"),
+                }),
+            );
+        }
     },
 
     stop() {
+        active = false;
         while (cleanups.length) cleanups.pop()?.();
     },
 
@@ -85,13 +137,21 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /dumpguild <guildId> [emojis|stickers|all]");
                     return { cancel: true };
                 }
-                const urls = dumpGuildAssets(guildId, kind);
-                if (urls.length === 0) {
-                    messages.sendBotMessage(ctx.channelId, `No ${kind} found for server ${guildId}.`);
+                const urls = dumpCachedGuildAssets(guildId, kind);
+                if (urls.length > 0) {
+                    native.copyToClipboard?.(urls.join("\n"));
+                    messages.sendBotMessage(ctx.channelId, `Copied ${urls.length} ${kind} URL(s) from server ${guildId} to clipboard.`);
                     return { cancel: true };
                 }
-                native.copyToClipboard?.(urls.join("\n"));
-                messages.sendBotMessage(ctx.channelId, `Copied ${urls.length} ${kind} URL(s) from server ${guildId} to clipboard.`);
+                void fetchGuildAssetsFallback(guildId, kind).then(fetched => {
+                    if (!active) return;
+                    if (fetched.length === 0) {
+                        messages.sendBotMessage(ctx.channelId, `No ${kind} found for server ${guildId}.`);
+                        return;
+                    }
+                    native.copyToClipboard?.(fetched.join("\n"));
+                    messages.sendBotMessage(ctx.channelId, `Copied ${fetched.length} ${kind} URL(s) from server ${guildId} to clipboard.`);
+                });
                 return { cancel: true };
             },
         },

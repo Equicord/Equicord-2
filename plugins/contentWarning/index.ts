@@ -1,32 +1,90 @@
 const { OptionType, definePlugin, definePluginSettings, dataStore, messages } = equicord;
 
-const WORDS_KEY = "ContentWarning_flaggedWords";
+const WORDS_KEY = "ContentWarning_words";
+const LEGACY_WORDS_KEY = "ContentWarning_flaggedWords";
 let flaggedWords: string[] = [];
+let draftWord = "";
+
+function persistWords(): void {
+    void dataStore.set(WORDS_KEY, flaggedWords);
+}
 
 const settings = definePluginSettings({
     flagged: {
         type: OptionType.COMPONENT,
-        description: "Configure trigger words to spoiler/blur automatically",
+        description: "Configure trigger words to blur/spoiler automatically",
         render(): Equicord.UiNode {
+            const rows: Equicord.UiNode[] = flaggedWords.map((word, idx) => ({
+                type: "row",
+                gap: 6,
+                justify: "between",
+                children: [
+                    { type: "text", text: word },
+                    {
+                        type: "button",
+                        id: `cw-del-${idx}`,
+                        label: "Remove",
+                        icon: "icons/Trash.svg",
+                        variant: "danger_secondary",
+                        size: "small",
+                        action: `remove:${idx}`,
+                    },
+                ],
+            }));
+
             return {
                 type: "stack",
-                gap: 6,
+                gap: 8,
                 children: [
-                    { type: "text", text: "Comma-separated trigger words to blur/spoiler:", color: "muted" },
+                    { type: "heading", title: "Flagged Words", description: "Messages matching these words will be hidden until revealed." },
+                    ...rows,
                     {
-                        type: "input",
-                        id: "cw-words",
-                        value: flaggedWords.join(", "),
-                        placeholder: "spiders, spoilers, flashing",
-                        action: "set-words",
+                        type: "row",
+                        gap: 6,
+                        children: [
+                            {
+                                type: "input",
+                                id: "cw-new-word",
+                                value: draftWord,
+                                placeholder: "Add word (or comma-separated list)...",
+                                action: "draft",
+                            },
+                            {
+                                type: "button",
+                                id: "cw-add-word",
+                                label: "Add",
+                                icon: "icons/PlusSmall.svg",
+                                variant: "primary",
+                                size: "small",
+                                action: "add",
+                            },
+                        ],
                     },
                 ],
             };
         },
         onAction(action: string, value?: string) {
-            if (action === "set-words" && typeof value === "string") {
-                flaggedWords = value.split(",").map(s => s.trim()).filter(Boolean);
-                void dataStore.set(WORDS_KEY, flaggedWords);
+            if (action === "draft" && typeof value === "string") {
+                draftWord = value;
+                return;
+            }
+            if (action === "add") {
+                const items = draftWord.split(",").map(s => s.trim()).filter(Boolean);
+                for (const item of items) {
+                    if (!flaggedWords.some(w => w.toLowerCase() === item.toLowerCase())) {
+                        flaggedWords.push(item);
+                    }
+                }
+                draftWord = "";
+                persistWords();
+                return;
+            }
+            if (action.startsWith("remove:")) {
+                const idx = Number(action.slice(7));
+                if (Number.isInteger(idx) && idx >= 0 && idx < flaggedWords.length) {
+                    flaggedWords = flaggedWords.filter((_, i) => i !== idx);
+                    persistWords();
+                }
             }
         },
     },
@@ -40,7 +98,16 @@ const settings = definePluginSettings({
 function hasTriggerWord(text: string): boolean {
     if (!text || flaggedWords.length === 0) return false;
     const lower = text.toLowerCase();
-    return flaggedWords.some(w => w && lower.includes(w.toLowerCase()));
+    return flaggedWords.some(w => w.length > 0 && lower.includes(w.toLowerCase()));
+}
+
+function maskTriggeredMessage(data: Record<string, any>) {
+    if (typeof data?.content !== "string" || !data.content) return;
+    if (data.content.startsWith("||") && data.content.endsWith("||")) return;
+    if (hasTriggerWord(data.content)) {
+        const escaped = data.content.replace(/\|\|/g, "\\|\\|");
+        return { ...data, content: `||${escaped}||` };
+    }
 }
 
 definePlugin({
@@ -52,16 +119,23 @@ definePlugin({
 
     async start() {
         const saved = await dataStore.get<string[]>(WORDS_KEY);
-        if (Array.isArray(saved)) flaggedWords = saved.filter(x => typeof x === "string" && x.trim().length > 0);
+        const legacy = !saved ? await dataStore.get<string[]>(LEGACY_WORDS_KEY) : undefined;
+        const source = Array.isArray(saved) ? saved : Array.isArray(legacy) ? legacy : [];
+        flaggedWords = source.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        if (!saved && legacy) persistWords();
+    },
+
+    stop() {
+        flaggedWords = [];
+        draftWord = "";
     },
 
     gatewayBefore: {
         MESSAGE_CREATE(data: Record<string, any>) {
-            if (typeof data?.content !== "string" || !data.content) return;
-            if (data.content.startsWith("||") && data.content.endsWith("||")) return;
-            if (hasTriggerWord(data.content)) {
-                return { ...data, content: `||${data.content}||` };
-            }
+            return maskTriggeredMessage(data);
+        },
+        MESSAGE_UPDATE(data: Record<string, any>) {
+            return maskTriggeredMessage(data);
         },
     },
 
@@ -74,17 +148,20 @@ definePlugin({
                 const sub = (ctx.args[0] || "list").toLowerCase();
                 const word = ctx.args.slice(1).join(" ").trim();
                 if (sub === "add" && word) {
-                    if (!flaggedWords.includes(word)) {
+                    if (!flaggedWords.some(w => w.toLowerCase() === word.toLowerCase())) {
                         flaggedWords.push(word);
-                        void dataStore.set(WORDS_KEY, flaggedWords);
+                        persistWords();
                     }
                     messages.sendBotMessage(ctx.channelId, `Added trigger word "${word}" (${flaggedWords.length} total).`);
                 } else if (sub === "remove" && word) {
                     flaggedWords = flaggedWords.filter(w => w.toLowerCase() !== word.toLowerCase());
-                    void dataStore.set(WORDS_KEY, flaggedWords);
+                    persistWords();
                     messages.sendBotMessage(ctx.channelId, `Removed trigger word "${word}".`);
                 } else {
-                    messages.sendBotMessage(ctx.channelId, flaggedWords.length ? `Trigger words: ${flaggedWords.join(", ")}` : "No trigger words configured.");
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        flaggedWords.length ? `Trigger words: ${flaggedWords.join(", ")}` : "No trigger words configured.",
+                    );
                 }
                 return { cancel: true };
             },

@@ -1,4 +1,53 @@
-const { definePlugin, commands, ui, messages, native } = equicord;
+const { definePlugin, commands, ui, stores, messages, native } = equicord;
+
+const GUILD_ID = "1173279886065029291";
+const SUPPORT_CHANNEL_ID = "1297590739911573585";
+const EQUIBOT_USER_ID = "1243063117852835941";
+const VC_SUPPORT_CHANNEL_IDS = new Set(["1026515880080842772", "1345457031426871417"]);
+const MAX_ACCESSORIES = 40;
+
+let dismissedVcWarning = false;
+const accessoryCleanups: (() => void)[] = [];
+
+function extractPluginLinks(msg: Record<string, any>): { name: string; url: string; description?: string; }[] {
+    const found: { name: string; url: string; description?: string; }[] = [];
+    const seen = new Set<string>();
+
+    const pushUrl = (rawUrl: unknown, description?: string) => {
+        if (typeof rawUrl !== "string") return;
+        if (!rawUrl.startsWith("https://equicord.org/plugins/") && !rawUrl.startsWith("https://vencord.dev/plugins/")) return;
+        const parsed = URL.parse(rawUrl);
+        const pluginName = parsed?.pathname.split("/")[2];
+        if (!pluginName) return;
+        const key = pluginName.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        found.push({ name: pluginName, url: rawUrl, description });
+    };
+
+    if (Array.isArray(msg.embeds)) {
+        for (const embed of msg.embeds) {
+            pushUrl(embed?.url, typeof embed?.description === "string" ? embed.description : undefined);
+        }
+    }
+
+    const firstComponents = Array.isArray(msg.components?.[0]?.components) ? msg.components[0].components : [];
+    if (msg.author?.id === EQUIBOT_USER_ID && firstComponents.length >= 4) {
+        const description = typeof firstComponents[1]?.content === "string" ? firstComponents[1].content : undefined;
+        const nested = firstComponents.find((c: any) => Array.isArray(c?.components))?.components?.[0];
+        pushUrl(nested?.url, description);
+    }
+
+    return found;
+}
+
+function registerMessageAccessory(messageId: string, id: string, meta: Equicord.UiSlotMeta): void {
+    const cleanup = ui.messageAccessories.add(id, meta, messageId);
+    accessoryCleanups.push(cleanup);
+    while (accessoryCleanups.length > MAX_ACCESSORIES) {
+        accessoryCleanups.shift()?.();
+    }
+}
 
 definePlugin({
     name: "EquicordHelper",
@@ -9,6 +58,64 @@ definePlugin({
         { name: "verticalsync.", id: "1280505961546649633" },
         { name: "hs50", id: "1120045713867423835" },
     ],
+    required: true,
+
+    stop() {
+        dismissedVcWarning = false;
+        while (accessoryCleanups.length) accessoryCleanups.pop()?.();
+    },
+
+    gateway: {
+        MESSAGE_CREATE(msg: Record<string, any>) {
+            if (!msg?.id || !msg?.channel_id) return;
+            const guildId = msg.guild_id || stores.channel(msg.channel_id)?.guild_id;
+            if (guildId !== GUILD_ID) return;
+
+            const links = extractPluginLinks(msg);
+            if (!links.length) return;
+
+            const debug = native.getDebugInfo?.();
+            const enabledSet = new Set((debug?.enabledPlugins ?? []).map(p => p.toLowerCase()));
+
+            for (const plugin of links) {
+                const isEnabled = enabledSet.has(plugin.name.toLowerCase());
+                registerMessageAccessory(msg.id, `equicord-plugin-card-${plugin.name.toLowerCase()}`, {
+                    icon: "icons/PuzzlePiece.svg",
+                    label: `${plugin.name}${debug ? (isEnabled ? " (Enabled)" : " (Disabled)") : ""}`,
+                    tooltip: plugin.description || `Open ${plugin.name} on docs`,
+                    color: isEnabled ? "positive" : "brand",
+                    onClick() {
+                        ui.modals.confirm({
+                            title: `Plugin — ${plugin.name}`,
+                            body: [
+                                plugin.description || "Equicord plugin reference.",
+                                debug ? `Status: ${isEnabled ? "Enabled" : "Disabled"}` : "",
+                                plugin.url,
+                            ].filter(Boolean).join("\n\n"),
+                            confirmText: "Open Plugin Page",
+                            onConfirm() {
+                                native.openExternal?.(plugin.url);
+                            },
+                        });
+                    },
+                });
+            }
+        },
+    },
+
+    onBeforeMessageSend(channelId) {
+        if (!dismissedVcWarning && VC_SUPPORT_CHANNEL_IDS.has(channelId)) {
+            dismissedVcWarning = true;
+            ui.modals.confirm({
+                title: "Vencord Support Channel Warning",
+                body: "Before asking for help. Check updates and if this issue is actually caused by Equicord!",
+                confirmText: "Equicord Support",
+                onConfirm() {
+                    native.openExternal?.(`https://discord.com/channels/${GUILD_ID}/${SUPPORT_CHANNEL_ID}`);
+                },
+            });
+        }
+    },
 
     commands: [
         {

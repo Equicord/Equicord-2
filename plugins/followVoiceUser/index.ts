@@ -26,6 +26,17 @@ function isFriend(userId: string): boolean {
     return rel?.type === 1;
 }
 
+function updateMenuLabel(): void {
+    if (!removeMenu) return;
+    if (!followed) {
+        ui.contextMenus.update("user-context", "fvu-follow-user", { label: "Follow User" });
+        return;
+    }
+    const u = stores.user(followed.userId);
+    const label = u?.global_name || u?.username || followed.userId;
+    ui.contextMenus.update("user-context", "fvu-follow-user", { label: `Following ${label} (Click to Toggle)` });
+}
+
 definePlugin({
     name: "FollowVoiceUser",
     description: "Follow a friend in voice chat.",
@@ -44,10 +55,15 @@ definePlugin({
                     native.showToast?.("Right-click a friend or use /follow <userId>.", "info");
                     return;
                 }
+                if (stores.me()?.id === userId) {
+                    native.showToast?.("FollowVoiceUser: you cannot follow yourself", "warning");
+                    return;
+                }
                 const user = stores.user(userId);
                 const label = user?.global_name || user?.username || userId;
                 if (followed?.userId === userId) {
                     followed = null;
+                    updateMenuLabel();
                     native.showToast?.(`FollowVoiceUser: stopped following ${label}`, "info");
                     return;
                 }
@@ -56,6 +72,7 @@ definePlugin({
                     return;
                 }
                 followed = { userId, lastChannelId: null };
+                updateMenuLabel();
                 native.showToast?.(`Now following ${label} when they switch voice channels.`, "success");
             },
         });
@@ -77,6 +94,7 @@ definePlugin({
 
             if (vs.channel_id && vs.channel_id !== followed.lastChannelId) {
                 followed.lastChannelId = vs.channel_id;
+                if (vs.channel_id === myState?.channel_id) return;
                 gateway.send(4, {
                     guild_id: vs.guild_id ?? null,
                     channel_id: vs.channel_id,
@@ -106,11 +124,14 @@ definePlugin({
                 const arg = (ctx.args[0] ?? "").replace(/[<@!>]/g, "").trim();
                 if (!arg || arg.toLowerCase() === "stop" || arg.toLowerCase() === "off") {
                     followed = null;
+                    updateMenuLabel();
                     return { reply: "FollowVoiceUser: stopped following." };
                 }
                 if (!/^\d{17,20}$/.test(arg)) return { reply: "Usage: /follow <userId|@user|stop>" };
+                if (stores.me()?.id === arg) return { reply: "FollowVoiceUser: you cannot follow yourself." };
                 if (!isFriend(arg)) return { reply: "FollowVoiceUser: select a friend." };
                 followed = { userId: arg, lastChannelId: null };
+                updateMenuLabel();
                 return { reply: `FollowVoiceUser: now following user ${arg}.` };
             },
         },

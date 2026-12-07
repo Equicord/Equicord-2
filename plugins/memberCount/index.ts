@@ -21,17 +21,38 @@ const settings = definePluginSettings({
     },
 });
 
-const detailsButton = { type: "button", id: "details", label: "Details", size: "small", action: "details" } as const;
+const detailsButton: Equicord.UiNode = {
+    type: "button",
+    id: "details",
+    label: "Details",
+    tooltip: "Show server member count details",
+    icon: "icons/CircleInformation.svg",
+    size: "small",
+    action: "details",
+};
 const ICON = "icons/Friends.svg";
+const VOICE_ICON = "icons/VoiceNormal.svg";
 const counts = new Map<string, { online?: number; total?: number }>();
-let removeSlot: (() => void) | undefined;
+const cleanups: (() => void)[] = [];
+let hasMemberListSlot = false;
 let activeGuildId: string | undefined;
+
+let formatter: Intl.NumberFormat | null = null;
+function formatCount(value?: number): string {
+    if (value === undefined || !Number.isFinite(value)) return "?";
+    try {
+        formatter ??= new Intl.NumberFormat();
+        return formatter.format(value);
+    } catch {
+        return String(value);
+    }
+}
 
 function getCounts(guildId: string) {
     const guild = stores.guild(guildId);
     const live = counts.get(guildId);
     const total: number | undefined = live?.total ?? guild?.member_count ?? undefined;
-    const online = live?.online;
+    const online = live?.online ?? (typeof guild?.approximate_presence_count === "number" ? guild.approximate_presence_count : undefined);
     const voice = settings.store.voiceActivity
         ? stores.channels(guildId)
             .filter(channel => channel.type === 2 || channel.type === 13)
@@ -40,25 +61,21 @@ function getCounts(guildId: string) {
     return { total, online, voice };
 }
 
-function formatCount(value?: number): string {
-    return value === undefined ? "?" : String(value);
-}
-
-function describe(guildId: string): string {
+function describe(guildId: string, includeVoice = settings.store.voiceActivity): string {
     const { online, total, voice } = getCounts(guildId);
-    const voiceText = settings.store.voiceActivity ? ` · ${formatCount(voice)} in voice` : "";
+    const voiceText = includeVoice && voice > 0 ? ` · ${formatCount(voice)} in voice` : "";
     return `${formatCount(online)} online · ${formatCount(total)} members${voiceText}`;
 }
 
 function refreshLabel(): void {
-    if (!removeSlot || !activeGuildId) return;
+    if (!hasMemberListSlot || !activeGuildId) return;
     const { online, total, voice } = getCounts(activeGuildId);
     const children: Equicord.UiNode[] = [
         { type: "notice", icon: ICON, text: `${formatCount(online)} online` },
         { type: "text", text: `${formatCount(total)} total`, color: "muted" },
     ];
-    if (settings.store.voiceActivity && voice) {
-        children.push({ type: "notice", icon: "icons/Headphones.svg", text: formatCount(voice) });
+    if (settings.store.voiceActivity && voice > 0) {
+        children.push({ type: "notice", icon: VOICE_ICON, text: formatCount(voice) });
     }
     ui.memberList.update("member-count", {
         label: "Member Count",
@@ -84,25 +101,42 @@ definePlugin({
     settings,
 
     start() {
-        if (!settings.store.memberList) return;
-        removeSlot = ui.memberList.add("member-count", {
-            icon: "icons/Friends.svg",
-            label: "Member Count",
-            onClick(event) {
-                const guildId = (event.channelId && stores.channel(event.channelId)?.guild_id) || event.guildId || activeGuildId;
-                if (!guildId) return;
-                activeGuildId = guildId;
-                refreshLabel();
-                if (settings.store.toolTip) {
-                    ui.modals.alert(stores.guild(guildId)?.name || "Member Count", describe(guildId));
-                }
-            },
-        });
+        if (settings.store.memberList) {
+            hasMemberListSlot = true;
+            cleanups.push(
+                ui.memberList.add("member-count", {
+                    icon: ICON,
+                    label: "Member Count",
+                    tooltip: "Show online, total, and in-voice member counts",
+                    onClick(event) {
+                        const guildId = (event.channelId && stores.channel(event.channelId)?.guild_id) || event.guildId || activeGuildId;
+                        if (!guildId) return;
+                        activeGuildId = guildId;
+                        refreshLabel();
+                        ui.modals.alert(stores.guild(guildId)?.name || "Member Count", describe(guildId));
+                    },
+                }),
+            );
+        }
+        if (settings.store.toolTip) {
+            cleanups.push(
+                ui.contextMenus.add("guild-context", {
+                    id: "vc-member-count-guild",
+                    icon: ICON,
+                    label: "Member Count",
+                    onClick(event) {
+                        const guildId = event.guildId || activeGuildId;
+                        if (!guildId) return;
+                        ui.modals.alert(stores.guild(guildId)?.name || "Member Count", describe(guildId, false));
+                    },
+                }),
+            );
+        }
     },
 
     stop() {
-        removeSlot?.();
-        removeSlot = undefined;
+        while (cleanups.length) cleanups.pop()?.();
+        hasMemberListSlot = false;
         activeGuildId = undefined;
         counts.clear();
     },
@@ -111,7 +145,20 @@ definePlugin({
         READY() {
             counts.clear();
             activeGuildId = undefined;
-            ui.memberList.update("member-count", { label: "Member Count", node: detailsButton });
+            if (hasMemberListSlot) {
+                ui.memberList.update("member-count", { label: "Member Count", node: detailsButton });
+            }
+        },
+        GUILD_CREATE(data) {
+            const guildId = data?.id;
+            if (!guildId) return;
+            const current = counts.get(guildId);
+            const total = typeof data.member_count === "number" ? data.member_count : current?.total;
+            const online = typeof data.approximate_presence_count === "number" ? data.approximate_presence_count : current?.online;
+            if (total !== undefined || online !== undefined) {
+                counts.set(guildId, { online, total });
+            }
+            if (guildId === activeGuildId) refreshLabel();
         },
         GUILD_MEMBER_LIST_UPDATE(data) {
             const guildId = data?.guild_id;
@@ -120,13 +167,20 @@ definePlugin({
             const current = counts.get(guildId);
             const online = typeof data.online_count === "number"
                 ? data.online_count
-                : groups.length && groups.every(group => group.id !== "unknown" && typeof group.count === "number")
+                : groups.length && groups[0].id !== "unknown" && groups.every(group => typeof group.count === "number")
                     ? groups.reduce((sum, group) => sum + (group.id === "offline" ? 0 : group.count), 0)
                     : current?.online;
             const total = typeof data.member_count === "number" ? data.member_count : current?.total;
             counts.set(guildId, { online, total });
             activeGuildId = guildId;
             refreshLabel();
+        },
+        ONLINE_GUILD_MEMBER_COUNT_UPDATE(data) {
+            const guildId = data?.guild_id ?? data?.guildId;
+            if (!guildId || typeof data?.count !== "number") return;
+            const current = counts.get(guildId);
+            counts.set(guildId, { online: data.count, total: current?.total });
+            if (guildId === activeGuildId) refreshLabel();
         },
         GUILD_UPDATE(data) {
             if (data?.id === activeGuildId) refreshLabel();
@@ -138,7 +192,9 @@ definePlugin({
             counts.delete(data?.id);
             if (data?.id === activeGuildId) {
                 activeGuildId = undefined;
-                ui.memberList.update("member-count", { label: "Member Count", node: detailsButton });
+                if (hasMemberListSlot) {
+                    ui.memberList.update("member-count", { label: "Member Count", node: detailsButton });
+                }
             }
         },
     },

@@ -42,10 +42,10 @@ definePlugin({
     settings,
 
     onBeforeRestRequest(req) {
-        if (req.method !== "POST" || !/^\/channels\/\d+\/invites$/.test(req.url)) return;
+        if (req.method !== "POST" || !/^\/channels\/\d+\/invites(?:\?|$)/.test(req.url)) return;
         if (!req.body || typeof req.body !== "object") req.body = {};
-        req.body.max_age = settings.store.inviteDuration;
-        req.body.max_uses = settings.store.maxUses;
-        req.body.temporary = settings.store.temporaryMembership;
+        req.body.max_age = Number(settings.store.inviteDuration);
+        req.body.max_uses = Number(settings.store.maxUses);
+        req.body.temporary = Boolean(settings.store.temporaryMembership);
     },
 });

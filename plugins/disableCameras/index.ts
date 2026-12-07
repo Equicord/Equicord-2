@@ -1,10 +1,15 @@
-const { definePlugin } = equicord;
+const { definePlugin, stores } = equicord;
 
 let selfId: string | null = null;
 
+function getSelfId(): string | null {
+    return selfId ?? (typeof stores.me()?.id === "string" ? stores.me()!.id : null);
+}
+
 function disableVideoInState(state: any): boolean {
     if (!state || typeof state !== "object") return false;
-    if (selfId && state.user_id === selfId) return false;
+    const me = getSelfId();
+    if (me && state.user_id === me) return false;
     if (state.self_video === true) {
         state.self_video = false;
         return true;
@@ -15,17 +20,16 @@ function disableVideoInState(state: any): boolean {
 definePlugin({
     name: "DisableCameras",
     description: "Disables cameras in a call by default",
-    authors: [{ name: "Joona", id: "297410829589020673" }],
     tags: ["Appearance", "Customisation", "Media", "Privacy"],
+    authors: [{ name: "Joona", id: "297410829589020673" }],
+
+    start() {
+        const me = stores.me();
+        selfId = typeof me?.id === "string" ? me.id : null;
+    },
 
     stop() {
         selfId = null;
-    },
-
-    gateway: {
-        READY(data: { user?: { id?: string } }) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
-        },
     },
 
     gatewayBefore: {

@@ -1,4 +1,4 @@
-const { definePlugin } = equicord;
+const { definePlugin, stores } = equicord;
 
 const channelGuild = new Map<string, string>();
 const dmRecipients = new Map<string, Set<string>>();
@@ -46,23 +46,56 @@ function recordGuild(g: Record<string, any>): void {
 }
 
 function pickRandomUser(channelId: string): string | null {
-    const guildId = channelGuild.get(channelId);
-    let pool: string[] = [];
+    const ch = stores.channel(channelId);
+    const guildId = channelGuild.get(channelId) ?? (typeof ch?.guild_id === "string" ? ch.guild_id : undefined);
+    const poolSet = new Set<string>();
 
     if (guildId) {
-        const members = guildMembers.get(guildId);
-        if (members && members.size > 0) pool = Array.from(members);
+        const tracked = guildMembers.get(guildId);
+        if (tracked) {
+            for (const id of tracked) poolSet.add(id);
+        }
+        const storeGuild = stores.guild(guildId);
+        if (Array.isArray(storeGuild?.members)) {
+            for (const m of storeGuild.members) {
+                const uid = m?.user?.id ?? m?.user_id;
+                if (typeof uid === "string") poolSet.add(uid);
+            }
+        }
     } else {
-        const recipients = dmRecipients.get(channelId);
-        if (recipients && recipients.size > 0) pool = Array.from(recipients);
+        const tracked = dmRecipients.get(channelId);
+        if (tracked) {
+            for (const id of tracked) poolSet.add(id);
+        }
+        if (Array.isArray(ch?.recipients)) {
+            for (const r of ch.recipients) {
+                const id = typeof r === "string" ? r : r?.id;
+                if (typeof id === "string") poolSet.add(id);
+            }
+        }
+        if (Array.isArray(ch?.recipient_ids)) {
+            for (const id of ch.recipient_ids) {
+                if (typeof id === "string") poolSet.add(id);
+            }
+        }
     }
 
-    if (pool.length === 0) {
+    if (poolSet.size === 0) {
         const speakers = channelSpeakers.get(channelId);
-        if (speakers && speakers.size > 0) pool = Array.from(speakers);
+        if (speakers) {
+            for (const id of speakers) poolSet.add(id);
+        }
+        for (const msg of stores.messages(channelId, 50)) {
+            if (typeof msg?.author?.id === "string") poolSet.add(msg.author.id);
+        }
     }
 
-    if (pool.length === 0 && selfId) pool = [selfId];
+    if (poolSet.size === 0) {
+        const fallbackSelf = selfId ?? (typeof stores.me()?.id === "string" ? String(stores.me()?.id) : null);
+        if (fallbackSelf) poolSet.add(fallbackSelf);
+    }
+
+    const pool = Array.from(poolSet);
     if (pool.length === 0) return null;
 
     return pool[Math.floor(Math.random() * pool.length)];
@@ -73,6 +106,13 @@ definePlugin({
     description: "Mention someone randomly",
     authors: [{ name: "Joona", id: "297410829589020673" }],
     tags: ["Chat", "Fun"],
+
+    start() {
+        const me = stores.me();
+        if (typeof me?.id === "string") selfId = me.id;
+        for (const g of stores.guilds()) recordGuild(g);
+        for (const ch of stores.channels()) recordChannel(ch);
+    },
 
     stop() {
         channelGuild.clear();
@@ -98,12 +138,24 @@ definePlugin({
         CHANNEL_CREATE(ch: Record<string, any>) {
             recordChannel(ch);
         },
-        GUILD_MEMBER_ADD(data: { guild_id?: string; user?: { id?: string } }) {
+        GUILD_MEMBER_ADD(data: { guild_id?: string; user?: { id?: string; }; }) {
             if (typeof data?.guild_id === "string" && typeof data?.user?.id === "string") {
                 addToSet(guildMembers, data.guild_id, data.user.id);
             }
         },
-        MESSAGE_CREATE(msg: { channel_id?: string; guild_id?: string; author?: { id?: string } }) {
+        GUILD_MEMBER_REMOVE(data: { guild_id?: string; user?: { id?: string; }; }) {
+            if (typeof data?.guild_id === "string" && typeof data?.user?.id === "string") {
+                guildMembers.get(data.guild_id)?.delete(data.user.id);
+            }
+        },
+        GUILD_MEMBERS_CHUNK(data: { guild_id?: string; members?: { user?: { id?: string; }; user_id?: string; }[]; }) {
+            if (typeof data?.guild_id !== "string" || !Array.isArray(data.members)) return;
+            for (const m of data.members) {
+                const uid = m?.user?.id ?? m?.user_id;
+                if (typeof uid === "string") addToSet(guildMembers, data.guild_id, uid);
+            }
+        },
+        MESSAGE_CREATE(msg: { channel_id?: string; guild_id?: string; author?: { id?: string; }; }) {
             if (typeof msg?.channel_id !== "string" || typeof msg?.author?.id !== "string") return;
             addToSet(channelSpeakers, msg.channel_id, msg.author.id);
             if (typeof msg.guild_id === "string") {

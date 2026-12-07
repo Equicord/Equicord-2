@@ -1,6 +1,7 @@
-const { definePlugin, dataStore, stores, messages, native } = equicord;
+const { definePlugin, dataStore, stores, messages, native, notices } = equicord;
 
 const STORE_KEY = "KeepCurrentChannel_previousData";
+const CHANNEL_ACTIVITY_RE = /^\/channels\/(\d+)\/(?:messages(?:\/\d+\/ack)?|typing)(?:\?|$)/;
 
 interface SavedLocation {
     guildId: string | null;
@@ -9,8 +10,11 @@ interface SavedLocation {
 }
 
 let lastLocation: SavedLocation | null = null;
+let activeNoticeId: string | null = null;
 
 function rememberLocation(channelId: string): void {
+    if (!channelId) return;
+    if (lastLocation?.channelId === channelId) return;
     const ch = stores.channel(channelId);
     lastLocation = {
         guildId: ch?.guild_id ?? null,
@@ -33,8 +37,22 @@ definePlugin({
         }
     },
 
+    stop() {
+        if (activeNoticeId) {
+            notices.dismiss(activeNoticeId);
+            activeNoticeId = null;
+        }
+        lastLocation = null;
+    },
+
     onBeforeMessageSend(channelId: string) {
         if (channelId) rememberLocation(channelId);
+    },
+
+    onBeforeRestRequest(req) {
+        if (req.method !== "GET" && req.method !== "POST") return;
+        const m = CHANNEL_ACTIVITY_RE.exec(req.url);
+        if (m?.[1]) rememberLocation(m[1]);
     },
 
     gateway: {
@@ -42,12 +60,33 @@ definePlugin({
             if (lastLocation?.channelId) {
                 const ch = stores.channel(lastLocation.channelId);
                 if (ch) {
-                    native.showToast?.(`KeepCurrentChannel: last channel was #${ch.name || lastLocation.channelId}`);
+                    const label = ch.name ? `#${ch.name}` : lastLocation.channelId;
+                    const target = lastLocation;
+                    native.showToast?.(`KeepCurrentChannel: last channel was ${label}`);
+                    if (activeNoticeId) notices.dismiss(activeNoticeId);
+                    activeNoticeId = notices.show({
+                        type: "GENERIC",
+                        message: `KeepCurrentChannel: return to your previous channel (${label})`,
+                        buttonText: "Jump",
+                        onOkClick() {
+                            native.openExternal?.(`discord://-/channels/${target.guildId || "@me"}/${target.channelId}`);
+                            if (activeNoticeId) {
+                                notices.dismiss(activeNoticeId);
+                                activeNoticeId = null;
+                            }
+                        },
+                    });
                 }
             }
         },
         CHANNEL_DELETE(data: Record<string, any>) {
             if (data?.id && lastLocation?.channelId === String(data.id)) {
+                lastLocation = null;
+                void dataStore.del(STORE_KEY);
+            }
+        },
+        GUILD_DELETE(data: Record<string, any>) {
+            if (data?.id && !data?.unavailable && lastLocation?.guildId === String(data.id)) {
                 lastLocation = null;
                 void dataStore.del(STORE_KEY);
             }

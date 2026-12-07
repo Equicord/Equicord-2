@@ -1,6 +1,137 @@
-const { OptionType, definePlugin, definePluginSettings, badges, dataStore, messages, stores } = equicord;
+const { OptionType, definePlugin, definePluginSettings, badges, dataStore, messages, native, stores } = equicord;
 
 const CACHE_KEY = "global-badges-cache";
+const INVITE_LINK = "kwHCJPxp8t";
+const REFRESH_MS = 1000 * 60 * 30;
+const BLOCKED_MODS = new Set(["vencord", "equicord"]);
+
+const SERVICE_MAP: Record<string, string> = {
+    badgevault: "BadgeVault",
+    nekocord: "Nekocord",
+    reviewdb: "ReviewDB",
+    aero: "Aero",
+    aliucord: "Aliucord",
+    raincord: "Raincord",
+    velocity: "Velocity",
+    enmity: "Enmity",
+    paicord: "Paicord",
+    bunny: "Bunny",
+    goosemod: "GooseMod",
+    replugged: "Replugged",
+    betterdiscord: "BetterDiscord",
+    vendroidenhanced: "VendroidEnhanced",
+    revenge: "Revenge",
+    record: "ReCord",
+    vencord: "Vencord",
+    equicord: "Equicord",
+};
+
+const BADGE_OPTIONS = [
+    { label: "BadgeVault", value: "showCustom", mod: "badgevault" },
+    { label: "Nekocord", value: "showNekocord", mod: "nekocord" },
+    { label: "ReviewDB", value: "showReviewDB", mod: "reviewdb" },
+    { label: "Aero", value: "showAero", mod: "aero" },
+    { label: "Aliucord", value: "showAliucord", mod: "aliucord" },
+    { label: "Raincord", value: "showRaincord", mod: "raincord" },
+    { label: "Velocity", value: "showVelocity", mod: "velocity" },
+    { label: "Enmity", value: "showEnmity", mod: "enmity" },
+    { label: "Paicord", value: "showPaicord", mod: "paicord" },
+    { label: "Bunny", value: "showBunny", mod: "bunny" },
+    { label: "GooseMod", value: "showGooseMod", mod: "goosemod" },
+    { label: "Replugged", value: "showReplugged", mod: "replugged" },
+    { label: "BetterDiscord", value: "showBetterDiscord", mod: "betterdiscord" },
+    { label: "Vendroid Enhanced", value: "showVendroidEnhanced", mod: "vendroidenhanced" },
+    { label: "Revenge", value: "showRevenge", mod: "revenge" },
+    { label: "ReCord", value: "showReCord", mod: "record" },
+] as const;
+
+type ShowModKey = typeof BADGE_OPTIONS[number]["value"];
+
+interface RemoteBadge {
+    tooltip?: string;
+    badge?: string;
+    mod?: string;
+    source?: string;
+}
+
+const MOD_TO_SETTING: Record<string, ShowModKey> = Object.fromEntries(
+    BADGE_OPTIONS.map(o => [o.mod, o.value])
+) as Record<string, ShowModKey>;
+
+let active = false;
+let intervalId: number | undefined;
+const rawUsers = new Map<string, RemoteBadge[]>();
+const badgeCache = new Map<string, RemoteBadge[]>();
+const registeredCleanups: (() => void)[] = [];
+
+function clearRegisteredBadges() {
+    while (registeredCleanups.length) registeredCleanups.pop()?.();
+}
+
+function isModEnabled(mod: string | undefined, fromRemote: boolean): boolean {
+    if (!mod) return !fromRemote;
+    const normalized = mod.toLowerCase();
+    if (fromRemote && BLOCKED_MODS.has(normalized)) return false;
+    const settingKey = MOD_TO_SETTING[normalized];
+    if (settingKey && !settings.store[settingKey]) return false;
+    return true;
+}
+
+function rebuildRegisteredBadges(fromRemote: boolean) {
+    clearRegisteredBadges();
+    badgeCache.clear();
+    for (const [userId, entries] of rawUsers.entries()) {
+        const filtered = entries
+            .filter(b => b?.badge && isModEnabled(b.mod, fromRemote))
+            .map(b => ({
+                ...b,
+                source: b.source ?? (b.mod ? SERVICE_MAP[b.mod.toLowerCase()] : undefined),
+            }));
+        if (!filtered.length) continue;
+        badgeCache.set(userId, filtered);
+        filtered.forEach((b, idx) => {
+            registeredCleanups.push(
+                badges.add({
+                    id: `global-badge-${userId}-${idx}`,
+                    description: b.tooltip || b.source || b.mod || "Global Badge",
+                    iconSrc: b.badge,
+                    userIds: [userId],
+                    position: badges.BadgePosition.START,
+                }),
+            );
+        });
+    }
+}
+
+async function loadBadges(notify = false): Promise<boolean> {
+    const rawUrl = (settings.store.apiUrl || "https://badges.equicord.org/").trim();
+    if (!rawUrl) return false;
+    const url = rawUrl.endsWith("/") ? `${rawUrl}users` : `${rawUrl}/users`;
+    try {
+        const res = await fetch(url);
+        if (!active || !res.ok) return false;
+        const parsed = await res.json<{ users?: Record<string, RemoteBadge[]>; }>();
+        if (!active || !parsed?.users || typeof parsed.users !== "object") return false;
+
+        rawUsers.clear();
+        for (const [uid, list] of Object.entries(parsed.users)) {
+            if (Array.isArray(list) && list.length) {
+                rawUsers.set(uid, list);
+            }
+        }
+        rebuildRegisteredBadges(true);
+        await dataStore.set(CACHE_KEY, Object.fromEntries(badgeCache));
+        if (notify) {
+            native.showToast?.("Successfully refetched global badges!", "success");
+        }
+        return true;
+    } catch {
+        if (notify && active) {
+            native.showToast?.("Failed to fetch global badges.", "danger");
+        }
+        return false;
+    }
+}
 
 const settings = definePluginSettings({
     apiUrl: {
@@ -8,27 +139,86 @@ const settings = definePluginSettings({
         description: "API to use",
         default: "https://badges.equicord.org/",
         restartNeeded: false,
+        onChange() {
+            if (active) void loadBadges();
+        },
     },
     apiUrlPermission: {
         type: OptionType.COMPONENT,
         description: "GlobalBadges API endpoint notice",
         render(): Equicord.UiNode {
+            const url = settings.store.apiUrl || "https://badges.equicord.org/";
             return {
-                type: "notice",
-                color: "info",
-                text: `GlobalBadges queries ${settings.store.apiUrl || "https://badges.equicord.org/"} for cross-client mod badges.`,
+                type: "stack",
+                gap: 8,
+                children: [
+                    {
+                        type: "notice",
+                        icon: "icons/CircleInformation.svg",
+                        color: "info",
+                        text: `GlobalBadges queries ${url.replace(/\/+$/, "")}/users for cross-client mod badges.`,
+                    },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            {
+                                type: "button",
+                                id: "refetch-global-badges",
+                                label: "Refetch Global Badges",
+                                icon: "icons/Refresh.svg",
+                                variant: "secondary",
+                                action: "refetch",
+                                disabled: !active,
+                            },
+                            {
+                                type: "button",
+                                id: "join-global-badges-server",
+                                label: "Join GlobalBadges Server",
+                                icon: "icons/LinkExternalSmall.svg",
+                                variant: "secondary",
+                                action: "invite",
+                            },
+                        ],
+                    },
+                ],
             };
+        },
+        onAction(action: string) {
+            if (action === "refetch" && active) {
+                void loadBadges(true);
+            } else if (action === "invite") {
+                native.openExternal?.(`https://discord.gg/${INVITE_LINK}`);
+            }
         },
     },
     showClientMods: {
         type: OptionType.COMPONENT,
-        description: "Toggle badge providers",
+        description: "Specific Client Mods",
         render(): Equicord.UiNode {
             return {
-                type: "text",
-                text: "Displays badges from Equicord, ReviewDB, Aliucord, Replugged, BetterDiscord, Bunny, Revenge, and other client mods.",
-                color: "muted",
+                type: "stack",
+                gap: 6,
+                children: [
+                    { type: "heading", title: "Specific Client Mods", description: "Choose which client mod badges to display." },
+                    ...BADGE_OPTIONS.map(opt => ({
+                        type: "switch" as const,
+                        id: opt.value,
+                        label: opt.label,
+                        value: Boolean(settings.store[opt.value]),
+                        action: opt.value,
+                    })),
+                ],
             };
+        },
+        onAction(action: string, value?: string) {
+            const opt = BADGE_OPTIONS.find(o => o.value === action);
+            if (!opt) return;
+            settings.store[opt.value] = value === "true";
+            if (active) {
+                rebuildRegisteredBadges(false);
+                void loadBadges();
+            }
         },
     },
     showCustom: { type: OptionType.BOOLEAN, description: "Show Custom Badges", default: true, restartNeeded: false, hidden: true },
@@ -49,59 +239,6 @@ const settings = definePluginSettings({
     showReCord: { type: OptionType.BOOLEAN, description: "Show ReCord Badges", default: true, restartNeeded: false, hidden: true },
 });
 
-interface RemoteBadge {
-    tooltip?: string;
-    badge?: string;
-    mod?: string;
-}
-
-const badgeCache = new Map<string, RemoteBadge[]>();
-const registeredCleanups: (() => void)[] = [];
-
-function registerUserBadges(userId: string, list: RemoteBadge[]): void {
-    list.forEach((b, idx) => {
-        if (!b?.badge) return;
-        const id = `global-badge-${userId}-${idx}`;
-        registeredCleanups.push(
-            badges.add({
-                id,
-                description: b.tooltip || b.mod || "Global Badge",
-                iconSrc: b.badge,
-                userIds: [userId],
-                position: badges.BadgePosition.END,
-            }),
-        );
-    });
-}
-
-async function fetchUserBadges(userId: string): Promise<RemoteBadge[]> {
-    if (badgeCache.has(userId)) return badgeCache.get(userId)!;
-    const base = (settings.store.apiUrl || "https://badges.equicord.org/").replace(/\/+$/, "");
-    try {
-        const res = await fetch(`${base}/api/badges/${userId}`);
-        if (res.ok) {
-            const parsed = await res.json<Record<string, any>>();
-            const flat: RemoteBadge[] = [];
-            for (const [mod, entries] of Object.entries(parsed || {})) {
-                if (Array.isArray(entries)) {
-                    for (const item of entries) {
-                        if (item && typeof item === "object") {
-                            flat.push({ tooltip: item.tooltip, badge: item.badge, mod });
-                        }
-                    }
-                }
-            }
-            badgeCache.set(userId, flat);
-            registerUserBadges(userId, flat);
-            await dataStore.set(CACHE_KEY, Object.fromEntries(badgeCache));
-            return flat;
-        }
-    } catch {
-        // Offline / unreachable
-    }
-    return [];
-}
-
 definePlugin({
     name: "GlobalBadges",
     description: "Adds global badges from other client mods",
@@ -115,44 +252,67 @@ definePlugin({
     settings,
 
     async start() {
+        active = true;
         const saved = await dataStore.get<Record<string, RemoteBadge[]>>(CACHE_KEY);
+        if (!active) return;
         if (saved && typeof saved === "object") {
+            rawUsers.clear();
             for (const [uid, list] of Object.entries(saved)) {
-                if (Array.isArray(list)) {
-                    badgeCache.set(uid, list);
-                    registerUserBadges(uid, list);
-                }
+                if (Array.isArray(list)) rawUsers.set(uid, list);
             }
+            rebuildRegisteredBadges(false);
         }
+        clearInterval(intervalId);
+        intervalId = setInterval(() => {
+            if (active) void loadBadges();
+        }, REFRESH_MS);
+        void loadBadges();
     },
 
     stop() {
-        while (registeredCleanups.length) registeredCleanups.pop()?.();
+        active = false;
+        clearInterval(intervalId);
+        intervalId = undefined;
+        clearRegisteredBadges();
         badgeCache.clear();
+        rawUsers.clear();
     },
 
     commands: [
         {
             name: "globalbadges",
-            description: "Look up cached or remote GlobalBadges for a user",
-            usage: "/globalbadges [userId]",
+            description: "Look up cached or remote GlobalBadges for a user (or 'refresh' to refetch)",
+            usage: "/globalbadges [userId|refresh]",
             execute(ctx) {
-                const userId = ctx.args[0]?.replace(/\D/g, "") || stores.me()?.id || "";
+                const arg = ctx.args[0]?.trim() || "";
+                if (arg.toLowerCase() === "refresh") {
+                    void loadBadges(true).then(ok => {
+                        if (!active) return;
+                        messages.sendBotMessage(
+                            ctx.channelId,
+                            ok ? `Refetched GlobalBadges (${badgeCache.size} users cached).` : "Failed to refetch GlobalBadges.",
+                        );
+                    });
+                    return { cancel: true };
+                }
+                const userId = arg.replace(/\D/g, "") || stores.me()?.id || "";
                 if (!userId) {
-                    messages.sendBotMessage(ctx.channelId, "Usage: /globalbadges <userId>");
+                    messages.sendBotMessage(ctx.channelId, "Usage: /globalbadges <userId|refresh>");
                     return { cancel: true };
                 }
                 const cached = badgeCache.get(userId);
                 if (cached) {
-                    const labels = cached.map(b => b.tooltip || b.mod || "Badge");
+                    const labels = cached.map(b => b.tooltip || b.source || b.mod || "Badge");
                     messages.sendBotMessage(
                         ctx.channelId,
                         labels.length ? `GlobalBadges for ${userId}: ${labels.join(", ")}` : `No GlobalBadges for ${userId}.`,
                     );
                     return { cancel: true };
                 }
-                void fetchUserBadges(userId).then(list => {
-                    const labels = list.map(b => b.tooltip || b.mod || "Badge");
+                void loadBadges().then(() => {
+                    if (!active) return;
+                    const list = badgeCache.get(userId) ?? [];
+                    const labels = list.map(b => b.tooltip || b.source || b.mod || "Badge");
                     messages.sendBotMessage(
                         ctx.channelId,
                         labels.length ? `GlobalBadges for ${userId}: ${labels.join(", ")}` : `No GlobalBadges found for ${userId}.`,

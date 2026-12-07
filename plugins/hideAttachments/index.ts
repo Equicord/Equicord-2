@@ -4,19 +4,57 @@ const { definePlugin, dataStore, ui, messages, native, stores } = equicord;
 
 const STORE_KEY = "HideMedia_HiddenIds";
 const LEGACY_STORE_KEY = "HideAttachments_HiddenIds";
-const MEDIA_FIELDS = ["attachments", "embeds", "sticker_items", "components", "message_snapshots"] as const;
+const MEDIA_FIELDS = ["attachments", "embeds", "sticker_items", "components"] as const;
+
 const hiddenIds = new Set<string>();
 const snapshots = new Map<string, { channelId: string; media: Record<string, unknown>; }>();
 const pending = new Set<string>();
+let active = false;
 let save = Promise.resolve();
 let removePopover: (() => void) | null = null;
 
-function mediaFields(message: Record<string, any>): Record<string, unknown> {
-    return Object.fromEntries(MEDIA_FIELDS.filter(field => field in message).map(field => [field, message[field]]));
+function hasDirectMedia(msg: Record<string, any> | undefined): boolean {
+    if (!msg || typeof msg !== "object") return false;
+    return MEDIA_FIELDS.some(field => Array.isArray(msg[field]) && msg[field].length > 0);
 }
 
-function emptyMedia(): Record<string, unknown> {
-    return Object.fromEntries(MEDIA_FIELDS.map(field => [field, []]));
+function hasAnyMedia(msg: Record<string, any> | undefined): boolean {
+    if (!msg) return false;
+    if (hasDirectMedia(msg)) return true;
+    const forwarded = msg.message_snapshots;
+    return Array.isArray(forwarded) && forwarded.some(s => hasDirectMedia(s?.message));
+}
+
+function mediaFields(message: Record<string, any>): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const field of MEDIA_FIELDS) {
+        if (field in message) out[field] = message[field];
+    }
+    if (Array.isArray(message.message_snapshots)) {
+        out.message_snapshots = message.message_snapshots;
+    }
+    return out;
+}
+
+function stripMediaFrom(message: Record<string, any>): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const field of MEDIA_FIELDS) {
+        if (field in message) out[field] = [];
+    }
+    if (Array.isArray(message.message_snapshots)) {
+        out.message_snapshots = message.message_snapshots.map((snap: any) =>
+            snap?.message
+                ? {
+                    ...snap,
+                    message: {
+                        ...snap.message,
+                        ...Object.fromEntries(MEDIA_FIELDS.filter(f => f in snap.message).map(f => [f, []])),
+                    },
+                }
+                : snap,
+        );
+    }
+    return out;
 }
 
 function persist(): Promise<void> {
@@ -35,31 +73,30 @@ async function toggleMedia(channelId: string, messageId: string): Promise<string
     pending.add(messageId);
     try {
         const message = await getContextMessage({ channelId, messageId });
-        if (!removePopover) return "HideMedia is disabled.";
+        if (!active) return "HideMedia is disabled.";
         if (!message) return "Could not find the selected message.";
 
         if (hiddenIds.has(messageId)) {
             const saved = snapshots.get(messageId);
             const original = saved?.media ?? await getRestMessage(channelId, messageId);
-            if (!removePopover) return "HideMedia is disabled.";
+            if (!active) return "HideMedia is disabled.";
             if (!original) return "Could not load the original media.";
             messages.updateMessage(channelId, messageId, mediaFields(original));
             hiddenIds.delete(messageId);
             snapshots.delete(messageId);
             await persist();
-            return "Restored message media.";
+            return "Showed message media.";
         }
 
-        const fields = mediaFields(message);
-        if (!Object.values(fields).some(value => Array.isArray(value) && value.length)) {
+        if (!hasAnyMedia(message)) {
             return "The selected message has no media.";
         }
 
-        rememberMedia(channelId, messageId, fields);
+        rememberMedia(channelId, messageId, message);
         hiddenIds.add(messageId);
-        const cached = messages.updateMessage(channelId, messageId, emptyMedia());
+        const cached = messages.updateMessage(channelId, messageId, stripMediaFrom(message));
         await persist();
-        return cached ? "Hid media in the plugin message cache." : "Saved the hide preference for this message.";
+        return cached ? "Media Hidden." : "Saved the hide preference for this message.";
     } finally {
         pending.delete(messageId);
     }
@@ -68,10 +105,10 @@ async function toggleMedia(channelId: string, messageId: string): Promise<string
 function hideIncomingMedia(data: Record<string, any>): Record<string, any> | undefined {
     const { id, channel_id: channelId } = data ?? {};
     if (typeof id !== "string" || typeof channelId !== "string" || !hiddenIds.has(id)) return;
-    const media = mediaFields(data);
-    if (!Object.keys(media).length) return;
-    rememberMedia(channelId, id, media);
-    return { ...data, ...Object.fromEntries(Object.keys(media).map(field => [field, []])) };
+    const stripped = stripMediaFrom(data);
+    if (!Object.keys(stripped).length) return;
+    rememberMedia(channelId, id, data);
+    return { ...data, ...stripped };
 }
 
 definePlugin({
@@ -84,16 +121,11 @@ definePlugin({
     ],
 
     async start() {
-        const saved = await dataStore.get<string[]>(STORE_KEY) ?? await dataStore.get<string[]>(LEGACY_STORE_KEY);
-        if (Array.isArray(saved)) {
-            for (const id of saved) {
-                if (typeof id === "string") hiddenIds.add(id);
-            }
-        }
+        active = true;
         removePopover = ui.messagePopover.add("hide-media", {
             icon: "icons/EyeSlash.svg",
-            tooltip: "Toggle Message Media",
-            label: "Toggle Media",
+            tooltip: "Hide / Show Media",
+            label: "Hide Media",
             async onClick({ channelId, messageId }) {
                 if (!channelId || !messageId) {
                     native.showToast?.("Select a message first.", "info");
@@ -102,13 +134,22 @@ definePlugin({
                 try {
                     native.showToast?.(await toggleMedia(channelId, messageId), "info");
                 } catch {
-                    native.showToast?.("Could not save the media preference.", "danger");
+                    if (active) native.showToast?.("Could not save the media preference.", "danger");
                 }
             },
         });
+
+        const saved = await dataStore.get<string[]>(STORE_KEY) ?? await dataStore.get<string[]>(LEGACY_STORE_KEY);
+        if (!active) return;
+        if (Array.isArray(saved)) {
+            for (const id of saved) {
+                if (typeof id === "string") hiddenIds.add(id);
+            }
+        }
     },
 
     stop() {
+        active = false;
         removePopover?.();
         removePopover = null;
         for (const [messageId, { channelId, media }] of snapshots) {
@@ -146,8 +187,8 @@ definePlugin({
                     return { cancel: true };
                 }
                 void toggleMedia(ctx.channelId, messageId)
-                    .then(result => messages.sendBotMessage(ctx.channelId, result))
-                    .catch(() => messages.sendBotMessage(ctx.channelId, "Could not save the media preference."));
+                    .then(result => { if (active) messages.sendBotMessage(ctx.channelId, result); })
+                    .catch(() => { if (active) messages.sendBotMessage(ctx.channelId, "Could not save the media preference."); });
                 return { cancel: true };
             },
         },

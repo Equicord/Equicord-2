@@ -1,8 +1,24 @@
-const { definePlugin, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { definePlugin, native, stores, ui } = equicord;
 
 const channelToGuild = new Map<string, string>();
 const guildRoles = new Map<string, Map<string, string>>(); // guildId -> (roleId -> roleName)
-const guildMembers = new Map<string, Map<string, { name: string; roles: string[] }>>();
+const guildMembers = new Map<string, Map<string, { name: string; roles: string[]; }>>();
+const cleanups: Array<() => void> = [];
+
+function recordMember(guildId: string, m: Record<string, any>): void {
+    if (typeof m?.user?.id !== "string") return;
+    let map = guildMembers.get(guildId);
+    if (!map) {
+        map = new Map();
+        guildMembers.set(guildId, map);
+    }
+    map.set(m.user.id, {
+        name: m.nick || m.user.global_name || m.user.username || m.user.id,
+        roles: Array.isArray(m.roles) ? m.roles.map(String) : [],
+    });
+}
 
 function recordGuild(g: Record<string, any>): void {
     if (typeof g?.id !== "string") return;
@@ -22,20 +38,76 @@ function recordGuild(g: Record<string, any>): void {
         }
     }
     if (Array.isArray(g.members)) {
-        let map = guildMembers.get(g.id);
-        if (!map) {
-            map = new Map();
-            guildMembers.set(g.id, map);
-        }
-        for (const m of g.members) {
-            if (typeof m?.user?.id === "string") {
-                map.set(m.user.id, {
-                    name: m.nick || m.user.global_name || m.user.username || m.user.id,
-                    roles: Array.isArray(m.roles) ? m.roles.map(String) : [],
-                });
-            }
+        for (const m of g.members) recordMember(g.id, m);
+    }
+}
+
+function hydrateFromStores(): void {
+    for (const g of stores.guilds()) recordGuild(g);
+    for (const ch of stores.channels()) {
+        if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
+            channelToGuild.set(ch.id, ch.guild_id);
         }
     }
+}
+
+function resolveGuildId(channelId?: string, explicitGuildId?: string): string | undefined {
+    if (explicitGuildId) return explicitGuildId;
+    if (!channelId) return undefined;
+    const fromMap = channelToGuild.get(channelId);
+    if (fromMap) return fromMap;
+    const ch = stores.channel(channelId);
+    if (typeof ch?.guild_id === "string") {
+        channelToGuild.set(channelId, ch.guild_id);
+        return ch.guild_id;
+    }
+    return undefined;
+}
+
+function getRolesMap(guildId: string): Map<string, string> {
+    let roles = guildRoles.get(guildId);
+    if (!roles) {
+        const g = stores.guild(guildId);
+        if (g) recordGuild(g);
+        roles = guildRoles.get(guildId);
+    }
+    return roles ?? new Map<string, string>();
+}
+
+function getMembersInRole(guildId: string, roleId: string): string[] {
+    let members = guildMembers.get(guildId);
+    if (!members) {
+        const g = stores.guild(guildId);
+        if (g) recordGuild(g);
+        members = guildMembers.get(guildId);
+    }
+    if (!members) return [];
+    const found: string[] = [];
+    for (const member of members.values()) {
+        if (roleId === guildId || member.roles.includes(roleId)) {
+            found.push(member.name);
+        }
+    }
+    return found;
+}
+
+function showRoleMembers(guildId: string, roleId: string, useModal: boolean): void {
+    const roles = getRolesMap(guildId);
+    const roleName = roles.get(roleId) ?? roleId;
+    const found = getMembersInRole(guildId, roleId);
+
+    if (useModal) {
+        const body = found.length > 0
+            ? found.join("\n")
+            : "Looks like no online cached members with that role were found. Try scrolling down on your member list to cache more users!";
+        ui.modals.alert(`Members of @${roleName} (${found.length})`, body);
+        return;
+    }
+
+    const preview = found.length > 0
+        ? found.slice(0, 12).join(", ") + (found.length > 12 ? ` (+${found.length - 12} more)` : "")
+        : "none cached";
+    native.showToast?.(`Members in @${roleName} (${found.length}): ${preview}`);
 }
 
 definePlugin({
@@ -44,14 +116,55 @@ definePlugin({
     authors: [{ name: "nin0dev", id: "1395533040914141235" }],
     tags: ["Commands", "Roles"],
 
+    start() {
+        hydrateFromStores();
+        cleanups.push(
+            ui.contextMenus.add("dev-context", {
+                id: "vc-view-inrole",
+                label: "View Members in Role",
+                icon: "icons/CircleInformation.svg",
+                onClick(event) {
+                    const guildId = resolveGuildId(event.channelId, event.guildId);
+                    const roleId = event.target || event.value;
+                    if (!guildId || !roleId) {
+                        native.showToast?.("InRole: select a role inside a server.", "warning");
+                        return;
+                    }
+                    showRoleMembers(guildId, String(roleId), true);
+                },
+            }),
+            ui.contextMenus.add("message", {
+                id: "vc-view-inrole",
+                label: "View Members in Role",
+                icon: "icons/CircleInformation.svg",
+                async onClick(event) {
+                    const guildId = resolveGuildId(event.channelId, event.guildId);
+                    if (!guildId) {
+                        native.showToast?.("InRole: only works inside a server channel.", "warning");
+                        return;
+                    }
+                    const msg = await getContextMessage(event);
+                    const content = typeof msg?.content === "string" ? msg.content : "";
+                    const roleMatch = content.match(/<@&(\d+)>/);
+                    if (!roleMatch) {
+                        native.showToast?.("InRole: this message does not mention a role.", "info");
+                        return;
+                    }
+                    showRoleMembers(guildId, roleMatch[1], true);
+                },
+            }),
+        );
+    },
+
     stop() {
+        for (const off of cleanups.splice(0)) off();
         channelToGuild.clear();
         guildRoles.clear();
         guildMembers.clear();
     },
 
     gateway: {
-        READY(data: { guilds?: Record<string, any>[] }) {
+        READY(data: { guilds?: Record<string, any>[]; }) {
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) recordGuild(g);
             }
@@ -59,54 +172,92 @@ definePlugin({
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
         },
-        GUILD_MEMBER_UPDATE(m: { guild_id?: string; user?: { id?: string; username?: string; global_name?: string }; nick?: string; roles?: string[] }) {
-            if (typeof m?.guild_id !== "string" || typeof m?.user?.id !== "string") return;
-            let map = guildMembers.get(m.guild_id);
+        CHANNEL_CREATE(ch: Record<string, any>) {
+            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
+                channelToGuild.set(ch.id, ch.guild_id);
+            }
+        },
+        CHANNEL_DELETE(ch: Record<string, any>) {
+            if (typeof ch?.id === "string") channelToGuild.delete(ch.id);
+        },
+        GUILD_ROLE_CREATE(data: { guild_id?: string; role?: { id?: string; name?: string; }; }) {
+            if (typeof data?.guild_id !== "string" || typeof data?.role?.id !== "string" || typeof data?.role?.name !== "string") return;
+            let map = guildRoles.get(data.guild_id);
             if (!map) {
                 map = new Map();
-                guildMembers.set(m.guild_id, map);
+                guildRoles.set(data.guild_id, map);
             }
-            map.set(m.user.id, {
-                name: m.nick || m.user.global_name || m.user.username || m.user.id,
-                roles: Array.isArray(m.roles) ? m.roles.map(String) : [],
-            });
+            map.set(data.role.id, data.role.name);
+        },
+        GUILD_ROLE_UPDATE(data: { guild_id?: string; role?: { id?: string; name?: string; }; }) {
+            if (typeof data?.guild_id !== "string" || typeof data?.role?.id !== "string" || typeof data?.role?.name !== "string") return;
+            let map = guildRoles.get(data.guild_id);
+            if (!map) {
+                map = new Map();
+                guildRoles.set(data.guild_id, map);
+            }
+            map.set(data.role.id, data.role.name);
+        },
+        GUILD_ROLE_DELETE(data: { guild_id?: string; role_id?: string; }) {
+            if (typeof data?.guild_id === "string" && typeof data?.role_id === "string") {
+                guildRoles.get(data.guild_id)?.delete(data.role_id);
+            }
+        },
+        GUILD_MEMBER_ADD(m: Record<string, any>) {
+            if (typeof m?.guild_id === "string") recordMember(m.guild_id, m);
+        },
+        GUILD_MEMBER_UPDATE(m: Record<string, any>) {
+            if (typeof m?.guild_id === "string") recordMember(m.guild_id, m);
+        },
+        GUILD_MEMBER_REMOVE(m: { guild_id?: string; user?: { id?: string; }; }) {
+            if (typeof m?.guild_id === "string" && typeof m?.user?.id === "string") {
+                guildMembers.get(m.guild_id)?.delete(m.user.id);
+            }
+        },
+        GUILD_MEMBERS_CHUNK(chunk: { guild_id?: string; members?: Record<string, any>[]; }) {
+            if (typeof chunk?.guild_id === "string" && Array.isArray(chunk.members)) {
+                for (const m of chunk.members) recordMember(chunk.guild_id, m);
+            }
         },
     },
 
-    onBeforeMessageSend(channelId, message) {
-        const match = message.content?.trim().match(/^\/inrole\s+(.+)$/i);
-        if (!match) return;
-        const query = match[1].trim().replace(/^<@&(\d+)>$/, "$1");
-        const guildId = channelToGuild.get(channelId);
-        if (!guildId) {
-            native.showToast?.("InRole: /inrole only works inside a server channel.");
-            return { cancel: true };
-        }
-
-        const roles = guildRoles.get(guildId) ?? new Map<string, string>();
-        let targetId: string | null = roles.has(query) ? query : null;
-        if (!targetId) {
-            const lower = query.toLowerCase();
-            for (const [id, name] of roles) {
-                if (name.toLowerCase() === lower) {
-                    targetId = id;
-                    break;
+    commands: [
+        {
+            name: "inrole",
+            description: "Know who is in a role",
+            usage: "/inrole <role name, ID, or @role>",
+            execute(ctx) {
+                const raw = ctx.rawArgs.trim();
+                if (!raw) {
+                    native.showToast?.("InRole: usage: /inrole <role name, ID, or @role>", "info");
+                    return { cancel: true };
                 }
-            }
-        }
-        if (!targetId) {
-            native.showToast?.(`InRole: role "${query}" not found.`);
-            return { cancel: true };
-        }
+                const query = raw.replace(/^<@&(\d+)>$/, "$1");
+                const guildId = resolveGuildId(ctx.channelId);
+                if (!guildId) {
+                    native.showToast?.("InRole: /inrole only works inside a server channel.");
+                    return { cancel: true };
+                }
 
-        const roleName = roles.get(targetId) ?? targetId;
-        const members = guildMembers.get(guildId) ?? new Map();
-        const found: string[] = [];
-        for (const member of members.values()) {
-            if (member.roles.includes(targetId)) found.push(member.name);
-        }
-        const preview = found.length > 0 ? found.slice(0, 12).join(", ") + (found.length > 12 ? ` (+${found.length - 12} more)` : "") : "none cached";
-        native.showToast?.(`Members in @${roleName} (${found.length}): ${preview}`);
-        return { cancel: true };
-    },
+                const roles = getRolesMap(guildId);
+                let targetId: string | null = roles.has(query) ? query : null;
+                if (!targetId) {
+                    const lower = query.toLowerCase();
+                    for (const [id, name] of roles) {
+                        if (name.toLowerCase() === lower) {
+                            targetId = id;
+                            break;
+                        }
+                    }
+                }
+                if (!targetId) {
+                    native.showToast?.(`InRole: role "${query}" not found.`);
+                    return { cancel: true };
+                }
+
+                showRoleMembers(guildId, targetId, false);
+                return { cancel: true };
+            },
+        },
+    ],
 });

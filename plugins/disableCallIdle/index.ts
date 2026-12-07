@@ -8,9 +8,10 @@ definePlugin({
 
     gatewaySendBefore: {
         PRESENCE_UPDATE(d: Record<string, any>) {
+            if (!d || typeof d !== "object") return;
             const me = stores.me();
             const inVoice = me?.id ? Boolean(stores.voiceState(me.id)?.channel_id) : false;
-            if (inVoice && (d?.afk === true || d?.status === "idle")) {
+            if (inVoice && (d.afk === true || d.status === "idle")) {
                 d.afk = false;
                 if (d.status === "idle") d.status = "online";
                 d.since = null;

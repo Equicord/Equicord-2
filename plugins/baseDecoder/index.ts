@@ -2,6 +2,21 @@ import { getContextMessage } from "../viewRaw/messageContext";
 
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
+const POPOVER_ID = "decode-base64";
+
+function getTooltip(): string {
+    return settings.store.clickMethod === "Right"
+        ? "Copy Decoded (Left Click) / Decode Base64 (Right Click)"
+        : "Decode Base64 (Left Click) / Copy Decoded (Right Click)";
+}
+
+function syncPopover(): void {
+    ui.messagePopover.update(POPOVER_ID, {
+        tooltip: getTooltip(),
+        clickMethod: settings.store.clickMethod,
+    });
+}
+
 const settings = definePluginSettings({
     clickMethod: {
         description: "Change the button to decode base64 content of any message.",
@@ -10,6 +25,7 @@ const settings = definePluginSettings({
             { label: "Left Click to decode the base64 content.", value: "Left", default: true },
             { label: "Right click to decode the base64 content.", value: "Right" },
         ],
+        onChange: syncPopover,
     },
 });
 
@@ -42,14 +58,16 @@ definePlugin({
     settings,
 
     start() {
-        removePopover = ui.messagePopover.add("decode-base64", {
+        removePopover = ui.messagePopover.add(POPOVER_ID, {
             icon: "icons/AngleBrackets.svg",
-            tooltip: "Decode Base64",
+            tooltip: getTooltip(),
             label: "Decode B64",
+            color: "default",
             clickMethod: settings.store.clickMethod,
             async onClick(event) {
                 const msg = await getContextMessage(event);
-                const decoded = typeof msg?.content === "string" ? decodeBase64Matches(msg.content) : [];
+                const content = msg?.message_snapshots?.[0]?.message?.content ?? msg?.content;
+                const decoded = typeof content === "string" ? decodeBase64Matches(content) : [];
                 if (decoded.length === 0) {
                     native.showToast?.("DecodeBase64: no base64 text found in message", "info");
                     return;
@@ -57,14 +75,18 @@ definePlugin({
                 const joined = decoded.join("\n");
                 if (settings.store.clickMethod === "Right") {
                     native.copyToClipboard?.(joined);
-                    native.showToast?.("Copied decoded Base64", "success");
+                    native.showToast?.("Decoded content copied to clipboard!", "success");
                     return;
                 }
                 ui.modals.confirm({
-                    title: "Decoded Base64",
+                    title: "Decoded Base64 Content",
                     body: joined,
-                    confirmText: "Copy",
-                    onConfirm: () => { native.copyToClipboard?.(joined); },
+                    confirmText: "Copy Decoded Content",
+                    onConfirm: () => {
+                        if (native.copyToClipboard?.(joined)) {
+                            native.showToast?.("Decoded content copied to clipboard!", "success");
+                        }
+                    },
                 });
             },
         });

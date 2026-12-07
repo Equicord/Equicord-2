@@ -1,11 +1,23 @@
 const { OptionType, definePlugin, definePluginSettings, ui, stores, native, RestAPI } = equicord;
 
+const SLOT_ID = "always-expand-roles";
+
+function syncSlot(): void {
+    ui.profileSections.update(SLOT_ID, {
+        tooltip: settings.store.hideArrow ? "Always Expand Roles (Arrow Hidden)" : "Always Expand Roles",
+        active: true,
+        color: settings.store.hideArrow ? "brand" : "default",
+        hideArrow: settings.store.hideArrow,
+    });
+}
+
 const settings = definePluginSettings({
     hideArrow: {
         type: OptionType.BOOLEAN,
         default: false,
         description: "Hide Arrow",
         restartNeeded: true,
+        onChange: syncSlot,
     },
 });
 
@@ -19,9 +31,12 @@ definePlugin({
     settings,
 
     start() {
-        removeSlot = ui.profileSections.add("always-expand-roles", {
+        removeSlot = ui.profileSections.add(SLOT_ID, {
             icon: "icons/ChevronSmallDown.svg",
+            tooltip: settings.store.hideArrow ? "Always Expand Roles (Arrow Hidden)" : "Always Expand Roles",
             label: "Always Expand Roles",
+            active: true,
+            color: settings.store.hideArrow ? "brand" : "default",
             hideArrow: settings.store.hideArrow,
             async onClick(event) {
                 const userId = event.userId || stores.me()?.id || "";
@@ -36,8 +51,8 @@ definePlugin({
                     let member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === String(userId));
                     if (!member) {
                         try {
-                            const { body } = await RestAPI.get<Record<string, any>>(`/guilds/${guild.id}/members/${userId}`);
-                            member = body;
+                            const res = await RestAPI.get<Record<string, any>>(`/guilds/${guild.id}/members/${userId}`);
+                            if (res.ok && res.body) member = res.body;
                         } catch {
                             // Role details may be unavailable when offline.
                         }
@@ -67,7 +82,7 @@ definePlugin({
                     confirmText: settings.store.hideArrow ? "Show Collapse Arrow" : "Hide Collapse Arrow",
                     onConfirm() {
                         settings.store.hideArrow = !settings.store.hideArrow;
-                        ui.profileSections.update("always-expand-roles", { hideArrow: settings.store.hideArrow });
+                        syncSlot();
                         native.showToast?.(
                             `AlwaysExpandRoles: hideArrow ${settings.store.hideArrow ? "enabled" : "disabled"}.`,
                             "info",

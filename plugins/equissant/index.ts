@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, audio, native } = equicord;
 
 const CROISSANT_URL = "https://github.com/Equicord/Equibored/raw/main/sounds/equissant/croissant.mp3";
 
@@ -11,6 +11,11 @@ const settings = definePluginSettings({
 });
 
 let counter = 0;
+
+function playCroissant(): void {
+    const resolved = audio.resolve(CROISSANT_URL, { volume: 1 });
+    native.playAudio?.(resolved.url, resolved.volume);
+}
 
 definePlugin({
     name: "Equissant",
@@ -27,11 +32,11 @@ definePlugin({
     },
 
     onBeforeMessageSend() {
-        const trigger = Math.max(1, Number(settings.store.amount) || 10);
+        const trigger = Math.max(1, Math.floor(Number(settings.store.amount) || 10));
         counter += 1;
-        if (counter >= trigger) {
+        if (counter % trigger === 0) {
             counter = 0;
-            native.playAudio?.(CROISSANT_URL, 1);
+            playCroissant();
         }
     },
 
@@ -40,7 +45,7 @@ definePlugin({
             name: "croissant",
             description: "Play the croissant sound right now",
             execute() {
-                native.playAudio?.(CROISSANT_URL, 1);
+                playCroissant();
                 return { cancel: true };
             },
         },

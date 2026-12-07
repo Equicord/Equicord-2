@@ -1,6 +1,19 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native, ui, stores } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, native, ui, stores, styles } = equicord;
 
 const HISTORY_KEY = "savedPositions";
+const BUTTON_ID = "better-backreading";
+const STYLE_ID = "better-backreading-style";
+const TOOLTIP_CSS = `.vc-betterbackreading-tooltip {
+    max-width: none;
+    white-space: nowrap;
+}`;
+const MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+const MAX_CHANNELS = 1000;
+
+interface SavedEntry {
+    messageId: string;
+    updatedAt: number;
+}
 
 const SCROLL_MODES = [
     { label: "Saved Position > Latest Message", value: "savedLatest" },
@@ -10,18 +23,129 @@ const SCROLL_MODES = [
     { label: "Discord Default", value: "default" },
 ] as const;
 
+let running = false;
+let validating = false;
+let removeBtn: (() => void) | undefined;
+let removeMenu: (() => void) | undefined;
+let removeStyle: (() => void) | undefined;
+
+function isValidSnowflake(value: unknown): value is string {
+    return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n;
+}
+
+function historyStorageKey(): string {
+    const uid = stores.me()?.id;
+    return isValidSnowflake(uid) ? `${HISTORY_KEY}:${uid}` : HISTORY_KEY;
+}
+
+function readHistory(): Record<string, SavedEntry> {
+    const key = historyStorageKey();
+    const raw = storage.get<Record<string, string | SavedEntry>>(key)
+        ?? (key !== HISTORY_KEY ? storage.get<Record<string, string | SavedEntry>>(HISTORY_KEY, {}) : {});
+    const now = Date.now();
+    const out: Record<string, SavedEntry> = {};
+    for (const [cid, val] of Object.entries(raw ?? {})) {
+        if (!isValidSnowflake(cid)) continue;
+        if (typeof val === "string" && isValidSnowflake(val)) {
+            out[cid] = { messageId: val, updatedAt: now };
+        } else if (val && typeof val === "object" && isValidSnowflake(val.messageId) && typeof val.updatedAt === "number" && val.updatedAt >= now - MAX_AGE_MS) {
+            out[cid] = { messageId: val.messageId, updatedAt: Math.min(now, val.updatedAt) };
+        }
+    }
+    return out;
+}
+
+function writeHistory(entries: Record<string, SavedEntry>): void {
+    const now = Date.now();
+    const pruned = Object.fromEntries(
+        Object.entries(entries)
+            .filter(([, entry]) => entry.updatedAt >= now - MAX_AGE_MS)
+            .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
+            .slice(0, MAX_CHANNELS),
+    );
+    storage.set(historyStorageKey(), pruned as unknown as Equicord.Json);
+}
+
+function deleteChannelHistory(channelId: string): void {
+    if (!isValidSnowflake(channelId)) return;
+    const entries = readHistory();
+    if (!(channelId in entries)) return;
+    delete entries[channelId];
+    writeHistory(entries);
+}
+
+function validateIntegerSetting(
+    key: "imageScrollMargin" | "messageLoadBuffer" | "messageCount" | "maximumLastReadAge",
+    value: string,
+    min: number,
+    max: number,
+    fallback: string,
+): void {
+    if (validating) return;
+    const parsed = Number(value);
+    if (Number.isInteger(parsed) && parsed >= min && parsed <= max) return;
+    native.showToast?.(`Enter a whole number from ${min} to ${max}.`, "warning");
+    validating = true;
+    settings.store[key] = fallback;
+    validating = false;
+}
+
+function openingPosition(): string {
+    return SCROLL_MODES.find(mode => mode.value === settings.store.channelOpenScrollMode)?.label ?? "Discord Default";
+}
+
+function updateButtonState(): void {
+    if (!removeBtn) return;
+    const active = settings.store.channelOpenScrollMode !== "default";
+    ui.chatButtons.update(BUTTON_ID, {
+        tooltip: openingPosition(),
+        active,
+        color: active ? "brand" : "default",
+    });
+}
+
+function syncButton(): void {
+    if (!running || !settings.store.addChatbarButton) {
+        removeBtn?.();
+        removeBtn = undefined;
+        return;
+    }
+    if (removeBtn) {
+        updateButtonState();
+        return;
+    }
+    const active = settings.store.channelOpenScrollMode !== "default";
+    removeBtn = ui.chatButtons.add(BUTTON_ID, {
+        icon: "icons/Clock.svg",
+        tooltip: openingPosition(),
+        label: "Channel Opening Position",
+        active,
+        color: active ? "brand" : "default",
+        onClick() {
+            const current = settings.store.channelOpenScrollMode;
+            const idx = SCROLL_MODES.findIndex(mode => mode.value === current);
+            const next = SCROLL_MODES[(idx + 1) % SCROLL_MODES.length];
+            settings.store.channelOpenScrollMode = next.value;
+            updateButtonState();
+            native.showToast?.(`Channel opening position: ${next.label}`, "info");
+        },
+    });
+}
+
 const settings = definePluginSettings({
     imageScrollMargin: {
         type: OptionType.STRING,
         description: "How far ahead to load images, in pixels (300-3000).",
         default: "1500",
         restartNeeded: true,
+        onChange: v => validateIntegerSetting("imageScrollMargin", v, 300, 3000, "1500"),
     },
     messageLoadBuffer: {
         type: OptionType.STRING,
         description: "How far ahead to fetch more messages, in pixels (500-3000).",
         default: "1500",
         restartNeeded: true,
+        onChange: v => validateIntegerSetting("messageLoadBuffer", v, 500, 3000, "1500"),
     },
     useDiscordMessageCount: {
         type: OptionType.BOOLEAN,
@@ -32,6 +156,7 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "How many messages to fetch per history request when the dynamic count is disabled (30-100).",
         default: "50",
+        onChange: v => validateIntegerSetting("messageCount", v, 30, 100, "50"),
     },
     channelOpenScrollMode: {
         type: OptionType.SELECT,
@@ -44,11 +169,13 @@ const settings = definePluginSettings({
             { label: "Latest Message", value: "bottom" },
             { label: "Discord Default", value: "default" },
         ],
+        onChange: updateButtonState,
     },
     maximumLastReadAge: {
         type: OptionType.STRING,
         description: 'Maximum age of your last-read message, in minutes, to use the "Oldest Unread" fallback. Set to 0 for unlimited.',
         default: "10080",
+        onChange: v => validateIntegerSetting("maximumLastReadAge", v, 0, 5256000, "10080"),
     },
     showJumpToPresentSooner: {
         type: OptionType.BOOLEAN,
@@ -63,51 +190,27 @@ const settings = definePluginSettings({
     },
     clearSavedHistory: {
         type: OptionType.COMPONENT,
-        description: "Clear saved backreading scroll positions",
+        description: "Clears local backreading progress which is tracked to restore scroll position after reloads.",
         render(): Equicord.UiNode {
-            const count = Object.keys(storage.get<Record<string, unknown>>(HISTORY_KEY, {})).length;
+            const count = Object.keys(readHistory()).length;
             return {
                 type: "row",
+                justify: "between",
                 children: [
                     { type: "text", text: `Saved channel positions: ${count}`, size: 12, color: "muted" },
-                    { type: "button", id: "bb-clear", label: "Clear Saved History", variant: "danger", action: "clear" },
+                    { type: "button", id: "bb-clear", label: "Clear", variant: "danger_secondary", action: "clear" },
                 ],
             };
         },
         onAction(action: string) {
             if (action === "clear") {
-                storage.set(HISTORY_KEY, {});
-                native.showToast?.("Cleared saved backreading history.");
+                storage.set(historyStorageKey(), {});
+                if (historyStorageKey() !== HISTORY_KEY) storage.delete(HISTORY_KEY);
+                native.showToast?.("Cleared saved backreading history.", "success");
             }
         },
     },
 });
-
-let removeBtn: (() => void) | undefined;
-let removeMenu: (() => void) | undefined;
-
-function openingPosition() {
-    return SCROLL_MODES.find(mode => mode.value === settings.store.channelOpenScrollMode)?.label ?? "Channel Opening Position";
-}
-
-function syncButton() {
-    if (!settings.store.addChatbarButton) {
-        removeBtn?.();
-        removeBtn = undefined;
-        return;
-    }
-    if (removeBtn) return;
-    removeBtn = ui.chatButtons.add("better-backreading", {
-        icon: "icons/Clock.svg",
-        tooltip: openingPosition(),
-        onClick() {
-            const current = settings.store.channelOpenScrollMode;
-            const idx = SCROLL_MODES.findIndex(mode => mode.value === current);
-            settings.store.channelOpenScrollMode = SCROLL_MODES[(idx + 1) % SCROLL_MODES.length].value;
-            ui.chatButtons.update("better-backreading", { tooltip: openingPosition() });
-        },
-    });
-}
 
 definePlugin({
     name: "BetterBackreading",
@@ -117,34 +220,49 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
+        removeStyle = styles.register(STYLE_ID, TOOLTIP_CSS);
         syncButton();
         removeMenu = ui.contextMenus.add("message", {
             id: "better-backreading-save",
             icon: "icons/Pin.svg",
             label: "Save Reading Position",
             onClick({ channelId, messageId }) {
-                if (!channelId || !messageId) return;
-                const saved = storage.get<Record<string, string>>(HISTORY_KEY, {});
-                storage.set(HISTORY_KEY, { ...saved, [channelId]: messageId });
+                if (!channelId || !messageId || !isValidSnowflake(channelId) || !isValidSnowflake(messageId)) return;
+                const entries = readHistory();
+                entries[channelId] = { messageId, updatedAt: Date.now() };
+                writeHistory(entries);
+                native.showToast?.("Saved reading position for this channel.", "success");
             },
         });
     },
 
     stop() {
+        running = false;
         removeBtn?.();
         removeMenu?.();
-        removeBtn = removeMenu = undefined;
+        removeStyle?.();
+        removeBtn = removeMenu = removeStyle = undefined;
+    },
+
+    gateway: {
+        CHANNEL_DELETE(channel: { id?: string; }) {
+            if (channel?.id) deleteChannelHistory(String(channel.id));
+        },
+        THREAD_DELETE(channel: { id?: string; }) {
+            if (channel?.id) deleteChannelHistory(String(channel.id));
+        },
     },
 
     commands: [{
         name: "backread",
         description: "Jump to the saved reading position in the current channel",
         execute({ channelId }) {
-            const messageId = storage.get<Record<string, string>>(HISTORY_KEY, {})[channelId];
-            if (!messageId) return { reply: "Right-click a message to save a reading position." };
+            const entry = readHistory()[channelId];
+            if (!entry?.messageId) return { reply: "Right-click a message to save a reading position." };
             if (!native.openExternal) return { reply: "Opening Discord links is unavailable on this build." };
             const guildId = stores.channel(channelId)?.guild_id ?? "@me";
-            native.openExternal(`discord://-/channels/${guildId}/${channelId}/${messageId}`);
+            native.openExternal(`discord://-/channels/${guildId}/${channelId}/${entry.messageId}`);
             return { cancel: true };
         },
     }],

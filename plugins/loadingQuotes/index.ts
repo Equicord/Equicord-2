@@ -1,12 +1,44 @@
 const { OptionType, definePlugin, definePluginSettings, messages } = equicord;
 
 const PRESET_QUOTES = [
-    "Did you know? Equicord runs natively in Rust on Phoenix!",
-    "Reticulating splines...",
-    "There are no bugs, only undocumented features.",
-    "Always trust your local cache.",
-    "Keep calm and patch GPUI.",
+    "Explode",
+    "Read if cute",
+    "Have a nice day!",
+    "Starting Lightcord...",
+    "Loading 0BDFDB.plugin.js...",
+    "Installing BetterDiscord...",
+    "h",
+    "shhhhh did you know that you're my favorite user? But don't tell the others!!",
+    "Today's video is sponsored by Raid Shadow Legends, one of the biggest mobile role-playing games of 2019 and it's totally free!",
+    "Never gonna give you up, Never gonna let you down",
+    "( ͡° ͜ʖ ͡°)",
+    "(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧",
+    "You look so pretty today!",
+    "Thinking of a funny quote...",
+    "3.141592653589793",
+    "meow",
+    "Welcome, friend",
+    "If you, or someone you love, has Ligma, please see the Ligma health line at https://bit.ly/ligma_hotline",
+    "Trans Rights",
+    "I’d just like to interject for a moment. What you’re refering to as Linux, is in fact, GNU/Linux, or as I’ve recently taken to calling it, GNU plus Linux.",
+    "You're doing good today!",
+    "Don't worry, it's nothing 9 cups of coffee couldn't solve!",
+    "\uFFFD(repeat like 30 times)",
+    "a light amount of tomfoolery is okay",
+    "do you love?",
+    "horror",
+    "so eepy",
+    "So without further ado, let's just jump right into it!",
+    "Dying is absolutely safe",
+    "hey you! you're cute :))",
+    "heya ~",
+    "<:trolley:997086295010594867>",
+    "Time is gone, space is insane. Here it comes, here again.",
+    "sometimes it's okay to just guhhhhhhhhhhhhhh",
+    "Welcome to nginx!",
 ];
+
+const NO_QUOTES_QUOTE = "Did you really disable all loading quotes? What a buffoon you are...";
 
 const settings = definePluginSettings({
     replaceEvents: {
@@ -39,12 +71,12 @@ const settings = definePluginSettings({
 function pickQuote(): string {
     const pool: string[] = [];
     if (settings.store.enablePluginPresetQuotes) pool.push(...PRESET_QUOTES);
-    const custom = String(settings.store.additionalQuotes || "").trim();
+    const custom = String(settings.store.additionalQuotes || "");
     if (custom) {
         const delim = settings.store.additionalQuotesDelimiter || "|";
         pool.push(...custom.split(delim).map(s => s.trim()).filter(Boolean));
     }
-    if (!pool.length) return "Equicord";
+    if (!pool.length) return NO_QUOTES_QUOTE;
     return pool[Math.floor(Math.random() * pool.length)];
 }
 

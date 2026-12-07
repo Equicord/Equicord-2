@@ -1,14 +1,22 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, commands, messages, native } = equicord;
 
 interface Tag {
     name: string;
     message: string;
 }
 
+interface ParsedArg {
+    name: string;
+    defaultValue: string | null;
+}
+
 const ArgumentRegex = /\{\{(.+?)\}\}/g;
+const registeredCommands = new Map<string, () => void>();
 
 let draftName = "";
 let draftMessage = "";
+let editingOriginalName: string | null = null;
+let pluginRunning = false;
 
 function getTagsMap(): Record<string, Tag> {
     const raw = settings.store.tagsList;
@@ -20,39 +28,163 @@ function saveTagsMap(map: Record<string, Tag>): void {
     settings.store.tagsList = { ...map };
 }
 
-function renderTag(tag: Tag, rawArgs: string): string {
+function parseTagArguments(message: string): ParsedArg[] {
+    const args: ParsedArg[] = [];
+    for (const [, value] of message.matchAll(ArgumentRegex)) {
+        const eqIdx = value.indexOf("=");
+        const rawName = (eqIdx === -1 ? value : value.slice(0, eqIdx)).trim();
+        const defaultValue = eqIdx === -1 ? null : value.slice(eqIdx + 1).trim();
+        if (!rawName) continue;
+        const lower = rawName.toLowerCase();
+        if (args.some(arg => arg.name === lower)) continue;
+        args.push({ name: lower, defaultValue });
+    }
+    return args;
+}
+
+function tokenizeArgs(rawArgs: string): string[] {
+    const tokens: string[] = [];
+    const re = /[^\s"']+=?"[^"]*"|[^\s"']+=?'[^']*'|"[^"]*"|'[^']*'|\S+/g;
+    for (const match of rawArgs.matchAll(re)) {
+        tokens.push(match[0]);
+    }
+    return tokens;
+}
+
+function stripQuotes(s: string): string {
+    if ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'"))) {
+        return s.slice(1, -1);
+    }
+    return s;
+}
+
+function renderTag(tag: Tag, rawArgs: string): { content: string; ephemeral: boolean; } {
     const provided = new Map<string, string>();
     const positional: string[] = [];
-    for (const token of rawArgs.trim().split(/\s+/).filter(Boolean)) {
+    let ephemeral = false;
+
+    for (const token of tokenizeArgs(rawArgs.trim())) {
         const eq = token.indexOf("=");
-        if (eq > 0) {
-            provided.set(token.slice(0, eq).toLowerCase(), token.slice(eq + 1));
+        if (eq > 0 && !token.startsWith("\"") && !token.startsWith("'")) {
+            const key = token.slice(0, eq).toLowerCase();
+            const val = stripQuotes(token.slice(eq + 1));
+            if (key === "ephemeral") {
+                ephemeral = val.toLowerCase() === "true" || val === "1";
+            } else {
+                provided.set(key, val);
+            }
         } else {
-            positional.push(token);
+            positional.push(stripQuotes(token));
         }
     }
+
     let posIdx = 0;
-    return tag.message
+    const content = tag.message
         .replace(ArgumentRegex, (fullMatch, expr: string) => {
-            const [rawKey, defaultValue] = expr.split("=").map(s => s.trim());
+            const eqIdx = expr.indexOf("=");
+            const rawKey = (eqIdx === -1 ? expr : expr.slice(0, eqIdx)).trim();
+            const defaultValue = eqIdx === -1 ? undefined : expr.slice(eqIdx + 1).trim();
             const key = rawKey.toLowerCase();
             if (provided.has(key)) return provided.get(key)!;
             if (posIdx < positional.length) return positional[posIdx++];
             return defaultValue ?? fullMatch;
         })
         .replace(/\\n/g, "\n");
+
+    return { content, ephemeral };
+}
+
+function unregisterTagCommand(name: string): void {
+    const unsub = registeredCommands.get(name);
+    if (unsub) {
+        unsub();
+        registeredCommands.delete(name);
+    }
+}
+
+function registerTagCommand(tag: Tag): void {
+    if (!pluginRunning) return;
+    unregisterTagCommand(tag.name);
+
+    const parsed = parseTagArguments(tag.message);
+    const usageParts = parsed.map(a => (a.defaultValue !== null ? `[${a.name}=${a.defaultValue}]` : `<${a.name}>`));
+    const usage = usageParts.length ? `/${tag.name} ${usageParts.join(" ")}` : `/${tag.name}`;
+
+    const unsub = commands.register({
+        name: tag.name,
+        description: tag.name,
+        usage,
+        execute(ctx) {
+            const { content, ephemeral } = renderTag(tag, ctx.rawArgs);
+            if (ephemeral) {
+                messages.sendBotMessage(ctx.channelId, content);
+                return { cancel: true };
+            }
+            return { content };
+        },
+    });
+    registeredCommands.set(tag.name, unsub);
+}
+
+function addOrUpdateTag(tag: Tag, previousName?: string | null): void {
+    const map = getTagsMap();
+    if (previousName && previousName !== tag.name) {
+        delete map[previousName];
+        unregisterTagCommand(previousName);
+    }
+    map[tag.name] = tag;
+    saveTagsMap(map);
+    registerTagCommand(tag);
+}
+
+function removeTag(name: string): boolean {
+    const map = getTagsMap();
+    if (!map[name]) return false;
+    delete map[name];
+    saveTagsMap(map);
+    unregisterTagCommand(name);
+    return true;
 }
 
 function renderTagManager(): Equicord.UiNode {
-    const tags = Object.values(getTagsMap());
+    const map = getTagsMap();
+    const tags = Object.values(map);
+    const normalizedName = draftName.trim().toLowerCase().replace(/^\/+/, "");
+    const detectedArgs = parseTagArguments(draftMessage);
+    const hasReservedEphemeral = detectedArgs.some(arg => arg.name === "ephemeral");
+    const nameExists = Boolean(normalizedName && normalizedName !== editingOriginalName && map[normalizedName]);
+
     const children: Equicord.UiNode[] = [
-        { type: "heading", title: "Create Custom Command / Tag", description: "Use /<name> in chat to expand a tag. Supports {{arg=default}} placeholders and \\n newlines." },
+        {
+            type: "heading",
+            title: editingOriginalName ? `Edit Tag /${editingOriginalName}` : "Create Custom Command / Tag",
+            description: "Use /<name> in chat to expand a tag. Supports {{arg=default}} placeholders, ephemeral=true, and \\n newlines.",
+        },
+    ];
+
+    if (hasReservedEphemeral) {
+        children.push({
+            type: "notice",
+            icon: "icons/Warning.svg",
+            color: "danger",
+            text: 'The argument name "ephemeral" is reserved and cannot be used.',
+        });
+    } else if (nameExists) {
+        children.push({
+            type: "notice",
+            icon: "icons/CircleInformation.svg",
+            color: "warn",
+            text: `A tag with the name "${normalizedName}" already exists and will be overwritten.`,
+        });
+    }
+
+    children.push(
         {
             type: "row",
             gap: 12,
             children: [
-                { type: "text", text: "Command Name", size: 13, weight: 600, color: "muted", width: 136 },
-                { type: "input", id: "cc-name", value: draftName, placeholder: "e.g. shrug", action: "draftName" },
+                { type: "text", text: "Name", size: 13, weight: 600, color: "muted", width: 136 },
+                { type: "input", id: "cc-name", value: draftName, placeholder: "greet", action: "draftName" },
             ],
         },
         {
@@ -60,29 +192,54 @@ function renderTagManager(): Equicord.UiNode {
             gap: 12,
             children: [
                 { type: "text", text: "Response", size: 13, weight: 600, color: "muted", width: 136 },
-                { type: "input", id: "cc-msg", value: draftMessage, placeholder: "Message content (supports {{arg=default}})", action: "draftMessage" },
-            ],
-        },
-        {
-            type: "row",
-            gap: 8,
-            children: [
                 {
-                    type: "button",
-                    id: "cc-add",
-                    label: "Add Tag",
-                    variant: "primary",
-                    size: "small",
-                    disabled: !draftName.trim() || !draftMessage.trim(),
-                    action: "add",
+                    type: "input",
+                    id: "cc-msg",
+                    value: draftMessage,
+                    placeholder: "Hello {{user}}! I am feeling {{mood = great}}.",
+                    action: "draftMessage",
                 },
             ],
         },
+    );
+
+    if (detectedArgs.length > 0) {
+        children.push({
+            type: "text",
+            text: `Detected Arguments: ${detectedArgs.map(a => (a.defaultValue !== null ? `${a.name} (default: ${a.defaultValue})` : a.name)).join(", ")}`,
+            size: 12,
+            color: "muted",
+        });
+    }
+
+    const actionButtons: Equicord.UiNode[] = [
+        {
+            type: "button",
+            id: "cc-add",
+            label: editingOriginalName ? "Save" : "Create Tag",
+            icon: editingOriginalName ? "icons/Save.svg" : "icons/PlusSmall.svg",
+            variant: "primary",
+            size: "small",
+            disabled: !normalizedName || !draftMessage.trim() || hasReservedEphemeral,
+            action: "add",
+        },
     ];
+    if (editingOriginalName) {
+        actionButtons.push({
+            type: "button",
+            id: "cc-cancel-edit",
+            label: "Cancel",
+            variant: "secondary",
+            size: "small",
+            action: "cancelEdit",
+        });
+    }
+
+    children.push({ type: "row", gap: 8, children: actionButtons });
 
     if (tags.length > 0) {
         children.push({ type: "divider" });
-        children.push({ type: "heading", title: `Saved Tags (${tags.length})` });
+        children.push({ type: "heading", title: `Registered Tags (${tags.length})` });
         for (const tag of tags) {
             children.push({
                 type: "card",
@@ -97,12 +254,28 @@ function renderTagManager(): Equicord.UiNode {
                         children: [
                             { type: "text", text: `/${tag.name}`, size: 14, weight: 700, color: "text" },
                             {
-                                type: "button",
-                                id: `cc-del-${tag.name}`,
-                                label: "Delete",
-                                variant: "danger",
-                                size: "small",
-                                action: `delete:${tag.name}`,
+                                type: "row",
+                                gap: 6,
+                                children: [
+                                    {
+                                        type: "button",
+                                        id: `cc-edit-${tag.name}`,
+                                        label: "Edit",
+                                        icon: "icons/Pencil.svg",
+                                        variant: "secondary",
+                                        size: "small",
+                                        action: `edit:${tag.name}`,
+                                    },
+                                    {
+                                        type: "button",
+                                        id: `cc-del-${tag.name}`,
+                                        label: "Delete",
+                                        icon: "icons/Trash.svg",
+                                        variant: "danger_secondary",
+                                        size: "small",
+                                        action: `delete:${tag.name}`,
+                                    },
+                                ],
                             },
                         ],
                     },
@@ -118,7 +291,7 @@ function renderTagManager(): Equicord.UiNode {
 const settings = definePluginSettings({
     tagsList: {
         type: OptionType.CUSTOM,
-        description: "Saved custom commands / tags",
+        description: "",
         default: {} as Record<string, Tag>,
     },
     tagComponent: {
@@ -130,20 +303,38 @@ const settings = definePluginSettings({
                 draftName = value ?? "";
             } else if (action === "draftMessage") {
                 draftMessage = value ?? "";
+            } else if (action === "cancelEdit") {
+                draftName = "";
+                draftMessage = "";
+                editingOriginalName = null;
             } else if (action === "add") {
                 const name = draftName.trim().toLowerCase().replace(/^\/+/, "");
                 const msg = draftMessage.trim();
                 if (!name || !msg) return;
-                const map = getTagsMap();
-                map[name] = { name, message: msg };
-                saveTagsMap(map);
+                if (parseTagArguments(msg).some(a => a.name === "ephemeral")) {
+                    native.showToast?.('The argument name "ephemeral" is reserved and cannot be used.', "danger");
+                    return;
+                }
+                addOrUpdateTag({ name, message: msg }, editingOriginalName);
                 draftName = "";
                 draftMessage = "";
+                editingOriginalName = null;
+            } else if (action.startsWith("edit:")) {
+                const name = action.slice("edit:".length);
+                const existing = getTagsMap()[name];
+                if (existing) {
+                    draftName = existing.name;
+                    draftMessage = existing.message;
+                    editingOriginalName = existing.name;
+                }
             } else if (action.startsWith("delete:")) {
                 const name = action.slice("delete:".length);
-                const map = getTagsMap();
-                delete map[name];
-                saveTagsMap(map);
+                removeTag(name);
+                if (editingOriginalName === name) {
+                    draftName = "";
+                    draftMessage = "";
+                    editingOriginalName = null;
+                }
             }
         },
     },
@@ -159,51 +350,80 @@ definePlugin({
     tags: ["Commands", "Customisation", "Utility"],
     settings,
 
-    onBeforeMessageSend(_channelId, message) {
-        const raw = message.content?.trim();
-        if (!raw || !raw.startsWith("/")) return;
-
-        // Built-in /tags management commands
-        if (raw === "/tags list") {
-            const tags = Object.values(getTagsMap());
-            native.showToast?.(
-                tags.length > 0
-                    ? `Tags: ${tags.map(t => `/${t.name}`).join(", ")}`
-                    : "Woops! There are no tags yet, add one in CustomCommands settings or /tags create <name> <message>.",
-            );
-            return { cancel: true };
-        }
-        const createMatch = raw.match(/^\/tags\s+create\s+(\S+)\s+([\s\S]+)$/i);
-        if (createMatch) {
-            const name = createMatch[1].toLowerCase().replace(/^\/+/, "");
-            const body = createMatch[2].trim();
-            const map = getTagsMap();
-            map[name] = { name, message: body };
-            saveTagsMap(map);
-            native.showToast?.(`Created tag /${name}!`);
-            return { cancel: true };
-        }
-        const delMatch = raw.match(/^\/tags\s+delete\s+(\S+)$/i);
-        if (delMatch) {
-            const name = delMatch[1].toLowerCase().replace(/^\/+/, "");
-            const map = getTagsMap();
-            if (!map[name]) {
-                native.showToast?.(`A Tag with the name ${name} does not exist!`);
-            } else {
-                delete map[name];
-                saveTagsMap(map);
-                native.showToast?.(`Successfully deleted the tag ${name}!`);
+    start() {
+        pluginRunning = true;
+        for (const tag of Object.values(getTagsMap())) {
+            if (tag?.name && typeof tag.message === "string") {
+                registerTagCommand(tag);
             }
-            return { cancel: true };
         }
-
-        // Expand matching custom /<tag>
-        const m = raw.match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
-        if (!m) return;
-        const name = m[1].toLowerCase();
-        const tag = getTagsMap()[name];
-        if (!tag) return;
-
-        message.content = renderTag(tag, m[2] ?? "");
     },
+
+    stop() {
+        pluginRunning = false;
+        for (const unsub of registeredCommands.values()) {
+            unsub();
+        }
+        registeredCommands.clear();
+        draftName = "";
+        draftMessage = "";
+        editingOriginalName = null;
+    },
+
+    commands: [
+        {
+            name: "tags",
+            description: "Manage all custom commands",
+            usage: "/tags <create <name> <message>|list|delete <name>>",
+            execute(ctx) {
+                const sub = (ctx.args[0] || "list").toLowerCase();
+
+                if (sub === "list") {
+                    const content = Object.values(getTagsMap())
+                        .map(tag => `\`${tag.name}\`: ${tag.message.slice(0, 72).replaceAll("\\n", " ")}${tag.message.length > 72 ? "..." : ""}`)
+                        .join("\n");
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        content || "Woops! There are no tags yet, use `/tags create <name> <message>` to create one!",
+                    );
+                    return { cancel: true };
+                }
+
+                if (sub === "create") {
+                    const rest = ctx.rawArgs.trim().replace(/^create\s*/i, "");
+                    const match = rest.match(/^(\S+)\s+([\s\S]+)$/);
+                    if (!match) {
+                        messages.sendBotMessage(ctx.channelId, "Usage: /tags create <name> <message>");
+                        return { cancel: true };
+                    }
+                    const name = match[1].toLowerCase().replace(/^\/+/, "");
+                    const body = match[2].trim();
+                    if (parseTagArguments(body).some(a => a.name === "ephemeral")) {
+                        messages.sendBotMessage(ctx.channelId, 'The argument name "ephemeral" is reserved and cannot be used.');
+                        return { cancel: true };
+                    }
+                    addOrUpdateTag({ name, message: body });
+                    messages.sendBotMessage(ctx.channelId, `Successfully created the tag **${name}**!`);
+                    return { cancel: true };
+                }
+
+                if (sub === "delete") {
+                    const name = (ctx.args[1] || "").toLowerCase().replace(/^\/+/, "");
+                    if (!name) {
+                        messages.sendBotMessage(ctx.channelId, "Usage: /tags delete <tag-name>");
+                        return { cancel: true };
+                    }
+                    if (!removeTag(name)) {
+                        messages.sendBotMessage(ctx.channelId, `A Tag with the name **${name}** does not exist!`);
+                    } else {
+                        messages.sendBotMessage(ctx.channelId, `Successfully deleted the tag **${name}**!`);
+                    }
+                    return { cancel: true };
+                }
+
+                messages.sendBotMessage(ctx.channelId, "Usage: /tags <create <name> <message>|list|delete <name>>");
+                return { cancel: true };
+            },
+        },
+    ],
 });

@@ -2,22 +2,69 @@ import { getContextMessage } from "../viewRaw/messageContext";
 
 const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
+const cleanups: (() => void)[] = [];
+let removeProfileSection: (() => void) | null = null;
+
+function copyMemberRoleColor(guildId: string | undefined, userId: string | undefined): void {
+    const guild = guildId ? stores.guild(String(guildId)) : undefined;
+    if (!guild || !userId) {
+        native.showToast?.("No server role color is available for this user.", "info");
+        return;
+    }
+
+    const uid = String(userId);
+    const members: any[] = Array.isArray(guild.members) ? guild.members : [];
+    const member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === uid);
+    const memberRoleIds = new Set<string>(Array.isArray(member?.roles) ? member.roles.map(String) : []);
+    const coloredRole = (Array.isArray(guild.roles) ? guild.roles : [])
+        .filter((r: any) => r?.id && memberRoleIds.has(String(r.id)) && Number(r?.color ?? 0) > 0)
+        .sort((a: any, b: any) => Number(b?.position ?? 0) - Number(a?.position ?? 0))[0];
+
+    if (coloredRole) {
+        const hex = `#${(Number(coloredRole.color) & 0xffffff).toString(16).padStart(6, "0")}`;
+        native.copyToClipboard?.(hex);
+        native.showToast?.(`Copied role color ${hex} (${coloredRole.name}).`, "success");
+        return;
+    }
+    native.showToast?.("No colored role found for this member.", "info");
+}
+
+function syncProfileSection(enabled: boolean): void {
+    removeProfileSection?.();
+    removeProfileSection = null;
+    if (!enabled) return;
+
+    removeProfileSection = ui.profileSections.add("better-role-dot-profile", {
+        icon: "icons/PaintPalette.svg",
+        label: "Copy Role Color",
+        tooltip: "Click to copy highest role color in this server",
+        onClick(event) {
+            const guildId = event.guildId || (event.channelId ? String(stores.channel(event.channelId)?.guild_id ?? "") : undefined);
+            copyMemberRoleColor(guildId, event.userId);
+        },
+    });
+}
+
 const settings = definePluginSettings({
     bothStyles: {
         type: OptionType.BOOLEAN,
         description: "Show both role dot and coloured names",
         restartNeeded: true,
         default: false,
+        onChange(value) {
+            ui.messageDecorations.update("better-role-dot", { bothStyles: value });
+        },
     },
     copyRoleColorInProfilePopout: {
         type: OptionType.BOOLEAN,
         description: "Allow click on role dot in profile popout to copy role color",
         restartNeeded: true,
         default: false,
+        onChange(value) {
+            syncProfileSection(value);
+        },
     },
 });
-
-let removeDeco: (() => void) | null = null;
 
 definePlugin({
     name: "BetterRoleDot",
@@ -30,41 +77,26 @@ definePlugin({
     settings,
 
     start() {
-        removeDeco = ui.messageDecorations.add("better-role-dot", {
-            icon: "icons/PaintPalette.svg",
-            label: "Role Dot",
-            bothStyles: settings.store.bothStyles,
-            async onClick(event) {
-                const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined) || "";
-                const msg = await getContextMessage(event);
-                const userId = msg?.author?.id || event.userId;
-                const guild = guildId ? stores.guild(String(guildId)) : undefined;
-
-                if (guild && userId) {
-                    const members: any[] = Array.isArray(guild.members) ? guild.members : [];
-                    const member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === userId);
-                    const memberRoleIds = new Set<string>(Array.isArray(member?.roles) ? member.roles.map(String) : []);
-                    const coloredRole = (Array.isArray(guild.roles) ? guild.roles : [])
-                        .filter(r => r?.id && memberRoleIds.has(String(r.id)) && Number(r?.color ?? 0) > 0)
-                        .sort((a, b) => Number(b?.position ?? 0) - Number(a?.position ?? 0))[0];
-
-                    if (coloredRole) {
-                        const hex = `#${(Number(coloredRole.color) & 0xffffff).toString(16).padStart(6, "0")}`;
-                        native.copyToClipboard?.(hex);
-                        native.showToast?.(`Copied role color ${hex} (${coloredRole.name}).`, "success");
-                        return;
-                    }
-                    native.showToast?.("No colored role found for this member.", "info");
-                    return;
-                }
-
-                native.showToast?.("No server role color is available for this message.", "info");
-            },
-        });
+        cleanups.push(
+            ui.messageDecorations.add("better-role-dot", {
+                icon: "icons/PaintPalette.svg",
+                label: "Role Dot",
+                tooltip: "Click to copy highest role color",
+                bothStyles: settings.store.bothStyles,
+                async onClick(event) {
+                    const guildId = event.guildId || (event.channelId ? String(stores.channel(event.channelId)?.guild_id ?? "") : undefined);
+                    const msg = await getContextMessage(event);
+                    const userId = msg?.author?.id ? String(msg.author.id) : event.userId;
+                    copyMemberRoleColor(guildId, userId);
+                },
+            }),
+        );
+        syncProfileSection(settings.store.copyRoleColorInProfilePopout);
     },
 
     stop() {
-        removeDeco?.();
-        removeDeco = null;
+        while (cleanups.length) cleanups.pop()?.();
+        removeProfileSection?.();
+        removeProfileSection = null;
     },
 });

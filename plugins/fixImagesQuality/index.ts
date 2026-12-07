@@ -16,6 +16,7 @@ function upgradeImageUrl(rawUrl: unknown, width?: number, height?: number): stri
         const url = new URL(rawUrl);
         if (!url.pathname.startsWith("/attachments/")) return null;
         if (settings.store.originalImagesInChat) {
+            url.hostname = "cdn.discordapp.com";
             url.searchParams.delete("width");
             url.searchParams.delete("height");
             url.searchParams.delete("quality");
@@ -69,6 +70,14 @@ function upgradeMessage(msg: Record<string, any>): boolean {
                     changed = true;
                 }
             }
+        }
+    }
+    if (msg.referenced_message && typeof msg.referenced_message === "object") {
+        if (upgradeMessage(msg.referenced_message)) changed = true;
+    }
+    if (Array.isArray(msg.message_snapshots)) {
+        for (const snap of msg.message_snapshots) {
+            if (snap?.message && upgradeMessage(snap.message)) changed = true;
         }
     }
     return changed;

@@ -5,13 +5,13 @@ const BUTTON_ID = "hide-chat-buttons";
 const settings = definePluginSettings({
     color: {
         type: OptionType.BOOLEAN,
-        description: "Color it red when chat buttons are shown.",
+        description: "Color it red on open",
         default: false,
         onChange: refreshButton,
     },
     open: {
         type: OptionType.BOOLEAN,
-        description: "Show chat buttons by default.",
+        description: "opened by default",
         default: false,
         onChange(value) {
             buttonsVisible = value;
@@ -23,12 +23,12 @@ const settings = definePluginSettings({
 let removeBtn: (() => void) | undefined;
 let buttonsVisible = false;
 let syncTimer: number | undefined;
-const hiddenByPlugin = new Map<string, { slot: string; id: string; owner: string }>();
+const hiddenByPlugin = new Map<string, { slot: string; id: string; owner: string; }>();
 
 function buttonState() {
     return {
-        icon: buttonsVisible ? "icons/Eye.svg" : "icons/EyeSlash.svg",
-        tooltip: buttonsVisible ? "Hide Chat Buttons" : "Show Chat Buttons",
+        icon: buttonsVisible ? "icons/EyeSlash.svg" : "icons/Eye.svg",
+        tooltip: buttonsVisible ? "Close" : "Open",
         active: buttonsVisible,
         color: buttonsVisible && settings.store.color ? "danger" : "default",
     };
@@ -39,7 +39,9 @@ function refreshButton() {
 }
 
 function restoreButtons() {
-    for (const entry of hiddenByPlugin.values()) ui.setHidden(entry.slot, entry.id, false, entry.owner);
+    for (const entry of hiddenByPlugin.values()) {
+        ui.setHidden(entry.slot, entry.id, false, entry.owner);
+    }
     hiddenByPlugin.clear();
 }
 
@@ -47,9 +49,11 @@ function applyVisibility() {
     if (buttonsVisible) {
         restoreButtons();
     } else {
-        for (const entry of ui.chatButtons.list() as (Equicord.UiExtensionEntry & { hidden?: boolean })[]) {
+        for (const entry of ui.chatButtons.list() as (Equicord.UiExtensionEntry & { hidden?: boolean; })[]) {
             if (entry.id === BUTTON_ID || entry.hidden) continue;
-            if (ui.setHidden(entry.slot, entry.id, true, entry.owner)) hiddenByPlugin.set(`${entry.owner}:${entry.id}`, entry);
+            if (ui.setHidden(entry.slot, entry.id, true, entry.owner)) {
+                hiddenByPlugin.set(`${entry.owner}:${entry.id}`, entry);
+            }
         }
     }
     refreshButton();
@@ -68,7 +72,6 @@ definePlugin({
             ...buttonState(),
             onClick() {
                 buttonsVisible = !buttonsVisible;
-                settings.store.open = buttonsVisible;
                 applyVisibility();
             },
         });
@@ -80,6 +83,7 @@ definePlugin({
 
     stop() {
         clearInterval(syncTimer);
+        syncTimer = undefined;
         restoreButtons();
         removeBtn?.();
         removeBtn = undefined;

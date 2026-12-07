@@ -1,12 +1,43 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, messages, ui } = equicord;
 
 const tarExtMatcher = /\.tar\.\w+$/;
+const BUTTON_ID = "anonymise-file-names";
+const CACHE_TTL_MS = 60_000;
+
+interface CachedRename {
+    anonymised: string;
+    at: number;
+}
+
+const recentRenames = new Map<string, CachedRename>();
+const recentAnonymised = new Map<string, number>();
+let removeBtn: (() => void) | null = null;
+
+function pruneCaches(now: number): void {
+    for (const [k, v] of recentRenames) {
+        if (now - v.at > CACHE_TTL_MS) recentRenames.delete(k);
+    }
+    for (const [k, at] of recentAnonymised) {
+        if (now - at > CACHE_TTL_MS) recentAnonymised.delete(k);
+    }
+}
+
+function syncButton(): void {
+    const enabled = settings.store.anonymiseByDefault;
+    ui.chatButtons.update(BUTTON_ID, {
+        icon: enabled ? "icons/EyeSlash.svg" : "icons/Eye.svg",
+        tooltip: enabled ? "Using anonymous file name" : "Using normal file name",
+        active: enabled,
+        color: enabled ? "brand" : "muted",
+    });
+}
 
 const settings = definePluginSettings({
     anonymiseByDefault: {
         description: "Whether to anonymise file names by default",
         type: OptionType.BOOLEAN,
         default: true,
+        onChange: syncButton,
     },
     spoilerMessages: {
         description: "Spoiler messages",
@@ -56,7 +87,7 @@ function anonymiseName(originalFileName: string): string {
     switch (settings.store.method) {
         case 0: {
             const chars = "0123456789bdfhjkmnpqrstvwxz";
-            const len = Math.max(1, Number(settings.store.randomisedLength) || 7);
+            const len = Math.max(1, Math.floor(Number(settings.store.randomisedLength) || 7));
             let out = "";
             for (let i = 0; i < len; i++) out += chars[Math.floor(Math.random() * chars.length)];
             return addSpoiler(out + ext);
@@ -89,31 +120,89 @@ definePlugin({
     tags: ["Privacy", "Utility"],
     settings,
 
-    onBeforeMessageSend(_channelId, message) {
-        const m = message.content?.trim().match(/^\/spoiler(?:\s+(true|false|on|off))?$/i);
-        if (!m) return;
-        const val = m[1]?.toLowerCase();
-        settings.store.spoilerMessages =
-            val === "true" || val === "on"
-                ? true
-                : val === "false" || val === "off"
-                    ? false
-                    : !settings.store.spoilerMessages;
-        native.showToast?.(settings.store.spoilerMessages ? "Spoiler enabled!" : "Spoiler disabled!");
-        return { cancel: true };
+    start() {
+        const enabled = settings.store.anonymiseByDefault;
+        removeBtn = ui.chatButtons.add(BUTTON_ID, {
+            icon: enabled ? "icons/EyeSlash.svg" : "icons/Eye.svg",
+            tooltip: enabled ? "Using anonymous file name" : "Using normal file name",
+            label: "Anonymise File Names",
+            active: enabled,
+            color: enabled ? "brand" : "muted",
+            onClick() {
+                settings.store.anonymiseByDefault = !settings.store.anonymiseByDefault;
+                syncButton();
+                native.showToast?.(
+                    settings.store.anonymiseByDefault ? "Using anonymous file names" : "Using normal file names",
+                    "info",
+                );
+            },
+        });
     },
 
+    stop() {
+        removeBtn?.();
+        removeBtn = null;
+        recentRenames.clear();
+        recentAnonymised.clear();
+    },
+
+    commands: [
+        {
+            name: "spoiler",
+            description: "Toggle your spoiler",
+            usage: "/spoiler [true|false]",
+            execute(ctx) {
+                const raw = ctx.args[0]?.toLowerCase();
+                if (raw === "true" || raw === "on" || raw === "1") {
+                    settings.store.spoilerMessages = true;
+                } else if (raw === "false" || raw === "off" || raw === "0") {
+                    settings.store.spoilerMessages = false;
+                } else {
+                    settings.store.spoilerMessages = !settings.store.spoilerMessages;
+                }
+                const text = settings.store.spoilerMessages ? "Spoiler enabled!" : "Spoiler disabled!";
+                messages.sendBotMessage(ctx.channelId, text);
+                return { cancel: true };
+            },
+        },
+    ],
+
     onBeforeRestRequest(req) {
-        if (req.method !== "POST" || !req.body || typeof req.body !== "object") return;
-        if (/^\/channels\/\d+\/attachments$/.test(req.url) && Array.isArray(req.body.files)) {
+        if ((req.method !== "POST" && req.method !== "PATCH") || !req.body || typeof req.body !== "object") return;
+        const now = Date.now();
+        pruneCaches(now);
+
+        const attachMatch = req.url.match(/^\/channels\/(\d+)\/attachments$/);
+        if (req.method === "POST" && attachMatch && Array.isArray(req.body.files)) {
+            const channelId = attachMatch[1];
             for (const f of req.body.files) {
                 if (f && typeof f.filename === "string") {
-                    f.filename = anonymiseName(f.filename);
+                    const orig = f.filename;
+                    const renamed = anonymiseName(orig);
+                    f.filename = renamed;
+                    recentRenames.set(`${channelId}:${orig}`, { anonymised: renamed, at: now });
+                    recentAnonymised.set(`${channelId}:${renamed}`, now);
                 }
             }
-        } else if (/^\/channels\/\d+\/messages$/.test(req.url) && Array.isArray(req.body.attachments)) {
+            return;
+        }
+
+        const msgMatch = req.url.match(/^\/channels\/(\d+)\/messages(?:\/\d+)?$/);
+        if (msgMatch && Array.isArray(req.body.attachments)) {
+            const channelId = msgMatch[1];
             for (const att of req.body.attachments) {
                 if (att && typeof att.filename === "string") {
+                    const alreadyKey = `${channelId}:${att.filename}`;
+                    if (recentAnonymised.has(alreadyKey)) {
+                        recentAnonymised.delete(alreadyKey);
+                        continue;
+                    }
+                    const cached = recentRenames.get(alreadyKey);
+                    if (cached) {
+                        att.filename = cached.anonymised;
+                        recentRenames.delete(alreadyKey);
+                        continue;
+                    }
                     att.filename = anonymiseName(att.filename);
                 }
             }

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
 
 const Spacing = {
     COMPACT: 0,
@@ -48,6 +48,39 @@ definePlugin({
             label: "Connected Accounts",
             iconSize: settings.store.iconSize,
             showOnModal: settings.store.showOnModal,
+            onClick(event) {
+                const msg = event.channelId && event.messageId
+                    ? stores.message(event.channelId, event.messageId)
+                    : undefined;
+                const userId = event.userId || msg?.author?.id || stores.me()?.id || "";
+                if (!userId) {
+                    native.showToast?.("ShowConnections: no user selected.", "warning");
+                    return;
+                }
+                const user = stores.user(userId);
+                const displayName = user?.global_name || user?.username || userId;
+                void RestAPI.get<any>(`/users/${userId}/profile`)
+                    .then(res => {
+                        const list: any[] = Array.isArray(res.body?.connected_accounts) ? res.body.connected_accounts : [];
+                        if (!list.length) {
+                            native.showToast?.(`No public connections for ${displayName}.`, "info");
+                            return;
+                        }
+                        const lines = list.map(a => `• ${a.type}: ${a.name}${a.verified ? " ✓" : ""}`);
+                        ui.modals.confirm({
+                            title: `Connected Accounts — ${displayName}`,
+                            body: lines.join("\n"),
+                            confirmText: "Copy List",
+                            onConfirm() {
+                                native.copyToClipboard?.(lines.join("\n"));
+                                native.showToast?.(`Copied ${list.length} connection(s) for ${displayName}.`, "success");
+                            },
+                        });
+                    })
+                    .catch(() => {
+                        native.showToast?.(`ShowConnections: could not fetch profile for ${displayName}.`, "danger");
+                    });
+            },
         });
     },
 

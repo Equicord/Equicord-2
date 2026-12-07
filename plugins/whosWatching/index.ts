@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
     showPanel: {
@@ -12,6 +12,17 @@ const settings = definePluginSettings({
 const streamViewers = new Map<string, string[]>();
 let removeSlot: (() => void) | null = null;
 
+function formatStreamViewers(): { lines: string[]; totalViewers: number; } {
+    const lines: string[] = [];
+    let totalViewers = 0;
+    for (const [key, ids] of streamViewers.entries()) {
+        totalViewers += ids.length;
+        const names = ids.map(id => stores.user(id)?.global_name || stores.user(id)?.username || id);
+        lines.push(`${key}: ${names.length ? names.join(", ") : "0 spectators"}`);
+    }
+    return { lines, totalViewers };
+}
+
 definePlugin({
     name: "WhosWatching",
     description: "Hover over the screenshare icon to view what users are watching your stream",
@@ -24,7 +35,25 @@ definePlugin({
 
     start() {
         if (settings.store.showPanel) {
-            removeSlot = ui.userArea.add("whos-watching", { label: "Stream Spectators" });
+            removeSlot = ui.userArea.add("whos-watching", {
+                label: "Stream Spectators",
+                onClick() {
+                    if (streamViewers.size === 0) {
+                        native.showToast?.("WhosWatching: no active tracked streams right now.", "info");
+                        return;
+                    }
+                    const { lines, totalViewers } = formatStreamViewers();
+                    ui.modals.confirm({
+                        title: `Stream Spectators (${totalViewers})`,
+                        body: lines.join("\n"),
+                        confirmText: "Copy Spectator List",
+                        onConfirm() {
+                            native.copyToClipboard?.(lines.join("\n"));
+                            native.showToast?.(`WhosWatching: copied ${totalViewers} spectator(s) to clipboard.`, "success");
+                        },
+                    });
+                },
+            });
         }
     },
 

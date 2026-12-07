@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const RenderType = {
     FOREGROUND: 0,
@@ -68,6 +68,21 @@ function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
     return [Math.round(h * 360), Math.round(s * 100), Math.round(l * 100)];
 }
 
+function formatColorSummary(raw: string): string | null {
+    const rgb = parseHexColor(raw);
+    if (!rgb) return null;
+    const [r, g, b] = rgb;
+    const [h, s, l] = rgbToHsl(r, g, b);
+    const hex = `#${[r, g, b].map(v => v.toString(16).padStart(2, "0")).join("")}`;
+    return `${hex} | rgb(${r}, ${g}, ${b}) | hsl(${h}, ${s}%, ${l}%)`;
+}
+
+const RENDER_LABELS: Record<number, string> = {
+    [RenderType.FOREGROUND]: "Text color",
+    [RenderType.BLOCK]: "Block nearby",
+    [RenderType.BACKGROUND]: "Background color",
+};
+
 let removeDeco: (() => void) | null = null;
 
 definePlugin({
@@ -81,6 +96,28 @@ definePlugin({
         removeDeco = ui.messageDecorations.add("message-colors", {
             label: "Message Colors",
             renderType: settings.store.renderType,
+            onClick(event) {
+                const msg = event.channelId && event.messageId
+                    ? stores.message(event.channelId, event.messageId)
+                    : undefined;
+                const content = String(msg?.content ?? "");
+                const matches = content.match(/#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g) ?? [];
+                const summaries = [...new Set(matches)]
+                    .map(formatColorSummary)
+                    .filter((s): s is string => s !== null);
+
+                if (summaries.length > 0) {
+                    const out = summaries.join("\n");
+                    native.copyToClipboard?.(out);
+                    ui.modals.alert("Message Colors", out);
+                    native.showToast?.(`Copied ${summaries.length} color value(s).`, "success");
+                    return;
+                }
+
+                const next = ((Number(settings.store.renderType) || 0) + 1) % 3 as 0 | 1 | 2;
+                settings.store.renderType = next;
+                native.showToast?.(`MessageColors render mode: ${RENDER_LABELS[next]}`, "info");
+            },
         });
     },
 

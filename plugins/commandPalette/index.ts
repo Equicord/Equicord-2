@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, commands, ui, storage, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, commands, ui, storage, messages, native } = equicord;
 
 const HOTKEY_KEY = "hotkey";
 
@@ -49,6 +49,27 @@ definePlugin({
         removeHeader = ui.headerBar.add("command-palette", {
             label: "Command Palette",
             hotkey: storage.get<string>(HOTKEY_KEY, "Ctrl+Shift+P"),
+            onClick() {
+                const hotkey = storage.get<string>(HOTKEY_KEY, "Ctrl+Shift+P");
+                const all = commands.list();
+                const lines = all.slice(0, 20).map(c => `/${c.name} (${c.plugin}) — ${c.description}`);
+                const summary = [
+                    `Shortcut: ${hotkey} | Registered commands: ${all.length}`,
+                    lines.length ? `\n${lines.join("\n")}` : "\nNo slash commands registered.",
+                    all.length > 20 ? `\n...and ${all.length - 20} more (use /palette <query> to filter).` : null,
+                ].filter((line): line is string => Boolean(line)).join("\n");
+
+                ui.modals.confirm({
+                    title: `Command Palette (${all.length})`,
+                    body: summary,
+                    confirmText: "Copy Command List",
+                    onConfirm() {
+                        const text = all.map(c => `/${c.name} (${c.plugin}) — ${c.description}`).join("\n");
+                        native.copyToClipboard?.(text || "No commands registered.");
+                        native.showToast?.(`Copied ${all.length} command(s) to clipboard.`, "success");
+                    },
+                });
+            },
         });
     },
 

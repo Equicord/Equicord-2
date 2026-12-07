@@ -1,4 +1,4 @@
-const { definePlugin, dataStore, ui, messages } = equicord;
+const { definePlugin, dataStore, ui, stores, messages, native } = equicord;
 
 const STORE_KEY = "EditUsers_overrides";
 
@@ -37,6 +37,61 @@ definePlugin({
         removeMenu = ui.contextMenus.add("user-context", {
             id: "vc-edit-user",
             label: "Edit User",
+            onClick(event) {
+                const userId = event.userId || "";
+                if (!userId) {
+                    const entries = Object.entries(overrides);
+                    ui.modals.alert(
+                        "Edit Users",
+                        entries.length
+                            ? entries.slice(0, 15).map(([id, ov]) => `• ${id} → "${ov.username || "(custom)"}"`).join("\n")
+                            : "No local user overrides set. Use /edituser <userId> <newName|clear>.",
+                    );
+                    return;
+                }
+
+                const user = stores.user(userId);
+                const realName = user?.global_name || user?.username || userId;
+                const current = overrides[userId];
+                const clip = (native.readClipboard?.() ?? "").trim();
+                const hasClipboardName = clip.length > 0 && clip.length <= 32 && !/[\r\n]/.test(clip);
+
+                if (hasClipboardName && clip !== current?.username) {
+                    ui.modals.confirm({
+                        title: `Edit User — ${realName}`,
+                        body: `Locally rename ${realName} (${userId}) to "${clip}"?${current?.username ? `\nCurrent override: "${current.username}"` : ""}`,
+                        confirmText: "Apply Name",
+                        onConfirm() {
+                            overrides[userId] = { ...(overrides[userId] ?? {}), username: clip };
+                            void dataStore.set(STORE_KEY, overrides);
+                            native.showToast?.(`EditUsers: locally renamed ${realName} to "${clip}".`, "success");
+                        },
+                    });
+                    return;
+                }
+
+                if (current?.username) {
+                    ui.modals.confirm({
+                        title: `Edit User — ${realName}`,
+                        body: `Current local override for ${realName}: "${current.username}".\nCopy a new display name (<=32 chars) to clipboard to change it, or confirm to clear.`,
+                        confirmText: "Clear Override",
+                        onConfirm() {
+                            delete overrides[userId];
+                            void dataStore.set(STORE_KEY, overrides);
+                            native.showToast?.(`EditUsers: cleared local override for ${realName}.`, "info");
+                        },
+                    });
+                    return;
+                }
+
+                const cmd = `/edituser ${userId} `;
+                native.copyToClipboard?.(cmd);
+                native.showToast?.("Copied /edituser command template to clipboard.", "info");
+                ui.modals.alert(
+                    `Edit User — ${realName}`,
+                    `No local override is set for ${realName} (${userId}).\nCopy a display name (<=32 chars) to your clipboard and click "Edit User" again, or paste "${cmd}<newName>" in chat.`,
+                );
+            },
         });
     },
 

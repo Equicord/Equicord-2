@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const TABS_KEY = "ChannelTabs_openTabs";
 
@@ -114,6 +114,24 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
+function openChannelTab(cid: string): { entry: TabEntry; added: boolean; } {
+    const ch = stores.channel(cid);
+    const guildId = ch?.guild_id ? String(ch.guild_id) : null;
+    const name = ch?.name ? String(ch.name) : cid;
+    const existing = openTabs.find(t => t.channelId === cid);
+    if (existing) return { entry: existing, added: false };
+
+    if (settings.store.oneTabPerServer && guildId) {
+        openTabs = openTabs.filter(t => t.guildId !== guildId);
+    }
+    const entry: TabEntry = { channelId: cid, guildId, name };
+    openTabs.push(entry);
+    const max = Number(settings.store.maxOpenTabs ?? 0);
+    if (max > 0 && openTabs.length > max) openTabs = openTabs.slice(-max);
+    void dataStore.set(TABS_KEY, openTabs);
+    return { entry, added: true };
+}
+
 definePlugin({
     name: "ChannelTabs",
     description: "Group your commonly visited channels in tabs, like a browser",
@@ -133,8 +151,63 @@ definePlugin({
         const saved = await dataStore.get<TabEntry[]>(TABS_KEY);
         if (Array.isArray(saved)) openTabs = saved;
         cleanups.push(
-            ui.headerBar.add("channel-tabs-bar", { label: "Channel Tabs", position: settings.store.tabBarPosition }),
-            ui.contextMenus.add("channel-context", { id: "vc-open-in-new-tab", label: "Open in New Tab" }),
+            ui.headerBar.add("channel-tabs-bar", {
+                label: "Channel Tabs",
+                position: settings.store.tabBarPosition,
+                onClick(event) {
+                    const currentCid = event.channelId || "";
+                    const hasCurrent = Boolean(currentCid && openTabs.some(t => t.channelId === currentCid));
+                    const lines = openTabs.map(
+                        (t, i) => `${i + 1}. #${t.name} (https://discord.com/channels/${t.guildId || "@me"}/${t.channelId})`,
+                    );
+                    if (currentCid && !hasCurrent) {
+                        ui.modals.confirm({
+                            title: `Channel Tabs (${openTabs.length})`,
+                            body: lines.length
+                                ? `${lines.join("\n")}\n\nConfirm to pin the current channel as a new tab.`
+                                : "No open channel tabs yet. Confirm to open the current channel in a tab.",
+                            confirmText: "Open Current Channel Tab",
+                            onConfirm() {
+                                const { entry } = openChannelTab(currentCid);
+                                native.showToast?.(`Opened tab for #${entry.name} (${openTabs.length} open).`, "success");
+                            },
+                        });
+                        return;
+                    }
+                    if (!openTabs.length) {
+                        native.showToast?.("No open channel tabs. Right-click a channel or use /tab open.", "info");
+                        return;
+                    }
+                    ui.modals.confirm({
+                        title: `Channel Tabs (${openTabs.length})`,
+                        body: `${lines.join("\n")}\n\nConfirm to close all saved channel tabs.`,
+                        confirmText: "Close All Tabs",
+                        onConfirm() {
+                            openTabs = [];
+                            void dataStore.set(TABS_KEY, openTabs);
+                            native.showToast?.("Closed all channel tabs.", "info");
+                        },
+                    });
+                },
+            }),
+            ui.contextMenus.add("channel-context", {
+                id: "vc-open-in-new-tab",
+                label: "Open in New Tab",
+                onClick(event) {
+                    const cid = event.channelId || "";
+                    if (!cid) {
+                        native.showToast?.("Select a channel to open in a new tab.", "warning");
+                        return;
+                    }
+                    const { entry, added } = openChannelTab(cid);
+                    native.showToast?.(
+                        added
+                            ? `Opened tab for #${entry.name} (${openTabs.length} open).`
+                            : `Tab #${entry.name} is already open (${openTabs.length} open).`,
+                        added ? "success" : "info",
+                    );
+                },
+            }),
         );
     },
 
@@ -151,14 +224,8 @@ definePlugin({
                 const sub = (ctx.args[0] || "list").toLowerCase();
                 const cid = ctx.args[1] || ctx.channelId;
                 if (sub === "open") {
-                    const ch = stores.channel(cid);
-                    if (!openTabs.some(t => t.channelId === cid)) {
-                        openTabs.push({ channelId: cid, guildId: ch?.guild_id ?? null, name: ch?.name || cid });
-                        const max = Number(settings.store.maxOpenTabs ?? 0);
-                        if (max > 0 && openTabs.length > max) openTabs = openTabs.slice(-max);
-                        void dataStore.set(TABS_KEY, openTabs);
-                    }
-                    messages.sendBotMessage(ctx.channelId, `Opened tab for #${ch?.name || cid} (${openTabs.length} open).`);
+                    const { entry } = openChannelTab(cid);
+                    messages.sendBotMessage(ctx.channelId, `Opened tab for #${entry.name} (${openTabs.length} open).`);
                 } else if (sub === "close") {
                     openTabs = openTabs.filter(t => t.channelId !== cid);
                     void dataStore.set(TABS_KEY, openTabs);

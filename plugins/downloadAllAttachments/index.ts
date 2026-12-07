@@ -39,7 +39,20 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("download-all-attachments", {
-            label: "Download All Attachments",
+            label: "DL All",
+            onClick(event) {
+                const channelId = event.channelId || "";
+                const msg = (channelId && event.messageId && stores.message(channelId, event.messageId))
+                    || (channelId && stores.messages(channelId, 30).reverse().find(m => Array.isArray(m?.attachments) && m.attachments.length > 0))
+                    || undefined;
+                const urls = msg ? collectAttachments(msg) : [];
+                if (!urls.length) {
+                    native.showToast?.("DownloadAllAttachments: no eligible attachments on message", "info");
+                    return;
+                }
+                native.copyToClipboard?.(urls.join("\n"));
+                native.showToast?.(`Copied ${urls.length} attachment URL(s)`, "success");
+            },
         });
     },
 

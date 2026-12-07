@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     keyBind: {
@@ -37,6 +37,29 @@ definePlugin({
             id: "vc-fast-delete-channel",
             label: "Fast Delete Channel",
             danger: true,
+            onClick(event) {
+                const channelId = event.channelId;
+                if (!channelId) {
+                    native.showToast?.("FastDeleteChannels: no channel in context (use /delchannel <channelId>)", "warning");
+                    return;
+                }
+                const ch = stores.channel(channelId);
+                const label = ch?.name ? `#${ch.name} (${channelId})` : channelId;
+                ui.modals.confirm({
+                    title: "Fast Delete Channel",
+                    body: `Permanently delete channel ${label}? This cannot be undone.`,
+                    confirmText: "Delete Channel",
+                    onConfirm() {
+                        void RestAPI.del(`/channels/${channelId}`)
+                            .then(() => {
+                                native.showToast?.(`FastDeleteChannels: deleted ${label}`, "success");
+                            })
+                            .catch(() => {
+                                native.showToast?.(`FastDeleteChannels: failed to delete ${label}`, "danger");
+                            });
+                    },
+                });
+            },
         });
     },
 

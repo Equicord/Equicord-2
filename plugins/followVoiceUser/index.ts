@@ -6,6 +6,7 @@ interface FollowedUser {
 }
 
 let followed: FollowedUser | null = null;
+let removeMenu: (() => void) | null = null;
 
 const settings = definePluginSettings({
     onlyWhenInVoice: {
@@ -33,13 +34,54 @@ definePlugin({
     settings,
 
     start() {
-        ui.contextMenus.add("user-context", {
+        removeMenu = ui.contextMenus.add("user-context", {
             id: "fvu-follow-user",
             label: "Follow User",
+            onClick(event) {
+                const userId = event.userId;
+                if (!userId) {
+                    if (followed) {
+                        followed = null;
+                        native.showToast?.("FollowVoiceUser: stopped following", "info");
+                    } else {
+                        native.showToast?.("FollowVoiceUser: right-click a friend or use /follow <userId>", "info");
+                    }
+                    return;
+                }
+                const user = stores.user(userId);
+                const label = user?.global_name || user?.username || userId;
+                if (followed?.userId === userId) {
+                    followed = null;
+                    native.showToast?.(`FollowVoiceUser: stopped following ${label}`, "info");
+                    return;
+                }
+                if (!isFriend(userId)) {
+                    native.showToast?.(`FollowVoiceUser: ${label} is not in your friends list`, "warning");
+                    return;
+                }
+                followed = { userId, lastChannelId: null };
+                const targetVs = stores.voiceState(userId);
+                const me = stores.me();
+                const myState = me?.id ? stores.voiceState(me.id) : undefined;
+                if (targetVs?.channel_id && (!settings.store.onlyWhenInVoice || myState?.channel_id)) {
+                    followed.lastChannelId = targetVs.channel_id;
+                    gateway.send(4, {
+                        guild_id: targetVs.guild_id ?? null,
+                        channel_id: targetVs.channel_id,
+                        self_mute: Boolean(myState?.self_mute),
+                        self_deaf: Boolean(myState?.self_deaf),
+                    });
+                    native.showToast?.(`FollowVoiceUser: following ${label} into <#${targetVs.channel_id}>`, "success");
+                } else {
+                    native.showToast?.(`FollowVoiceUser: now following ${label}`, "success");
+                }
+            },
         });
     },
 
     stop() {
+        removeMenu?.();
+        removeMenu = null;
         followed = null;
     },
 

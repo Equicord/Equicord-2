@@ -253,7 +253,38 @@ definePlugin({
     start() {
         if (settings.store.clearLogsOnRestart) storage.set(LOGS_KEY, []);
         if (settings.store.ShowLogsButton) {
-            removeBtn = ui.headerBar.add("mle-logs", { label: "Message Logs" });
+            removeBtn = ui.headerBar.add("mle-logs", {
+                label: "Message Logs",
+                onClick(event) {
+                    const logs = getLogs();
+                    const scoped = event.channelId
+                        ? logs.filter(e => e.channelId === event.channelId)
+                        : [];
+                    const source = scoped.length > 0 ? scoped : logs;
+                    if (!source.length) {
+                        native.showToast?.("No deleted or edited messages logged yet.", "info");
+                        return;
+                    }
+                    const ordered = settings.store.sortNewest ? [...source].reverse() : source;
+                    const maxShow = Math.min(Math.max(Number(settings.store.messagesToDisplayAtOnceInLogs) || 25, 1), 25);
+                    const lines = ordered.slice(0, maxShow).map(e => {
+                        const where = settings.store.ShowWhereMessageIsFrom && e.channelId ? ` <#${e.channelId}>` : "";
+                        return `[${e.kind}] ${e.author}${where}: ${e.content}`;
+                    });
+                    const title = scoped.length > 0
+                        ? `Message Logs (${scoped.length} in channel / ${logs.length} total)`
+                        : `Message Logs (${logs.length} total)`;
+                    ui.modals.confirm({
+                        title,
+                        body: lines.join("\n"),
+                        confirmText: "Copy Logs JSON",
+                        onConfirm() {
+                            native.copyToClipboard?.(JSON.stringify(ordered, null, 2));
+                            native.showToast?.(`Copied ${ordered.length} log entries to clipboard.`, "success");
+                        },
+                    });
+                },
+            });
         }
     },
 

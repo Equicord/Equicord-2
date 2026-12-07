@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const STORE_KEY = "FavoriteAnything_items";
 let favorites: string[] = [];
@@ -26,7 +26,53 @@ definePlugin({
     async start() {
         const saved = await dataStore.get<string[]>(STORE_KEY);
         if (Array.isArray(saved)) favorites = saved.filter(x => typeof x === "string");
-        removePopover = ui.messagePopover.add("favorite-anything", { label: "Favorite Attachment" });
+        removePopover = ui.messagePopover.add("favorite-anything", {
+            label: "Favorite Attachment",
+            onClick(event) {
+                const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+                const urls: string[] = [];
+                if (Array.isArray(msg?.attachments)) {
+                    for (const a of msg.attachments) {
+                        const u = a?.url || a?.proxy_url;
+                        if (typeof u === "string" && u) urls.push(u);
+                    }
+                }
+                if (Array.isArray(msg?.embeds)) {
+                    for (const e of msg.embeds) {
+                        const u = e?.image?.url || e?.video?.url || e?.thumbnail?.url;
+                        if (typeof u === "string" && u && !urls.includes(u)) urls.push(u);
+                    }
+                }
+                if (urls.length > 0) {
+                    const allSaved = urls.every(u => favorites.includes(u));
+                    if (allSaved) {
+                        favorites = favorites.filter(f => !urls.includes(f));
+                        void dataStore.set(STORE_KEY, favorites);
+                        native.showToast?.(`FavoriteAnything: removed ${urls.length} attachment(s) (${favorites.length} remaining)`, "info");
+                    } else {
+                        let added = 0;
+                        for (const u of urls) {
+                            if (!favorites.includes(u)) {
+                                favorites.push(u);
+                                added++;
+                            }
+                        }
+                        void dataStore.set(STORE_KEY, favorites);
+                        native.showToast?.(`FavoriteAnything: favorited ${added} attachment(s) (${favorites.length} total)`, "success");
+                    }
+                    return;
+                }
+                if (favorites.length) {
+                    native.copyToClipboard?.(favorites.join("\n"));
+                    ui.modals.alert(
+                        `FavoriteAnything (${favorites.length} Saved)`,
+                        `${favorites.slice(0, 12).join("\n")}\n\nCopied all favorite URLs to clipboard.`,
+                    );
+                } else {
+                    native.showToast?.("FavoriteAnything: no attachments on this message (use /fav add <url>)", "info");
+                }
+            },
+        });
     },
 
     stop() {

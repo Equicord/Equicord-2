@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
 
 const settings = definePluginSettings({
     detachUserArea: {
@@ -72,7 +72,52 @@ definePlugin({
     settings,
 
     start() {
-        removeBtn = ui.headerBar.add("collapsible-ui", { label: "Collapsible Panels" });
+        removeBtn = ui.headerBar.add("collapsible-ui", {
+            label: "Collapsible Panels",
+            onClick() {
+                const s = settings.store;
+                const anyCollapsed =
+                    s.guildBarCollapsed ||
+                    s.channelListCollapsed ||
+                    s.membersListCollapsed ||
+                    s.chatButtonsCollapsed ||
+                    s.titleBarCollapsed ||
+                    s.headerBarCollapsed ||
+                    s.userAreaCollapsed;
+
+                const statusLines = [
+                    `Guild Bar: ${s.guildBarCollapsed ? "Collapsed" : "Expanded"}`,
+                    `Channel List: ${s.channelListCollapsed ? "Collapsed" : "Expanded"}`,
+                    `Members List: ${s.membersListCollapsed ? "Collapsed" : "Expanded"}`,
+                    `Chat Buttons: ${s.chatButtonsCollapsed ? "Collapsed" : "Expanded"}`,
+                    `Title Bar: ${s.titleBarCollapsed ? "Collapsed" : "Expanded"}`,
+                    `Header Bar: ${s.headerBarCollapsed ? "Collapsed" : "Expanded"}`,
+                    `User Area: ${s.userAreaCollapsed ? "Collapsed" : "Expanded"}${s.detachUserArea ? " (Detached)" : ""}`,
+                ];
+
+                ui.modals.confirm({
+                    title: "Collapsible Panels",
+                    body: statusLines.join("\n"),
+                    confirmText: anyCollapsed ? "Expand All Panels" : "Collapse Sidebars",
+                    onConfirm() {
+                        if (anyCollapsed) {
+                            s.guildBarCollapsed = false;
+                            s.channelListCollapsed = false;
+                            s.membersListCollapsed = false;
+                            s.chatButtonsCollapsed = false;
+                            s.titleBarCollapsed = false;
+                            s.headerBarCollapsed = false;
+                            s.userAreaCollapsed = false;
+                            native.showToast?.("CollapsibleUI: expanded all panels.", "info");
+                        } else {
+                            s.channelListCollapsed = true;
+                            s.membersListCollapsed = true;
+                            native.showToast?.("CollapsibleUI: collapsed channel & member sidebars.", "info");
+                        }
+                    },
+                });
+            },
+        });
     },
 
     stop() {

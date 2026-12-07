@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, gateway, native } = equicord;
 
 const settings = definePluginSettings({
     title1: {
@@ -89,7 +89,63 @@ definePlugin({
     settings,
 
     start() {
-        removeSlot = ui.userArea.add("vc-panel-settings", { label: "Voice Panel Settings" });
+        removeSlot = ui.userArea.add("vc-panel-settings", {
+            label: "Voice Panel Settings",
+            onClick() {
+                const me = stores.me();
+                const vs = me?.id ? stores.voiceState(me.id) : undefined;
+                const enabledControls = [
+                    settings.store.outputVolume && "Output Volume",
+                    settings.store.inputVolume && "Input Volume",
+                    settings.store.outputDevice && "Output Device",
+                    settings.store.inputDevice && "Input Device",
+                    settings.store.camera && "Camera",
+                ].filter(Boolean) as string[];
+                const controlsText = enabledControls.length ? enabledControls.join(", ") : "None";
+                if (vs?.channel_id) {
+                    const ch = stores.channel(String(vs.channel_id));
+                    const chName = ch?.name || vs.channel_id;
+                    const muted = Boolean(vs.self_mute);
+                    const deafened = Boolean(vs.self_deaf);
+                    ui.modals.confirm({
+                        title: "Voice Panel Settings",
+                        body: [
+                            `Connected: ${chName}`,
+                            `Mic: ${muted ? "Muted" : "Unmuted"} | Audio: ${deafened ? "Deafened" : "Active"}`,
+                            `Visible controls: ${controlsText}`,
+                            `Uncollapse by default: ${settings.store.uncollapseSettingsByDefault ? "Yes" : "No"}`,
+                        ].join("\n"),
+                        confirmText: muted ? "Unmute Mic" : "Mute Mic",
+                        onConfirm() {
+                            gateway.send(4, {
+                                guild_id: vs.guild_id ?? null,
+                                channel_id: vs.channel_id,
+                                self_mute: !muted,
+                                self_deaf: deafened,
+                            });
+                            native.showToast?.(`VCPanelSettings: ${muted ? "unmuted" : "muted"} microphone.`, "success");
+                        },
+                    });
+                    return;
+                }
+                ui.modals.confirm({
+                    title: "Voice Panel Settings",
+                    body: [
+                        "Status: Not connected to a voice channel",
+                        `Visible controls: ${controlsText}`,
+                        `Uncollapse by default: ${settings.store.uncollapseSettingsByDefault ? "Yes" : "No"}`,
+                    ].join("\n"),
+                    confirmText: settings.store.uncollapseSettingsByDefault ? "Collapse by Default" : "Uncollapse by Default",
+                    onConfirm() {
+                        settings.store.uncollapseSettingsByDefault = !settings.store.uncollapseSettingsByDefault;
+                        native.showToast?.(
+                            `VCPanelSettings: uncollapse by default ${settings.store.uncollapseSettingsByDefault ? "enabled" : "disabled"}.`,
+                            "info",
+                        );
+                    },
+                });
+            },
+        });
     },
 
     stop() {

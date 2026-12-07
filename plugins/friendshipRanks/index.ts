@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, badges, stores, ui, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, badges, stores, ui, messages, native } = equicord;
 
 const settings = definePluginSettings({
     showFriendsInChat: {
@@ -45,7 +45,43 @@ function syncFriendBadges(): void {
         );
     }
     if (settings.store.showFriendsInChat) {
-        cleanups.push(ui.messageDecorations.add("friendship-rank-icon", { label: "Friend Icon" }));
+        cleanups.push(
+            ui.messageDecorations.add("friendship-rank-icon", {
+                label: "Friend Icon",
+                onClick(event) {
+                    const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+                    const userId = event.userId || (msg?.author?.id ? String(msg.author.id) : "");
+                    if (userId) {
+                        const rel = stores.relationship(userId);
+                        const u = stores.user(userId);
+                        const name = u?.global_name || u?.username || userId;
+                        if (!rel || rel.type !== 1) {
+                            native.showToast?.(`FriendshipRanks: ${name} is not in your friends list`, "info");
+                            return;
+                        }
+                        const { title, days } = computeRank(rel.since);
+                        const sinceLine = rel.since ? `\nFriends since: ${new Date(rel.since).toLocaleDateString()}` : "";
+                        ui.modals.alert("Friendship Rank", `${name}\nRank: ${title}\nDuration: ${days} day(s)${sinceLine}`);
+                        return;
+                    }
+                    const ranked = stores.friends()
+                        .filter(r => r?.id)
+                        .map(r => {
+                            const u = stores.user(String(r.id));
+                            const name = u?.global_name || u?.username || String(r.id);
+                            return { name, ...computeRank(r.since) };
+                        })
+                        .sort((a, b) => b.days - a.days)
+                        .slice(0, 8);
+                    if (!ranked.length) {
+                        native.showToast?.("FriendshipRanks: no cached friends found", "info");
+                        return;
+                    }
+                    const body = ranked.map((r, i) => `${i + 1}. ${r.name} — ${r.title} (${r.days}d)`).join("\n");
+                    ui.modals.alert("Friendship Ranks — Top Friends", body);
+                },
+            }),
+        );
     }
 }
 

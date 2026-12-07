@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, stores } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, stores, native } = equicord;
 
 const API_URL = "https://usrbg.is-hardly.online/users";
 const CACHE_KEY = "usrbg-database";
@@ -72,6 +72,46 @@ definePlugin({
             label: "USRBG Banner",
             nitroFirst: settings.store.nitroFirst,
             voiceBackground: settings.store.voiceBackground,
+            onClick(event) {
+                const targetId = event.userId || stores.me()?.id || "";
+                if (!targetId) {
+                    native.showToast?.("USRBG: no user selected.", "warning");
+                    return;
+                }
+                const user = stores.user(targetId);
+                const displayName = user?.global_name || user?.username || targetId;
+                const url = getBannerUrl(targetId);
+                if (url) {
+                    ui.modals.confirm({
+                        title: `USRBG Banner — ${displayName}`,
+                        body: `Banner URL:\n${url}\n\nPriority: ${settings.store.nitroFirst ? "Nitro first" : "USRBG first"}`,
+                        confirmText: "Copy & Open Banner",
+                        onConfirm() {
+                            native.copyToClipboard?.(url);
+                            native.openExternal?.(url);
+                            native.showToast?.(`USRBG: copied banner URL for ${displayName}.`, "success");
+                        },
+                    });
+                    return;
+                }
+                const totalEntries = db?.users ? Object.keys(db.users).length : 0;
+                ui.modals.confirm({
+                    title: `USRBG Banner — ${displayName}`,
+                    body: `No USRBG banner found for ${displayName} (${totalEntries} cached entries).`,
+                    confirmText: "Refresh Database",
+                    onConfirm() {
+                        void loadDatabase().then(() => {
+                            const refreshed = getBannerUrl(targetId);
+                            if (refreshed) {
+                                native.copyToClipboard?.(refreshed);
+                                native.showToast?.(`USRBG: found banner for ${displayName} and copied URL!`, "success");
+                            } else {
+                                native.showToast?.(`USRBG: database refreshed — no banner for ${displayName}.`, "info");
+                            }
+                        });
+                    },
+                });
+            },
         });
         void loadDatabase();
     },

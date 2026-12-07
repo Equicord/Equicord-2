@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
     memberList: {
@@ -61,6 +61,26 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
+function getFormattedActivities(userId: string): string[] {
+    const pres = userId ? stores.presence(userId) : undefined;
+    let acts: any[] = Array.isArray(pres?.activities) ? [...pres.activities] : [];
+    if (!acts.length && userId && userId === String(stores.me()?.id ?? "")) {
+        const selfStatus = stores.status();
+        if (Array.isArray(selfStatus?.activities)) acts = [...selfStatus.activities];
+    }
+    if (settings.store.removeGameActivityStatus) {
+        acts = acts.filter(a => Number(a?.type) !== 0);
+    }
+    if (settings.store.specialFirst) {
+        const isSpecial = (a: any) => {
+            const name = String(a?.name ?? "").toLowerCase();
+            return name === "spotify" || name === "twitch" || Number(a?.type) === 1 || Number(a?.type) === 2;
+        };
+        acts.sort((a, b) => Number(isSpecial(b)) - Number(isSpecial(a)));
+    }
+    return acts.map(a => `• ${a.name}${a.details ? ` — ${a.details}` : ""}${a.state ? ` (${a.state})` : ""}`);
+}
+
 definePlugin({
     name: "BetterActivities",
     description: "Shows activity icons in the member list and allows showing all activities",
@@ -75,10 +95,50 @@ definePlugin({
 
     start() {
         if (settings.store.memberList) {
-            cleanups.push(ui.memberList.add("better-activities", { label: "Activity Icons", iconSize: settings.store.iconSize }));
+            cleanups.push(
+                ui.memberList.add("better-activities", {
+                    label: "Activity Icons",
+                    iconSize: settings.store.iconSize,
+                    onClick(event) {
+                        const userId = event.userId || stores.me()?.id || "";
+                        const user = userId ? stores.user(userId) : undefined;
+                        const displayName = user?.global_name || user?.username || userId || "User";
+                        const lines = getFormattedActivities(userId);
+                        if (!lines.length) {
+                            native.showToast?.(`No active activities cached for ${displayName}.`, "info");
+                            return;
+                        }
+                        ui.modals.alert(`Activities — ${displayName}`, lines.join("\n"));
+                    },
+                }),
+            );
         }
         if (settings.store.userPopout) {
-            cleanups.push(ui.profileSections.add("better-activities", { label: "All Activities", style: settings.store.allActivitiesStyle }));
+            cleanups.push(
+                ui.profileSections.add("better-activities", {
+                    label: "All Activities",
+                    style: settings.store.allActivitiesStyle,
+                    onClick(event) {
+                        const userId = event.userId || stores.me()?.id || "";
+                        const user = userId ? stores.user(userId) : undefined;
+                        const displayName = user?.global_name || user?.username || userId || "User";
+                        const lines = getFormattedActivities(userId);
+                        const nextStyle = settings.store.allActivitiesStyle === "list" ? "carousel" : "list";
+                        ui.modals.confirm({
+                            title: `All Activities — ${displayName}`,
+                            body: [
+                                lines.length ? lines.join("\n") : `No active activities cached for ${displayName}.`,
+                                `\nCurrent layout: ${settings.store.allActivitiesStyle || "carousel"}`,
+                            ].join("\n"),
+                            confirmText: `Switch to ${nextStyle === "list" ? "List" : "Carousel"}`,
+                            onConfirm() {
+                                settings.store.allActivitiesStyle = nextStyle;
+                                native.showToast?.(`BetterActivities style set to ${nextStyle}.`, "info");
+                            },
+                        });
+                    },
+                }),
+            );
         }
     },
 
@@ -93,13 +153,11 @@ definePlugin({
             usage: "/activities [userId]",
             execute(ctx) {
                 const userId = ctx.args[0]?.replace(/\D/g, "") || stores.me()?.id || "";
-                const pres = userId ? stores.presence(userId) : undefined;
-                const acts: any[] = Array.isArray(pres?.activities) ? pres.activities : [];
-                if (!acts.length) {
+                const lines = getFormattedActivities(userId);
+                if (!lines.length) {
                     messages.sendBotMessage(ctx.channelId, `No active activities cached for ${userId || "?"}.`);
                     return { cancel: true };
                 }
-                const lines = acts.map(a => `• ${a.name}${a.details ? ` — ${a.details}` : ""}${a.state ? ` (${a.state})` : ""}`);
                 messages.sendBotMessage(ctx.channelId, `Activities for ${userId}:\n${lines.join("\n")}`);
                 return { cancel: true };
             },

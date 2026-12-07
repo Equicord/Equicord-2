@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, gateway, stores, messages, native } = equicord;
 
 const NameFormat = {
     StatusName: "status-name",
@@ -15,20 +15,75 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Service configuration.",
         render(): Equicord.UiNode {
-            const active = [
-                settings.store.abs_enabled && "AudioBookShelf",
-                settings.store.tosu_enabled && "osu!",
-                settings.store.sfm_enabled && "stats.fm",
-                settings.store.jf_enabled && "Jellyfin",
-                settings.store.gr_enabled && "Gensokyo Radio",
-                settings.store.nd_enabled && "Navidrome",
-                settings.store.px_enabled && "Plex",
-            ].filter(Boolean);
+            const services = [
+                { key: "sfm", label: "stats.fm", enabled: settings.store.sfm_enabled },
+                { key: "gr", label: "Gensokyo Radio", enabled: settings.store.gr_enabled },
+                { key: "jf", label: "Jellyfin", enabled: settings.store.jf_enabled },
+                { key: "px", label: "Plex", enabled: settings.store.px_enabled },
+                { key: "nd", label: "Navidrome", enabled: settings.store.nd_enabled },
+                { key: "abs", label: "AudioBookShelf", enabled: settings.store.abs_enabled },
+                { key: "tosu", label: "osu! (tosu)", enabled: settings.store.tosu_enabled },
+            ];
             return {
-                type: "text",
-                text: active.length ? `Active RPC services: ${active.join(", ")}` : "No RichPresence services enabled yet.",
-                color: "muted",
+                type: "stack",
+                gap: 6,
+                children: [
+                    {
+                        type: "row",
+                        gap: 6,
+                        wrap: true,
+                        children: services.map(svc => ({
+                            type: "button" as const,
+                            id: `rpc-toggle-${svc.key}`,
+                            label: `${svc.enabled ? "✓ " : ""}${svc.label}`,
+                            variant: svc.enabled ? ("primary" as const) : ("secondary" as const),
+                            action: `toggle:${svc.key}`,
+                        })),
+                    },
+                    {
+                        type: "row",
+                        gap: 6,
+                        children: [
+                            { type: "button", id: "rpc-refresh", label: "Refresh Presence", variant: "secondary", action: "refresh" },
+                            { type: "button", id: "rpc-clear", label: "Clear Presence", variant: "danger_secondary", action: "clear" },
+                        ],
+                    },
+                    {
+                        type: "text",
+                        text: lastActivitySummary || "No active RichPresence broadcast yet.",
+                        color: "muted",
+                    },
+                ],
             };
+        },
+        onAction(action) {
+            if (action === "refresh") {
+                void pollActiveService(true);
+                return;
+            }
+            if (action === "clear") {
+                clearPresence();
+                native.showToast?.("RichPresence cleared", "info");
+                return;
+            }
+            if (action.startsWith("toggle:")) {
+                const k = action.slice(7);
+                const map: Record<string, keyof typeof settings.store> = {
+                    sfm: "sfm_enabled",
+                    gr: "gr_enabled",
+                    jf: "jf_enabled",
+                    px: "px_enabled",
+                    nd: "nd_enabled",
+                    abs: "abs_enabled",
+                    tosu: "tosu_enabled",
+                };
+                const field = map[k];
+                if (field) {
+                    const next = !settings.store[field];
+                    (settings.store as Record<string, unknown>)[field] = next;
+                    if (next) void pollActiveService(false);
+                }
+            }
         },
     },
     abs_enabled: { description: "Enable AudioBookShelf presence.", type: OptionType.BOOLEAN, default: false, hidden: true },
@@ -175,6 +230,61 @@ const settings = definePluginSettings({
     nd_hideOnPause: { description: "Hide Rich Presence when music is paused", type: OptionType.BOOLEAN, default: true, hidden: true },
 });
 
+let pollTimer: number | null = null;
+let lastActivitySummary = "";
+
+function sendActivity(name: string, details: string, state: string, type = 2): void {
+    const status = stores.status()?.status || "online";
+    gateway.send(3, {
+        since: null,
+        activities: [{ name, type, details, state }],
+        status,
+        afk: false,
+    });
+    lastActivitySummary = `${name}: ${details}${state ? ` — ${state}` : ""}`;
+}
+
+function clearPresence(): void {
+    const status = stores.status()?.status || "online";
+    gateway.send(3, { since: null, activities: [], status, afk: false });
+    lastActivitySummary = "";
+}
+
+async function pollActiveService(notify: boolean): Promise<void> {
+    if (!settings.store.servicesEnabled) return;
+    if (settings.store.gr_enabled) {
+        try {
+            const data = await fetch("https://gensokyoradio.net/api/station/playing/").then(r => r.json<any>());
+            const title = data?.SONGINFO?.TITLE || "";
+            const artist = data?.SONGINFO?.ARTIST || "";
+            if (title) {
+                sendActivity("Gensokyo Radio", title, artist, 2);
+                if (notify) native.showToast?.(`RPC: ${title} — ${artist}`, "success");
+                return;
+            }
+        } catch {
+            // ignore transient network errors
+        }
+    }
+    if (settings.store.sfm_enabled && settings.store.sfm_username.trim()) {
+        try {
+            const user = encodeURIComponent(settings.store.sfm_username.trim());
+            const data = await fetch(`https://api.stats.fm/api/v1/users/${user}/streams/current`).then(r => r.json<any>());
+            const track = data?.item?.track;
+            if (track?.name) {
+                const artists = Array.isArray(track.artists) ? track.artists.map((a: any) => a?.name).filter(Boolean).join(", ") : "";
+                const name = settings.store.sfm_statusName || "Stats.fm";
+                sendActivity(name, track.name, artists, settings.store.sfm_useListeningStatus ? 2 : 0);
+                if (notify) native.showToast?.(`RPC: ${track.name} — ${artists}`, "success");
+                return;
+            }
+        } catch {
+            // ignore transient network errors
+        }
+    }
+    if (notify) native.showToast?.("RichPresence: no active track from enabled services", "info");
+}
+
 definePlugin({
     name: "RichPresence",
     description: "Unified rich presence hub for AudioBookShelf, osu!, stats.fm, Jellyfin, Plex, Navidrome, and Gensokyo Radio.",
@@ -193,4 +303,40 @@ definePlugin({
         { name: "dev0xz02", id: "1135547862533550141" },
     ],
     settings,
+
+    start() {
+        pollTimer = setInterval(() => {
+            void pollActiveService(false);
+        }, Math.max(5, Number(settings.store.gr_refreshInterval) || 15) * 1000);
+        void pollActiveService(false);
+    },
+
+    stop() {
+        if (pollTimer !== null) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+        }
+        if (lastActivitySummary) clearPresence();
+    },
+
+    commands: [
+        {
+            name: "rpc",
+            description: "Inspect, refresh, or clear RichPresence hub status",
+            usage: "/rpc [refresh|clear]",
+            execute(ctx) {
+                const sub = (ctx.args[0] || "").toLowerCase();
+                if (sub === "clear") {
+                    clearPresence();
+                    messages.sendBotMessage(ctx.channelId, "RichPresence: cleared activity.");
+                } else if (sub === "refresh") {
+                    void pollActiveService(true);
+                    messages.sendBotMessage(ctx.channelId, "RichPresence: refreshing enabled services...");
+                } else {
+                    messages.sendBotMessage(ctx.channelId, lastActivitySummary || "RichPresence: no active broadcast. Enable a service in Settings or run `/rpc refresh`.");
+                }
+                return { cancel: true };
+            },
+        },
+    ],
 });

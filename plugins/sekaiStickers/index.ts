@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
+
+const SEKAI_STICKERS_URL = "https://st.ayaka.one/";
 
 const settings = definePluginSettings({
     AutoCloseModal: {
@@ -18,7 +20,21 @@ definePlugin({
     settings,
 
     start() {
-        removeBtn = ui.chatButtons.add("sekai-stickers", { label: "Sekai Stickers" });
+        removeBtn = ui.chatButtons.add("sekai-stickers", {
+            label: "Sekai Stickers",
+            onClick() {
+                ui.modals.confirm({
+                    title: "Sekai Stickers",
+                    body: `Create custom Project Sekai stickers at ${SEKAI_STICKERS_URL}.\nAuto-close modal: ${settings.store.AutoCloseModal ? "On" : "Off"}`,
+                    confirmText: "Open Sticker Maker",
+                    onConfirm() {
+                        native.openExternal?.(SEKAI_STICKERS_URL);
+                        native.copyToClipboard?.(SEKAI_STICKERS_URL);
+                        native.showToast?.("Opened Sekai Stickers maker.", "success");
+                    },
+                });
+            },
+        });
     },
 
     stop() {

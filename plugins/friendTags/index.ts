@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const STORE_KEY = "FriendTags_tags";
 let tagsMap: Record<string, string[]> = {};
@@ -35,6 +35,52 @@ definePlugin({
         removeMenu = ui.contextMenus.add("user-context", {
             id: "vc-friend-tags",
             label: "Manage Friend Tags",
+            onClick(event) {
+                const userId = event.userId;
+                if (!userId) {
+                    const lines = Object.entries(tagsMap).map(([t, ids]) => `&${t} (${ids.length})`);
+                    ui.modals.alert(
+                        "FriendTags",
+                        lines.length ? `Configured tags:\n${lines.join("\n")}` : "No friend tags configured yet. Use /friendtag add <tag> <userId>.",
+                    );
+                    return;
+                }
+                const user = stores.user(userId);
+                const name = user?.global_name || user?.username || userId;
+                const userTags = Object.entries(tagsMap)
+                    .filter(([, ids]) => ids.includes(userId))
+                    .map(([t]) => t);
+                if (userTags.length > 0) {
+                    ui.modals.confirm({
+                        title: `Friend Tags — ${name}`,
+                        body: `Current tags: ${userTags.map(t => `&${t}`).join(", ")}\n\nUse /friendtag add|remove <tag> ${userId} to edit specific tags.`,
+                        confirmText: "Clear User Tags",
+                        onConfirm() {
+                            for (const t of userTags) {
+                                tagsMap[t] = (tagsMap[t] ?? []).filter(id => id !== userId);
+                                if (tagsMap[t].length === 0) delete tagsMap[t];
+                            }
+                            void dataStore.set(STORE_KEY, tagsMap);
+                            native.showToast?.(`FriendTags: cleared tags for ${name}`, "info");
+                        },
+                    });
+                    return;
+                }
+                const defaultTag = Object.keys(tagsMap)[0] || "favorites";
+                native.copyToClipboard?.(`/friendtag add ${defaultTag} ${userId}`);
+                ui.modals.confirm({
+                    title: `Friend Tags — ${name}`,
+                    body: `${name} has no tags yet.\nCopied "/friendtag add ${defaultTag} ${userId}" to clipboard.\n\nClick below to quick-tag with &${defaultTag}.`,
+                    confirmText: `Tag &${defaultTag}`,
+                    onConfirm() {
+                        const list = tagsMap[defaultTag] ?? [];
+                        if (!list.includes(userId)) list.push(userId);
+                        tagsMap[defaultTag] = list;
+                        void dataStore.set(STORE_KEY, tagsMap);
+                        native.showToast?.(`FriendTags: tagged ${name} with &${defaultTag}`, "success");
+                    },
+                });
+            },
         });
     },
 

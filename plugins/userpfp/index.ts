@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, messages, stores, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, messages, stores, ui, native } = equicord;
 
 const DEFAULT_DB_URL = "https://userpfp.github.io/UserPFP/source/data.json";
 const CUSTOM_KEY = "vencord-custom-avatars";
@@ -74,6 +74,45 @@ definePlugin({
             label: "UserPFP Avatar",
             overrideServerAvatars: settings.store.overrideServerAvatars,
             preferNitro: settings.store.preferNitro,
+            onClick(event) {
+                const targetId = event.userId || stores.me()?.id || "";
+                if (!targetId) {
+                    native.showToast?.("UserPFP: no user selected.", "warning");
+                    return;
+                }
+                const user = stores.user(targetId);
+                const displayName = user?.global_name || user?.username || targetId;
+                const url = resolveAvatar(targetId);
+                if (url) {
+                    const source = customAvatars[targetId] ? "Custom (local)" : "UserPFP Database";
+                    ui.modals.confirm({
+                        title: `UserPFP — ${displayName}`,
+                        body: `Source: ${source}\nURL: ${url}`,
+                        confirmText: "Copy & Open Avatar",
+                        onConfirm() {
+                            native.copyToClipboard?.(url);
+                            if (/^https?:\/\//i.test(url)) native.openExternal?.(url);
+                            native.showToast?.(`UserPFP: copied avatar URL for ${displayName}.`, "success");
+                        },
+                    });
+                    return;
+                }
+                const clip = (native.readClipboard?.() || "").trim();
+                if (/^https?:\/\/\S+/.test(clip)) {
+                    ui.modals.confirm({
+                        title: `Set UserPFP — ${displayName}`,
+                        body: `No UserPFP avatar found for ${displayName}.\n\nSet clipboard URL as local custom avatar?\n${clip}`,
+                        confirmText: "Set Custom Avatar",
+                        onConfirm() {
+                            customAvatars[targetId] = clip;
+                            void dataStore.set(CUSTOM_KEY, customAvatars);
+                            native.showToast?.(`UserPFP: set custom avatar for ${displayName}.`, "success");
+                        },
+                    });
+                    return;
+                }
+                native.showToast?.(`No UserPFP avatar found for ${displayName}. Use /userpfp ${targetId} <url>.`, "info");
+            },
         });
         void initData();
     },

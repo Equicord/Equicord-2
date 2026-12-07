@@ -47,10 +47,25 @@ definePlugin({
     ],
 
     start() {
+        const dumpFromEvent = (kind: "emojis" | "stickers") => (event: Equicord.UiClickEvent) => {
+            const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined) || "";
+            if (!guildId) {
+                native.showToast?.("GuildPickerDumper: no server in context (use /dumpguild <guildId>)", "warning");
+                return;
+            }
+            const urls = dumpGuildAssets(guildId, kind);
+            const guildName = stores.guild(guildId)?.name || guildId;
+            if (urls.length === 0) {
+                native.showToast?.(`GuildPickerDumper: no ${kind} found in ${guildName}`, "info");
+                return;
+            }
+            native.copyToClipboard?.(urls.join("\n"));
+            native.showToast?.(`GuildPickerDumper: copied ${urls.length} ${kind} URL(s) from ${guildName}`, "success");
+        };
         for (const nav of ["guild-context", "guild-header-popout"]) {
             cleanups.push(
-                ui.contextMenus.add(nav, { id: "emoji.download", label: "Download Emojis" }),
-                ui.contextMenus.add(nav, { id: "sticker.download", label: "Download Stickers" }),
+                ui.contextMenus.add(nav, { id: "emoji.download", label: "Download Emojis", onClick: dumpFromEvent("emojis") }),
+                ui.contextMenus.add(nav, { id: "sticker.download", label: "Download Stickers", onClick: dumpFromEvent("stickers") }),
             );
         }
     },

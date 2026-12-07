@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
     dontShowForBots: {
@@ -92,7 +92,29 @@ definePlugin({
     settings,
 
     start() {
-        removeDeco = ui.messageDecorations.add("more-user-tags", { label: "User Role Tags" });
+        removeDeco = ui.messageDecorations.add("more-user-tags", {
+            label: "User Role Tags",
+            onClick(event) {
+                const msg = event.channelId && event.messageId
+                    ? stores.message(event.channelId, event.messageId)
+                    : undefined;
+                const userId = event.userId || (msg?.author?.id ? String(msg.author.id) : "") || String(stores.me()?.id ?? "");
+                const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
+                if (!userId) {
+                    native.showToast?.("MoreUserTags: no user available in context.", "warning");
+                    return;
+                }
+                const tags = computeTags(guildId, userId);
+                if (msg?.webhook_id && !tags.includes("WEBHOOK")) {
+                    tags.push("WEBHOOK");
+                }
+                const user = stores.user(userId) ?? msg?.author;
+                const name = String(user?.global_name || user?.username || userId);
+                const guildName = guildId ? (stores.guild(guildId)?.name || guildId) : "Direct Message";
+                const summary = tags.length ? `[${tags.join("] [")}]` : "No special moderation/staff tags";
+                ui.modals.alert("User Role Tags", `User: ${name} (${userId})\nServer: ${guildName}\nTags: ${summary}`);
+            },
+        });
     },
 
     stop() {

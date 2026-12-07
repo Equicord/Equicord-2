@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const CACHE_KEY = "Decor_usersCache";
 let userDecorations: Record<string, string> = {};
@@ -54,6 +54,30 @@ async function fetchDecorUsers(ids: string[]): Promise<void> {
     }
 }
 
+async function inspectDecorForUser(userId: string): Promise<void> {
+    const user = stores.user(userId);
+    const displayName = user?.global_name || user?.username || userId;
+    if (!userDecorations[userId]) {
+        await fetchDecorUsers([userId]);
+    }
+    const hash = userDecorations[userId];
+    if (!hash) {
+        native.showToast?.(`No Decor avatar decoration found for ${displayName}.`, "info");
+        return;
+    }
+    const cdn = `https://cdn.decor.fieryflames.dev/${hash}.png`;
+    native.copyToClipboard?.(cdn);
+    native.showToast?.(`Copied Decor decoration URL for ${displayName}.`, "success");
+    ui.modals.confirm({
+        title: `Decor — ${displayName}`,
+        body: `Avatar decoration hash: ${hash}\nCDN URL copied to clipboard:\n${cdn}`,
+        confirmText: "Open in Browser",
+        onConfirm() {
+            native.openExternal?.(cdn);
+        },
+    });
+}
+
 definePlugin({
     name: "Decor",
     description: "Create and use your own custom avatar decorations, or pick your favorite from the presets.",
@@ -66,6 +90,14 @@ definePlugin({
         if (saved && typeof saved === "object") userDecorations = { ...saved };
         removeSection = ui.profileSections.add("decor-avatar-decoration", {
             label: "Decor Avatar Decoration",
+            onClick(event) {
+                const userId = event.userId || stores.me()?.id || "";
+                if (!userId) {
+                    native.showToast?.("No user selected to inspect Decor decoration.", "warning");
+                    return;
+                }
+                void inspectDecorForUser(userId);
+            },
         });
     },
 

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     migrationVersion: { type: OptionType.NUMBER, description: "The current migration version of the settings.", default: 1, hidden: true },
@@ -107,6 +107,24 @@ const settings = definePluginSettings({
 
 let removeBtn: (() => void) | null = null;
 
+function formatQuestsList(rawQuests: any[]): { count: number; lines: string[]; } {
+    const ignored = new Set<string>(
+        Array.isArray(settings.store.ignoredQuestIDs) ? settings.store.ignoredQuestIDs.map(String) : [],
+    );
+    const list = rawQuests.filter(q => !ignored.has(String(q?.id ?? "")));
+    settings.store.questButtonBadgeCount = list.length;
+    const lines = list.slice(0, 12).map(q => {
+        const name = q?.config?.messages?.quest_name || q?.id || "Unknown Quest";
+        const status = q?.user_status?.completed_at
+            ? "Completed"
+            : q?.user_status?.enrolled_at
+                ? "Enrolled"
+                : "Available";
+        return `• ${name} [${status}]`;
+    });
+    return { count: list.length, lines };
+}
+
 definePlugin({
     name: "Questify",
     description: "Enhance specific Quest features, disable annoyances, or completely remove Quests.",
@@ -116,7 +134,24 @@ definePlugin({
 
     start() {
         if (!settings.store.disableQuestsEverything) {
-            removeBtn = ui.serverList.add("questify-button", { label: "Quests" });
+            removeBtn = ui.serverList.add("questify-button", {
+                label: "Quests",
+                onClick() {
+                    void RestAPI.get<any>("/quests/@me")
+                        .then(res => {
+                            const raw: any[] = Array.isArray(res.body?.quests) ? res.body.quests : [];
+                            const { count, lines } = formatQuestsList(raw);
+                            if (!lines.length) {
+                                native.showToast?.("Questify: no active Quests available.", "info");
+                                return;
+                            }
+                            ui.modals.alert(`Active Discord Quests (${count})`, lines.join("\n"));
+                        })
+                        .catch(() => {
+                            native.showToast?.("Questify: failed to fetch quests.", "danger");
+                        });
+                },
+            });
         }
     },
 
@@ -132,11 +167,11 @@ definePlugin({
             execute(ctx) {
                 void RestAPI.get<any>("/quests/@me")
                     .then(res => {
-                        const list: any[] = Array.isArray(res.body?.quests) ? res.body.quests : [];
-                        const lines = list.slice(0, 8).map(q => `• ${q?.config?.messages?.quest_name || q?.id}`);
+                        const raw: any[] = Array.isArray(res.body?.quests) ? res.body.quests : [];
+                        const { count, lines } = formatQuestsList(raw);
                         messages.sendBotMessage(
                             ctx.channelId,
-                            lines.length ? `Active Quests (${list.length}):\n${lines.join("\n")}` : "No active Quests returned.",
+                            lines.length ? `Active Quests (${count}):\n${lines.join("\n")}` : "No active Quests returned.",
                         );
                     })
                     .catch(() => messages.sendBotMessage(ctx.channelId, "Questify: failed to fetch quests."));

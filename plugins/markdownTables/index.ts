@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
 const settings = definePluginSettings({
     hideToggle: {
@@ -24,6 +24,16 @@ function formatAlignedTable(raw: string): string {
     return "```\n" + out.join("\n") + "\n```";
 }
 
+function extractMarkdownTable(content: string): string {
+    const lines = content
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l.includes("|") && !/^\|?[\s:-]+(?:\|[\s:-]+)+\|?$/.test(l));
+    if (lines.length < 2) return "";
+    const normalized = lines.map(l => l.replace(/^\|/, "").replace(/\|$/, "")).join(";");
+    return formatAlignedTable(normalized);
+}
+
 let removeSlot: (() => void) | null = null;
 
 definePlugin({
@@ -37,6 +47,23 @@ definePlugin({
         removeSlot = ui.messageAccessories.add("markdown-tables", {
             label: "Markdown Tables",
             hideToggle: settings.store.hideToggle,
+            onClick(event) {
+                const msg = event.channelId && event.messageId
+                    ? stores.message(event.channelId, event.messageId)
+                    : undefined;
+                const formatted = msg?.content ? extractMarkdownTable(String(msg.content)) : "";
+                if (formatted) {
+                    native.copyToClipboard?.(formatted);
+                    ui.modals.alert("Rendered Markdown Table", formatted);
+                    native.showToast?.("Copied formatted table to clipboard.", "success");
+                    return;
+                }
+                settings.store.hideToggle = !settings.store.hideToggle;
+                native.showToast?.(
+                    `Markdown Tables: ${settings.store.hideToggle ? "always render tables" : "show Table/Raw toggle"}`,
+                    "info",
+                );
+            },
         });
     },
 

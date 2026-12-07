@@ -1,4 +1,4 @@
-const { definePlugin, ui, stores, messages, RestAPI } = equicord;
+const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
 
 const cleanups: (() => void)[] = [];
 
@@ -12,9 +12,22 @@ definePlugin({
     ],
 
     start() {
+        const repeatTarget = (event: { channelId?: string; messageId?: string }) => {
+            const channelId = event.channelId || stores.channels()[0]?.id || "";
+            if (!channelId) { native.showToast?.("RepeatMessages: no active channel", "warning"); return; }
+            const target = (event.messageId && stores.message(channelId, event.messageId))
+                || stores.messages(channelId, 1)[0];
+            if (!target || typeof target.content !== "string" || !target.content.trim()) {
+                native.showToast?.("RepeatMessages: no text message to repeat", "warning");
+                return;
+            }
+            void RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content: target.content } })
+                .then(() => native.showToast?.("Repeated message", "success"))
+                .catch(() => native.showToast?.("RepeatMessages: failed to send", "danger"));
+        };
         cleanups.push(
-            ui.contextMenus.add("message", { id: "vc-repeat-message", label: "Repeat" }),
-            ui.messagePopover.add("repeat-message", { label: "Repeat" }),
+            ui.contextMenus.add("message", { id: "vc-repeat-message", label: "Repeat", onClick: repeatTarget }),
+            ui.messagePopover.add("repeat-message", { label: "Repeat", onClick: repeatTarget }),
         );
     },
 

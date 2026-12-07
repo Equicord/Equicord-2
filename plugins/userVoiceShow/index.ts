@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, gateway, native } = equicord;
 
 const settings = definePluginSettings({
     showInUserProfileModal: {
@@ -21,6 +21,53 @@ const settings = definePluginSettings({
     },
 });
 
+function handleVoiceIndicatorClick(event: Equicord.UiClickEvent): void {
+    const msg = event.channelId && event.messageId
+        ? stores.message(event.channelId, event.messageId)
+        : undefined;
+    const userId = event.userId || msg?.author?.id || stores.me()?.id || "";
+    if (!userId) {
+        native.showToast?.("UserVoiceShow: no user selected.", "warning");
+        return;
+    }
+    const user = stores.user(userId);
+    const displayName = user?.global_name || user?.username || msg?.author?.username || userId;
+    const vs = stores.voiceState(userId);
+    if (!vs?.channel_id) {
+        native.showToast?.(`${displayName} is not currently in a tracked voice channel.`, "info");
+        return;
+    }
+    const channelId = String(vs.channel_id);
+    const ch = stores.channel(channelId);
+    const guild = vs.guild_id ? stores.guild(String(vs.guild_id)) : undefined;
+    const occupants = stores.voiceChannelUsers(channelId);
+    const flags: string[] = [];
+    if (vs.self_mute || vs.mute) flags.push("Muted");
+    if (vs.self_deaf || vs.deaf) flags.push("Deafened");
+    if (vs.self_stream) flags.push("Streaming");
+    if (vs.self_video) flags.push("Camera On");
+    const chName = ch?.name || channelId;
+    const lines = [
+        `Channel: ${chName}${guild?.name ? ` (${guild.name})` : ""}`,
+        `Participants: ${occupants.length}`,
+        ...(flags.length ? [`Status: ${flags.join(", ")}`] : []),
+    ];
+    ui.modals.confirm({
+        title: `${displayName} — Voice Channel`,
+        body: lines.join("\n"),
+        confirmText: "Join Voice Channel",
+        onConfirm() {
+            gateway.send(4, {
+                guild_id: vs.guild_id ?? null,
+                channel_id: channelId,
+                self_mute: false,
+                self_deaf: false,
+            });
+            native.showToast?.(`Joining ${chName}…`, "success");
+        },
+    });
+}
+
 const cleanups: (() => void)[] = [];
 
 definePlugin({
@@ -36,13 +83,13 @@ definePlugin({
 
     start() {
         if (settings.store.showInMessages) {
-            cleanups.push(ui.messageDecorations.add("user-voice-show", { label: "Voice Indicator" }));
+            cleanups.push(ui.messageDecorations.add("user-voice-show", { label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
         }
         if (settings.store.showInMemberList) {
-            cleanups.push(ui.memberList.add("user-voice-show", { label: "Voice Indicator" }));
+            cleanups.push(ui.memberList.add("user-voice-show", { label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
         }
         if (settings.store.showInUserProfileModal) {
-            cleanups.push(ui.profileSections.add("user-voice-show", { label: "Voice Indicator" }));
+            cleanups.push(ui.profileSections.add("user-voice-show", { label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
         }
     },
 

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
 const settings = definePluginSettings({
     showFullUrl: {
@@ -21,6 +21,49 @@ definePlugin({
         removeSlot = ui.messageAccessories.add("image-filename", {
             label: "Image Filename Tooltip",
             showFullUrl: settings.store.showFullUrl,
+            onClick(event) {
+                const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+                const items: string[] = [];
+                const pushMedia = (url: string, filename?: string) => {
+                    const isGif = /\.gif(\?|$)/i.test(url) || (filename ? /\.gif$/i.test(filename) : false);
+                    if (settings.store.showFullUrl || isGif || !filename) {
+                        items.push(url);
+                    } else {
+                        items.push(filename);
+                    }
+                };
+                if (Array.isArray(msg?.attachments)) {
+                    for (const a of msg.attachments) {
+                        const u = a?.url || a?.proxy_url;
+                        if (typeof u === "string" && u) pushMedia(u, typeof a?.filename === "string" ? a.filename : undefined);
+                    }
+                }
+                if (Array.isArray(msg?.embeds)) {
+                    for (const e of msg.embeds) {
+                        const u = e?.image?.url || e?.thumbnail?.url;
+                        if (typeof u === "string" && u) {
+                            const cleanName = u.split("?")[0].split("/").pop();
+                            pushMedia(u, cleanName);
+                        }
+                    }
+                }
+                if (items.length > 0) {
+                    const text = items.join("\n");
+                    native.copyToClipboard?.(text);
+                    native.showToast?.(
+                        items.length === 1
+                            ? `ImageFilename: copied ${items[0]}`
+                            : `ImageFilename: copied ${items.length} media filename(s)`,
+                        "success",
+                    );
+                    return;
+                }
+                settings.store.showFullUrl = !settings.store.showFullUrl;
+                native.showToast?.(
+                    `ImageFilename: tooltip mode set to ${settings.store.showFullUrl ? "full URL" : "filename only"}`,
+                    "info",
+                );
+            },
         });
     },
 

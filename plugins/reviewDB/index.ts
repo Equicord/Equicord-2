@@ -78,6 +78,51 @@ async function fetchReviews(userId: string): Promise<any[]> {
     return list;
 }
 
+function openUserReviews(event: Equicord.UiClickEvent) {
+    const msg = event.channelId && event.messageId
+        ? stores.message(event.channelId, event.messageId)
+        : undefined;
+    const userId = event.userId
+        || (msg?.author?.id ? String(msg.author.id) : "")
+        || String(stores.me()?.id ?? "");
+    if (!userId) {
+        native.showToast?.("ReviewDB: no user selected.", "warning");
+        return;
+    }
+    const user = stores.user(userId) ?? msg?.author;
+    const displayName = String(user?.global_name || user?.username || userId);
+
+    void fetchReviews(userId)
+        .then(list => {
+            if (!list.length) {
+                native.showToast?.(`No ReviewDB reviews found for ${displayName}.`, "info");
+                return;
+            }
+            const lines: string[] = [];
+            if (settings.store.showWarning) {
+                lines.push("Reminder: Please be respectful when reading or leaving reviews.\n");
+            }
+            for (const r of list.slice(0, 10)) {
+                const who = r?.sender?.username || "Anonymous";
+                const ts = !settings.store.hideTimestamps && r?.timestamp
+                    ? ` (${new Date(Number(r.timestamp) * 1000).toLocaleDateString()})`
+                    : "";
+                lines.push(`• ${who}${ts}: ${r?.comment || ""}`);
+            }
+            ui.modals.confirm({
+                title: `ReviewDB — ${displayName} (${list.length})`,
+                body: lines.join("\n"),
+                confirmText: "Open ReviewDB",
+                onConfirm() {
+                    native.openExternal?.("https://reviewdb.mantikafasi.dev");
+                },
+            });
+        })
+        .catch(() => {
+            native.showToast?.(`ReviewDB: could not fetch reviews for ${displayName}.`, "danger");
+        });
+}
+
 definePlugin({
     name: "ReviewDB",
     description: "Review other users (Adds a new settings to profiles)",
@@ -90,8 +135,16 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.profileSections.add("reviewdb-section", { label: "User Reviews", showWarning: settings.store.showWarning }),
-            ui.contextMenus.add("user-context", { id: "vc-rdb-view", label: "View User Reviews" }),
+            ui.profileSections.add("reviewdb-section", {
+                label: "User Reviews",
+                showWarning: settings.store.showWarning,
+                onClick: openUserReviews,
+            }),
+            ui.contextMenus.add("user-context", {
+                id: "vc-rdb-view",
+                label: "View User Reviews",
+                onClick: openUserReviews,
+            }),
         );
     },
 

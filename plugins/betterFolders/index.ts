@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, userSettings, native } = equicord;
 
 const FolderIconDisplay = {
     Never: 0,
@@ -79,6 +79,36 @@ definePlugin({
         removeSlot = ui.serverList.add("better-folders", {
             label: "Better Folders Sidebar",
             sidebar: settings.store.sidebar,
+            onClick() {
+                const rawFolders = userSettings.get<any[]>("guild_folders", []);
+                const namedFolders = Array.isArray(rawFolders)
+                    ? rawFolders.filter(f => f && (f.id != null || (Array.isArray(f.guild_ids) && f.guild_ids.length > 1)))
+                    : [];
+                const guildCount = stores.guilds().length;
+                const folderSummary = namedFolders.length
+                    ? namedFolders.slice(0, 12).map((f, i) => {
+                        const count = Array.isArray(f.guild_ids) ? f.guild_ids.length : 0;
+                        return `• ${f.name || `Folder #${i + 1}`} (${count} server${count === 1 ? "" : "s"})`;
+                    }).join("\n")
+                    : `No server folders detected across ${guildCount} cached server(s).`;
+
+                ui.modals.confirm({
+                    title: "Better Folders",
+                    body: [
+                        `Dedicated Sidebar: ${settings.store.sidebar ? "Enabled" : "Disabled"}`,
+                        `Close Others: ${settings.store.closeOthers ? "On" : "Off"} | Force Open: ${settings.store.forceOpen ? "On" : "Off"}`,
+                        `\nFolders (${namedFolders.length}):\n${folderSummary}`,
+                    ].join("\n"),
+                    confirmText: settings.store.sidebar ? "Disable Sidebar" : "Enable Sidebar",
+                    onConfirm() {
+                        settings.store.sidebar = !settings.store.sidebar;
+                        native.showToast?.(
+                            `BetterFolders sidebar ${settings.store.sidebar ? "enabled" : "disabled"}.`,
+                            "info",
+                        );
+                    },
+                });
+            },
         });
     },
 

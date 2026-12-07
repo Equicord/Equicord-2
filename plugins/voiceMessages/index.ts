@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     noiseSuppression: {
@@ -27,7 +27,49 @@ definePlugin({
     settings,
 
     start() {
-        removeMenu = ui.contextMenus.add("channel-attach", { id: "vc-send-vmsg", label: "Send Voice Message" });
+        removeMenu = ui.contextMenus.add("channel-attach", {
+            id: "vc-send-vmsg",
+            label: "Send Voice Message",
+            onClick(event) {
+                const ch = event.channelId ? stores.channel(event.channelId) : undefined;
+                const chLabel = ch?.name ? `#${ch.name}` : (event.channelId || "current channel");
+                const clip = (native.readClipboard?.() || "").trim();
+                const isAudioUrl = /^https?:\/\/\S+\.(ogg|opus|mp3|wav|m4a|webm)(\?\S*)?$/i.test(clip);
+                const audioSettings = `Noise Suppression: ${settings.store.noiseSuppression ? "On" : "Off"} | Echo Cancellation: ${settings.store.echoCancellation ? "On" : "Off"}`;
+                if (event.channelId && isAudioUrl) {
+                    ui.modals.confirm({
+                        title: `Send Audio to ${chLabel}`,
+                        body: `${audioSettings}\n\nSend audio link from clipboard?\n${clip}`,
+                        confirmText: "Send Audio Link",
+                        onConfirm() {
+                            void RestAPI.post({
+                                url: `/channels/${event.channelId}/messages`,
+                                body: { content: clip },
+                            })
+                                .then(() => native.showToast?.(`VoiceMessages: sent audio clip to ${chLabel}.`, "success"))
+                                .catch(() => native.showToast?.("VoiceMessages: failed to send audio link.", "danger"));
+                        },
+                    });
+                    return;
+                }
+                ui.modals.confirm({
+                    title: `Voice Messages — ${chLabel}`,
+                    body: [
+                        audioSettings,
+                        "",
+                        "Tip: copy an audio URL (.ogg/.opus/.mp3/.wav) to your clipboard and click Send Voice Message again to post it here.",
+                    ].join("\n"),
+                    confirmText: settings.store.noiseSuppression ? "Disable Noise Suppression" : "Enable Noise Suppression",
+                    onConfirm() {
+                        settings.store.noiseSuppression = !settings.store.noiseSuppression;
+                        native.showToast?.(
+                            `VoiceMessages: noise suppression ${settings.store.noiseSuppression ? "enabled" : "disabled"}.`,
+                            "info",
+                        );
+                    },
+                });
+            },
+        });
     },
 
     stop() {

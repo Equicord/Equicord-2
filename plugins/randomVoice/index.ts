@@ -59,6 +59,52 @@ const settings = definePluginSettings({
 
 let removeBtn: (() => void) | null = null;
 
+function joinRandomVoice(replyChannelId?: string) {
+    const allowedServers = new Set(
+        String(settings.store.Servers || "").split(",").map(s => s.trim()).filter(Boolean),
+    );
+    const friendIds = settings.store.prioritizeFriends
+        ? new Set(stores.friends().map(f => String(f?.id ?? f?.user?.id ?? "")).filter(Boolean))
+        : null;
+
+    const candidates = stores.channels().filter(ch => {
+        const t = Number(ch?.type);
+        if (t !== 2 && !(t === 13 && !settings.store.avoidStages)) return false;
+        if (allowedServers.size > 0 && !allowedServers.has(String(ch.guild_id ?? ""))) return false;
+        if (settings.store.avoidAfk && ch.guild_id) {
+            const guild = stores.guild(String(ch.guild_id));
+            if (guild?.afk_channel_id && String(guild.afk_channel_id) === String(ch.id)) return false;
+        }
+        const limit = Number(ch.user_limit ?? 0);
+        const occ = stores.voiceChannelUsers(String(ch.id)).length;
+        if (limit > 0 && occ >= limit) return false;
+        return true;
+    });
+
+    if (!candidates.length) {
+        if (replyChannelId) messages.sendBotMessage(replyChannelId, "RandomVoice: no eligible voice channels found.");
+        else native.showToast?.("RandomVoice: no eligible voice channels found.", "warning");
+        return;
+    }
+
+    let pool = candidates;
+    if (friendIds && friendIds.size > 0) {
+        const withFriends = candidates.filter(ch =>
+            stores.voiceChannelUsers(String(ch.id)).some(u => friendIds.has(String(u?.user_id ?? u?.id ?? ""))),
+        );
+        if (withFriends.length > 0) pool = withFriends;
+    }
+
+    const picked = pool[Math.floor(Math.random() * pool.length)];
+    gateway.send(4, {
+        guild_id: picked.guild_id ?? null,
+        channel_id: picked.id,
+        self_mute: Boolean(settings.store.selfMute),
+        self_deaf: Boolean(settings.store.selfDeafen),
+    });
+    native.showToast?.(`RandomVoice: joining #${picked.name || picked.id}`, "success");
+}
+
 definePlugin({
     name: "RandomVoice",
     description: "Adds a button near mute to join a random voice channel.",
@@ -71,7 +117,12 @@ definePlugin({
     settings,
 
     start() {
-        removeBtn = ui.userArea.add("random-voice", { label: "Join Random Voice" });
+        removeBtn = ui.userArea.add("random-voice", {
+            label: "Join Random Voice",
+            onClick() {
+                joinRandomVoice();
+            },
+        });
     },
 
     stop() {
@@ -84,30 +135,7 @@ definePlugin({
             name: "randomvc",
             description: "Join a random available voice channel from your cached servers",
             execute(ctx) {
-                const allowedServers = new Set(
-                    String(settings.store.Servers || "").split(",").map(s => s.trim()).filter(Boolean),
-                );
-                const candidates = stores.channels().filter(ch => {
-                    const t = Number(ch?.type);
-                    if (t !== 2 && !(t === 13 && !settings.store.avoidStages)) return false;
-                    if (allowedServers.size > 0 && !allowedServers.has(String(ch.guild_id ?? ""))) return false;
-                    const limit = Number(ch.user_limit ?? 0);
-                    const occ = stores.voiceChannelUsers(String(ch.id)).length;
-                    if (limit > 0 && occ >= limit) return false;
-                    return true;
-                });
-                if (!candidates.length) {
-                    messages.sendBotMessage(ctx.channelId, "RandomVoice: no eligible voice channels found.");
-                    return { cancel: true };
-                }
-                const picked = candidates[Math.floor(Math.random() * candidates.length)];
-                gateway.send(4, {
-                    guild_id: picked.guild_id ?? null,
-                    channel_id: picked.id,
-                    self_mute: Boolean(settings.store.selfMute),
-                    self_deaf: Boolean(settings.store.selfDeafen),
-                });
-                native.showToast?.(`RandomVoice: joining #${picked.name || picked.id}`);
+                joinRandomVoice(ctx.channelId);
                 return { cancel: true };
             },
         },

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const IndicatorType = {
     SERVER: 1,
@@ -18,6 +18,22 @@ const settings = definePluginSettings({
     },
 });
 
+const MODE_LABELS: Record<number, string> = {
+    [IndicatorType.FRIEND]: "Only online friend count",
+    [IndicatorType.SERVER]: "Only server count",
+    [IndicatorType.BOTH]: "Both server and online friend counts",
+};
+
+function getIndicatorStats() {
+    const guildCount = stores.guilds().length;
+    const friends = stores.friends();
+    const onlineFriends = friends.filter(f => {
+        const p = stores.presence(String(f?.id ?? ""));
+        return p?.status && p.status !== "offline";
+    });
+    return { guildCount, totalFriends: friends.length, onlineFriends };
+}
+
 let removeSlot: (() => void) | null = null;
 
 definePlugin({
@@ -34,6 +50,34 @@ definePlugin({
         removeSlot = ui.serverList.add("server-list-indicators", {
             label: "Server & Friend Indicators",
             mode: settings.store.mode,
+            onClick() {
+                const { guildCount, totalFriends, onlineFriends } = getIndicatorStats();
+                const currentMode = Number(settings.store.mode) || IndicatorType.FRIEND;
+                const nextMode = currentMode === IndicatorType.FRIEND
+                    ? IndicatorType.SERVER
+                    : currentMode === IndicatorType.SERVER
+                        ? IndicatorType.BOTH
+                        : IndicatorType.FRIEND;
+                const previewNames = onlineFriends
+                    .slice(0, 10)
+                    .map(f => String(f?.user?.global_name || f?.user?.username || f?.id))
+                    .join(", ");
+                const lines = [
+                    `Servers: ${guildCount}`,
+                    `Online Friends: ${onlineFriends.length}/${totalFriends}`,
+                    `Current Mode: ${MODE_LABELS[currentMode] || "Unknown"}`,
+                ];
+                if (previewNames) lines.push(`Online now: ${previewNames}`);
+                ui.modals.confirm({
+                    title: "Server & Friend Indicators",
+                    body: lines.join("\n"),
+                    confirmText: `Switch to: ${MODE_LABELS[nextMode]}`,
+                    onConfirm() {
+                        settings.store.mode = nextMode;
+                        native.showToast?.(`ServerListIndicators mode: ${MODE_LABELS[nextMode]}`, "info");
+                    },
+                });
+            },
         });
     },
 
@@ -47,13 +91,8 @@ definePlugin({
             name: "serverstats",
             description: "Show your server count and online friend count",
             execute(ctx) {
-                const guildCount = stores.guilds().length;
-                const friends = stores.friends();
-                const onlineFriends = friends.filter(f => {
-                    const p = stores.presence(String(f?.id ?? ""));
-                    return p?.status && p.status !== "offline";
-                }).length;
-                messages.sendBotMessage(ctx.channelId, `Servers: ${guildCount} | Online Friends: ${onlineFriends}/${friends.length}`);
+                const { guildCount, totalFriends, onlineFriends } = getIndicatorStats();
+                messages.sendBotMessage(ctx.channelId, `Servers: ${guildCount} | Online Friends: ${onlineFriends.length}/${totalFriends}`);
                 return { cancel: true };
             },
         },

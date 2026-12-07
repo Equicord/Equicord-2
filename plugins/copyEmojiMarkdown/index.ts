@@ -46,6 +46,19 @@ definePlugin({
         removeMenu = ui.contextMenus.add("expression-picker", {
             id: "vc-copy-emoji-markdown",
             label: "Copy Emoji Markdown",
+            onClick(event) {
+                const guildId = event.guildId || stores.guilds()[0]?.id;
+                const guild = guildId ? stores.guild(guildId) : undefined;
+                const emojis: any[] = Array.isArray(guild?.emojis) ? guild.emojis : [];
+                if (!emojis.length) {
+                    native.showToast?.("CopyEmojiMarkdown: use /copyemoji <name> to copy emoji markdown", "info");
+                    return;
+                }
+                const first = emojis[0];
+                const formatted = formatEmojiMarkdown(String(first.name), String(first.id), Boolean(first.animated));
+                native.copyToClipboard?.(formatted);
+                native.showToast?.(`Copied ${formatted}`, "success");
+            },
         });
     },
 

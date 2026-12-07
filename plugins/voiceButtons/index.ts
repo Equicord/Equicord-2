@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, gateway, stores, messages, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, gateway, stores, messages, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     showChatButton: { type: OptionType.BOOLEAN, default: true, description: "Whether you want to display the chat button", restartNeeded: true },
@@ -53,6 +53,76 @@ definePlugin({
         removeSlot = ui.memberList.add("voice-buttons", {
             label: "Voice Quick Buttons",
             position: settings.store.buttonPosition,
+            onClick(event) {
+                const me = stores.me();
+                const targetId = event.userId || me?.id || "";
+                if (!targetId) {
+                    native.showToast?.("VoiceButtons: no target user selected.", "warning");
+                    return;
+                }
+                if (me?.id && targetId === me.id) {
+                    const myVs = stores.voiceState(me.id);
+                    if (!myVs?.channel_id) {
+                        native.showToast?.("VoiceButtons: you are not currently in a voice channel.", "warning");
+                        return;
+                    }
+                    const nextMute = !Boolean(myVs.self_mute);
+                    gateway.send(4, {
+                        guild_id: myVs.guild_id ?? null,
+                        channel_id: myVs.channel_id,
+                        self_mute: nextMute,
+                        self_deaf: Boolean(myVs.self_deaf),
+                    });
+                    native.showToast?.(`VoiceButtons: ${nextMute ? "muted" : "unmuted"} yourself.`, "success");
+                    return;
+                }
+                const user = stores.user(targetId);
+                const displayName = user?.global_name || user?.username || targetId;
+                const targetVs = stores.voiceState(targetId);
+                const gid = event.guildId || targetVs?.guild_id || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
+                const ch = targetVs?.channel_id ? stores.channel(String(targetVs.channel_id)) : undefined;
+                const statusLine = targetVs?.channel_id
+                    ? `In voice: ${ch?.name || targetVs.channel_id}${targetVs.mute ? " (Server Muted)" : ""}${targetVs.deaf ? " (Server Deafened)" : ""}`
+                    : "Not in a tracked voice channel";
+
+                if (gid && settings.store.useServer) {
+                    const nextMute = !Boolean(targetVs?.mute);
+                    ui.modals.confirm({
+                        title: `Voice Quick Actions — ${displayName}`,
+                        body: statusLine,
+                        confirmText: nextMute ? "Server Mute" : "Server Unmute",
+                        onConfirm() {
+                            void RestAPI.patch({
+                                url: `/guilds/${gid}/members/${targetId}`,
+                                body: { mute: nextMute },
+                            })
+                                .then(() => native.showToast?.(`VoiceButtons: ${nextMute ? "server muted" : "server unmuted"} ${displayName}.`, "success"))
+                                .catch(() => native.showToast?.(`VoiceButtons: failed to update server mute for ${displayName}.`, "danger"));
+                        },
+                    });
+                    return;
+                }
+                ui.modals.confirm({
+                    title: `Voice Quick Actions — ${displayName}`,
+                    body: statusLine,
+                    confirmText: "Open DM Link",
+                    onConfirm() {
+                        void RestAPI.post<any>({
+                            url: "/users/@me/channels",
+                            body: { recipient_id: targetId },
+                        })
+                            .then(res => {
+                                const dmId = res.body?.id;
+                                if (dmId) {
+                                    const link = `https://discord.com/channels/@me/${dmId}`;
+                                    native.copyToClipboard?.(link);
+                                    native.showToast?.(`VoiceButtons: copied DM link for ${displayName}.`, "success");
+                                }
+                            })
+                            .catch(() => native.showToast?.(`VoiceButtons: failed to open DM with ${displayName}.`, "danger"));
+                    },
+                });
+            },
         });
     },
 

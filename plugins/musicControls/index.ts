@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, native, ui, stores } = equicord;
 
 const CACHE_KEY = "lyricsCache";
 
@@ -149,7 +149,53 @@ definePlugin({
     settings,
 
     start() {
-        removeSlot = ui.userArea.add("music-controls", { label: "Music Controls" });
+        removeSlot = ui.userArea.add("music-controls", {
+            label: "Music Controls",
+            onClick() {
+                const status = stores.status();
+                const activities = Array.isArray(status?.activities) ? status.activities : [];
+                const track = activities.find(
+                    a => Number(a?.type) === 2 || /spotify|tidal|music/i.test(String(a?.name ?? "")),
+                );
+                const cache = storage.get<Record<string, any>>(CACHE_KEY, {}) ?? {};
+                const cacheCount = Object.keys(cache).length;
+
+                if (track) {
+                    const title = String(track.details || track.name || "Unknown Track");
+                    const artist = String(track.state || "Unknown Artist");
+                    const album = track.assets?.large_text ? `\nAlbum: ${track.assets.large_text}` : "";
+                    const syncId = track.sync_id ? String(track.sync_id) : "";
+                    const trackLink = syncId
+                        ? (settings.store.useSpotifyUris
+                            ? `spotify:track:${syncId}`
+                            : `https://open.spotify.com/track/${syncId}`)
+                        : "";
+                    const body = `Service: ${track.name || "Music"}\nTrack: ${title}\nArtist: ${artist}${album}`
+                        + (trackLink ? `\nLink: ${trackLink}` : "")
+                        + `\nCached lyrics entries: ${cacheCount}`;
+                    ui.modals.confirm({
+                        title: "Now Playing — Music Controls",
+                        body,
+                        confirmText: trackLink ? "Copy & Open Track" : "Copy Track Info",
+                        onConfirm() {
+                            const copyVal = trackLink || `${title} — ${artist}`;
+                            native.copyToClipboard?.(copyVal);
+                            if (trackLink) native.openExternal?.(trackLink);
+                            native.showToast?.(`Copied: ${copyVal}`, "success");
+                        },
+                    });
+                    return;
+                }
+
+                const lines = [
+                    "No active listening presence detected.",
+                    `Spotify controls: ${settings.store.showSpotifyControls ? "On" : "Off"} | Lyrics: ${settings.store.showSpotifyLyrics ? "On" : "Off"}`,
+                    `Tidal controls: ${settings.store.showTidalControls ? "On" : "Off"} | WS: ${settings.store.websocketURL}`,
+                    `Lyrics cache entries: ${cacheCount}`,
+                ];
+                ui.modals.alert("Music Controls", lines.join("\n"));
+            },
+        });
     },
 
     stop() {

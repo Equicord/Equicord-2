@@ -10,7 +10,23 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("voice-download", {
-            label: "Download Voice Message",
+            label: "Voice DL",
+            onClick(event) {
+                const channelId = event.channelId || "";
+                const msg = (channelId && event.messageId && stores.message(channelId, event.messageId))
+                    || (channelId && stores.messages(channelId, 30).reverse().find(m =>
+                        Array.isArray(m?.attachments) && m.attachments.some((a: any) => String(a?.content_type ?? "").startsWith("audio/"))))
+                    || undefined;
+                const att = Array.isArray(msg?.attachments)
+                    ? msg.attachments.find((a: any) => String(a?.content_type ?? "").startsWith("audio/"))
+                    : undefined;
+                if (!att?.url) {
+                    native.showToast?.("VoiceDownload: no voice attachment on message", "info");
+                    return;
+                }
+                native.copyToClipboard?.(String(att.url));
+                native.showToast?.("Copied voice message audio URL", "success");
+            },
         });
     },
 

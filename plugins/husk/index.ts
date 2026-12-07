@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     findInServer: {
@@ -41,7 +41,22 @@ definePlugin({
     settings,
 
     start() {
-        removePopover = ui.messagePopover.add("husk-react", { label: "Husk" });
+        removePopover = ui.messagePopover.add("husk-react", {
+            label: "Husk",
+            onClick(event) {
+                const channelId = event.channelId || "";
+                const msgId = event.messageId || (channelId && stores.messages(channelId, 1)[0]?.id) || "";
+                if (!channelId || !msgId) {
+                    native.showToast?.("Husk: no message in context", "warning");
+                    return;
+                }
+                const emoji = resolveHuskEmoji(channelId);
+                const encoded = encodeURIComponent(`${emoji.name}:${emoji.id}`);
+                void RestAPI.put(`/channels/${channelId}/messages/${msgId}/reactions/${encoded}/@me`)
+                    .then(() => native.showToast?.(`Reacted with :${emoji.name}:`, "success"))
+                    .catch(() => native.showToast?.("Husk: failed to add reaction", "danger"));
+            },
+        });
     },
 
     stop() {

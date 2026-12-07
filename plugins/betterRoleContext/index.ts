@@ -14,6 +14,25 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
+function resolveCandidateRoles(event: Equicord.UiClickEvent): Record<string, any>[] {
+    const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined) || "";
+    const guild = guildId ? stores.guild(String(guildId)) : undefined;
+    if (!guild) return [];
+    const roles: any[] = Array.isArray(guild.roles) ? guild.roles : [];
+    const sortDesc = (list: any[]) => [...list].sort((a, b) => Number(b?.position ?? 0) - Number(a?.position ?? 0));
+
+    if (event.userId) {
+        const members: any[] = Array.isArray(guild.members) ? guild.members : [];
+        const member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === String(event.userId));
+        if (member && Array.isArray(member.roles)) {
+            const memberRoleIds = new Set(member.roles.map(String));
+            const matched = roles.filter(r => r?.id && memberRoleIds.has(String(r.id)));
+            if (matched.length) return sortDesc(matched);
+        }
+    }
+    return sortDesc(roles);
+}
+
 definePlugin({
     name: "BetterRoleContext",
     description: "Adds options to copy role color / edit role / view role icon when right clicking roles in the user profile or in the member list",
@@ -27,8 +46,45 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.contextMenus.add("dev-context", { id: "vc-copy-role-color", label: "Copy Role Color" }),
-            ui.contextMenus.add("dev-context", { id: "vc-view-role-icon", label: "View Role Icon" }),
+            ui.contextMenus.add("dev-context", {
+                id: "vc-copy-role-color",
+                label: "Copy Role Color",
+                onClick(event) {
+                    const roles = resolveCandidateRoles(event);
+                    const colored = roles.find(r => Number(r?.color ?? 0) > 0);
+                    if (!colored) {
+                        native.showToast?.("No colored role found in this context.", "warning");
+                        return;
+                    }
+                    const hex = `#${(Number(colored.color) & 0xffffff).toString(16).padStart(6, "0")}`;
+                    native.copyToClipboard?.(hex);
+                    native.showToast?.(`Copied role color ${hex} (${colored.name || colored.id}).`, "success");
+                },
+            }),
+            ui.contextMenus.add("dev-context", {
+                id: "vc-view-role-icon",
+                label: "View Role Icon",
+                onClick(event) {
+                    const roles = resolveCandidateRoles(event);
+                    const withIcon = roles.find(r => typeof r?.icon === "string" && r.icon.length > 0);
+                    if (!withIcon) {
+                        native.showToast?.("No role icon found in this context.", "info");
+                        return;
+                    }
+                    const fmt = settings.store.roleIconFileFormat || "png";
+                    const iconUrl = `https://cdn.discordapp.com/role-icons/${withIcon.id}/${withIcon.icon}.${fmt}?size=512`;
+                    native.copyToClipboard?.(iconUrl);
+                    native.showToast?.(`Copied icon URL for role ${withIcon.name || withIcon.id}.`, "success");
+                    ui.modals.confirm({
+                        title: `Role Icon — ${withIcon.name || withIcon.id}`,
+                        body: `Role icon URL (${fmt}) copied to clipboard:\n${iconUrl}`,
+                        confirmText: "Open in Browser",
+                        onConfirm() {
+                            native.openExternal?.(iconUrl);
+                        },
+                    });
+                },
+            }),
         );
     },
 

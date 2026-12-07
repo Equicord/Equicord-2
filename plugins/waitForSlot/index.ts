@@ -1,6 +1,7 @@
 const { OptionType, definePlugin, definePluginSettings, gateway, stores, ui, notices, native } = equicord;
 
 let waitingChannelId: string | null = null;
+let removeMenu: (() => void) | null = null;
 
 const settings = definePluginSettings({
     autoJoin: {
@@ -26,13 +27,52 @@ definePlugin({
     settings,
 
     start() {
-        ui.contextMenus.add("channel-context", {
+        removeMenu = ui.contextMenus.add("channel-context", {
             id: "vc-wait-for-slot",
             label: "Join Queue",
+            onClick(event) {
+                const channelId = event.channelId
+                    || (event.target && /^\d{17,20}$/.test(event.target) ? event.target : "");
+                if (!channelId) {
+                    if (waitingChannelId) {
+                        waitingChannelId = null;
+                        native.showToast?.("WaitForSlot: cancelled voice queue.", "info");
+                    } else {
+                        native.showToast?.("WaitForSlot: right-click a voice channel to join its queue.", "warning");
+                    }
+                    return;
+                }
+                const ch = stores.channel(channelId);
+                const chName = ch?.name || channelId;
+                if (waitingChannelId === channelId) {
+                    waitingChannelId = null;
+                    native.showToast?.(`WaitForSlot: left queue for ${chName}.`, "info");
+                    return;
+                }
+                const limit = Number(ch?.user_limit ?? 0);
+                const occupants = stores.voiceChannelUsers(channelId);
+                if (limit === 0 || occupants.length < limit) {
+                    gateway.send(4, {
+                        guild_id: ch?.guild_id ?? event.guildId ?? null,
+                        channel_id: channelId,
+                        self_mute: false,
+                        self_deaf: false,
+                    });
+                    native.showToast?.(`WaitForSlot: slot already open in ${chName}, joining!`, "success");
+                    return;
+                }
+                waitingChannelId = channelId;
+                native.showToast?.(
+                    `WaitForSlot: queued for ${chName} (${occupants.length}/${limit} users). Click again to cancel.`,
+                    "success",
+                );
+            },
         });
     },
 
     stop() {
+        removeMenu?.();
+        removeMenu = null;
         waitingChannelId = null;
     },
 
@@ -63,6 +103,15 @@ definePlugin({
                     type: "INFO",
                     message: `A slot opened in ${ch.name || targetId}!`,
                     buttonText: "Join",
+                    onOkClick() {
+                        gateway.send(4, {
+                            guild_id: ch.guild_id ?? null,
+                            channel_id: targetId,
+                            self_mute: false,
+                            self_deaf: false,
+                        });
+                        native.showToast?.(`WaitForSlot: joining ${ch.name || targetId}!`, "success");
+                    },
                 });
                 native.showToast?.(`WaitForSlot: a slot opened in ${ch.name || targetId}!`);
             }

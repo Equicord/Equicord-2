@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     reactionCount: {
@@ -37,6 +37,29 @@ const settings = definePluginSettings({
     },
 });
 
+const DEFAULT_EMOJIS = ["👍", "❤️", "😂", "🔥", "😮", "😢", "🎉", "👀"];
+
+function pickQuickEmojis(channelId: string): string[] {
+    const count = Math.max(1, Math.min(42, Number(settings.store.reactionCount) || 5));
+    const counts = new Map<string, number>();
+    if (settings.store.frequentEmojis) {
+        for (const m of stores.messages(channelId, 50)) {
+            if (!Array.isArray(m?.reactions)) continue;
+            for (const r of m.reactions) {
+                const em = r?.emoji;
+                if (!em?.name) continue;
+                const key = em.id ? `${em.name}:${em.id}` : String(em.name);
+                counts.set(key, (counts.get(key) ?? 0) + (Number(r.count) || 1));
+            }
+        }
+    }
+    const frequent = [...counts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([k]) => k);
+    const merged = [...new Set([...frequent, ...DEFAULT_EMOJIS])];
+    return merged.slice(0, count);
+}
+
 let removeMenu: (() => void) | null = null;
 
 definePlugin({
@@ -55,6 +78,32 @@ definePlugin({
             id: "vc-more-quick-reactions",
             label: "Quick Reactions",
             reactionCount: settings.store.reactionCount,
+            onClick(event) {
+                const channelId = event.channelId;
+                const messageId = event.messageId || (channelId ? stores.messages(channelId, 1)[0]?.id : undefined);
+                if (!channelId || !messageId) {
+                    native.showToast?.("MoreQuickReactions: no target message selected.", "warning");
+                    return;
+                }
+                const candidates = pickQuickEmojis(channelId);
+                const msg = stores.message(channelId, String(messageId));
+                const alreadyMine = new Set<string>();
+                if (Array.isArray(msg?.reactions)) {
+                    for (const r of msg.reactions) {
+                        if (r?.me && r?.emoji?.name) {
+                            alreadyMine.add(r.emoji.id ? `${r.emoji.name}:${r.emoji.id}` : String(r.emoji.name));
+                        }
+                    }
+                }
+                const chosen = candidates.find(e => !alreadyMine.has(e)) ?? candidates[0];
+                void RestAPI.put(`/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(chosen)}/@me`)
+                    .then(() => {
+                        native.showToast?.(`Reacted with ${chosen}`, "success");
+                    })
+                    .catch(() => {
+                        native.showToast?.(`Failed to add reaction ${chosen}.`, "danger");
+                    });
+            },
         });
     },
 

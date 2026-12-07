@@ -1,4 +1,4 @@
-const { definePlugin, dataStore, ui, messages } = equicord;
+const { definePlugin, dataStore, ui, messages, native } = equicord;
 
 const STORE_KEY = "HideAttachments_HiddenIds";
 const hiddenIds = new Set<string>();
@@ -6,6 +6,18 @@ let removePopover: (() => void) | null = null;
 
 function persist(): void {
     void dataStore.set(STORE_KEY, Array.from(hiddenIds));
+}
+
+function toggleHideMessageMedia(channelId: string, messageId: string): boolean {
+    if (hiddenIds.has(messageId)) {
+        hiddenIds.delete(messageId);
+        persist();
+        return false;
+    }
+    hiddenIds.add(messageId);
+    persist();
+    messages.updateMessage(channelId, messageId, { attachments: [], embeds: [] });
+    return true;
 }
 
 definePlugin({
@@ -18,7 +30,22 @@ definePlugin({
     ],
 
     async start() {
-        removePopover = ui.messagePopover.add("hide-media", { label: "Hide Media" });
+        removePopover = ui.messagePopover.add("hide-media", {
+            label: "Hide Media",
+            onClick(event) {
+                if (!event.channelId || !event.messageId) {
+                    native.showToast?.("HideMedia: hover a message first or use /hidemedia <messageId>", "info");
+                    return;
+                }
+                const hid = toggleHideMessageMedia(event.channelId, event.messageId);
+                native.showToast?.(
+                    hid
+                        ? "HideMedia: hid attachments and embeds on message"
+                        : "HideMedia: unhid media on message",
+                    hid ? "success" : "info",
+                );
+            },
+        });
         const saved = await dataStore.get<string[]>(STORE_KEY);
         if (Array.isArray(saved)) {
             for (const id of saved) {
@@ -57,16 +84,11 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /hidemedia <messageId>");
                     return { cancel: true };
                 }
-                if (hiddenIds.has(msgId)) {
-                    hiddenIds.delete(msgId);
-                    persist();
-                    messages.sendBotMessage(ctx.channelId, `Unhid media for message ${msgId}.`);
-                } else {
-                    hiddenIds.add(msgId);
-                    persist();
-                    messages.updateMessage(ctx.channelId, msgId, { attachments: [], embeds: [] });
-                    messages.sendBotMessage(ctx.channelId, `Hid attachments and embeds for message ${msgId}.`);
-                }
+                const hid = toggleHideMessageMedia(ctx.channelId, msgId);
+                messages.sendBotMessage(
+                    ctx.channelId,
+                    hid ? `Hid attachments and embeds for message ${msgId}.` : `Unhid media for message ${msgId}.`,
+                );
                 return { cancel: true };
             },
         },

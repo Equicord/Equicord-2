@@ -1,4 +1,4 @@
-const { definePlugin, ui, stores, messages } = equicord;
+const { definePlugin, ui, stores, messages, native } = equicord;
 
 let removeSlot: (() => void) | null = null;
 
@@ -12,7 +12,25 @@ definePlugin({
     ],
 
     start() {
-        removeSlot = ui.memberList.add("force-owner-crown", { label: "Owner Crown" });
+        removeSlot = ui.memberList.add("force-owner-crown", {
+            label: "Owner Crown",
+            onClick(event) {
+                const gid = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined) || "";
+                const guild = gid ? stores.guild(gid) : undefined;
+                if (!guild?.owner_id) {
+                    native.showToast?.("ForceOwnerCrown: server owner not cached (use /owner [guildId])", "warning");
+                    return;
+                }
+                const ownerId = String(guild.owner_id);
+                const owner = stores.user(ownerId);
+                const label = owner?.global_name || owner?.username || ownerId;
+                native.copyToClipboard?.(ownerId);
+                ui.modals.alert(
+                    "ForceOwnerCrown — Server Owner",
+                    `👑 ${guild.name || gid}\nOwner: ${label} (${ownerId})\n\nOwner ID copied to clipboard.`,
+                );
+            },
+        });
     },
 
     stop() {

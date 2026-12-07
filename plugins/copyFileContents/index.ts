@@ -13,7 +13,29 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("copy-file-contents", {
-            label: "Copy File Contents",
+            label: "Copy File",
+            onClick(event) {
+                const channelId = event.channelId || "";
+                const msg = (channelId && event.messageId && stores.message(channelId, event.messageId))
+                    || (channelId && stores.messages(channelId, 30).reverse().find(m => Array.isArray(m?.attachments) && m.attachments.length > 0))
+                    || undefined;
+                const att = Array.isArray(msg?.attachments)
+                    ? msg.attachments.find((a: any) =>
+                        String(a?.content_type ?? "").startsWith("text/") ||
+                        /\.(txt|md|json|js|ts|rs|py|log|csv|xml|ya?ml|toml|css|html)$/i.test(String(a?.filename ?? "")))
+                    : undefined;
+                if (!att?.url) {
+                    native.showToast?.("CopyFileContents: no text attachment on message", "info");
+                    return;
+                }
+                void fetch(String(att.url))
+                    .then(r => r.text())
+                    .then(text => {
+                        native.copyToClipboard?.(text);
+                        native.showToast?.(`Copied ${text.length} chars from ${att.filename || "file"}`, "success");
+                    })
+                    .catch(() => native.showToast?.("CopyFileContents: fetch failed", "danger"));
+            },
         });
     },
 

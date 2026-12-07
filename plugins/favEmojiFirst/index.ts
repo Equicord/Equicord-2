@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const ALIAS_KEY = "FavoriteEmojiFirst_aliases";
 let aliasMap: Record<string, string> = {};
@@ -59,6 +59,32 @@ definePlugin({
         removeMenu = ui.contextMenus.add("expression-picker", {
             id: "vc-emoji-alias",
             label: "Set Emoji Alias",
+            onClick(event) {
+                const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+                const source = typeof msg?.content === "string" ? msg.content : (native.readClipboard?.() || "");
+                const match = source.match(/<a?:([a-zA-Z0-9_]+):\d{17,20}>/);
+                if (match) {
+                    const alias = match[1].toLowerCase();
+                    aliasMap[alias] = match[0];
+                    void dataStore.set(ALIAS_KEY, aliasMap);
+                    native.showToast?.(`FavoriteEmojiFirst: set alias :${alias}: -> ${match[0]}`, "success");
+                    return;
+                }
+                const entries = Object.entries(aliasMap);
+                if (entries.length) {
+                    const lines = entries.map(([a, e]) => `:${a}: -> ${e}`).join("\n");
+                    native.copyToClipboard?.(lines);
+                    ui.modals.alert(
+                        `FavoriteEmojiFirst — ${entries.length} Alias(es)`,
+                        `${lines}\n\nCopied list to clipboard. Copy a custom emoji or use /emojialias <alias> <emoji> to add more.`,
+                    );
+                } else {
+                    ui.modals.alert(
+                        "FavoriteEmojiFirst — Emoji Aliases",
+                        "No emoji aliases configured yet.\nCopy a custom emoji (<:name:id>) and click again, or run /emojialias <alias> <emoji>.",
+                    );
+                }
+            },
         });
     },
 

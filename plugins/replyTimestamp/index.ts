@@ -1,4 +1,4 @@
-const { definePlugin, ui, stores, messages } = equicord;
+const { definePlugin, ui, stores, messages, native } = equicord;
 
 const DISCORD_EPOCH = 1420070400000n;
 
@@ -19,6 +19,27 @@ definePlugin({
     start() {
         removeDeco = ui.messageDecorations.add("reply-timestamp", {
             label: "Reply Timestamp",
+            onClick(event) {
+                const msg = event.channelId && event.messageId
+                    ? stores.message(event.channelId, event.messageId)
+                    : undefined;
+                const refId = msg?.message_reference?.message_id
+                    ? String(msg.message_reference.message_id)
+                    : event.messageId || "";
+                const date = refId ? snowflakeToDate(refId) : null;
+                if (!date) {
+                    native.showToast?.("ReplyTimestamp: no valid message snowflake in context.", "warning");
+                    return;
+                }
+                const unix = Math.floor(date.getTime() / 1000);
+                const discordTag = `<t:${unix}:F>`;
+                const isReply = Boolean(msg?.message_reference?.message_id);
+                native.copyToClipboard?.(discordTag);
+                ui.modals.alert(
+                    isReply ? "Replied Message Timestamp" : "Message Timestamp",
+                    `Message ID: ${refId}\nLocal: ${date.toLocaleString()}\nUTC: ${date.toISOString()}\nDiscord tag (copied): ${discordTag}`,
+                );
+            },
         });
     },
 

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     onLink: {
@@ -31,7 +31,29 @@ const settings = definePluginSettings({
 });
 
 const LINK_RE = /discord(?:app)?\.com\/channels\/[^/\s]+\/(\d+)\/(\d+)/;
+const DISPLAY_MODES = ["auto", "compact", "cozy"] as const;
 let removeSlot: (() => void) | null = null;
+
+function previewLinkedMessage(cid: string, mid: string, onDone: (summary: string, ok: boolean) => void) {
+    const cached = stores.message(cid, mid);
+    if (cached) {
+        const who = cached.author?.username || "Unknown";
+        onDone(`${who}: ${cached.content || "(no text)"}`, true);
+        return;
+    }
+    void RestAPI.get<any[]>({ url: `/channels/${cid}/messages`, query: { around: mid, limit: 1 } })
+        .then(res => {
+            const msg = Array.isArray(res.body) ? res.body.find(x => String(x?.id) === mid) ?? res.body[0] : undefined;
+            if (!msg) {
+                onDone("MessageLinkTooltip: message not found.", false);
+                return;
+            }
+            onDone(`${msg.author?.username || "Unknown"}: ${msg.content || "(no text)"}`, true);
+        })
+        .catch(() => {
+            onDone("MessageLinkTooltip: failed to fetch linked message.", false);
+        });
+}
 
 definePlugin({
     name: "MessageLinkTooltip",
@@ -44,6 +66,35 @@ definePlugin({
         removeSlot = ui.messageAccessories.add("message-link-tooltip", {
             label: "Message Link Tooltip",
             display: settings.store.display,
+            onClick(event) {
+                const msg = event.channelId && event.messageId
+                    ? stores.message(event.channelId, event.messageId)
+                    : undefined;
+                let targetCid: string | undefined;
+                let targetMid: string | undefined;
+
+                const linkMatch = msg?.content ? String(msg.content).match(LINK_RE) : null;
+                if (linkMatch) {
+                    targetCid = linkMatch[1];
+                    targetMid = linkMatch[2];
+                } else if (msg?.message_reference?.channel_id && msg?.message_reference?.message_id) {
+                    targetCid = String(msg.message_reference.channel_id);
+                    targetMid = String(msg.message_reference.message_id);
+                }
+
+                if (targetCid && targetMid) {
+                    previewLinkedMessage(targetCid, targetMid, (text, ok) => {
+                        if (ok) ui.modals.alert("Linked Message Preview", text);
+                        else native.showToast?.(text, "warning");
+                    });
+                    return;
+                }
+
+                const idx = DISPLAY_MODES.indexOf(settings.store.display as (typeof DISPLAY_MODES)[number]);
+                const next = DISPLAY_MODES[(idx + 1) % DISPLAY_MODES.length];
+                settings.store.display = next;
+                native.showToast?.(`MessageLinkTooltip display style: ${next}`, "info");
+            },
         });
     },
 
@@ -63,25 +114,9 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /peeklink <https://discord.com/channels/...>");
                     return { cancel: true };
                 }
-                const [, cid, mid] = m;
-                const cached = stores.message(cid, mid);
-                if (cached) {
-                    const who = cached.author?.username || "Unknown";
-                    messages.sendBotMessage(ctx.channelId, `${who}: ${cached.content || "(no text)"}`);
-                    return { cancel: true };
-                }
-                void RestAPI.get<any[]>({ url: `/channels/${cid}/messages`, query: { around: mid, limit: 1 } })
-                    .then(res => {
-                        const msg = Array.isArray(res.body) ? res.body.find(x => String(x?.id) === mid) ?? res.body[0] : undefined;
-                        if (!msg) {
-                            messages.sendBotMessage(ctx.channelId, "MessageLinkTooltip: message not found.");
-                            return;
-                        }
-                        messages.sendBotMessage(ctx.channelId, `${msg.author?.username || "Unknown"}: ${msg.content || "(no text)"}`);
-                    })
-                    .catch(() => {
-                        messages.sendBotMessage(ctx.channelId, "MessageLinkTooltip: failed to fetch linked message.");
-                    });
+                previewLinkedMessage(m[1], m[2], text => {
+                    messages.sendBotMessage(ctx.channelId, text);
+                });
                 return { cancel: true };
             },
         },

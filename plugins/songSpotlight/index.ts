@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, ui, stores, native } = equicord;
 
 const SONGS_KEY = "songs";
 
@@ -63,7 +63,72 @@ definePlugin({
     settings,
 
     start() {
-        removeSection = ui.profileSections.add("song-spotlight", { label: "Song Spotlight" });
+        removeSection = ui.profileSections.add("song-spotlight", {
+            label: "Song Spotlight",
+            onClick(event) {
+                const targetId = event.userId || stores.me()?.id || "";
+                const user = targetId ? stores.user(targetId) : undefined;
+                const displayName = user?.global_name || user?.username || "Profile";
+                const presence = targetId ? stores.presence(targetId) : undefined;
+                const activities: any[] = Array.isArray(presence?.activities) ? presence.activities : [];
+                const spotify = activities.find(a => a?.name === "Spotify" || a?.type === 2);
+
+                const rawSongs = storage.get<string[]>(SONGS_KEY, []);
+                const songs = Array.isArray(rawSongs) ? rawSongs.filter(Boolean) : [];
+                const limit = Math.max(1, Number(settings.store.profileSongsLimit) || 3);
+
+                if (!songs.length && !spotify) {
+                    const clip = (native.readClipboard?.() || "").trim();
+                    if (/^https:\/\/\S+/.test(clip)) {
+                        ui.modals.confirm({
+                            title: "Song Spotlight",
+                            body: `No spotlight songs saved yet.\n\nAdd clipboard link to Song Spotlight?\n${clip}`,
+                            confirmText: "Add Song",
+                            onConfirm() {
+                                storage.set(SONGS_KEY, [clip]);
+                                native.showToast?.("SongSpotlight: added song from clipboard.", "success");
+                            },
+                        });
+                    } else {
+                        native.showToast?.("SongSpotlight: no spotlight songs saved yet. Add links in plugin settings.", "info");
+                    }
+                    return;
+                }
+
+                const lines: string[] = [];
+                if (spotify) {
+                    const track = [spotify.details, spotify.state].filter(Boolean).join(" — ");
+                    lines.push(`Now Playing (${spotify.name || "Listening"}): ${track || "Active track"}`);
+                    if (songs.length) lines.push("");
+                }
+                if (songs.length) {
+                    lines.push(`Saved Spotlight Songs (${songs.length}):`);
+                    for (const s of songs.slice(0, limit)) {
+                        lines.push(`• ${s}`);
+                    }
+                    if (songs.length > limit) {
+                        lines.push(`… and ${songs.length - limit} more saved.`);
+                    }
+                }
+                const firstUrl = songs[0];
+                ui.modals.confirm({
+                    title: `Song Spotlight — ${displayName}`,
+                    body: lines.join("\n"),
+                    confirmText: firstUrl ? "Open First Song" : "Copy Track Info",
+                    onConfirm() {
+                        if (firstUrl) {
+                            native.copyToClipboard?.(firstUrl);
+                            if (/^https?:\/\//i.test(firstUrl)) native.openExternal?.(firstUrl);
+                            native.showToast?.("SongSpotlight: opened & copied spotlight song.", "success");
+                        } else if (spotify) {
+                            const track = [spotify.details, spotify.state].filter(Boolean).join(" — ");
+                            native.copyToClipboard?.(track || spotify.name || "Spotify");
+                            native.showToast?.("SongSpotlight: copied currently playing track.", "success");
+                        }
+                    },
+                });
+            },
+        });
     },
 
     stop() {

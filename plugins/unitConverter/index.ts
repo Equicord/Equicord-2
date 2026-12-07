@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, stores, native } = equicord;
 
 const settings = definePluginSettings({
     myUnits: {
@@ -42,8 +42,8 @@ function convertToken(val: number, rawUnit: string, target: "imperial" | "metric
     }
 }
 
-function convertText(text: string): string[] {
-    const target = settings.store.myUnits === "metric" ? "metric" : "imperial";
+function convertText(text: string, overrideTarget?: "imperial" | "metric"): string[] {
+    const target = overrideTarget ?? (settings.store.myUnits === "metric" ? "metric" : "imperial");
     const results: string[] = [];
     for (const m of text.matchAll(UNIT_RE)) {
         const val = Number(m[1]);
@@ -66,6 +66,35 @@ definePlugin({
         removePopover = ui.messagePopover.add("unit-converter", {
             label: "Convert Units",
             myUnits: settings.store.myUnits,
+            onClick(event) {
+                const msg = event.channelId && event.messageId
+                    ? stores.message(event.channelId, event.messageId)
+                    : undefined;
+                const text = String(msg?.content || "").trim() || (native.readClipboard?.() || "").trim();
+                if (!text) {
+                    native.showToast?.("UnitConverter: no message text to convert.", "warning");
+                    return;
+                }
+                const preferred = settings.store.myUnits === "metric" ? "metric" : "imperial";
+                const fallback = preferred === "metric" ? "imperial" : "metric";
+                let conversions = convertText(text, preferred);
+                let targetUsed: "imperial" | "metric" = preferred;
+                if (conversions.length === 0) {
+                    conversions = convertText(text, fallback);
+                    targetUsed = fallback;
+                }
+                if (conversions.length === 0) {
+                    native.showToast?.("UnitConverter: no convertible units found in message.", "info");
+                    return;
+                }
+                const inline = conversions.join(" | ");
+                native.copyToClipboard?.(inline);
+                ui.modals.alert(
+                    `Unit Conversions (→ ${targetUsed})`,
+                    `${conversions.map(c => `• ${c}`).join("\n")}\n\nCopied to clipboard.`,
+                );
+                native.showToast?.(inline, "success");
+            },
         });
     },
 

@@ -1,7 +1,17 @@
-const { OptionType, definePlugin, definePluginSettings, storage, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, ui, native } = equicord;
 
 const FMT_KEY = "format";
 const DEFAULT_FMT = "{equicordIcon} Equicord {equicordVersion} ({equicordHash})";
+
+function formatBanner(template: string): string {
+    const info = native.getDebugInfo?.();
+    return template
+        .replace(/\{equicordIcon\}/g, "◆")
+        .replace(/\{equicordVersion\}/g, info?.equicordVersion || "dev")
+        .replace(/\{equicordHash\}/g, info?.gitHash || "unknown")
+        .replace(/\{os\}/g, info?.os || "unknown")
+        .replace(/\{arch\}/g, info?.arch || "unknown");
+}
 
 const settings = definePluginSettings({
     format: {
@@ -38,8 +48,26 @@ definePlugin({
     settings,
 
     start() {
+        const template = storage.get<string>(FMT_KEY, DEFAULT_FMT);
         removeSlot = ui.headerBar.add("discord-dev-banner", {
-            label: storage.get<string>(FMT_KEY, DEFAULT_FMT),
+            label: formatBanner(template),
+            onClick() {
+                const info = native.getDebugInfo?.();
+                const rendered = formatBanner(storage.get<string>(FMT_KEY, DEFAULT_FMT));
+                const details = info
+                    ? [
+                        rendered,
+                        `Version: ${info.equicordVersion} (${info.gitHash})`,
+                        `Platform: ${info.os}/${info.arch}`,
+                        `Plugins: ${info.enabledCount}/${info.totalPlugins} enabled (${info.userplugins.length} userplugins)`,
+                        `Commands: ${info.commandCount} | Styles: ${info.styleCount} | Badges: ${info.badgeCount}`,
+                    ].join("\n")
+                    : rendered;
+                const copyText = info?.summary || details;
+                native.copyToClipboard?.(copyText);
+                native.showToast?.("Copied build & debug info to clipboard.", "success");
+                ui.modals.alert("Discord Dev Banner — Build Info", details);
+            },
         });
     },
 

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
 const settings = definePluginSettings({
     hidePopoverButton: {
@@ -20,12 +20,29 @@ definePlugin({
     settings,
 
     start() {
+        const hideMsg = (event: { channelId?: string; messageId?: string }) => {
+            if (!event.messageId || !event.channelId) {
+                native.showToast?.("HideMessages: hover a message first or use /hidemsg <id>", "info");
+                return;
+            }
+            hiddenMessages.add(event.messageId);
+            messages.updateMessage(event.channelId, event.messageId, { content: "[Hidden Message]", attachments: [], embeds: [] });
+            native.showToast?.("Hid message until restart", "success");
+        };
         cleanups.push(
-            ui.contextMenus.add("message", { id: "vc-hide-message", label: "Hide Message" }),
-            ui.contextMenus.add("user-context", { id: "vc-hide-dm", label: "Hide DM" }),
+            ui.contextMenus.add("message", { id: "vc-hide-message", label: "Hide Message", onClick: hideMsg }),
+            ui.contextMenus.add("user-context", {
+                id: "vc-hide-dm",
+                label: "Hide DM",
+                onClick(event) {
+                    if (!event.channelId) { native.showToast?.("HideMessages: no DM channel in context", "warning"); return; }
+                    hiddenChannels.add(event.channelId);
+                    native.showToast?.("Hid DM messages until restart", "success");
+                },
+            }),
         );
         if (!settings.store.hidePopoverButton) {
-            cleanups.push(ui.messagePopover.add("hide-message", { label: "Hide Message" }));
+            cleanups.push(ui.messagePopover.add("hide-message", { label: "Hide", onClick: hideMsg }));
         }
     },
 

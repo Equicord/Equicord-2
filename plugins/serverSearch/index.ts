@@ -9,7 +9,41 @@ definePlugin({
     authors: [{ name: "camila314", id: "738592270617542716" }],
 
     start() {
-        removeSlot = ui.serverList.add("server-search", { label: "Search Servers" });
+        removeSlot = ui.serverList.add("server-search", {
+            label: "Search Servers",
+            onClick(event) {
+                const guilds = stores.guilds()
+                    .slice()
+                    .sort((a, b) => String(a?.name ?? "").localeCompare(String(b?.name ?? "")));
+                if (!guilds.length) {
+                    native.showToast?.("ServerSearch: no cached servers yet.", "warning");
+                    return;
+                }
+                const current = event.guildId ? stores.guild(event.guildId) : undefined;
+                const lines = guilds.slice(0, 25).map(g => {
+                    const marker = g.id === event.guildId ? "★ " : "• ";
+                    return `${marker}${g.name || g.id} (${g.id})`;
+                });
+                if (guilds.length > 25) {
+                    lines.push(`… and ${guilds.length - 25} more. Use /findserver <query> to filter.`);
+                }
+                ui.modals.confirm({
+                    title: `Joined Servers (${guilds.length})`,
+                    body: lines.join("\n"),
+                    confirmText: current ? "Copy Current Server URL" : "Copy Server Links",
+                    onConfirm() {
+                        const text = current
+                            ? `https://discord.com/channels/${current.id}`
+                            : guilds.map(g => `${g.name || g.id} — https://discord.com/channels/${g.id}`).join("\n");
+                        native.copyToClipboard?.(text);
+                        native.showToast?.(
+                            current ? `Copied URL for ${current.name || current.id}` : `Copied ${guilds.length} server links`,
+                            "success",
+                        );
+                    },
+                });
+            },
+        });
     },
 
     stop() {

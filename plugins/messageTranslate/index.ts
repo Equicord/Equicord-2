@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
     targetLanguage: {
@@ -83,7 +83,29 @@ definePlugin({
                     native.showToast?.(`Auto Translate: ${next ? "ON" : "OFF"}`, next ? 1 : 0);
                 },
             }),
-            ui.messagePopover.add("message-translate", { label: "Translate Message" }),
+            ui.messagePopover.add("message-translate", {
+                label: "Translate",
+                onClick(event) {
+                    const msg = (event.channelId && event.messageId && stores.message(event.channelId, event.messageId))
+                        || (event.channelId && stores.messages(event.channelId, 1)[0])
+                        || undefined;
+                    const text = typeof msg?.content === "string" ? msg.content.trim() : "";
+                    if (!text) {
+                        native.showToast?.("MessageTranslate: no text in hovered message", "warning");
+                        return;
+                    }
+                    const tl = encodeURIComponent(settings.store.targetLanguage || "en");
+                    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${encodeURIComponent(text)}`;
+                    void fetch(url)
+                        .then(r => r.json<any>())
+                        .then(data => {
+                            const out = Array.isArray(data?.[0]) ? data[0].map((s: any) => s?.[0] ?? "").join("") : "";
+                            if (!out) { native.showToast?.("MessageTranslate: empty response", "warning"); return; }
+                            ui.modals.alert(`Translation (${settings.store.targetLanguage || "en"})`, `${out}\n\nOriginal:\n${text}`);
+                        })
+                        .catch(() => native.showToast?.("MessageTranslate: request failed", "danger"));
+                },
+            }),
         );
     },
 

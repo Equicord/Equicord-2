@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const STORE_KEY = "Ghosted_unansweredDms";
 let ghostedDms: Record<string, { lastMessageAt: number; authorId: string; }> = {};
@@ -53,6 +53,24 @@ function isExempt(channelId: string): boolean {
     return raw.split(",").map(s => s.trim()).includes(channelId);
 }
 
+function getActiveGhostedEntries(): [string, { lastMessageAt: number; authorId: string; }][] {
+    const maxMs = Number(settings.store.maxInactiveTimeMs ?? 0);
+    const now = Date.now();
+    return Object.entries(ghostedDms).filter(([cid, info]) => {
+        if (isExempt(cid)) return false;
+        if (maxMs > 0 && now - info.lastMessageAt > maxMs) return false;
+        return true;
+    });
+}
+
+function formatGhostedLines(entries: [string, { lastMessageAt: number; authorId: string; }][]): string[] {
+    return entries.map(([cid, info]) => {
+        const u = stores.user(info.authorId);
+        const name = u?.global_name || u?.username || info.authorId;
+        return `👻 ${name} — https://discord.com/channels/@me/${cid}`;
+    });
+}
+
 const cleanups: (() => void)[] = [];
 
 definePlugin({
@@ -71,7 +89,30 @@ definePlugin({
         const saved = await dataStore.get<Record<string, { lastMessageAt: number; authorId: string; }>>(STORE_KEY);
         if (saved && typeof saved === "object") ghostedDms = { ...saved };
         if (settings.store.showIndicator) {
-            cleanups.push(ui.serverList.add("ghosted-counter", { label: "Ghosted DMs" }));
+            cleanups.push(
+                ui.serverList.add("ghosted-counter", {
+                    label: "Ghosted DMs",
+                    onClick() {
+                        const entries = getActiveGhostedEntries();
+                        if (!entries.length) {
+                            native.showToast?.("Ghosted: no unanswered DMs — you're all caught up!", "success");
+                            return;
+                        }
+                        const lines = formatGhostedLines(entries);
+                        native.copyToClipboard?.(`https://discord.com/channels/@me/${entries[0][0]}`);
+                        ui.modals.confirm({
+                            title: `Ghosted DMs (${entries.length})`,
+                            body: `${lines.join("\n")}\n\nCopied link to first unanswered DM.`,
+                            confirmText: "Mark All Replied",
+                            onConfirm() {
+                                ghostedDms = {};
+                                void dataStore.set(STORE_KEY, {});
+                                native.showToast?.("Ghosted: cleared all ghosted DMs", "success");
+                            },
+                        });
+                    },
+                }),
+            );
         }
     },
 
@@ -117,21 +158,12 @@ definePlugin({
             name: "ghosted",
             description: "List unanswered DMs waiting on a reply from you",
             execute(ctx) {
-                const maxMs = Number(settings.store.maxInactiveTimeMs ?? 0);
-                const now = Date.now();
-                const entries = Object.entries(ghostedDms).filter(([, info]) => {
-                    if (maxMs > 0 && now - info.lastMessageAt > maxMs) return false;
-                    return true;
-                });
+                const entries = getActiveGhostedEntries();
                 if (!entries.length) {
                     messages.sendBotMessage(ctx.channelId, "No ghosted DMs! You're all caught up.");
                     return { cancel: true };
                 }
-                const lines = entries.map(([cid, info]) => {
-                    const u = stores.user(info.authorId);
-                    const name = u?.global_name || u?.username || info.authorId;
-                    return `👻 ${name} — https://discord.com/channels/@me/${cid}`;
-                });
+                const lines = formatGhostedLines(entries);
                 messages.sendBotMessage(ctx.channelId, `Ghosted DMs (${entries.length}):\n${lines.join("\n")}`);
                 return { cancel: true };
             },

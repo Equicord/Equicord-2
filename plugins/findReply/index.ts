@@ -56,8 +56,26 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("find-reply", {
-            label: "Jump to Reply",
+            label: "Find Reply",
             hideButtonIfNoReply: settings.store.hideButtonIfNoReply,
+            onClick(event) {
+                if (!event.channelId || !event.messageId) {
+                    native.showToast?.("FindReply: hover a message first or use /findreply <id>", "info");
+                    return;
+                }
+                const reply = findEarliestReply(event.channelId, event.messageId);
+                if (!reply?.id) {
+                    native.showToast?.("FindReply: no cached reply found", "info");
+                    return;
+                }
+                const guildId = event.guildId || stores.channel(event.channelId)?.guild_id || "@me";
+                const url = `https://discord.com/channels/${guildId}/${event.channelId}/${reply.id}`;
+                native.copyToClipboard?.(url);
+                ui.modals.alert(
+                    "Earliest Reply (Link Copied)",
+                    `${reply.author?.username || "User"}: ${reply.content || "(attachment)"}\n\n${url}`,
+                );
+            },
         });
     },
 

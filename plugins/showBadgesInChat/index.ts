@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, badges, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, badges, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
     showEquicordDonor: {
@@ -97,6 +97,41 @@ const settings = definePluginSettings({
     },
 });
 
+const PUBLIC_FLAG_LABELS: ReadonlyArray<readonly [number, string]> = [
+    [1 << 0, "Discord Staff"],
+    [1 << 1, "Partnered Server Owner"],
+    [1 << 2, "HypeSquad Events"],
+    [1 << 3, "Bug Hunter Level 1"],
+    [1 << 6, "HypeSquad Bravery"],
+    [1 << 7, "HypeSquad Brilliance"],
+    [1 << 8, "HypeSquad Balance"],
+    [1 << 9, "Early Supporter"],
+    [1 << 14, "Bug Hunter Level 2"],
+    [1 << 17, "Early Verified Bot Developer"],
+    [1 << 18, "Moderator Programs Alumni"],
+    [1 << 22, "Active Developer"],
+];
+
+function collectUserBadges(userId: string): string[] {
+    const out: string[] = [];
+    for (const b of badges.get(userId)) {
+        out.push(b.description || b.id);
+    }
+    const user = stores.user(userId);
+    if (user) {
+        if (settings.store.showDiscordProfile) {
+            const flags = Number(user.public_flags ?? user.flags ?? 0);
+            for (const [bit, label] of PUBLIC_FLAG_LABELS) {
+                if ((flags & bit) !== 0) out.push(label);
+            }
+        }
+        if (settings.store.showDiscordNitro && Number(user.premium_type ?? 0) > 0) {
+            out.push("Discord Nitro");
+        }
+    }
+    return out;
+}
+
 let removeDeco: (() => void) | null = null;
 
 definePlugin({
@@ -112,6 +147,27 @@ definePlugin({
     start() {
         removeDeco = ui.messageDecorations.add("show-badges-in-chat", {
             label: "Chat Badges",
+            onClick(event) {
+                const msg = event.channelId && event.messageId
+                    ? stores.message(event.channelId, event.messageId)
+                    : undefined;
+                const userId = event.userId || msg?.author?.id || stores.me()?.id || "";
+                if (!userId) {
+                    native.showToast?.("ShowBadgesInChat: no user found for this message.", "warning");
+                    return;
+                }
+                const user = stores.user(userId);
+                const displayName = user?.global_name || user?.username || msg?.author?.username || userId;
+                const list = collectUserBadges(userId);
+                if (!list.length) {
+                    native.showToast?.(`No badges found for ${displayName}.`, "info");
+                    return;
+                }
+                ui.modals.alert(
+                    `Badges — ${displayName}`,
+                    list.map(b => `• ${b}`).join("\n"),
+                );
+            },
         });
     },
 

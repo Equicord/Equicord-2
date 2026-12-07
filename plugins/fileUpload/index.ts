@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
 const settings = definePluginSettings({
     serviceType: {
@@ -164,6 +164,62 @@ definePlugin({
         removeBtn = ui.chatButtons.add("file-upload", {
             label: "FileUpload",
             service: settings.store.serviceType,
+            onClick() {
+                const clip = (native.readClipboard?.() || "").trim();
+                const isUrl = /^https:\/\/\S+$/i.test(clip);
+                if (isUrl) {
+                    ui.modals.confirm({
+                        title: "FileUpload — Re-host Clipboard URL",
+                        body: `Upload this URL via Catbox?\n\n${clip}\n\nActive host setting: ${settings.store.serviceType}${settings.store.serviceUrl ? ` (${settings.store.serviceUrl})` : ""}`,
+                        confirmText: "Upload URL",
+                        onConfirm() {
+                            const params = new URLSearchParams({ reqtype: "urlupload", url: clip });
+                            if (settings.store.catboxUserhash) params.set("userhash", settings.store.catboxUserhash);
+                            void fetch("https://catbox.moe/user/api.php", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                                body: params.toString(),
+                            })
+                                .then(r => r.text())
+                                .then(resUrl => {
+                                    const cleaned = resUrl.trim();
+                                    if (!cleaned.startsWith("https://")) {
+                                        native.showToast?.(`FileUpload: upload failed (${cleaned.slice(0, 80)})`, "danger");
+                                        return;
+                                    }
+                                    const out = settings.store.autoFormat ? `<${cleaned}>` : cleaned;
+                                    if (settings.store.autoCopy) native.copyToClipboard?.(out);
+                                    native.showToast?.(`FileUpload: uploaded ${out}`, "success");
+                                })
+                                .catch(() => {
+                                    native.showToast?.("FileUpload: network error while uploading URL", "danger");
+                                });
+                        },
+                    });
+                    return;
+                }
+                const summary = [
+                    `Service: ${settings.store.serviceType}`,
+                    `Endpoint: ${settings.store.serviceUrl || "(default)"}`,
+                    `Bypass Discord Upload: ${settings.store.bypassDiscordUpload ? "ON" : "OFF"}`,
+                    `Auto-Copy URL: ${settings.store.autoCopy ? "ON" : "OFF"}`,
+                    `Fallbacks: ${settings.store.disableFallbacks ? "disabled" : settings.store.fallbackOrder}`,
+                    "",
+                    "Tip: copy an https:// file URL to your clipboard and click FileUpload again to re-host it.",
+                ].join("\n");
+                ui.modals.confirm({
+                    title: "FileUpload Configuration",
+                    body: summary,
+                    confirmText: settings.store.bypassDiscordUpload ? "Disable Bypass" : "Enable Bypass",
+                    onConfirm() {
+                        settings.store.bypassDiscordUpload = !settings.store.bypassDiscordUpload;
+                        native.showToast?.(
+                            `FileUpload: Discord upload bypass ${settings.store.bypassDiscordUpload ? "enabled" : "disabled"}`,
+                            "info",
+                        );
+                    },
+                });
+            },
         });
     },
 

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
 
 const settings = definePluginSettings({
     saveZoomValues: { type: OptionType.BOOLEAN, description: "Whether to save zoom and lens size values", default: true },
@@ -23,6 +23,27 @@ definePlugin({
         removeMenu = ui.contextMenus.add("image-context", {
             id: "vc-image-zoom-settings",
             label: "ImageZoom Settings",
+            onClick() {
+                const body = [
+                    `Zoom: ${settings.store.zoom}x (speed: ${settings.store.zoomSpeed})`,
+                    `Lens Size: ${settings.store.size}px (${settings.store.square ? "square" : "circle"})`,
+                    `Interpolation: ${settings.store.nearestNeighbour ? "Nearest Neighbour" : "Smooth"}`,
+                    `Invert Scroll: ${settings.store.invertScroll ? "ON" : "OFF"} | Save Values: ${settings.store.saveZoomValues ? "ON" : "OFF"}`,
+                ].join("\n");
+                ui.modals.confirm({
+                    title: "ImageZoom Settings",
+                    body,
+                    confirmText: "Reset Zoom Defaults",
+                    onConfirm() {
+                        settings.store.zoom = 2;
+                        settings.store.size = 100;
+                        settings.store.zoomSpeed = 0.5;
+                        settings.store.square = false;
+                        settings.store.nearestNeighbour = false;
+                        native.showToast?.("ImageZoom: reset zoom and lens settings to defaults", "success");
+                    },
+                });
+            },
         });
     },
 

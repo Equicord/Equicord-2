@@ -1,6 +1,14 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, native, ui, stores } = equicord;
 
 const HISTORY_KEY = "savedPositions";
+
+const SCROLL_MODES = [
+    { label: "Saved Position > Latest Message", value: "savedLatest" },
+    { label: "Saved Position > Oldest Unread > Latest Message", value: "saved" },
+    { label: "Oldest Unread > Latest Message", value: "unread" },
+    { label: "Latest Message", value: "bottom" },
+    { label: "Discord Default", value: "default" },
+] as const;
 
 const settings = definePluginSettings({
     imageScrollMargin: {
@@ -84,7 +92,26 @@ definePlugin({
     settings,
 
     start() {
-        removeBtn = ui.chatButtons.add("better-backreading", { label: "Channel Opening Position" });
+        removeBtn = ui.chatButtons.add("better-backreading", {
+            label: "Channel Opening Position",
+            onClick(event) {
+                const current = settings.store.channelOpenScrollMode;
+                const idx = SCROLL_MODES.findIndex(m => m.value === current);
+                const next = SCROLL_MODES[(idx + 1) % SCROLL_MODES.length];
+                settings.store.channelOpenScrollMode = next.value;
+
+                if (event.channelId) {
+                    const recent = stores.messages(event.channelId, 1);
+                    const latestId = recent[0]?.id;
+                    if (latestId) {
+                        const saved = storage.get<Record<string, string>>(HISTORY_KEY, {});
+                        storage.set(HISTORY_KEY, { ...saved, [event.channelId]: String(latestId) });
+                    }
+                }
+
+                native.showToast?.(`Channel opening position: ${next.label}`, "info");
+            },
+        });
     },
 
     stop() {

@@ -41,8 +41,21 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("decode-base64", {
-            label: "Decode Base64",
+            label: "Decode B64",
             clickMethod: settings.store.clickMethod,
+            onClick(event) {
+                const msg = (event.channelId && event.messageId && stores.message(event.channelId, event.messageId))
+                    || (event.channelId && stores.messages(event.channelId, 1)[0])
+                    || undefined;
+                const decoded = typeof msg?.content === "string" ? decodeBase64Matches(msg.content) : [];
+                if (decoded.length === 0) {
+                    native.showToast?.("DecodeBase64: no base64 text found in message", "info");
+                    return;
+                }
+                const joined = decoded.join("\n");
+                native.copyToClipboard?.(joined);
+                ui.modals.alert("Decoded Base64 (Copied)", joined);
+            },
         });
     },
 

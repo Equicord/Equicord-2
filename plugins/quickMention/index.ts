@@ -11,6 +11,20 @@ definePlugin({
     start() {
         removePopover = ui.messagePopover.add("quick-mention", {
             label: "Mention",
+            onClick(event) {
+                const channelId = event.channelId || "";
+                const msg = (channelId && event.messageId && stores.message(channelId, event.messageId))
+                    || (channelId && stores.messages(channelId, 1)[0])
+                    || undefined;
+                const authorId = msg?.author?.id;
+                if (!authorId) {
+                    native.showToast?.("QuickMention: no message author cached", "warning");
+                    return;
+                }
+                const mention = `<@${authorId}>`;
+                native.copyToClipboard?.(mention);
+                native.showToast?.(`Copied mention ${mention}`, "success");
+            },
         });
     },
 

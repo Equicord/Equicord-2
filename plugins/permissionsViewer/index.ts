@@ -64,10 +64,32 @@ definePlugin({
     settings,
 
     start() {
+        const showPerms = (event: { guildId?: string; channelId?: string; userId?: string }) => {
+            const guildId = event.guildId
+                || (event.channelId && stores.channel(event.channelId)?.guild_id)
+                || stores.guilds()[0]?.id
+                || "";
+            const guild = guildId ? stores.guild(guildId) : undefined;
+            if (!guild) {
+                ui.modals.alert("Permissions Viewer", "No cached server found for this context.");
+                return;
+            }
+            const roles: any[] = Array.isArray(guild.roles) ? [...guild.roles] : [];
+            roles.sort((a, b) => {
+                const pa = Number(a?.position ?? 0);
+                const pb = Number(b?.position ?? 0);
+                return Number(settings.store.permissionsSortOrder) === PermissionsSortOrder.LowestRole ? pa - pb : pb - pa;
+            });
+            const lines = roles.slice(0, 12).map(r => {
+                const decoded = decodePermissions(BigInt(r?.permissions ?? "0"));
+                return `${r?.name || r?.id}: ${decoded.slice(0, 6).join(", ") || "none"}${decoded.length > 6 ? ` (+${decoded.length - 6})` : ""}`;
+            });
+            ui.modals.alert(`Permissions — ${guild.name || guildId}`, lines.join("\n") || "No roles cached.");
+        };
         cleanups.push(
-            ui.contextMenus.add("guild-context", { id: "vc-view-guild-perms", label: "View Permissions" }),
-            ui.contextMenus.add("channel-context", { id: "vc-view-channel-perms", label: "View Permissions" }),
-            ui.contextMenus.add("user-context", { id: "vc-view-user-perms", label: "View Permissions" }),
+            ui.contextMenus.add("guild-context", { id: "vc-view-guild-perms", label: "View Permissions", onClick: showPerms }),
+            ui.contextMenus.add("channel-context", { id: "vc-view-channel-perms", label: "View Permissions", onClick: showPerms }),
+            ui.contextMenus.add("user-context", { id: "vc-view-user-perms", label: "View Permissions", onClick: showPerms }),
         );
     },
 

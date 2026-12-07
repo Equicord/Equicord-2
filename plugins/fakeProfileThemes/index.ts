@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
     nitroFirst: {
@@ -52,6 +52,35 @@ definePlugin({
         removeSection = ui.profileSections.add("fake-profile-themes", {
             label: "Fake Profile Theme",
             nitroFirst: settings.store.nitroFirst,
+            onClick(event) {
+                const userId = event.userId || stores.me()?.id || "";
+                const user = userId ? stores.user(userId) : undefined;
+                const bio = typeof user?.bio === "string" ? user.bio : "";
+                const decoded = bio ? decode3y3(bio) : null;
+                if (decoded) {
+                    const tag = encode3y3(decoded[0], decoded[1]);
+                    native.copyToClipboard?.(tag);
+                    ui.modals.alert(
+                        "FakeProfileThemes",
+                        `Decoded 3y3 theme for ${user?.username || userId}:\nPrimary: ${decoded[0]}\nAccent: ${decoded[1]}\nPriority: ${settings.store.nitroFirst ? "Nitro colors" : "Fake colors"}\n\nCopied invisible 3y3 tag to clipboard.`,
+                    );
+                    return;
+                }
+                const themeColors: number[] | undefined = Array.isArray(user?.theme_colors) ? user.theme_colors : undefined;
+                if (themeColors && themeColors.length >= 2) {
+                    const c1 = (themeColors[0] & 0xffffff).toString(16).padStart(6, "0");
+                    const c2 = (themeColors[1] & 0xffffff).toString(16).padStart(6, "0");
+                    const tag = encode3y3(c1, c2);
+                    native.copyToClipboard?.(tag);
+                    native.showToast?.(`FakeProfileThemes: copied 3y3 tag for #${c1} / #${c2}`, "success");
+                    return;
+                }
+                settings.store.nitroFirst = !settings.store.nitroFirst;
+                native.showToast?.(
+                    `FakeProfileThemes: priority set to ${settings.store.nitroFirst ? "Nitro colors" : "Fake colors"} (use /faketheme <#primary> <#accent>)`,
+                    "info",
+                );
+            },
         });
     },
 

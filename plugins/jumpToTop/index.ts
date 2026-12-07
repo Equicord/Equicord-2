@@ -9,7 +9,20 @@ definePlugin({
     authors: [{ name: "Kaerion", id: "1409130527973441658" }],
 
     start() {
-        removeBtn = ui.headerBar.add("jump-to-top", { label: "Jump to Top" });
+        removeBtn = ui.headerBar.add("jump-to-top", {
+            label: "Jump to Top",
+            onClick(event) {
+                const channelId = event.channelId;
+                if (!channelId) {
+                    native.showToast?.("JumpToTop: open a channel first or use /top", "info");
+                    return;
+                }
+                const guildId = event.guildId || stores.channel(channelId)?.guild_id || "@me";
+                const url = `https://discord.com/channels/${guildId}/${channelId}/0`;
+                native.copyToClipboard?.(url);
+                native.showToast?.(`JumpToTop: copied first message link (${url})`, "success");
+            },
+        });
     },
 
     stop() {

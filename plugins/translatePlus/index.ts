@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, stores, native } = equicord;
 
 const settings = definePluginSettings({
     target: {
@@ -60,6 +60,50 @@ function translateTokiPona(text: string): string {
         .join(" ");
 }
 
+async function translateText(text: string): Promise<{ label: string; output: string; }> {
+    const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+    const tokiHits = words.filter(w => Boolean(TOKI_DICT[w.replace(/[^a-z]/g, "")])).length;
+    if (settings.store.toki && words.length > 0 && tokiHits / words.length >= 0.5) {
+        return { label: "Toki Pona gloss", output: translateTokiPona(text) };
+    }
+    const tl = encodeURIComponent(settings.store.target || "en");
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${encodeURIComponent(text)}`;
+    const res = await fetch(url);
+    const data = await res.json<any>();
+    const out = Array.isArray(data?.[0]) ? data[0].map((s: any) => s?.[0] ?? "").join("") : "";
+    return { label: `→ ${settings.store.target || "en"}`, output: out };
+}
+
+function handleTranslateClick(event: Equicord.UiClickEvent): void {
+    const msg = event.channelId && event.messageId
+        ? stores.message(event.channelId, event.messageId)
+        : undefined;
+    const text = String(msg?.content || "").trim() || (native.readClipboard?.() || "").trim();
+    if (!text) {
+        native.showToast?.("Translate+: no message text to translate.", "warning");
+        return;
+    }
+    void translateText(text)
+        .then(({ label, output }) => {
+            if (!output) {
+                native.showToast?.("Translate+: empty translation response.", "warning");
+                return;
+            }
+            ui.modals.confirm({
+                title: `Translate+ (${label})`,
+                body: output,
+                confirmText: "Copy Translation",
+                onConfirm() {
+                    native.copyToClipboard?.(output);
+                    native.showToast?.("Translate+: copied translation to clipboard.", "success");
+                },
+            });
+        })
+        .catch(() => {
+            native.showToast?.("Translate+: translation request failed.", "danger");
+        });
+}
+
 const cleanups: (() => void)[] = [];
 
 definePlugin({
@@ -74,8 +118,8 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.contextMenus.add("message", { id: "vc-translate-plus", label: "Translate+" }),
-            ui.messagePopover.add("translate-plus", { label: "Translate+" }),
+            ui.contextMenus.add("message", { id: "vc-translate-plus", label: "Translate+", onClick: handleTranslateClick }),
+            ui.messagePopover.add("translate-plus", { label: "Translate+", onClick: handleTranslateClick }),
         );
     },
 

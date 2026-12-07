@@ -1,4 +1,4 @@
-const { definePlugin, ui } = equicord;
+const { definePlugin, ui, RestAPI, native } = equicord;
 
 let removeMenu: (() => void) | null = null;
 
@@ -15,7 +15,42 @@ definePlugin({
     ],
 
     start() {
-        removeMenu = ui.contextMenus.add("channel-attach", { id: "clip-upload", label: "Upload Clip File" });
+        removeMenu = ui.contextMenus.add("channel-attach", {
+            id: "clip-upload",
+            label: "Upload Clip File",
+            onClick(event) {
+                const { channelId } = event;
+                if (!channelId) {
+                    native.showToast?.("Open a channel before uploading a clip.", "warning");
+                    return;
+                }
+                const clip = (native.readClipboard?.() ?? "").trim();
+                if (!/^https?:\/\/\S+$/i.test(clip)) {
+                    ui.modals.alert(
+                        "Upload Clip File",
+                        "Copy a direct video/clip URL (https://...mp4, .webm, or .mov) to your clipboard, then click \"Upload Clip File\" again to share it in this channel.",
+                    );
+                    return;
+                }
+                ui.modals.confirm({
+                    title: "Upload Clip",
+                    body: `Send this clip link to <#${channelId}>?\n\n${clip}`,
+                    confirmText: "Send Clip",
+                    onConfirm() {
+                        void RestAPI.post({
+                            url: `/channels/${channelId}/messages`,
+                            body: { content: clip },
+                        })
+                            .then(() => {
+                                native.showToast?.("Clip link posted to channel.", "success");
+                            })
+                            .catch(() => {
+                                native.showToast?.("Failed to send clip to channel.", "danger");
+                            });
+                    },
+                });
+            },
+        });
     },
 
     stop() {

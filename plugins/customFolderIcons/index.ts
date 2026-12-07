@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, userSettings, native } = equicord;
 
 const STORE_KEY = "CustomFolderIcons_icons";
 let folderIconMap: Record<string, string> = {};
@@ -25,6 +25,20 @@ const settings = definePluginSettings({
 
 let removeMenu: (() => void) | null = null;
 
+function resolveFolderKey(event: Equicord.UiClickEvent): string {
+    if (event.guildId) {
+        const folders = userSettings.get<any[]>("guild_folders", []);
+        if (Array.isArray(folders)) {
+            const match = folders.find(
+                f => f?.id != null && Array.isArray(f.guild_ids) && f.guild_ids.map(String).includes(String(event.guildId)),
+            );
+            if (match?.id != null) return String(match.id);
+        }
+        return String(event.guildId);
+    }
+    return event.target || "";
+}
+
 definePlugin({
     name: "CustomFolderIcons",
     description: "Customize folder icons with any png",
@@ -38,6 +52,50 @@ definePlugin({
         removeMenu = ui.contextMenus.add("guild-context", {
             id: "vc-custom-folder-icon",
             label: "Change Folder Icon",
+            onClick(event) {
+                const folderKey = resolveFolderKey(event);
+                const clip = (native.readClipboard?.() ?? "").trim();
+                const isUrl = /^https?:\/\/\S+$/i.test(clip);
+
+                if (folderKey && isUrl) {
+                    const existing = folderIconMap[folderKey];
+                    ui.modals.confirm({
+                        title: "Change Folder Icon",
+                        body: `Set custom icon for folder/server ${folderKey}?\n\nNew URL: ${clip}${existing ? `\nCurrent URL: ${existing}` : ""}`,
+                        confirmText: "Save Icon",
+                        onConfirm() {
+                            folderIconMap[folderKey] = clip;
+                            void dataStore.set(STORE_KEY, folderIconMap);
+                            native.showToast?.(`Saved custom folder icon for ${folderKey}.`, "success");
+                        },
+                    });
+                    return;
+                }
+
+                if (folderKey && folderIconMap[folderKey]) {
+                    const current = folderIconMap[folderKey];
+                    ui.modals.confirm({
+                        title: "Custom Folder Icon",
+                        body: `Current icon for ${folderKey}:\n${current}\n\nCopy a new https:// image URL to clipboard to replace it, or confirm to clear.`,
+                        confirmText: "Clear Icon",
+                        onConfirm() {
+                            delete folderIconMap[folderKey];
+                            void dataStore.set(STORE_KEY, folderIconMap);
+                            native.showToast?.(`Cleared custom folder icon for ${folderKey}.`, "info");
+                        },
+                    });
+                    return;
+                }
+
+                const savedEntries = Object.entries(folderIconMap);
+                const list = savedEntries.length
+                    ? `\n\nSaved icons (${savedEntries.length}):\n${savedEntries.slice(0, 10).map(([k, v]) => `• ${k}: ${v}`).join("\n")}`
+                    : "";
+                ui.modals.alert(
+                    "Custom Folder Icons",
+                    `Copy an https:// PNG/image URL to your clipboard and click "Change Folder Icon" again, or use /foldericon <folderId> <url|clear>.${list}`,
+                );
+            },
         });
     },
 

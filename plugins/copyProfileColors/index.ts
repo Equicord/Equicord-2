@@ -20,6 +20,23 @@ definePlugin({
         removeMenu = ui.contextMenus.add("user-context", {
             id: "vc-copy-profile-colors",
             label: "Copy Profile Colors",
+            onClick(event) {
+                const id = event.userId || stores.me()?.id || "";
+                const user = id ? stores.user(id) : undefined;
+                if (!user) { native.showToast?.("CopyProfileColors: user not cached", "warning"); return; }
+                const themeColors: number[] | undefined = Array.isArray(user.theme_colors) ? user.theme_colors : undefined;
+                if (themeColors && themeColors.length >= 2) {
+                    const hex = `${toHex(themeColors[0])}, ${toHex(themeColors[1])}`;
+                    native.copyToClipboard?.(hex);
+                    native.showToast?.(`Copied profile gradient: ${hex}`, "success");
+                } else if (typeof user.accent_color === "number") {
+                    const hex = toHex(user.accent_color);
+                    native.copyToClipboard?.(hex);
+                    native.showToast?.(`Copied accent color: ${hex}`, "success");
+                } else {
+                    native.showToast?.("CopyProfileColors: no profile colors cached for user", "info");
+                }
+            },
         });
     },
 

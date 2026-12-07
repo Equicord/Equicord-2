@@ -120,6 +120,43 @@ async function queryAi(channelId: string, prompt: string): Promise<void> {
     }
 }
 
+function handleTriviaClick(event: Equicord.UiClickEvent): void {
+    const channelId = event.channelId || "";
+    const msg = channelId && event.messageId
+        ? stores.message(channelId, event.messageId)
+        : undefined;
+    const rawContent = String(msg?.content || "").trim() || (native.readClipboard?.() || "").trim();
+    if (!channelId || !rawContent) {
+        native.showToast?.("TriviaAI: no message text found to answer.", "warning");
+        return;
+    }
+    if (!(settings.store.apiKey || "").trim()) {
+        native.showToast?.("TriviaAI: set an API key in plugin settings first.", "warning");
+        return;
+    }
+    const ctxCount = Math.max(0, Number(settings.store.context) || 0);
+    let prompt = rawContent;
+    if (ctxCount > 0) {
+        const recent = stores.messages(channelId, ctxCount + 1);
+        const lines = recent
+            .filter(m => String(m?.content || "").trim().length > 0)
+            .map(m => {
+                const name = m?.author?.global_name || m?.author?.username || "User";
+                return settings.store.passMessageAuthorName ? `${name}: ${m.content}` : String(m.content);
+            });
+        if (lines.length) {
+            prompt = `${lines.join("\n")}\n\nQuestion: ${rawContent}`;
+        }
+    } else if (settings.store.passMessageAuthorName && msg?.author) {
+        const name = msg.author.global_name || msg.author.username || "User";
+        prompt = `${name}: ${rawContent}`;
+    }
+    native.showToast?.("TriviaAI: querying AI model…", "info");
+    void queryAi(channelId, prompt).catch(() => {
+        native.showToast?.("TriviaAI: request failed.", "danger");
+    });
+}
+
 definePlugin({
     name: "TriviaAI",
     description: "A plugin that helps you answer trivia questions using AI.",
@@ -129,8 +166,8 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.contextMenus.add("message", { id: "vc-trivia-ai", label: "Answer with TriviaAI" }),
-            ui.messagePopover.add("trivia-ai", { label: "TriviaAI" }),
+            ui.contextMenus.add("message", { id: "vc-trivia-ai", label: "Answer with TriviaAI", onClick: handleTriviaClick }),
+            ui.messagePopover.add("trivia-ai", { label: "TriviaAI", onClick: handleTriviaClick }),
         );
     },
 

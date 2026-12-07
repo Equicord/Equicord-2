@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const PinOrder = {
     LastMessage: 0,
@@ -49,6 +49,26 @@ const settings = definePluginSettings({
     },
 });
 
+function togglePinChannel(channelId: string): boolean {
+    if (pinned.includes(channelId)) {
+        pinned = pinned.filter(id => id !== channelId);
+        void dataStore.set(STORE_KEY, pinned);
+        return false;
+    }
+    pinned.push(channelId);
+    void dataStore.set(STORE_KEY, pinned);
+    return true;
+}
+
+function findDmChannelForUser(userId: string): string | undefined {
+    const dm = stores.channels().find(ch => {
+        if (Number(ch?.type) !== 1) return false;
+        const ids: string[] = Array.isArray(ch.recipient_ids) ? ch.recipient_ids.map(String) : [];
+        return ids.includes(userId);
+    });
+    return dm?.id ? String(dm.id) : undefined;
+}
+
 definePlugin({
     name: "PinDMs",
     description: "Allows you to pin private channels to the top of your DM list. To pin/unpin or re-order pins, right click DMs",
@@ -63,8 +83,49 @@ definePlugin({
         const saved = await dataStore.get<string[]>(STORE_KEY);
         if (Array.isArray(saved)) pinned = saved.filter(x => typeof x === "string");
         cleanups.push(
-            ui.contextMenus.add("user-context", { id: "vc-pin-dm", label: "Pin DM" }),
-            ui.contextMenus.add("gdm-context", { id: "vc-pin-gdm", label: "Pin Group DM" }),
+            ui.contextMenus.add("user-context", {
+                id: "vc-pin-dm",
+                label: "Pin DM",
+                onClick(event) {
+                    const ch = event.channelId ? stores.channel(event.channelId) : undefined;
+                    const isPrivate = ch && (Number(ch.type) === 1 || Number(ch.type) === 3);
+                    const targetId = (isPrivate ? event.channelId : undefined)
+                        || (event.userId ? findDmChannelForUser(event.userId) : undefined)
+                        || event.channelId;
+                    if (!targetId) {
+                        native.showToast?.("PinDMs: no DM channel found for this user.", "warning");
+                        return;
+                    }
+                    const nowPinned = togglePinChannel(targetId);
+                    const user = event.userId ? stores.user(event.userId) : undefined;
+                    const name = user?.username || stores.channel(targetId)?.name || targetId;
+                    native.showToast?.(
+                        nowPinned
+                            ? `Pinned DM ${name} (${pinned.length} total).`
+                            : `Unpinned DM ${name} (${pinned.length} remaining).`,
+                        "success",
+                    );
+                },
+            }),
+            ui.contextMenus.add("gdm-context", {
+                id: "vc-pin-gdm",
+                label: "Pin Group DM",
+                onClick(event) {
+                    const targetId = event.channelId;
+                    if (!targetId) {
+                        native.showToast?.("PinDMs: no Group DM channel selected.", "warning");
+                        return;
+                    }
+                    const nowPinned = togglePinChannel(targetId);
+                    const name = stores.channel(targetId)?.name || targetId;
+                    native.showToast?.(
+                        nowPinned
+                            ? `Pinned Group DM ${name} (${pinned.length} total).`
+                            : `Unpinned Group DM ${name} (${pinned.length} remaining).`,
+                        "success",
+                    );
+                },
+            }),
         );
     },
 

@@ -46,7 +46,20 @@ definePlugin({
     start() {
         for (const nav of ["guild-context", "guild-header-popout"]) {
             cleanups.push(
-                ui.contextMenus.add(nav, { id: "vc-server-info", label: "Server Info" }),
+                ui.contextMenus.add(nav, {
+                    id: "vc-server-info",
+                    label: "Server Info",
+                    onClick(event) {
+                        const guildId = event.guildId
+                            || (event.channelId && stores.channel(event.channelId)?.guild_id)
+                            || stores.guilds()[0]?.id
+                            || "";
+                        ui.modals.alert(
+                            "Server Info",
+                            guildId ? summarizeGuild(guildId) : "No cached server found.",
+                        );
+                    },
+                }),
             );
         }
     },

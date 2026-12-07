@@ -63,6 +63,16 @@ definePlugin({
             label: "IRC Username Colors",
             lightness: settings.store.lightness,
             saturation: settings.store.saturation,
+            onClick(event) {
+                const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+                const userId = event.userId || (msg?.author?.id ? String(msg.author.id) : "") || stores.me()?.id || "0";
+                const hue = hashHue(userId);
+                const css = `hsl(${hue}, ${settings.store.saturation}%, ${settings.store.lightness}%)`;
+                const user = stores.user(userId);
+                const name = user?.global_name || user?.username || userId;
+                native.copyToClipboard?.(css);
+                native.showToast?.(`IrcColors: copied ${name}'s color (${css})`, "success");
+            },
         });
     },
 

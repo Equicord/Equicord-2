@@ -27,6 +27,16 @@ definePlugin({
         removeMenu = ui.contextMenus.add("user-context", {
             id: "vc-copy-status-url",
             label: "Copy Status URL",
+            onClick(event) {
+                const userId = event.userId || stores.me()?.id || "";
+                const urls = userId ? extractStatusUrls(userId) : [];
+                if (!urls.length) {
+                    native.showToast?.("CopyStatusUrls: no URLs in user status", "info");
+                    return;
+                }
+                native.copyToClipboard?.(urls.join("\n"));
+                native.showToast?.(`Copied ${urls.length} status URL(s)`, "success");
+            },
         });
     },
 

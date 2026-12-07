@@ -1,8 +1,17 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const STORE_KEY = "CustomUserColors_colors";
+const PRESET_COLORS = ["#5865f2", "#57f287", "#fee75c", "#eb459e", "#ed4245", "#1abc9c", "#e67e22", "#9b59b6"] as const;
 let colors: Record<string, string> = {};
 let removeMenu: (() => void) | null = null;
+
+function defaultColorForUser(userId: string): string {
+    let hash = 0;
+    for (let i = 0; i < userId.length; i++) {
+        hash = (hash * 31 + userId.charCodeAt(i)) >>> 0;
+    }
+    return PRESET_COLORS[hash % PRESET_COLORS.length];
+}
 
 const settings = definePluginSettings({
     dmList: {
@@ -30,6 +39,67 @@ definePlugin({
         removeMenu = ui.contextMenus.add("user-context", {
             id: "vc-custom-user-color",
             label: "Change User Color",
+            onClick(event) {
+                const userId = event.userId || "";
+                if (!userId) {
+                    const entries = Object.entries(colors);
+                    ui.modals.alert(
+                        "Custom User Colors",
+                        entries.length
+                            ? entries.slice(0, 15).map(([id, hex]) => `• ${stores.user(id)?.username || id}: ${hex}`).join("\n")
+                            : "No custom user colors saved yet. Use /usercolor <userId> <#rrggbb|clear>.",
+                    );
+                    return;
+                }
+
+                const user = stores.user(userId);
+                const displayName = user?.global_name || user?.username || userId;
+                const current = colors[userId];
+                const clip = (native.readClipboard?.() ?? "").trim();
+                const clipHex = /^#?[0-9a-fA-F]{6}$/.test(clip)
+                    ? (clip.startsWith("#") ? clip : `#${clip}`).toLowerCase()
+                    : "";
+
+                if (clipHex) {
+                    ui.modals.confirm({
+                        title: `Change User Color — ${displayName}`,
+                        body: `Set custom color for ${displayName} to ${clipHex}?\nCurrent color: ${current || "none"}`,
+                        confirmText: `Apply ${clipHex}`,
+                        onConfirm() {
+                            colors[userId] = clipHex;
+                            void dataStore.set(STORE_KEY, colors);
+                            native.showToast?.(`Set custom color for ${displayName} to ${clipHex}.`, "success");
+                        },
+                    });
+                    return;
+                }
+
+                if (current) {
+                    ui.modals.confirm({
+                        title: `Change User Color — ${displayName}`,
+                        body: `Current custom color: ${current}\nCopy a #RRGGBB hex code to your clipboard to change it, or confirm to clear.`,
+                        confirmText: "Clear Custom Color",
+                        onConfirm() {
+                            delete colors[userId];
+                            void dataStore.set(STORE_KEY, colors);
+                            native.showToast?.(`Cleared custom color for ${displayName}.`, "info");
+                        },
+                    });
+                    return;
+                }
+
+                const suggested = defaultColorForUser(userId);
+                ui.modals.confirm({
+                    title: `Change User Color — ${displayName}`,
+                    body: `No custom color is set for ${displayName}.\nCopy any #RRGGBB hex code to your clipboard to pick a specific color, or confirm to apply ${suggested}.`,
+                    confirmText: `Apply ${suggested}`,
+                    onConfirm() {
+                        colors[userId] = suggested;
+                        void dataStore.set(STORE_KEY, colors);
+                        native.showToast?.(`Set custom color for ${displayName} to ${suggested}.`, "success");
+                    },
+                });
+            },
         });
     },
 

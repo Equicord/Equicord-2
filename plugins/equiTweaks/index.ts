@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, commands, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, commands, messages, stores, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     noMirroredCamera: { type: OptionType.BOOLEAN, description: "Prevents the camera from being mirrored on your screen", restartNeeded: true, default: false },
@@ -23,6 +23,54 @@ const settings = definePluginSettings({
 });
 
 let removeHeader: (() => void) | null = null;
+
+const STANDING_LABELS: Record<number, string> = {
+    100: "All Good",
+    200: "Limited",
+    300: "Very Limited",
+    400: "At Risk",
+    500: "Suspended",
+};
+
+async function openAccountStanding(): Promise<void> {
+    const me = stores.me();
+    const displayName = me?.global_name || me?.username || me?.id || "Current Account";
+
+    try {
+        const res = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
+        const stateCode = Number(res.body?.account_standing?.state ?? 100);
+        const standing = STANDING_LABELS[stateCode] ?? `State ${stateCode}`;
+        const violations: any[] = Array.isArray(res.body?.classifications) ? res.body.classifications : [];
+        const activeViolations = violations.filter(v => !v?.is_expired).length;
+
+        ui.modals.alert(
+            "Account Standing",
+            [
+                `Account: ${displayName}`,
+                `Standing: ${standing}`,
+                `Active violations: ${activeViolations} (${violations.length} total recorded)`,
+            ].join("\n"),
+        );
+        return;
+    } catch {
+        // Fallback to basic account info if Safety Hub endpoint is unavailable
+    }
+
+    try {
+        const res = await RestAPI.get<Record<string, any>>({ url: "/users/@me" });
+        const user = res.body || me || {};
+        ui.modals.alert(
+            "Account Standing",
+            [
+                `Account: ${user.global_name || user.username || displayName} (${user.id || "?"})`,
+                `Verified: ${user.verified ? "Yes" : "No"} | 2FA Enabled: ${user.mfa_enabled ? "Yes" : "No"}`,
+                "Safety Hub details were unavailable; check User Settings → Privacy & Safety for full standing.",
+            ].join("\n"),
+        );
+    } catch {
+        native.showToast?.("Unable to fetch account standing right now.", "warning");
+    }
+}
 
 definePlugin({
     name: "EquiTweaks",
@@ -49,7 +97,12 @@ definePlugin({
 
     start() {
         if (settings.store.accountStandingButton) {
-            removeHeader = ui.headerBar.add("equitweaks-standing", { label: "Account Standing" });
+            removeHeader = ui.headerBar.add("equitweaks-standing", {
+                label: "Account Standing",
+                onClick() {
+                    void openAccountStanding();
+                },
+            });
         }
     },
 

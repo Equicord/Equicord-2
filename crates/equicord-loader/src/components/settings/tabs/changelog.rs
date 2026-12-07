@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -79,6 +79,7 @@ static CHANGES: Mutex<Changes> = Mutex::new(Changes {
     expanded: BTreeSet::new(),
 });
 static ARMED: AtomicBool = AtomicBool::new(false);
+static NEW_PLUGINS_SCROLL: AtomicUsize = AtomicUsize::new(0);
 static ARMED_LOG: Mutex<Option<&'static str>> = Mutex::new(None);
 
 fn lock() -> MutexGuard<'static, Changes> {
@@ -537,15 +538,10 @@ pub fn render(g: &Gpui) -> Div {
                     MUTED,
                 ),
             );
-            for pair in found.chunks(2) {
-                let right = pair
-                    .get(1)
-                    .map_or_else(|| g.div(), |plugin| super::plugins::card(g, plugin));
-                section = g.child(
-                    section,
-                    super::plugins::halves(g, super::plugins::card(g, pair[0]), right),
-                );
-            }
+            section = g.child(
+                section,
+                super::plugins::virtualized_cards(g, &found, &NEW_PLUGINS_SCROLL, 440.0),
+            );
             page = g.child(page, section);
         }
         if !changes.commits.is_empty() {

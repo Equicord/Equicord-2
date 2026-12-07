@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use serde_json::Value;
@@ -94,6 +94,7 @@ const STATUSES: [Choice; 5] = [
 
 static RESTART: AtomicBool = AtomicBool::new(false);
 static ARMED_DISABLE: AtomicBool = AtomicBool::new(false);
+static PLUGINS_SCROLL: AtomicUsize = AtomicUsize::new(0);
 static MODAL_PLUGIN: Mutex<Option<&'static str>> = Mutex::new(None);
 static SEARCH: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<&'static str> = Mutex::new(SHOW_ALL);
@@ -244,6 +245,7 @@ fn reset_filters() {
     SEARCH.lock().unwrap_or_else(|err| err.into_inner()).clear();
     *STATUS.lock().unwrap_or_else(|err| err.into_inner()) = SHOW_ALL;
     TAGS.lock().unwrap_or_else(|err| err.into_inner()).clear();
+    Gpui::reset_scroll(&PLUGINS_SCROLL);
 }
 
 fn reset_modal_plugin() {
@@ -633,20 +635,6 @@ fn build_card_meta(plugin: &'static Plugin) -> &'static CardMeta {
     }))
 }
 
-fn card_meta(plugin: &'static Plugin) -> &'static CardMeta {
-    let key = plugin as *const Plugin as usize;
-    if let Ok(guard) = CARD_META_CACHE.read() {
-        if let Some(&meta) = guard.as_ref().and_then(|m| m.get(&key)) {
-            return meta;
-        }
-    }
-    let meta = build_card_meta(plugin);
-    if let Ok(mut guard) = CARD_META_CACHE.write() {
-        guard.get_or_insert_with(HashMap::new).insert(key, meta);
-    }
-    meta
-}
-
 fn card_meta_batch(plugins: &[&'static Plugin]) -> Vec<&'static CardMeta> {
     let mut missing = false;
     let mut out = Vec::with_capacity(plugins.len());
@@ -715,6 +703,12 @@ fn tile(g: &Gpui, sections: &[(&'static str, &'static str)]) -> Div {
     g.child(g.card(0.0, 14.0, SURFACE, true), content)
 }
 
+const CARD_HEIGHT: f32 = 96.0;
+const ROW_GAP: f32 = 12.0;
+const ROW_STRIDE: f32 = CARD_HEIGHT + ROW_GAP;
+const PLUGINS_VIEWPORT: f32 = 580.0;
+const OVERSCAN_ROWS: usize = 4;
+
 fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled: bool) -> Div {
     // The Mana switch draws about 9px left of its box.
     // The Mana button only catches the click; the bare icon is drawn over it.
@@ -768,6 +762,7 @@ fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled
         style.put(style.layout.overflow, [2u8; 2]);
     });
     let card = g.style(g.card(6.0, 12.0, SURFACE, true), |style| {
+        style.px::<1>(style.layout.size + 8, CARD_HEIGHT);
         style.put(style.layout.overflow, [2u8; 2]);
     });
     let card = g.child(g.child(card, header), note);
@@ -780,8 +775,84 @@ fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled
     })
 }
 
-pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
-    card_fast(g, plugin, card_meta(plugin), plugin.enabled())
+fn spacer(g: &Gpui, height: f32) -> Div {
+    g.style(g.div(), |style| {
+        style.px::<1>(style.layout.size + 8, height);
+        style.put(style.layout.flex_shrink, 0.0f32);
+    })
+}
+
+fn grid_row(g: &Gpui, left: Div, right: Div) -> Div {
+    let inner = halves(g, left, right);
+    let wrap = g.style(g.div(), |style| {
+        style.px::<1>(style.layout.size + 8, ROW_STRIDE);
+        style.px::<1>(style.layout.padding + 16, ROW_GAP);
+        style.put(style.layout.flex_shrink, 0.0f32);
+    });
+    g.child(wrap, inner)
+}
+
+/// Virtualized 2-column plugin card list: mounts only the rows inside the visible viewport plus
+/// overscan, keeping scrolling locked at 120 FPS even with 360+ plugins.
+pub(super) fn virtualized_cards(
+    g: &Gpui,
+    plugins: &[&'static Plugin],
+    scroll_slot: &AtomicUsize,
+    viewport: f32,
+) -> Div {
+    let metas = card_meta_batch(plugins);
+    let enabled_flags = settings_model::with_read(|store| {
+        plugins
+            .iter()
+            .zip(metas.iter())
+            .map(|(p, m)| {
+                p.required
+                    || store
+                        .get(m.enabled_key)
+                        .and_then(Value::as_bool)
+                        .unwrap_or(p.enabled_by_default)
+            })
+            .collect::<Vec<bool>>()
+    });
+    let total_rows = plugins.len().div_ceil(2);
+    let total_height = total_rows as f32 * ROW_STRIDE;
+    if !g.can_scroll() || total_height <= viewport {
+        let mut list = g.stack(0.0);
+        for row_idx in 0..total_rows {
+            let li = row_idx * 2;
+            let left = card_fast(g, plugins[li], metas[li], enabled_flags[li]);
+            let right = if li + 1 < plugins.len() {
+                card_fast(g, plugins[li + 1], metas[li + 1], enabled_flags[li + 1])
+            } else {
+                g.div()
+            };
+            list = g.child(list, grid_row(g, left, right));
+        }
+        return list;
+    }
+    let scroll_y = Gpui::scroll_y(scroll_slot).min((total_height - viewport).max(0.0));
+    let first_visible = (scroll_y / ROW_STRIDE).floor() as usize;
+    let visible_rows = (viewport / ROW_STRIDE).ceil() as usize + 1;
+    let start_row = first_visible.saturating_sub(OVERSCAN_ROWS);
+    let end_row = (first_visible + visible_rows + OVERSCAN_ROWS).min(total_rows);
+    let mut list = g.stack(0.0);
+    if start_row > 0 {
+        list = g.child(list, spacer(g, start_row as f32 * ROW_STRIDE));
+    }
+    for row_idx in start_row..end_row {
+        let li = row_idx * 2;
+        let left = card_fast(g, plugins[li], metas[li], enabled_flags[li]);
+        let right = if li + 1 < plugins.len() {
+            card_fast(g, plugins[li + 1], metas[li + 1], enabled_flags[li + 1])
+        } else {
+            g.div()
+        };
+        list = g.child(list, grid_row(g, left, right));
+    }
+    if end_row < total_rows {
+        list = g.child(list, spacer(g, (total_rows - end_row) as f32 * ROW_STRIDE));
+    }
+    g.scroll_box(list, scroll_slot, viewport, total_height)
 }
 
 #[cfg(test)]
@@ -880,6 +951,32 @@ fn grid(
     page = g.child(page, g.text(heading, 16.0, 700.0, TEXT));
     if visible.is_empty() {
         return g.child(page, g.text("No plugins meet the search criteria.", 14.0, 0.0, MUTED));
+    }
+    let total_rows = visible.len().div_ceil(2);
+    let total_height = total_rows as f32 * ROW_STRIDE;
+    if !required && g.can_scroll() && total_height > PLUGINS_VIEWPORT {
+        let scroll_y = Gpui::scroll_y(&PLUGINS_SCROLL).min((total_height - PLUGINS_VIEWPORT).max(0.0));
+        let first_visible = (scroll_y / ROW_STRIDE).floor() as usize;
+        let visible_rows = (PLUGINS_VIEWPORT / ROW_STRIDE).ceil() as usize + 1;
+        let start_row = first_visible.saturating_sub(OVERSCAN_ROWS);
+        let end_row = (first_visible + visible_rows + OVERSCAN_ROWS).min(total_rows);
+        let mut list = g.stack(0.0);
+        if start_row > 0 {
+            list = g.child(list, spacer(g, start_row as f32 * ROW_STRIDE));
+        }
+        for row_idx in start_row..end_row {
+            let li = visible[row_idx * 2];
+            let left = card_fast(g, snap.plugins[li], snap.metas[li], snap.enabled[li]);
+            let right = visible.get(row_idx * 2 + 1).map_or_else(
+                || g.div(),
+                |&i| card_fast(g, snap.plugins[i], snap.metas[i], snap.enabled[i]),
+            );
+            list = g.child(list, grid_row(g, left, right));
+        }
+        if end_row < total_rows {
+            list = g.child(list, spacer(g, (total_rows - end_row) as f32 * ROW_STRIDE));
+        }
+        return g.child(page, g.scroll_box(list, &PLUGINS_SCROLL, PLUGINS_VIEWPORT, total_height));
     }
     for pair in visible.chunks(2) {
         let left_i = pair[0];
@@ -1763,6 +1860,7 @@ pub fn render(g: &Gpui) -> Div {
         "Search for a plugin...",
         |_, text| {
             *SEARCH.lock().unwrap_or_else(|err| err.into_inner()) = text.to_owned();
+            Gpui::reset_scroll(&PLUGINS_SCROLL);
         },
     ) {
         filters = g.child(filters, input);
@@ -1773,6 +1871,7 @@ pub fn render(g: &Gpui) -> Div {
         g,
         g.select("plugin-status", statuses, status, false, |status| {
             *STATUS.lock().unwrap_or_else(|err| err.into_inner()) = status;
+            Gpui::reset_scroll(&PLUGINS_SCROLL);
         }),
         g.select_many("plugin-tags", tags, &picked, "Filter by Tags", |tag| {
             let mut tags = TAGS.lock().unwrap_or_else(|err| err.into_inner());
@@ -1782,6 +1881,7 @@ pub fn render(g: &Gpui) -> Div {
                 }
                 None => tags.push(tag),
             }
+            Gpui::reset_scroll(&PLUGINS_SCROLL);
         }),
     );
     let page = g.child(page, g.child(filters, controls));

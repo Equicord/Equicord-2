@@ -492,4 +492,86 @@ impl Gpui {
         }
         select
     }
+
+    pub fn can_scroll(&self) -> bool {
+        HOVER.get().and_then(|h| h.3).is_some() && OVERLAY.get().is_some()
+    }
+
+    /// Current positive vertical scroll offset (`0.0` at top) for a `scroll_box` handle.
+    pub fn scroll_y(slot: &AtomicUsize) -> f32 {
+        let rc = slot.load(Ordering::Relaxed) as *const u8;
+        if rc.is_null() {
+            return 0.0;
+        }
+        // SAFETY: `slot` holds an `Rc<RefCell<Point<Pixels>>>` created by `scroll_box`, read on the UI thread.
+        let y = unsafe { rc.add(0x1c).cast::<f32>().read() };
+        (-y).max(0.0)
+    }
+
+    /// Reset a `scroll_box` handle back to the top (`0.0`).
+    pub fn reset_scroll(slot: &AtomicUsize) {
+        let rc = slot.load(Ordering::Relaxed) as *mut u8;
+        if !rc.is_null() {
+            // SAFETY: `Point<Pixels>` sits at +0x18 after RcBox counts and RefCell borrow flag.
+            unsafe { rc.add(0x18).cast::<[f32; 2]>().write([0.0; 2]) };
+        }
+    }
+
+    /// Wrap `list` in a vertical scroll container backed by `slot` with a thin native-styled thumb.
+    pub fn scroll_box(&self, mut list: Div, slot: &AtomicUsize, viewport: f32, content: f32) -> Div {
+        let (Some(&(_, _, _, Some(field))), Some(&(_, interactivity))) = (HOVER.get(), OVERLAY.get()) else {
+            return list;
+        };
+        list = self.style(list, |style| {
+            style.px::<1>(style.layout.max_size + 8, viewport);
+            style.px::<1>(style.layout.padding + 8, 10.0); // room for right-edge scrollbar thumb
+            style.put(style.layout.overflow, [2u8, 3u8]);
+        });
+        // SAFETY: an Rc<RefCell<Point<Pixels>>> is the RcBox counts, the RefCell flag and the
+        // Point. A Div without an element_id keeps the scroll_offset we give it, and drops the
+        // strong count we add for it.
+        let offset = unsafe {
+            let mut rc = slot.load(Ordering::Relaxed) as *mut usize;
+            if rc.is_null() {
+                let allocate: extern "C" fn(usize, usize) -> *mut usize =
+                    transmute(CONTROLS.get().unwrap().builders.allocate);
+                rc = allocate(align_of::<usize>(), size_of::<[usize; 4]>());
+                rc.cast::<[usize; 4]>().write([1, 1, 0, 0]);
+                slot.store(rc as usize, Ordering::Relaxed);
+            }
+            let max_scroll = (content - viewport).max(0.0);
+            let cur_y = rc.cast::<u8>().add(0x1c).cast::<f32>().read();
+            let clamped = cur_y.clamp(-max_scroll, 0.0);
+            if clamped != cur_y {
+                rc.cast::<u8>().add(0x1c).cast::<f32>().write(clamped);
+            }
+            rc.write(rc.read() + 1);
+            let box_ptr = list
+                .0
+                .as_mut_ptr()
+                .add(interactivity)
+                .cast::<*mut u8>()
+                .read_unaligned();
+            box_ptr.add(field).cast::<*mut usize>().write_unaligned(rc);
+            clamped
+        };
+        let wrapper = self.child(self.div(), list);
+        if content <= viewport {
+            return wrapper;
+        }
+        let track = viewport - 8.0;
+        let height = (track * viewport / content).max(28.0);
+        let max_scroll = (content - viewport).max(1.0);
+        let top = 4.0 + (-offset).clamp(0.0, max_scroll) / max_scroll * (track - height);
+        let thumb = self.style(self.div(), |style| {
+            style.put(style.layout.position, 1u8);
+            style.px::<1>(style.layout.inset, top);
+            style.px::<1>(style.layout.inset + 8, 2.0);
+            style.px::<1>(style.layout.size, 4.0);
+            style.px::<1>(style.layout.size + 8, height);
+            style.px::<4>(style.layout.corner_radii, 2.0);
+            style.background(THUMB);
+        });
+        self.child(wrapper, thumb)
+    }
 }

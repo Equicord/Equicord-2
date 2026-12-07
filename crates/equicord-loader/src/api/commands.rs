@@ -24,6 +24,18 @@ pub fn version() -> u64 {
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn has_command(name: &str) -> bool {
+    let key = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    COMMANDS
+        .read()
+        .map(|list| list.iter().any(|e| e.name == key))
+        .unwrap_or(false)
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub fn all_entries() -> Vec<CommandEntry> {
     let Ok(list) = COMMANDS.read() else {
         return Vec::new();

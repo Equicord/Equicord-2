@@ -114,13 +114,26 @@ unsafe extern "C" fn on_menu_click(action: *const MenuAction, _window: *mut c_vo
     }
     // SAFETY: action points inside a leaked RcMenuCallback whose strings are &'static str.
     let act = unsafe { &*action };
-    let payload = json!({
+    let ctx = extensions::live_context();
+    let mut payload = json!({
         "slot": "context_menu",
         "target": act.target,
         "owner": act.owner,
         "id": act.id,
         "label": act.label,
     });
+    if ctx.message_id != 0 {
+        payload["messageId"] = json!(ctx.message_id.to_string());
+    }
+    if ctx.channel_id != 0 {
+        payload["channelId"] = json!(ctx.channel_id.to_string());
+    }
+    if ctx.guild_id != 0 {
+        payload["guildId"] = json!(ctx.guild_id.to_string());
+    }
+    if ctx.user_id != 0 {
+        payload["userId"] = json!(ctx.user_id.to_string());
+    }
     bridge::dispatch_event("equicord:context-menu-click", payload);
     let msg = format!("{}: {}", act.owner, act.label);
     notifications::show_with_kind(Box::leak(msg.into_boxed_str()), 0);

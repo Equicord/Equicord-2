@@ -97,14 +97,22 @@ fn on_profile_section_click(arg: &'static str) {
     let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return;
     };
-    crate::bridge::dispatch_event(
-        "equicord:extension-click",
-        json!({
-            "slot": slot,
-            "owner": owner,
-            "id": id,
-        }),
-    );
+    let ctx = crate::api::extensions::live_context();
+    let mut payload = json!({
+        "slot": slot,
+        "owner": owner,
+        "id": id,
+    });
+    if ctx.user_id != 0 {
+        payload["userId"] = json!(ctx.user_id.to_string());
+    }
+    if ctx.channel_id != 0 {
+        payload["channelId"] = json!(ctx.channel_id.to_string());
+    }
+    if ctx.guild_id != 0 {
+        payload["guildId"] = json!(ctx.guild_id.to_string());
+    }
+    crate::bridge::dispatch_event("equicord:extension-click", payload);
 }
 
 fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize) -> String {

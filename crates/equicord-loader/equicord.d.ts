@@ -317,8 +317,20 @@ declare namespace Equicord {
         readonly meta: Record<string, any>;
     }
 
+    interface UiClickEvent {
+        slot: string;
+        owner: string;
+        id: string;
+        label?: string;
+        target?: string;
+        messageId?: string;
+        channelId?: string;
+        guildId?: string;
+        userId?: string;
+    }
+
     interface UiSlotRegistry {
-        add(id: string, meta?: { label?: string; tooltip?: string; icon?: string; onClick?: (event: { slot: string; owner: string; id: string; label: string; }) => void; [k: string]: any; }, target?: string): () => void;
+        add(id: string, meta?: { label?: string; tooltip?: string; icon?: string; onClick?: (event: UiClickEvent) => void; [k: string]: any; }, target?: string): () => void;
         remove(id: string, target?: string): boolean;
         list(target?: string): UiExtensionEntry[];
     }
@@ -391,7 +403,7 @@ declare const equicord: {
     /** Unified generic UI extension points registry (context menus, message/chat/header/user-area slots). */
     readonly ui: {
         readonly contextMenus: {
-            add(navId: string, item: { id?: string; label: string; subtext?: string; icon?: string; danger?: boolean; disabled?: boolean; onClick?: (event: { slot: string; target: string; owner: string; id: string; label: string; }) => void; [k: string]: any; }): () => void;
+            add(navId: string, item: { id?: string; label: string; subtext?: string; icon?: string; danger?: boolean; disabled?: boolean; onClick?: (event: Equicord.UiClickEvent) => void; [k: string]: any; }): () => void;
             remove(navId: string, id: string): boolean;
             list(navId?: string): Equicord.UiExtensionEntry[];
         };

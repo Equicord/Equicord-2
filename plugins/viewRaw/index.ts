@@ -56,20 +56,27 @@ definePlugin({
     settings,
 
     start() {
-        const copyRaw = (kind: string) => () => {
+        const copyRaw = (kind: string) => (event?: { messageId?: string; channelId?: string; guildId?: string; userId?: string }) => {
             let data: any;
             if (kind === "user") {
-                data = stores.me();
+                data = (event?.userId && stores.user(event.userId)) || stores.me();
             } else if (kind === "guild") {
-                data = stores.guilds()[0];
+                data = (event?.guildId && stores.guild(event.guildId)) || stores.guilds()[0];
             } else if (kind === "channel") {
-                const chans = stores.channels();
-                data = chans[0];
+                data = (event?.channelId && stores.channel(event.channelId)) || stores.channels()[0];
             } else {
-                const chans = stores.channels();
-                for (const c of chans) {
-                    const recent = stores.messages(c.id, 1)[0];
-                    if (recent) { data = recent; break; }
+                if (event?.channelId && event?.messageId) {
+                    data = stores.message(event.channelId, event.messageId);
+                }
+                if (!data && event?.channelId) {
+                    data = stores.messages(event.channelId, 1)[0];
+                }
+                if (!data) {
+                    const chans = stores.channels();
+                    for (const c of chans) {
+                        const recent = stores.messages(c.id, 1)[0];
+                        if (recent) { data = recent; break; }
+                    }
                 }
             }
             if (!data) {

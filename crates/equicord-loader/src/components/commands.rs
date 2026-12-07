@@ -38,6 +38,10 @@ pub struct Targets {
 #[cfg(target_arch = "aarch64")]
 static COLLECT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
+static REWRITE_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static TRY_ALLOC_FN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
 static TABLE_START: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
 static TABLE_END: AtomicUsize = AtomicUsize::new(0);
@@ -247,12 +251,96 @@ core::arch::global_asm!(
     "    mov x0, x1",
     "    mov x8, x2",
     "    br x9",
+    ".globl _eq_rewrite_command_entry",
+    ".p2align 2",
+    "_eq_rewrite_command_entry:",
+    "    stp x29, x30, [sp, #-48]!",
+    "    mov x29, sp",
+    "    stp x19, x20, [sp, #16]",
+    "    str x21, [sp, #32]",
+    "    mov x19, x0",
+    "    mov x20, x1",
+    "    mov x21, x8",
+    "    adrp x16, {rw_tramp}@PAGE",
+    "    ldr x16, [x16, {rw_tramp}@PAGEOFF]",
+    "    blr x16",
+    "    mov x0, x19",
+    "    mov x1, x20",
+    "    mov x2, x21",
+    "    bl {rw_post}",
+    "    ldr x21, [sp, #32]",
+    "    ldp x19, x20, [sp, #16]",
+    "    ldp x29, x30, [sp], #48",
+    "    ret",
+    rw_tramp = sym REWRITE_TRAMP,
+    rw_post = sym eq_rewrite_command_post,
 );
 
 #[cfg(target_arch = "aarch64")]
 extern "C" {
     fn eq_collect_commands_entry();
     fn eq_call_collect_commands_tramp(tramp: usize, iter: *mut BuiltInIterHead, out: *mut u8);
+    fn eq_rewrite_command_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn eq_rewrite_command_post(ptr: *const u8, len: usize, out: *mut [usize; 4]) {
+    if out.is_null() || ptr.is_null() || len == 0 || len > 4096 {
+        return;
+    }
+    let alloc_fn = TRY_ALLOC_FN.load(Ordering::Relaxed);
+    if alloc_fn == 0 {
+        return;
+    }
+    // SAFETY: `out` is Phoenix's `Option<(String, bool)>` sret slot (`None` writes `usize::MAX` at word 0).
+    if unsafe { (*out)[0] } != usize::MAX {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `ptr..ptr+len` is Phoenix's UTF-8 slash-command text slice.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let Ok(raw) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let cmd_name = trimmed
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if !commands::has_command(cmd_name) {
+            return;
+        }
+        let full = if trimmed.starts_with('/') {
+            trimmed.to_owned()
+        } else {
+            format!("/{trimmed}")
+        };
+        let mut alloc_out = [usize::MAX, 0usize, 0usize];
+        // SAFETY: `alloc_fn` is Phoenix's `RawVec::try_allocate_in(cap, zeroed=0, size=1, align=1)`,
+        // returning `Result<(cap, ptr), Err>` in `x8` (`alloc_out[0] == 0` => Ok, `[1] = cap`, `[2] = ptr`).
+        unsafe {
+            arm64::call_sret(
+                alloc_fn,
+                alloc_out.as_mut_ptr().cast(),
+                [full.len(), 0, 1, 1, 0, 0, 0, 0],
+            );
+        }
+        if alloc_out[0] != 0 || alloc_out[2] == 0 {
+            return;
+        }
+        // SAFETY: `alloc_out[2]` is a freshly allocated Phoenix heap buffer of `alloc_out[1] >= full.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(full.as_ptr(), alloc_out[2] as *mut u8, full.len());
+            (*out)[0] = alloc_out[1]; // String::cap
+            (*out)[1] = alloc_out[2]; // String::ptr
+            (*out)[2] = full.len(); // String::len
+            (*out)[3] = 0; // tts = false
+        }
+    }));
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -428,6 +516,56 @@ fn locate_arm64(image: &Image) -> Result<Targets, String> {
     })
 }
 
+/// Locate Phoenix's built-in command rewriter (`rewrite_built_in_command`) and its
+/// `RawVec::try_allocate_in` callee via the `"¯\_(ツ)_/¯sides"` literal (zero hex patterns).
+pub fn locate_executor_arm64(image: &Image) -> Result<(usize, usize), String> {
+    let needle = "¯\\_(ツ)_/¯sides".as_bytes();
+    let mut hits: Vec<usize> = image
+        .find(needle)
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    hits.sort_unstable();
+    hits.dedup();
+    let [rewrite_fn] = hits[..] else {
+        return Err(format!(
+            "rewrite_built_in_command not unique ({} matches)",
+            hits.len()
+        ));
+    };
+
+    let (start, end) = image
+        .function_bounds(rewrite_fn)
+        .ok_or("rewrite_built_in_command bounds missing")?;
+    let bytes = image
+        .read(start, end - start)
+        .ok_or("rewrite_built_in_command bytes unreadable")?;
+    let mut allocs = Vec::new();
+    let mut saw_align_one = 0usize;
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let pc = start + idx * 4;
+        let word = u32::from_le_bytes(chunk.try_into().unwrap());
+        match arm64::decode(word, pc) {
+            Ins::Mov { rd: 3, imm: 1 } => saw_align_one = 3,
+            Ins::Bl(target) if saw_align_one > 0 => {
+                allocs.push(target);
+                saw_align_one = 0;
+            }
+            _ => saw_align_one = saw_align_one.saturating_sub(1),
+        }
+    }
+    allocs.sort_unstable();
+    allocs.dedup();
+    let [try_alloc] = allocs[..] else {
+        return Err(format!(
+            "RawVec::try_allocate_in inside rewrite_built_in_command not unique ({} matches)",
+            allocs.len()
+        ));
+    };
+    Ok((rewrite_fn, try_alloc))
+}
+
 pub fn locate(image: &Image) -> Result<Targets, String> {
     if image.arm64 {
         locate_arm64(image)
@@ -447,7 +585,7 @@ pub fn install(image: &Image) -> String {
     let native_count = (targets.table_end - targets.table_start) / BUILT_IN_STRIDE;
     // SAFETY: targets.collect_fn starts with a relocatable stack-frame prologue and matches
     // eq_collect_commands_entry's ARM64 ABI (x0 = &mut BuiltInIterHead, x8 = sret Vec<Command>).
-    match unsafe {
+    let collect_status = match unsafe {
         Hook::install(
             targets.collect_fn,
             eq_collect_commands_entry as *const () as usize,
@@ -460,8 +598,34 @@ pub fn install(image: &Image) -> String {
         ),
         Err(err) => {
             log(&format!("commands: hook failed: {err}"));
-            format!("commands: hook failed: {err}")
+            return format!("commands: hook failed: {err}");
         }
+    };
+
+    match locate_executor_arm64(image) {
+        Ok((rewrite_fn, try_alloc)) => {
+            TRY_ALLOC_FN.store(try_alloc, Ordering::Relaxed);
+            // SAFETY: `rewrite_fn` has a standard 4-instruction frame prologue (zero PC-relative ops)
+            // and takes `(x0: ptr, x1: len, x8: sret Option<(String, bool)>)`.
+            match unsafe {
+                Hook::install(
+                    rewrite_fn,
+                    eq_rewrite_command_entry as *const () as usize,
+                    &REWRITE_TRAMP,
+                )
+            } {
+                Ok(h) => {
+                    std::mem::forget(h);
+                    format!(
+                        "{collect_status}; executor hooked at {:#x} (alloc={:#x})",
+                        rewrite_fn - image.base,
+                        try_alloc - image.base
+                    )
+                }
+                Err(err) => format!("{collect_status}; executor hook skipped: {err}"),
+            }
+        }
+        Err(err) => format!("{collect_status}; executor locate skipped: {err}"),
     }
 }
 
@@ -484,5 +648,16 @@ mod tests {
         let count = (found.table_end - found.table_start) / BUILT_IN_STRIDE;
         assert!(count >= 10, "expected >= 10 built-in commands, got {count}");
         assert!(found.collect_fn > image.base, "{found:?}");
+    }
+
+    #[test]
+    fn locates_builtin_slash_command_executor() {
+        let Some((_memory, image)) = load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let (rewrite_fn, try_alloc) =
+            locate_executor_arm64(&image).expect("rewrite_built_in_command executor should resolve");
+        assert!(rewrite_fn > image.base);
+        assert!(try_alloc > image.base);
     }
 }

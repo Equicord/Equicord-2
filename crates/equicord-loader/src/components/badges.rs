@@ -118,6 +118,7 @@ extern "C" fn eq_collect_badges_detour(iter: *mut u8, out: *mut RawVecBadgeItem)
                 // Discord snowflakes are >= 10^16 (post-2015 epoch).
                 if candidate >= 10_000_000_000_000_000 {
                     user_id = candidate;
+                    crate::api::extensions::record_profile_user(user_id);
                 }
             }
         }

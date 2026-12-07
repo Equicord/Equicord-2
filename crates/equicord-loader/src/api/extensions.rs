@@ -7,9 +7,57 @@
 // automatically cleaned up on stop/reload.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use serde_json::{json, Value};
+
+static LAST_PROFILE_USER_ID: AtomicU64 = AtomicU64::new(0);
+static LAST_MESSAGE_ID: AtomicU64 = AtomicU64::new(0);
+static LAST_CHANNEL_ID: AtomicU64 = AtomicU64::new(0);
+static LAST_GUILD_ID: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn is_snowflake(id: u64) -> bool {
+    id >= (1u64 << 50) && id != u64::MAX
+}
+
+pub fn record_profile_user(user_id: u64) {
+    if is_snowflake(user_id) {
+        LAST_PROFILE_USER_ID.store(user_id, Ordering::Relaxed);
+    }
+}
+
+pub fn record_hovered_message(message_id: u64, channel_id: u64, guild_id: u64) {
+    if is_snowflake(message_id) {
+        LAST_MESSAGE_ID.store(message_id, Ordering::Relaxed);
+    }
+    if is_snowflake(channel_id) {
+        LAST_CHANNEL_ID.store(channel_id, Ordering::Relaxed);
+    }
+    if is_snowflake(guild_id) {
+        LAST_GUILD_ID.store(guild_id, Ordering::Relaxed);
+    } else if guild_id == u64::MAX {
+        LAST_GUILD_ID.store(0, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveUiContext {
+    pub user_id: u64,
+    pub message_id: u64,
+    pub channel_id: u64,
+    pub guild_id: u64,
+}
+
+pub fn live_context() -> LiveUiContext {
+    LiveUiContext {
+        user_id: LAST_PROFILE_USER_ID.load(Ordering::Relaxed),
+        message_id: LAST_MESSAGE_ID.load(Ordering::Relaxed),
+        channel_id: LAST_CHANNEL_ID.load(Ordering::Relaxed),
+        guild_id: LAST_GUILD_ID.load(Ordering::Relaxed),
+    }
+}
 
 pub const VALID_SLOTS: &[&str] = &[
     "context_menu",
@@ -181,5 +229,20 @@ mod tests {
             .unwrap()
             .iter()
             .all(|v| v["owner"] != "ExtTestPlugin"));
+
+        // Verify live UI context snowflake validation & storage.
+        assert!(!is_snowflake(0));
+        assert!(!is_snowflake(12345));
+        assert!(!is_snowflake(u64::MAX));
+        assert!(is_snowflake(123456789012345678));
+        record_profile_user(123456789012345678);
+        record_hovered_message(223456789012345678, 323456789012345678, 423456789012345678);
+        let ctx = live_context();
+        assert_eq!(ctx.user_id, 123456789012345678);
+        assert_eq!(ctx.message_id, 223456789012345678);
+        assert_eq!(ctx.channel_id, 323456789012345678);
+        assert_eq!(ctx.guild_id, 423456789012345678);
+        record_hovered_message(223456789012345678, 323456789012345678, u64::MAX);
+        assert_eq!(live_context().guild_id, 0);
     }
 }

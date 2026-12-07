@@ -59,18 +59,26 @@ pub fn locate_message_popover_render(image: &Image) -> Result<usize, String> {
 }
 
 fn on_popover_button_click(arg: &'static str) {
-    let mut parts = arg.splitn(3, '\x1f');
+    let mut parts = arg.split('\x1f');
     let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return;
     };
-    crate::bridge::dispatch_event(
-        "equicord:extension-click",
-        json!({
-            "slot": slot,
-            "owner": owner,
-            "id": id,
-        }),
-    );
+    let ctx = crate::api::extensions::live_context();
+    let mut payload = json!({
+        "slot": slot,
+        "owner": owner,
+        "id": id,
+    });
+    if ctx.message_id != 0 {
+        payload["messageId"] = json!(ctx.message_id.to_string());
+    }
+    if ctx.channel_id != 0 {
+        payload["channelId"] = json!(ctx.channel_id.to_string());
+    }
+    if ctx.guild_id != 0 {
+        payload["guildId"] = json!(ctx.guild_id.to_string());
+    }
+    crate::bridge::dispatch_event("equicord:extension-click", payload);
 }
 
 fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize) -> String {
@@ -92,7 +100,18 @@ fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize)
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_message_popover_post(out: *mut [u64; 4]) {
+extern "C" fn eq_message_popover_post(out: *mut [u64; 4], msg_ctx: *const u8) {
+    // Capture the hovered message's real Discord snowflakes (guild_id@0x00, channel_id@0x70, message_id@0x80)
+    // so both Message Popover buttons and Message Context Menus receive the exact hovered message context.
+    if !msg_ctx.is_null() && (msg_ctx as usize) >= 0x10000 {
+        // SAFETY: `msg_ctx` is Phoenix's 192-byte MessageActionContext passed as `x0` to `render_message_popover`.
+        unsafe {
+            let guild_id = msg_ctx.cast::<u64>().read_unaligned();
+            let channel_id = msg_ctx.add(0x70).cast::<u64>().read_unaligned();
+            let message_id = msg_ctx.add(0x80).cast::<u64>().read_unaligned();
+            crate::api::extensions::record_hovered_message(message_id, channel_id, guild_id);
+        }
+    }
     if out.is_null() || !gpui::is_ready() {
         return;
     }
@@ -139,14 +158,16 @@ core::arch::global_asm!(
     "_eq_message_popover_entry:",
     "    stp x29, x30, [sp, #-32]!",
     "    mov x29, sp",
-    "    str x19, [sp, #16]",
+    "    stp x19, x20, [sp, #16]",
     "    mov x19, x8",
+    "    mov x20, x0",
     "    adrp x16, {tramp}@PAGE",
     "    ldr x16, [x16, {tramp}@PAGEOFF]",
     "    blr x16",
     "    mov x0, x19",
+    "    mov x1, x20",
     "    bl {post}",
-    "    ldr x19, [sp, #16]",
+    "    ldp x19, x20, [sp, #16]",
     "    ldp x29, x30, [sp], #32",
     "    ret",
     tramp = sym POPOVER_TRAMP,

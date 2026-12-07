@@ -52,11 +52,19 @@ definePlugin({
     settings,
 
     start() {
-        const quoteLatest = () => {
+        const quoteLatest = (event?: { messageId?: string; channelId?: string }) => {
             let msg: any;
-            for (const c of stores.channels()) {
-                const recent = stores.messages(c.id, 1)[0];
-                if (recent?.content) { msg = recent; break; }
+            if (event?.channelId && event?.messageId) {
+                msg = stores.message(event.channelId, event.messageId);
+            }
+            if (!msg?.content && event?.channelId) {
+                msg = stores.messages(event.channelId, 1)[0];
+            }
+            if (!msg?.content) {
+                for (const c of stores.channels()) {
+                    const recent = stores.messages(c.id, 1)[0];
+                    if (recent?.content) { msg = recent; break; }
+                }
             }
             if (!msg?.content) {
                 native.showToast?.("Quoter: no cached text message yet", 2);

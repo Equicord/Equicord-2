@@ -38,6 +38,26 @@ definePlugin({
             removeSlot = ui.memberList.add("member-count", {
                 label: "Member Count",
                 voiceActivity: settings.store.voiceActivity,
+                onClick() {
+                    const guilds = stores.guilds();
+                    const lines = guilds.slice(0, 15).map((g: any) => {
+                        const total = g.member_count ?? (Array.isArray(g.members) ? g.members.length : 0);
+                        let inVoice = 0;
+                        if (settings.store.voiceActivity && g.id) {
+                            for (const ch of stores.channels(String(g.id))) {
+                                if (ch?.id && (Number(ch.type) === 2 || Number(ch.type) === 13)) {
+                                    inVoice += stores.voiceChannelUsers(String(ch.id)).length;
+                                }
+                            }
+                        }
+                        const voice = settings.store.voiceActivity && inVoice > 0 ? ` (${inVoice} in voice)` : "";
+                        return `${g.name || g.id}: ${total} members${voice}`;
+                    });
+                    ui.modals.alert(
+                        "Member Counts",
+                        lines.length ? lines.join("\n") : "No cached servers yet.",
+                    );
+                },
             });
         }
     },

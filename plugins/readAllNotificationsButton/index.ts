@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, native, ui } = equicord;
 
 const settings = definePluginSettings({
     compact: {
@@ -41,6 +41,8 @@ function readAll(): void {
         .catch(() => native.showToast?.("Failed to mark channels as read."));
 }
 
+let removeBtn: (() => void) | null = null;
+
 definePlugin({
     name: "ReadAllNotificationsButton",
     description: "Read all server notifications with a single button click!",
@@ -51,7 +53,17 @@ definePlugin({
     tags: ["Notifications", "Shortcuts"],
     settings,
 
+    start() {
+        removeBtn = ui.serverList.add("read-all", {
+            label: "Read All",
+            tooltip: "Mark all unread channels as read",
+            onClick: readAll,
+        });
+    },
+
     stop() {
+        removeBtn?.();
+        removeBtn = null;
         lastMessageByChannel.clear();
         readMessageByChannel.clear();
     },

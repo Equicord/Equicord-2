@@ -6172,3 +6172,69 @@ equicord.definePlugin({
     settings_model::put("plugins.MultiSlotUiTest.events", json!(""));
     plugins::unregister("MultiSlotUiTest");
 }
+
+#[test]
+fn final_five_ui_slots_onclick_dispatch_and_cleanup() {
+    let mut rig = Rig::new();
+    let body = r##"
+const settings = equicord.definePluginSettings({
+    events: { type: equicord.OptionType.STRING, description: "recorded clicks", default: "" },
+});
+equicord.definePlugin({
+    name: "FinalFiveSlotsTest",
+    description: "Tests profileSections, serverList, memberList, messageDecorations, and messageAccessories",
+    settings,
+    start() {
+        const record = payload => {
+            const prev = settings.store.events;
+            const item = payload.slot + ":" + payload.id;
+            settings.store.events = prev ? prev + "," + item : item;
+        };
+        this._cleanups = [
+            equicord.ui.profileSections.add("prof-sec", { title: "Info", onClick: record }),
+            equicord.ui.serverList.add("srv-btn", { label: "ReadAll", onClick: record }),
+            equicord.ui.memberList.add("mem-btn", { label: "Count", onClick: record }),
+            equicord.ui.messageDecorations.add("msg-dec", { label: "Role", onClick: record }),
+            equicord.ui.messageAccessories.add("msg-acc", { label: "Card", onClick: record }),
+        ];
+    },
+    stop() {
+        for (const fn of this._cleanups || []) fn();
+    },
+});
+"##;
+    settings_model::put("plugins.FinalFiveSlotsTest.events", json!(""));
+    rig.load("FinalFiveSlotsTest", body);
+
+    let pairs = [
+        ("profile_section", "prof-sec"),
+        ("server_list", "srv-btn"),
+        ("member_list", "mem-btn"),
+        ("message_decoration", "msg-dec"),
+        ("message_accessory", "msg-acc"),
+    ];
+    for (slot, id) in pairs {
+        assert!(crate::api::extensions::visible_for_slot(slot)
+            .iter()
+            .any(|e| e.owner == "FinalFiveSlotsTest" && e.id == id));
+        rig.after(
+            "equicord:extension-click",
+            &json!({ "slot": slot, "owner": "FinalFiveSlotsTest", "id": id }).to_string(),
+        );
+    }
+    assert_eq!(
+        settings_model::value("plugins.FinalFiveSlotsTest.events"),
+        Some(json!(
+            "profile_section:prof-sec,server_list:srv-btn,member_list:mem-btn,message_decoration:msg-dec,message_accessory:msg-acc"
+        ))
+    );
+
+    rig.disable("FinalFiveSlotsTest");
+    for (slot, _) in pairs {
+        assert!(crate::api::extensions::visible_for_slot(slot)
+            .iter()
+            .all(|e| e.owner != "FinalFiveSlotsTest"));
+    }
+    settings_model::put("plugins.FinalFiveSlotsTest.events", json!(""));
+    plugins::unregister("FinalFiveSlotsTest");
+}

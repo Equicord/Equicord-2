@@ -136,6 +136,26 @@ fn on_attach() {
         || "message_popover: host image not found".to_owned(),
         components::message_popover::install,
     ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "profile_sections: host image not found".to_owned(),
+        components::profile_sections::install,
+    ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "server_list: host image not found".to_owned(),
+        components::server_list::install,
+    ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "member_list: host image not found".to_owned(),
+        components::member_list::install,
+    ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "message_row: host image not found".to_owned(),
+        components::message_row::install,
+    ));
     #[cfg(any(windows, target_os = "macos"))]
     status.push(host.as_ref().map_or_else(
         || "messages: host image not found".to_owned(),

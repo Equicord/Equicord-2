@@ -1,0 +1,229 @@
+//! Live native Message Decorations (`equicord.ui.messageDecorations`) and
+//! Message Accessories (`equicord.ui.messageAccessories`) injection hook.
+//!
+//! Hooks Phoenix's `MessageRow::render` (located uniquely via the intersection
+//! of `"msg-flash-top"` and `"useMessageConversation"` — zero hex byte patterns).
+//! When visible `message_decoration` and/or `message_accessory` entries exist
+//! in `api::extensions`, wraps the rendered 32-byte `AnyElement` in a full-width
+//! `flex_col` with a compact decoration badge bar above and an accessory strip
+//! below the message row, both dispatching `equicord:extension-click` on click.
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use serde_json::json;
+
+use crate::components::gpui::{self, Gpui};
+use crate::utils::image::Image;
+
+#[cfg(target_arch = "aarch64")]
+static MESSAGE_ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static ROW_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+const MAX_DECORATIONS: usize = 6;
+const MAX_ACCESSORIES: usize = 4;
+const ROW_ID_SLOTS: usize = 64;
+
+static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+
+fn intern(s: &str) -> &'static str {
+    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if let Some(&existing) = set.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
+fn functions_referencing(image: &Image, needle: &[u8]) -> BTreeSet<usize> {
+    image
+        .find(needle)
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .collect()
+}
+
+/// Locate Phoenix's `MessageRow::render` via `"msg-flash-top"` ∩ `"useMessageConversation"`.
+pub fn locate_message_row_render(image: &Image) -> Result<usize, String> {
+    let flash = functions_referencing(image, b"msg-flash-top");
+    let conv = functions_referencing(image, b"useMessageConversation");
+    let hits: Vec<usize> = flash.intersection(&conv).copied().collect();
+    match hits[..] {
+        [target] => Ok(target),
+        _ => Err(format!(
+            "MessageRow::render not unique ({} matches; flash={}, conv={})",
+            hits.len(),
+            flash.len(),
+            conv.len()
+        )),
+    }
+}
+
+fn on_message_slot_click(arg: &'static str) {
+    let mut parts = arg.split('\x1f');
+    let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+        return;
+    };
+    crate::bridge::dispatch_event(
+        "equicord:extension-click",
+        json!({
+            "slot": slot,
+            "owner": owner,
+            "id": id,
+        }),
+    );
+}
+
+fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize) -> String {
+    let raw = entry.meta["label"]
+        .as_str()
+        .or_else(|| entry.meta["text"].as_str())
+        .or_else(|| entry.meta["tooltip"].as_str())
+        .or_else(|| entry.meta["title"].as_str())
+        .unwrap_or(&entry.id)
+        .trim();
+    if raw.is_empty() {
+        entry.id.clone()
+    } else if raw.chars().count() > max_chars {
+        let mut s: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    } else {
+        raw.to_owned()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn eq_message_row_post(out: *mut [u64; 4]) {
+    if out.is_null() || !gpui::is_ready() {
+        return;
+    }
+    // SAFETY: `out` holds the initialized 32-byte `AnyElement` written by `MessageRow::render`.
+    let orig = unsafe { *out };
+    if orig[0] == 0 {
+        return;
+    }
+    let decorations = crate::api::extensions::visible_for_slot("message_decoration");
+    let accessories = crate::api::extensions::visible_for_slot("message_accessory");
+    if decorations.is_empty() && accessories.is_empty() {
+        return;
+    }
+
+    let row_slot = ROW_SEQ.fetch_add(1, Ordering::Relaxed) % ROW_ID_SLOTS;
+    let g = Gpui;
+    let mut outer = g.style(g.flex_col(g.flex(g.div())), |style| {
+        style.width(1.0);
+        style.px::<2>(style.layout.gap, 2.0);
+    });
+
+    if !decorations.is_empty() {
+        let mut strip = g.style(g.flex(g.div()), |style| {
+            style.width(1.0);
+            style.put(style.layout.flex_wrap, 1u8);
+            style.px::<2>(style.layout.gap, 4.0);
+            style.px::<1>(style.layout.padding + 24, 72.0); // align with message body column
+            style.put(style.layout.align_items, 4u8);
+        });
+        for entry in decorations.iter().take(MAX_DECORATIONS) {
+            let label = intern(&short_label(entry, 18));
+            let arg = intern(&format!("message_decoration\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id));
+            let icon = entry.meta["icon"]
+                .as_str()
+                .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
+                .map(intern);
+            strip = g.button_for_icon(strip, arg, label, 1, 0, icon, on_message_slot_click);
+        }
+        outer = g.child(outer, strip);
+    }
+
+    outer = g.push_any(outer, orig);
+
+    if !accessories.is_empty() {
+        let mut strip = g.style(g.flex(g.div()), |style| {
+            style.width(1.0);
+            style.put(style.layout.flex_wrap, 1u8);
+            style.px::<2>(style.layout.gap, 6.0);
+            style.px::<1>(style.layout.padding + 24, 72.0); // align with message body column
+            style.px::<1>(style.layout.padding + 16, 2.0);
+            style.put(style.layout.align_items, 4u8);
+        });
+        for entry in accessories.iter().take(MAX_ACCESSORIES) {
+            let label = intern(&short_label(entry, 24));
+            let arg = intern(&format!("message_accessory\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id));
+            let icon = entry.meta["icon"]
+                .as_str()
+                .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
+                .map(intern);
+            strip = g.button_for_icon(strip, arg, label, 1, 0, icon, on_message_slot_click);
+        }
+        outer = g.child(outer, strip);
+    }
+
+    // SAFETY: `orig` was moved into `outer`; `into_any` writes the replacement `AnyElement` into `out`.
+    g.into_any(outer, out.cast());
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn eq_message_row_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_message_row_entry",
+    ".p2align 2",
+    "_eq_message_row_entry:",
+    "    stp x29, x30, [sp, #-32]!",
+    "    mov x29, sp",
+    "    str x19, [sp, #16]",
+    "    mov x19, x8",
+    "    adrp x16, {tramp}@PAGE",
+    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    "    blr x16",
+    "    mov x0, x19",
+    "    bl {post}",
+    "    ldr x19, [sp, #16]",
+    "    ldp x29, x30, [sp], #32",
+    "    ret",
+    tramp = sym MESSAGE_ROW_TRAMP,
+    post = sym eq_message_row_post,
+);
+
+#[cfg(target_arch = "aarch64")]
+pub fn install(image: &Image) -> String {
+    use crate::utils::hook::Hook;
+    let target = match locate_message_row_render(image) {
+        Ok(t) => t,
+        Err(err) => return format!("message_row: {err}"),
+    };
+    // SAFETY: `target` is Phoenix's `MessageRow::render` (zero stack args, `x0..x7`, `x8` sret
+    // `AnyElement`); `_eq_message_row_entry` preserves all registers before `blr x16`.
+    let hook = match unsafe { Hook::install(target, eq_message_row_entry as *const () as usize, &MESSAGE_ROW_TRAMP) } {
+        Ok(h) => h,
+        Err(err) => return format!("message_row: hook install failed at {target:#x}: {err}"),
+    };
+    std::mem::forget(hook);
+    format!(
+        "message_row: hooked MessageRow::render at {:#x}",
+        target - image.base
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locates_message_row_hook() {
+        let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let target = locate_message_row_render(&image).expect("MessageRow::render");
+        assert!(target > image.base);
+    }
+}

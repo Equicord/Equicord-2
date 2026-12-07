@@ -1,0 +1,188 @@
+//! Live native Member List (`equicord.ui.memberList`) decorator injection hook.
+//!
+//! Hooks Phoenix's `MemberList::render` (located uniquely via the
+//! `"member-list-heading"` string anchor — zero hex byte patterns). When
+//! visible `member_list` extensions exist in `api::extensions`, wraps the
+//! returned 32-byte `AnyElement` in a vertical `flex_col` with a compact
+//! decorator strip at the top of the member list sidebar whose clicks dispatch
+//! `equicord:extension-click`.
+
+use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
+
+use serde_json::json;
+
+use crate::components::gpui::{self, Gpui};
+use crate::utils::image::Image;
+
+#[cfg(target_arch = "aarch64")]
+static MEMBER_LIST_TRAMP: AtomicUsize = AtomicUsize::new(0);
+
+const MAX_MEMBER_LIST_ITEMS: usize = 6;
+
+static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+
+fn intern(s: &str) -> &'static str {
+    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if let Some(&existing) = set.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
+/// Locate Phoenix's `MemberList::render` via `"member-list-heading"`.
+pub fn locate_member_list_render(image: &Image) -> Result<usize, String> {
+    let mut hits: Vec<usize> = image
+        .find(b"member-list-heading")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    hits.sort_unstable();
+    hits.dedup();
+    match hits[..] {
+        [target] => Ok(target),
+        _ => Err(format!("MemberList::render not unique ({} matches)", hits.len())),
+    }
+}
+
+fn on_member_list_click(arg: &'static str) {
+    let mut parts = arg.splitn(3, '\x1f');
+    let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+        return;
+    };
+    crate::bridge::dispatch_event(
+        "equicord:extension-click",
+        json!({
+            "slot": slot,
+            "owner": owner,
+            "id": id,
+        }),
+    );
+}
+
+fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize) -> String {
+    let raw = entry.meta["label"]
+        .as_str()
+        .or_else(|| entry.meta["tooltip"].as_str())
+        .or_else(|| entry.meta["title"].as_str())
+        .unwrap_or(&entry.id)
+        .trim();
+    if raw.is_empty() {
+        entry.id.clone()
+    } else if raw.chars().count() > max_chars {
+        let mut s: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    } else {
+        raw.to_owned()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
+    if out.is_null() || !gpui::is_ready() {
+        return;
+    }
+    // SAFETY: `out` holds the initialized 32-byte `AnyElement` written by `MemberList::render`.
+    let orig = unsafe { *out };
+    if orig[0] == 0 {
+        return;
+    }
+    let entries = crate::api::extensions::visible_for_slot("member_list");
+    if entries.is_empty() {
+        return;
+    }
+
+    let g = Gpui;
+    let outer = g.style(g.flex_col(g.flex(g.div())), |style| {
+        style.width(1.0);
+        style.px::<2>(style.layout.gap, 4.0);
+    });
+
+    let mut strip = g.style(g.flex(g.div()), |style| {
+        style.width(1.0);
+        style.put(style.layout.flex_wrap, 1u8);
+        style.px::<4>(style.layout.padding, 6.0);
+        style.px::<2>(style.layout.gap, 4.0);
+        style.put(style.layout.align_items, 4u8);
+    });
+    for entry in entries.iter().take(MAX_MEMBER_LIST_ITEMS) {
+        let label = intern(&short_label(entry, 16));
+        let arg = intern(&format!("member_list\x1f{}\x1f{}", entry.owner, entry.id));
+        let icon = entry.meta["icon"]
+            .as_str()
+            .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
+            .map(intern);
+        strip = g.button_for_icon(strip, arg, label, 1, 0, icon, on_member_list_click);
+    }
+
+    let outer = g.child(outer, strip);
+    let outer = g.push_any(outer, orig);
+    // SAFETY: `orig` was moved into `outer`; `into_any` replaces `*out` with the wrapped `AnyElement`.
+    g.into_any(outer, out.cast());
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn eq_member_list_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_member_list_entry",
+    ".p2align 2",
+    "_eq_member_list_entry:",
+    "    stp x29, x30, [sp, #-32]!",
+    "    mov x29, sp",
+    "    str x19, [sp, #16]",
+    "    mov x19, x8",
+    "    adrp x16, {tramp}@PAGE",
+    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    "    blr x16",
+    "    mov x0, x19",
+    "    bl {post}",
+    "    ldr x19, [sp, #16]",
+    "    ldp x29, x30, [sp], #32",
+    "    ret",
+    tramp = sym MEMBER_LIST_TRAMP,
+    post = sym eq_member_list_post,
+);
+
+#[cfg(target_arch = "aarch64")]
+pub fn install(image: &Image) -> String {
+    use crate::utils::hook::Hook;
+    let target = match locate_member_list_render(image) {
+        Ok(t) => t,
+        Err(err) => return format!("member_list: {err}"),
+    };
+    // SAFETY: `target` is Phoenix's `MemberList::render` (zero stack args, `x0..x2`, `x8` sret
+    // `AnyElement`); `_eq_member_list_entry` preserves `x0..x2` and `x8`.
+    let hook = match unsafe { Hook::install(target, eq_member_list_entry as *const () as usize, &MEMBER_LIST_TRAMP) } {
+        Ok(h) => h,
+        Err(err) => return format!("member_list: hook install failed at {target:#x}: {err}"),
+    };
+    std::mem::forget(hook);
+    format!(
+        "member_list: hooked MemberList::render at {:#x}",
+        target - image.base
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locates_member_list_hook() {
+        let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let target = locate_member_list_render(&image).expect("MemberList::render");
+        assert!(target > image.base);
+    }
+}

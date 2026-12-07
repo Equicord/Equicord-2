@@ -245,7 +245,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    fn fields<'a>(image: &'a Image, formatter: usize) -> Result<HashMap<&'a [u8], usize>, String> {
+    fn fields(image: &Image, formatter: usize) -> Result<HashMap<&[u8], usize>, String> {
         let (args, args32) = abi(image);
         let code = image.read(formatter, 0xe00).ok_or("style formatter outside image")?;
         let mut fields = HashMap::new();
@@ -524,7 +524,8 @@ pub(super) fn basics(image: &Image, developer_mode: usize) -> Result<Basics, Str
         }
     }
     let children = children.ok_or("Div child storage field missing")?;
-    let mut texts: Vec<usize> = super::modal::callers(image, *push)
+    let mut texts: Vec<usize> = image
+        .callers(*push)
         .into_iter()
         .filter_map(|site| image.function_start(site))
         .filter(|function| function != div_child)

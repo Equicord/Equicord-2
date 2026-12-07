@@ -377,20 +377,192 @@ fn stat(g: &Gpui, label: &'static str, value: &'static str) -> Div {
     )
 }
 
+// Sorted list of upstream Vencord plugins so plugin cards display the exact Vencord vs. Equicord source icon.
+const VENCORD_PLUGINS: &[&str] = &[
+    "AccountPanelServerProfile",
+    "AddAttachments",
+    "AlwaysAnimate",
+    "AlwaysExpandRoles",
+    "AlwaysTrust",
+    "AnonymiseFileNames",
+    "BetterFolders",
+    "BetterGifAltText",
+    "BetterGifPicker",
+    "BetterRoleContext",
+    "BetterRoleDot",
+    "BetterSearch",
+    "BetterSessions",
+    "BetterSettings",
+    "BetterUploadButton",
+    "BetterYouTubeEmbeds",
+    "BiggerStreamPreview",
+    "BlurNSFW",
+    "CallTimer",
+    "CharacterCounter",
+    "ClearURLs",
+    "ClientTheme",
+    "ColorSighted",
+    "ConsoleJanitor",
+    "ConsoleShortcuts",
+    "CopyEmojiMarkdown",
+    "CopyFileContents",
+    "CopyUserURLs",
+    "CrashHandler",
+    "CustomCommands",
+    "CustomIdle",
+    "CustomRPC",
+    "Dearrow",
+    "Decor",
+    "DirectFileDownload",
+    "DisableCallIdle",
+    "DontRoundMyTimestamps",
+    "EditUsers",
+    "Experiments",
+    "ExpressionManager",
+    "F8Break",
+    "FakeNitro",
+    "FakeProfileThemes",
+    "FavoriteEmojiFirst",
+    "FixCodeblockGap",
+    "FixImagesQuality",
+    "FixSpotifyEmbeds",
+    "ForceOwnerCrown",
+    "FriendInvites",
+    "FullSearchContext",
+    "GameActivityToggle",
+    "GifPaste",
+    "GifProviderSwitcher",
+    "GreetStickerPicker",
+    "HideMedia",
+    "ILoveSpam",
+    "IgnoreActivities",
+    "ImageFilename",
+    "ImageLink",
+    "ImageZoom",
+    "ImplicitRelationships",
+    "IrcColors",
+    "JumpToTop",
+    "KeepCurrentChannel",
+    "LoadingQuotes",
+    "MemberCount",
+    "MentionAvatars",
+    "MessageClickActions",
+    "MessageLatency",
+    "MessageLinkEmbeds",
+    "MessageLogger",
+    "MoreQuickReactions",
+    "MusicRichPresence",
+    "MutedServersActivityBadge",
+    "MutualGroupDMs",
+    "NewGuildSettings",
+    "NoBlockedMessages",
+    "NoDevtoolsWarning",
+    "NoF1",
+    "NoMaskedUrlPaste",
+    "NoMiddleClickPaste",
+    "NoMosaic",
+    "NoOnboardingDelay",
+    "NoPendingCount",
+    "NoProfileThemes",
+    "NoReplyMention",
+    "NoServerEmojis",
+    "NoTypingAnimation",
+    "NoUnblockToJump",
+    "NotificationVolume",
+    "OnePingPerDM",
+    "OpenInApp",
+    "OverrideForumDefaults",
+    "PauseInvitesForever",
+    "PermissionFreeWill",
+    "PermissionsViewer",
+    "PetPet",
+    "PictureInPicture",
+    "PinDMs",
+    "PlainFolderIcon",
+    "PlatformIndicators",
+    "PreviewMessage",
+    "QuickMention",
+    "QuickReply",
+    "ReactErrorDecoder",
+    "ReadAllNotificationsButton",
+    "RelationshipNotifier",
+    "ReplaceGoogleSearch",
+    "ReplyTimestamp",
+    "RevealAllSpoilers",
+    "ReverseImageSearch",
+    "ReviewDB",
+    "RoleColorEverywhere",
+    "SecretRingToneEnabler",
+    "SendTimestamps",
+    "ServerInfo",
+    "ServerListIndicators",
+    "ShikiCodeblocks",
+    "ShowAllMessageButtons",
+    "ShowConnections",
+    "ShowHiddenChannels",
+    "ShowHiddenThings",
+    "ShowMeYourName",
+    "ShowTimeoutDuration",
+    "SilentMessageToggle",
+    "SilentTyping",
+    "SortFriends",
+    "SpotifyCrack",
+    "SpotifyShareCommands",
+    "StartupTimings",
+    "StickerPaste",
+    "StreamerModeOn",
+    "SuperReactionTweaks",
+    "TextReplace",
+    "ThemeAttributes",
+    "Translate",
+    "TypingIndicator",
+    "TypingTweaks",
+    "USRBG",
+    "Unindent",
+    "UnlockedAvatarZoom",
+    "UnsuppressEmbeds",
+    "UserMessagesPronouns",
+    "UserVoiceShow",
+    "ValidReply",
+    "ValidUser",
+    "VcNarrator",
+    "ViewIcons",
+    "ViewRaw",
+    "VoiceChatDoubleClick",
+    "VoiceDownload",
+    "VoiceMessages",
+    "VolumeBooster",
+    "WhoReacted",
+    "XSOverlay",
+];
+
+fn is_vencord_plugin(name: &str) -> bool {
+    VENCORD_PLUGINS.binary_search(&name).is_ok()
+}
+
+fn truncate_card_title(name: &'static str) -> &'static str {
+    const MAX_CHARS: usize = 19;
+    if name.chars().count() <= MAX_CHARS {
+        return name;
+    }
+    let prefix: String = name.chars().take(MAX_CHARS).collect();
+    intern(format!("{prefix}..."))
+}
+
 fn tile(g: &Gpui, sections: &[(&'static str, &'static str)]) -> Div {
     let mut content = row(g, 10.0, SPACE_EVENLY);
     for (i, &(label, value)) in sections.iter().enumerate() {
         if i > 0 {
             let divider = g.style(g.div(), |style| {
                 style.px::<1>(style.layout.size, 1.0);
-                style.px::<1>(style.layout.size + 8, 40.0);
-                style.background([0.65, 0.05, 0.65, 0.18]);
+                style.px::<1>(style.layout.size + 8, 44.0);
+                style.background([0.65, 0.05, 0.65, 0.22]);
             });
             content = g.child(content, divider);
         }
         content = g.child(content, stat(g, label, value));
     }
-    g.child(g.card(0.0, 12.0, SURFACE, true), content)
+    g.child(g.card(0.0, 14.0, SURFACE, true), content)
 }
 
 pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
@@ -420,29 +592,44 @@ pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
     };
     // The switch keeps empty room on its left, so the icon moves toward it instead.
     let icon = g.style(icon, |style| style.px::<1>(style.layout.inset + 24, 7.0));
-    let fav_label = if is_favorite(plugin.name) { "★" } else { "☆" };
-    let fav_btn = g.button_for_with(
-        g.div(),
-        plugin.name,
-        fav_label,
-        SECONDARY,
-        SMALL,
-        false,
-        toggle_favorite,
-    );
-    let controls = g.child(g.child(row(g, 4.0, START), fav_btn), icon);
+    #[cfg(any(windows, target_os = "macos"))]
+    let source_icon = if plugin.userplugin {
+        g.hover_icon("icons/User.svg", 18.0, ICON, TEXT)
+    } else if is_vencord_plugin(plugin.name) {
+        g.hover_icon(artwork::VENCORD_BADGE, 18.0, TEXT, TEXT)
+    } else {
+        g.hover_icon(artwork::EQUICORD_BADGE, 18.0, ICON, TEXT)
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let source_icon = g.div();
+    let source_icon = g.style(source_icon, |style| style.px::<1>(style.layout.inset + 24, 7.0));
+    let controls = g.style(row(g, 6.0, START), |style| {
+        style.put(style.layout.flex_shrink, 0.0f32);
+    });
+    let controls = g.child(g.child(controls, source_icon), icon);
     let change: fn(&'static str, bool) = if plugin.required { |_, _| {} } else { set };
     let controls = g.child(controls, g.switch_row(plugin.name, "", "", plugin.enabled(), change));
-    let header = g.style(row(g, 8.0, SPACE_BETWEEN), |style| {
-        style.px::<1>(style.layout.size + 8, 24.0)
+    let title = g.style(
+        g.text(truncate_card_title(plugin.name), 15.0, 700.0, TEXT),
+        |style| {
+            style.put(style.layout.flex_grow, 1.0f32);
+            style.put(style.layout.flex_shrink, 1.0f32);
+            style.px::<1>(style.layout.min_size, 0.0);
+            style.put(style.layout.overflow, [2u8; 2]);
+        },
+    );
+    let header = g.style(row(g, 6.0, SPACE_BETWEEN), |style| {
+        style.px::<1>(style.layout.size + 8, 24.0);
     });
-    let header = g.child(g.child(header, g.text(plugin.name, 16.0, 700.0, TEXT)), controls);
+    let header = g.child(g.child(header, title), controls);
     let note = g.style(g.text(plugin.description, 13.0, 0.0, MUTED), |style| {
-        style.px::<1>(style.layout.line_height, 16.25);
-        style.px::<1>(style.layout.size + 8, 34.0);
-        style.put(style.layout.overflow, [2u8; 2]); // Hidden in both axes.
+        style.px::<1>(style.layout.line_height, 17.5);
+        style.px::<1>(style.layout.min_size + 8, 36.0);
     });
-    let card = g.child(g.child(g.card(6.0, 12.0, SURFACE, true), header), note);
+    let card = g.style(g.card(6.0, 12.0, SURFACE, true), |style| {
+        style.put(style.layout.overflow, [2u8; 2]);
+    });
+    let card = g.child(g.child(card, header), note);
     if !plugin.required {
         return card;
     }
@@ -486,7 +673,12 @@ fn grid(g: &Gpui, mut page: Div, title: &'static str, required: bool) -> Div {
     if !favs.is_empty() {
         plugins.sort_by_key(|plugin| !favs.contains(plugin.name));
     }
-    let heading = intern(format!("{title} ({})", plugins.len()));
+    let filtered = !search.is_empty() || status != SHOW_ALL || !tags.is_empty();
+    let heading = if filtered {
+        intern(format!("{title} ({})", plugins.len()))
+    } else {
+        title
+    };
     page = g.child(page, g.text(heading, 16.0, 700.0, TEXT));
     if plugins.is_empty() {
         return g.child(page, g.text("No plugins meet the search criteria.", 14.0, 0.0, MUTED));
@@ -1062,19 +1254,35 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
         badges = g.child(badges, chip(g, "Userplugin"));
     } else if matches!(plugin.name, "NoTrack" | "DevTools" | "BuildExpiry") {
         badges = g.child(badges, chip(g, "Native"));
+    } else if is_vencord_plugin(plugin.name) {
+        badges = g.child(badges, chip(g, "Vencord"));
     } else {
         badges = g.child(badges, chip(g, "Equicord"));
     }
     if plugin.required {
         badges = g.child(badges, chip(g, "Required"));
     }
-    if is_favorite(plugin.name) {
-        badges = g.child(badges, chip(g, "Favorite"));
-    }
     for tag in plugin.tags {
         badges = g.child(badges, chip(g, tag));
     }
     about = g.child(about, badges);
+    let fav_label = if is_favorite(plugin.name) {
+        "★ Favorited"
+    } else {
+        "☆ Pin to Favorites"
+    };
+    about = g.child(
+        about,
+        g.button_for_with(
+            row(g, 0.0, START),
+            plugin.name,
+            fav_label,
+            SECONDARY,
+            SMALL,
+            false,
+            toggle_favorite,
+        ),
+    );
     let mut body = g.child(g.stack(16.0), about);
     if !plugin.authors.is_empty() {
         let authors_row = g.style(row(g, 6.0, START), |style| {
@@ -1164,36 +1372,138 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
     g.child(g.child(g.child(body, settings), reset), footer)
 }
 
+fn toggle_ui_element(token: &'static str, visible: bool) {
+    let mut parts = token.splitn(3, '\x1f');
+    if let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) {
+        crate::api::extensions::set_hidden(slot, owner, id, !visible);
+    }
+}
+
+fn ui_elements_modal(g: &Gpui, _title: &'static str) -> Div {
+    let entries = crate::api::extensions::all_entries();
+    let sections: &[(&str, &str, &[&str])] = &[
+        (
+            "Chatbar Buttons",
+            "These are the buttons on the right side of the chat input bar",
+            &["chat_button"],
+        ),
+        (
+            "Message Popover Buttons",
+            "These are the floating buttons on the right when you hover over a message",
+            &["message_popover"],
+        ),
+        (
+            "Header Bar & User Area",
+            "Toolbar buttons in the channel header and account panel controls",
+            &["header_bar", "user_area"],
+        ),
+        (
+            "Messages, Lists & Menus",
+            "Decorations, accessories, profile sections, list indicators, and context menus",
+            &[
+                "message_decoration",
+                "message_accessory",
+                "profile_section",
+                "member_list",
+                "server_list",
+                "nickname_icon",
+                "context_menu",
+            ],
+        ),
+    ];
+    let mut body = g.stack(16.0);
+    for &(title, desc, slots) in sections {
+        let mut sec = g.child(g.stack(6.0), g.text(title, 15.0, 700.0, TEXT));
+        sec = g.child(sec, g.text(desc, 13.0, 0.0, MUTED));
+        let matching: Vec<_> = entries
+            .iter()
+            .filter(|e| slots.contains(&e.slot.as_str()))
+            .collect();
+        if matching.is_empty() {
+            sec = g.child(
+                sec,
+                g.text("Buttons of enabled plugins will appear here.", 13.0, 0.0, MUTED),
+            );
+        } else {
+            for e in matching {
+                let label = e.meta["label"]
+                    .as_str()
+                    .or_else(|| e.meta["tooltip"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&e.id);
+                let display = intern(format!("{} — {}", e.owner, label));
+                let token = intern(format!("{}\x1f{}\x1f{}", e.slot, e.owner, e.id));
+                sec = g.child(sec, g.switch_row(token, display, "", !e.hidden, toggle_ui_element));
+            }
+        }
+        body = g.child(body, sec);
+    }
+    body
+}
+
+fn ui_elements_button(g: &Gpui) -> Div {
+    let text = g.child(
+        g.child(
+            g.stack(2.0),
+            g.text("Manage plugin UI elements", 15.0, 600.0, TEXT),
+        ),
+        g.text("Allows you to hide buttons you don't like", 12.0, 0.0, MUTED),
+    );
+    #[cfg(any(windows, target_os = "macos"))]
+    let chevron = g.hover_icon(artwork::CHEVRON_RIGHT, 20.0, ICON, TEXT);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let chevron = g.text(">", 16.0, 700.0, ICON);
+    let chevron = match g.modal_button(
+        g.div(),
+        "manage-ui-elements",
+        "Manage plugin UI elements",
+        ui_elements_modal,
+    ) {
+        Some(button) => overlay(g, button, chevron),
+        None => chevron,
+    };
+    let content = g.child(g.child(row(g, 12.0, SPACE_BETWEEN), text), chevron);
+    g.child(g.card(0.0, 14.0, SURFACE, true), content)
+}
+
 pub fn render(g: &Gpui) -> Div {
     let plugins = plugins::all();
     let count = |n: usize| intern(n.to_string());
+    let stock_total = plugins.iter().filter(|plugin| !plugin.userplugin && !plugin.required).count();
     let enabled = plugins
         .iter()
-        .filter(|plugin| !plugin.required && plugin.enabled())
+        .filter(|plugin| !plugin.userplugin && !plugin.required && plugin.enabled())
         .count();
     let user = plugins.iter().filter(|plugin| plugin.userplugin).count();
-    let cmd_count = crate::api::commands::list().as_array().map_or(0, Vec::len);
-    let ext_count = crate::api::extensions::total_count();
-    let page = g.child(g.stack(16.0), management(g, enabled));
+    let user_enabled = plugins
+        .iter()
+        .filter(|plugin| plugin.userplugin && plugin.enabled())
+        .count();
+    let page = g.child(g.stack(16.0), management(g, enabled + user_enabled));
+    let user_tile = if user == 0 {
+        tile(g, &[("Total Userplugins", count(0))])
+    } else {
+        tile(
+            g,
+            &[
+                ("Enabled Userplugins", count(user_enabled)),
+                ("Total Userplugins", count(user)),
+            ],
+        )
+    };
     let stats = halves(
         g,
         tile(
             g,
             &[
                 ("Enabled Plugins", count(enabled)),
-                ("Total Plugins", count(plugins.len())),
+                ("Total Plugins", count(stock_total)),
             ],
         ),
-        tile(
-            g,
-            &[
-                ("Total Userplugins", count(user)),
-                ("Slash Commands", count(cmd_count)),
-                ("UI Elements", count(ext_count)),
-            ],
-        ),
+        user_tile,
     );
     let page = g.child(page, stats);
+    let page = g.child(page, ui_elements_button(g));
     let search = SEARCH.lock().unwrap_or_else(|err| err.into_inner()).clone();
     let status = *STATUS.lock().unwrap_or_else(|err| err.into_inner());
     let picked = TAGS.lock().unwrap_or_else(|err| err.into_inner()).clone();
@@ -1292,6 +1602,19 @@ mod tests {
         assert!(!shown(&PLUGIN, true, "", SHOW_ALL, &["Chat"]));
         assert!(!shown(&PLUGIN, true, "", SHOW_ALL, &["Servers", "Chat"]));
         assert!(!shown(&PLUGIN, true, "zzz", SHOW_ALL, &["Servers"]));
+    }
+
+    #[test]
+    fn vencord_plugins_list_is_sorted_and_accurate() {
+        assert!(VENCORD_PLUGINS.windows(2).all(|w| w[0] < w[1]));
+        assert!(is_vencord_plugin("AccountPanelServerProfile"));
+        assert!(is_vencord_plugin("AddAttachments"));
+        assert!(is_vencord_plugin("AlwaysAnimate"));
+        assert!(!is_vencord_plugin("AdvancedPermissions"));
+        assert!(!is_vencord_plugin("AltKrispSwitch"));
+        assert!(!is_vencord_plugin("AlwaysExpandProfiles"));
+        assert_eq!(truncate_card_title("AddAttachments"), "AddAttachments");
+        assert_eq!(truncate_card_title("AccountPanelServerProfile"), "AccountPanelServerP...");
     }
 
     #[test]

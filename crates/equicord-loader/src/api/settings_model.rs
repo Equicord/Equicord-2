@@ -237,6 +237,12 @@ pub fn value(key: &str) -> Option<Value> {
     store().read().ok().and_then(|values| values.get(key).cloned())
 }
 
+/// Read multiple settings under a single shared lock (avoids lock/allocation churn on UI render loops).
+pub fn with_read<R>(f: impl FnOnce(&BTreeMap<String, Value>) -> R) -> R {
+    let guard = store().read().unwrap_or_else(|e| e.into_inner());
+    f(&guard)
+}
+
 pub fn set(key: &str, value: bool) {
     put(key, Value::Bool(value));
 }

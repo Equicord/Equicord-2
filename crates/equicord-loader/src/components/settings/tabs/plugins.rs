@@ -1,9 +1,9 @@
 #[cfg(any(windows, target_os = "macos"))]
 use std::collections::BTreeMap;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use serde_json::Value;
 
@@ -588,6 +588,117 @@ fn truncate_card_title(name: &'static str) -> &'static str {
     intern(format!("{prefix}..."))
 }
 
+struct CardMeta {
+    info_id: &'static str,
+    display_name: &'static str,
+    #[cfg(any(windows, target_os = "macos"))]
+    source_badge: &'static str,
+    has_settings: bool,
+    enabled_key: &'static str,
+    name_lower: &'static str,
+    acronym_lower: &'static str,
+    desc_lower: &'static str,
+}
+
+static CARD_META_CACHE: RwLock<Option<HashMap<usize, &'static CardMeta>>> = RwLock::new(None);
+static TAG_CHOICES_CACHE: RwLock<(usize, &'static [Choice])> = RwLock::new((0, &[]));
+
+fn build_card_meta(plugin: &'static Plugin) -> &'static CardMeta {
+    let acronym: String = plugin
+        .name
+        .chars()
+        .filter(char::is_ascii_uppercase)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    #[cfg(any(windows, target_os = "macos"))]
+    let source_badge = if plugin.userplugin {
+        artwork::USERPLUGIN_BADGE
+    } else if is_modified_plugin(plugin.name) {
+        artwork::MODIFIED_BADGE
+    } else if is_vencord_plugin(plugin.name) {
+        artwork::VENCORD_BADGE
+    } else {
+        artwork::EQUICORD_BADGE
+    };
+    Box::leak(Box::new(CardMeta {
+        info_id: intern(format!("{}-info", plugin.name)),
+        display_name: truncate_card_title(plugin.name),
+        #[cfg(any(windows, target_os = "macos"))]
+        source_badge,
+        has_settings: plugin.settings.iter().any(|setting| !setting.hidden),
+        enabled_key: intern(format!("plugins.{}.enabled", plugin.name)),
+        name_lower: intern(plugin.name.to_lowercase()),
+        acronym_lower: intern(acronym),
+        desc_lower: intern(plugin.description.to_lowercase()),
+    }))
+}
+
+fn card_meta(plugin: &'static Plugin) -> &'static CardMeta {
+    let key = plugin as *const Plugin as usize;
+    if let Ok(guard) = CARD_META_CACHE.read() {
+        if let Some(&meta) = guard.as_ref().and_then(|m| m.get(&key)) {
+            return meta;
+        }
+    }
+    let meta = build_card_meta(plugin);
+    if let Ok(mut guard) = CARD_META_CACHE.write() {
+        guard.get_or_insert_with(HashMap::new).insert(key, meta);
+    }
+    meta
+}
+
+fn card_meta_batch(plugins: &[&'static Plugin]) -> Vec<&'static CardMeta> {
+    let mut missing = false;
+    let mut out = Vec::with_capacity(plugins.len());
+    if let Ok(guard) = CARD_META_CACHE.read() {
+        if let Some(map) = guard.as_ref() {
+            for &p in plugins {
+                if let Some(&meta) = map.get(&(p as *const Plugin as usize)) {
+                    out.push(meta);
+                } else {
+                    missing = true;
+                    break;
+                }
+            }
+            if !missing {
+                return out;
+            }
+        }
+    }
+    out.clear();
+    let mut guard = CARD_META_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    for &p in plugins {
+        let key = p as *const Plugin as usize;
+        let meta = *map.entry(key).or_insert_with(|| build_card_meta(p));
+        out.push(meta);
+    }
+    out
+}
+
+fn cached_tags(plugins: &[&'static Plugin]) -> &'static [Choice] {
+    if let Ok(guard) = TAG_CHOICES_CACHE.read() {
+        if guard.0 == plugins.len() && !guard.1.is_empty() {
+            return guard.1;
+        }
+    }
+    let tags: BTreeSet<&'static str> = plugins.iter().flat_map(|plugin| plugin.tags).copied().collect();
+    let list: &'static [Choice] = Box::leak(
+        tags.into_iter()
+            .map(|tag| Choice {
+                label: tag,
+                value: tag,
+                icon: None,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    if let Ok(mut guard) = TAG_CHOICES_CACHE.write() {
+        *guard = (plugins.len(), list);
+    }
+    list
+}
+
 fn tile(g: &Gpui, sections: &[(&'static str, &'static str)]) -> Div {
     let mut content = row(g, 10.0, SPACE_EVENLY);
     for (i, &(label, value)) in sections.iter().enumerate() {
@@ -604,13 +715,11 @@ fn tile(g: &Gpui, sections: &[(&'static str, &'static str)]) -> Div {
     g.child(g.card(0.0, 14.0, SURFACE, true), content)
 }
 
-pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
+fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled: bool) -> Div {
     // The Mana switch draws about 9px left of its box.
     // The Mana button only catches the click; the bare icon is drawn over it.
-    let settings = plugin.settings.iter().any(|setting| !setting.hidden);
-    let id = intern(format!("{}-info", plugin.name));
     let icon = g.hover_icon(
-        if settings {
+        if meta.has_settings {
             "icons/Settings.svg"
         } else {
             "icons/CircleInformation.svg"
@@ -619,9 +728,9 @@ pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
         ICON,
         TEXT,
     );
-    let button = g.modal_button(g.div(), id, plugin.name, modal);
-    let button = if button.is_none() && !settings {
-        g.info_button(g.div(), id, plugin.name, info)
+    let button = g.modal_button(g.div(), meta.info_id, plugin.name, modal);
+    let button = if button.is_none() && !meta.has_settings {
+        g.info_button(g.div(), meta.info_id, plugin.name, info)
     } else {
         button
     };
@@ -632,43 +741,31 @@ pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
     // The switch keeps empty room on its left, so the icon moves toward it instead.
     let icon = g.style(icon, |style| style.px::<1>(style.layout.inset + 24, 7.0));
     #[cfg(any(windows, target_os = "macos"))]
-    let source_icon = {
-        let asset = if plugin.userplugin {
-            artwork::USERPLUGIN_BADGE
-        } else if is_modified_plugin(plugin.name) {
-            artwork::MODIFIED_BADGE
-        } else if is_vencord_plugin(plugin.name) {
-            artwork::VENCORD_BADGE
-        } else {
-            artwork::EQUICORD_BADGE
-        };
-        g.image(asset, 20.0)
-    };
+    let source_icon = g.style(g.image(meta.source_badge, 20.0), |style| {
+        style.px::<1>(style.layout.inset + 24, 4.0);
+    });
     #[cfg(not(any(windows, target_os = "macos")))]
     let source_icon = g.div();
-    let source_icon = g.style(source_icon, |style| style.px::<1>(style.layout.inset + 24, 4.0));
     let controls = g.style(row(g, 8.0, START), |style| {
         style.put(style.layout.flex_shrink, 0.0f32);
     });
     let controls = g.child(g.child(controls, source_icon), icon);
     let change: fn(&'static str, bool) = if plugin.required { |_, _| {} } else { set };
-    let controls = g.child(controls, g.switch_row(plugin.name, "", "", plugin.enabled(), change));
-    let title = g.style(
-        g.text(truncate_card_title(plugin.name), 15.0, 700.0, TEXT),
-        |style| {
-            style.put(style.layout.flex_grow, 1.0f32);
-            style.put(style.layout.flex_shrink, 1.0f32);
-            style.px::<1>(style.layout.min_size, 0.0);
-            style.put(style.layout.overflow, [2u8; 2]);
-        },
-    );
+    let controls = g.child(controls, g.switch_row(plugin.name, "", "", enabled, change));
+    let title = g.style(g.text(meta.display_name, 15.0, 700.0, TEXT), |style| {
+        style.put(style.layout.flex_grow, 1.0f32);
+        style.put(style.layout.flex_shrink, 1.0f32);
+        style.px::<1>(style.layout.min_size, 0.0);
+        style.put(style.layout.overflow, [2u8; 2]);
+    });
     let header = g.style(row(g, 6.0, SPACE_BETWEEN), |style| {
         style.px::<1>(style.layout.size + 8, 24.0);
     });
     let header = g.child(g.child(header, title), controls);
     let note = g.style(g.text(plugin.description, 13.0, 0.0, MUTED), |style| {
-        style.px::<1>(style.layout.line_height, 17.5);
-        style.px::<1>(style.layout.min_size + 8, 36.0);
+        style.px::<1>(style.layout.line_height, 16.5);
+        style.px::<1>(style.layout.size + 8, 40.0);
+        style.put(style.layout.overflow, [2u8; 2]);
     });
     let card = g.style(g.card(6.0, 12.0, SURFACE, true), |style| {
         style.put(style.layout.overflow, [2u8; 2]);
@@ -683,6 +780,11 @@ pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
     })
 }
 
+pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
+    card_fast(g, plugin, card_meta(plugin), plugin.enabled())
+}
+
+#[cfg(test)]
 fn shown(plugin: &Plugin, enabled: bool, search: &str, status: &str, tags: &[&str]) -> bool {
     let state = match status {
         SHOW_ENABLED => enabled,
@@ -694,42 +796,99 @@ fn shown(plugin: &Plugin, enabled: bool, search: &str, status: &str, tags: &[&st
     if !state || tags.iter().any(|tag| !plugin.tags.contains(tag)) {
         return false;
     }
+    if search.is_empty() {
+        return true;
+    }
     let search = search.to_lowercase();
     let acronym: String = plugin.name.chars().filter(char::is_ascii_uppercase).collect();
-    search.is_empty()
-        || plugin
-            .name
-            .to_lowercase()
-            .contains(&search.split_whitespace().collect::<String>())
+    plugin
+        .name
+        .to_lowercase()
+        .contains(&search.split_whitespace().collect::<String>())
         || acronym.to_lowercase().contains(&search)
         || plugin.description.to_lowercase().contains(&search)
 }
 
-fn grid(g: &Gpui, mut page: Div, title: &'static str, required: bool) -> Div {
-    let search = SEARCH.lock().unwrap_or_else(|err| err.into_inner()).clone();
-    let status = *STATUS.lock().unwrap_or_else(|err| err.into_inner());
-    let tags = TAGS.lock().unwrap_or_else(|err| err.into_inner()).clone();
-    let favs = favorites();
-    let mut plugins: Vec<_> = plugins::all()
-        .into_iter()
-        .filter(|plugin| plugin.required == required && shown(plugin, plugin.enabled(), &search, status, &tags))
-        .collect();
-    if !favs.is_empty() {
-        plugins.sort_by_key(|plugin| !favs.contains(plugin.name));
+fn shown_fast(
+    plugin: &Plugin,
+    meta: &CardMeta,
+    enabled: bool,
+    search_lower: &str,
+    search_nospace: &str,
+    status: &str,
+    tags: &[&str],
+    favs: &HashSet<String>,
+) -> bool {
+    let state = match status {
+        SHOW_ENABLED => enabled,
+        SHOW_DISABLED => !enabled,
+        SHOW_FAVORITES => favs.contains(plugin.name),
+        SHOW_USERPLUGINS => plugin.userplugin,
+        _ => true,
+    };
+    if !state || (!tags.is_empty() && tags.iter().any(|tag| !plugin.tags.contains(tag))) {
+        return false;
     }
-    let filtered = !search.is_empty() || status != SHOW_ALL || !tags.is_empty();
+    search_lower.is_empty()
+        || meta.name_lower.contains(search_nospace)
+        || meta.acronym_lower.contains(search_lower)
+        || meta.desc_lower.contains(search_lower)
+}
+
+struct RenderSnapshot {
+    plugins: Vec<&'static Plugin>,
+    metas: Vec<&'static CardMeta>,
+    enabled: Vec<bool>,
+    favs: HashSet<String>,
+}
+
+fn grid(
+    g: &Gpui,
+    mut page: Div,
+    title: &'static str,
+    required: bool,
+    snap: &RenderSnapshot,
+    search_lower: &str,
+    search_nospace: &str,
+    status: &str,
+    tags: &[&str],
+    filtered: bool,
+) -> Div {
+    let mut visible: Vec<usize> = (0..snap.plugins.len())
+        .filter(|&i| {
+            snap.plugins[i].required == required
+                && shown_fast(
+                    snap.plugins[i],
+                    snap.metas[i],
+                    snap.enabled[i],
+                    search_lower,
+                    search_nospace,
+                    status,
+                    tags,
+                    &snap.favs,
+                )
+        })
+        .collect();
+    if !snap.favs.is_empty() {
+        visible.sort_by_key(|&i| !snap.favs.contains(snap.plugins[i].name));
+    }
     let heading = if filtered {
-        intern(format!("{title} ({})", plugins.len()))
+        intern(format!("{title} ({})", visible.len()))
     } else {
         title
     };
     page = g.child(page, g.text(heading, 16.0, 700.0, TEXT));
-    if plugins.is_empty() {
+    if visible.is_empty() {
         return g.child(page, g.text("No plugins meet the search criteria.", 14.0, 0.0, MUTED));
     }
-    for pair in plugins.chunks(2) {
-        let right = pair.get(1).map_or_else(|| g.div(), |plugin| card(g, plugin));
-        page = g.child(page, halves(g, card(g, pair[0]), right));
+    for pair in visible.chunks(2) {
+        let left_i = pair[0];
+        let left = card_fast(g, snap.plugins[left_i], snap.metas[left_i], snap.enabled[left_i]);
+        let right = pair.get(1).map_or_else(
+            || g.div(),
+            |&i| card_fast(g, snap.plugins[i], snap.metas[i], snap.enabled[i]),
+        );
+        page = g.child(page, halves(g, left, right));
     }
     page
 }
@@ -1514,17 +1673,46 @@ fn ui_elements_button(g: &Gpui) -> Div {
 
 pub fn render(g: &Gpui) -> Div {
     let plugins = plugins::all();
+    let metas = card_meta_batch(&plugins);
+    let (enabled_flags, favs) = settings_model::with_read(|store| {
+        let flags: Vec<bool> = plugins
+            .iter()
+            .zip(metas.iter())
+            .map(|(p, m)| {
+                p.required
+                    || store
+                        .get(m.enabled_key)
+                        .and_then(Value::as_bool)
+                        .unwrap_or(p.enabled_by_default)
+            })
+            .collect();
+        let favs: HashSet<String> = store
+            .get(FAVORITES_KEY)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        (flags, favs)
+    });
     let count = |n: usize| intern(n.to_string());
-    let stock_total = plugins.iter().filter(|plugin| !plugin.userplugin && !plugin.required).count();
-    let enabled = plugins
-        .iter()
-        .filter(|plugin| !plugin.userplugin && !plugin.required && plugin.enabled())
-        .count();
-    let user = plugins.iter().filter(|plugin| plugin.userplugin).count();
-    let user_enabled = plugins
-        .iter()
-        .filter(|plugin| plugin.userplugin && plugin.enabled())
-        .count();
+    let mut stock_total = 0usize;
+    let mut enabled = 0usize;
+    let mut user = 0usize;
+    let mut user_enabled = 0usize;
+    for (p, &on) in plugins.iter().zip(enabled_flags.iter()) {
+        if p.userplugin {
+            user += 1;
+            if on {
+                user_enabled += 1;
+            }
+        } else if !p.required {
+            stock_total += 1;
+            if on {
+                enabled += 1;
+            }
+        }
+    }
     let page = g.child(g.stack(16.0), management(g, enabled + user_enabled));
     let user_tile = if user == 0 {
         tile(g, &[("Total Userplugins", count(0))])
@@ -1580,21 +1768,13 @@ pub fn render(g: &Gpui) -> Div {
         filters = g.child(filters, input);
     }
     let statuses = &STATUSES[..if user > 0 { 5 } else { 4 }];
-    let tags: BTreeSet<&'static str> = plugins.iter().flat_map(|plugin| plugin.tags).copied().collect();
-    let tags: Vec<Choice> = tags
-        .into_iter()
-        .map(|tag| Choice {
-            label: tag,
-            value: tag,
-            icon: None,
-        })
-        .collect();
+    let tags = cached_tags(&plugins);
     let controls = halves(
         g,
         g.select("plugin-status", statuses, status, false, |status| {
             *STATUS.lock().unwrap_or_else(|err| err.into_inner()) = status;
         }),
-        g.select_many("plugin-tags", &tags, &picked, "Filter by Tags", |tag| {
+        g.select_many("plugin-tags", tags, &picked, "Filter by Tags", |tag| {
             let mut tags = TAGS.lock().unwrap_or_else(|err| err.into_inner());
             match tags.iter().position(|&picked| picked == tag) {
                 Some(index) => {
@@ -1605,9 +1785,43 @@ pub fn render(g: &Gpui) -> Div {
         }),
     );
     let page = g.child(page, g.child(filters, controls));
-    let page = grid(g, page, "Plugins", false);
+    let search_lower = search.to_lowercase();
+    let search_nospace: String = if search_lower.is_empty() {
+        String::new()
+    } else {
+        search_lower.split_whitespace().collect()
+    };
+    let snap = RenderSnapshot {
+        plugins,
+        metas,
+        enabled: enabled_flags,
+        favs,
+    };
+    let page = grid(
+        g,
+        page,
+        "Plugins",
+        false,
+        &snap,
+        &search_lower,
+        &search_nospace,
+        status,
+        &picked,
+        filtered,
+    );
     let page = g.child(page, g.divider());
-    g.center(grid(g, page, "Required Plugins", true))
+    g.center(grid(
+        g,
+        page,
+        "Required Plugins",
+        true,
+        &snap,
+        &search_lower,
+        &search_nospace,
+        status,
+        &picked,
+        filtered,
+    ))
 }
 
 #[cfg(test)]

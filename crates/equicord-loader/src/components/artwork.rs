@@ -49,27 +49,39 @@ struct Loaded {
 
 #[cfg(not(target_arch = "aarch64"))]
 unsafe extern "C" fn load(sret: *mut Loaded, path: *const u8, len: usize) -> *mut Loaded {
-    let runtime = RUNTIME.read().map(|runtime| runtime.clone()).unwrap_or_default();
-    for (name, asset) in ASSETS.into_iter().chain(runtime) {
-        if len != name.len() || unsafe { std::slice::from_raw_parts(path, len) } != name.as_bytes() {
-            continue;
+    // SAFETY: host passes a valid UTF-8 asset path slice.
+    let req = unsafe { std::slice::from_raw_parts(path, len) };
+    if req.starts_with(b"equicord/") {
+        let mut found: Option<&[u8]> = ASSETS
+            .iter()
+            .find(|&&(name, _)| name.as_bytes() == req)
+            .map(|&(_, asset)| asset);
+        if found.is_none() {
+            if let Ok(runtime) = RUNTIME.read() {
+                found = runtime
+                    .iter()
+                    .find(|&&(name, _)| name.as_bytes() == req)
+                    .map(|&(_, asset)| asset);
+            }
         }
-        if name == DONATIONS && !LOADED.swap(true, Ordering::Relaxed) {
-            crate::log("settings: donation artwork loaded");
+        if let Some(asset) = found {
+            if req == DONATIONS.as_bytes() && !LOADED.swap(true, Ordering::Relaxed) {
+                crate::log("settings: donation artwork loaded");
+            }
+            // SAFETY: the host owns the returned Vec and frees it with this allocator.
+            unsafe {
+                let allocate: extern "C" fn(usize, usize) -> *mut u8 =
+                    core::mem::transmute(ALLOCATE.load(Ordering::Relaxed));
+                let bytes = allocate(1, asset.len());
+                core::ptr::copy_nonoverlapping(asset.as_ptr(), bytes, asset.len());
+                sret.write(Loaded {
+                    capacity: asset.len(),
+                    bytes,
+                    len: asset.len(),
+                });
+            }
+            return sret;
         }
-        // SAFETY: the host owns the returned Vec and frees it with this allocator.
-        unsafe {
-            let allocate: extern "C" fn(usize, usize) -> *mut u8 =
-                core::mem::transmute(ALLOCATE.load(Ordering::Relaxed));
-            let bytes = allocate(1, asset.len());
-            core::ptr::copy_nonoverlapping(asset.as_ptr(), bytes, asset.len());
-            sret.write(Loaded {
-                capacity: asset.len(),
-                bytes,
-                len: asset.len(),
-            });
-        }
-        return sret;
     }
     // SAFETY: the hook trampoline shares the asset loader's ABI.
     let original: unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded =
@@ -97,27 +109,39 @@ unsafe extern "C" fn eq_artwork_load(
     len: usize,
     sret: *mut Loaded,
 ) -> crate::utils::arm64::Pair {
-    let runtime = RUNTIME.read().map(|runtime| runtime.clone()).unwrap_or_default();
-    for (name, asset) in ASSETS.into_iter().chain(runtime) {
-        if len != name.len() || unsafe { std::slice::from_raw_parts(path, len) } != name.as_bytes() {
-            continue;
+    // SAFETY: host passes a valid UTF-8 asset path slice.
+    let req = unsafe { std::slice::from_raw_parts(path, len) };
+    if req.starts_with(b"equicord/") {
+        let mut found: Option<&[u8]> = ASSETS
+            .iter()
+            .find(|&&(name, _)| name.as_bytes() == req)
+            .map(|&(_, asset)| asset);
+        if found.is_none() {
+            if let Ok(runtime) = RUNTIME.read() {
+                found = runtime
+                    .iter()
+                    .find(|&&(name, _)| name.as_bytes() == req)
+                    .map(|&(_, asset)| asset);
+            }
         }
-        if name == DONATIONS && !LOADED.swap(true, Ordering::Relaxed) {
-            crate::log("settings: donation artwork loaded");
+        if let Some(asset) = found {
+            if req == DONATIONS.as_bytes() && !LOADED.swap(true, Ordering::Relaxed) {
+                crate::log("settings: donation artwork loaded");
+            }
+            // SAFETY: the host owns the returned Vec and frees it with this allocator.
+            unsafe {
+                let allocate: extern "C" fn(usize, usize) -> *mut u8 =
+                    core::mem::transmute(ALLOCATE.load(Ordering::Relaxed));
+                let bytes = allocate(1, asset.len());
+                core::ptr::copy_nonoverlapping(asset.as_ptr(), bytes, asset.len());
+                sret.write(Loaded {
+                    capacity: asset.len(),
+                    bytes,
+                    len: asset.len(),
+                });
+            }
+            return crate::utils::arm64::Pair(0, 0);
         }
-        // SAFETY: the host owns the returned Vec and frees it with this allocator.
-        unsafe {
-            let allocate: extern "C" fn(usize, usize) -> *mut u8 =
-                core::mem::transmute(ALLOCATE.load(Ordering::Relaxed));
-            let bytes = allocate(1, asset.len());
-            core::ptr::copy_nonoverlapping(asset.as_ptr(), bytes, asset.len());
-            sret.write(Loaded {
-                capacity: asset.len(),
-                bytes,
-                len: asset.len(),
-            });
-        }
-        return crate::utils::arm64::Pair(0, 0);
     }
     let tramp = LOAD.load(Ordering::Acquire);
     // SAFETY: the hook trampoline shares the asset loader's ABI (sret in x8, path/len in x0/x1).

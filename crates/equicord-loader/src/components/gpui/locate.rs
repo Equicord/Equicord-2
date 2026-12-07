@@ -100,8 +100,8 @@ pub struct Builders {
     pub button_size: usize,
     pub button_variant: usize,
     pub layout: Layout,
-    pub svg: SvgBuilders,
-    pub raster: Raster,
+    pub svg: Result<SvgBuilders, String>,
+    pub raster: Result<Raster, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,16 +128,29 @@ impl Raster {
             .into_iter()
             .flat_map(|literal| image.lea_refs(literal));
         choose(sites, Survivors::One, |site| {
-            let fourth = decode(image, site, 0x20)?
+            let setup: Vec<Instruction> = decode(image, site, 0x20)?.into_iter().collect();
+            if !setup.iter().any(|ins| ins.mnemonic() == Mnemonic::Call) {
+                return Err("no call follows the asset".to_owned());
+            }
+            let fourth = setup
                 .into_iter()
                 .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
-                .filter(|ins| ins.op0_register() == args[3] && ins.op1_kind() == OpKind::Memory)
-                .find_map(|ins| match ins.mnemonic() {
-                    Mnemonic::Lea if ins.is_ip_rel_memory_operand() => Some(RasterArg::Location),
-                    Mnemonic::Mov if !ins.is_ip_rel_memory_operand() => Some(RasterArg::App),
-                    _ => None,
+                .filter(|ins| {
+                    ins.op0_kind() == OpKind::Register
+                        && ins.op0_register().full_register() == args[3]
+                        && !matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
                 })
+                .last()
                 .ok_or("fourth argument not set")?;
+            let fourth = match (fourth.mnemonic(), fourth.op1_kind()) {
+                _ if fourth.op0_register() != args[3] => {
+                    return Err("fourth argument set in part".to_owned());
+                }
+                (Mnemonic::Lea, OpKind::Memory) if fourth.is_ip_rel_memory_operand() => RasterArg::Location,
+                (Mnemonic::Mov, OpKind::Memory) if !fourth.is_ip_rel_memory_operand() => RasterArg::App,
+                (Mnemonic::Mov, OpKind::Register) => RasterArg::App,
+                _ => return Err(format!("fourth argument set by an unknown {:?}", fourth.mnemonic())),
+            };
             let calls = direct_calls(image, site, 0x85, false)?;
             let [construct, width, height, add] = calls[..] else {
                 return Err(format!("{} calls after the asset, not 4", calls.len()));
@@ -232,7 +245,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    fn fields<'a>(image: &'a Image, formatter: usize) -> Result<HashMap<&'a [u8], usize>, String> {
+    fn fields(image: &Image, formatter: usize) -> Result<HashMap<&[u8], usize>, String> {
         let (args, args32) = abi(image);
         let code = image.read(formatter, 0xe00).ok_or("style formatter outside image")?;
         let mut fields = HashMap::new();
@@ -511,7 +524,8 @@ pub(super) fn basics(image: &Image, developer_mode: usize) -> Result<Basics, Str
         }
     }
     let children = children.ok_or("Div child storage field missing")?;
-    let mut texts: Vec<usize> = super::modal::callers(image, *push)
+    let mut texts: Vec<usize> = image
+        .callers(*push)
         .into_iter()
         .filter_map(|site| image.function_start(site))
         .filter(|function| function != div_child)
@@ -591,6 +605,7 @@ pub struct Sidebar {
     pub native_starts: Vec<usize>,
     pub bounds: Vec<Bound>,
     pub last_section: u8,
+    pub last_native_page: u8,
     pub last_section_tests: Vec<usize>,
     pub icon_table: usize,
     pub icon_sites: Vec<usize>,
@@ -598,14 +613,27 @@ pub struct Sidebar {
 }
 
 fn page_read(image: &Image, function: usize, arg: Register) -> Option<usize> {
-    let mut copies = vec![arg];
+    let (mut copies, mut spills) = (vec![arg], Vec::new());
     decode(image, function, 0x200).ok()?.into_iter().find_map(|ins| {
+        let slot = (ins.memory_index() == Register::None && matches!(ins.memory_base(), Register::RSP | Register::RBP))
+            .then(|| (ins.memory_base(), ins.memory_displacement64()));
+        let moves = ins.mnemonic() == Mnemonic::Mov;
+        if let (OpKind::Memory, Some(slot)) = (ins.op0_kind(), slot) {
+            spills.retain(|&spill| spill != slot);
+            if moves && ins.op1_kind() == OpKind::Register && copies.contains(&ins.op1_register()) {
+                spills.push(slot);
+            }
+        }
         if ins.op0_kind() == OpKind::Register {
             copies.retain(|&copy| copy != ins.op0_register());
-            if ins.mnemonic() == Mnemonic::Mov
-                && ins.op1_kind() == OpKind::Register
-                && copies.contains(&ins.op1_register())
-            {
+            let copied = match ins.op1_kind() {
+                OpKind::Register => copies.contains(&ins.op1_register()),
+                OpKind::Memory => {
+                    ins.memory_size() == MemorySize::UInt64 && slot.is_some_and(|slot| spills.contains(&slot))
+                }
+                _ => false,
+            };
+            if moves && copied {
                 copies.push(ins.op0_register());
             }
         }
@@ -875,6 +903,20 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         return Err(format!("settings has {sections} native sections, not {SECTIONS}"));
     }
     let table_end = table + sections * ENTRY;
+    let word = |at: usize| {
+        image
+            .read(at, 8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(usize::from_le_bytes)
+    };
+    let mut last_native_page = 0;
+    for section in (table..table_end).step_by(ENTRY) {
+        let pages = word(section + 0x30)
+            .zip(word(section + 0x38).filter(|count| (1..0x100).contains(count)))
+            .and_then(|(pages, count)| image.read(pages, count))
+            .ok_or_else(|| format!("settings section at {section:#x} has no readable page list"))?;
+        last_native_page = pages.iter().copied().fold(last_native_page, u8::max);
+    }
 
     let (rows, rows_end) = image
         .function_bounds(row_loop)
@@ -1140,6 +1182,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         native_starts,
         bounds,
         last_section: SECTIONS as u8 - 1,
+        last_native_page,
         last_section_tests,
         icon_table,
         icon_sites,
@@ -1267,8 +1310,8 @@ pub fn builders(
         button_size,
         button_variant,
         layout: Layout::resolve(image)?,
-        svg: SvgBuilders::resolve(image, svg)?,
-        raster: Raster::resolve(image, svg)?,
+        svg: SvgBuilders::resolve(image, svg),
+        raster: Raster::resolve(image, svg),
     })
 }
 
@@ -1542,6 +1585,7 @@ mod tests {
         let basics = basics(&image, developer_mode).unwrap();
         let builders = builders(&image, developer_mode, &basics, 0x258, 0x400, 0x600).unwrap();
         let sidebar = sidebar(&image, developer_mode, &SIDEBAR_ICONS).unwrap();
+        let (svg, raster) = (builders.svg.as_ref().unwrap(), builders.raster.as_ref().unwrap());
 
         let mut pins = Pins::open(&image, "gpui.builders");
         for (name, at) in [
@@ -1560,11 +1604,11 @@ mod tests {
             ("switch_new", builders.switch_new),
             ("switch_into_div", builders.switch_into_div),
             ("button_new", builders.button_new),
-            ("svg.new", builders.svg.new),
-            ("svg.path", builders.svg.path),
-            ("svg.into_any", builders.svg.into_any),
-            ("raster.construct", builders.raster.construct),
-            ("raster.add", builders.raster.add),
+            ("svg.new", svg.new),
+            ("svg.path", svg.path),
+            ("svg.into_any", svg.into_any),
+            ("raster.construct", raster.construct),
+            ("raster.add", raster.add),
         ] {
             pins.address(name, at);
         }
@@ -1601,8 +1645,8 @@ mod tests {
             ("layout.flex_basis_offset", l.flex_basis),
             ("layout.flex_grow_offset", l.flex_grow),
             ("layout.flex_shrink_offset", l.flex_shrink),
-            ("svg.style_box_offset", builders.svg.style_box),
-            ("raster.style_box_offset", builders.raster.style_box),
+            ("svg.style_box_offset", svg.style_box),
+            ("raster.style_box_offset", raster.style_box),
         ] {
             pins.pin(name, Offset(offset));
         }
@@ -1644,6 +1688,7 @@ mod tests {
         );
         pins.addresses("bounds", s.bounds.iter().map(|bound| bound.at));
         pins.addresses("last_section_tests", s.last_section_tests.iter().copied());
+        pins.pin("last_native_page", Id(usize::from(s.last_native_page)));
         pins.addresses("icon_sites", s.icon_sites.iter().copied());
         drop(pins);
         Some((memory, image, builders))
@@ -1654,11 +1699,14 @@ mod tests {
         let Some((_memory, _image, builders)) = located("EQUICORD_TEST_PE") else {
             return;
         };
-        assert_eq!(builders.raster.fourth, RasterArg::App);
+        assert_eq!(builders.raster.map(|raster| raster.fourth), Ok(RasterArg::App));
     }
 
     #[test]
     fn locates_linux_builders() {
-        located("EQUICORD_TEST_ELF");
+        let Some((_memory, _image, builders)) = located("EQUICORD_TEST_ELF") else {
+            return;
+        };
+        assert_eq!(builders.raster.map(|raster| raster.fourth), Ok(RasterArg::App));
     }
 }

@@ -451,19 +451,11 @@ unsafe extern "C" fn on_profile_workspace(
 fn profile_drop(profile: &Profile) -> Option<usize> {
     let image = Image::loaded(profile.image.0, profile.image.1);
     let (args, _) = abi(&image);
-    let code = image.code()?;
-    let bytes = code.read(code.base, code.size)?;
-    let slots = image.pointer_refs(profile.wrapper);
     // Other callers pass the view on instead; the drop is the call whose first argument
-    // `lea` names the same stack slot the wrapper returned into. Linux calls through the GOT.
-    let mut drops: Vec<usize> = memchr::memchr2_iter(0xE8, 0xFF, bytes)
-        .filter(|&at| at + 6 <= bytes.len())
-        .map(|at| code.base + at)
-        .filter(|&at| match image.read(at, 2) {
-            Some([0xE8, _]) => (at + 5).wrapping_add(image.read_i32(at + 1) as usize) == profile.wrapper,
-            Some([0xFF, 0x15]) => slots.contains(&(at + 6).wrapping_add(image.read_i32(at + 2) as usize)),
-            _ => false,
-        })
+    // `lea` names the same stack slot the wrapper returned into.
+    let mut drops: Vec<usize> = image
+        .callers(profile.wrapper)
+        .into_iter()
         .filter_map(|at| {
             let instructions = code_from(&image, image.function_start(at)?, at + 0x40)?;
             let call = instructions.iter().position(|ins| ins.ip() as usize == at)?;
@@ -516,22 +508,6 @@ fn update_workspace(app: *mut c_void, data: *mut c_void, vtable: &'static Callba
             transmute(modals.update);
         update(app, &id, WORKSPACE_TYPE.as_ptr(), WORKSPACE_TYPE.len(), data, vtable);
     }
-}
-
-// Direct calls of target and, on Linux, calls through its GOT slot.
-pub(super) fn callers(image: &Image, target: usize) -> Vec<usize> {
-    let slots = image.pointer_refs(target);
-    let mut callers = image.call_refs(target);
-    if let Some(code) = image.code().filter(|_| !slots.is_empty()) {
-        let bytes = code.read(code.base, code.size).unwrap_or_default();
-        for at in memchr::memchr_iter(0xFF, &bytes[..bytes.len().saturating_sub(6)]) {
-            let rel = i32::from_le_bytes([bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5]]) as usize;
-            if bytes[at + 1] == 0x15 && slots.contains(&(code.base + at + 6).wrapping_add(rel)) {
-                callers.push(code.base + at);
-            }
-        }
-    }
-    callers
 }
 
 fn api_slot(app: *mut c_void, slot: usize) -> Option<usize> {
@@ -669,7 +645,7 @@ fn prepare_scope(image: &Image) -> Result<usize, String> {
         if !head.iter().any(loads(0)) || !head.iter().any(loads(8)) {
             return Err(format!("{lookup:#x} does not read an app and an entity id"));
         }
-        choose(callers(image, reader), Survivors::One, |site| {
+        choose(image.callers(reader), Survivors::One, |site| {
             host_key_thunk(image, site, args)
         })
         .named("host key thunk")
@@ -730,7 +706,7 @@ fn host_key_thunk(image: &Image, site: usize, args: [Register; 4]) -> Result<usi
     if !pair {
         return Err(format!("{helper:#x} does not return a pair"));
     }
-    let used = callers(image, start).into_iter().any(|caller| {
+    let used = image.callers(start).into_iter().any(|caller| {
         code(image, caller, 0x20).is_ok_and(|after| {
             after.iter().skip(1).take(4).any(|ins| {
                 ins.op_count() > 1 && ins.op1_kind() == OpKind::Register && ins.op1_register() == Register::RDX
@@ -815,7 +791,7 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         ));
     }
     let url = crate::api::users::avatar_url_builder(image)?;
-    let options = callers(image, url).into_iter().any(|site| {
+    let options = image.callers(url).into_iter().any(|site| {
         let Some(start) = image.function_start(site) else {
             return false;
         };
@@ -913,11 +889,13 @@ fn profile_at(image: &Image, api: usize, site: usize) -> Result<Profile, String>
                 })
         })
     };
-    let mut wrappers: Vec<usize> = callers(image, context)
+    let mut wrappers: Vec<usize> = image
+        .callers(context)
         .into_iter()
         .filter_map(|at| direct_calls(image, at, 0x40, true).ok()?.get(1).copied())
         .chain(
-            callers(image, api)
+            image
+                .callers(api)
                 .into_iter()
                 .filter_map(|at| image.function_start(at))
                 .filter(|&wrapper| tests_context(wrapper)),
@@ -1039,7 +1017,8 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
     };
     // Each crate keeps an identical copy of cx.new(|cx| FieldState::new(window, cx)),
     // the only callers that drop that handle right after FieldState::new.
-    let mut copies: Vec<(usize, usize)> = callers(image, state_new)
+    let mut copies: Vec<(usize, usize)> = image
+        .callers(state_new)
         .into_iter()
         .filter(|&at| direct_calls(image, at, 0x40, false).is_ok_and(|calls| calls.get(1) == Some(&drop)))
         .filter_map(|at| image.function_bounds(at))
@@ -1103,7 +1082,8 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
             let [into_any] = into_any[..] else {
                 return Err(format!("TextInput into_any not unique ({} matches)", into_any.len()));
             };
-            let input_child = callers(image, into_any)
+            let input_child = image
+                .callers(into_any)
                 .into_iter()
                 .filter_map(|at| image.function_bounds(at).map(|(start, end)| (at, start, end)))
                 .find(|&(at, start, end)| {
@@ -1946,7 +1926,6 @@ impl Gpui {
             return Err(AvatarOutcome::OutsideRender);
         }
         let basics = BASICS.get().unwrap();
-        let mut div = self.div();
         // SAFETY: the same calls Phoenix's user avatar helper makes, on our buffers. The
         // URL String comes from Phoenix and image_from_string consumes it.
         unsafe {
@@ -1980,10 +1959,11 @@ impl Gpui {
             let mut element = [0u64; 4];
             let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(avatars.into_any);
             into_any(element.as_mut_ptr(), built.0.as_mut_ptr());
+            let mut div = self.div();
             let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
             push(div.0.as_mut_ptr().add(basics.children), element.as_mut_ptr());
+            Ok(div)
         }
-        Ok(div)
     }
 
     // A Mana text input showing value, or placeholder while empty. edited gets the text
@@ -1991,7 +1971,7 @@ impl Gpui {
     // the app and window.
     pub fn text_input(
         &self,
-        mut parent: Div,
+        parent: impl FnOnce() -> Div,
         id: &'static str,
         value: &str,
         placeholder: &str,
@@ -2076,7 +2056,7 @@ impl Gpui {
             let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(inputs.input_new);
             new(input.0.as_mut_ptr(), &fields[id].handle);
             let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(inputs.input_child);
-            child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), input.0.as_mut_ptr());
+            child(out.0.as_mut_ptr(), parent().0.as_mut_ptr(), input.0.as_mut_ptr());
         }
         drop(fields);
         if let Some(text) = changed {
@@ -2086,7 +2066,13 @@ impl Gpui {
     }
 
     // Shows the user's name as a tooltip and opens their profile on click.
-    pub fn profile_button(&self, mut parent: Div, id: &'static str, text: &'static str, user: u64) -> Option<Div> {
+    pub fn profile_button(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        text: &'static str,
+        user: u64,
+    ) -> Option<Div> {
         let &(tooltip, position) = TOOLTIP.get()?;
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
@@ -2116,13 +2102,19 @@ impl Gpui {
                 &PROFILE_CALLBACK,
             );
             let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            child(out.0.as_mut_ptr(), parent().0.as_mut_ptr(), button.0.as_mut_ptr());
         }
         Some(out)
     }
 
     // Opens Phoenix's modal with content(name) as its body.
-    pub fn modal_button(&self, mut parent: Div, id: &'static str, name: &'static str, content: Content) -> Option<Div> {
+    pub fn modal_button(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        name: &'static str,
+        content: Content,
+    ) -> Option<Div> {
         VIEWS.get()?;
         entity_read()?;
         let controls = CONTROLS.get().unwrap();
@@ -2142,7 +2134,7 @@ impl Gpui {
                 &VIEW_CALLBACK,
             );
             let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            child(out.0.as_mut_ptr(), parent().0.as_mut_ptr(), button.0.as_mut_ptr());
         }
         Some(out)
     }
@@ -2152,7 +2144,7 @@ impl Gpui {
     #[allow(clippy::too_many_arguments)]
     pub fn confirm_button(
         &self,
-        parent: Div,
+        parent: impl FnOnce() -> Div,
         label: &'static str,
         variant: u8,
         size: u8,
@@ -2164,7 +2156,7 @@ impl Gpui {
         entity_read()?;
         let action = [ask as *const Ask as usize, 0, 0];
         Some(self.any_button_with(
-            parent,
+            parent(),
             label,
             label,
             variant,
@@ -2179,7 +2171,7 @@ impl Gpui {
 
     pub fn info_button(
         &self,
-        mut parent: Div,
+        parent: impl FnOnce() -> Div,
         id: &'static str,
         name: &'static str,
         content: fn(&'static str) -> (&'static str, &'static str),
@@ -2203,7 +2195,7 @@ impl Gpui {
                 &INFO_CALLBACK,
             );
             let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            child(out.0.as_mut_ptr(), parent().0.as_mut_ptr(), button.0.as_mut_ptr());
         }
         Some(out)
     }
@@ -2322,7 +2314,7 @@ mod tests {
         });
         modals_without_an_entity_read();
         assert!(Gpui
-            .modal_button(Div([0; 0x88]), "settings", "Plugin", content)
+            .modal_button(|| Div([0; 0x88]), "settings", "Plugin", content)
             .is_none());
     }
 
@@ -2333,7 +2325,7 @@ mod tests {
         }
         CONFIRM.get_or_init(|| Confirm::Records { cancel_drop: 0 });
         modals_without_an_entity_read();
-        assert!(Gpui.info_button(Div([0; 0x88]), "info", "Plugin", content).is_none());
+        assert!(Gpui.info_button(|| Div([0; 0x88]), "info", "Plugin", content).is_none());
     }
 
     fn modals_without_an_entity_read() {

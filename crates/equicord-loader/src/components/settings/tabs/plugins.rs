@@ -536,6 +536,45 @@ const VENCORD_PLUGINS: &[&str] = &[
     "XSOverlay",
 ];
 
+// Sorted list of upstream Vencord plugins modified by the Equicord team (`isModified: true`).
+const MODIFIED_VENCORD_PLUGINS: &[&str] = &[
+    "AlwaysExpandRoles",
+    "AlwaysTrust",
+    "AnonymiseFileNames",
+    "BetterFolders",
+    "BetterYouTubeEmbeds",
+    "BlurNSFW",
+    "CallTimer",
+    "Decor",
+    "DevCompanion",
+    "Experiments",
+    "FavoriteEmojiFirst",
+    "MessageClickActions",
+    "MessageLogger",
+    "MoreQuickReactions",
+    "NewGuildSettings",
+    "NoBlockedMessages",
+    "OnePingPerDM",
+    "OpenInApp",
+    "PlatformIndicators",
+    "ReviewDB",
+    "ServerInfo",
+    "ServerListAPI",
+    "ShowHiddenChannels",
+    "ShowMeYourName",
+    "SilentMessageToggle",
+    "SilentTyping",
+    "SortFriends",
+    "TextReplace",
+    "TypingIndicator",
+    "TypingTweaks",
+    "VoiceMessages",
+];
+
+fn is_modified_plugin(name: &str) -> bool {
+    MODIFIED_VENCORD_PLUGINS.binary_search(&name).is_ok()
+}
+
 fn is_vencord_plugin(name: &str) -> bool {
     VENCORD_PLUGINS.binary_search(&name).is_ok()
 }
@@ -593,17 +632,22 @@ pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
     // The switch keeps empty room on its left, so the icon moves toward it instead.
     let icon = g.style(icon, |style| style.px::<1>(style.layout.inset + 24, 7.0));
     #[cfg(any(windows, target_os = "macos"))]
-    let source_icon = if plugin.userplugin {
-        g.hover_icon("icons/User.svg", 18.0, ICON, TEXT)
-    } else if is_vencord_plugin(plugin.name) {
-        g.hover_icon(artwork::VENCORD_BADGE, 18.0, TEXT, TEXT)
-    } else {
-        g.hover_icon(artwork::EQUICORD_BADGE, 18.0, ICON, TEXT)
+    let source_icon = {
+        let asset = if plugin.userplugin {
+            artwork::USERPLUGIN_BADGE
+        } else if is_modified_plugin(plugin.name) {
+            artwork::MODIFIED_BADGE
+        } else if is_vencord_plugin(plugin.name) {
+            artwork::VENCORD_BADGE
+        } else {
+            artwork::EQUICORD_BADGE
+        };
+        g.image(asset, 20.0)
     };
     #[cfg(not(any(windows, target_os = "macos")))]
     let source_icon = g.div();
-    let source_icon = g.style(source_icon, |style| style.px::<1>(style.layout.inset + 24, 7.0));
-    let controls = g.style(row(g, 6.0, START), |style| {
+    let source_icon = g.style(source_icon, |style| style.px::<1>(style.layout.inset + 24, 4.0));
+    let controls = g.style(row(g, 8.0, START), |style| {
         style.put(style.layout.flex_shrink, 0.0f32);
     });
     let controls = g.child(g.child(controls, source_icon), icon);
@@ -1254,6 +1298,8 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
         badges = g.child(badges, chip(g, "Userplugin"));
     } else if matches!(plugin.name, "NoTrack" | "DevTools" | "BuildExpiry") {
         badges = g.child(badges, chip(g, "Native"));
+    } else if is_modified_plugin(plugin.name) {
+        badges = g.child(badges, chip(g, "Modified Vencord"));
     } else if is_vencord_plugin(plugin.name) {
         badges = g.child(badges, chip(g, "Vencord"));
     } else {
@@ -1607,9 +1653,13 @@ mod tests {
     #[test]
     fn vencord_plugins_list_is_sorted_and_accurate() {
         assert!(VENCORD_PLUGINS.windows(2).all(|w| w[0] < w[1]));
+        assert!(MODIFIED_VENCORD_PLUGINS.windows(2).all(|w| w[0] < w[1]));
         assert!(is_vencord_plugin("AccountPanelServerProfile"));
         assert!(is_vencord_plugin("AddAttachments"));
         assert!(is_vencord_plugin("AlwaysAnimate"));
+        assert!(is_modified_plugin("AlwaysExpandRoles"));
+        assert!(is_modified_plugin("AlwaysTrust"));
+        assert!(!is_modified_plugin("AddAttachments"));
         assert!(!is_vencord_plugin("AdvancedPermissions"));
         assert!(!is_vencord_plugin("AltKrispSwitch"));
         assert!(!is_vencord_plugin("AlwaysExpandProfiles"));

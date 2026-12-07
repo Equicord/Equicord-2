@@ -13,11 +13,13 @@ pub const CONTRIBUTOR_EMOJI: &str = "equicord/settings/contributor.png";
 pub const RESTART: &str = "equicord/settings/restart.svg";
 pub const FOLDER: &str = "equicord/settings/folder.svg";
 pub const GITHUB: &str = "equicord/settings/github.svg";
-pub const VENCORD_BADGE: &str = "equicord/settings/vencord-badge.svg";
-pub const EQUICORD_BADGE: &str = "equicord/settings/equicord-badge.svg";
+pub const VENCORD_BADGE: &str = "equicord/settings/vencord-badge.png";
+pub const EQUICORD_BADGE: &str = "equicord/settings/equicord-badge.png";
+pub const MODIFIED_BADGE: &str = "equicord/settings/modified-badge.png";
+pub const USERPLUGIN_BADGE: &str = "equicord/settings/userplugin-badge.png";
 pub const CHEVRON_RIGHT: &str = "equicord/settings/chevron-right.svg";
 // Equicord SpecialCard artwork from sticker 1311070116305436712, wrapped for GPUI.
-static ASSETS: [(&str, &[u8]); 11] = [
+static ASSETS: [(&str, &[u8]); 13] = [
     (DONATIONS, include_bytes!("../assets/donation-pattern.svg")),
     (CONTRIBUTIONS, include_bytes!("../assets/contribution-pattern.svg")),
     (DONOR_EMOJI, include_bytes!("../assets/donor-emoji.png")),
@@ -26,8 +28,10 @@ static ASSETS: [(&str, &[u8]); 11] = [
     (RESTART, include_bytes!("../assets/restart-icon.svg")),
     (FOLDER, include_bytes!("../assets/folder-icon.svg")),
     (GITHUB, include_bytes!("../assets/github-icon.svg")),
-    (VENCORD_BADGE, include_bytes!("../assets/vencord-badge.svg")),
-    (EQUICORD_BADGE, include_bytes!("../assets/equicord-badge.svg")),
+    (VENCORD_BADGE, include_bytes!("../assets/vencord-badge.png")),
+    (EQUICORD_BADGE, include_bytes!("../assets/equicord-badge.png")),
+    (MODIFIED_BADGE, include_bytes!("../assets/modified-badge.png")),
+    (USERPLUGIN_BADGE, include_bytes!("../assets/userplugin-badge.png")),
     (CHEVRON_RIGHT, include_bytes!("../assets/chevron-right.svg")),
 ];
 // Images fetched at run time, such as plugin author avatars.

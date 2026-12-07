@@ -9,7 +9,8 @@
 //     * Replaces the "Discord" window title prefix when `Title` is enabled
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::settings_model;
 use crate::plugins::devtools;
@@ -37,6 +38,8 @@ static ORIG_SET_TITLE: AtomicUsize = AtomicUsize::new(0);
 static SEL_TYPE: AtomicUsize = AtomicUsize::new(0);
 static SEL_MODIFIERS: AtomicUsize = AtomicUsize::new(0);
 static SEL_KEY_CODE: AtomicUsize = AtomicUsize::new(0);
+static SEL_BUTTON_NUMBER: AtomicUsize = AtomicUsize::new(0);
+static LAST_MIDDLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 static SEL_UTF8_STRING: AtomicUsize = AtomicUsize::new(0);
 static SEL_STRING_WITH_UTF8: AtomicUsize = AtomicUsize::new(0);
 static SEL_SET_BG_COLOR: AtomicUsize = AtomicUsize::new(0);
@@ -45,12 +48,31 @@ static CLS_NSSTRING: AtomicUsize = AtomicUsize::new(0);
 static CLS_NSCOLOR: AtomicUsize = AtomicUsize::new(0);
 
 const NS_EVENT_TYPE_KEY_DOWN: u64 = 10;
+const NS_EVENT_TYPE_OTHER_MOUSE_DOWN: u64 = 25;
+const NS_EVENT_TYPE_OTHER_MOUSE_UP: u64 = 26;
 const MOD_SHIFT: u64 = 1 << 17;
 const MOD_CTRL: u64 = 1 << 18;
 const MOD_OPT: u64 = 1 << 19;
 const MOD_CMD: u64 = 1 << 20;
 const KEY_I: u16 = 34; // kVK_ANSI_I
 const KEY_F1: u16 = 122; // kVK_F1
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Milliseconds elapsed since the last AppKit middle mouse button (`buttonNumber == 2`)
+/// down/up event, or `u64::MAX` if no middle-click has been observed yet.
+pub fn ms_since_middle_click() -> u64 {
+    let last = LAST_MIDDLE_CLICK_MS.load(Ordering::Acquire);
+    if last == 0 {
+        return u64::MAX;
+    }
+    now_ms().saturating_sub(last)
+}
 
 #[inline]
 unsafe fn msg_send_u64(obj: Id, sel: Sel) -> u64 {
@@ -106,6 +128,11 @@ extern "C" fn send_event_detour(this: Id, sel: Sel, event: Id) {
                 }
             } else if code == KEY_F1 && settings_model::get_or("plugins.NoF1.enabled", false) {
                 return;
+            }
+        } else if ev_type == NS_EVENT_TYPE_OTHER_MOUSE_DOWN || ev_type == NS_EVENT_TYPE_OTHER_MOUSE_UP {
+            let sel_btn = SEL_BUTTON_NUMBER.load(Ordering::Relaxed) as Sel;
+            if !sel_btn.is_null() && unsafe { msg_send_u64(event, sel_btn) } == 2 {
+                LAST_MIDDLE_CLICK_MS.store(now_ms(), Ordering::Release);
             }
         }
     }
@@ -215,6 +242,7 @@ pub fn install() -> String {
         SEL_TYPE.store(sel_registerName(c"type".as_ptr()) as usize, Ordering::Relaxed);
         SEL_MODIFIERS.store(sel_registerName(c"modifierFlags".as_ptr()) as usize, Ordering::Relaxed);
         SEL_KEY_CODE.store(sel_registerName(c"keyCode".as_ptr()) as usize, Ordering::Relaxed);
+        SEL_BUTTON_NUMBER.store(sel_registerName(c"buttonNumber".as_ptr()) as usize, Ordering::Relaxed);
         SEL_UTF8_STRING.store(sel_registerName(c"UTF8String".as_ptr()) as usize, Ordering::Relaxed);
         SEL_STRING_WITH_UTF8.store(
             sel_registerName(c"stringWithUTF8String:".as_ptr()) as usize,
@@ -250,7 +278,7 @@ pub fn install() -> String {
             &ORIG_SET_TITLE,
         );
         format!(
-            "macos_appkit: sendEvent={} (DevTools hotkey + NoF1), dockBadge={} (NoSystemBadge), windowTitle={} (Title)",
+            "macos_appkit: sendEvent={} (DevTools hotkey + NoF1 + MiddleClickTweaks), dockBadge={} (NoSystemBadge), windowTitle={} (Title)",
             ev, badge, title
         )
     }

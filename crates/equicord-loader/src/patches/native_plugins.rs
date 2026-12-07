@@ -12,17 +12,27 @@
 // - `NeverPausePreviews`    (Client::set_app_visible + VideoWants::set_window_visible -> visible=1)
 // - `BetterUploadButton`    (ChatPane::on_attach_click -> swap single-click / double-click)
 // - `NoTypingAnimation`     (TypingDots::render + run_pulse_animation -> zero stack-local Duration)
+// - `GifPaste`              (ChatPaneView::on_gif_picked -> native insert_into_composer flag)
+// - `BetterFolders`         (toggle_guild_folder + set_guild_folder_expanded + collapse_all)
+// - `MiddleClickTweaks`     (AppKit middle-click timestamp + MacPlatform/Platform open_url)
+// - `BlurNSFW`              (classify_obscure_reason -> ObscureReason::Spoiler in NSFW channels)
+// - `BetterGifPicker`       (GifPicker::load_favorites + GifPicker::new LR -> Favorites view)
+// - `CleanerChannelGroups`  (live TBZ->B patch hiding unread channels in collapsed categories)
+// - `PlainFolderIcon`       (live B.GE->B patch forcing native plain folder icon)
+// - `ColorSighted`          (status_morph_geometry -> plain circle + artwork.rs SVG remap)
+// - `NoRoleHeaders`         (member_group_header_height + MemberList row renderer empty div)
 //
 // Zero hex byte patterns: every target is anchored by unique string literals,
 // panic `Location`s, ADRP+ADD xrefs, vtable slots, and deterministic call-graph hops.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::api::settings_model;
+use crate::components::gpui::{self, Gpui};
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
@@ -45,11 +55,29 @@ static VIDEO_VISIBLE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static UPLOAD_BTN_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static TYPING_DOTS_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PULSE_ANIM_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static GIF_PASTE_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static TOGGLE_FOLDER_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static SET_FOLDER_EXP_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static COLLAPSE_ALL_FOLDERS_FN: AtomicUsize = AtomicUsize::new(0);
+static MAC_OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static PLATFORM_OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static BLUR_NSFW_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static GIF_LOAD_FAVS_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static GIF_PICKER_NEW_START: AtomicUsize = AtomicUsize::new(0);
+static GIF_PICKER_NEW_END: AtomicUsize = AtomicUsize::new(0);
+static GIF_PICKER_MODE_OFF: AtomicUsize = AtomicUsize::new(0);
+static COLOR_SIGHTED_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static ROLE_HEADER_HEIGHT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static ROLE_HEADER_ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 // Live-patchable `mov w8, #0x43480000` (200.0f32) addresses for VolumeBooster.
 static VOL_CLAMP_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 // Live-patchable `fmov s1, #2.0` (`0x1e201001`) addresses for UnlockedAvatarZoom.
 static ZOOM_CLAMP_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+// Live-patchable `(addr, orig_word, enabled_word)` for CleanerChannelGroups.
+static CLEANER_GROUPS_SITE: Mutex<Option<(usize, u32, u32)>> = Mutex::new(None);
+// Live-patchable `(addr, orig_word, enabled_word)` for PlainFolderIcon.
+static PLAIN_FOLDER_SITE: Mutex<Option<(usize, u32, u32)>> = Mutex::new(None);
 
 fn read_u32(image: &Image, addr: usize) -> Option<u32> {
     Some(u32::from_le_bytes(image.read(addr, 4)?.try_into().ok()?))
@@ -1535,7 +1563,1032 @@ core::arch::global_asm!(
 extern "C" {
     fn eq_typing_dots_entry();
     fn eq_pulse_anim_entry();
+    fn eq_gif_load_favs_entry();
+    fn eq_role_header_row_entry();
 }
+
+// ---------------------------------------------------------------------------
+// ARM64 architectural instruction decoders (used for live single-word patches
+// and dynamic struct field offset recovery — zero hex byte patterns)
+// ---------------------------------------------------------------------------
+
+fn encode_b(delta_bytes: i64) -> Option<u32> {
+    if delta_bytes & 3 != 0 {
+        return None;
+    }
+    let imm26 = delta_bytes >> 2;
+    if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
+        return None;
+    }
+    Some(0x1400_0000 | ((imm26 as u32) & 0x03ff_ffff))
+}
+
+fn decode_tbz(w: u32) -> Option<(u8, u8, i64)> {
+    // TBZ Rt, #bit, label: op=0110110 (bit 24 == 0, bits 30..25 == 0b011011)
+    if (w & 0x7f00_0000) != 0x3600_0000 {
+        return None;
+    }
+    let rt = (w & 0x1f) as u8;
+    let bit = (((w >> 31) << 5) | ((w >> 19) & 0x1f)) as u8;
+    let raw = ((w >> 5) & 0x3fff) as i32;
+    let imm14 = if (raw & 0x2000) != 0 { raw | !0x3fff } else { raw };
+    Some((rt, bit, (imm14 as i64) * 4))
+}
+
+fn decode_b_ge(w: u32) -> Option<i64> {
+    // B.GE label: 01010100 imm19 0 1010 (cond = 0xa)
+    if (w & 0xff00_001f) != 0x5400_000a {
+        return None;
+    }
+    let raw = ((w >> 5) & 0x7_ffff) as i32;
+    let imm19 = if (raw & 0x4_0000) != 0 { raw | !0x7_ffff } else { raw };
+    Some((imm19 as i64) * 4)
+}
+
+fn decode_ldrb_uimm(w: u32) -> Option<(u8, u8, usize)> {
+    // LDRB Wt, [Xn, #pimm]: 00 111 0 01 01 imm12 Rn Rt
+    if (w & 0xffc0_0000) != 0x3940_0000 {
+        return None;
+    }
+    let rt = (w & 0x1f) as u8;
+    let rn = ((w >> 5) & 0x1f) as u8;
+    let imm = ((w >> 10) & 0xfff) as usize;
+    Some((rt, rn, imm))
+}
+
+fn decode_cmp_w_imm(w: u32) -> Option<(u8, u32)> {
+    // CMP Wn, #imm12 (SUBS WZR, Wn, #imm12, shift=0): 011 10001 00 imm12 Rn 11111
+    if (w & 0xffc0_001f) != 0x7100_001f {
+        return None;
+    }
+    let rn = ((w >> 5) & 0x1f) as u8;
+    let imm = (w >> 10) & 0xfff;
+    Some((rn, imm))
+}
+
+fn decode_movz_w(w: u32) -> Option<(u8, u16, u8)> {
+    if (w & 0xff80_0000) != 0x5280_0000 {
+        return None;
+    }
+    let rd = (w & 0x1f) as u8;
+    let imm16 = ((w >> 5) & 0xffff) as u16;
+    let hw = ((w >> 21) & 0x3) as u8;
+    Some((rd, imm16, hw))
+}
+
+fn decode_movk_w(w: u32) -> Option<(u8, u16, u8)> {
+    if (w & 0xff80_0000) != 0x7280_0000 {
+        return None;
+    }
+    let rd = (w & 0x1f) as u8;
+    let imm16 = ((w >> 5) & 0xffff) as u16;
+    let hw = ((w >> 21) & 0x3) as u8;
+    Some((rd, imm16, hw))
+}
+
+fn is_fcmp_sn_s0(w: u32) -> bool {
+    // FCMP Sn, S0: 000 11110 00 1 Rm(00000) 00 1000 Rn 00000
+    (w & 0xffff_fc1f) == 0x1e20_2000
+}
+
+fn unique_caller_of(image: &Image, func: usize, label: &str) -> Result<usize, String> {
+    let mut callers: Vec<usize> = image
+        .call_refs(func)
+        .into_iter()
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    match callers[..] {
+        [only] => Ok(only),
+        _ => Err(format!("{label} not unique ({} matches)", callers.len())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. GifPaste — `<ChatPaneView as PanePickers>::on_gif_picked`
+// ---------------------------------------------------------------------------
+
+pub fn locate_gif_paste(image: &Image) -> Result<usize, String> {
+    let fns = functions_referencing(
+        image,
+        b"<discord_desktop_chat::chat::pane::ChatPaneView as discord_desktop_chat::chat::pane_pickers::PanePickers>::chat_send_gif_link::{{closure}}",
+    );
+    if fns.len() != 1 {
+        return Err(format!("chat_send_gif_link closure not unique ({} matches)", fns.len()));
+    }
+    let closure_fn = *fns.iter().next().unwrap();
+    let spawn_fn = unique_caller_of(image, closure_fn, "chat_send_gif_link spawn")?;
+    let send_fn = unique_caller_of(image, spawn_fn, "chat_send_gif_link")?;
+    let inner_fn = unique_caller_of(image, send_fn, "on_gif_picked inner")?;
+    unique_caller_of(image, inner_fn, "PanePickers::on_gif_picked vtable thunk")
+}
+
+extern "C" fn gif_paste_detour(
+    pane: *mut c_void,
+    url: *mut c_void,
+    title: *mut c_void,
+    meta: *mut c_void,
+    insert_into_composer: usize,
+    win: *mut c_void,
+    cx: *mut c_void,
+) {
+    let effective = if settings_model::get_or("plugins.GifPaste.enabled", false) {
+        // Normal click inserts the GIF URL into the composer; Shift+click inverts to send.
+        insert_into_composer ^ 1
+    } else {
+        insert_into_composer
+    };
+    let orig = GIF_PASTE_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        usize,
+        *mut c_void,
+        *mut c_void,
+    ) = unsafe { std::mem::transmute(orig) };
+    f(pane, url, title, meta, effective, win, cx);
+}
+
+// ---------------------------------------------------------------------------
+// 15. BetterFolders — `toggle_guild_folder` + `collapse_all_guild_folders`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct BetterFoldersTargets {
+    pub toggle_guild_folder: usize,
+    pub collapse_all_guild_folders: usize,
+    pub set_guild_folder_expanded: usize,
+}
+
+pub fn locate_better_folders(image: &Image) -> Result<BetterFoldersTargets, String> {
+    let fns = functions_referencing(image, b"guild_folder_clicked");
+    if fns.len() != 1 {
+        return Err(format!("guild_folder_clicked logger not unique ({} matches)", fns.len()));
+    }
+    let track_fn = unique_caller_of(image, *fns.iter().next().unwrap(), "track_guild_folder_clicked")?;
+    let toggle = unique_caller_of(image, track_fn, "toggle_guild_folder")?;
+    let Some((ts, te)) = image.function_bounds(toggle) else {
+        return Err("toggle_guild_folder missing bounds".to_owned());
+    };
+    let mut toggle_callees: BTreeSet<usize> = image
+        .calls_in(ts, te)
+        .into_iter()
+        .map(|(_, c)| follow_tail_branches(image, c))
+        .collect();
+    for (_, c) in image.calls_in(ts, te) {
+        toggle_callees.insert(c);
+    }
+
+    // Both `load_expanded_folders` and `save_expanded_folders` (called by `toggle`)
+    // load the `"guilds_bar.expanded_folders"` pref descriptor via `ADRP+ADD`.
+    // Its exact 3 `lea_refs` are `[collapse_all, save, load]`.
+    let mut pref_descs: BTreeSet<usize> = BTreeSet::new();
+    for &callee in &toggle_callees {
+        let Some((cs, ce)) = image.function_bounds(callee) else {
+            continue;
+        };
+        for (_, target) in adrp_add_targets(image, cs, ce) {
+            if let Some(str_ptr) = read_vtable_fn(image, target) {
+                if image.read(str_ptr, 27) == Some(b"guilds_bar.expanded_folders") {
+                    pref_descs.insert(target);
+                }
+            }
+        }
+    }
+    if pref_descs.len() != 1 {
+        return Err(format!(
+            "guilds_bar.expanded_folders pref descriptor not unique ({} matches)",
+            pref_descs.len()
+        ));
+    }
+    let desc = *pref_descs.iter().next().unwrap();
+    let mut desc_users: Vec<usize> = image
+        .lea_refs(desc)
+        .into_iter()
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    desc_users.sort_unstable();
+    desc_users.dedup();
+    if desc_users.len() != 3 {
+        return Err(format!(
+            "guilds_bar.expanded_folders users expected 3, got {}",
+            desc_users.len()
+        ));
+    }
+    let not_called_by_toggle: Vec<usize> = desc_users
+        .iter()
+        .copied()
+        .filter(|f| !toggle_callees.contains(f))
+        .collect();
+    let [collapse_all] = not_called_by_toggle[..] else {
+        return Err(format!(
+            "collapse_all_guild_folders not unique ({} matches)",
+            not_called_by_toggle.len()
+        ));
+    };
+
+    let mut set_expanded_hits = Vec::new();
+    for &user in &desc_users {
+        if user == collapse_all {
+            continue;
+        }
+        let mut callers: Vec<usize> = image
+            .call_refs(user)
+            .into_iter()
+            .filter_map(|site| image.function_start(site))
+            .collect();
+        callers.sort_unstable();
+        callers.dedup();
+        if callers.len() == 2 && callers.contains(&toggle) {
+            for c in callers {
+                if c != toggle {
+                    set_expanded_hits.push(c);
+                }
+            }
+        }
+    }
+    set_expanded_hits.sort_unstable();
+    set_expanded_hits.dedup();
+    let [set_expanded] = set_expanded_hits[..] else {
+        return Err(format!(
+            "set_guild_folder_expanded not unique ({} matches)",
+            set_expanded_hits.len()
+        ));
+    };
+
+    Ok(BetterFoldersTargets {
+        toggle_guild_folder: toggle,
+        collapse_all_guild_folders: collapse_all,
+        set_guild_folder_expanded: set_expanded,
+    })
+}
+
+fn better_folders_close_others() -> bool {
+    settings_model::get_or("plugins.BetterFolders.enabled", false)
+        && settings_model::get_or("plugins.BetterFolders.closeOthers", false)
+}
+
+extern "C" fn toggle_guild_folder_detour(client: *mut c_void, folder_id: u64, was_expanded: u8) -> u8 {
+    if was_expanded == 0 && !client.is_null() && better_folders_close_others() {
+        let collapse = COLLAPSE_ALL_FOLDERS_FN.load(Ordering::Acquire);
+        if collapse != 0 {
+            let f: extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(collapse) };
+            f(client);
+        }
+    }
+    let orig = TOGGLE_FOLDER_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*mut c_void, u64, u8) -> u8 = unsafe { std::mem::transmute(orig) };
+    f(client, folder_id, was_expanded)
+}
+
+extern "C" fn set_guild_folder_expanded_detour(client: *mut c_void, folder_id: u64, expanded: u8) {
+    if expanded != 0 && !client.is_null() && better_folders_close_others() {
+        let collapse = COLLAPSE_ALL_FOLDERS_FN.load(Ordering::Acquire);
+        if collapse != 0 {
+            let f: extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(collapse) };
+            f(client);
+        }
+    }
+    let orig = SET_FOLDER_EXP_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*mut c_void, u64, u8) = unsafe { std::mem::transmute(orig) };
+    f(client, folder_id, expanded);
+}
+
+// ---------------------------------------------------------------------------
+// 16. MiddleClickTweaks — `MacPlatform::open_url` + `discord_desktop_platform::open_url`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct MiddleClickTweaksTargets {
+    pub mac_open_url: usize,
+    pub platform_open_url: usize,
+}
+
+pub fn locate_middle_click_tweaks(image: &Image) -> Result<MiddleClickTweaksTargets, String> {
+    let shims = functions_referencing(image, b"openURL:\0");
+    if shims.len() != 1 {
+        return Err(format!("NSWorkspace::openURL: shim not unique ({} matches)", shims.len()));
+    }
+    let shim = *shims.iter().next().unwrap();
+    let mut callers: Vec<usize> = image
+        .call_refs(shim)
+        .into_iter()
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    let gpui_refs = functions_referencing(image, b"gpui_macos::platform");
+    let plat_refs = functions_referencing(image, b"NSWorkspace found no application to open it");
+    let mac_hits: Vec<usize> = callers.iter().copied().filter(|f| gpui_refs.contains(f)).collect();
+    let plat_hits: Vec<usize> = callers.iter().copied().filter(|f| plat_refs.contains(f)).collect();
+    let [mac_open_url] = mac_hits[..] else {
+        return Err(format!("MacPlatform::open_url not unique ({} matches)", mac_hits.len()));
+    };
+    let [platform_open_url] = plat_hits[..] else {
+        return Err(format!(
+            "discord_desktop_platform::open_url not unique ({} matches)",
+            plat_hits.len()
+        ));
+    };
+    Ok(MiddleClickTweaksTargets {
+        mac_open_url,
+        platform_open_url,
+    })
+}
+
+fn is_media_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("cdn.discordapp.com/")
+        || lower.contains("media.discordapp.net/")
+        || lower.contains("images-ext-")
+        || lower.contains("tenor.com/")
+        || lower.contains("giphy.com/")
+    {
+        return true;
+    }
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".mp4", ".webm", ".mov", ".m4v", ".mp3",
+        ".ogg", ".wav", ".flac",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext))
+}
+
+fn should_block_middle_click_url(url_ptr: *const u8, url_len: usize) -> bool {
+    if !settings_model::get_or("plugins.MiddleClickTweaks.enabled", false) {
+        return false;
+    }
+    let scope = settings_model::value("plugins.MiddleClickTweaks.openScope")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "none".to_owned());
+    if scope == "none" {
+        return false;
+    }
+    let threshold = settings_model::value("plugins.MiddleClickTweaks.pasteThreshold")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .max(250);
+    #[cfg(target_os = "macos")]
+    if crate::patches::macos_appkit::ms_since_middle_click() > threshold {
+        return false;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = threshold;
+        return false;
+    }
+    let url = if !url_ptr.is_null() && url_len > 0 && url_len <= 16_384 {
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(url_ptr, url_len) }).unwrap_or("")
+    } else {
+        ""
+    };
+    match scope.as_str() {
+        "both" => true,
+        "media" => is_media_url(url),
+        "links" => !is_media_url(url),
+        _ => false,
+    }
+}
+
+extern "C" fn mac_open_url_detour(platform: *const c_void, url_ptr: *const u8, url_len: usize) {
+    if should_block_middle_click_url(url_ptr, url_len) {
+        return;
+    }
+    let orig = MAC_OPEN_URL_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*const c_void, *const u8, usize) = unsafe { std::mem::transmute(orig) };
+    f(platform, url_ptr, url_len);
+}
+
+extern "C" fn platform_open_url_detour(url_ptr: *const u8, url_len: usize) -> *mut c_void {
+    if should_block_middle_click_url(url_ptr, url_len) {
+        return std::ptr::null_mut();
+    }
+    let orig = PLATFORM_OPEN_URL_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*const u8, usize) -> *mut c_void = unsafe { std::mem::transmute(orig) };
+    f(url_ptr, url_len)
+}
+
+// ---------------------------------------------------------------------------
+// 17. BlurNSFW — `libdiscord` `classify_obscure_reason`
+// ---------------------------------------------------------------------------
+
+pub fn locate_blur_nsfw(image: &Image) -> Result<usize, String> {
+    let spoiler_fns = functions_referencing(image, b"SPOILER_");
+    let mut to_obscure_inputs = Vec::new();
+    for f in spoiler_fns {
+        let Some((s, e)) = image.function_bounds(f) else {
+            continue;
+        };
+        if e - s > 0x80 {
+            continue;
+        }
+        let mut callers: Vec<usize> = image
+            .call_refs(f)
+            .into_iter()
+            .filter_map(|site| image.function_start(site))
+            .collect();
+        callers.sort_unstable();
+        callers.dedup();
+        for c in callers {
+            let mut cc: Vec<usize> = image
+                .call_refs(c)
+                .into_iter()
+                .filter_map(|site| image.function_start(site))
+                .collect();
+            cc.sort_unstable();
+            cc.dedup();
+            if cc.len() >= 8 {
+                to_obscure_inputs.push(c);
+            }
+        }
+    }
+    to_obscure_inputs.sort_unstable();
+    to_obscure_inputs.dedup();
+    let [to_obscure] = to_obscure_inputs[..] else {
+        return Err(format!(
+            "Attachment::to_obscure_input not unique ({} matches)",
+            to_obscure_inputs.len()
+        ));
+    };
+
+    let mut hits = Vec::new();
+    for site in image.call_refs(to_obscure) {
+        let Some((fs, fe)) = image.function_bounds(site) else {
+            continue;
+        };
+        let calls = image.calls_in(fs, fe);
+        for pair in calls.windows(2) {
+            if pair[0].1 != to_obscure {
+                continue;
+            }
+            let cand = pair[1].1;
+            let Some((cs, ce)) = image.function_bounds(cand) else {
+                continue;
+            };
+            if ce - cs > 0x48 {
+                continue;
+            }
+            // `classify_obscure_reason` ends in a tail-branch `B leaf` where `leaf`
+            // selects `ObscureReason::Spoiler` (`mov w?, #4`).
+            let mut pc = cs;
+            while pc + 4 <= ce {
+                if let Some(w) = read_u32(image, pc) {
+                    if let Ins::B(leaf) = arm64::decode(w, pc) {
+                        if (leaf < cs || leaf >= ce) && image.function_bounds(leaf).is_some_and(|(ls, le)| {
+                            le - ls <= 0x80
+                                && (ls..le).step_by(4).any(|p| {
+                                    read_u32(image, p).is_some_and(|lw| decode_movz_w(lw).is_some_and(|(_, imm, hw)| imm == 4 && hw == 0))
+                                })
+                        }) {
+                            hits.push(cand);
+                        }
+                    }
+                }
+                pc += 4;
+            }
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    match hits[..] {
+        [target] => Ok(target),
+        _ => Err(format!("classify_obscure_reason not unique ({} matches)", hits.len())),
+    }
+}
+
+fn should_blur_active_nsfw_channel() -> bool {
+    if !settings_model::get_or("plugins.BlurNSFW.enabled", false) {
+        return false;
+    }
+    let blur_amount = settings_model::value("plugins.BlurNSFW.blurAmount")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(10.0);
+    if blur_amount <= 0.0 {
+        return false;
+    }
+    let ctx = crate::api::extensions::live_context();
+    if ctx.channel_id == 0 {
+        return false;
+    }
+    let ch_id = ctx.channel_id.to_string();
+    let ch = crate::api::state::query("channel", &ch_id, "");
+    let parent_id = ch["parent_id"].as_str().unwrap_or("");
+
+    let ignored = settings_model::value("plugins.BlurNSFW.ignoredChannels")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if !ignored.is_empty() {
+        for tok in ignored.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+            let t = tok.trim();
+            if !t.is_empty() && (t == ch_id || (!parent_id.is_empty() && t == parent_id)) {
+                return false;
+            }
+        }
+    }
+    if settings_model::get_or("plugins.BlurNSFW.blurAllChannels", false) {
+        return true;
+    }
+    if ch["nsfw"].as_bool() == Some(true) {
+        return true;
+    }
+    if !parent_id.is_empty() {
+        let parent = crate::api::state::query("channel", parent_id, "");
+        if parent["nsfw"].as_bool() == Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
+extern "C" fn blur_nsfw_detour(policy: *const c_void, channel_ctx: u8, media_input: *const c_void) -> u8 {
+    let orig = BLUR_NSFW_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*const c_void, u8, *const c_void) -> u8 = unsafe { std::mem::transmute(orig) };
+    let res = f(policy, channel_ctx, media_input);
+    if res == 0xff && should_blur_active_nsfw_channel() {
+        return 4; // ObscureReason::Spoiler
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// 18. BetterGifPicker — `GifPicker::load_favorites` + caller-LR `GifPicker::new`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct BetterGifPickerTargets {
+    pub load_favorites: usize,
+    pub gif_picker_new_start: usize,
+    pub gif_picker_new_end: usize,
+    pub mode_off: usize,
+}
+
+pub fn locate_better_gif_picker(image: &Image) -> Result<BetterGifPickerTargets, String> {
+    let fav_cl = functions_referencing(
+        image,
+        b"discord_desktop_expressions::chat::gif_picker::GifPicker::load_favorites::{{closure}}",
+    );
+    if fav_cl.len() != 1 {
+        return Err(format!("GifPicker::load_favorites closure not unique ({} matches)", fav_cl.len()));
+    }
+    let fav_spawn = unique_caller_of(image, *fav_cl.iter().next().unwrap(), "load_favorites spawn")?;
+    let load_favorites = unique_caller_of(image, fav_spawn, "GifPicker::load_favorites")?;
+
+    let fp_cl = functions_referencing(
+        image,
+        b"discord_desktop_expressions::chat::gif_picker::GifPicker::fetch_front_page::{{closure}}",
+    );
+    if fp_cl.len() != 1 {
+        return Err(format!("GifPicker::fetch_front_page closure not unique ({} matches)", fp_cl.len()));
+    }
+    let fp_spawn = unique_caller_of(image, *fp_cl.iter().next().unwrap(), "fetch_front_page spawn")?;
+    let gif_picker_new = unique_caller_of(image, fp_spawn, "GifPicker::new")?;
+    let Some((gif_picker_new_start, gif_picker_new_end)) = image.function_bounds(gif_picker_new) else {
+        return Err("GifPicker::new missing bounds".to_owned());
+    };
+
+    // Dynamically recover the `GifPicker` view-mode field offset (`+0x30c`) from
+    // `on_search_changed` (a caller of `load_favorites` checking `self.mode == 4` Favorites).
+    let mut mode_offs = Vec::new();
+    for site in image.call_refs(load_favorites) {
+        let Some((cs, ce)) = image.function_bounds(site) else {
+            continue;
+        };
+        if cs == gif_picker_new_start || ce - cs <= 0x20 {
+            continue;
+        }
+        let mut pc = cs;
+        while pc + 8 <= ce {
+            if let Some(w0) = read_u32(image, pc) {
+                if let Some((rt, _rn, imm)) = decode_ldrb_uimm(w0) {
+                    if (0x100..=0x800).contains(&imm) {
+                        let matched = [4usize, 8].into_iter().any(|off| {
+                            pc + off + 4 <= ce
+                                && read_u32(image, pc + off)
+                                    .and_then(decode_cmp_w_imm)
+                                    .is_some_and(|(crn, cimm)| crn == rt && cimm == 4)
+                        });
+                        if matched {
+                            mode_offs.push(imm);
+                        }
+                    }
+                }
+            }
+            pc += 4;
+        }
+    }
+    mode_offs.sort_unstable();
+    mode_offs.dedup();
+    let [mode_off] = mode_offs[..] else {
+        return Err(format!("GifPicker mode_off not unique ({} matches)", mode_offs.len()));
+    };
+
+    Ok(BetterGifPickerTargets {
+        load_favorites,
+        gif_picker_new_start,
+        gif_picker_new_end,
+        mode_off,
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_gif_load_favs_detour(
+    this: *mut u8,
+    query: *mut c_void,
+    mut track_viewed: u8,
+    cx: *mut c_void,
+    caller_lr: usize,
+) {
+    let new_s = GIF_PICKER_NEW_START.load(Ordering::Relaxed);
+    let new_e = GIF_PICKER_NEW_END.load(Ordering::Relaxed);
+    let mode_off = GIF_PICKER_MODE_OFF.load(Ordering::Relaxed);
+    if !this.is_null()
+        && mode_off != 0
+        && track_viewed == 0
+        && caller_lr >= new_s
+        && caller_lr < new_e
+        && settings_model::get_or("plugins.BetterGifPicker.enabled", false)
+    {
+        // SAFETY: `this` is a live `&mut GifPicker` inside `GifPicker::new`,
+        // `mode_off` was dynamically decoded from `GifPicker::on_search_changed`,
+        // and `[4, 1]` matches `GifPicker::select_favorites` (`Favorites` + active flag).
+        unsafe {
+            *this.add(mode_off) = 4;
+            *this.add(mode_off + 1) = 1;
+        }
+        track_viewed = 1;
+    }
+    let orig = GIF_LOAD_FAVS_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*mut u8, *mut c_void, u8, *mut c_void) = unsafe { std::mem::transmute(orig) };
+    f(this, query, track_viewed, cx);
+}
+
+// ---------------------------------------------------------------------------
+// 19. CleanerChannelGroups — live `TBZ -> B` patch on collapsed-category pass
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct LivePatchTarget {
+    pub site: usize,
+    pub orig_word: u32,
+    pub enabled_word: u32,
+}
+
+pub fn locate_cleaner_channel_groups(image: &Image) -> Result<LivePatchTarget, String> {
+    let cat_menus = functions_referencing(image, b"COLLAPSE_CATEGORY");
+    if cat_menus.len() != 1 {
+        return Err(format!("COLLAPSE_CATEGORY menu not unique ({} matches)", cat_menus.len()));
+    }
+    let cat_menu = *cat_menus.iter().next().unwrap();
+    let Some((ms, me)) = image.function_bounds(cat_menu) else {
+        return Err("COLLAPSE_CATEGORY menu missing bounds".to_owned());
+    };
+    let mut vis_fns = Vec::new();
+    let mut direct_callees: Vec<usize> = image.calls_in(ms, me).into_iter().map(|(_, c)| c).collect();
+    direct_callees.sort_unstable();
+    direct_callees.dedup();
+    for callee in direct_callees {
+        for site in image.call_refs(callee) {
+            let Some((fs, fe)) = image.function_bounds(site) else {
+                continue;
+            };
+            // Check for the `0x0029dc21` text/announcement/forum channel-type bitmask
+            // (`movz wR, #0xdc21` + `movk wR, #0x29, lsl #16`).
+            let mut pc = fs;
+            while pc + 8 <= fe {
+                if let (Some(w0), Some(w1)) = (read_u32(image, pc), read_u32(image, pc + 4)) {
+                    if let (Some((r0, 0xdc21, 0)), Some((r1, 0x0029, 1))) = (decode_movz_w(w0), decode_movk_w(w1)) {
+                        if r0 == r1 {
+                            vis_fns.push((fs, fe, pc + 4));
+                            break;
+                        }
+                    }
+                }
+                pc += 4;
+            }
+        }
+    }
+    vis_fns.sort_unstable();
+    vis_fns.dedup();
+    let [(fs, fe, movk_pc)] = vis_fns[..] else {
+        return Err(format!(
+            "collapsed-category visibility pass not unique ({} matches)",
+            vis_fns.len()
+        ));
+    };
+    let _ = fs;
+    // After `movk wR, #0x29, lsl #16`, the 2nd `TBZ w?, #0, +delta` (preceded by `LDRB`)
+    // is the `if !is_unread { hide_in_collapsed }` guard.
+    let mut tbz_count = 0usize;
+    let mut pc = movk_pc + 4;
+    let scan_end = (movk_pc + 96).min(fe);
+    while pc + 4 <= scan_end {
+        if let Some(w) = read_u32(image, pc) {
+            if let Some((_rt, 0, delta)) = decode_tbz(w) {
+                tbz_count += 1;
+                if tbz_count == 2 {
+                    let enabled_word = encode_b(delta)
+                        .ok_or_else(|| format!("CleanerChannelGroups: out-of-range TBZ delta {delta}"))?;
+                    return Ok(LivePatchTarget {
+                        site: pc,
+                        orig_word: w,
+                        enabled_word,
+                    });
+                }
+            }
+        }
+        pc += 4;
+    }
+    Err("CleanerChannelGroups: unread TBZ guard not found".to_owned())
+}
+
+#[cfg(target_arch = "aarch64")]
+fn apply_cleaner_channel_groups() {
+    let site = *CLEANER_GROUPS_SITE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((addr, orig_word, enabled_word)) = site else {
+        return;
+    };
+    let enabled = settings_model::get_or("plugins.CleanerChannelGroups.enabled", false);
+    let word = if enabled { enabled_word } else { orig_word };
+    let _ = unsafe { crate::utils::sys::write_code(addr, &word.to_le_bytes()) };
+}
+
+#[cfg(target_arch = "aarch64")]
+fn on_cleaner_groups_setting_change(path: &str) {
+    if path == "plugins.CleanerChannelGroups.enabled" {
+        apply_cleaner_channel_groups();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 20. PlainFolderIcon — live `B.GE -> B` patch on `rail-folder` renderer
+// ---------------------------------------------------------------------------
+
+pub fn locate_plain_folder_icon(image: &Image) -> Result<LivePatchTarget, String> {
+    let fns = functions_referencing(image, b"rail-folder");
+    if fns.len() != 1 {
+        return Err(format!("rail-folder renderer not unique ({} matches)", fns.len()));
+    }
+    let rf = *fns.iter().next().unwrap();
+    let Some((fs, fe)) = image.function_bounds(rf) else {
+        return Err("rail-folder renderer missing bounds".to_owned());
+    };
+    let mut hits = Vec::new();
+    let mut pc = fs;
+    while pc + 12 <= fe {
+        if read_u32(image, pc) == Some(FMOV_S0_1_0) {
+            for off in [4usize, 8] {
+                if pc + off + 8 <= fe
+                    && read_u32(image, pc + off).is_some_and(is_fcmp_sn_s0)
+                    && read_u32(image, pc + off + 4).and_then(decode_b_ge).is_some()
+                {
+                    let b_pc = pc + off + 4;
+                    let w = read_u32(image, b_pc).unwrap();
+                    let delta = decode_b_ge(w).unwrap();
+                    if let Some(enabled_word) = encode_b(delta) {
+                        hits.push(LivePatchTarget {
+                            site: b_pc,
+                            orig_word: w,
+                            enabled_word,
+                        });
+                    }
+                }
+            }
+        }
+        pc += 4;
+    }
+    hits.dedup_by_key(|t| t.site);
+    match hits[..] {
+        [only] => Ok(only),
+        _ => Err(format!("rail-folder plain icon branch not unique ({} matches)", hits.len())),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn apply_plain_folder_icon() {
+    let site = *PLAIN_FOLDER_SITE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((addr, orig_word, enabled_word)) = site else {
+        return;
+    };
+    let enabled = settings_model::get_or("plugins.PlainFolderIcon.enabled", false);
+    let word = if enabled { enabled_word } else { orig_word };
+    let _ = unsafe { crate::utils::sys::write_code(addr, &word.to_le_bytes()) };
+}
+
+#[cfg(target_arch = "aarch64")]
+fn on_plain_folder_setting_change(path: &str) {
+    if path == "plugins.PlainFolderIcon.enabled" {
+        apply_plain_folder_icon();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 21. ColorSighted — `mana_gpui::components::avatar_status::status_morph_geometry`
+// ---------------------------------------------------------------------------
+
+pub fn locate_color_sighted(image: &Image) -> Result<usize, String> {
+    const FILE_SUFFIX: &[u8] = b"mana-gpui/src/components/avatar_status.rs";
+    let avatars = functions_referencing(image, b"{}-status-morph");
+    if avatars.len() != 1 {
+        return Err(format!("mana-avatar renderer not unique ({} matches)", avatars.len()));
+    }
+    let avatar_fn = *avatars.iter().next().unwrap();
+    let Some((as_, ae)) = image.function_bounds(avatar_fn) else {
+        return Err("mana-avatar renderer missing bounds".to_owned());
+    };
+    let mut call_counts: HashMap<usize, usize> = HashMap::new();
+    for (_, callee) in image.calls_in(as_, ae) {
+        if callee >= as_ && callee < ae {
+            continue;
+        }
+        *call_counts.entry(callee).or_insert(0) += 1;
+    }
+    let mut hits = Vec::new();
+    for (callee, count) in call_counts {
+        if count != 2 {
+            continue;
+        }
+        let Some((cs, ce)) = image.function_bounds(callee) else {
+            continue;
+        };
+        let has_avatar_status_loc = adrp_add_targets(image, cs, ce).into_iter().any(|(_, loc)| {
+            let Some(ptr) = read_vtable_fn(image, loc) else {
+                return false;
+            };
+            let Some(len_bytes) = image.read(loc + 8, 8) else {
+                return false;
+            };
+            let len = usize::from_le_bytes(len_bytes.try_into().unwrap());
+            (FILE_SUFFIX.len()..=256).contains(&len)
+                && image.read(ptr, len).is_some_and(|s| s.ends_with(FILE_SUFFIX))
+        });
+        if has_avatar_status_loc {
+            hits.push(callee);
+        }
+    }
+    hits.sort_unstable();
+    match hits[..] {
+        [target] => Ok(target),
+        _ => Err(format!("status_morph_geometry not unique ({} matches)", hits.len())),
+    }
+}
+
+extern "C" fn color_sighted_detour(
+    out: *mut f32,
+    avatar_size: u8,
+    status: u8,
+    is_mobile: u8,
+    is_typing: u8,
+) {
+    let (eff_status, eff_mobile) =
+        if status != 0 && settings_model::get_or("plugins.ColorSighted.enabled", false) {
+            // Status 0 = Online (solid circle); force is_mobile = 0 so non-online mobile
+            // users don't get rendered as a phone icon. Real RGBA color is written by caller.
+            (0u8, 0u8)
+        } else {
+            (status, is_mobile)
+        };
+    let orig = COLOR_SIGHTED_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*mut f32, u8, u8, u8, u8) = unsafe { std::mem::transmute(orig) };
+    f(out, avatar_size, eff_status, eff_mobile, is_typing);
+}
+
+// ---------------------------------------------------------------------------
+// 22. NoRoleHeaders — `member_group_header_height` + `MemberList` row renderer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct NoRoleHeadersTargets {
+    pub height_fn: usize,
+    pub row_render_fn: usize,
+}
+
+pub fn locate_no_role_headers(image: &Image) -> Result<NoRoleHeadersTargets, String> {
+    let rows = functions_referencing(image, b"member-group-host");
+    if rows.len() != 1 {
+        return Err(format!("member-group-host row renderer not unique ({} matches)", rows.len()));
+    }
+    let row_render_fn = *rows.iter().next().unwrap();
+    let Some((rs, re)) = image.function_bounds(row_render_fn) else {
+        return Err("member-group-host missing bounds".to_owned());
+    };
+    let a11y_fns = functions_referencing(image, b"CHANNEL_MEMBERS_A11Y_LABEL");
+    let mut header_builders: Vec<usize> = image
+        .calls_in(rs, re)
+        .into_iter()
+        .map(|(_, c)| c)
+        .filter(|c| a11y_fns.contains(c))
+        .collect();
+    header_builders.sort_unstable();
+    header_builders.dedup();
+    let [header_builder] = header_builders[..] else {
+        return Err(format!(
+            "member role header builder not unique ({} matches)",
+            header_builders.len()
+        ));
+    };
+
+    let ml_renders = functions_referencing(image, b"member-list-heading");
+    if ml_renders.len() != 1 {
+        return Err(format!("MemberList::render not unique ({} matches)", ml_renders.len()));
+    }
+    let ml_render = *ml_renders.iter().next().unwrap();
+    let (Some((hs, he)), Some((ms, me))) = (image.function_bounds(header_builder), image.function_bounds(ml_render))
+    else {
+        return Err("NoRoleHeaders: missing function bounds".to_owned());
+    };
+    let ml_callees: HashSet<usize> = image.calls_in(ms, me).into_iter().map(|(_, c)| c).collect();
+    let mut height_fns: Vec<usize> = image
+        .calls_in(hs, he)
+        .into_iter()
+        .map(|(_, c)| c)
+        .filter(|c| {
+            ml_callees.contains(c)
+                && image
+                    .function_bounds(*c)
+                    .is_some_and(|(s, e)| e - s > 0x20 && e - s < 0x100)
+        })
+        .collect();
+    height_fns.sort_unstable();
+    height_fns.dedup();
+    let [height_fn] = height_fns[..] else {
+        return Err(format!(
+            "member_group_header_height not unique ({} matches)",
+            height_fns.len()
+        ));
+    };
+
+    Ok(NoRoleHeadersTargets {
+        height_fn,
+        row_render_fn,
+    })
+}
+
+extern "C" fn role_header_height_detour() -> f32 {
+    if settings_model::get_or("plugins.NoRoleHeaders.enabled", false) {
+        // Visually 0px while avoiding any exact-0 division/clamp edge case in VirtualList.
+        return 0.001;
+    }
+    let orig = ROLE_HEADER_HEIGHT_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn() -> f32 = unsafe { std::mem::transmute(orig) };
+    f()
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_role_header_try_skip(row: *const u8, sret: *mut u8) -> u32 {
+    if row.is_null() || sret.is_null() || !gpui::is_ready() {
+        return 0;
+    }
+    if !settings_model::get_or("plugins.NoRoleHeaders.enabled", false) {
+        return 0;
+    }
+    // `MemberRow` discriminant: 0 = GroupHeader, 1 = Member, 2 = Placeholder.
+    // SAFETY: `row` is a borrowed `&MemberRow` passed by Phoenix's `MemberList` item builder.
+    if unsafe { *row } != 0 {
+        return 0;
+    }
+    let g = Gpui;
+    g.into_any(g.div(), sret);
+    1
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_gif_load_favs_entry",
+    ".p2align 2",
+    "_eq_gif_load_favs_entry:",
+    "    mov x4, x30",
+    "    b _eq_gif_load_favs_detour",
+    ".globl _eq_role_header_row_entry",
+    ".p2align 2",
+    "_eq_role_header_row_entry:",
+    "    stp x29, x30, [sp, #-80]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    str x8, [sp, #64]",
+    "    mov x1, x8",
+    "    bl _eq_role_header_try_skip",
+    "    cbnz w0, 1f",
+    "    ldr x8, [sp, #64]",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #80",
+    "    adrp x16, {role_row_tramp}@PAGE",
+    "    ldr x16, [x16, {role_row_tramp}@PAGEOFF]",
+    "    br x16",
+    "1:",
+    "    ldp x29, x30, [sp], #80",
+    "    ret",
+    role_row_tramp = sym ROLE_HEADER_ROW_TRAMP,
+);
 
 // ---------------------------------------------------------------------------
 // Unified ARM64 installer
@@ -1791,6 +2844,213 @@ pub fn install(image: &Image) -> Vec<String> {
         Err(e) => lines.push(format!("NoTypingAnimation: {e}")),
     }
 
+    match locate_gif_paste(image) {
+        Ok(target) => match unsafe { Hook::install(target, gif_paste_detour as *const () as usize, &GIF_PASTE_TRAMP) } {
+            Ok(h) => {
+                std::mem::forget(h);
+                lines.push(format!("GifPaste: hooked on_gif_picked at {:#x}", target - image.base));
+            }
+            Err(e) => lines.push(format!("GifPaste: hook failed: {e}")),
+        },
+        Err(e) => lines.push(format!("GifPaste: {e}")),
+    }
+
+    match locate_better_folders(image) {
+        Ok(targets) => {
+            COLLAPSE_ALL_FOLDERS_FN.store(targets.collapse_all_guild_folders, Ordering::Release);
+            let ha = unsafe {
+                Hook::install(
+                    targets.toggle_guild_folder,
+                    toggle_guild_folder_detour as *const () as usize,
+                    &TOGGLE_FOLDER_TRAMP,
+                )
+            };
+            let hb = unsafe {
+                Hook::install(
+                    targets.set_guild_folder_expanded,
+                    set_guild_folder_expanded_detour as *const () as usize,
+                    &SET_FOLDER_EXP_TRAMP,
+                )
+            };
+            match (ha, hb) {
+                (Ok(ha), Ok(hb)) => {
+                    std::mem::forget(ha);
+                    std::mem::forget(hb);
+                    lines.push(format!(
+                        "BetterFolders: hooked toggle at {:#x}, set_expanded at {:#x} (collapse_all={:#x})",
+                        targets.toggle_guild_folder - image.base,
+                        targets.set_guild_folder_expanded - image.base,
+                        targets.collapse_all_guild_folders - image.base,
+                    ));
+                }
+                (ra, rb) => lines.push(format!(
+                    "BetterFolders: hook failed (toggle={:?}, set={:?})",
+                    ra.err(),
+                    rb.err()
+                )),
+            }
+        }
+        Err(e) => lines.push(format!("BetterFolders: {e}")),
+    }
+
+    match locate_middle_click_tweaks(image) {
+        Ok(targets) => {
+            let ha = unsafe {
+                Hook::install(
+                    targets.mac_open_url,
+                    mac_open_url_detour as *const () as usize,
+                    &MAC_OPEN_URL_TRAMP,
+                )
+            };
+            let hb = unsafe {
+                Hook::install(
+                    targets.platform_open_url,
+                    platform_open_url_detour as *const () as usize,
+                    &PLATFORM_OPEN_URL_TRAMP,
+                )
+            };
+            match (ha, hb) {
+                (Ok(ha), Ok(hb)) => {
+                    std::mem::forget(ha);
+                    std::mem::forget(hb);
+                    lines.push(format!(
+                        "MiddleClickTweaks: hooked open_url at {:#x} and {:#x}",
+                        targets.mac_open_url - image.base,
+                        targets.platform_open_url - image.base,
+                    ));
+                }
+                (ra, rb) => lines.push(format!(
+                    "MiddleClickTweaks: hook failed (mac={:?}, plat={:?})",
+                    ra.err(),
+                    rb.err()
+                )),
+            }
+        }
+        Err(e) => lines.push(format!("MiddleClickTweaks: {e}")),
+    }
+
+    match locate_blur_nsfw(image) {
+        Ok(target) => match unsafe { Hook::install(target, blur_nsfw_detour as *const () as usize, &BLUR_NSFW_TRAMP) } {
+            Ok(h) => {
+                std::mem::forget(h);
+                lines.push(format!(
+                    "BlurNSFW: hooked classify_obscure_reason at {:#x}",
+                    target - image.base
+                ));
+            }
+            Err(e) => lines.push(format!("BlurNSFW: hook failed: {e}")),
+        },
+        Err(e) => lines.push(format!("BlurNSFW: {e}")),
+    }
+
+    match locate_better_gif_picker(image) {
+        Ok(targets) => {
+            GIF_PICKER_NEW_START.store(targets.gif_picker_new_start, Ordering::Release);
+            GIF_PICKER_NEW_END.store(targets.gif_picker_new_end, Ordering::Release);
+            GIF_PICKER_MODE_OFF.store(targets.mode_off, Ordering::Release);
+            match unsafe {
+                Hook::install(
+                    targets.load_favorites,
+                    eq_gif_load_favs_entry as *const () as usize,
+                    &GIF_LOAD_FAVS_TRAMP,
+                )
+            } {
+                Ok(h) => {
+                    std::mem::forget(h);
+                    lines.push(format!(
+                        "BetterGifPicker: hooked load_favorites at {:#x} (new={:#x}..{:#x}, mode=+{:#x})",
+                        targets.load_favorites - image.base,
+                        targets.gif_picker_new_start - image.base,
+                        targets.gif_picker_new_end - image.base,
+                        targets.mode_off,
+                    ));
+                }
+                Err(e) => lines.push(format!("BetterGifPicker: hook failed: {e}")),
+            }
+        }
+        Err(e) => lines.push(format!("BetterGifPicker: {e}")),
+    }
+
+    match locate_cleaner_channel_groups(image) {
+        Ok(target) => {
+            *CLEANER_GROUPS_SITE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((target.site, target.orig_word, target.enabled_word));
+            apply_cleaner_channel_groups();
+            settings_model::on_change(on_cleaner_groups_setting_change);
+            lines.push(format!(
+                "CleanerChannelGroups: patched collapsed-category unread guard at {:#x}",
+                target.site - image.base
+            ));
+        }
+        Err(e) => lines.push(format!("CleanerChannelGroups: {e}")),
+    }
+
+    match locate_plain_folder_icon(image) {
+        Ok(target) => {
+            *PLAIN_FOLDER_SITE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((target.site, target.orig_word, target.enabled_word));
+            apply_plain_folder_icon();
+            settings_model::on_change(on_plain_folder_setting_change);
+            lines.push(format!(
+                "PlainFolderIcon: patched rail-folder branch at {:#x}",
+                target.site - image.base
+            ));
+        }
+        Err(e) => lines.push(format!("PlainFolderIcon: {e}")),
+    }
+
+    match locate_color_sighted(image) {
+        Ok(target) => match unsafe {
+            Hook::install(target, color_sighted_detour as *const () as usize, &COLOR_SIGHTED_TRAMP)
+        } {
+            Ok(h) => {
+                std::mem::forget(h);
+                lines.push(format!(
+                    "ColorSighted: hooked status_morph_geometry at {:#x} (+ artwork.rs SVG remap)",
+                    target - image.base
+                ));
+            }
+            Err(e) => lines.push(format!("ColorSighted: hook failed: {e}")),
+        },
+        Err(e) => lines.push(format!("ColorSighted: {e}")),
+    }
+
+    match locate_no_role_headers(image) {
+        Ok(targets) => {
+            let ha = unsafe {
+                Hook::install(
+                    targets.height_fn,
+                    role_header_height_detour as *const () as usize,
+                    &ROLE_HEADER_HEIGHT_TRAMP,
+                )
+            };
+            let hb = unsafe {
+                Hook::install(
+                    targets.row_render_fn,
+                    eq_role_header_row_entry as *const () as usize,
+                    &ROLE_HEADER_ROW_TRAMP,
+                )
+            };
+            match (ha, hb) {
+                (Ok(ha), Ok(hb)) => {
+                    std::mem::forget(ha);
+                    std::mem::forget(hb);
+                    lines.push(format!(
+                        "NoRoleHeaders: hooked header_height at {:#x} and row_render at {:#x}",
+                        targets.height_fn - image.base,
+                        targets.row_render_fn - image.base,
+                    ));
+                }
+                (ra, rb) => lines.push(format!(
+                    "NoRoleHeaders: hook failed (height={:?}, row={:?})",
+                    ra.err(),
+                    rb.err()
+                )),
+            }
+        }
+        Err(e) => lines.push(format!("NoRoleHeaders: {e}")),
+    }
+
     lines
 }
 
@@ -1816,6 +3076,15 @@ mod tests {
         let preview = locate_never_pause_previews(&image).expect("NeverPausePreviews");
         let upload = locate_better_upload_button(&image).expect("BetterUploadButton");
         let typing = locate_no_typing_animation(&image).expect("NoTypingAnimation");
+        let gif_paste = locate_gif_paste(&image).expect("GifPaste");
+        let folders = locate_better_folders(&image).expect("BetterFolders");
+        let mid_click = locate_middle_click_tweaks(&image).expect("MiddleClickTweaks");
+        let blur_nsfw = locate_blur_nsfw(&image).expect("BlurNSFW");
+        let gif_picker = locate_better_gif_picker(&image).expect("BetterGifPicker");
+        let cleaner = locate_cleaner_channel_groups(&image).expect("CleanerChannelGroups");
+        let plain_folder = locate_plain_folder_icon(&image).expect("PlainFolderIcon");
+        let color_sighted = locate_color_sighted(&image).expect("ColorSighted");
+        let no_roles = locate_no_role_headers(&image).expect("NoRoleHeaders");
 
         assert!(idle > image.base);
         assert!(acc > image.base);
@@ -1834,6 +3103,20 @@ mod tests {
         assert!(preview.set_app_visible > image.base && preview.set_window_visible > image.base);
         assert!(upload > image.base);
         assert!(typing.typing_dots_render > image.base && typing.run_pulse_animation > image.base);
+        assert!(gif_paste > image.base);
+        assert!(folders.toggle_guild_folder > image.base);
+        assert!(folders.collapse_all_guild_folders > image.base);
+        assert!(folders.set_guild_folder_expanded > image.base);
+        assert!(mid_click.mac_open_url > image.base && mid_click.platform_open_url > image.base);
+        assert_ne!(mid_click.mac_open_url, mid_click.platform_open_url);
+        assert!(blur_nsfw > image.base);
+        assert!(gif_picker.load_favorites > image.base);
+        assert!(gif_picker.gif_picker_new_end > gif_picker.gif_picker_new_start);
+        assert!((0x100..=0x800).contains(&gif_picker.mode_off));
+        assert!(cleaner.site > image.base && cleaner.orig_word != cleaner.enabled_word);
+        assert!(plain_folder.site > image.base && plain_folder.orig_word != plain_folder.enabled_word);
+        assert!(color_sighted > image.base);
+        assert!(no_roles.height_fn > image.base && no_roles.row_render_fn > image.base);
     }
 
     #[test]

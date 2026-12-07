@@ -1,6 +1,7 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::RwLock;
 
+use crate::api::settings_model;
 use crate::components::gpui;
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
@@ -47,10 +48,33 @@ struct Loaded {
     len: usize,
 }
 
+const STATUS_ONLINE_SVG: &[u8] = b"mana/status-online.svg";
+
+#[inline]
+fn remap_color_sighted_asset(req: &[u8]) -> Option<&'static [u8]> {
+    if matches!(
+        req,
+        b"mana/status-idle.svg"
+            | b"mana/status-dnd.svg"
+            | b"mana/status-offline.svg"
+            | b"mana/status-streaming.svg"
+    ) && settings_model::get_or("plugins.ColorSighted.enabled", false)
+    {
+        Some(STATUS_ONLINE_SVG)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(target_arch = "aarch64"))]
 unsafe extern "C" fn load(sret: *mut Loaded, path: *const u8, len: usize) -> *mut Loaded {
     // SAFETY: host passes a valid UTF-8 asset path slice.
     let req = unsafe { std::slice::from_raw_parts(path, len) };
+    if let Some(remapped) = remap_color_sighted_asset(req) {
+        let original: unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded =
+            unsafe { core::mem::transmute(LOAD.load(Ordering::Acquire)) };
+        return unsafe { original(sret, remapped.as_ptr(), remapped.len()) };
+    }
     if req.starts_with(b"equicord/") {
         let mut found: Option<&[u8]> = ASSETS
             .iter()
@@ -111,6 +135,16 @@ unsafe extern "C" fn eq_artwork_load(
 ) -> crate::utils::arm64::Pair {
     // SAFETY: host passes a valid UTF-8 asset path slice.
     let req = unsafe { std::slice::from_raw_parts(path, len) };
+    if let Some(remapped) = remap_color_sighted_asset(req) {
+        let tramp = LOAD.load(Ordering::Acquire);
+        return unsafe {
+            crate::utils::arm64::call_sret(
+                tramp,
+                sret.cast(),
+                [remapped.as_ptr() as usize, remapped.len(), 0, 0, 0, 0, 0, 0],
+            )
+        };
+    }
     if req.starts_with(b"equicord/") {
         let mut found: Option<&[u8]> = ASSETS
             .iter()

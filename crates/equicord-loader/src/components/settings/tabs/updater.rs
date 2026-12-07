@@ -13,6 +13,8 @@ use serde_json::Value;
 use crate::api::{notifications, rest, settings_model};
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::log;
+
+use super::plugins::intern;
 use crate::patches::relaunch;
 
 const REPO: &str = "Equicord/Equicord-2";
@@ -68,11 +70,6 @@ struct DlInfo {
 #[link(name = "dl")]
 extern "C" {
     fn dladdr(address: *const core::ffi::c_void, info: *mut DlInfo) -> i32;
-}
-
-// Native text borrows its string for as long as Phoenix keeps the element.
-fn leak(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
 }
 
 fn set(state: State) {
@@ -171,7 +168,7 @@ fn run(dir: &Path, argv: &[&str]) -> Result<String, &'static str> {
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     let output = command
         .output()
-        .map_err(|err| leak(format!("Could not run {name}: {err}")))?;
+        .map_err(|err| intern(format!("Could not run {name}: {err}")))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if output.status.success() {
         return Ok(stdout);
@@ -184,15 +181,15 @@ fn run(dir: &Path, argv: &[&str]) -> Result<String, &'static str> {
         .map(str::trim)
         .rfind(|line| !line.is_empty())
         .unwrap_or("no output");
-    Err(leak(format!("{name} failed: {reason}")))
+    Err(intern(format!("{name} failed: {reason}")))
 }
 
 fn failure(result: Result<rest::Response, String>) -> State {
     State::Failed(match result {
-        Ok(response) => leak(format!("GitHub returned status {}.", response.status)),
+        Ok(response) => intern(format!("GitHub returned status {}.", response.status)),
         Err(err) => {
             log(&format!("updater: {err}"));
-            leak(format!("Could not reach GitHub: {err}"))
+            intern(format!("Could not reach GitHub: {err}"))
         }
     })
 }
@@ -202,7 +199,7 @@ fn outdated(commits: Commits, download: Option<(String, usize)>) -> State {
         1 => "There is 1 update available.".to_owned(),
         count => format!("There are {count} updates available."),
     };
-    State::Outdated(leak(text), commits, download)
+    State::Outdated(intern(text), commits, download)
 }
 
 fn finish(state: State) {
@@ -218,9 +215,18 @@ fn finish(state: State) {
     }
 }
 
+// An installed update waits for its restart, a check then would compare the
+// build that still runs and offer the same update again.
+fn may_check(state: &State) -> bool {
+    match state {
+        State::Checking | State::Updating(_) | State::Updated => false,
+        State::Idle | State::UpToDate | State::Newer(_) | State::Outdated(..) | State::Failed(_) => true,
+    }
+}
+
 fn check() {
     let mut state = STATE.lock().unwrap_or_else(|err| err.into_inner());
-    if matches!(*state, State::Checking | State::Updating(_)) {
+    if !may_check(&state) {
         return;
     }
     *state = State::Checking;
@@ -234,7 +240,7 @@ fn check() {
                         .filter_map(|line| {
                             let mut fields = line.splitn(3, '\0');
                             let (sha, author, message) = (fields.next()?, fields.next()?, fields.next()?);
-                            Some((leak(message.to_owned()), leak(format!("{sha} by {author}"))))
+                            Some((intern(message.to_owned()), intern(format!("{sha} by {author}"))))
                         })
                         .collect::<Commits>()
                 })
@@ -292,13 +298,13 @@ fn check() {
                             .or(commit["commit"]["author"]["name"].as_str())
                             .unwrap_or("Unknown");
                         (
-                            leak(message.lines().next().unwrap_or_default().to_owned()),
-                            leak(format!("{} by {author}", &sha[..sha.len().min(7)])),
+                            intern(message.lines().next().unwrap_or_default().to_owned()),
+                            intern(format!("{} by {author}", sha.get(..7).unwrap_or(sha))),
                         )
                     });
                     match (json["ahead_by"].as_u64(), download) {
                         (Some(0), _) => State::UpToDate,
-                        (_, None) => State::Failed(leak(format!("The latest release has no {ASSET}."))),
+                        (_, None) => State::Failed(intern(format!("The latest release has no {ASSET}."))),
                         (_, download) => outdated(commits.collect(), download),
                     }
                 }
@@ -333,7 +339,8 @@ fn update() {
         Ok(response) if response.status == 200 && response.bytes.len() == size && response.bytes.starts_with(MAGIC) => {
             std::thread::spawn(move || {
                 let installed = module().and_then(|live| {
-                    replace(&live, &response.bytes).map_err(|err| leak(format!("Could not install the update: {err}")))
+                    replace(&live, &response.bytes)
+                        .map_err(|err| intern(format!("Could not install the update: {err}")))
                 });
                 set(match installed {
                     Ok(()) => State::Updated,
@@ -342,7 +349,7 @@ fn update() {
             });
         }
         Ok(response) if response.status == 200 => {
-            set(State::Failed(leak(format!("The download is not a valid {ASSET}."))))
+            set(State::Failed(intern(format!("The download is not a valid {ASSET}."))))
         }
         other => set(failure(other)),
     });
@@ -405,7 +412,7 @@ fn rebuild() {
     let installed = built.and_then(|()| match moved.is_empty() {
         true => fs::read(&output)
             .and_then(|bytes| replace(&live, &bytes))
-            .map_err(|err| leak(format!("Could not install the build: {err}"))),
+            .map_err(|err| intern(format!("Could not install the build: {err}"))),
         false => Ok(()),
     });
     if installed.is_err() {
@@ -569,6 +576,22 @@ mod tests {
     extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    #[test]
+    fn no_check_runs_while_one_is_under_way_or_an_update_waits_for_its_restart() {
+        for state in [State::Checking, State::Updating("Downloading"), State::Updated] {
+            assert!(!may_check(&state));
+        }
+        for state in [
+            State::Idle,
+            State::UpToDate,
+            State::Newer(Vec::new()),
+            State::Outdated("1 update available", Vec::new(), None),
+            State::Failed("made-up failure"),
+        ] {
+            assert!(may_check(&state));
+        }
     }
 
     #[cfg(windows)]

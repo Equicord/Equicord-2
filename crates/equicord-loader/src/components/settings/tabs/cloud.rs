@@ -297,7 +297,8 @@ fn decoded(entry: &Value) -> Option<Value> {
 
 // A v1 settings blob: raw DEFLATE around an Equicord export.
 fn inflated(bytes: &[u8]) -> Option<Value> {
-    let text = miniz_oxide::inflate::decompress_to_vec(bytes).ok()?;
+    let limit = super::backup_restore::IMPORT_LIMIT as usize;
+    let text = miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, limit).ok()?;
     serde_json::from_slice(&text).ok()
 }
 
@@ -528,6 +529,9 @@ fn link(arg: &'static str) {
 // desktop Equicord has stay as they are.
 fn push() {
     if begin() {
+        if let Err(unknown) = settings_model::known() {
+            return report(unknown.to_owned());
+        }
         authorized(|base, _, auth| match v1(&base) {
             true => push_v1(base, auth),
             false => push_v2(base, auth),
@@ -820,9 +824,11 @@ pub fn render(g: &Gpui) -> Div {
         style.px::<2>(style.layout.gap, 8.0);
         style.put(style.layout.align_items, 4u8);
     });
-    let input = g.style(g.div(), |style| {
-        style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
-    });
+    let input = || {
+        g.style(g.div(), |style| {
+            style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
+        })
+    };
     row = match g.text_input(input, URL, &url, "", edit_url) {
         Some(input) => g.child(row, input),
         None => {
@@ -941,7 +947,7 @@ pub fn render(g: &Gpui) -> Div {
     let skull = Some("icons/Skull.svg");
     let account = g
         .confirm_button(
-            g.div(),
+            || g.div(),
             "Delete Cloud Account",
             DANGER_SECONDARY,
             MEDIUM,
@@ -1087,5 +1093,10 @@ mod tests {
         let blob = miniz_oxide::deflate::compress_to_vec(settings.to_string().as_bytes(), 6);
         assert_eq!(super::inflated(&blob), Some(settings));
         assert_eq!(super::inflated(b"not deflate"), None);
+        let limit = super::super::backup_restore::IMPORT_LIMIT as usize;
+        let large = serde_json::Value::String("a".repeat(limit));
+        let bomb = miniz_oxide::deflate::compress_to_vec(large.to_string().as_bytes(), 6);
+        assert!(bomb.len() < limit / 100);
+        assert_eq!(super::inflated(&bomb), None);
     }
 }

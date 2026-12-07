@@ -2,6 +2,7 @@ mod engine;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -31,6 +32,8 @@ pub enum Task {
         event: String,
         data: String,
     },
+    // Carries nothing. The engine taking it shows the JS thread runs again.
+    Alive,
     Setting(String),
     Settled {
         plugin: String,
@@ -63,7 +66,59 @@ fn send(task: Task) -> bool {
     sender.is_some_and(|sender| sender.send(task).is_ok())
 }
 
+const AFTER_QUEUE: usize = 4096;
+static AFTER_QUEUED: AtomicUsize = AtomicUsize::new(0);
+static AFTER_DROPPED: AtomicUsize = AtomicUsize::new(0);
+static DROPS_REPORTED: Mutex<Option<Instant>> = Mutex::new(None);
+const DROPS_REPORTED_EVERY: Duration = Duration::from_secs(10);
+
+fn send_after(event: &str, data: &str) {
+    if AFTER_QUEUED.load(Ordering::Relaxed) >= AFTER_QUEUE {
+        AFTER_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    AFTER_QUEUED.fetch_add(1, Ordering::Relaxed);
+    if !send(Task::After {
+        event: event.to_owned(),
+        data: data.to_owned(),
+    }) {
+        after_taken();
+    }
+}
+
+fn after_taken() {
+    let waiting = AFTER_QUEUED
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| queued.checked_sub(1))
+        .map_or(0, |before| before - 1);
+    if AFTER_DROPPED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Ok(mut reported) = DROPS_REPORTED.lock() else {
+        return;
+    };
+    if waiting > 0 && reported.is_some_and(|at| at.elapsed() < DROPS_REPORTED_EVERY) {
+        return;
+    }
+    *reported = Some(Instant::now());
+    drop(reported);
+    log(&format!(
+        "plugins: {} events never reached plugins, {AFTER_QUEUE} were already waiting",
+        AFTER_DROPPED.swap(0, Ordering::Relaxed)
+    ));
+}
+
+static STALLED: AtomicBool = AtomicBool::new(false);
+
+fn task_done() {
+    if STALLED.swap(false, Ordering::Relaxed) {
+        log("plugins: the JS thread answers again, plugins see gateway data before Discord again");
+    }
+}
+
 fn ask(event: &str, data: &str) -> Verdict {
+    if STALLED.load(Ordering::Relaxed) {
+        return Verdict::Pass;
+    }
     let (reply, answer) = sync_channel(1);
     let deadline = Instant::now() + BEFORE_LIMIT;
     if !send(Task::Before {
@@ -75,7 +130,12 @@ fn ask(event: &str, data: &str) -> Verdict {
         return Verdict::Pass;
     }
     answer.recv_timeout(BEFORE_LIMIT).unwrap_or_else(|_| {
-        log(&format!("gateway: plugins took too long on {event}, left unchanged"));
+        if !STALLED.swap(true, Ordering::Relaxed) {
+            log(&format!(
+                "gateway: plugins took too long on {event}, gateway data goes through unchanged until the JS thread answers"
+            ));
+            send(Task::Alive);
+        }
         Verdict::Pass
     })
 }

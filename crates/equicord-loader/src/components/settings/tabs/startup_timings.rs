@@ -7,22 +7,26 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 use super::plugins::intern;
+use crate::api::notifications;
 use crate::components::gpui::{Div, Gpui, SharedString};
+use crate::plugins;
 
 const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
+const TRACK: [f32; 4] = [0.65, 0.08, 0.52, 0.16];
 const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
-const BAR: [f32; 4] = [0.653, 0.86, 0.65, 0.75];
+const BAR: [f32; 4] = [0.653, 0.86, 0.65, 0.85];
 const SECONDARY: u8 = 1;
 const SMALL: u8 = 1;
 const CENTER: u8 = 4;
-const SPACE_BETWEEN: u8 = 6;
 
+#[derive(Clone, Copy)]
 struct Row {
     start: &'static str,
     interval: &'static str,
     delta: &'static str,
     name: &'static str,
+    offset: f32,
     fraction: f32,
 }
 
@@ -30,6 +34,39 @@ static REPORT: Mutex<Option<(&'static str, Vec<Row>)>> = Mutex::new(None);
 
 fn refresh() {
     *REPORT.lock().unwrap_or_else(|err| err.into_inner()) = None;
+}
+
+fn copy_timings() {
+    let snapshot = REPORT.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    let Some((summary, rows)) = snapshot else {
+        notifications::show("No startup timings available to copy.");
+        return;
+    };
+    if rows.is_empty() {
+        notifications::show("No startup timings available to copy.");
+        return;
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "Equicord Startup Timings — {summary}");
+    let _ = writeln!(out, "{:<10} {:<11} {:<9} {}", "Start", "Interval", "Delta", "Event");
+    for row in &rows {
+        let _ = writeln!(
+            out,
+            "{:<10} {:<11} {:<9} {}",
+            row.start, row.interval, row.delta, row.name
+        );
+    }
+    std::thread::spawn(move || {
+        let ok = plugins::natives::call("copyToClipboard", &serde_json::json!([out]))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if ok {
+            notifications::show("Copied startup timings to clipboard!");
+        } else {
+            notifications::show("Failed to copy startup timings to clipboard.");
+        }
+    });
 }
 
 #[derive(Default)]
@@ -280,13 +317,17 @@ fn build_rows(trace: &Trace, first: u64) -> Vec<Row> {
             _ => &event.name,
         };
         let start_ms = event.uptime.saturating_sub(first);
+        let prev_ms = last.saturating_sub(first);
         let interval_ms = event.uptime.saturating_sub(last);
+        let offset = (prev_ms as f32 / total).clamp(0.0, 0.98);
+        let fraction = (interval_ms as f32 / total).clamp(0.0, 1.0 - offset);
         out.push(Row {
             start: intern(format!("{:.3}s", start_ms as f64 / 1000.0)),
-            interval: intern(format!("+{:.3}s", interval_ms as f64 / 1000.0)),
+            interval: intern(format!("+{interval_ms}ms")),
             delta: intern(delta),
             name: intern(name.to_owned()),
-            fraction: (interval_ms as f32 / total).clamp(0.0, 1.0),
+            offset,
+            fraction,
         });
         last = event.uptime;
     }
@@ -294,31 +335,42 @@ fn build_rows(trace: &Trace, first: u64) -> Vec<Row> {
 }
 
 pub fn render(g: &Gpui) -> Div {
-    let mut guard = REPORT.lock().unwrap_or_else(|err| err.into_inner());
-    let (summary, rows) = guard.get_or_insert_with(|| match load() {
-        Ok(trace) => match trace.events.first() {
-            Some(first) => (
-                intern(format!(
-                    "Trace ended at {} ({} events)",
-                    trace.end,
-                    trace.events.len()
-                )),
-                build_rows(&trace, first.uptime),
-            ),
-            None => ("Phoenix has not recorded any startup timings.", Vec::new()),
-        },
-        Err(err) => (intern(format!("Unable to read Phoenix startup timings: {err}")), Vec::new()),
-    });
-    let summary = *summary;
+    let (summary, rows) = {
+        let mut guard = REPORT.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .get_or_insert_with(|| match load() {
+                Ok(trace) => match trace.events.first() {
+                    Some(first) => (
+                        intern(format!(
+                            "Trace ended at {} ({} events)",
+                            trace.end,
+                            trace.events.len()
+                        )),
+                        build_rows(&trace, first.uptime),
+                    ),
+                    None => ("Phoenix has not recorded any startup timings.", Vec::new()),
+                },
+                Err(err) => (intern(format!("Unable to read Phoenix startup timings: {err}")), Vec::new()),
+            })
+            .clone()
+    };
     let heading = g.text_block(&SharedString::new("Startup Timings"), &SharedString::new(summary));
-    let header_row = g.style(g.flex(g.div()), |style| {
-        style.put(style.layout.align_items, CENTER);
-        style.put(style.layout.justify_content, SPACE_BETWEEN);
+    let mut actions = g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.gap, 8.0);
+        style.put(style.layout.align_items, CENTER);
     });
-    let header_row = g.child(header_row, heading);
-    let header_row = g.button_with(header_row, "Refresh", SECONDARY, SMALL, false, None, false, refresh);
-    let mut page = g.child(g.stack(12.0), header_row);
+    actions = g.button_with(actions, "Refresh", SECONDARY, SMALL, false, None, false, refresh);
+    actions = g.button_with(
+        actions,
+        "Copy Timings",
+        SECONDARY,
+        SMALL,
+        false,
+        None,
+        rows.is_empty(),
+        copy_timings,
+    );
+    let mut page = g.child(g.child(g.stack(12.0), heading), actions);
     if rows.is_empty() {
         return g.center(page);
     }
@@ -330,34 +382,50 @@ pub fn render(g: &Gpui) -> Div {
         });
         g.child(box_div, g.text(text, 13.0, if bold { 700.0 } else { 0.0 }, color))
     };
-    let make_row = |start, interval, delta, name, bar_width: Option<f32>, bold: bool, color: [f32; 4]| {
+    let make_row = |start, interval, delta, name, waterfall: Option<(f32, f32)>, bold: bool, color: [f32; 4]| {
         let mut r = g.style(g.flex(g.div()), |style| {
             style.px::<2>(style.layout.gap, 12.0);
             style.put(style.layout.align_items, CENTER);
         });
         r = g.child(r, cell(start, 68.0, bold, color));
-        r = g.child(r, cell(interval, 76.0, bold, color));
+        r = g.child(r, cell(interval, 78.0, bold, color));
         r = g.child(r, cell(delta, 60.0, bold, color));
-        let event_col = g.style(g.stack(3.0), |style| {
+        let event_col = g.style(g.stack(4.0), |style| {
             style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
         });
         let mut event_col = g.child(event_col, g.text(name, 13.0, if bold { 700.0 } else { 0.0 }, color));
-        if let Some(px) = bar_width.filter(|&w| w >= 2.0) {
+        if let Some((offset, fraction)) = waterfall {
+            let mut track = g.style(g.flex(g.div()), |style| {
+                style.width(1.0);
+                style.px::<1>(style.layout.size + 8, 4.0);
+                style.px::<4>(style.layout.corner_radii, 2.0);
+                style.put(style.layout.overflow, [2u8; 2]);
+                style.background(TRACK);
+            });
+            if offset > 0.0 {
+                let spacer = g.style(g.div(), |style| {
+                    style.width(offset);
+                    style.put(style.layout.flex_shrink, 1u64);
+                });
+                track = g.child(track, spacer);
+            }
             let bar = g.style(g.div(), |style| {
-                style.px::<1>(style.layout.size, px);
-                style.px::<1>(style.layout.size + 8, 3.0);
+                style.width(fraction);
+                style.px::<1>(style.layout.min_size, 3.0);
+                style.px::<1>(style.layout.size + 8, 4.0);
                 style.px::<4>(style.layout.corner_radii, 2.0);
                 style.background(BAR);
             });
-            event_col = g.child(event_col, bar);
+            track = g.child(track, bar);
+            event_col = g.child(event_col, track);
         }
         g.child(r, event_col)
     };
 
-    let mut table = g.card(6.0, 12.0, SURFACE, true);
+    let mut table = g.card(8.0, 12.0, SURFACE, true);
     table = g.child(table, make_row("Start", "Interval", "Delta", "Event", None, true, TEXT));
     table = g.child(table, g.divider());
-    for row in rows.iter() {
+    for row in &rows {
         table = g.child(
             table,
             make_row(
@@ -365,7 +433,7 @@ pub fn render(g: &Gpui) -> Div {
                 row.interval,
                 row.delta,
                 row.name,
-                Some(row.fraction * 180.0),
+                Some((row.offset, row.fraction)),
                 false,
                 MUTED,
             ),

@@ -46,7 +46,9 @@ const REPO_URL: &str = "https://github.com/Equicord/Equicord-2";
 const SHOW_ALL: &str = "show-all";
 const SHOW_ENABLED: &str = "show-enabled";
 const SHOW_DISABLED: &str = "show-disabled";
+const SHOW_FAVORITES: &str = "show-favorites";
 const SHOW_USERPLUGINS: &str = "show-userplugins";
+const FAVORITES_KEY: &str = "plugins.favorites";
 
 const DISABLE_ALL_ASK: Ask = Ask {
     title: "Disable All Plugins",
@@ -62,7 +64,7 @@ const RESET_MODAL_ASK: Ask = Ask {
     action: reset_modal_plugin,
 };
 
-const STATUSES: [Choice; 4] = [
+const STATUSES: [Choice; 5] = [
     Choice {
         label: "Show All",
         value: SHOW_ALL,
@@ -76,6 +78,11 @@ const STATUSES: [Choice; 4] = [
     Choice {
         label: "Show Disabled",
         value: SHOW_DISABLED,
+        icon: None,
+    },
+    Choice {
+        label: "Show Favorites",
+        value: SHOW_FAVORITES,
         icon: None,
     },
     Choice {
@@ -183,6 +190,28 @@ fn chip(g: &Gpui, text: &'static str) -> Div {
         style.border();
     });
     g.child(chip, g.text(text, 12.0, 0.0, TEXT))
+}
+
+fn favorites() -> BTreeSet<String> {
+    settings_model::value(FAVORITES_KEY)
+        .and_then(|v| v.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn is_favorite(name: &str) -> bool {
+    favorites().contains(name)
+}
+
+fn toggle_favorite(name: &'static str) {
+    let mut favs = favorites();
+    if !favs.remove(name) {
+        favs.insert(name.to_owned());
+    }
+    let arr: Vec<Value> = favs.into_iter().map(Value::String).collect();
+    settings_model::put(FAVORITES_KEY, Value::Array(arr));
 }
 
 fn set(name: &'static str, enabled: bool) {
@@ -391,7 +420,17 @@ pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
     };
     // The switch keeps empty room on its left, so the icon moves toward it instead.
     let icon = g.style(icon, |style| style.px::<1>(style.layout.inset + 24, 7.0));
-    let controls = g.child(row(g, 0.0, START), icon);
+    let fav_label = if is_favorite(plugin.name) { "★" } else { "☆" };
+    let fav_btn = g.button_for_with(
+        g.div(),
+        plugin.name,
+        fav_label,
+        SECONDARY,
+        SMALL,
+        false,
+        toggle_favorite,
+    );
+    let controls = g.child(g.child(row(g, 4.0, START), fav_btn), icon);
     let change: fn(&'static str, bool) = if plugin.required { |_, _| {} } else { set };
     let controls = g.child(controls, g.switch_row(plugin.name, "", "", plugin.enabled(), change));
     let header = g.style(row(g, 8.0, SPACE_BETWEEN), |style| {
@@ -417,6 +456,7 @@ fn shown(plugin: &Plugin, enabled: bool, search: &str, status: &str, tags: &[&st
     let state = match status {
         SHOW_ENABLED => enabled,
         SHOW_DISABLED => !enabled,
+        SHOW_FAVORITES => is_favorite(plugin.name),
         SHOW_USERPLUGINS => plugin.userplugin,
         _ => true,
     };
@@ -438,10 +478,14 @@ fn grid(g: &Gpui, mut page: Div, title: &'static str, required: bool) -> Div {
     let search = SEARCH.lock().unwrap_or_else(|err| err.into_inner()).clone();
     let status = *STATUS.lock().unwrap_or_else(|err| err.into_inner());
     let tags = TAGS.lock().unwrap_or_else(|err| err.into_inner()).clone();
-    let plugins: Vec<_> = plugins::all()
+    let favs = favorites();
+    let mut plugins: Vec<_> = plugins::all()
         .into_iter()
         .filter(|plugin| plugin.required == required && shown(plugin, plugin.enabled(), &search, status, &tags))
         .collect();
+    if !favs.is_empty() {
+        plugins.sort_by_key(|plugin| !favs.contains(plugin.name));
+    }
     let heading = intern(format!("{title} ({})", plugins.len()));
     page = g.child(page, g.text(heading, 16.0, 700.0, TEXT));
     if plugins.is_empty() {
@@ -545,6 +589,156 @@ fn component_switch(token: &'static str, checked: bool) {
     let mut parts = token.splitn(3, '\x1f');
     if let (Some(plugin), Some(key), Some(action)) = (parts.next(), parts.next(), parts.next()) {
         bridge::ui_action(plugin, key, action, Some(if checked { "true" } else { "false" }.to_owned()));
+    }
+}
+
+fn dispatch_ext_action(slot: &str, owner: &str, id: &str, action: &str, value: Option<&str>) {
+    let ctx = crate::api::extensions::live_context();
+    let mut payload = serde_json::json!({
+        "slot": slot,
+        "owner": owner,
+        "id": id,
+        "action": action,
+    });
+    if let Some(val) = value {
+        payload["value"] = Value::String(val.to_owned());
+    }
+    if ctx.user_id != 0 {
+        payload["userId"] = Value::String(ctx.user_id.to_string());
+    }
+    if ctx.message_id != 0 {
+        payload["messageId"] = Value::String(ctx.message_id.to_string());
+    }
+    if ctx.channel_id != 0 {
+        payload["channelId"] = Value::String(ctx.channel_id.to_string());
+    }
+    if ctx.guild_id != 0 {
+        payload["guildId"] = Value::String(ctx.guild_id.to_string());
+    }
+    bridge::dispatch_event("equicord:extension-click", payload);
+}
+
+fn ext_node_button(token: &'static str) {
+    let mut parts = token.splitn(4, '\x1f');
+    if let (Some(slot), Some(owner), Some(id), Some(action)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    {
+        dispatch_ext_action(slot, owner, id, action, None);
+    }
+}
+
+fn ext_node_switch(token: &'static str, checked: bool) {
+    let mut parts = token.splitn(4, '\x1f');
+    if let (Some(slot), Some(owner), Some(id), Some(action)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    {
+        dispatch_ext_action(slot, owner, id, action, Some(if checked { "true" } else { "false" }));
+    }
+}
+
+/// Render a declarative `Equicord.UiNode` tree inline inside any live GPUI extension slot
+/// (`profile_sections`, `member_list`, `message_row`, `user_area`, `header_bar`, `server_list`, `chat_bar`).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn render_extension_node(
+    g: &Gpui,
+    slot: &'static str,
+    owner: &'static str,
+    id: &'static str,
+    node: &Value,
+) -> Div {
+    let kind = node["type"].as_str().unwrap_or_default();
+    match kind {
+        "stack" => {
+            let gap = node["gap"].as_f64().unwrap_or(6.0) as f32;
+            let mut stack = g.stack(gap);
+            for child in node["children"].as_array().into_iter().flatten() {
+                stack = g.child(stack, render_extension_node(g, slot, owner, id, child));
+            }
+            stack
+        }
+        "row" => {
+            let gap = node["gap"].as_f64().unwrap_or(6.0) as f32;
+            let justify = match node["justify"].as_str() {
+                Some("between") => SPACE_BETWEEN,
+                Some("end") => FLEX_END,
+                _ => START,
+            };
+            let wrap = node["wrap"].as_bool().unwrap_or(false);
+            let mut container = row(g, gap, justify);
+            if wrap {
+                container = g.style(container, |style| style.put(style.layout.flex_wrap, 1u8));
+            }
+            for child in node["children"].as_array().into_iter().flatten() {
+                container = g.child(container, render_extension_node(g, slot, owner, id, child));
+            }
+            container
+        }
+        "card" => {
+            let gap = node["gap"].as_f64().unwrap_or(6.0) as f32;
+            let padding = node["padding"].as_f64().unwrap_or(8.0) as f32;
+            let bordered = node["bordered"].as_bool().unwrap_or(true);
+            let mut container = g.card(gap, padding, SURFACE, bordered);
+            for child in node["children"].as_array().into_iter().flatten() {
+                container = g.child(container, render_extension_node(g, slot, owner, id, child));
+            }
+            container
+        }
+        "divider" => g.divider(),
+        "heading" => {
+            let title = intern(node["title"].as_str().unwrap_or_default().to_owned());
+            let mut box_div = g.child(g.stack(2.0), g.text(title, 13.0, 700.0, TEXT));
+            if let Some(desc) = node["description"].as_str().filter(|s| !s.is_empty()) {
+                box_div = g.child(box_div, g.text(intern(desc.to_owned()), 12.0, 0.0, MUTED));
+            }
+            box_div
+        }
+        "text" => {
+            let text = intern(node["text"].as_str().unwrap_or_default().to_owned());
+            let size = node["size"].as_f64().unwrap_or(12.0) as f32;
+            let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
+            let color = match node["color"].as_str() {
+                Some("muted") => MUTED,
+                Some("danger") => RED,
+                Some("link") => LINK,
+                _ => TEXT,
+            };
+            g.text(text, size, weight, color)
+        }
+        "notice" => {
+            let text = intern(node["text"].as_str().unwrap_or_default().to_owned());
+            let (icon, color) = match node["color"].as_str() {
+                Some("danger") => ("icons/Warning.svg", RED),
+                Some("warn") => ("icons/Warning.svg", YELLOW),
+                _ => ("icons/CircleInformation.svg", LINK),
+            };
+            let icon = node["icon"].as_str().map(|s| intern(s.to_owned())).unwrap_or(icon);
+            let content = g.rich_text(&[(text, None)], 12.0, color, |_| {});
+            g.notice(icon, color, content)
+        }
+        "switch" => {
+            let action = node["action"].as_str().unwrap_or("toggle");
+            let token = intern(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
+            let label = intern(node["label"].as_str().unwrap_or_default().to_owned());
+            let desc = intern(node["description"].as_str().unwrap_or_default().to_owned());
+            let value = node["value"].as_bool().unwrap_or(false);
+            let disabled = node["disabled"].as_bool().unwrap_or(false);
+            g.switch_with(token, label, desc, value, disabled, ext_node_switch)
+        }
+        "button" => {
+            let action = node["action"].as_str().unwrap_or("click");
+            let token = intern(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
+            let label = intern(node["label"].as_str().unwrap_or_default().to_owned());
+            let variant = match node["variant"].as_str() {
+                Some("primary") => PRIMARY,
+                Some("danger") => DANGER,
+                Some("danger_secondary") => DANGER_SECONDARY,
+                Some("positive") => POSITIVE,
+                _ => SECONDARY,
+            };
+            let disabled = node["disabled"].as_bool().unwrap_or(false);
+            g.button_for_with(g.div(), token, label, variant, SMALL, disabled, ext_node_button)
+        }
+        _ => g.div(),
     }
 }
 
@@ -864,22 +1058,23 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
     let mut badges = g.style(row(g, 6.0, START), |style| {
         style.put(style.layout.flex_wrap, 1u8);
     });
-    let mut has_badges = false;
     if plugin.userplugin {
         badges = g.child(badges, chip(g, "Userplugin"));
-        has_badges = true;
+    } else if matches!(plugin.name, "NoTrack" | "DevTools" | "BuildExpiry") {
+        badges = g.child(badges, chip(g, "Native"));
+    } else {
+        badges = g.child(badges, chip(g, "Equicord"));
     }
     if plugin.required {
         badges = g.child(badges, chip(g, "Required"));
-        has_badges = true;
+    }
+    if is_favorite(plugin.name) {
+        badges = g.child(badges, chip(g, "Favorite"));
     }
     for tag in plugin.tags {
         badges = g.child(badges, chip(g, tag));
-        has_badges = true;
     }
-    if has_badges {
-        about = g.child(about, badges);
-    }
+    about = g.child(about, badges);
     let mut body = g.child(g.stack(16.0), about);
     if !plugin.authors.is_empty() {
         let authors_row = g.style(row(g, 6.0, START), |style| {
@@ -923,8 +1118,13 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
     }
     let mut settings = g.child(g.stack(8.0), g.text("Settings", 16.0, 700.0, TEXT));
     let visible: Vec<_> = plugin.settings.iter().filter(|setting| !setting.hidden).collect();
+    let source_url = intern(format!("{REPO_URL}/search?q={}", plugin.name));
     let footer = g.rich_text(
-        &[("View Source on GitHub", Some(REPO_URL))],
+        &[
+            ("View Source on GitHub", Some(source_url)),
+            (" • ", None),
+            ("Equicord Repository", Some(REPO_URL)),
+        ],
         12.0,
         LINK,
         open_link,
@@ -1023,7 +1223,7 @@ pub fn render(g: &Gpui) -> Div {
     ) {
         filters = g.child(filters, input);
     }
-    let statuses = &STATUSES[..if user > 0 { 4 } else { 3 }];
+    let statuses = &STATUSES[..if user > 0 { 5 } else { 4 }];
     let tags: BTreeSet<&'static str> = plugins.iter().flat_map(|plugin| plugin.tags).copied().collect();
     let tags: Vec<Choice> = tags
         .into_iter()

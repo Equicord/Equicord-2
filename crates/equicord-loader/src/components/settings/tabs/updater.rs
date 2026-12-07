@@ -530,7 +530,7 @@ pub fn render(g: &Gpui) -> Div {
             format!("({})", &HASH[..HASH.len().min(7)]),
             format!("https://github.com/{REPO}/commit/{HASH}"),
         ]
-        .map(|text| &*Box::leak(text.into_boxed_str()))
+        .map(intern)
     });
     let source = match cfg!(feature = "dev") {
         true => (SOURCE, None),
@@ -548,12 +548,11 @@ pub fn render(g: &Gpui) -> Div {
             }),
         ),
     );
-    let page = g.child(
-        page,
-        g.rich_text(&[source, (hash, Some(commit))], 14.0, LINK, |url| {
-            super::equicord::open(OsStr::new(url))
-        }),
-    );
+    let open_url = |arg: &'static str| {
+        let url = arg.split_once('\x1f').map_or(arg, |(_, url)| url);
+        super::equicord::open(OsStr::new(url));
+    };
+    let page = g.child(page, g.rich_text(&[source, (hash, Some(commit))], 14.0, LINK, open_url));
     let page = g.child(page, g.divider());
     let state = STATE.lock().unwrap_or_else(|err| err.into_inner());
     let status = match &*state {
@@ -569,7 +568,6 @@ pub fn render(g: &Gpui) -> Div {
         page,
         g.text_block(&SharedString::new("Updates"), &SharedString::new(status)),
     );
-    let open_url = |url: &'static str| super::equicord::open(OsStr::new(url));
     let page = if let State::Failed(message) = &*state {
         let notice = g.rich_text(&[(message, None)], 14.0, RED, open_url);
         g.child(page, g.notice("icons/Warning.svg", RED, notice))
@@ -582,10 +580,13 @@ pub fn render(g: &Gpui) -> Div {
             page,
             g.button_with(row, "Checking...", PRIMARY, SMALL, false, None, true, check),
         ),
-        State::Updating(label) => g.child(
-            page,
-            g.button_with(row, label, PRIMARY, SMALL, false, None, true, update),
-        ),
+        State::Updating(label) => {
+            let row = g.button_with(row, "Check for Updates", SECONDARY, SMALL, false, None, true, check);
+            g.child(
+                page,
+                g.button_with(row, label, PRIMARY, SMALL, false, None, true, update),
+            )
+        }
         State::Updated => g.child(
             page,
             g.button_with(row, "Restart", PRIMARY, SMALL, false, None, false, relaunch::request),
@@ -605,8 +606,9 @@ pub fn render(g: &Gpui) -> Div {
     let page = match &*state {
         State::Newer(commits) | State::Outdated(_, commits, _) => {
             let list = commits.iter().fold(g.stack(8.0), |list, entry| {
+                let target = intern(format!("commit\x1f{}", entry.url));
                 let header = g.rich_text(
-                    &[(entry.short, Some(entry.url)), (entry.by, None)],
+                    &[(entry.short, Some(target)), (entry.by, None)],
                     12.0,
                     LINK,
                     open_url,

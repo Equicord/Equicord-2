@@ -79,6 +79,7 @@ static CHANGES: Mutex<Changes> = Mutex::new(Changes {
     expanded: BTreeSet::new(),
 });
 static ARMED: AtomicBool = AtomicBool::new(false);
+static ARMED_LOG: Mutex<Option<&'static str>> = Mutex::new(None);
 
 fn lock() -> MutexGuard<'static, Changes> {
     CHANGES.lock().unwrap_or_else(|err| err.into_inner())
@@ -353,12 +354,15 @@ fn start() {
 }
 
 fn toggle_logs() {
+    ARMED.store(false, Ordering::Relaxed);
+    *ARMED_LOG.lock().unwrap_or_else(|err| err.into_inner()) = None;
     let mut changes = lock();
     changes.logs = !changes.logs;
 }
 
 fn clear_all() {
     ARMED.store(false, Ordering::Relaxed);
+    *ARMED_LOG.lock().unwrap_or_else(|err| err.into_inner()) = None;
     save(|state| {
         if let Some(state) = state.as_object_mut() {
             state.remove("history");
@@ -380,6 +384,14 @@ fn clear_armed() {
 
 fn clear_log(arg: &'static str) {
     let Some(id) = arg.strip_suffix(" clear") else { return };
+    {
+        let mut armed = ARMED_LOG.lock().unwrap_or_else(|err| err.into_inner());
+        if *armed != Some(id) {
+            *armed = Some(id);
+            return;
+        }
+        *armed = None;
+    }
     save(|state| {
         if let Some(history) = state["history"].as_array_mut() {
             history.retain(|log| log["id"] != id);
@@ -393,13 +405,15 @@ fn clear_log(arg: &'static str) {
 }
 
 fn expand(id: &'static str) {
+    *ARMED_LOG.lock().unwrap_or_else(|err| err.into_inner()) = None;
     let mut changes = lock();
     if !changes.expanded.remove(id) {
         changes.expanded.insert(id);
     }
 }
 
-fn link(url: &'static str) {
+fn link(arg: &'static str) {
+    let url = arg.split_once('\x1f').map_or(arg, |(_, url)| url);
     super::equicord::open(OsStr::new(url));
 }
 
@@ -416,9 +430,13 @@ pub fn render(g: &Gpui) -> Div {
             style.put(style.layout.justify_content, justify);
         })
     };
-    let commit = |commit: &Commit, linked: bool| {
+    let commit = |commit: &Commit, scope: Option<&str>| {
+        let target = match scope {
+            Some(id) => intern(format!("{id}\x1f{}", commit.url)),
+            None => intern(format!("recent\x1f{}", commit.url)),
+        };
         let header = g.rich_text(
-            &[(commit.short, linked.then_some(commit.url)), (commit.by, None)],
+            &[(commit.short, Some(target)), (commit.by, None)],
             12.0,
             LINK,
             link,
@@ -451,7 +469,7 @@ pub fn render(g: &Gpui) -> Div {
             .confirm_button(g.div(), "Clear All Logs", DANGER, SMALL, None, false, &CLEAR)
             .unwrap_or_else(|| {
                 let label = match ARMED.load(Ordering::Relaxed) {
-                    true => "Clear All",
+                    true => "Confirm Clear All",
                     false => "Clear All Logs",
                 };
                 g.button_with(g.div(), label, DANGER, SMALL, false, None, false, clear_armed)
@@ -478,7 +496,7 @@ pub fn render(g: &Gpui) -> Div {
             format!("({})", short(HASH)),
             format!("https://github.com/{REPO}/commit/{HASH}"),
         ]
-        .map(|text| &*Box::leak(text.into_boxed_str()))
+        .map(intern)
     });
     page = g.child(page, g.divider());
     page = g.child(
@@ -536,7 +554,7 @@ pub fn render(g: &Gpui) -> Div {
             let title = intern(format!("Code Changes ({count} {unit})"));
             let list = changes.commits.iter().fold(
                 g.child(g.stack(8.0), g.text(title, 16.0, 700.0, TEXT)),
-                |list, entry| g.child(list, commit(entry, true)),
+                |list, entry| g.child(list, commit(entry, None)),
             );
             page = g.child(page, list);
         }
@@ -564,6 +582,7 @@ pub fn render(g: &Gpui) -> Div {
         );
         let now = now();
         let all = plugins::all();
+        let armed_log = *ARMED_LOG.lock().unwrap_or_else(|err| err.into_inner());
         for log in &changes.history {
             let expanded = changes.expanded.contains(log.id);
             let minutes = now.saturating_sub(log.timestamp) / 60_000;
@@ -575,10 +594,12 @@ pub fn render(g: &Gpui) -> Div {
             let mut meta = format!("{amount} {unit}{} ago", if amount == 1 { "" } else { "s" });
             match log.commits.len() {
                 0 => meta.push_str(" • No new commits"),
+                1 => meta.push_str(" • 1 commit available"),
                 count => meta.push_str(&format!(" • {count} commits available")),
             }
             if !log.plugins.is_empty() {
-                meta.push_str(&format!(" • {} new plugins", log.plugins.len()));
+                let unit = if log.plugins.len() == 1 { "plugin" } else { "plugins" };
+                meta.push_str(&format!(" • {} new {unit}", log.plugins.len()));
             }
             let info = g.child(
                 g.child(
@@ -592,11 +613,12 @@ pub fn render(g: &Gpui) -> Div {
                 false => "Details",
             };
             let actions = g.button_for(row(0), log.id, toggle_label, SECONDARY, expand);
+            let is_armed = armed_log == Some(log.id);
             let actions = g.button_for(
                 actions,
                 intern(format!("{} clear", log.id)),
-                "Clear Log",
-                DANGER_SECONDARY,
+                if is_armed { "Confirm Clear" } else { "Clear Log" },
+                if is_armed { DANGER } else { DANGER_SECONDARY },
                 clear_log,
             );
             let mut card = g.child(
@@ -618,7 +640,7 @@ pub fn render(g: &Gpui) -> Div {
                     card = g.child(card, entry);
                 }
                 for entry in &log.commits {
-                    card = g.child(card, commit(entry, true));
+                    card = g.child(card, commit(entry, Some(log.id)));
                 }
             }
             page = g.child(page, card);

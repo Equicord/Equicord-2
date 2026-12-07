@@ -16,7 +16,7 @@ const AUTHENTICATED: &str = "cloud.authenticated";
 const SYNC: &str = "cloud.settingsSync";
 const URL: &str = "cloud.url";
 const DEFAULT_URL: &str = "https://cloud.equicord.org/";
-const VENCORD_URL: &str = "https://api.vencord.dev/";
+const VENCORD_URL: &str = "https://api.vencord.dev";
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const EQUICLOUD: &str = "https://github.com/Equicord/Equicloud";
 const POLICY: &str = "https://equicord.org/cloud/policy";
@@ -76,8 +76,10 @@ const ERASE: Ask = Ask {
 
 // Mana button variants and size.
 const PRIMARY: u8 = 0;
+const SECONDARY: u8 = 1;
 const DANGER: u8 = 2;
 const DANGER_SECONDARY: u8 = 3;
+const SMALL: u8 = 1;
 const MEDIUM: u8 = 2;
 
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
@@ -88,6 +90,7 @@ const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
 static STATUS: Mutex<Option<&'static str>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);
+static ARMED_SETTINGS: AtomicBool = AtomicBool::new(false);
 static INVALID: AtomicBool = AtomicBool::new(false);
 static CUSTOM: AtomicBool = AtomicBool::new(false);
 static APPLYING_PULL: AtomicBool = AtomicBool::new(false);
@@ -107,6 +110,7 @@ fn report(status: String) {
 
 fn begin() -> bool {
     ARMED.store(false, Ordering::Relaxed);
+    ARMED_SETTINGS.store(false, Ordering::Relaxed);
     !BUSY.swap(true, Ordering::AcqRel)
 }
 
@@ -119,10 +123,31 @@ fn url() -> String {
 }
 
 // The scheme and host Equicord keys secrets and API versions by, like URL.origin.
+// Allows https:// for any host, plus http:// for loopback (localhost / 127.0.0.1 / [::1])
+// so self-hosted cloud instances can be tested locally.
 fn origin(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
+    let (rest, is_http) = if let Some(rest) = url.strip_prefix("https://") {
+        (rest, false)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (rest, true)
+    } else {
+        return None;
+    };
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    (!host.is_empty() && !host.contains(char::is_whitespace)).then(|| &url[..url.len() - rest.len() + host.len()])
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    if is_http {
+        let hostname = host
+            .strip_prefix('[')
+            .and_then(|s| s.split(']').next())
+            .unwrap_or_else(|| host.split(':').next().unwrap_or_default());
+        let loopback = hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1" || hostname == "::1";
+        if !loopback {
+            return None;
+        }
+    }
+    Some(&url[..url.len() - rest.len() + host.len()])
 }
 
 fn base() -> String {
@@ -399,6 +424,7 @@ fn authorize() {
 fn enable(_: &'static str, on: bool) {
     if !on {
         ARMED.store(false, Ordering::Relaxed);
+        ARMED_SETTINGS.store(false, Ordering::Relaxed);
         return settings_model::set(AUTHENTICATED, false);
     }
     if begin() {
@@ -439,6 +465,14 @@ fn choose_backend(url: &'static str) {
     }
 }
 
+fn choose_preset(preset: &'static str) {
+    match preset {
+        "preset-equicord" => choose_backend(DEFAULT_URL),
+        "preset-vencord" => choose_backend(VENCORD_URL),
+        _ => {}
+    }
+}
+
 fn edit_url(_: &'static str, text: &str) {
     let valid = origin(text.trim()).is_some();
     INVALID.store(!valid, Ordering::Relaxed);
@@ -448,9 +482,19 @@ fn edit_url(_: &'static str, text: &str) {
 }
 
 fn paste_url(_: &'static str) {
-    if let Some(text) = Gpui.clipboard_text() {
+    if let Some(text) = Gpui.clipboard_text().filter(|s| !s.trim().is_empty()) {
         edit_url(URL, &text);
+        return;
     }
+    std::thread::spawn(|| {
+        if let Some(text) = plugins::natives::call("readClipboard", &json!([]))
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|s| !s.trim().is_empty())
+        {
+            edit_url(URL, &text);
+        }
+    });
 }
 
 fn choose_direction(direction: &'static str) {
@@ -730,6 +774,12 @@ fn delete_settings() {
     });
 }
 
+fn delete_settings_armed() {
+    if ARMED_SETTINGS.swap(true, Ordering::Relaxed) {
+        delete_settings();
+    }
+}
+
 fn delete_account() {
     if ARMED.swap(true, Ordering::Relaxed) {
         erase();
@@ -841,12 +891,42 @@ pub fn render(g: &Gpui) -> Div {
             icon: Some("icons/Wrench.svg"),
         }])
         .collect();
-    let preset = BACKENDS.iter().any(|&(_, value, _, _)| value == url);
-    let pick = match preset && !CUSTOM.load(Ordering::Relaxed) {
-        true => url.as_str(),
-        false => "custom",
+    let current_origin = origin(&url);
+    let matched_preset = BACKENDS
+        .iter()
+        .find(|&&(_, value, _, _)| origin(value) == current_origin)
+        .map(|&(_, value, _, _)| value);
+    let custom_mode = CUSTOM.load(Ordering::Relaxed);
+    let pick = match (matched_preset, custom_mode) {
+        (Some(value), false) => value,
+        _ => "custom",
     };
-    page = g.child(page, g.select("cloud-backend", &backends, pick, false, choose_backend));
+    page = g.child(page, g.select("cloud-backend", &backends, pick, busy, choose_backend));
+    let presets = g.style(g.flex(g.div()), |style| {
+        style.px::<2>(style.layout.gap, 8.0);
+        style.put(style.layout.flex_wrap, 1u8);
+    });
+    let eq_variant = if pick == DEFAULT_URL { PRIMARY } else { SECONDARY };
+    let vc_variant = if pick == VENCORD_URL { PRIMARY } else { SECONDARY };
+    let presets = g.button_for_with(
+        presets,
+        "preset-equicord",
+        "Equicord Cloud",
+        eq_variant,
+        SMALL,
+        busy,
+        choose_preset,
+    );
+    let presets = g.button_for_with(
+        presets,
+        "preset-vencord",
+        "Vencord Cloud",
+        vc_variant,
+        SMALL,
+        busy,
+        choose_preset,
+    );
+    page = g.child(page, presets);
     let mut row = g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.gap, 8.0);
         style.put(style.layout.align_items, 4u8);
@@ -857,19 +937,11 @@ pub fn render(g: &Gpui) -> Div {
     row = match g.text_input(input, URL, &url, "", edit_url) {
         Some(input) => g.child(row, input),
         None => {
-            static SHOWN: Mutex<Option<(String, &'static str)>> = Mutex::new(None);
-            let mut shown = SHOWN.lock().unwrap_or_else(|err| err.into_inner());
-            if shown.as_ref().is_none_or(|(text, _)| *text != url) {
-                *shown = Some((url.clone(), String::leak(url.clone())));
-            }
-            let text = g.style(g.text(shown.as_ref().unwrap().1, 14.0, 0.0, MUTED), |style| {
+            let text = g.style(g.text(intern(url.clone()), 14.0, 0.0, MUTED), |style| {
                 style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
             });
             let row = g.child(row, text);
-            match g.can_paste() {
-                true => g.button_for(row, "cloud-url-paste", "Paste", 1, paste_url),
-                false => row,
-            }
+            g.button_for_with(row, "cloud-url-paste", "Paste", SECONDARY, SMALL, busy, paste_url)
         }
     };
     row = g.button_with(
@@ -911,7 +983,7 @@ pub fn render(g: &Gpui) -> Div {
     );
     page = g.child(
         page,
-        g.select("cloud-direction", &DIRECTIONS, &direction(), !sync, choose_direction),
+        g.select("cloud-direction", &DIRECTIONS, &direction(), !sync || busy, choose_direction),
     );
     let mut buttons = g.style(g.flex(g.div()), |style| style.px::<2>(style.layout.gap, 8.0));
     for (label, icon, click) in [
@@ -955,15 +1027,19 @@ pub fn render(g: &Gpui) -> Div {
             &ERASE_SETTINGS,
         )
         .unwrap_or_else(|| {
+            let label = match ARMED_SETTINGS.load(Ordering::Relaxed) {
+                true => "Confirm Delete Cloud Settings",
+                false => "Delete Cloud Settings",
+            };
             g.button_with(
                 g.div(),
-                "Delete Cloud Settings",
+                label,
                 DANGER,
                 MEDIUM,
                 false,
                 trash,
                 !sync || busy,
-                delete_settings,
+                delete_settings_armed,
             )
         });
     let row = g.child(row, settings_btn);
@@ -1025,10 +1101,16 @@ mod tests {
             super::origin("https://api.vencord.dev"),
             Some("https://api.vencord.dev")
         );
+        assert_eq!(super::origin("http://localhost"), Some("http://localhost"));
+        assert_eq!(super::origin("http://localhost:8080/v2"), Some("http://localhost:8080"));
+        assert_eq!(super::origin("http://127.0.0.1:8080/"), Some("http://127.0.0.1:8080"));
+        assert_eq!(super::origin("http://[::1]:8080/"), Some("http://[::1]:8080"));
         for invalid in [
             "",
             "cloud.equicord.org",
             "http://cloud.equicord.org/",
+            "http://localhost.evil.com/",
+            "http://127.0.0.1.evil.com/",
             "https://",
             "https:///x",
             "https://a b/",

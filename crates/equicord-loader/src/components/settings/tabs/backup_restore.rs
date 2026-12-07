@@ -297,43 +297,105 @@ fn report(status: String) -> &'static str {
     status
 }
 
-fn finish_import(imported: Result<usize, String>) {
+fn finish_import(imported: Result<(usize, usize), String>) {
     match imported {
-        Ok(0) => notifications::show(report(
-            "Failed to import settings: That file has no Equicord settings.".to_owned(),
+        Ok((0, 0)) => notifications::show(report(
+            "Failed to import settings: That backup has no Equicord settings.".to_owned(),
         )),
-        Ok(count) => {
+        Ok((count, extra)) => {
             RESTART.store(true, Ordering::Relaxed);
-            report(format!("Imported {count} settings."));
+            let msg = match (count, extra) {
+                (c, 0) => format!("Imported {c} settings."),
+                (0, e) => format!("Imported {e} backup items."),
+                (c, e) => format!("Imported {c} settings and {e} backup items."),
+            };
+            report(msg);
             notifications::show("Settings successfully imported. Restart to apply changes!");
         }
         Err(err) => notifications::show(report(format!("Failed to import settings: {err}"))),
     }
 }
 
-fn import_clipboard(_: &'static str) {
-    let Some(text) = Gpui.clipboard_text() else {
-        notifications::show(report("Clipboard does not contain text.".to_owned()));
-        return;
-    };
+fn import_json(json: serde_json::Value, all: bool) -> Result<(usize, usize), String> {
+    let mut extra = 0usize;
+    if all {
+        if let Some(ds) = json.get("dataStore") {
+            if let Ok(count) = datastore::import_entries(ds) {
+                extra += count;
+            }
+        }
+        if let Some(css) = json.get("quickCss").and_then(|v| v.as_str()) {
+            if !css.is_empty() && styles::set_quick_css(css).is_ok() {
+                extra += 1;
+            }
+        }
+    }
     let toggles = TOGGLES
         .iter()
+        .filter(|_| all)
         .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
     let keys = toggles.chain(plugins::setting_keys());
-    let imported = serde_json::from_str::<serde_json::Value>(&text)
-        .map_err(|err| err.to_string())
-        .and_then(|json| {
-            if let Some(ds) = json.get("dataStore") {
-                let _ = datastore::import_entries(ds);
-            }
-            if let Some(css) = json.get("quickCss").and_then(|v| v.as_str()) {
-                if !css.is_empty() {
-                    let _ = styles::set_quick_css(css);
-                }
-            }
-            settings_model::import(&json, keys).map_err(|err| err.to_string())
+    let count = settings_model::import(&json, keys).map_err(|err| err.to_string())?;
+    Ok((count, extra))
+}
+
+fn build_export(all: bool) -> String {
+    let toggles = TOGGLES
+        .iter()
+        .filter(|_| all)
+        .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
+    let keys = toggles.chain(plugins::setting_keys());
+    let mut exported = settings_model::export(keys);
+    if all {
+        let ds = datastore::export_entries();
+        if ds.as_array().is_some_and(|arr| !arr.is_empty()) {
+            exported["dataStore"] = ds;
+        }
+        let css = styles::get_quick_css();
+        if !css.is_empty() {
+            exported["quickCss"] = serde_json::Value::from(css);
+        }
+    }
+    serde_json::to_string_pretty(&exported).unwrap_or_default()
+}
+
+fn import_clipboard(_: &'static str) {
+    let gpui_text = Gpui.clipboard_text().filter(|s| !s.trim().is_empty());
+    std::thread::spawn(move || {
+        let text = gpui_text.or_else(|| {
+            plugins::natives::call("readClipboard", &serde_json::json!([]))
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .filter(|s| !s.trim().is_empty())
         });
-    finish_import(imported);
+        let Some(text) = text else {
+            notifications::show(report("Clipboard does not contain text.".to_owned()));
+            return;
+        };
+        if text.len() as u64 > IMPORT_LIMIT {
+            finish_import(Err("clipboard content is too large to be a settings backup".to_owned()));
+            return;
+        }
+        let imported = serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|err| err.to_string())
+            .and_then(|json| import_json(json, true));
+        finish_import(imported);
+    });
+}
+
+fn copy_backup_clipboard(_: &'static str) {
+    std::thread::spawn(|| {
+        let text = build_export(true);
+        let ok = plugins::natives::call("copyToClipboard", &serde_json::json!([text]))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if ok {
+            notifications::show(report("Copied backup to clipboard.".to_owned()));
+        } else {
+            notifications::show(report("Failed to copy backup to clipboard.".to_owned()));
+        }
+    });
 }
 
 // Parsed JSON takes many times the file's size in memory.
@@ -343,6 +405,7 @@ const IMPORT_LIMIT: u64 = 8 << 20;
 // Plugins covers the plugin settings, All adds the top-level toggles.
 fn import_settings(label: &'static str) {
     std::thread::spawn(move || {
+        let all = label == "Import All Settings";
         let Some(path) = pick(None) else { return };
         let mut bytes = Vec::new();
         let json = std::fs::File::open(&path)
@@ -352,24 +415,7 @@ fn import_settings(label: &'static str) {
                 true => Err("that file is too large to be a settings backup".to_owned()),
                 false => serde_json::from_slice(&bytes).map_err(|err| err.to_string()),
             });
-        let toggles = TOGGLES
-            .iter()
-            .filter(|_| label == "Import All Settings")
-            .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
-        let keys = toggles.chain(plugins::setting_keys());
-        let imported = json.and_then(|json: serde_json::Value| {
-            if label == "Import All Settings" {
-                if let Some(ds) = json.get("dataStore") {
-                    let _ = datastore::import_entries(ds);
-                }
-                if let Some(css) = json.get("quickCss").and_then(|v| v.as_str()) {
-                    if !css.is_empty() {
-                        let _ = styles::set_quick_css(css);
-                    }
-                }
-            }
-            settings_model::import(&json, keys).map_err(|err| err.to_string())
-        });
+        let imported = json.and_then(|json| import_json(json, all));
         finish_import(imported);
     });
 }
@@ -380,23 +426,7 @@ fn export_settings(label: &'static str) {
         let Some(path) = pick(Some(if all { "all" } else { "plugins" })) else {
             return;
         };
-        let toggles = TOGGLES
-            .iter()
-            .filter(|_| all)
-            .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
-        let keys = toggles.chain(plugins::setting_keys());
-        let mut exported = settings_model::export(keys);
-        if all {
-            let ds = datastore::export_entries();
-            if ds.as_array().is_some_and(|arr| !arr.is_empty()) {
-                exported["dataStore"] = ds;
-            }
-            let css = styles::get_quick_css();
-            if !css.is_empty() {
-                exported["quickCss"] = serde_json::Value::from(css);
-            }
-        }
-        let text = serde_json::to_string_pretty(&exported).unwrap_or_default();
+        let text = build_export(all);
         match std::fs::write(&path, text) {
             Ok(()) => {
                 report(format!("Exported to {}.", path.display()));
@@ -422,12 +452,12 @@ pub fn render(g: &Gpui) -> Div {
         g.stack(16.0),
         heading(
             "Backup & Restore",
-            "Import and export your Equicord settings as a JSON file. This allows you to easily transfer your settings to another device, or recover them after reinstalling Equicord or Discord.",
+            "Import and export your Equicord settings as a JSON file or via the clipboard. This allows you to easily transfer your settings to another device, or recover them after reinstalling Equicord or Discord.",
         ),
     );
     let warning = g.rich_text(
         &[(
-            "Importing a settings file will overwrite your current settings. Make sure to export a backup first if you want to keep your current configuration.",
+            "Importing a settings backup will overwrite your current settings. Make sure to export a backup first if you want to keep your current configuration.",
             None,
         )],
         14.0,
@@ -439,15 +469,15 @@ pub fn render(g: &Gpui) -> Div {
         page,
         heading(
             "What's included in a backup",
-            "• Plugin Settings & Enabled Plugins\n• Equicord Client Preferences (All Settings)",
+            "• Plugin Settings & Enabled Plugins\n• Equicord Client Preferences, QuickCSS & Plugin Data (All Settings)",
         ),
     );
     if RESTART.load(Ordering::Relaxed) {
         let banner = g.child(
-            g.card(6.0, 12.0, SURFACE, true),
+            g.card(8.0, 12.0, SURFACE, true),
             g.text("Restart required to apply imported settings.", 14.0, 600.0, TEXT),
         );
-        let banner = g.child(banner, g.button(g.div(), "Restart Now", PRIMARY, relaunch::request));
+        let banner = g.child(banner, g.button(row(), "Restart Now", PRIMARY, relaunch::request));
         page = g.child(page, banner);
     }
     page = g.child(page, g.divider());
@@ -455,7 +485,7 @@ pub fn render(g: &Gpui) -> Div {
         page,
         heading(
             "Import Settings",
-            "Select a previously exported settings file to restore your configuration. This will replace all your current settings with the ones from the backup.",
+            "Select a previously exported settings file or paste from your clipboard to restore your configuration. This will replace all your current settings with the ones from the backup.",
         ),
     );
     let import = g.button_for(
@@ -465,23 +495,21 @@ pub fn render(g: &Gpui) -> Div {
         SECONDARY,
         import_settings,
     );
-    let mut import = g.button_for(import, "Import Plugins", "Import Plugins", PRIMARY, import_settings);
-    if g.can_paste() {
-        import = g.button_for(
-            import,
-            "Import from Clipboard",
-            "Import from Clipboard",
-            SECONDARY,
-            import_clipboard,
-        );
-    }
+    let import = g.button_for(import, "Import Plugins", "Import Plugins", PRIMARY, import_settings);
+    let import = g.button_for(
+        import,
+        "Restore from Clipboard",
+        "Restore from Clipboard",
+        SECONDARY,
+        import_clipboard,
+    );
     page = g.child(page, import);
     page = g.child(page, g.divider());
     page = g.child(
         page,
         heading(
             "Export Settings",
-            "Download your current settings as a backup file. You can export everything at once, or choose to export only specific parts of your configuration.",
+            "Download your current settings as a backup file or copy them to the clipboard. You can export everything at once, or choose to export only specific parts of your configuration.",
         ),
     );
     let export = g.button_for(
@@ -491,10 +519,15 @@ pub fn render(g: &Gpui) -> Div {
         SECONDARY,
         export_settings,
     );
-    page = g.child(
-        page,
-        g.button_for(export, "Export Plugins", "Export Plugins", PRIMARY, export_settings),
+    let export = g.button_for(export, "Export Plugins", "Export Plugins", PRIMARY, export_settings);
+    let export = g.button_for(
+        export,
+        "Copy Backup to Clipboard",
+        "Copy Backup to Clipboard",
+        SECONDARY,
+        copy_backup_clipboard,
     );
+    page = g.child(page, export);
     if let Some(status) = status {
         page = g.child(page, g.text(status, 14.0, 0.0, MUTED));
     }

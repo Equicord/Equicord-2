@@ -18,6 +18,7 @@ pub use widgets::Choice;
 
 #[repr(C, align(16))]
 pub struct Div([u8; 0x88]);
+pub type Action = (&'static str, &'static str, f32, fn());
 
 #[repr(C, align(16))]
 struct Switch([u8; 0x258]);
@@ -382,7 +383,7 @@ fn prepare_overlay(image: &Image, style_mut: usize) -> Result<(usize, usize), St
         .into_iter()
         .flat_map(|location| image.lea_refs(location))
         .filter_map(|site| image.function_start(site))
-        .flat_map(|deferred| modal::callers(image, deferred))
+        .flat_map(|deferred| image.callers(deferred))
         .collect();
     let [site] = sites[..] else {
         return Err(format!("deferred() caller not unique ({} matches)", sites.len()));
@@ -543,8 +544,8 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
                 return None;
             }
             let thunk = Decoder::with_ip(64, image.read(layout, 0x10)?, layout as u64, DecoderOptions::NONE).decode();
-            if thunk.mnemonic() == Mnemonic::Jmp && thunk.op0_kind() == OpKind::NearBranch64 {
-                layout = thunk.near_branch_target() as usize;
+            if thunk.mnemonic() == Mnemonic::Jmp {
+                layout = locate::branch_target(image, &thunk)?;
             }
             Decoder::with_ip(64, image.read(layout, 0x100)?, layout as u64, DecoderOptions::NONE)
                 .into_iter()
@@ -654,7 +655,7 @@ pub fn prepare(image: &Image, developer_mode: usize) -> Result<(), String> {
 fn prepare_controls(image: &Image, developer_mode: usize) -> Result<(), String> {
     let basics = BASICS.get().ok_or("GPUI builders not located")?;
     let controls = controls(image, developer_mode, basics)?;
-    artwork::prepare(image, controls.builders.allocate)?;
+    artwork::ready(controls.builders.allocate);
     match prepare_hover(image, basics.text_block) {
         Ok(hover) => {
             let _ = HOVER.set(hover);
@@ -696,6 +697,12 @@ fn prepare_controls(image: &Image, developer_mode: usize) -> Result<(), String> 
             let _ = ICONS.set(icons);
         }
         Err(err) => crate::log(&format!("settings: native icon names unavailable: {err}")),
+    }
+    if let Err(err) = &controls.builders.svg {
+        crate::log(&format!("settings: vector artwork off: {err}"));
+    }
+    if let Err(err) = &controls.builders.raster {
+        crate::log(&format!("settings: images off: {err}"));
     }
     CONTROLS
         .set(controls)
@@ -1055,7 +1062,9 @@ impl Gpui {
     ) -> Div {
         let controls = &CONTROLS.get().unwrap().builders;
         let basics = BASICS.get().unwrap();
-        let svg = &controls.svg;
+        let Ok(svg) = &controls.svg else {
+            return div;
+        };
         let mut initial = Svg([0; 0x600]);
         let mut art = Svg([0; 0x600]);
         let mut element = [0u64; 4];
@@ -1140,7 +1149,9 @@ impl Gpui {
     fn raster(&self, asset: &'static str, size: f32, radius: f32) -> Div {
         let mut layer = self.style(self.div(), |style| style.px::<2>(style.layout.size, size));
         let controls = &CONTROLS.get().unwrap().builders;
-        let raster = &controls.raster;
+        let Ok(raster) = &controls.raster else {
+            return layer;
+        };
         let fourth = match raster.fourth {
             RasterArg::Location => BASICS.get().unwrap().location,
             RasterArg::App => IMAGE_APP.load(Ordering::Relaxed),
@@ -1214,12 +1225,7 @@ impl Gpui {
         out
     }
 
-    pub fn action_row(
-        &self,
-        equal_width: bool,
-        backplate: Option<[f32; 4]>,
-        actions: &[(&'static str, &'static str, f32, fn())],
-    ) -> Div {
+    pub fn action_row(&self, equal_width: bool, backplate: Option<[f32; 4]>, actions: &[Action]) -> Div {
         let mut row = self.style(self.flex(self.div()), |style| {
             if cfg!(windows) {
                 style.px::<2>(style.layout.gap, if equal_width { 0.0 } else { 8.0 });
@@ -1396,6 +1402,7 @@ impl Gpui {
         out
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub fn into_any(&self, mut d: Div, sret: *mut u8) {
         // SAFETY: sret points at the 32-byte AnyElement slot handed to the hook.
         unsafe {

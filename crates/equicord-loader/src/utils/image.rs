@@ -711,6 +711,22 @@ impl Image {
         self.refs(true, target)
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn callers(&self, target: usize) -> Vec<usize> {
+        let slots = self.pointer_refs(target);
+        let mut callers = self.call_refs(target);
+        if let Some(code) = self.code().filter(|_| !slots.is_empty() && !self.arm64) {
+            let bytes = code.read(code.base, code.size).unwrap_or_default();
+            for at in memchr::memchr_iter(0xFF, &bytes[..bytes.len().saturating_sub(5)]) {
+                let rel = i32::from_le_bytes([bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5]]) as usize;
+                if bytes[at + 1] == 0x15 && slots.contains(&(code.base + at + 6).wrapping_add(rel)) {
+                    callers.push(code.base + at);
+                }
+            }
+        }
+        callers
+    }
+
     #[allow(dead_code)]
     pub fn calls_in(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
         let Some(bytes) = end.checked_sub(start).and_then(|len| self.read(start, len)) else {
@@ -718,14 +734,16 @@ impl Image {
         };
         if self.arm64 {
             return bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .enumerate()
-                .filter_map(|(i, word)| {
-                    match arm64::decode(u32::from_le_bytes(word.try_into().unwrap()), start + i * 4) {
+                .filter_map(
+                    |(i, word)| match arm64::decode(u32::from_le_bytes(*word), start + i * 4) {
                         Ins::Bl(target) | Ins::B(target) => Some((start + i * 4, target)),
                         _ => None,
-                    }
-                })
+                    },
+                )
                 .collect();
         }
         Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
@@ -811,6 +829,7 @@ impl Image {
             })
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn function_start(&self, addr: usize) -> Option<usize> {
         self.function_bounds(addr).map(|(start, _)| start)
     }
@@ -889,9 +908,8 @@ impl Image {
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub fn read_i32(&self, addr: usize) -> i32 {
-        // SAFETY: callers pass an address within this mapped image.
-        unsafe { std::ptr::read_unaligned(addr as *const i32) }
+    pub fn read_i32(&self, addr: usize) -> Option<i32> {
+        Some(i32::from_le_bytes(self.read(addr, 4)?.try_into().ok()?))
     }
 
     /// # Safety
@@ -903,12 +921,14 @@ impl Image {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub enum Survivors {
     One,
     Agree,
 }
 
 #[derive(Debug, PartialEq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub enum Chosen<T> {
     One(T),
     Ambiguous(usize),
@@ -917,6 +937,7 @@ pub enum Chosen<T> {
 }
 
 impl<T> Chosen<T> {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn named(self, name: &str) -> Result<T, String> {
         match self {
             Chosen::One(found) => Ok(found),
@@ -929,6 +950,7 @@ impl<T> Chosen<T> {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn choose<C, T: PartialEq>(
     candidates: impl IntoIterator<Item = C>,
     survivors: Survivors,
@@ -1076,7 +1098,7 @@ pub(crate) mod testing {
                     loop {
                         let raw = int(bytes, slot, 8);
                         let value = if raw >> 63 == 0 {
-                            base + (raw & 0xf_ffff_ffff) | (raw >> 36 & 0xff) << 56
+                            (base + (raw & 0xf_ffff_ffff)) | ((raw >> 36 & 0xff) << 56)
                         } else {
                             0
                         };
@@ -1372,7 +1394,7 @@ mod tests {
     fn the_chooser_names_each_outcome() {
         use super::{choose, Chosen, Survivors};
         let check = |n: u32| {
-            if n % 2 == 0 {
+            if n.is_multiple_of(2) {
                 Ok(n / 2)
             } else {
                 Err(format!("{n} is odd"))

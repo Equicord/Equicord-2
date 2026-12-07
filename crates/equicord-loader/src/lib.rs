@@ -157,6 +157,11 @@ fn on_attach() {
         components::message_row::install,
     ));
     #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "theme_engine: host image not found".to_owned(),
+        components::theme_engine::install,
+    ));
+    #[cfg(target_arch = "aarch64")]
     status.extend(host.as_ref().map_or_else(
         || vec!["native_plugins: host image not found".to_owned()],
         patches::native_plugins::install,

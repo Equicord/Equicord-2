@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use serde_json::{json, Value};
@@ -96,11 +97,25 @@ pub struct ThemePalette {
     pub text: Option<[f32; 4]>,
     pub muted: Option<[f32; 4]>,
     pub bg_rgb: Option<[f32; 3]>,
+    pub bg_primary_rgb: Option<[f32; 3]>,
+    pub bg_secondary_rgb: Option<[f32; 3]>,
+    pub accent_rgb: Option<[f32; 3]>,
+    pub text_rgb: Option<[f32; 3]>,
+    pub muted_rgb: Option<[f32; 3]>,
     pub vars: BTreeMap<String, String>,
 }
 
 static PLUGIN_STYLES: RwLock<Vec<PluginStyle>> = RwLock::new(Vec::new());
 static ONLINE_CACHE: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
+static THEME_REV: AtomicU64 = AtomicU64::new(1);
+
+pub fn theme_revision() -> u64 {
+    THEME_REV.load(Ordering::Acquire)
+}
+
+pub fn bump_theme_revision() {
+    THEME_REV.fetch_add(1, Ordering::AcqRel);
+}
 
 pub fn quick_css_file_path() -> PathBuf {
     home().join("settings").join("quickCss.css")
@@ -151,6 +166,7 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
     let tmp = path.with_extension("css.tmp");
     fs::write(&tmp, css).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    bump_theme_revision();
     Ok(())
 }
 
@@ -186,6 +202,7 @@ pub fn write_theme(name: &str, css: &str) -> Result<(), String> {
     let tmp = path.with_extension("css.tmp");
     fs::write(&tmp, css).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    bump_theme_revision();
     Ok(())
 }
 
@@ -220,10 +237,12 @@ pub fn set_theme_enabled(file: &str, enabled: bool) {
         ENABLED_THEMES_KEY,
         Value::Array(list.into_iter().map(Value::String).collect()),
     );
+    bump_theme_revision();
 }
 
 pub fn disable_all_themes() {
     settings_model::put(ENABLED_THEMES_KEY, Value::Array(Vec::new()));
+    bump_theme_revision();
 }
 
 pub fn install_preset(id: &str) -> Result<String, String> {
@@ -316,6 +335,7 @@ pub fn add_theme_link(raw: &str) -> Result<String, String> {
             THEME_LINKS_KEY,
             Value::Array(links.into_iter().map(Value::String).collect()),
         );
+        bump_theme_revision();
     }
     Ok(url.to_owned())
 }
@@ -330,6 +350,7 @@ pub fn remove_theme_link(url: &str) {
     if let Ok(mut cache) = ONLINE_CACHE.write() {
         cache.remove(url);
     }
+    bump_theme_revision();
 }
 
 pub fn cached_online_theme(url: &str) -> Option<String> {
@@ -369,6 +390,7 @@ pub fn sync_online_themes_async() {
                         if let Ok(mut cache) = ONLINE_CACHE.write() {
                             cache.insert(url, css);
                         }
+                        bump_theme_revision();
                     }
                 }
             }
@@ -532,12 +554,14 @@ pub fn active_palette() -> ThemePalette {
         }
         None
     };
-    let bg = pick(&[
+    let bg_primary = pick(&["--background-primary", "--bg-base-primary"]);
+    let bg_secondary = pick(&[
         "--background-secondary",
-        "--background-primary",
-        "--bg-base-primary",
+        "--background-tertiary",
         "--bg-base-secondary",
+        "--bg-base-tertiary",
     ]);
+    let bg = bg_secondary.or(bg_primary);
     let accent = pick(&[
         "--brand-500",
         "--brand-experiment",
@@ -557,6 +581,11 @@ pub fn active_palette() -> ThemePalette {
         text: text.map(|(hsla, _)| hsla),
         muted: muted.map(|(hsla, _)| hsla),
         bg_rgb: window_bg.map(|(_, rgb)| rgb),
+        bg_primary_rgb: bg_primary.map(|(_, rgb)| rgb),
+        bg_secondary_rgb: bg_secondary.map(|(_, rgb)| rgb),
+        accent_rgb: accent.map(|(_, rgb)| rgb),
+        text_rgb: text.map(|(_, rgb)| rgb),
+        muted_rgb: muted.map(|(_, rgb)| rgb),
         vars,
     }
 }

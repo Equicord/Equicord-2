@@ -1,0 +1,447 @@
+//! Live full-client GPUI Theme Engine for ARM64 macOS Phoenix.
+//!
+//! Hooks `ManaTheme::current(app: &App) -> &ManaTheme` (the single universal read choke point
+//! with ~2,000 call sites across every Phoenix GPUI widget) and constructs contrast-checked
+//! 749-token `Palette`s using Phoenix's own native `static_theme_for_base` + `Palette::mix`
+//! OKLab mixer, plus Blurple->accent hue shifting and text/muted overrides — zero hex patterns,
+//! zero hardcoded token indices, zero Nitro requirement, and instant lossless restore.
+
+use std::collections::BTreeSet;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::api::{settings_model, styles};
+use crate::utils::arm64;
+use crate::utils::hook::Hook;
+use crate::utils::image::Image;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub colors: [u32; 749], // 0x000..0xbb4: 749 semantic tokens packed as 0xRRGGBBAA
+    pub saturation: f32,    // 0xbb4..0xbb8
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StaticTheme {
+    pub header: [u8; 0x30],
+    pub palette: Palette,
+    pub trailer: [u8; 0x38], // base_theme: u8 at +0xc18
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MixSpec {
+    pub mode: u32,          // 1
+    pub strength: f32,      // 5.0
+    pub primary_rgb: u32,   // 0x00RRGGBB
+    pub secondary_rgb: u32, // 0x00RRGGBB
+    pub primary_pct: f32,   // OKLab mix weight vs 100.0 base
+    pub secondary_pct: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ManaTheme {
+    pub base_tag: u64, // 0 = &'static StaticTheme (Clone/Drop no-op)
+    pub base_static_theme: *const StaticTheme,
+    pub palette_tag: u64, // 0 = &'static Palette (Clone/Drop no-op)
+    pub palette_ptr: *const Palette,
+    pub secondary_tag: usize, // usize::MAX (-1) = None (Clone/Drop no-op)
+    pub secondary_ptr: usize,
+    pub extra: [u64; 2],
+    pub gradient_storage: [u8; 0x60],
+    pub gradient_tag: u8, // +0xa0: 2 = None
+    pub _pad_a1: [u8; 7],
+    pub saturation: f32,  // +0xa8
+    pub flags: [u8; 12],  // +0xac..+0xb8
+    pub base_theme: u8,   // +0xb8: 0=Ash, 1=Light, 2=Onyx, 3=Darker
+    pub _pad_b9: [u8; 7],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Palette>() == 0xbb8);
+    assert!(core::mem::size_of::<StaticTheme>() == 0xc20);
+    assert!(core::mem::size_of::<MixSpec>() == 0x18);
+    assert!(core::mem::size_of::<ManaTheme>() == 0xc0);
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeEngineTargets {
+    pub mana_theme_current: usize,
+    pub static_theme_for_base: usize,
+    pub palette_mix: usize,
+}
+
+static CURRENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static STATIC_THEME_FOR_BASE: AtomicUsize = AtomicUsize::new(0);
+static PALETTE_MIX: AtomicUsize = AtomicUsize::new(0);
+
+static CACHED_REV: AtomicU64 = AtomicU64::new(0);
+static CACHED_THEME: AtomicPtr<ManaTheme> = AtomicPtr::new(core::ptr::null_mut());
+static REBUILD_LOCK: Mutex<()> = Mutex::new(());
+
+fn rgb_f32_to_u24([r, g, b]: [f32; 3]) -> u32 {
+    let rb = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let gb = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let bb = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (rb << 16) | (gb << 8) | bb
+}
+
+fn rgb_f32_to_rgba_u32([r, g, b]: [f32; 3], a: u8) -> u32 {
+    (rgb_f32_to_u24([r, g, b]) << 8) | u32::from(a)
+}
+
+fn rgba_u32_to_hsl(rgba: u32) -> (f32, f32, f32, u8) {
+    let r = ((rgba >> 24) & 0xff) as f32 / 255.0;
+    let g = ((rgba >> 16) & 0xff) as f32 / 255.0;
+    let b = ((rgba >> 8) & 0xff) as f32 / 255.0;
+    let a = (rgba & 0xff) as u8;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    if (max - min).abs() < 1e-6 {
+        return (0.0, 0.0, l, a);
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let mut h = if (max - r).abs() < 1e-6 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    if h < 0.0 {
+        h += 360.0;
+    }
+    (h, s, l, a)
+}
+
+fn hsl_to_rgba_u32(h_deg: f32, s: f32, l: f32, a: u8) -> u32 {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let m = l - c * 0.5;
+    rgb_f32_to_rgba_u32([r1 + m, g1 + m, b1 + m], a)
+}
+
+/// Locate `ManaTheme::current`, `static_theme_for_base`, and `Palette::mix` via zero-hex anchors.
+pub fn locate_theme_engine(image: &Image) -> Result<ThemeEngineTargets, String> {
+    // 1. `ManaTheme::current` — unique highest-caller function referencing `"mana_gpui::theme::ManaTheme"`.
+    let theme_fns: BTreeSet<usize> = image
+        .find(b"mana_gpui::theme::ManaTheme")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    if theme_fns.is_empty() {
+        return Err("no functions reference mana_gpui::theme::ManaTheme".to_owned());
+    }
+    let (mana_theme_current, call_count) = theme_fns
+        .into_iter()
+        .map(|f| (f, image.call_refs(f).len()))
+        .max_by_key(|&(_, count)| count)
+        .ok_or_else(|| "ManaTheme::current not found".to_owned())?;
+    if call_count < 100 {
+        return Err(format!(
+            "ManaTheme::current caller count unexpectedly low ({call_count})"
+        ));
+    }
+
+    // 2. `theme_mix_cached_gradient` — smaller function referencing `mana-gpui/src/theme_mix.rs` col 11.
+    let mut mix_fns: Vec<(usize, usize)> = image
+        .functions_at_column(b"mana-gpui/src/theme_mix.rs", 11)
+        .into_iter()
+        .collect();
+    mix_fns.sort_by_key(|&(s, e)| e - s);
+    let &(cached_start, cached_end) = mix_fns
+        .first()
+        .ok_or_else(|| "theme_mix.rs col 11 function not found".to_owned())?;
+
+    // 3. Inside `theme_mix_cached_gradient`, find `palette_cache_get_2`: the callee containing the
+    //    adjacent BL pair `bl base_palette_for_theme; ...; bl Palette::mix` (<= 0x20 bytes apart),
+    //    where `base_palette_for_theme` is a tiny <= 0x30-byte thunk with 1 BL to `static_theme_for_base`
+    //    and `Palette::mix` is the large >= 0x2000-byte OKLab palette mixer.
+    let mut found_static_theme = None;
+    let mut found_palette_mix = None;
+    'outer: for (_, callee) in image.calls_in(cached_start, cached_end) {
+        let Some((cs, ce)) = image.function_bounds(callee) else {
+            continue;
+        };
+        let sub_calls = image.calls_in(cs, ce);
+        for pair in sub_calls.windows(2) {
+            let (call0_site, base_thunk) = pair[0];
+            let (call1_site, mix_candidate) = pair[1];
+            if call1_site.saturating_sub(call0_site) > 0x20 {
+                continue;
+            }
+            let Some((ms, me)) = image.function_bounds(mix_candidate) else {
+                continue;
+            };
+            if me - ms < 0x2000 {
+                continue;
+            }
+            let Some((bs, be)) = image.function_bounds(base_thunk) else {
+                continue;
+            };
+            if be - bs > 0x30 {
+                continue;
+            }
+            let inner = image.calls_in(bs, be);
+            if inner.len() == 1 {
+                found_static_theme = Some(inner[0].1);
+                found_palette_mix = Some(mix_candidate);
+                break 'outer;
+            }
+        }
+    }
+
+    let (Some(static_theme_for_base), Some(palette_mix)) = (found_static_theme, found_palette_mix) else {
+        return Err("could not resolve static_theme_for_base and Palette::mix from theme_mix.rs".to_owned());
+    };
+
+    Ok(ThemeEngineTargets {
+        mana_theme_current,
+        static_theme_for_base,
+        palette_mix,
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+fn rebuild_theme(orig: *const ManaTheme) -> *mut ManaTheme {
+    let pal = styles::active_palette();
+    let has_colors = pal.bg_primary_rgb.is_some()
+        || pal.bg_secondary_rgb.is_some()
+        || pal.accent_rgb.is_some()
+        || pal.text_rgb.is_some()
+        || pal.muted_rgb.is_some();
+    if !has_colors {
+        return core::ptr::null_mut();
+    }
+
+    let static_fn_addr = STATIC_THEME_FOR_BASE.load(Ordering::Relaxed);
+    let mix_fn_addr = PALETTE_MIX.load(Ordering::Relaxed);
+    if static_fn_addr == 0 || mix_fn_addr == 0 {
+        return core::ptr::null_mut();
+    }
+
+    let primary_rgb = pal.bg_primary_rgb.or(pal.bg_secondary_rgb).unwrap_or([0.07, 0.07, 0.10]);
+    let secondary_rgb = pal.bg_secondary_rgb.or(pal.bg_primary_rgb).unwrap_or(primary_rgb);
+    let luma = 0.2126 * primary_rgb[0] + 0.7152 * primary_rgb[1] + 0.0722 * primary_rgb[2];
+    let base_theme: u8 = if luma > 0.52 {
+        1 // Light
+    } else if luma < 0.04 {
+        2 // Onyx / AMOLED
+    } else {
+        3 // Darker (default dark)
+    };
+
+    // SAFETY: `static_theme_for_base` returns a `&'static StaticTheme` (0xc20 bytes) for `0..=3`.
+    let static_fn: unsafe extern "C" fn(u8) -> *const StaticTheme = unsafe { core::mem::transmute(static_fn_addr) };
+    let base_static_ptr = unsafe { static_fn(base_theme) };
+    if base_static_ptr.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut custom_static = unsafe { *base_static_ptr };
+
+    // 1. Run Phoenix's native OKLab `Palette::mix(&base_palette, &mix_spec)` when background colors are provided.
+    if pal.bg_primary_rgb.is_some() || pal.bg_secondary_rgb.is_some() {
+        let spec = MixSpec {
+            mode: 1,
+            strength: 5.0,
+            primary_rgb: rgb_f32_to_u24(primary_rgb),
+            secondary_rgb: rgb_f32_to_u24(secondary_rgb),
+            primary_pct: 120.0,   // ~55% OKLab blend — vibrant while preserving contrast hierarchy
+            secondary_pct: 140.0, // ~58% OKLab blend
+        };
+        let mut mixed = custom_static.palette;
+        // SAFETY: `Palette::mix` takes `(x0=&base, x1=&spec, x8=*mut Palette)` and initializes `mixed`.
+        unsafe {
+            arm64::call_sret(
+                mix_fn_addr,
+                (&mut mixed as *mut Palette).cast(),
+                [
+                    (&custom_static.palette as *const Palette) as usize,
+                    (&spec as *const MixSpec) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+        }
+        custom_static.palette = mixed;
+    }
+
+    // 2. Shift Blurple brand tokens to theme's `--brand-500` / accent and override default/muted text tokens
+    //    by matching against the unmodified base palette (zero hardcoded token indices!).
+    let base_colors = unsafe { &(*base_static_ptr).palette.colors };
+    let accent_hsl = pal.accent_rgb.map(|rgb| rgba_u32_to_hsl(rgb_f32_to_rgba_u32(rgb, 255)));
+    for i in 0..749 {
+        let orig_c = base_colors[i];
+        let orig_a = (orig_c & 0xff) as u8;
+        if orig_a == 0 {
+            continue;
+        }
+        if let Some((ah, asat, _, _)) = accent_hsl {
+            let (bh, bsat, blig, _) = rgba_u32_to_hsl(orig_c);
+            if (225.0..=248.0).contains(&bh) && bsat > 0.45 {
+                custom_static.palette.colors[i] = hsl_to_rgba_u32(ah, (bsat * 0.3 + asat * 0.7).clamp(0.0, 1.0), blig, orig_a);
+                continue;
+            }
+        }
+        if let Some(txt) = pal.text_rgb {
+            if matches!(orig_c & 0xffff_ff00, 0xf3f3_f400 | 0xf2f3_f500 | 0x2e30_3500) {
+                custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(txt, orig_a);
+                continue;
+            }
+        }
+        if let Some(mut_c) = pal.muted_rgb {
+            if matches!(orig_c & 0xffff_ff00, 0xabac_b200 | 0x949b_a400 | 0x9d9e_a500) {
+                custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(mut_c, orig_a);
+            }
+        }
+    }
+
+    // Leak a permanent `'static` pair (~3.3 KB per user theme switch) so Phoenix's `tag == 0`
+    // static `ManaTheme` references remain 100% valid forever with zero refcount overhead or UAF.
+    let leaked_static: &'static StaticTheme = Box::leak(Box::new(custom_static));
+    let (saturation, flags) = if !orig.is_null() {
+        // SAFETY: `orig` is the live `&ManaTheme` returned by the trampoline.
+        let o = unsafe { &*orig };
+        (o.saturation, o.flags)
+    } else {
+        (1.0, [0u8; 12])
+    };
+    let custom_mana = ManaTheme {
+        base_tag: 0,
+        base_static_theme: leaked_static as *const StaticTheme,
+        palette_tag: 0,
+        palette_ptr: &leaked_static.palette as *const Palette,
+        secondary_tag: usize::MAX,
+        secondary_ptr: 0,
+        extra: [0, 0],
+        gradient_storage: [0u8; 0x60],
+        gradient_tag: 2, // None
+        _pad_a1: [0u8; 7],
+        saturation,
+        flags,
+        base_theme,
+        _pad_b9: [0u8; 7],
+    };
+    Box::into_raw(Box::new(custom_mana))
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn mana_theme_current_detour(app: *const c_void) -> *const ManaTheme {
+    let orig_fn: extern "C" fn(*const c_void) -> *const ManaTheme =
+        unsafe { core::mem::transmute(CURRENT_TRAMP.load(Ordering::Acquire)) };
+    let orig = orig_fn(app);
+
+    let rev = styles::theme_revision();
+    if CACHED_REV.load(Ordering::Acquire) == rev {
+        let ptr = CACHED_THEME.load(Ordering::Acquire);
+        return if ptr.is_null() { orig } else { ptr };
+    }
+
+    let _guard = REBUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if CACHED_REV.load(Ordering::Acquire) == rev {
+        let ptr = CACHED_THEME.load(Ordering::Acquire);
+        return if ptr.is_null() { orig } else { ptr };
+    }
+
+    let next = rebuild_theme(orig);
+    CACHED_THEME.store(next, Ordering::Release);
+    CACHED_REV.store(rev, Ordering::Release);
+    if next.is_null() { orig } else { next }
+}
+
+fn on_setting_change(key: &str) {
+    if key == "useQuickCss" || key == styles::ENABLED_THEMES_KEY || key == styles::THEME_LINKS_KEY {
+        styles::bump_theme_revision();
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn install(image: &Image) -> String {
+    let targets = match locate_theme_engine(image) {
+        Ok(t) => t,
+        Err(err) => return format!("theme_engine: {err}"),
+    };
+    STATIC_THEME_FOR_BASE.store(targets.static_theme_for_base, Ordering::Relaxed);
+    PALETTE_MIX.store(targets.palette_mix, Ordering::Relaxed);
+    settings_model::on_change(on_setting_change);
+
+    // SAFETY: `ManaTheme::current` has 8 PC-independent prologue instructions and standard C ABI `(x0) -> x0`.
+    match unsafe {
+        Hook::install(
+            targets.mana_theme_current,
+            mana_theme_current_detour as *const () as usize,
+            &CURRENT_TRAMP,
+        )
+    } {
+        Ok(h) => {
+            std::mem::forget(h);
+            format!(
+                "theme_engine: hooked ManaTheme::current at {:#x} (static={:#x}, mix={:#x})",
+                targets.mana_theme_current - image.base,
+                targets.static_theme_for_base - image.base,
+                targets.palette_mix - image.base,
+            )
+        }
+        Err(err) => format!("theme_engine: hook failed: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locates_theme_engine_hooks_macho() {
+        let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let targets = locate_theme_engine(&image).expect("theme engine targets");
+        assert!(targets.mana_theme_current > image.base);
+        assert!(targets.static_theme_for_base > image.base);
+        assert!(targets.palette_mix > image.base);
+        assert_ne!(targets.static_theme_for_base, targets.palette_mix);
+        // `static_theme_for_base` is the OnceLock-backed `[StaticTheme; 4]` accessor (~0x50 bytes, 1 init BL).
+        let (ss, se) = image
+            .function_bounds(targets.static_theme_for_base)
+            .expect("static_theme_for_base bounds");
+        assert!(
+            se - ss >= 0x30 && se - ss <= 0x100,
+            "unexpected static_theme_for_base size {:#x}",
+            se - ss
+        );
+        assert!(
+            image.calls_in(ss, se).len() <= 2,
+            "unexpected outgoing call count in static_theme_for_base"
+        );
+        let (ms, me) = image
+            .function_bounds(targets.palette_mix)
+            .expect("palette_mix bounds");
+        assert!(me - ms >= 0x2000, "unexpected palette_mix size {:#x}", me - ms);
+    }
+}

@@ -638,58 +638,30 @@ pub fn locate_volume_booster(image: &Image) -> Result<VolumeBoosterTargets, Stri
                     }
                 }
             }
-            // Layer 3: walk on_change registrar -> vtable (slot 3 or 4) -> set_local_volume / set_stream_volume.
-            if ce - cs <= 0x800 {
-                let mut seen = BTreeSet::new();
-                for (_, vt1) in adrp_add_targets(image, cs, ce) {
-                    for off1 in [24usize, 32] {
-                        let Some(on_change) = read_vtable_fn(image, vt1 + off1) else {
-                            continue;
-                        };
-                        if !seen.insert(on_change) {
-                            continue;
-                        }
-                        let Some((ocs, oce)) = image.function_bounds(on_change).filter(|(a, b)| b - a <= 0x800) else {
-                            continue;
-                        };
-                        for (_, c1) in image.calls_in(ocs, oce) {
-                            if !seen.insert(c1) {
-                                continue;
-                            }
-                            let Some((c1s, c1e)) = image.function_bounds(c1).filter(|(a, b)| b - a <= 0x1000) else {
-                                continue;
-                            };
-                            for (_, c2) in image.calls_in(c1s, c1e) {
-                                if !seen.insert(c2) {
-                                    continue;
-                                }
-                                let Some((c2s, c2e)) = image.function_bounds(c2).filter(|(a, b)| b - a <= 0x600) else {
-                                    continue;
-                                };
-                                for (_, vt2) in adrp_add_targets(image, c2s, c2e) {
-                                    for off2 in [24usize, 32] {
-                                        let Some(cb) = read_vtable_fn(image, vt2 + off2) else {
-                                            continue;
-                                        };
-                                        if !seen.insert(cb) {
-                                            continue;
-                                        }
-                                        let Some((cbs, cbe)) = image.function_bounds(cb).filter(|(a, b)| b - a <= 0x300)
-                                        else {
-                                            continue;
-                                        };
-                                        for (_, set_vol) in image.calls_in(cbs, cbe) {
-                                            if !seen.insert(set_vol) {
-                                                continue;
-                                            }
-                                            if let Some((vs, ve)) = image.function_bounds(set_vol) {
-                                                if let Some(mov_pc) = find_mov_w8_200f(image, vs, ve) {
-                                                    clamp_sites.push(mov_pc);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+        }
+    }
+
+    // Layer 3: direct 1-hop anchors to `set_local_volume` and `set_stream_volume` backend clamps.
+    for anchor in [
+        b"discord_desktop_voice::voice::user_volume::slider_for::{{closure}}::{{closure}}".as_slice(),
+        b"discord_desktop_voice::voice::stream_volume::send_pending::{{closure}}".as_slice(),
+    ] {
+        for ctor in functions_referencing(image, anchor) {
+            let Some((cs, ce)) = image.function_bounds(ctor) else {
+                continue;
+            };
+            for (_, vt) in adrp_add_targets(image, cs, ce) {
+                for off in [24usize, 32] {
+                    let Some(poll_fn) = read_vtable_fn(image, vt + off) else {
+                        continue;
+                    };
+                    let Some((ps, pe)) = image.function_bounds(poll_fn) else {
+                        continue;
+                    };
+                    for (_, set_vol) in image.calls_in(ps, pe) {
+                        if let Some((vs, ve)) = image.function_bounds(set_vol) {
+                            if let Some(mov_pc) = find_mov_w8_200f(image, vs, ve) {
+                                clamp_sites.push(mov_pc);
                             }
                         }
                     }
@@ -703,8 +675,11 @@ pub fn locate_volume_booster(image: &Image) -> Result<VolumeBoosterTargets, Stri
     let (Some(amp_to_perceptual_f32), Some(amp_to_perceptual_inner)) = (amp_f32, amp_inner) else {
         return Err("amplitude_to_perceptual_f32 not found from USER_VOLUME".to_owned());
     };
-    if clamp_sites.is_empty() {
-        return Err("no 200.0f32 volume clamp sites found from USER_VOLUME".to_owned());
+    if clamp_sites.len() < 3 {
+        return Err(format!(
+            "expected >=3 VolumeBooster 200.0f32 clamp sites (UI + local + stream), found {}",
+            clamp_sites.len()
+        ));
     }
     Ok(VolumeBoosterTargets {
         amp_to_perceptual_f32,
@@ -906,6 +881,6 @@ mod tests {
         assert!(rpc > image.base);
         assert!(vol.amp_to_perceptual_f32 > image.base);
         assert!(vol.amp_to_perceptual_inner > image.base);
-        assert!(!vol.clamp_mov_sites.is_empty());
+        assert!(vol.clamp_mov_sites.len() >= 3);
     }
 }

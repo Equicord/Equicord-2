@@ -52,6 +52,14 @@ static MENU_FROM_ENTRIES_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static GROW_ONE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
 static MENU_ITEM_NEW: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static GUILD_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static CHANNEL_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static GDM_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static USER_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
@@ -681,6 +689,174 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EntityCaptureTargets {
+    pub guild_menu: Option<usize>,
+    pub channel_menu: Option<usize>,
+    pub gdm_menu: Option<usize>,
+    pub user_menu: Option<usize>,
+}
+
+fn funcs_ref(image: &Image, needle: &[u8]) -> std::collections::BTreeSet<usize> {
+    image
+        .find(needle)
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .collect()
+}
+
+fn unique_intersection(image: &Image, a: &[u8], b: &[u8]) -> Option<usize> {
+    let fa = funcs_ref(image, a);
+    let fb = funcs_ref(image, b);
+    let hits: Vec<usize> = fa.intersection(&fb).copied().collect();
+    match hits[..] {
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
+/// Locate Phoenix's right-click Guild, Channel, Group DM, and Universal User/Member
+/// context menu builders via zero-hex string intersections.
+pub fn locate_entity_capture_arm64(image: &Image) -> EntityCaptureTargets {
+    EntityCaptureTargets {
+        guild_menu: unique_intersection(image, b"context menu", b"Leave Server"),
+        channel_menu: unique_intersection(
+            image,
+            b"COLLAPSE_ALL_CATEGORIES",
+            b"VOICE_CHANNEL_MUTED_CUSTOM_JOIN_SOUND",
+        ),
+        gdm_menu: unique_intersection(image, b"LEAVE_GROUP_DM", b"EDIT_GDM"),
+        user_menu: unique_intersection(image, b"GuildUserContextMenu", b"DMUserContextMenu"),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn record_guild_menu_id(guild_id: u64) {
+    extensions::record_active_guild(guild_id);
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn record_channel_menu_id(channel_id: u64) {
+    extensions::record_active_channel(channel_id);
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn record_user_menu_ids(user_id: u64, _a1: usize, _a2: usize, opts_ptr: *const u64) {
+    extensions::record_profile_user(user_id);
+    if !opts_ptr.is_null() && (opts_ptr as usize) > 0x10000 {
+        // SAFETY: `opts_ptr` is `&UserContextMenuOptions`; `*(opts_ptr) == 1` => `Some(channel_id)` at `+8`.
+        let tag = unsafe { *opts_ptr };
+        if tag == 1 {
+            let ch_id = unsafe { *opts_ptr.add(1) };
+            extensions::record_active_channel(ch_id);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn eq_guild_menu_entry();
+    fn eq_channel_menu_entry();
+    fn eq_gdm_menu_entry();
+    fn eq_user_menu_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_guild_menu_entry",
+    ".p2align 2",
+    "_eq_guild_menu_entry:",
+    "    stp x29, x30, [sp, #-96]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    stp x6, x7, [sp, #64]",
+    "    str x8, [sp, #80]",
+    "    bl {rec_guild}",
+    "    ldr x8, [sp, #80]",
+    "    ldp x6, x7, [sp, #64]",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #96",
+    "    adrp x16, {guild_tramp}@PAGE",
+    "    ldr x16, [x16, {guild_tramp}@PAGEOFF]",
+    "    br x16",
+
+    ".globl _eq_channel_menu_entry",
+    ".p2align 2",
+    "_eq_channel_menu_entry:",
+    "    stp x29, x30, [sp, #-96]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    stp x6, x7, [sp, #64]",
+    "    str x8, [sp, #80]",
+    "    bl {rec_ch}",
+    "    ldr x8, [sp, #80]",
+    "    ldp x6, x7, [sp, #64]",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #96",
+    "    adrp x16, {ch_tramp}@PAGE",
+    "    ldr x16, [x16, {ch_tramp}@PAGEOFF]",
+    "    br x16",
+
+    ".globl _eq_gdm_menu_entry",
+    ".p2align 2",
+    "_eq_gdm_menu_entry:",
+    "    stp x29, x30, [sp, #-96]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    stp x6, x7, [sp, #64]",
+    "    str x8, [sp, #80]",
+    "    bl {rec_ch}",
+    "    ldr x8, [sp, #80]",
+    "    ldp x6, x7, [sp, #64]",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #96",
+    "    adrp x16, {gdm_tramp}@PAGE",
+    "    ldr x16, [x16, {gdm_tramp}@PAGEOFF]",
+    "    br x16",
+
+    ".globl _eq_user_menu_entry",
+    ".p2align 2",
+    "_eq_user_menu_entry:",
+    "    stp x29, x30, [sp, #-96]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    stp x6, x7, [sp, #64]",
+    "    str x8, [sp, #80]",
+    "    bl {rec_user}",
+    "    ldr x8, [sp, #80]",
+    "    ldp x6, x7, [sp, #64]",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #96",
+    "    adrp x16, {user_tramp}@PAGE",
+    "    ldr x16, [x16, {user_tramp}@PAGEOFF]",
+    "    br x16",
+
+    rec_guild = sym record_guild_menu_id,
+    rec_ch = sym record_channel_menu_id,
+    rec_user = sym record_user_menu_ids,
+    guild_tramp = sym GUILD_MENU_TRAMP,
+    ch_tramp = sym CHANNEL_MENU_TRAMP,
+    gdm_tramp = sym GDM_MENU_TRAMP,
+    user_tramp = sym USER_MENU_TRAMP,
+);
+
 #[cfg(target_arch = "aarch64")]
 pub fn install(image: &Image) -> String {
     let targets = match locate(image) {
@@ -691,22 +867,46 @@ pub fn install(image: &Image) -> String {
     MENU_ITEM_NEW.store(targets.menu_item_new, Ordering::Relaxed);
     // SAFETY: targets.menu_from_entries starts with a relocatable stack-frame prologue and
     // matches eq_menu_from_entries_entry's ARM64 ABI (x0 = &mut Vec<MenuEntry>, x8 = sret Menu).
-    match unsafe {
+    let mut msg = match unsafe {
         Hook::install(
             targets.menu_from_entries,
             eq_menu_from_entries_entry as *const () as usize,
             &MENU_FROM_ENTRIES_TRAMP,
         )
     } {
-        Ok(_) => format!(
-            "context_menu: hooked universal Menu::from_entries at {:#x} (grow={:#x}, item_new={:#x})",
-            targets.menu_from_entries, targets.grow_one, targets.menu_item_new
-        ),
+        Ok(h) => {
+            std::mem::forget(h);
+            format!(
+                "context_menu: hooked universal Menu::from_entries at {:#x} (grow={:#x}, item_new={:#x})",
+                targets.menu_from_entries, targets.grow_one, targets.menu_item_new
+            )
+        }
         Err(err) => {
             log(&format!("context_menu: hook failed: {err}"));
-            format!("context_menu: hook failed: {err}")
+            return format!("context_menu: hook failed: {err}");
+        }
+    };
+
+    // Install passive right-click entity capture hooks (Guild, Channel, Group DM, Universal User/Member).
+    let cap = locate_entity_capture_arm64(image);
+    let mut captured = Vec::new();
+    for (label, target, entry, tramp) in [
+        ("guild", cap.guild_menu, eq_guild_menu_entry as *const () as usize, &GUILD_MENU_TRAMP),
+        ("channel", cap.channel_menu, eq_channel_menu_entry as *const () as usize, &CHANNEL_MENU_TRAMP),
+        ("gdm", cap.gdm_menu, eq_gdm_menu_entry as *const () as usize, &GDM_MENU_TRAMP),
+        ("user", cap.user_menu, eq_user_menu_entry as *const () as usize, &USER_MENU_TRAMP),
+    ] {
+        if let Some(addr) = target {
+            if let Ok(h) = unsafe { Hook::install(addr, entry, tramp) } {
+                std::mem::forget(h);
+                captured.push(format!("{label}={:#x}", addr - image.base));
+            }
         }
     }
+    if !captured.is_empty() {
+        msg.push_str(&format!("; entity capture [{}]", captured.join(", ")));
+    }
+    msg
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -745,5 +945,11 @@ mod tests {
         assert_ne!(found.menu_from_entries, found.join_menu_groups);
         assert_ne!(found.menu_from_entries, found.grow_one);
         assert_ne!(found.menu_from_entries, found.menu_item_new);
+
+        let cap = locate_entity_capture_arm64(&image);
+        assert!(cap.guild_menu.is_some(), "guild context menu capture");
+        assert!(cap.channel_menu.is_some(), "channel context menu capture");
+        assert!(cap.gdm_menu.is_some(), "gdm context menu capture");
+        assert!(cap.user_menu.is_some(), "user context menu capture");
     }
 }

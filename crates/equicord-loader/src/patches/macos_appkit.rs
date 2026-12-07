@@ -39,7 +39,10 @@ static SEL_MODIFIERS: AtomicUsize = AtomicUsize::new(0);
 static SEL_KEY_CODE: AtomicUsize = AtomicUsize::new(0);
 static SEL_UTF8_STRING: AtomicUsize = AtomicUsize::new(0);
 static SEL_STRING_WITH_UTF8: AtomicUsize = AtomicUsize::new(0);
+static SEL_SET_BG_COLOR: AtomicUsize = AtomicUsize::new(0);
+static SEL_COLOR_WITH_SRGB: AtomicUsize = AtomicUsize::new(0);
 static CLS_NSSTRING: AtomicUsize = AtomicUsize::new(0);
+static CLS_NSCOLOR: AtomicUsize = AtomicUsize::new(0);
 
 const NS_EVENT_TYPE_KEY_DOWN: u64 = 10;
 const MOD_SHIFT: u64 = 1 << 17;
@@ -71,6 +74,18 @@ unsafe fn msg_send_cstr(obj: Id, sel: Sel) -> *const c_char {
 unsafe fn msg_send_nsstring(cls: Id, sel: Sel, utf8: *const c_char) -> Id {
     let f: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id = std::mem::transmute(objc_msgSend as *const ());
     f(cls, sel, utf8)
+}
+
+#[inline]
+unsafe fn msg_send_srgb_color(cls: Id, sel: Sel, r: f64, g: f64, b: f64, a: f64) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel, f64, f64, f64, f64) -> Id = std::mem::transmute(objc_msgSend as *const ());
+    f(cls, sel, r, g, b, a)
+}
+
+#[inline]
+unsafe fn msg_send_void_id(obj: Id, sel: Sel, arg: Id) {
+    let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel, arg);
 }
 
 extern "C" fn send_event_detour(this: Id, sel: Sel, event: Id) {
@@ -153,6 +168,23 @@ extern "C" fn set_title_detour(this: Id, sel: Sel, title: Id) {
         let f: extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(orig) };
         f(this, sel, effective);
     }
+    // Harmonize native macOS NSWindow chrome background with the active Equicord theme, if any.
+    if !this.is_null() {
+        if let Some([r, g, b]) = crate::api::styles::active_palette().bg_rgb {
+            let color_cls = CLS_NSCOLOR.load(Ordering::Relaxed) as Id;
+            let sel_srgb = SEL_COLOR_WITH_SRGB.load(Ordering::Relaxed) as Sel;
+            let sel_set_bg = SEL_SET_BG_COLOR.load(Ordering::Relaxed) as Sel;
+            if !color_cls.is_null() && !sel_srgb.is_null() && !sel_set_bg.is_null() {
+                // SAFETY: `this` is a live `NSWindow*` and `color_cls` is `NSColor`.
+                let color = unsafe {
+                    msg_send_srgb_color(color_cls, sel_srgb, f64::from(r), f64::from(g), f64::from(b), 1.0)
+                };
+                if !color.is_null() {
+                    unsafe { msg_send_void_id(this, sel_set_bg, color) };
+                }
+            }
+        }
+    }
 }
 
 unsafe fn swizzle(class_name: &[u8], sel_name: &[u8], replacement: Imp, orig_slot: &AtomicUsize) -> bool {
@@ -188,7 +220,16 @@ pub fn install() -> String {
             sel_registerName(c"stringWithUTF8String:".as_ptr()) as usize,
             Ordering::Relaxed,
         );
+        SEL_SET_BG_COLOR.store(
+            sel_registerName(c"setBackgroundColor:".as_ptr()) as usize,
+            Ordering::Relaxed,
+        );
+        SEL_COLOR_WITH_SRGB.store(
+            sel_registerName(c"colorWithSRGBRed:green:blue:alpha:".as_ptr()) as usize,
+            Ordering::Relaxed,
+        );
         CLS_NSSTRING.store(objc_getClass(c"NSString".as_ptr()) as usize, Ordering::Relaxed);
+        CLS_NSCOLOR.store(objc_getClass(c"NSColor".as_ptr()) as usize, Ordering::Relaxed);
 
         let ev = swizzle(
             b"NSApplication\0",

@@ -1,15 +1,19 @@
-// QuickCSS, local Themes, and plugin stylesheet registry matching Equicord's
-// @api/Styles and @api/Themes backends.
+// QuickCSS, local Themes, online Theme links, built-in Theme presets, CSS variable
+// parser, and plugin stylesheet registry matching Equicord's @api/Styles & @api/Themes.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::RwLock;
 
 use serde_json::{json, Value};
 
+use crate::api::settings_model;
 use crate::home;
 
 const MAX_CSS_BYTES: usize = 2 << 20;
+pub const ENABLED_THEMES_KEY: &str = "enabledThemes";
+pub const THEME_LINKS_KEY: &str = "themeLinks";
 
 #[derive(Clone, Debug)]
 struct PluginStyle {
@@ -19,14 +23,104 @@ struct PluginStyle {
     enabled: bool,
 }
 
-static PLUGIN_STYLES: RwLock<Vec<PluginStyle>> = RwLock::new(Vec::new());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeMeta {
+    pub file: String,
+    pub name: String,
+    pub author: String,
+    pub description: String,
+    pub version: String,
+    pub source: String,
+    pub enabled: bool,
+}
 
-fn quick_css_path() -> PathBuf {
+#[derive(Clone, Debug)]
+pub struct ThemePreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    #[allow(dead_code)]
+    pub description: &'static str,
+    pub swatch: [f32; 4], // HSLA preview swatch
+    pub css: &'static str,
+}
+
+pub const PRESETS: [ThemePreset; 6] = [
+    ThemePreset {
+        id: "midnight",
+        name: "Midnight",
+        description: "Deep obsidian dark theme with soft blurple accents.",
+        swatch: [0.65, 0.35, 0.22, 1.0],
+        css: "/**\n * @name Midnight\n * @author Equicord\n * @version 1.0.0\n * @description Deep obsidian dark theme with soft blurple accents.\n */\n:root {\n  --background-primary: #111218;\n  --background-secondary: #0d0e13;\n  --background-tertiary: #090a0e;\n  --brand-500: #5865f2;\n  --text-normal: #e6e8f0;\n  --text-muted: #9aa0b4;\n}\n",
+    },
+    ThemePreset {
+        id: "catppuccin-mocha",
+        name: "Catppuccin Mocha",
+        description: "Soothing pastel dark theme with lavender & mauve highlights.",
+        swatch: [0.74, 0.80, 0.75, 1.0],
+        css: "/**\n * @name Catppuccin Mocha\n * @author Catppuccin\n * @version 1.0.0\n * @description Soothing pastel dark theme with lavender & mauve highlights.\n */\n:root {\n  --background-primary: #1e1e2e;\n  --background-secondary: #181825;\n  --background-tertiary: #11111b;\n  --brand-500: #cba6f7;\n  --text-normal: #cdd6f4;\n  --text-muted: #a6adc8;\n}\n",
+    },
+    ThemePreset {
+        id: "dracula",
+        name: "Dracula",
+        description: "Classic dark theme with vivid purple and cyan accents.",
+        swatch: [0.73, 0.90, 0.72, 1.0],
+        css: "/**\n * @name Dracula\n * @author Dracula\n * @version 1.0.0\n * @description Classic dark theme with vivid purple and cyan accents.\n */\n:root {\n  --background-primary: #282a36;\n  --background-secondary: #21222c;\n  --background-tertiary: #191a21;\n  --brand-500: #bd93f9;\n  --text-normal: #f8f8f2;\n  --text-muted: #6272a4;\n}\n",
+    },
+    ThemePreset {
+        id: "nord",
+        name: "Nord",
+        description: "Arctic, north-bluish palette with frost cyan accents.",
+        swatch: [0.54, 0.44, 0.67, 1.0],
+        css: "/**\n * @name Nord\n * @author Arctic Ice Studio\n * @version 1.0.0\n * @description Arctic, north-bluish palette with frost cyan accents.\n */\n:root {\n  --background-primary: #2e3440;\n  --background-secondary: #272c36;\n  --background-tertiary: #20242d;\n  --brand-500: #88c0d0;\n  --text-normal: #eceff4;\n  --text-muted: #d8dee9;\n}\n",
+    },
+    ThemePreset {
+        id: "rose-pine",
+        name: "Rose Pine",
+        description: "All natural pine, faux fur and a bit of soho vibes.",
+        swatch: [0.97, 0.56, 0.83, 1.0],
+        css: "/**\n * @name Rose Pine\n * @author Rose Pine\n * @version 1.0.0\n * @description All natural pine, faux fur and a bit of soho vibes.\n */\n:root {\n  --background-primary: #191724;\n  --background-secondary: #1f1d2e;\n  --background-tertiary: #14121e;\n  --brand-500: #ebbcba;\n  --text-normal: #e0def4;\n  --text-muted: #908caa;\n}\n",
+    },
+    ThemePreset {
+        id: "amoled-dark",
+        name: "AMOLED Dark",
+        description: "True pitch-black backgrounds crafted for OLED displays.",
+        swatch: [0.0, 0.0, 0.08, 1.0],
+        css: "/**\n * @name AMOLED Dark\n * @author Equicord\n * @version 1.0.0\n * @description True pitch-black backgrounds crafted for OLED displays.\n */\n:root {\n  --background-primary: #000000;\n  --background-secondary: #050507;\n  --background-tertiary: #000000;\n  --brand-500: #5865f2;\n  --text-normal: #f2f3f5;\n  --text-muted: #949ba4;\n}\n",
+    },
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct ThemePalette {
+    pub surface: Option<[f32; 4]>,
+    pub accent: Option<[f32; 4]>,
+    pub text: Option<[f32; 4]>,
+    pub muted: Option<[f32; 4]>,
+    pub bg_rgb: Option<[f32; 3]>,
+    pub vars: BTreeMap<String, String>,
+}
+
+static PLUGIN_STYLES: RwLock<Vec<PluginStyle>> = RwLock::new(Vec::new());
+static ONLINE_CACHE: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
+
+pub fn quick_css_file_path() -> PathBuf {
     home().join("settings").join("quickCss.css")
 }
 
-fn themes_dir() -> PathBuf {
+pub fn themes_dir_path() -> PathBuf {
     home().join("themes")
+}
+
+fn online_cache_dir() -> PathBuf {
+    home().join("cache").join("themes")
+}
+
+fn url_cache_file(url: &str) -> PathBuf {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in url.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    online_cache_dir().join(format!("{h:016x}.css"))
 }
 
 fn sanitize_theme_name(name: &str) -> Result<String, String> {
@@ -43,14 +137,14 @@ fn sanitize_theme_name(name: &str) -> Result<String, String> {
 }
 
 pub fn get_quick_css() -> String {
-    fs::read_to_string(quick_css_path()).unwrap_or_default()
+    fs::read_to_string(quick_css_file_path()).unwrap_or_default()
 }
 
 pub fn set_quick_css(css: &str) -> Result<(), String> {
     if css.len() > MAX_CSS_BYTES {
         return Err("QuickCSS exceeds size limit".to_owned());
     }
-    let path = quick_css_path();
+    let path = quick_css_file_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -61,7 +155,7 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
 }
 
 pub fn list_themes() -> Vec<String> {
-    let dir = themes_dir();
+    let dir = themes_dir_path();
     let Ok(read) = fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -78,7 +172,7 @@ pub fn list_themes() -> Vec<String> {
 
 pub fn read_theme(name: &str) -> Result<String, String> {
     let file = sanitize_theme_name(name)?;
-    fs::read_to_string(themes_dir().join(file)).map_err(|e| e.to_string())
+    fs::read_to_string(themes_dir_path().join(file)).map_err(|e| e.to_string())
 }
 
 pub fn write_theme(name: &str, css: &str) -> Result<(), String> {
@@ -86,7 +180,7 @@ pub fn write_theme(name: &str, css: &str) -> Result<(), String> {
         return Err("theme exceeds size limit".to_owned());
     }
     let file = sanitize_theme_name(name)?;
-    let dir = themes_dir();
+    let dir = themes_dir_path();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(file);
     let tmp = path.with_extension("css.tmp");
@@ -97,7 +191,374 @@ pub fn write_theme(name: &str, css: &str) -> Result<(), String> {
 
 pub fn delete_theme(name: &str) -> Result<(), String> {
     let file = sanitize_theme_name(name)?;
-    fs::remove_file(themes_dir().join(file)).map_err(|e| e.to_string())
+    set_theme_enabled(&file, false);
+    fs::remove_file(themes_dir_path().join(file)).map_err(|e| e.to_string())
+}
+
+pub fn enabled_themes() -> Vec<String> {
+    settings_model::value(ENABLED_THEMES_KEY)
+        .and_then(|v| v.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+pub fn is_theme_enabled(file: &str) -> bool {
+    enabled_themes().iter().any(|t| t == file)
+}
+
+pub fn set_theme_enabled(file: &str, enabled: bool) {
+    let mut list = enabled_themes();
+    list.retain(|t| t != file);
+    if enabled {
+        list.push(file.to_owned());
+    }
+    list.sort();
+    list.dedup();
+    settings_model::put(
+        ENABLED_THEMES_KEY,
+        Value::Array(list.into_iter().map(Value::String).collect()),
+    );
+}
+
+pub fn disable_all_themes() {
+    settings_model::put(ENABLED_THEMES_KEY, Value::Array(Vec::new()));
+}
+
+pub fn install_preset(id: &str) -> Result<String, String> {
+    let preset = PRESETS
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("unknown preset: {id}"))?;
+    let file = format!("{}.theme.css", preset.id);
+    write_theme(&file, preset.css)?;
+    set_theme_enabled(&file, true);
+    Ok(file)
+}
+
+/// Parse BetterDiscord / Vencord / Equicord `/** @name ... @author ... */` header metadata.
+pub fn parse_theme_meta(file: &str, css: &str) -> ThemeMeta {
+    let mut meta = ThemeMeta {
+        file: file.to_owned(),
+        name: file
+            .strip_suffix(".theme.css")
+            .or_else(|| file.strip_suffix(".css"))
+            .unwrap_or(file)
+            .to_owned(),
+        author: "Unknown".to_owned(),
+        description: "Local CSS theme.".to_owned(),
+        version: String::new(),
+        source: String::new(),
+        enabled: is_theme_enabled(file),
+    };
+    if let Some(start) = css.find("/**") {
+        if let Some(end_rel) = css[start + 3..].find("*/") {
+            let block = &css[start + 3..start + 3 + end_rel];
+            for raw_line in block.lines() {
+                let line = raw_line.trim().trim_start_matches('*').trim();
+                let Some(rest) = line.strip_prefix('@') else {
+                    continue;
+                };
+                let Some((key, val)) = rest.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                let val = val.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                match key.to_ascii_lowercase().as_str() {
+                    "name" => meta.name = val.to_owned(),
+                    "author" => meta.author = val.to_owned(),
+                    "description" => meta.description = val.to_owned(),
+                    "version" => meta.version = val.to_owned(),
+                    "source" | "website" => {
+                        if meta.source.is_empty() {
+                            meta.source = val.to_owned();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    meta
+}
+
+pub fn list_theme_metas() -> Vec<ThemeMeta> {
+    list_themes()
+        .into_iter()
+        .map(|file| {
+            let css = read_theme(&file).unwrap_or_default();
+            parse_theme_meta(&file, &css)
+        })
+        .collect()
+}
+
+pub fn theme_links() -> Vec<String> {
+    settings_model::value(THEME_LINKS_KEY)
+        .and_then(|v| v.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+pub fn add_theme_link(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if !url.starts_with("https://") {
+        return Err("Theme link must start with https://".to_owned());
+    }
+    let mut links = theme_links();
+    if !links.iter().any(|l| l == url) {
+        links.push(url.to_owned());
+        settings_model::put(
+            THEME_LINKS_KEY,
+            Value::Array(links.into_iter().map(Value::String).collect()),
+        );
+    }
+    Ok(url.to_owned())
+}
+
+pub fn remove_theme_link(url: &str) {
+    let mut links = theme_links();
+    links.retain(|l| l != url);
+    settings_model::put(
+        THEME_LINKS_KEY,
+        Value::Array(links.into_iter().map(Value::String).collect()),
+    );
+    if let Ok(mut cache) = ONLINE_CACHE.write() {
+        cache.remove(url);
+    }
+}
+
+pub fn cached_online_theme(url: &str) -> Option<String> {
+    if let Ok(cache) = ONLINE_CACHE.read() {
+        if let Some(css) = cache.get(url) {
+            return Some(css.clone());
+        }
+    }
+    let path = url_cache_file(url);
+    let css = fs::read_to_string(path).ok()?;
+    if let Ok(mut cache) = ONLINE_CACHE.write() {
+        cache.insert(url.to_owned(), css.clone());
+    }
+    Some(css)
+}
+
+/// Download all configured HTTPS `themeLinks` in a background thread and cache them on disk.
+pub fn sync_online_themes_async() {
+    let links = theme_links();
+    if links.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = fs::create_dir_all(online_cache_dir());
+        for url in links {
+            if !url.starts_with("https://") {
+                continue;
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            let bytes = crate::api::rest::download_https(&url);
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let bytes: Option<Vec<u8>> = None;
+            if let Some(bytes) = bytes {
+                if bytes.len() <= MAX_CSS_BYTES {
+                    if let Ok(css) = String::from_utf8(bytes) {
+                        let _ = fs::write(url_cache_file(&url), &css);
+                        if let Ok(mut cache) = ONLINE_CACHE.write() {
+                            cache.insert(url, css);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Concatenate all currently active CSS sources (local enabled themes -> online themes -> QuickCSS -> plugin styles).
+pub fn active_css() -> String {
+    let mut combined = String::new();
+    for file in enabled_themes() {
+        if let Ok(css) = read_theme(&file) {
+            combined.push_str(&css);
+            combined.push('\n');
+        }
+    }
+    for url in theme_links() {
+        if let Some(css) = cached_online_theme(&url) {
+            combined.push_str(&css);
+            combined.push('\n');
+        }
+    }
+    if settings_model::get("useQuickCss") {
+        let q = get_quick_css();
+        if !q.is_empty() {
+            combined.push_str(&q);
+            combined.push('\n');
+        }
+    }
+    if let Ok(list) = PLUGIN_STYLES.read() {
+        for s in list.iter().filter(|s| s.enabled) {
+            combined.push_str(&s.css);
+            combined.push('\n');
+        }
+    }
+    combined
+}
+
+/// Extract `--custom-property: value;` declarations from CSS (skipping block comments).
+pub fn parse_css_variables(css: &str) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    let bytes = css.as_bytes();
+    let mut cleaned = String::with_capacity(css.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            let ch = css[i..].chars().next().unwrap_or(' ');
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    for decl in cleaned.split([';', '{', '}']) {
+        let decl = decl.trim();
+        if !decl.starts_with("--") {
+            continue;
+        }
+        let Some((name, val)) = decl.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim().trim_end_matches("!important").trim();
+        if !name.is_empty() && !val.is_empty() {
+            vars.insert(name.to_owned(), val.to_owned());
+        }
+    }
+    vars
+}
+
+fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    if (max - min).abs() < 1e-6 {
+        return [0.0, 0.0, l, a];
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let mut h = if (max - r).abs() < 1e-6 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h /= 6.0;
+    [h, s, l, a]
+}
+
+/// Parse `#RGB`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)` into `(HSLA, RGB)`.
+pub fn parse_css_color(raw: &str) -> Option<([f32; 4], [f32; 3])> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        let (r, g, b, a) = match hex.len() {
+            3 => {
+                let d = |i| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| (v * 17) as f32 / 255.0);
+                (d(0)?, d(1)?, d(2)?, 1.0)
+            }
+            6 => {
+                let d = |i| u8::from_str_radix(&hex[i..i + 2], 16).ok().map(|v| v as f32 / 255.0);
+                (d(0)?, d(2)?, d(4)?, 1.0)
+            }
+            8 => {
+                let d = |i| u8::from_str_radix(&hex[i..i + 2], 16).ok().map(|v| v as f32 / 255.0);
+                (d(0)?, d(2)?, d(4)?, d(6)?)
+            }
+            _ => return None,
+        };
+        return Some((rgb_to_hsla(r, g, b, a), [r, g, b]));
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|t| t.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split([',', '/', ' ']).filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 3 {
+            let r = parts[0].parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0;
+            let g = parts[1].parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0;
+            let b = parts[2].parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0;
+            let a = parts.get(3).and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+            return Some((rgb_to_hsla(r, g, b, a), [r, g, b]));
+        }
+    }
+    if let Some(inner) = lower
+        .strip_prefix("hsla(")
+        .or_else(|| lower.strip_prefix("hsl("))
+        .and_then(|t| t.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split([',', '/', ' ']).filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 3 {
+            let h = (parts[0].trim_end_matches("deg").parse::<f32>().ok()?.rem_euclid(360.0)) / 360.0;
+            let sat = parts[1].trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
+            let lig = parts[2].trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
+            let a = parts.get(3).and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+            return Some(([h, sat, lig, a], [lig, lig, lig]));
+        }
+    }
+    None
+}
+
+pub fn active_palette() -> ThemePalette {
+    let css = active_css();
+    if css.is_empty() {
+        return ThemePalette::default();
+    }
+    let vars = parse_css_variables(&css);
+    let pick = |keys: &[&str]| -> Option<([f32; 4], [f32; 3])> {
+        for &k in keys {
+            if let Some(val) = vars.get(k) {
+                if let Some(parsed) = parse_css_color(val) {
+                    return Some(parsed);
+                }
+            }
+        }
+        None
+    };
+    let bg = pick(&[
+        "--background-secondary",
+        "--background-primary",
+        "--bg-base-primary",
+        "--bg-base-secondary",
+    ]);
+    let accent = pick(&[
+        "--brand-500",
+        "--brand-experiment",
+        "--accent-color",
+        "--control-brand-foreground",
+    ]);
+    let text = pick(&["--text-normal", "--header-primary"]);
+    let muted = pick(&["--text-muted", "--channels-default"]);
+    let window_bg = pick(&[
+        "--background-tertiary",
+        "--background-primary",
+        "--bg-base-tertiary",
+    ]);
+    ThemePalette {
+        surface: bg.map(|(hsla, _)| [hsla[0], hsla[1], hsla[2], hsla[3].min(0.85)]),
+        accent: accent.map(|(hsla, _)| hsla),
+        text: text.map(|(hsla, _)| hsla),
+        muted: muted.map(|(hsla, _)| hsla),
+        bg_rgb: window_bg.map(|(_, rgb)| rgb),
+        vars,
+    }
 }
 
 pub fn register_style(owner: &str, id: &str, css: &str) -> Result<(), String> {
@@ -170,15 +631,38 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         std::env::set_var("EQUICORD_HOME", &tmp);
 
-        set_quick_css("/* test */\nbody { color: red; }").unwrap();
-        assert_eq!(get_quick_css(), "/* test */\nbody { color: red; }");
+        set_quick_css("/* test */\n:root { --brand-500: #cba6f7; }").unwrap();
+        assert_eq!(get_quick_css(), "/* test */\n:root { --brand-500: #cba6f7; }");
 
-        write_theme("midnight", "/* midnight */").unwrap();
-        assert_eq!(list_themes(), vec!["midnight.theme.css"]);
-        assert_eq!(read_theme("midnight").unwrap(), "/* midnight */");
+        let preset_file = install_preset("catppuccin-mocha").unwrap();
+        assert_eq!(preset_file, "catppuccin-mocha.theme.css");
+        assert!(is_theme_enabled(&preset_file));
+        let metas = list_theme_metas();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].name, "Catppuccin Mocha");
+        assert_eq!(metas[0].author, "Catppuccin");
+        assert!(metas[0].enabled);
+
+        let pal = active_palette();
+        assert!(pal.surface.is_some());
+        assert!(pal.accent.is_some());
+        assert!(pal.bg_rgb.is_some());
+        assert_eq!(pal.vars.get("--brand-500").map(String::as_str), Some("#cba6f7"));
+
+        assert!(add_theme_link("http://insecure.example/a.css").is_err());
+        add_theme_link("https://example.com/theme.css").unwrap();
+        assert_eq!(theme_links(), vec!["https://example.com/theme.css"]);
+        remove_theme_link("https://example.com/theme.css");
+        assert!(theme_links().is_empty());
+
         assert!(write_theme("../escape", "bad").is_err());
-        delete_theme("midnight").unwrap();
+        delete_theme(&preset_file).unwrap();
         assert!(list_themes().is_empty());
+        assert!(!is_theme_enabled(&preset_file));
+
+        assert!(parse_css_color("#fff").is_some());
+        assert!(parse_css_color("rgba(88, 101, 242, 0.9)").is_some());
+        assert!(parse_css_color("hsl(235, 86%, 65%)").is_some());
 
         register_style("StyleTest", "main", ".x { display: none; }").unwrap();
         assert!(set_style_enabled("StyleTest", "main", false));

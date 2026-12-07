@@ -33,9 +33,10 @@ static WRITE_STR: AtomicUsize = AtomicUsize::new(0);
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
 const EQ_NAME: &str = "Equicord Settings";
 const FIRST_PAGE: u8 = 30;
-const PAGE_LABELS: [(&str, &str, &str); 7] = [
+const PAGE_LABELS: [(&str, &str, &str); 8] = [
     ("Equicord", "DESKTOP_EQUICORD", "icons/Settings.svg"),
     ("Plugins", "DESKTOP_EQUICORD_PLUGINS", "icons/PuzzlePiece.svg"),
+    ("Themes", "DESKTOP_EQUICORD_THEMES", "icons/PaintPalette.svg"),
     ("Updater", "DESKTOP_EQUICORD_UPDATER", "icons/Download.svg"),
     ("Changelog", "DESKTOP_EQUICORD_CHANGELOG", "icons/Paper.svg"),
     ("Cloud", "DESKTOP_EQUICORD_CLOUD", "icons/Cloud.svg"),
@@ -278,6 +279,10 @@ fn render_section(
         Some(&(name, "DESKTOP_EQUICORD_PLUGINS", _)) => {
             gpui::remember_workspace(view, app);
             gpui::with_window(app, window, || render_when_ready(&g, name, tabs::plugins::render))
+        }
+        Some(&(name, "DESKTOP_EQUICORD_THEMES", _)) => {
+            gpui::remember_workspace(view, app);
+            gpui::with_window(app, window, || render_when_ready(&g, name, tabs::themes::render))
         }
         Some(&(name, "DESKTOP_EQUICORD_UPDATER", _)) => render_when_ready(&g, name, tabs::updater::render),
         Some(&(name, "DESKTOP_EQUICORD_CHANGELOG", _)) => {

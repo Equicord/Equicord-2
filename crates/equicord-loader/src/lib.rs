@@ -197,6 +197,7 @@ fn on_attach() {
                 Some(Ok(installed)) => {
                     log(&installed.status);
                     api::recognition::start();
+                    api::styles::sync_online_themes_async();
                     components::settings::tabs::updater::start();
                     components::settings::tabs::cloud::start();
                 }

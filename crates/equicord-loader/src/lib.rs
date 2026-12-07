@@ -156,6 +156,11 @@ fn on_attach() {
         || "message_row: host image not found".to_owned(),
         components::message_row::install,
     ));
+    #[cfg(target_arch = "aarch64")]
+    status.extend(host.as_ref().map_or_else(
+        || vec!["native_plugins: host image not found".to_owned()],
+        patches::native_plugins::install,
+    ));
     #[cfg(any(windows, target_os = "macos"))]
     status.push(host.as_ref().map_or_else(
         || "messages: host image not found".to_owned(),
@@ -201,6 +206,10 @@ fn on_attach() {
         }
         log(&plugins::notrack::install());
         bridge::start();
+        #[cfg(target_os = "macos")]
+        {
+            log(&patches::macos_appkit::install());
+        }
         #[cfg(windows)]
         {
             log(&patches::krisp::install());

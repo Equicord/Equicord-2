@@ -1,0 +1,216 @@
+// Native macOS AppKit Objective-C runtime hooks (zero Phoenix binary offsets —
+// survives every Discord update and needs zero macOS TCC/Accessibility prompts):
+// - `-[NSApplication sendEvent:]`:
+//     * `Cmd+Option+I` / `Ctrl+Shift+I` toggles Phoenix DevTools (`DevTools` plugin)
+//     * Suppresses `F1` key events when `NoF1` is enabled
+// - `-[NSDockTile setBadgeLabel:]`:
+//     * Suppresses Dock unread badge when `NoSystemBadge` is enabled
+// - `-[NSWindow setTitle:]`:
+//     * Replaces the "Discord" window title prefix when `Title` is enabled
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::api::settings_model;
+use crate::plugins::devtools;
+
+type Id = *mut c_void;
+type Sel = *mut c_void;
+type Class = *mut c_void;
+type Method = *mut c_void;
+type Imp = *const c_void;
+
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const c_char) -> Class;
+    fn sel_registerName(name: *const c_char) -> Sel;
+    fn class_getInstanceMethod(cls: Class, name: Sel) -> Method;
+    fn method_getImplementation(m: Method) -> Imp;
+    fn method_setImplementation(m: Method, imp: Imp) -> Imp;
+    fn objc_msgSend();
+}
+
+static ORIG_SEND_EVENT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SET_BADGE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SET_TITLE: AtomicUsize = AtomicUsize::new(0);
+
+static SEL_TYPE: AtomicUsize = AtomicUsize::new(0);
+static SEL_MODIFIERS: AtomicUsize = AtomicUsize::new(0);
+static SEL_KEY_CODE: AtomicUsize = AtomicUsize::new(0);
+static SEL_UTF8_STRING: AtomicUsize = AtomicUsize::new(0);
+static SEL_STRING_WITH_UTF8: AtomicUsize = AtomicUsize::new(0);
+static CLS_NSSTRING: AtomicUsize = AtomicUsize::new(0);
+
+const NS_EVENT_TYPE_KEY_DOWN: u64 = 10;
+const MOD_SHIFT: u64 = 1 << 17;
+const MOD_CTRL: u64 = 1 << 18;
+const MOD_OPT: u64 = 1 << 19;
+const MOD_CMD: u64 = 1 << 20;
+const KEY_I: u16 = 34; // kVK_ANSI_I
+const KEY_F1: u16 = 122; // kVK_F1
+
+#[inline]
+unsafe fn msg_send_u64(obj: Id, sel: Sel) -> u64 {
+    let f: unsafe extern "C" fn(Id, Sel) -> u64 = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel)
+}
+
+#[inline]
+unsafe fn msg_send_u16(obj: Id, sel: Sel) -> u16 {
+    let f: unsafe extern "C" fn(Id, Sel) -> u16 = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel)
+}
+
+#[inline]
+unsafe fn msg_send_cstr(obj: Id, sel: Sel) -> *const c_char {
+    let f: unsafe extern "C" fn(Id, Sel) -> *const c_char = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel)
+}
+
+#[inline]
+unsafe fn msg_send_nsstring(cls: Id, sel: Sel, utf8: *const c_char) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id = std::mem::transmute(objc_msgSend as *const ());
+    f(cls, sel, utf8)
+}
+
+extern "C" fn send_event_detour(this: Id, sel: Sel, event: Id) {
+    if !event.is_null() {
+        let sel_type = SEL_TYPE.load(Ordering::Relaxed) as Sel;
+        let sel_mods = SEL_MODIFIERS.load(Ordering::Relaxed) as Sel;
+        let sel_code = SEL_KEY_CODE.load(Ordering::Relaxed) as Sel;
+        // SAFETY: `event` is a live `NSEvent*` passed to `-[NSApplication sendEvent:]`.
+        let ev_type = unsafe { msg_send_u64(event, sel_type) };
+        if ev_type == NS_EVENT_TYPE_KEY_DOWN {
+            let code = unsafe { msg_send_u16(event, sel_code) };
+            let mods = unsafe { msg_send_u64(event, sel_mods) };
+            if code == KEY_I {
+                let cmd_opt = (mods & (MOD_CMD | MOD_OPT)) == (MOD_CMD | MOD_OPT);
+                let ctrl_shift = (mods & (MOD_CTRL | MOD_SHIFT)) == (MOD_CTRL | MOD_SHIFT);
+                if (cmd_opt || ctrl_shift) && devtools::toggle() {
+                    return;
+                }
+            } else if code == KEY_F1 && settings_model::get_or("plugins.NoF1.enabled", false) {
+                return;
+            }
+        }
+    }
+    let orig = ORIG_SEND_EVENT.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(orig) };
+        f(this, sel, event);
+    }
+}
+
+extern "C" fn set_badge_label_detour(this: Id, sel: Sel, label: Id) {
+    let effective = if settings_model::get_or("plugins.NoSystemBadge.enabled", false) {
+        std::ptr::null_mut()
+    } else {
+        label
+    };
+    let orig = ORIG_SET_BADGE.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(orig) };
+        f(this, sel, effective);
+    }
+}
+
+extern "C" fn set_title_detour(this: Id, sel: Sel, title: Id) {
+    let mut effective = title;
+    if !title.is_null() && settings_model::get_or("plugins.Title.enabled", false) {
+        let prefix = settings_model::value("plugins.Title.title")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Equicord".to_owned());
+        let sel_utf8 = SEL_UTF8_STRING.load(Ordering::Relaxed) as Sel;
+        let sel_mk = SEL_STRING_WITH_UTF8.load(Ordering::Relaxed) as Sel;
+        let ns_str_cls = CLS_NSSTRING.load(Ordering::Relaxed) as Id;
+        // SAFETY: `title` is an `NSString*` passed to `-[NSWindow setTitle:]`.
+        let raw = unsafe { msg_send_cstr(title, sel_utf8) };
+        if !raw.is_null() && !ns_str_cls.is_null() {
+            if let Ok(cur) = unsafe { CStr::from_ptr(raw) }.to_str() {
+                let replaced = if let Some(rest) = cur.strip_prefix("Discord Development") {
+                    Some(format!("{prefix}{rest}"))
+                } else if let Some(rest) = cur.strip_prefix("Discord") {
+                    Some(format!("{prefix}{rest}"))
+                } else if cur.contains(" - Discord") {
+                    Some(cur.replace(" - Discord", &format!(" - {prefix}")))
+                } else {
+                    None
+                };
+                if let Some(next) = replaced {
+                    if let Ok(cstr) = CString::new(next) {
+                        let ns = unsafe { msg_send_nsstring(ns_str_cls, sel_mk, cstr.as_ptr()) };
+                        if !ns.is_null() {
+                            effective = ns;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let orig = ORIG_SET_TITLE.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(orig) };
+        f(this, sel, effective);
+    }
+}
+
+unsafe fn swizzle(class_name: &[u8], sel_name: &[u8], replacement: Imp, orig_slot: &AtomicUsize) -> bool {
+    let cls = objc_getClass(class_name.as_ptr().cast());
+    if cls.is_null() {
+        return false;
+    }
+    let sel = sel_registerName(sel_name.as_ptr().cast());
+    if sel.is_null() {
+        return false;
+    }
+    let method = class_getInstanceMethod(cls, sel);
+    if method.is_null() {
+        return false;
+    }
+    let orig = method_getImplementation(method);
+    if orig.is_null() {
+        return false;
+    }
+    orig_slot.store(orig as usize, Ordering::Release);
+    method_setImplementation(method, replacement);
+    true
+}
+
+pub fn install() -> String {
+    // SAFETY: standard libobjc runtime class/selector lookups and atomic IMP swaps.
+    unsafe {
+        SEL_TYPE.store(sel_registerName(c"type".as_ptr()) as usize, Ordering::Relaxed);
+        SEL_MODIFIERS.store(sel_registerName(c"modifierFlags".as_ptr()) as usize, Ordering::Relaxed);
+        SEL_KEY_CODE.store(sel_registerName(c"keyCode".as_ptr()) as usize, Ordering::Relaxed);
+        SEL_UTF8_STRING.store(sel_registerName(c"UTF8String".as_ptr()) as usize, Ordering::Relaxed);
+        SEL_STRING_WITH_UTF8.store(
+            sel_registerName(c"stringWithUTF8String:".as_ptr()) as usize,
+            Ordering::Relaxed,
+        );
+        CLS_NSSTRING.store(objc_getClass(c"NSString".as_ptr()) as usize, Ordering::Relaxed);
+
+        let ev = swizzle(
+            b"NSApplication\0",
+            b"sendEvent:\0",
+            send_event_detour as *const c_void,
+            &ORIG_SEND_EVENT,
+        );
+        let badge = swizzle(
+            b"NSDockTile\0",
+            b"setBadgeLabel:\0",
+            set_badge_label_detour as *const c_void,
+            &ORIG_SET_BADGE,
+        );
+        let title = swizzle(
+            b"NSWindow\0",
+            b"setTitle:\0",
+            set_title_detour as *const c_void,
+            &ORIG_SET_TITLE,
+        );
+        format!(
+            "macos_appkit: sendEvent={} (DevTools hotkey + NoF1), dockBadge={} (NoSystemBadge), windowTitle={} (Title)",
+            ev, badge, title
+        )
+    }
+}

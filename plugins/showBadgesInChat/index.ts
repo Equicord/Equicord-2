@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, badges, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
@@ -146,12 +148,11 @@ definePlugin({
 
     start() {
         removeDeco = ui.messageDecorations.add("show-badges-in-chat", {
+            icon: "icons/ShieldUser.svg",
             label: "Chat Badges",
-            onClick(event) {
-                const msg = event.channelId && event.messageId
-                    ? stores.message(event.channelId, event.messageId)
-                    : undefined;
-                const userId = event.userId || msg?.author?.id || stores.me()?.id || "";
+            async onClick(event) {
+                const msg = await getContextMessage(event);
+                const userId = msg?.author?.id || event.userId;
                 if (!userId) {
                     native.showToast?.("ShowBadgesInChat: no user found for this message.", "warning");
                     return;

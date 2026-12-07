@@ -89,7 +89,8 @@ declare namespace Equicord {
         | { type: "input"; id: string; value: string; placeholder?: string; action: string; }
         | { type: "select"; id: string; value: string; disabled?: boolean; grow?: boolean; options: readonly { label: string; value: string; }[]; action: string; }
         | { type: "switch"; id: string; label: string; description?: string; value: boolean; disabled?: boolean; action: string; }
-        | { type: "button"; id: string; label: string; variant?: "primary" | "secondary" | "danger" | "danger_secondary" | "positive"; size?: "small" | "medium"; disabled?: boolean; action: string; };
+        | { type: "icon"; icon: string; size?: number; color?: "default" | "brand" | "danger" | "positive" | "muted"; active?: boolean; }
+        | { type: "button"; id: string; label: string; tooltip?: string; icon?: string; active?: boolean; color?: "default" | "brand" | "danger" | "positive" | "muted"; variant?: "primary" | "secondary" | "danger" | "danger_secondary" | "positive"; size?: "small" | "medium"; disabled?: boolean; action: string; };
 
     interface ComponentOption extends OptionBase<null> {
         type: "component";
@@ -332,9 +333,31 @@ declare namespace Equicord {
         userId?: string;
     }
 
+    interface UiSlotMeta {
+        label?: string;
+        text?: string;
+        tooltip?: string;
+        /** Real bundled Phoenix icon path, e.g. "icons/GameController.svg". */
+        icon?: string;
+        /** Visual active/toggled state for icon buttons and labeled buttons. */
+        active?: boolean;
+        /** Semantic Discord tint: "default", "brand", "danger", "positive", or "muted". */
+        color?: "default" | "brand" | "danger" | "positive" | "muted" | string;
+        /** Force rendering label text alongside the icon in icon-only toolbar slots. */
+        showLabel?: boolean;
+        /** Force rendering icon-only in text-oriented slots (message_decoration, message_accessory, member_list, profile_section). */
+        iconOnly?: boolean;
+        /** Context-menu danger styling shorthand (equivalent to color: "danger"). */
+        danger?: boolean;
+        disabled?: boolean;
+        node?: UiNode;
+        onClick?: (event: UiClickEvent) => void;
+        [k: string]: any;
+    }
+
     interface UiSlotRegistry {
-        add(id: string, meta?: { label?: string; text?: string; tooltip?: string; icon?: string; node?: UiNode; onClick?: (event: UiClickEvent) => void; [k: string]: any; }, target?: string): () => void;
-        update(id: string, patch: { label?: string; text?: string; tooltip?: string; icon?: string; node?: UiNode; [k: string]: any; }, target?: string): boolean;
+        add(id: string, meta?: UiSlotMeta, target?: string): () => void;
+        update(id: string, patch: Omit<UiSlotMeta, "onClick">, target?: string): boolean;
         remove(id: string, target?: string): boolean;
         list(target?: string): UiExtensionEntry[];
     }

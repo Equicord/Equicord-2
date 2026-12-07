@@ -34,9 +34,9 @@ function resolveFolderKey(event: Equicord.UiClickEvent): string {
             );
             if (match?.id != null) return String(match.id);
         }
-        return String(event.guildId);
+        return "";
     }
-    return event.target || "";
+    return event.value && /^\d+$/.test(event.value) ? event.value : "";
 }
 
 definePlugin({
@@ -50,10 +50,15 @@ definePlugin({
         const saved = await dataStore.get<Record<string, string>>(STORE_KEY);
         if (saved && typeof saved === "object") folderIconMap = { ...saved };
         removeMenu = ui.contextMenus.add("guild-context", {
+            icon: "icons/Folder.svg",
             id: "vc-custom-folder-icon",
             label: "Change Folder Icon",
             onClick(event) {
                 const folderKey = resolveFolderKey(event);
+                if (!folderKey) {
+                    native.showToast?.("Select a server in a folder or use /foldericon <folderId> <url>.", "info");
+                    return;
+                }
                 const clip = (native.readClipboard?.() ?? "").trim();
                 const isUrl = /^https?:\/\/\S+$/i.test(clip);
 
@@ -112,7 +117,7 @@ definePlugin({
             execute(ctx) {
                 const folderId = (ctx.args[0] || "").trim();
                 const url = (ctx.args[1] || "").trim();
-                if (!folderId || !url) {
+                if (!/^\d+$/.test(folderId) || !url) {
                     messages.sendBotMessage(ctx.channelId, "Usage: /foldericon <folderId> <url|clear>");
                     return { cancel: true };
                 }
@@ -121,6 +126,7 @@ definePlugin({
                     void dataStore.set(STORE_KEY, folderIconMap);
                     messages.sendBotMessage(ctx.channelId, `Cleared custom folder icon for ${folderId}.`);
                 } else {
+                    if (!/^https?:\/\/\S+$/i.test(url)) return { reply: "Enter an HTTP or HTTPS image URL." };
                     folderIconMap[folderId] = url;
                     void dataStore.set(STORE_KEY, folderIconMap);
                     messages.sendBotMessage(ctx.channelId, `Set custom folder icon for ${folderId}: ${url}`);

@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
 const settings = definePluginSettings({
@@ -82,14 +84,13 @@ definePlugin({
     start() {
         cleanups.push(
             ui.messageDecorations.add("role-color-everywhere", {
+                icon: "icons/PaintPalette.svg",
                 label: "Role Colors",
                 chatMentions: settings.store.chatMentions,
                 colorChatMessages: settings.store.colorChatMessages,
-                onClick(event) {
-                    const msg = event.channelId && event.messageId
-                        ? stores.message(event.channelId, event.messageId)
-                        : undefined;
-                    const userId = event.userId || (msg?.author?.id ? String(msg.author.id) : undefined);
+                async onClick(event) {
+                    const msg = await getContextMessage(event);
+                    const userId = msg?.author?.id || event.userId;
                     const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
                     const topRole = getTopColoredRole(guildId, userId);
                     if (topRole) {
@@ -97,14 +98,11 @@ definePlugin({
                         native.showToast?.(`Top role "${topRole.name}": ${topRole.hex} (copied)`, "success");
                         return;
                     }
-                    settings.store.colorChatMessages = !settings.store.colorChatMessages;
-                    native.showToast?.(
-                        `RoleColorEverywhere: message coloring ${settings.store.colorChatMessages ? "enabled" : "disabled"}.`,
-                        "info",
-                    );
+                    native.showToast?.("No colored role is available for this message.", "info");
                 },
             }),
             ui.memberList.add("role-color-everywhere", {
+                icon: "icons/PaintPalette.svg",
                 label: "Role Color Headers",
                 memberList: settings.store.memberList,
                 onClick(event) {
@@ -129,11 +127,7 @@ definePlugin({
                             return;
                         }
                     }
-                    settings.store.memberList = !settings.store.memberList;
-                    native.showToast?.(
-                        `RoleColorEverywhere: member list role colors ${settings.store.memberList ? "enabled" : "disabled"}.`,
-                        "info",
-                    );
+                    native.showToast?.("No role colors are available for this member.", "info");
                 },
             }),
         );

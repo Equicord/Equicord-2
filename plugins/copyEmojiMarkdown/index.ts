@@ -30,7 +30,27 @@ function findGuildEmoji(query: string): { name: string; id: string; animated: bo
     return null;
 }
 
-let removeMenu: (() => void) | null = null;
+const CUSTOM_EMOJI = /^<(a?):([^:]+):(\d+)>$/;
+const cleanups: (() => void)[] = [];
+
+function copySelectedEmoji(event: Equicord.UiClickEvent) {
+    const message = event.channelId && event.messageId
+        ? stores.message(event.channelId, event.messageId)
+        : undefined;
+    const selected = event.value?.trim() || String(message?.content ?? "").trim();
+    const markup = CUSTOM_EMOJI.exec(selected);
+    const emoji = event.value && !markup ? findGuildEmoji(selected) : null;
+    const formatted = markup
+        ? formatEmojiMarkdown(markup[2], markup[3], markup[1] === "a")
+        : emoji
+            ? formatEmojiMarkdown(emoji.name, emoji.id, emoji.animated)
+            : undefined;
+    if (!formatted) {
+        native.showToast?.("Select a custom emoji or a message containing only that emoji.", "info");
+        return;
+    }
+    if (native.copyToClipboard?.(formatted)) native.showToast?.(`Copied ${formatted}`, "success");
+}
 
 definePlugin({
     name: "CopyEmojiMarkdown",
@@ -43,28 +63,18 @@ definePlugin({
     settings,
 
     start() {
-        removeMenu = ui.contextMenus.add("expression-picker", {
-            id: "vc-copy-emoji-markdown",
-            label: "Copy Emoji Markdown",
-            onClick(event) {
-                const guildId = event.guildId || stores.guilds()[0]?.id;
-                const guild = guildId ? stores.guild(guildId) : undefined;
-                const emojis: any[] = Array.isArray(guild?.emojis) ? guild.emojis : [];
-                if (!emojis.length) {
-                    native.showToast?.("CopyEmojiMarkdown: use /copyemoji <name> to copy emoji markdown", "info");
-                    return;
-                }
-                const first = emojis[0];
-                const formatted = formatEmojiMarkdown(String(first.name), String(first.id), Boolean(first.animated));
-                native.copyToClipboard?.(formatted);
-                native.showToast?.(`Copied ${formatted}`, "success");
-            },
-        });
+        for (const nav of ["expression-picker", "message"]) {
+            cleanups.push(ui.contextMenus.add(nav, {
+                icon: "icons/Copy.svg",
+                id: "vc-copy-emoji-markdown",
+                label: "Copy Emoji Markdown",
+                onClick: copySelectedEmoji,
+            }));
+        }
     },
 
     stop() {
-        removeMenu?.();
-        removeMenu = null;
+        while (cleanups.length) cleanups.pop()?.();
     },
 
     commands: [

@@ -1,20 +1,23 @@
-const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
 
 const settings = definePluginSettings({
     silent: {
         type: OptionType.BOOLEAN,
         description: "Send messages as silent messages",
         default: false,
+        hidden: true,
+        onChange: refreshButton,
     },
     persistState: {
         type: OptionType.SELECT,
         description: "How to persist the silent message toggle state",
         options: [
-            { label: "Don't persist (reset on restart)", value: "none", default: true },
-            { label: "Persist between restarts", value: "restarts" },
+            { label: "Don't persist (reset on channel change)", value: "none", default: true },
+            { label: "Persist between channels", value: "channels" },
+            { label: "Persist between channels and restarts", value: "restarts" },
         ],
         onChange(newValue: string) {
-            if (newValue === "none") settings.store.silent = false;
+            if (newValue === "none") reset();
         },
     },
     autoDisable: {
@@ -25,22 +28,25 @@ const settings = definePluginSettings({
 });
 
 let removeBtn: (() => void) | null = null;
+let armedChannel: string | undefined;
 
-function registerButton() {
-    removeBtn?.();
-    const active = Boolean(settings.store.silent);
-    removeBtn = ui.chatButtons.add("silent-message", {
-        label: active ? "Silent: ON" : "Silent",
-        tooltip: active ? "Disable silent message mode" : "Send next message silently (@silent)",
-        onClick() {
-            settings.store.silent = !settings.store.silent;
-            registerButton();
-            native.showToast?.(
-                settings.store.silent ? "Silent message mode enabled" : "Silent message mode disabled",
-                "info",
-            );
-        },
-    });
+function buttonState() {
+    const active = settings.store.silent;
+    return {
+        icon: active ? "icons/BellSlash.svg" : "icons/Bell.svg",
+        active,
+        color: active ? "danger" : "default",
+        tooltip: active ? "Disable Silent Message" : "Enable Silent Message",
+    };
+}
+
+function reset() {
+    settings.store.silent = false;
+    refreshButton();
+}
+
+function refreshButton() {
+    if (removeBtn) ui.chatButtons.update("silent-message", buttonState());
 }
 
 definePlugin({
@@ -55,18 +61,29 @@ definePlugin({
     settings,
     start() {
         if (settings.store.persistState !== "restarts") settings.store.silent = false;
-        registerButton();
+        removeBtn = ui.chatButtons.add("silent-message", {
+            ...buttonState(),
+            onClick({ channelId }) {
+                const sameChannel = !armedChannel || armedChannel === channelId;
+                const activeHere = settings.store.silent && (settings.store.persistState !== "none" || sameChannel);
+                armedChannel = channelId;
+                settings.store.silent = !activeHere;
+                refreshButton();
+            },
+        });
     },
     stop() {
         removeBtn?.();
         removeBtn = null;
+        armedChannel = undefined;
     },
-    onBeforeMessageSend(_, msg) {
+    onBeforeMessageSend(channelId, msg) {
         if (!settings.store.silent) return;
-        if (settings.store.autoDisable) {
-            settings.store.silent = false;
-            registerButton();
+        if (settings.store.persistState === "none" && armedChannel && channelId !== armedChannel) {
+            reset();
+            return;
         }
+        if (settings.store.autoDisable) reset();
         msg.flags |= 4096;
     },
 });

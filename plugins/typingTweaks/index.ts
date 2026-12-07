@@ -58,6 +58,7 @@ definePlugin({
 
     start() {
         removeSlot = ui.chatButtons.add("typing-tweaks", {
+            icon: "icons/Keyboard.svg",
             label: "Typing Tweaks",
             showAvatars: settings.store.showAvatars,
             showRoleColors: settings.store.showRoleColors,

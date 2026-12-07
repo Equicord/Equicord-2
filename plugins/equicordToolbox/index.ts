@@ -22,6 +22,7 @@ definePlugin({
 
     start() {
         removeBtn = ui.headerBar.add("equicord-toolbox", {
+            icon: "icons/Wrench.svg",
             label: "Toolbox",
             tooltip: "Equicord Toolbox",
             showPluginMenu: settings.store.showPluginMenu,

@@ -16,8 +16,9 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("channel-attach", {
+            icon: "icons/Video.svg",
             id: "clip-upload",
-            label: "Upload Clip File",
+            label: "Send Clip Link",
             onClick(event) {
                 const { channelId } = event;
                 if (!channelId) {
@@ -25,10 +26,10 @@ definePlugin({
                     return;
                 }
                 const clip = (native.readClipboard?.() ?? "").trim();
-                if (!/^https?:\/\/\S+$/i.test(clip)) {
+                if (!/^https?:\/\/[^\s?]+\.(?:mp4|webm|mov)(?:\?\S*)?$/i.test(clip)) {
                     ui.modals.alert(
                         "Upload Clip File",
-                        "Copy a direct video/clip URL (https://...mp4, .webm, or .mov) to your clipboard, then click \"Upload Clip File\" again to share it in this channel.",
+                        "Copy a direct video/clip URL (https://...mp4, .webm, or .mov) to your clipboard, then click \"Send Clip Link\" again to share it in this channel.",
                     );
                     return;
                 }

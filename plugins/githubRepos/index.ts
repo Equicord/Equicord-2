@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native, RestAPI } = equicord;
 
 const settings = definePluginSettings({
     showStars: {
@@ -23,18 +23,22 @@ function formatRepoLines(repos: any[]): string[] {
     });
 }
 
-function resolveGithubUsername(userId: string): string | null {
-    const user = userId ? stores.user(userId) : undefined;
-    if (!user) return null;
-    if (Array.isArray(user.connected_accounts)) {
-        const gh = user.connected_accounts.find((a: any) => a?.type === "github" && typeof a?.name === "string");
-        if (gh?.name) return gh.name.trim();
-    }
-    if (typeof user.bio === "string") {
-        const match = user.bio.match(/github\.com\/([a-zA-Z0-9-]{1,39})/i);
-        if (match?.[1]) return match[1];
-    }
-    return typeof user.username === "string" && user.username ? user.username : null;
+async function resolveGithubUsername(userId: string, guildId?: string): Promise<string | undefined> {
+    if (!userId) return;
+    const response = await RestAPI.get<{ connected_accounts?: { type: string; name: string }[] }>({
+        url: `/users/${userId}/profile`,
+        query: guildId ? { guild_id: guildId } : undefined,
+    });
+    return response.body?.connected_accounts?.find(account => account.type === "github")?.name;
+}
+
+async function fetchRepos(username: string): Promise<any[]> {
+    const response = await fetch(`https://api.github.com/users/${encodeURIComponent(username)}/repos?per_page=100`);
+    if (!response.ok) throw new Error(`GitHub returned ${response.status}`);
+    const repos = await response.json<any[]>();
+    return Array.isArray(repos)
+        ? repos.sort((a, b) => (b.stargazers_count ?? 0) - (a.stargazers_count ?? 0))
+        : [];
 }
 
 definePlugin({
@@ -50,38 +54,34 @@ definePlugin({
 
     start() {
         removeSection = ui.profileSections.add("github-repos", {
+            icon: "icons/AngleBrackets.svg",
             label: "GitHub Repositories",
             showStars: settings.store.showStars,
             showLanguage: settings.store.showLanguage,
-            onClick(event) {
+            async onClick(event) {
                 const userId = event.userId || stores.me()?.id || "";
-                const ghUser = resolveGithubUsername(userId);
-                if (!ghUser) {
-                    native.showToast?.("GitHubRepos: no GitHub username resolved (use /ghrepos <username>)", "warning");
-                    return;
-                }
-                native.showToast?.(`GitHubRepos: fetching repos for ${ghUser}…`, "info");
-                void fetch(`https://api.github.com/users/${encodeURIComponent(ghUser)}/repos?sort=stars&per_page=5`)
-                    .then(r => r.json<any[]>())
-                    .then(repos => {
-                        if (!Array.isArray(repos) || !repos.length) {
-                            native.showToast?.(`GitHubRepos: no public repos found for ${ghUser}`, "info");
-                            return;
-                        }
-                        const profileUrl = `https://github.com/${encodeURIComponent(ghUser)}`;
-                        native.copyToClipboard?.(profileUrl);
-                        ui.modals.confirm({
-                            title: `GitHub Repos — ${ghUser}`,
-                            body: `${formatRepoLines(repos).join("\n")}\n\nProfile URL copied: ${profileUrl}`,
-                            confirmText: "Open on GitHub",
-                            onConfirm() {
-                                native.openExternal?.(profileUrl);
-                            },
-                        });
-                    })
-                    .catch(() => {
-                        native.showToast?.(`GitHubRepos: failed to fetch repos for ${ghUser}`, "danger");
+                try {
+                    const username = await resolveGithubUsername(userId, event.guildId);
+                    if (!username) {
+                        native.showToast?.("This profile has no public GitHub connection.", "info");
+                        return;
+                    }
+                    const repos = await fetchRepos(username);
+                    ui.profileSections.update("github-repos", {
+                        showStars: settings.store.showStars,
+                        showLanguage: settings.store.showLanguage,
                     });
+                    ui.modals.confirm({
+                        title: `GitHub Repositories · ${username}`,
+                        body: formatRepoLines(repos.slice(0, 12)).join("\n") || "No public repositories.",
+                        confirmText: "Open on GitHub",
+                        onConfirm() {
+                            native.openExternal?.(`https://github.com/${encodeURIComponent(username)}?tab=repositories`);
+                        },
+                    });
+                } catch {
+                    native.showToast?.("Could not load the public GitHub repositories.", "danger");
+                }
             },
         });
     },
@@ -102,14 +102,13 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /ghrepos <githubUsername>");
                     return { cancel: true };
                 }
-                void fetch(`https://api.github.com/users/${encodeURIComponent(user)}/repos?sort=stars&per_page=5`)
-                    .then(r => r.json<any[]>())
+                void fetchRepos(user)
                     .then(repos => {
                         if (!Array.isArray(repos) || !repos.length) {
                             messages.sendBotMessage(ctx.channelId, `No public GitHub repos found for ${user}.`);
                             return;
                         }
-                        const lines = formatRepoLines(repos);
+                        const lines = formatRepoLines(repos.slice(0, 5));
                         messages.sendBotMessage(ctx.channelId, `GitHub repos for ${user}:\n${lines.join("\n")}`);
                     })
                     .catch(() => messages.sendBotMessage(ctx.channelId, `GitHubRepos: failed to fetch repos for ${user}.`));

@@ -34,6 +34,7 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("channel-context", {
+            icon: "icons/Trash.svg",
             id: "vc-fast-delete-channel",
             label: "Fast Delete Channel",
             danger: true,
@@ -44,7 +45,11 @@ definePlugin({
                     return;
                 }
                 const ch = stores.channel(channelId);
-                const label = ch?.name ? `#${ch.name} (${channelId})` : channelId;
+                if (!ch?.guild_id) {
+                    native.showToast?.("Select a server channel.", "warning");
+                    return;
+                }
+                const label = ch.name ? `#${ch.name} (${channelId})` : channelId;
                 ui.modals.confirm({
                     title: "Fast Delete Channel",
                     body: `Permanently delete channel ${label}? This cannot be undone.`,
@@ -75,7 +80,7 @@ definePlugin({
             usage: "/delchannel <channelId>",
             execute(ctx) {
                 const channelId = (ctx.args[0] || "").trim();
-                if (!channelId) {
+                if (!/^\d+$/.test(channelId) || !stores.channel(channelId)?.guild_id) {
                     messages.sendBotMessage(ctx.channelId, "Usage: /delchannel <channelId>");
                     return { cancel: true };
                 }

@@ -73,6 +73,7 @@ definePlugin({
 
     start() {
         removeBtn = ui.headerBar.add("collapsible-ui", {
+            icon: "icons/PanelClosed.svg",
             label: "Collapsible Panels",
             onClick() {
                 const s = settings.store;

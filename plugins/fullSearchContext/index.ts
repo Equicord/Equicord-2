@@ -1,4 +1,4 @@
-const { definePlugin, ui, stores, native } = equicord;
+const { definePlugin, ui, stores, native, RestAPI } = equicord;
 
 let removeMenu: (() => void) | null = null;
 
@@ -13,16 +13,20 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("message", {
+            icon: "icons/MagnifyingGlass.svg",
             id: "vc-full-search-context",
             label: "Full Search Actions",
-            onClick(event) {
+            async onClick(event) {
                 if (!event.channelId || !event.messageId) {
                     native.showToast?.("FullSearchContext: right-click a message to inspect its full context", "info");
                     return;
                 }
                 const ch = stores.channel(event.channelId);
                 const guildId = event.guildId || ch?.guild_id || "@me";
-                const msg = stores.message(event.channelId, event.messageId);
+                const msg = stores.message(event.channelId, event.messageId) ?? await RestAPI.get<Record<string, any>[]>({
+                    url: `/channels/${event.channelId}/messages`,
+                    query: { around: event.messageId, limit: 1 },
+                }).then(response => response.body?.find(message => message.id === event.messageId)).catch(() => undefined);
                 const jumpUrl = `https://discord.com/channels/${guildId}/${event.channelId}/${event.messageId}`;
                 native.copyToClipboard?.(jumpUrl);
 

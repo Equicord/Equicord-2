@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI, native, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, native, stores, ui } = equicord;
 
 const settings = definePluginSettings({
     compact: {
@@ -8,40 +8,76 @@ const settings = definePluginSettings({
     },
 });
 
-// Track latest message ID per channel so /readall can ack every unread channel in one bulk request.
-const lastMessageByChannel = new Map<string, string>();
-const readMessageByChannel = new Map<string, string>();
+type ReadState = {
+    channel_id: string;
+    message_id: string;
+    read_state_type: 0;
+};
 
-function collectUnread(): { channel_id: string; message_id: string; read_state_type: number }[] {
-    const out: { channel_id: string; message_id: string; read_state_type: number }[] = [];
-    for (const [channelId, lastId] of lastMessageByChannel) {
-        if (readMessageByChannel.get(channelId) !== lastId) {
-            out.push({ channel_id: channelId, message_id: lastId, read_state_type: 0 });
+const latest = new Map<string, string>();
+const acknowledged = new Map<string, string>();
+const guildChannels = new Set<string>();
+const joinedThreads = new Map<string, string>();
+let removeBtn: (() => void) | undefined;
+let pending = false;
+
+function rememberLatest(channelId?: string, messageId?: string): void {
+    if (channelId && typeof messageId === "string" && /^\d+$/.test(messageId) && BigInt(messageId) > BigInt(latest.get(channelId) ?? "0")) {
+        latest.set(channelId, messageId);
+    }
+}
+
+function rememberAck(channelId?: string, messageId?: string): void {
+    if (channelId && typeof messageId === "string" && /^\d+$/.test(messageId) && BigInt(messageId) > BigInt(acknowledged.get(channelId) ?? "0")) {
+        acknowledged.set(channelId, messageId);
+    }
+}
+
+function rememberChannel(channel: Record<string, any>, guildId?: string): void {
+    if (typeof channel.id !== "string" || [1, 3, 4, 15, 16].includes(channel.type)) return;
+    if ([10, 11, 12].includes(channel.type)) {
+        if (!guildId || (!channel.member && !joinedThreads.has(channel.id))) return;
+        joinedThreads.set(channel.id, guildId);
+    }
+    guildChannels.add(channel.id);
+    rememberLatest(channel.id, channel.last_message_id);
+}
+
+async function readAll(): Promise<void> {
+    if (pending) return;
+    for (const channel of stores.channels()) {
+        if (channel.guild_id && stores.guild(channel.guild_id)) rememberChannel(channel, channel.guild_id);
+    }
+
+    const unread: ReadState[] = [];
+    for (const [channelId, messageId] of latest) {
+        if (guildChannels.has(channelId) && BigInt(messageId) > BigInt(acknowledged.get(channelId) ?? "0")) {
+            unread.push({ channel_id: channelId, message_id: messageId, read_state_type: 0 });
         }
     }
-    return out;
-}
-
-function readAll(): void {
-    const unread = collectUnread();
-    if (unread.length === 0) {
-        native.showToast?.("All channels are already read.");
+    if (!unread.length) {
+        native.showToast?.("All tracked server channels are already read.");
         return;
     }
-    RestAPI.post({
-        url: "/read-states/ack-bulk",
-        body: { read_states: unread },
-    })
-        .then(() => {
-            for (const item of unread) {
-                readMessageByChannel.set(item.channel_id, item.message_id);
-            }
-            native.showToast?.(`Marked ${unread.length} channel(s) as read.`);
-        })
-        .catch(() => native.showToast?.("Failed to mark channels as read."));
+    pending = true;
+    try {
+        await RestAPI.post({ url: "/read-states/ack-bulk", body: { read_states: unread } });
+        for (const item of unread) rememberAck(item.channel_id, item.message_id);
+        native.showToast?.(`Marked ${unread.length} channel(s) as read.`);
+    } catch {
+        native.showToast?.("Failed to mark channels as read.");
+    } finally {
+        pending = false;
+    }
 }
 
-let removeBtn: (() => void) | null = null;
+function forgetChannel(channelId?: string): void {
+    if (!channelId) return;
+    latest.delete(channelId);
+    acknowledged.delete(channelId);
+    joinedThreads.delete(channelId);
+    guildChannels.delete(channelId);
+}
 
 definePlugin({
     name: "ReadAllNotificationsButton",
@@ -55,55 +91,82 @@ definePlugin({
 
     start() {
         removeBtn = ui.serverList.add("read-all", {
+            icon: "icons/DoubleCheckmark.svg",
             label: "Read All",
-            tooltip: "Mark all unread channels as read",
+            tooltip: "Mark all unread server channels as read",
+            node: settings.store.compact
+                ? { type: "button", id: "read-all", label: "Read All", size: "small", action: "ack" }
+                : undefined,
             onClick: readAll,
         });
     },
 
     stop() {
         removeBtn?.();
-        removeBtn = null;
-        lastMessageByChannel.clear();
-        readMessageByChannel.clear();
+        removeBtn = undefined;
+        latest.clear();
+        acknowledged.clear();
+        joinedThreads.clear();
+        guildChannels.clear();
     },
 
     gateway: {
-        READY(data: Record<string, any>) {
-            lastMessageByChannel.clear();
-            readMessageByChannel.clear();
-            const entries = Array.isArray(data?.read_state?.entries) ? data.read_state.entries : [];
-            for (const e of entries) {
-                if (typeof e?.id === "string" && typeof e?.last_message_id === "string") {
-                    readMessageByChannel.set(e.id, e.last_message_id);
-                }
+        READY(data) {
+            latest.clear();
+            acknowledged.clear();
+            joinedThreads.clear();
+            guildChannels.clear();
+            for (const entry of data?.read_state?.entries ?? []) {
+                if ((entry.read_state_type ?? 0) === 0) rememberAck(entry.id, entry.last_message_id);
             }
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (!Array.isArray(g?.channels)) continue;
-                    for (const ch of g.channels) {
-                        if (typeof ch?.id === "string" && typeof ch?.last_message_id === "string") {
-                            lastMessageByChannel.set(ch.id, ch.last_message_id);
-                        }
-                    }
-                }
+            for (const guild of data?.guilds ?? []) {
+                for (const channel of guild.channels ?? []) rememberChannel(channel, guild.id);
+                for (const thread of guild.threads ?? []) rememberChannel(thread, guild.id);
             }
         },
-        MESSAGE_CREATE(msg: { channel_id?: string; id?: string }) {
-            if (typeof msg?.channel_id === "string" && typeof msg?.id === "string") {
-                lastMessageByChannel.set(msg.channel_id, msg.id);
+        GUILD_CREATE(guild) {
+            for (const channel of guild.channels ?? []) rememberChannel(channel, guild.id);
+            for (const thread of guild.threads ?? []) rememberChannel(thread, guild.id);
+        },
+        GUILD_DELETE(guild) {
+            if (!guild?.id || guild.unavailable) return;
+            for (const channel of stores.channels(guild.id)) forgetChannel(channel.id);
+            for (const [channelId, guildId] of joinedThreads) {
+                if (guildId === guild.id) forgetChannel(channelId);
             }
         },
-        MESSAGE_ACK(data: { channel_id?: string; message_id?: string }) {
-            if (typeof data?.channel_id === "string" && typeof data?.message_id === "string") {
-                readMessageByChannel.set(data.channel_id, data.message_id);
+        CHANNEL_DELETE(channel) {
+            forgetChannel(channel?.id);
+        },
+        THREAD_DELETE(thread) {
+            forgetChannel(thread?.id);
+        },
+        THREAD_LIST_SYNC(data) {
+            for (const member of data.members ?? []) joinedThreads.set(member.id, data.guild_id);
+            for (const thread of data.threads ?? []) rememberChannel(thread, data.guild_id);
+        },
+        CHANNEL_CREATE(channel) {
+            if (channel?.guild_id) rememberChannel(channel, channel.guild_id);
+        },
+        THREAD_CREATE(thread) {
+            if (thread?.guild_id) rememberChannel(thread, thread.guild_id);
+        },
+        MESSAGE_CREATE(message) {
+            const channel = stores.channel(message?.channel_id);
+            if (channel?.guild_id) rememberChannel(channel, channel.guild_id);
+            if (guildChannels.has(message?.channel_id) || joinedThreads.has(message?.channel_id)) {
+                rememberLatest(message.channel_id, message.id);
+                if (message.author?.id === stores.me()?.id) rememberAck(message.channel_id, message.id);
             }
+        },
+        MESSAGE_ACK(data) {
+            if ((data?.read_state_type ?? 0) === 0) rememberAck(data?.channel_id, data?.message_id);
         },
     },
 
     onBeforeMessageSend(_channelId, message) {
         if (/^\/readall$/i.test(message.content?.trim() ?? "")) {
-            readAll();
+            void readAll();
             return { cancel: true };
         }
     },

@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
 
 const settings = definePluginSettings({
     showFullUrl: {
@@ -19,10 +21,11 @@ definePlugin({
 
     start() {
         removeSlot = ui.messageAccessories.add("image-filename", {
+            icon: "icons/ImageFile.svg",
             label: "Image Filename Tooltip",
             showFullUrl: settings.store.showFullUrl,
-            onClick(event) {
-                const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+            async onClick(event) {
+                const msg = await getContextMessage(event);
                 const items: string[] = [];
                 const pushMedia = (url: string, filename?: string) => {
                     const isGif = /\.gif(\?|$)/i.test(url) || (filename ? /\.gif$/i.test(filename) : false);
@@ -35,7 +38,9 @@ definePlugin({
                 if (Array.isArray(msg?.attachments)) {
                     for (const a of msg.attachments) {
                         const u = a?.url || a?.proxy_url;
-                        if (typeof u === "string" && u) pushMedia(u, typeof a?.filename === "string" ? a.filename : undefined);
+                        const isImage = String(a?.content_type ?? "").startsWith("image/")
+                            || /\.(?:png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(a?.filename ?? "");
+                        if (isImage && typeof u === "string" && u) pushMedia(u, typeof a?.filename === "string" ? a.filename : undefined);
                     }
                 }
                 if (Array.isArray(msg?.embeds)) {
@@ -58,11 +63,7 @@ definePlugin({
                     );
                     return;
                 }
-                settings.store.showFullUrl = !settings.store.showFullUrl;
-                native.showToast?.(
-                    `ImageFilename: tooltip mode set to ${settings.store.showFullUrl ? "full URL" : "filename only"}`,
-                    "info",
-                );
+                native.showToast?.("This message has no images.", "info");
             },
         });
     },

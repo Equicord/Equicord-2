@@ -1,6 +1,23 @@
-const { definePlugin, ui, stores, messages, native } = equicord;
+const { definePlugin, ui, stores, RestAPI, native } = equicord;
 
-let removeBtn: (() => void) | null = null;
+let removeBtn: (() => void) | undefined;
+
+async function jumpToTop(channelId?: string, guildId?: string) {
+    if (!channelId) throw new Error("Open a channel before jumping to its first message.");
+    if (!native.openExternal) throw new Error("Opening Discord links is unavailable on this build.");
+    const { body } = await RestAPI.get<{ id: string }[]>({
+        url: `/channels/${channelId}/messages`,
+        query: { after: "0", limit: 1 },
+    });
+    const first = body[0]?.id;
+    if (!first) throw new Error("This channel has no messages.");
+    const guild = guildId || stores.channel(channelId)?.guild_id || "@me";
+    native.openExternal(`discord://-/channels/${guild}/${channelId}/${first}`);
+}
+
+function showError(error: unknown) {
+    native.showToast?.(error instanceof Error ? error.message : String(error), "warning");
+}
 
 definePlugin({
     name: "JumpToTop",
@@ -10,37 +27,23 @@ definePlugin({
 
     start() {
         removeBtn = ui.headerBar.add("jump-to-top", {
-            label: "Jump to Top",
-            onClick(event) {
-                const channelId = event.channelId;
-                if (!channelId) {
-                    native.showToast?.("JumpToTop: open a channel first or use /top", "info");
-                    return;
-                }
-                const guildId = event.guildId || stores.channel(channelId)?.guild_id || "@me";
-                const url = `https://discord.com/channels/${guildId}/${channelId}/0`;
-                native.copyToClipboard?.(url);
-                native.showToast?.(`JumpToTop: copied first message link (${url})`, "success");
-            },
+            icon: "icons/ChevronLargeUp.svg",
+            tooltip: "Jump to Top",
+            onClick: ({ channelId, guildId }) => jumpToTop(channelId, guildId).catch(showError),
         });
     },
 
     stop() {
         removeBtn?.();
-        removeBtn = null;
+        removeBtn = undefined;
     },
 
-    commands: [
-        {
-            name: "top",
-            description: "Copy the jump link to the very first message in this channel",
-            execute(ctx) {
-                const guildId = stores.channel(ctx.channelId)?.guild_id || "@me";
-                const url = `https://discord.com/channels/${guildId}/${ctx.channelId}/0`;
-                native.copyToClipboard?.(url);
-                messages.sendBotMessage(ctx.channelId, `First message link: ${url}`);
-                return { cancel: true };
-            },
+    commands: [{
+        name: "top",
+        description: "Jump to the first message in this channel",
+        execute(ctx) {
+            void jumpToTop(ctx.channelId).catch(showError);
+            return { cancel: true };
         },
-    ],
+    }],
 });

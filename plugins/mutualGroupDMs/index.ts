@@ -2,16 +2,28 @@ const { definePlugin, ui, stores, messages, native } = equicord;
 
 let removeSection: (() => void) | null = null;
 
+function recipientIds(channel: Record<string, any>): string[] {
+    if (Array.isArray(channel.recipient_ids)) return channel.recipient_ids.map(String);
+    return Array.isArray(channel.recipients) ? channel.recipients.map(recipient => String(recipient.id)) : [];
+}
+
 function findMutualGroupDMs(userId: string) {
-    return stores.channels().filter(ch => {
-        if (Number(ch?.type) !== 3) return false;
-        const ids: string[] = Array.isArray(ch.recipient_ids) ? ch.recipient_ids.map(String) : [];
-        return ids.includes(userId);
-    });
+    return stores.channels()
+        .filter(channel => channel.type === 3 && recipientIds(channel).includes(userId))
+        .sort((a, b) => String(b.last_message_id ?? b.id).localeCompare(
+            String(a.last_message_id ?? a.id), undefined, { numeric: true },
+        ));
 }
 
 function formatGroupDMLines(gdms: Record<string, any>[]): string[] {
-    return gdms.map(ch => `• ${ch.name || `Group DM (${ch.id})`} (${(ch.recipient_ids?.length ?? 0) + 1} members)`);
+    return gdms.map(channel => {
+        const ids = recipientIds(channel);
+        const names = ids.map(id => {
+            const user = stores.user(id);
+            return stores.relationship(id)?.nickname || user?.global_name || user?.username || id;
+        });
+        return `${channel.name || names.join(", ")} · ${ids.length + 1} members`;
+    });
 }
 
 definePlugin({
@@ -22,6 +34,7 @@ definePlugin({
 
     start() {
         removeSection = ui.profileSections.add("mutual-group-dms", {
+            icon: "icons/Friends.svg",
             label: "Mutual Group DMs",
             onClick(event) {
                 const userId = event.userId
@@ -33,6 +46,7 @@ definePlugin({
                     return;
                 }
                 const user = stores.user(userId);
+                if (user?.bot || userId === stores.me()?.id) return;
                 const label = String(user?.global_name || user?.username || userId);
                 const gdms = findMutualGroupDMs(userId);
                 if (!gdms.length) {
@@ -40,7 +54,15 @@ definePlugin({
                     return;
                 }
                 const lines = formatGroupDMLines(gdms);
-                ui.modals.alert(`Mutual Group DMs with ${label} (${gdms.length})`, lines.join("\n"));
+                ui.profileSections.update("mutual-group-dms", { tooltip: "View shared group conversations" });
+                ui.modals.confirm({
+                    title: `Mutual Group DMs with ${label} (${gdms.length})`,
+                    body: lines.join("\n"),
+                    confirmText: "Open Most Recent Group",
+                    onConfirm() {
+                        native.openExternal?.(`https://discord.com/channels/@me/${gdms[0].id}`);
+                    },
+                });
             },
         });
     },

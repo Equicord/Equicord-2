@@ -1,7 +1,12 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const STORE_KEY = "timezones-local-map";
 let localZones: Record<string, string> = {};
+let databaseZones: Record<string, { timezone?: string | null; }> = {};
+let loadedDatabase = "";
+let pendingDatabase: Promise<void> | undefined;
 
 const settings = definePluginSettings({
     showOwnTimezone: {
@@ -66,7 +71,7 @@ const settings = definePluginSettings({
         },
     },
     setDatabaseTimezone: {
-        description: "Set your timezone on the database",
+        description: "Set your local timezone override",
         type: OptionType.COMPONENT,
         render(): Equicord.UiNode {
             const meId = stores.me()?.id || "self";
@@ -89,13 +94,13 @@ const settings = definePluginSettings({
         },
     },
     resetDatabaseTimezone: {
-        description: "Reset your timezone on the database",
+        description: "Reset your local timezone override",
         type: OptionType.COMPONENT,
         render(): Equicord.UiNode {
             return {
                 type: "button",
                 id: "reset-tz",
-                label: "Reset Database Timezone",
+                label: "Reset Local Timezone",
                 variant: "danger",
                 action: "reset-tz",
             };
@@ -117,7 +122,7 @@ const settings = definePluginSettings({
     },
 });
 
-function formatTimeForZone(tz: string): string | null {
+function formatTimeForZone(tz: string, date = new Date()): string | null {
     try {
         const fmt = new Intl.DateTimeFormat("en-US", {
             timeZone: tz,
@@ -125,8 +130,11 @@ function formatTimeForZone(tz: string): string | null {
             minute: "2-digit",
             hour12: !settings.store.twentyFourHourFormat,
         });
-        const formatted = fmt.format(new Date());
-        return settings.store.showTimezoneInfo ? `${formatted} (${tz})` : formatted;
+        const formatted = fmt.format(date);
+        if (!settings.store.showTimezoneInfo) return formatted;
+        return tz === getSystemTimezone() && !settings.store.showLocalTimezone
+            ? `${formatted} (local)`
+            : `${formatted} (${tz})`;
     } catch {
         return null;
     }
@@ -140,21 +148,37 @@ function getSystemTimezone(): string {
     }
 }
 
-function resolveEventUserId(event: Equicord.UiClickEvent): string {
-    if (event.userId) return event.userId;
-    if (event.channelId && event.messageId) {
-        const msg = stores.message(event.channelId, event.messageId);
-        if (msg?.author?.id) return String(msg.author.id);
-    }
-    return stores.me()?.id || "";
+async function loadDatabaseZones(): Promise<void> {
+    const root = settings.store.databaseUrl.replace(/\/+$/, "");
+    if (!settings.store.useDatabase || loadedDatabase === root) return;
+    if (pendingDatabase) return pendingDatabase;
+    pendingDatabase = (async () => {
+        try {
+            const response = await fetch(`${root}/list`, { headers: { Accept: "application/json" } });
+            if (!response.ok) throw new Error(`Timezone database HTTP ${response.status}`);
+            databaseZones = await response.json<typeof databaseZones>();
+            loadedDatabase = root;
+        } catch (error) {
+            equicord.log.warn("Could not refresh timezone database", error);
+        } finally {
+            pendingDatabase = undefined;
+        }
+    })();
+    return pendingDatabase;
 }
 
-function resolveEffectiveZone(userId: string): string | null {
-    if (localZones[userId]) return localZones[userId];
-    if (userId && userId === stores.me()?.id && settings.store.showOwnTimezone) {
-        return getSystemTimezone();
+async function resolveEffectiveZone(userId: string): Promise<string | null> {
+    const me = stores.me()?.id;
+    if (userId === me && !settings.store.showOwnTimezone) return null;
+    const local = localZones[userId];
+    if (settings.store.useDatabase && (!local || settings.store.preferDatabaseOverLocal)) {
+        await loadDatabaseZones();
+        const remote = loadedDatabase === settings.store.databaseUrl.replace(/\/+$/, "")
+            ? databaseZones?.[userId]?.timezone
+            : undefined;
+        if (typeof remote === "string" && formatTimeForZone(remote)) return remote;
     }
-    return null;
+    return local || (userId === me ? getSystemTimezone() : null);
 }
 
 const cleanups: (() => void)[] = [];
@@ -174,10 +198,11 @@ definePlugin({
         if (saved && typeof saved === "object") localZones = { ...saved };
         cleanups.push(
             ui.contextMenus.add("user-context", {
+                icon: "icons/Clock.svg",
                 id: "vc-set-timezone",
                 label: "Set Timezone",
                 onClick(event) {
-                    const userId = resolveEventUserId(event);
+                    const userId = event.userId;
                     if (!userId) {
                         native.showToast?.("Timezones: no user selected.", "warning");
                         return;
@@ -231,37 +256,45 @@ definePlugin({
         );
         if (settings.store.showMessageHeaderTime) {
             cleanups.push(ui.messageDecorations.add("timezones-header", {
+                icon: "icons/Clock.svg",
                 label: "Local Time",
-                onClick(event) {
-                    const userId = resolveEventUserId(event);
+                async onClick(event) {
+                    const message = await getContextMessage(event);
+                    let userId = message?.author?.id;
+                    if (userId && userId === stores.me()?.id && settings.store.recipientTimezoneInDms && event.channelId) {
+                        const channel = stores.channel(event.channelId);
+                        if (channel?.type === 1) userId = channel.recipients?.[0]?.id ?? channel.recipient_ids?.[0] ?? userId;
+                    }
                     if (!userId) {
                         native.showToast?.("Timezones: could not determine message author.", "warning");
                         return;
                     }
                     const user = stores.user(userId);
                     const displayName = user?.global_name || user?.username || userId;
-                    const zone = resolveEffectiveZone(userId);
+                    const zone = await resolveEffectiveZone(userId);
                     if (!zone) {
                         native.showToast?.(`No timezone saved for ${displayName}. Use /tz ${userId} <IANA_zone>.`, "info");
                         return;
                     }
-                    const formatted = formatTimeForZone(zone) || zone;
+                    const sentAt = typeof message?.timestamp === "string" ? new Date(message.timestamp) : new Date();
+                    const formatted = formatTimeForZone(zone, sentAt) || zone;
                     native.showToast?.(`${displayName}: ${formatted}`, "info");
                 },
             }));
         }
         if (settings.store.showProfileTime) {
             cleanups.push(ui.profileSections.add("timezones-profile", {
+                icon: "icons/Clock.svg",
                 label: "Local Time",
-                onClick(event) {
-                    const userId = resolveEventUserId(event);
+                async onClick(event) {
+                    const userId = event.userId;
                     if (!userId) {
                         native.showToast?.("Timezones: no user selected.", "warning");
                         return;
                     }
                     const user = stores.user(userId);
                     const displayName = user?.global_name || user?.username || userId;
-                    const zone = resolveEffectiveZone(userId);
+                    const zone = await resolveEffectiveZone(userId);
                     if (!zone) {
                         const sysTz = getSystemTimezone();
                         ui.modals.confirm({

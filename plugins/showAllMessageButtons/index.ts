@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
@@ -30,12 +32,15 @@ definePlugin({
 
     start() {
         removeSlot = ui.messagePopover.add("show-all-message-buttons", {
+            icon: "icons/MoreHorizontal.svg",
+            tooltip: "Message Actions",
             label: "Show All Message Buttons",
             noShiftDelete: settings.store.noShiftDelete,
             noShiftPin: settings.store.noShiftPin,
-            onClick(event) {
+            async onClick(event) {
                 if (event.channelId && event.messageId) {
-                    const msg = stores.message(event.channelId, event.messageId);
+                    const msg = await getContextMessage(event);
+                    if (!msg) return;
                     const meId = stores.me()?.id;
                     const isOwn = Boolean(meId && msg?.author?.id === meId);
                     const isPinned = Boolean(msg?.pinned);
@@ -70,12 +75,7 @@ definePlugin({
                         return;
                     }
                 }
-                settings.store.noShiftDelete = !settings.store.noShiftDelete;
-                settings.store.noShiftPin = settings.store.noShiftDelete;
-                native.showToast?.(
-                    `ShowAllMessageButtons: no-shift delete/pin ${settings.store.noShiftDelete ? "enabled" : "disabled"}.`,
-                    "info",
-                );
+                native.showToast?.("No quick actions are enabled for this message.", "info");
             },
         });
     },

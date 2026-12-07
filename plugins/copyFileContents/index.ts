@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { definePlugin, ui, stores, messages, native } = equicord;
 
 let removePopover: (() => void) | null = null;
@@ -13,12 +15,11 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("copy-file-contents", {
+            icon: "icons/Copy.svg",
+            tooltip: "Copy File Contents",
             label: "Copy File",
-            onClick(event) {
-                const channelId = event.channelId || "";
-                const msg = (channelId && event.messageId && stores.message(channelId, event.messageId))
-                    || (channelId && stores.messages(channelId, 30).reverse().find(m => Array.isArray(m?.attachments) && m.attachments.length > 0))
-                    || undefined;
+            async onClick(event) {
+                const msg = await getContextMessage(event);
                 const att = Array.isArray(msg?.attachments)
                     ? msg.attachments.find((a: any) =>
                         String(a?.content_type ?? "").startsWith("text/") ||
@@ -29,9 +30,12 @@ definePlugin({
                     return;
                 }
                 void fetch(String(att.url))
-                    .then(r => r.text())
+                    .then(response => {
+                        if (!response.ok) throw new Error(`Attachment HTTP ${response.status}`);
+                        return response.text();
+                    })
                     .then(text => {
-                        native.copyToClipboard?.(text);
+                        if (!native.copyToClipboard?.(text)) throw new Error("Clipboard unavailable");
                         native.showToast?.(`Copied ${text.length} chars from ${att.filename || "file"}`, "success");
                     })
                     .catch(() => native.showToast?.("CopyFileContents: fetch failed", "danger"));
@@ -64,9 +68,12 @@ definePlugin({
                     return { cancel: true };
                 }
                 void fetch(String(att.url))
-                    .then(r => r.text())
+                    .then(response => {
+                        if (!response.ok) throw new Error(`Attachment HTTP ${response.status}`);
+                        return response.text();
+                    })
                     .then(text => {
-                        native.copyToClipboard?.(text);
+                        if (!native.copyToClipboard?.(text)) throw new Error("Clipboard unavailable");
                         messages.sendBotMessage(ctx.channelId, `Copied ${text.length} chars from ${att.filename || "attachment"}.`);
                     })
                     .catch(() => {

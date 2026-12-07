@@ -36,6 +36,7 @@ definePlugin({
     start() {
         if (settings.store.showPanel) {
             removeSlot = ui.userArea.add("whos-watching", {
+                icon: "icons/Eye.svg",
                 label: "Stream Spectators",
                 onClick() {
                     if (streamViewers.size === 0) {

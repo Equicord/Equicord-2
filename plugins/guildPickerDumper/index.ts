@@ -2,7 +2,7 @@ const { definePlugin, ui, stores, messages, native } = equicord;
 
 const STICKER_EXT: Record<number, string> = {
     1: "png",
-    2: "apng",
+    2: "png",
     3: "json",
     4: "gif",
 };
@@ -17,7 +17,7 @@ function dumpGuildAssets(guildId: string, kind: "emojis" | "stickers" | "all"): 
         for (const e of emojis) {
             if (!e?.id) continue;
             const ext = e.animated ? "gif" : "png";
-            urls.push(`https://cdn.discordapp.com/emojis/${e.id}.${ext}`);
+            urls.push(`https://cdn.discordapp.com/emojis/${e.id}.${ext}?size=512&quality=lossless`);
         }
     }
 
@@ -62,12 +62,10 @@ definePlugin({
             native.copyToClipboard?.(urls.join("\n"));
             native.showToast?.(`GuildPickerDumper: copied ${urls.length} ${kind} URL(s) from ${guildName}`, "success");
         };
-        for (const nav of ["guild-context", "guild-header-popout"]) {
-            cleanups.push(
-                ui.contextMenus.add(nav, { id: "emoji.download", label: "Download Emojis", onClick: dumpFromEvent("emojis") }),
-                ui.contextMenus.add(nav, { id: "sticker.download", label: "Download Stickers", onClick: dumpFromEvent("stickers") }),
-            );
-        }
+        cleanups.push(
+            ui.contextMenus.add("guild-context", { icon: "icons/Download.svg", id: "emoji.download", label: "Copy Emoji Links", onClick: dumpFromEvent("emojis") }),
+            ui.contextMenus.add("guild-context", { icon: "icons/Download.svg", id: "sticker.download", label: "Copy Sticker Links", onClick: dumpFromEvent("stickers") }),
+        );
     },
 
     stop() {

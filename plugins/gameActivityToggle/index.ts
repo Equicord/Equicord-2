@@ -1,66 +1,96 @@
-const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, ui, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, ui, RestAPI } = equicord;
 
 const STORAGE_KEY = "showCurrentGame";
+const BUTTON_ID = "game-activity-toggle";
 
 const settings = definePluginSettings({
     oldIcon: {
         type: OptionType.BOOLEAN,
-        description: "Use the old icon style before Discord icon redesign",
+        description: "Use a retro game controller icon.",
         default: false,
+        onChange: refreshButton,
     },
     location: {
         type: OptionType.SELECT,
         description: "Where to show the game activity toggle button",
         options: [
             { label: "Next to Mute/Deafen", value: "PANEL", default: true },
-            { label: "Equicord Toolbox", value: "TOOLBOX" },
+            { label: "Channel header", value: "TOOLBOX" },
         ],
+        onChange: registerButton,
     },
 });
 
-let removeSlot: (() => void) | null = null;
+let removeSlot: (() => void) | undefined;
 let showGameActivity = true;
+let lastPresence: Record<string, any> | undefined;
+let injectedPresence: string | undefined;
 
-function applyPresence(): void {
-    const st = stores.status();
-    const activities = Array.isArray(st?.activities) ? st.activities : [];
-    const nextActivities = showGameActivity
-        ? activities
-        : activities.filter((a: any) => a?.type !== 0);
-    gateway.send(3, {
-        status: st?.status || "online",
-        since: null,
-        activities: nextActivities,
-        afk: false,
-    });
+function filterGames(activities: any[]) {
+    return showGameActivity ? activities : activities.filter(activity => activity?.type !== 0);
 }
 
-function toggleGameActivity(): boolean {
-    showGameActivity = !showGameActivity;
-    storage.set(STORAGE_KEY, showGameActivity);
+function applyPresence() {
+    const cached = stores.status();
+    const presence = lastPresence ?? { status: cached?.status || "online", since: null, activities: cached?.activities ?? [], afk: false };
+    const data = { ...presence, activities: filterGames(presence.activities) };
+    injectedPresence = JSON.stringify(data);
+    gateway.send(3, data);
+}
+
+function currentSlot() {
+    return settings.store.location === "TOOLBOX" ? ui.headerBar : ui.userArea;
+}
+
+function buttonState() {
+    return {
+        icon: settings.store.oldIcon ? "icons/MobilePhoneController.svg" : "icons/GameController.svg",
+        tooltip: showGameActivity ? "Disable Game Activity" : "Enable Game Activity",
+        active: !showGameActivity,
+        color: showGameActivity ? "default" : "danger",
+    };
+}
+
+function refreshButton() {
+    if (removeSlot) currentSlot().update(BUTTON_ID, buttonState());
+}
+
+function setGameActivity(enabled: boolean) {
+    if (showGameActivity === enabled) return;
+    showGameActivity = enabled;
+    storage.set(STORAGE_KEY, enabled);
     applyPresence();
-    native.showToast?.(`Game Activity: ${showGameActivity ? "Enabled" : "Disabled"}`);
-    return showGameActivity;
+    refreshButton();
 }
 
-function registerUserAreaButton(): void {
+function registerButton() {
     removeSlot?.();
-    removeSlot = ui.userArea.add("game-activity-toggle", {
-        label: showGameActivity ? "Game: ON" : "Game: OFF",
-        tooltip: "Toggle Game Activity",
-        location: settings.store.location,
-        oldIcon: settings.store.oldIcon,
-        enabled: showGameActivity,
-        onClick() {
-            toggleGameActivity();
-            registerUserAreaButton();
-        },
+    removeSlot = currentSlot().add(BUTTON_ID, {
+        ...buttonState(),
+        onClick: () => setGameActivity(!showGameActivity),
     });
+}
+
+interface Connection {
+    id: string;
+    type: string;
+    show_activity?: boolean;
+}
+
+async function toggleSpotify(channelId: string, accountId?: string) {
+    const { body: connections } = await RestAPI.get<Connection[]>("/users/@me/connections");
+    const accounts = connections.filter(connection => connection.type === "spotify" && (!accountId || connection.id === accountId));
+    if (!accounts.length) throw new Error("No matching Spotify account is connected.");
+    if (accounts.length > 1) throw new Error(`Choose a Spotify account ID: ${accounts.map(account => account.id).join(", ")}.`);
+    const account = accounts[0];
+    const show = !account.show_activity;
+    await RestAPI.patch({ url: `/users/@me/connections/spotify/${account.id}`, body: { show_activity: show } });
+    equicord.messages.sendBotMessage(channelId, show ? "Sharing Spotify activity." : "Spotify activity hidden.");
 }
 
 definePlugin({
     name: "GameActivityToggle",
-    description: "Adds a button next to the mic and deafen button to toggle game activity. Right click it to toggle Spotify activity.",
+    description: "Adds a button next to the microphone and deafen buttons to toggle game activity.",
     tags: ["Activity", "Shortcuts"],
     authors: [
         { name: "Nuckyz", id: "235834946571337729" },
@@ -70,46 +100,47 @@ definePlugin({
 
     start() {
         showGameActivity = storage.get<boolean>(STORAGE_KEY, true);
-        registerUserAreaButton();
+        registerButton();
+        if (!showGameActivity) applyPresence();
     },
 
     stop() {
         removeSlot?.();
-        removeSlot = null;
+        removeSlot = undefined;
+        if (!showGameActivity) {
+            showGameActivity = true;
+            applyPresence();
+        }
+        lastPresence = undefined;
+        injectedPresence = undefined;
     },
 
     gatewaySendBefore: {
-        PRESENCE_UPDATE(d: Record<string, any>) {
-            if (showGameActivity || !Array.isArray(d?.activities)) return;
-            const filtered = d.activities.filter((a: any) => a?.type !== 0);
-            if (filtered.length !== d.activities.length) {
-                d.activities = filtered;
-                return d;
+        PRESENCE_UPDATE(data: Record<string, any>) {
+            if (!Array.isArray(data?.activities)) return;
+            if (JSON.stringify(data) === injectedPresence) {
+                injectedPresence = undefined;
+            } else {
+                lastPresence = data;
             }
+            if (!showGameActivity) return { ...data, activities: filterGames(data.activities) };
         },
     },
 
-    commands: [
-        {
-            name: "gameactivity",
-            description: "Toggle showing your current game activity in presence",
-            execute(ctx) {
-                const arg = ctx.rawArgs.trim().toLowerCase();
-                if (arg === "on" || arg === "enable") {
-                    showGameActivity = true;
-                    storage.set(STORAGE_KEY, true);
-                    applyPresence();
-                    native.showToast?.("Game Activity: Enabled");
-                } else if (arg === "off" || arg === "disable") {
-                    showGameActivity = false;
-                    storage.set(STORAGE_KEY, false);
-                    applyPresence();
-                    native.showToast?.("Game Activity: Disabled");
-                } else {
-                    toggleGameActivity();
-                }
+    commands: [{
+        name: "gameactivity",
+        description: "Toggle sharing your current game or connected Spotify activity",
+        usage: "/gameactivity [on|off|spotify [account-id]]",
+        execute(ctx) {
+            const arg = ctx.args[0]?.toLowerCase();
+            if (arg === "spotify") {
+                void toggleSpotify(ctx.channelId, ctx.args[1]).catch(error => {
+                    equicord.messages.sendBotMessage(ctx.channelId, String(error));
+                });
                 return { cancel: true };
-            },
+            }
+            setGameActivity(arg === "on" || arg === "enable" ? true : arg === "off" || arg === "disable" ? false : !showGameActivity);
+            return { reply: showGameActivity ? "Game Activity: Enabled" : "Game Activity: Disabled" };
         },
-    ],
+    }],
 });

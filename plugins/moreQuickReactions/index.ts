@@ -39,8 +39,13 @@ const settings = definePluginSettings({
 
 const DEFAULT_EMOJIS = ["👍", "❤️", "😂", "🔥", "😮", "😢", "🎉", "👀"];
 
+function reactionLimit(): number {
+    const count = Number(settings.store.reactionCount);
+    return Number.isFinite(count) ? Math.max(0, Math.min(42, Math.floor(count))) : 5;
+}
+
 function pickQuickEmojis(channelId: string): string[] {
-    const count = Math.max(1, Math.min(42, Number(settings.store.reactionCount) || 5));
+    const count = reactionLimit();
     const counts = new Map<string, number>();
     if (settings.store.frequentEmojis) {
         for (const m of stores.messages(channelId, 50)) {
@@ -75,12 +80,13 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("message", {
+            icon: "icons/ReactionPlus.svg",
             id: "vc-more-quick-reactions",
             label: "Quick Reactions",
             reactionCount: settings.store.reactionCount,
             onClick(event) {
                 const channelId = event.channelId;
-                const messageId = event.messageId || (channelId ? stores.messages(channelId, 1)[0]?.id : undefined);
+                const messageId = event.messageId;
                 if (!channelId || !messageId) {
                     native.showToast?.("MoreQuickReactions: no target message selected.", "warning");
                     return;
@@ -95,7 +101,8 @@ definePlugin({
                         }
                     }
                 }
-                const chosen = candidates.find(e => !alreadyMine.has(e)) ?? candidates[0];
+                const chosen = candidates.find(e => !alreadyMine.has(e));
+                if (!chosen) return;
                 void RestAPI.put(`/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(chosen)}/@me`)
                     .then(() => {
                         native.showToast?.(`Reacted with ${chosen}`, "success");
@@ -124,9 +131,10 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /qreact <messageId> <emoji1> [emoji2...]");
                     return { cancel: true };
                 }
-                for (const em of emojis.slice(0, Math.max(1, Number(settings.store.reactionCount) || 5))) {
+                for (const em of emojis.slice(0, reactionLimit())) {
                     const clean = em.replace(/^<a?:([^:>]+):(\d+)>$/, "$1:$2");
-                    void RestAPI.put(`/channels/${ctx.channelId}/messages/${msgId}/reactions/${encodeURIComponent(clean)}/@me`);
+                    void RestAPI.put(`/channels/${ctx.channelId}/messages/${msgId}/reactions/${encodeURIComponent(clean)}/@me`)
+                        .catch(() => native.showToast?.(`Failed to add reaction ${clean}.`, "danger"));
                 }
                 return { cancel: true };
             },

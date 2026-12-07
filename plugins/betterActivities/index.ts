@@ -97,6 +97,7 @@ definePlugin({
         if (settings.store.memberList) {
             cleanups.push(
                 ui.memberList.add("better-activities", {
+                    icon: "icons/Activities.svg",
                     label: "Activity Icons",
                     iconSize: settings.store.iconSize,
                     onClick(event) {
@@ -104,6 +105,7 @@ definePlugin({
                         const user = userId ? stores.user(userId) : undefined;
                         const displayName = user?.global_name || user?.username || userId || "User";
                         const lines = getFormattedActivities(userId);
+                        ui.memberList.update("better-activities", { iconSize: settings.store.iconSize });
                         if (!lines.length) {
                             native.showToast?.(`No active activities cached for ${displayName}.`, "info");
                             return;
@@ -116,6 +118,7 @@ definePlugin({
         if (settings.store.userPopout) {
             cleanups.push(
                 ui.profileSections.add("better-activities", {
+                    icon: "icons/Activities.svg",
                     label: "All Activities",
                     style: settings.store.allActivitiesStyle,
                     onClick(event) {
@@ -133,6 +136,7 @@ definePlugin({
                             confirmText: `Switch to ${nextStyle === "list" ? "List" : "Carousel"}`,
                             onConfirm() {
                                 settings.store.allActivitiesStyle = nextStyle;
+                                ui.profileSections.update("better-activities", { style: nextStyle });
                                 native.showToast?.(`BetterActivities style set to ${nextStyle}.`, "info");
                             },
                         });

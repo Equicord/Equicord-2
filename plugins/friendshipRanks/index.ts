@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, badges, stores, ui, messages, native } = equicord;
 
 const settings = definePluginSettings({
@@ -47,10 +49,11 @@ function syncFriendBadges(): void {
     if (settings.store.showFriendsInChat) {
         cleanups.push(
             ui.messageDecorations.add("friendship-rank-icon", {
+                icon: "icons/Friends.svg",
                 label: "Friend Icon",
-                onClick(event) {
-                    const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
-                    const userId = event.userId || (msg?.author?.id ? String(msg.author.id) : "");
+                async onClick(event) {
+                    const msg = await getContextMessage(event);
+                    const userId = msg?.author?.id || event.userId;
                     if (userId) {
                         const rel = stores.relationship(userId);
                         const u = stores.user(userId);

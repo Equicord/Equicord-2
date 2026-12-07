@@ -161,6 +161,7 @@ definePlugin({
 
     start() {
         removeSlot = ui.userArea.add("music-controls", {
+            icon: "icons/RecordPlayer.svg",
             label: "Music Controls",
             onClick() {
                 const status = stores.status();
@@ -178,7 +179,7 @@ definePlugin({
                     const syncId = track.sync_id ? String(track.sync_id) : "";
                     const trackLink = syncId
                         ? (settings.store.useSpotifyUris
-                            ? `spotify:track:${syncId}`
+                            ? `spotify://track/${syncId}`
                             : `https://open.spotify.com/track/${syncId}`)
                         : "";
                     const body = `Service: ${track.name || "Music"}\nTrack: ${title}\nArtist: ${artist}${album}`

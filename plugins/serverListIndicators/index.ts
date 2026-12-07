@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages } = equicord;
 
 const IndicatorType = {
     SERVER: 1,
@@ -10,6 +10,7 @@ const settings = definePluginSettings({
     mode: {
         description: "Mode",
         type: OptionType.SELECT,
+        onChange: refreshIndicatorLabel,
         options: [
             { label: "Only online friend count", value: IndicatorType.FRIEND, default: true },
             { label: "Only server count", value: IndicatorType.SERVER },
@@ -18,18 +19,12 @@ const settings = definePluginSettings({
     },
 });
 
-const MODE_LABELS: Record<number, string> = {
-    [IndicatorType.FRIEND]: "Only online friend count",
-    [IndicatorType.SERVER]: "Only server count",
-    [IndicatorType.BOTH]: "Both server and online friend counts",
-};
-
 function getIndicatorStats() {
     const guildCount = stores.guilds().length;
     const friends = stores.friends();
     const onlineFriends = friends.filter(f => {
         const p = stores.presence(String(f?.id ?? ""));
-        return p?.status && p.status !== "offline";
+        return p?.status && p.status !== "offline" && p.status !== "invisible";
     });
     return { guildCount, totalFriends: friends.length, onlineFriends };
 }
@@ -40,12 +35,18 @@ function refreshIndicatorLabel(): void {
     if (!removeSlot) return;
     const { guildCount, onlineFriends } = getIndicatorStats();
     const mode = Number(settings.store.mode) || IndicatorType.FRIEND;
-    const label = mode === IndicatorType.SERVER
-        ? `${guildCount} Srv`
-        : mode === IndicatorType.BOTH
-            ? `${onlineFriends.length}F ${guildCount}S`
-            : `${onlineFriends.length} On`;
-    ui.serverList.update("server-list-indicators", { label });
+    const children: Equicord.UiNode[] = [];
+    if (mode & IndicatorType.FRIEND) {
+        children.push({ type: "notice", icon: "icons/Friends.svg", text: String(onlineFriends.length) });
+    }
+    if (mode & IndicatorType.SERVER) {
+        children.push({ type: "notice", icon: "icons/Server.svg", text: String(guildCount) });
+    }
+    ui.serverList.update("server-list-indicators", {
+        label: "Server & Friend Indicators",
+        tooltip: `${onlineFriends.length} online friends · ${guildCount} servers`,
+        node: { type: "stack", gap: 2, children },
+    });
 }
 
 definePlugin({
@@ -60,37 +61,9 @@ definePlugin({
 
     start() {
         removeSlot = ui.serverList.add("server-list-indicators", {
+            icon: "icons/Friends.svg",
             label: "Server & Friend Indicators",
             mode: settings.store.mode,
-            onClick() {
-                const { guildCount, totalFriends, onlineFriends } = getIndicatorStats();
-                const currentMode = Number(settings.store.mode) || IndicatorType.FRIEND;
-                const nextMode = currentMode === IndicatorType.FRIEND
-                    ? IndicatorType.SERVER
-                    : currentMode === IndicatorType.SERVER
-                        ? IndicatorType.BOTH
-                        : IndicatorType.FRIEND;
-                const previewNames = onlineFriends
-                    .slice(0, 10)
-                    .map(f => String(f?.user?.global_name || f?.user?.username || f?.id))
-                    .join(", ");
-                const lines = [
-                    `Servers: ${guildCount}`,
-                    `Online Friends: ${onlineFriends.length}/${totalFriends}`,
-                    `Current Mode: ${MODE_LABELS[currentMode] || "Unknown"}`,
-                ];
-                if (previewNames) lines.push(`Online now: ${previewNames}`);
-                ui.modals.confirm({
-                    title: "Server & Friend Indicators",
-                    body: lines.join("\n"),
-                    confirmText: `Switch to: ${MODE_LABELS[nextMode]}`,
-                    onConfirm() {
-                        settings.store.mode = nextMode;
-                        refreshIndicatorLabel();
-                        native.showToast?.(`ServerListIndicators mode: ${MODE_LABELS[nextMode]}`, "info");
-                    },
-                });
-            },
         });
         refreshIndicatorLabel();
     },
@@ -105,6 +78,9 @@ definePlugin({
         GUILD_CREATE() { refreshIndicatorLabel(); },
         GUILD_DELETE() { refreshIndicatorLabel(); },
         PRESENCE_UPDATE() { refreshIndicatorLabel(); },
+        RELATIONSHIP_ADD() { refreshIndicatorLabel(); },
+        RELATIONSHIP_REMOVE() { refreshIndicatorLabel(); },
+        RELATIONSHIP_UPDATE() { refreshIndicatorLabel(); },
     },
 
     commands: [

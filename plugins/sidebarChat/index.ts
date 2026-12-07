@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
+const { OptionType, RestAPI, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
 const settings = definePluginSettings({
     persistSidebar: {
@@ -22,9 +22,66 @@ const settings = definePluginSettings({
         description: "Keep popout chat windows above all others.",
         default: true,
     },
+    sidebarChannelId: {
+        type: OptionType.STRING,
+        default: "",
+        hidden: true,
+    },
 });
 
-let removeBtn: (() => void) | null = null;
+const BUTTON_ID = "sidebar-chat";
+const cleanups: (() => void)[] = [];
+let activeChannelId = "";
+let messages: Record<string, any>[] = [];
+let request = 0;
+
+function panel(): Equicord.UiNode | null {
+    if (!activeChannelId) return null;
+    const name = stores.channel(activeChannelId)?.name ?? "Direct Messages";
+    return {
+        type: "card",
+        padding: 6,
+        children: [
+            { type: "heading", title: name },
+            ...messages.map(message => ({
+                type: "text" as const,
+                text: `${message.author?.global_name || message.author?.username || "Unknown"}: ${String(message.content || "[Attachment]").slice(0, 160)}`,
+            })),
+            { type: "row", children: [
+                { type: "button", id: "open-sidebar-channel", label: "Open Channel", action: "open" },
+                { type: "button", id: "close-sidebar", label: "Close", action: "close" },
+            ] },
+        ],
+    };
+}
+
+function renderPanel() {
+    ui.headerBar.update(BUTTON_ID, { node: panel(), active: Boolean(activeChannelId) });
+}
+
+async function openSidebar(channelId: string) {
+    const id = ++request;
+    activeChannelId = channelId;
+    if (settings.store.persistSidebar) settings.store.sidebarChannelId = channelId;
+    messages = stores.messages(channelId, 6).slice().reverse();
+    renderPanel();
+    try {
+        const response = await RestAPI.get<Record<string, any>[]>({ url: `/channels/${channelId}/messages`, query: { limit: 6 } });
+        if (id !== request) return;
+        messages = response.body.slice().reverse();
+        renderPanel();
+    } catch (error) {
+        if (id === request && !messages.length) native.showToast?.(`Could not load sidebar chat: ${String(error)}`, "warning");
+    }
+}
+
+function closeSidebar() {
+    request++;
+    activeChannelId = "";
+    settings.store.sidebarChannelId = "";
+    messages = [];
+    renderPanel();
+}
 
 definePlugin({
     name: "SidebarChat",
@@ -37,76 +94,54 @@ definePlugin({
     settings,
 
     start() {
-        removeBtn = ui.headerBar.add("sidebar-chat", {
-            label: "Sidebar Chat",
-            onClick(event) {
-                const pinned: string[] = Array.isArray(settings.store.persistedPopoutWindowIds)
-                    ? settings.store.persistedPopoutWindowIds.map(String)
-                    : [];
-                if (event.channelId) {
-                    const ch = stores.channel(event.channelId);
-                    const chLabel = ch?.name ? `#${ch.name}` : event.channelId;
-                    const isPinned = pinned.includes(event.channelId);
-                    const recent = stores.messages(event.channelId, 8);
-                    const previewLines = recent.length
-                        ? recent.map(m => {
-                            const author = m?.author?.global_name || m?.author?.username || "Unknown";
-                            const content = String(m?.content || "(attachment/embed)").slice(0, 90);
-                            return `• ${author}: ${content}`;
-                        })
-                        : ["(No cached messages in this channel yet)"];
-                    const pinnedSummary = pinned.length
-                        ? `\n\nPinned sidebar channels (${pinned.length}): ${pinned.map(id => {
-                            const c = stores.channel(id);
-                            return c?.name ? `#${c.name}` : id;
-                        }).join(", ")}`
-                        : "";
-                    ui.modals.confirm({
-                        title: `Sidebar Chat — ${chLabel}`,
-                        body: `${previewLines.join("\n")}${pinnedSummary}`,
-                        confirmText: isPinned ? "Remove from Sidebar" : "Pin to Sidebar",
-                        onConfirm() {
-                            const next = isPinned
-                                ? pinned.filter(id => id !== event.channelId)
-                                : [...pinned, event.channelId!];
-                            settings.store.persistedPopoutWindowIds = next;
-                            native.showToast?.(
-                                isPinned
-                                    ? `SidebarChat: removed ${chLabel} from sidebar.`
-                                    : `SidebarChat: pinned ${chLabel} to sidebar.`,
-                                "success",
-                            );
-                        },
-                    });
-                    return;
-                }
-                if (pinned.length) {
-                    const lines = pinned.map(id => {
-                        const c = stores.channel(id);
-                        return `• ${c?.name ? `#${c.name}` : id} (${id})`;
-                    });
-                    ui.modals.confirm({
-                        title: `Pinned Sidebar Channels (${pinned.length})`,
-                        body: lines.join("\n"),
-                        confirmText: "Clear Pinned Channels",
-                        onConfirm() {
-                            settings.store.persistedPopoutWindowIds = [];
-                            native.showToast?.("SidebarChat: cleared pinned sidebar channels.", "info");
-                        },
-                    });
-                } else {
-                    settings.store.persistSidebar = !settings.store.persistSidebar;
-                    native.showToast?.(
-                        `SidebarChat: persist sidebar ${settings.store.persistSidebar ? "enabled" : "disabled"}.`,
-                        "info",
-                    );
-                }
-            },
-        });
+        cleanups.push(
+            ui.headerBar.add(BUTTON_ID, {
+                icon: "icons/PanelOpen.svg",
+                tooltip: "Open Sidebar Chat",
+                onClick({ action, channelId }) {
+                    if (action === "close") closeSidebar();
+                    else if (action === "open" && activeChannelId) {
+                        const guild = stores.channel(activeChannelId)?.guild_id ?? "@me";
+                        native.openExternal?.(`discord://-/channels/${guild}/${activeChannelId}`);
+                    } else if (channelId) {
+                        void openSidebar(channelId);
+                    }
+                },
+            }),
+            ui.contextMenus.add("channel-context", {
+                id: BUTTON_ID,
+                icon: "icons/PanelOpen.svg",
+                label: "Open Sidebar Chat",
+                onClick({ channelId }) {
+                    if (channelId) void openSidebar(channelId);
+                },
+            }),
+        );
+        if (settings.store.persistSidebar && settings.store.sidebarChannelId) void openSidebar(settings.store.sidebarChannelId);
     },
 
     stop() {
-        removeBtn?.();
-        removeBtn = null;
+        request++;
+        activeChannelId = "";
+        messages = [];
+        cleanups.splice(0).forEach(remove => remove());
+    },
+
+    gateway: {
+        MESSAGE_CREATE(message) {
+            if (message.channel_id !== activeChannelId) return;
+            messages = [...messages, message].slice(-6);
+            renderPanel();
+        },
+        MESSAGE_UPDATE(message) {
+            if (message.channel_id !== activeChannelId) return;
+            messages = messages.map(entry => entry.id === message.id ? { ...entry, ...message } : entry);
+            renderPanel();
+        },
+        MESSAGE_DELETE(message) {
+            if (message.channel_id !== activeChannelId) return;
+            messages = messages.filter(entry => entry.id !== message.id);
+            renderPanel();
+        },
     },
 });

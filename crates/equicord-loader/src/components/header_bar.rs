@@ -140,13 +140,30 @@ extern "C" fn eq_header_bar_post(out: *mut [u64; 4], ch_tag: u64, ch_id: u64) {
             row = g.child(row, rendered);
             continue;
         }
-        let label = intern(&short_label(entry, 18));
         let arg = intern(&format!("header_bar\x1f{}\x1f{}", entry.owner, entry.id));
-        let icon = entry.meta["icon"]
-            .as_str()
-            .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
-            .map(intern);
-        row = g.button_for_icon(row, arg, label, 1, 0, icon, on_header_button_click);
+        let icon = g.valid_icon(&entry.meta).map(intern);
+        let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
+        if let (Some(icon_path), false) = (icon, show_label) {
+            let tooltip = intern(&short_label(entry, 32));
+            let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+            let btn = g.slot_icon_button(
+                arg,
+                tooltip,
+                icon_path,
+                28.0,
+                20.0,
+                4.0,
+                color,
+                hover,
+                bg,
+                on_header_button_click,
+            );
+            row = g.child(row, btn);
+        } else {
+            let label = intern(&short_label(entry, 18));
+            let variant = Gpui::slot_button_variant(&entry.meta);
+            row = g.button_for_icon(row, arg, label, variant, 0, icon, on_header_button_click);
+        }
     }
 
     let row = g.push_any(row, orig);

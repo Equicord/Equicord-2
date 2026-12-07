@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
 
 const settings = definePluginSettings({
     loop: {
@@ -9,9 +11,8 @@ const settings = definePluginSettings({
     },
 });
 
-function findVideoUrl(channelId?: string, messageId?: string): string {
-    if (!channelId || !messageId) return "";
-    const msg = stores.message(channelId, messageId);
+async function findVideoUrl(event: Equicord.UiClickEvent): Promise<string> {
+    const msg = await getContextMessage(event);
     if (!msg) return "";
     if (Array.isArray(msg.attachments)) {
         const video = msg.attachments.find((a: any) =>
@@ -38,24 +39,19 @@ definePlugin({
 
     start() {
         removeSlot = ui.messagePopover.add("picture-in-picture", {
+            icon: "icons/WindowTop.svg",
+            tooltip: "Picture in Picture",
             label: "Picture in Picture",
             loop: settings.store.loop,
-            onClick(event) {
-                const videoUrl = findVideoUrl(event.channelId, event.messageId);
-                if (videoUrl) {
+            async onClick(event) {
+                const videoUrl = await findVideoUrl(event);
+                if (videoUrl.startsWith("https://") && native.openExternal) {
                     native.openExternal?.(videoUrl);
                     native.copyToClipboard?.(videoUrl);
-                    native.showToast?.(
-                        `Opened video for PiP (loop ${settings.store.loop ? "on" : "off"}): ${videoUrl}`,
-                        "success",
-                    );
+                    native.showToast?.("Opened video in your browser.", "info");
                     return;
                 }
-                settings.store.loop = !settings.store.loop;
-                native.showToast?.(
-                    `Picture in Picture: no video on message; loop ${settings.store.loop ? "enabled" : "disabled"}.`,
-                    "info",
-                );
+                native.showToast?.("This message has no video.", "info");
             },
         });
     },

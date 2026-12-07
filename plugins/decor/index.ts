@@ -1,5 +1,7 @@
 const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
+const DEFAULT_BASE_URL = "https://decor.fieryflames.dev";
+const DEFAULT_CDN_URL = "https://ugc.decor.fieryflames.dev";
 const CACHE_KEY = "Decor_usersCache";
 let userDecorations: Record<string, string> = {};
 
@@ -23,7 +25,7 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         hidden: true,
         description: "Decor api url",
-        default: "https://decor.fieryflames.dev",
+        default: DEFAULT_BASE_URL,
     },
     agreedToGuidelines: {
         type: OptionType.BOOLEAN,
@@ -34,17 +36,39 @@ const settings = definePluginSettings({
 });
 
 let removeSection: (() => void) | null = null;
+let cdnUrl = DEFAULT_CDN_URL;
+
+function decorateUrl(hash: string): string {
+    return `${cdnUrl}/${encodeURIComponent(hash)}.png`;
+}
+
+async function loadConfig(): Promise<void> {
+    try {
+        const response = await fetch(`${baseUrl()}/api/config`);
+        if (!response.ok) return;
+        const config = await response.json<{ CDN_URL?: string }>();
+        if (config.CDN_URL && /^https:\/\//i.test(config.CDN_URL)) {
+            cdnUrl = config.CDN_URL.replace(/\/+$/, "");
+        }
+    } catch {
+        // Retain the default CDN when offline.
+    }
+}
+
+function baseUrl(): string {
+    return (settings.store.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
+}
 
 async function fetchDecorUsers(ids: string[]): Promise<void> {
     if (!ids.length) return;
-    const base = (settings.store.baseUrl || "https://decor.fieryflames.dev").replace(/\/+$/, "");
     try {
-        const res = await fetch(`${base}/api/users?ids=${encodeURIComponent(JSON.stringify(ids))}`);
+        const res = await fetch(`${baseUrl()}/api/users?ids=${encodeURIComponent(JSON.stringify(ids))}`);
         if (res.ok) {
             const map = await res.json<Record<string, string | null>>();
             if (map && typeof map === "object") {
                 for (const [uid, hash] of Object.entries(map)) {
                     if (typeof hash === "string" && hash) userDecorations[uid] = hash;
+                    else if (hash === null) delete userDecorations[uid];
                 }
                 await dataStore.set(CACHE_KEY, userDecorations);
             }
@@ -57,15 +81,13 @@ async function fetchDecorUsers(ids: string[]): Promise<void> {
 async function inspectDecorForUser(userId: string): Promise<void> {
     const user = stores.user(userId);
     const displayName = user?.global_name || user?.username || userId;
-    if (!userDecorations[userId]) {
-        await fetchDecorUsers([userId]);
-    }
+    await fetchDecorUsers([userId]);
     const hash = userDecorations[userId];
     if (!hash) {
         native.showToast?.(`No Decor avatar decoration found for ${displayName}.`, "info");
         return;
     }
-    const cdn = `https://cdn.decor.fieryflames.dev/${hash}.png`;
+    const cdn = decorateUrl(hash);
     native.copyToClipboard?.(cdn);
     native.showToast?.(`Copied Decor decoration URL for ${displayName}.`, "success");
     ui.modals.confirm({
@@ -89,6 +111,7 @@ definePlugin({
         const saved = await dataStore.get<Record<string, string>>(CACHE_KEY);
         if (saved && typeof saved === "object") userDecorations = { ...saved };
         removeSection = ui.profileSections.add("decor-avatar-decoration", {
+            icon: "icons/ImageSparkle.svg",
             label: "Decor Avatar Decoration",
             onClick(event) {
                 const userId = event.userId || stores.me()?.id || "";
@@ -99,6 +122,8 @@ definePlugin({
                 void inspectDecorForUser(userId);
             },
         });
+        await loadConfig();
+        ui.profileSections.update("decor-avatar-decoration", { tooltip: "Look up this user's Decor decoration" });
     },
 
     stop() {
@@ -119,7 +144,7 @@ definePlugin({
                 }
                 const hash = userDecorations[userId];
                 if (hash) {
-                    const cdn = `https://cdn.decor.fieryflames.dev/${hash}.png`;
+                    const cdn = decorateUrl(hash);
                     messages.sendBotMessage(ctx.channelId, `Decor for ${userId}: ${cdn}`);
                     return { cancel: true };
                 }
@@ -127,7 +152,7 @@ definePlugin({
                     const found = userDecorations[userId];
                     messages.sendBotMessage(
                         ctx.channelId,
-                        found ? `Decor for ${userId}: https://cdn.decor.fieryflames.dev/${found}.png` : `No Decor decoration for ${userId}.`,
+                        found ? `Decor for ${userId}: ${decorateUrl(found)}` : `No Decor decoration for ${userId}.`,
                     );
                 });
                 return { cancel: true };

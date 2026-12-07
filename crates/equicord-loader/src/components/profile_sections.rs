@@ -167,15 +167,38 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::api::extensions::Exten
             card = g.child(card, rendered);
             continue;
         }
-        let label = intern(&short_label(entry, 24));
         let arg = intern(&format!("profile_section\x1f{}\x1f{}", entry.owner, entry.id));
         let elem_id = intern(&format!("{prefix}\x1f{}\x1f{}", entry.owner, entry.id));
-        let icon = entry.meta["icon"]
-            .as_str()
-            .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
-            .map(intern);
+        let icon = g.valid_icon(&entry.meta).map(intern);
         let _ = elem_id;
-        row = g.button_for_icon(row, arg, label, 1, 0, icon, on_profile_section_click);
+        let has_label = entry.meta["title"]
+            .as_str()
+            .or_else(|| entry.meta["label"].as_str())
+            .or_else(|| entry.meta["text"].as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
+            && entry.meta["showLabel"].as_bool() != Some(true);
+        if let (Some(icon_path), true) = (icon, icon_only) {
+            let tooltip = intern(&short_label(entry, 32));
+            let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+            let btn = g.slot_icon_button(
+                arg,
+                tooltip,
+                icon_path,
+                28.0,
+                18.0,
+                6.0,
+                color,
+                hover,
+                bg,
+                on_profile_section_click,
+            );
+            row = g.child(row, btn);
+        } else {
+            let label = intern(&short_label(entry, 24));
+            let variant = Gpui::slot_button_variant(&entry.meta);
+            row = g.button_for_icon(row, arg, label, variant, 0, icon, on_profile_section_click);
+        }
         has_buttons = true;
     }
     if has_buttons {

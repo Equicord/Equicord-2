@@ -130,7 +130,7 @@ extern "C" fn eq_chat_bar_post(out: *mut [u64; 4]) {
     let mut strip = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
         style.put(style.layout.flex_wrap, 1u8);
-        style.px::<2>(style.layout.gap, 6.0);
+        style.px::<2>(style.layout.gap, 4.0);
         style.px::<1>(style.layout.padding + 8, 16.0); // right
         style.px::<1>(style.layout.padding + 24, 16.0); // left
         style.px::<1>(style.layout.padding + 16, 4.0); // bottom
@@ -151,13 +151,30 @@ extern "C" fn eq_chat_bar_post(out: *mut [u64; 4]) {
             strip = g.child(strip, rendered);
             continue;
         }
-        let label = intern(&display_label(entry));
         let arg = intern(&format!("chat_button\x1f{}\x1f{}", entry.owner, entry.id));
-        let icon = entry.meta["icon"]
-            .as_str()
-            .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
-            .map(intern);
-        strip = g.button_for_icon(strip, arg, label, 1, 0, icon, on_chat_button_click);
+        let icon = g.valid_icon(&entry.meta).map(intern);
+        let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
+        if let (Some(icon_path), false) = (icon, show_label) {
+            let tooltip = intern(&display_label(entry));
+            let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+            let btn = g.slot_icon_button(
+                arg,
+                tooltip,
+                icon_path,
+                28.0,
+                20.0,
+                4.0,
+                color,
+                hover,
+                bg,
+                on_chat_button_click,
+            );
+            strip = g.child(strip, btn);
+        } else {
+            let label = intern(&display_label(entry));
+            let variant = Gpui::slot_button_variant(&entry.meta);
+            strip = g.button_for_icon(strip, arg, label, variant, 0, icon, on_chat_button_click);
+        }
     }
 
     let outer = g.child(outer, strip);

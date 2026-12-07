@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
 const settings = definePluginSettings({
@@ -29,12 +31,13 @@ definePlugin({
 
     start() {
         removeDeco = ui.messageDecorations.add("better-role-dot", {
+            icon: "icons/PaintPalette.svg",
             label: "Role Dot",
             bothStyles: settings.store.bothStyles,
-            onClick(event) {
+            async onClick(event) {
                 const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined) || "";
-                const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
-                const userId = event.userId || (msg?.author?.id ? String(msg.author.id) : "") || "";
+                const msg = await getContextMessage(event);
+                const userId = msg?.author?.id || event.userId;
                 const guild = guildId ? stores.guild(String(guildId)) : undefined;
 
                 if (guild && userId) {
@@ -55,11 +58,7 @@ definePlugin({
                     return;
                 }
 
-                settings.store.bothStyles = !settings.store.bothStyles;
-                native.showToast?.(
-                    `BetterRoleDot: both styles ${settings.store.bothStyles ? "enabled" : "disabled"}.`,
-                    "info",
-                );
+                native.showToast?.("No server role color is available for this message.", "info");
             },
         });
     },

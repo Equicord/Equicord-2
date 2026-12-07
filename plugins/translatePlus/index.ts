@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, stores, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
 const settings = definePluginSettings({
     target: {
@@ -27,58 +29,65 @@ const settings = definePluginSettings({
     },
 });
 
-const TOKI_DICT: Record<string, string> = {
-    toki: "hello/speak",
-    pona: "good/simple",
-    mi: "I/me",
-    sina: "you",
-    ona: "he/she/they",
-    jan: "person",
-    suno: "sun/light",
-    mun: "moon/star",
-    telo: "water/liquid",
-    moku: "eat/food",
-    lape: "sleep/rest",
-    olin: "love",
-    ike: "bad/complex",
-    mute: "many/much",
-    lili: "small/little",
-    suli: "big/important",
-    lon: "at/in/exist",
-    tawa: "to/going",
-    li: "(predicate)",
-    e: "(object)",
-};
+function isTokiPona(text: string) {
+    const dictionary = /\b(?:leko|weka|pan|lete|linja|lipu|suli|nimi|akesi|misikeke|selo|ike|sijelo|sona|lili|pimeja|ante|jo|loje|telo|walo|kijetesantakalu|kasi|waso|wile|utala|lukin|sina|lape|ma|pilin|jasima|la|olin|pipi|meso|lawa|pi|pakala|oko|tan|ken|jaki|unpa|esun|seme|sitelen|len|kule|soko|open|ala|tenpo|lon|sinpin|pini|kokosila|mama|musi|monsi|mewika|taso|ona|mun|kiwen|tomo|mute|mi|nena|palisa|meli|laso|wawa|ale|kipisi|kulupu|ilo|lupa|nanpa|en|mu|jelo|kili|tonsi|moku|ni|kama|pu|poki|monsuta|sin|lasina|poka|soweli|sewi|elena|epiku|moli|pona|lanpan|alasa|anu|kute|uta|luka|suno|sama|awen|namako|suwi|noka|seli|mije|sike|jan|pali|tawa|inli|nasa|mani|wan|insa|nijon|nasin|kalama|ijo|toki|anpa|kala|kepeken|ko|kon|pana|tu|supa|kin|usawi|yupekosi)\b/gm;
 
-function translateTokiPona(text: string): string {
-    return text
-        .split(/\s+/)
-        .map(w => {
-            const clean = w.toLowerCase().replace(/[^a-z]/g, "");
-            return TOKI_DICT[clean] ?? w;
-        })
-        .join(" ");
+    return (text.match(dictionary) || []).length >= text.split(/\s+/).length * 0.5;
+}
+
+const SITELEN_RE = /[\u{F1900}-\u{F19AF}]/u;
+const SHAVIAN_RE = /[\u{10450}-\u{1047F}]/u;
+const DICTIONARY_ROOT = "https://raw.githubusercontent.com/ForkPrince/TranslatePlus/";
+
+async function loadDictionary(path: string): Promise<Record<string, string>> {
+    const response = await fetch(DICTIONARY_ROOT + path);
+    if (!response.ok) throw new Error(`Dictionary HTTP ${response.status}`);
+    return response.json<Record<string, string>>();
+}
+
+async function translateSitelen(text: string): Promise<string> {
+    const dictionary = await loadDictionary("5ca152b134ea11433971f21b2ef8d556d4306717/sitelen-pona.json");
+    return Array.from(text, character => Object.hasOwn(dictionary, character) ? dictionary[character] : character).join(" ");
+}
+
+async function translateShavian(text: string): Promise<string> {
+    const dictionary = await loadDictionary("322199d5fdb1a9506591c9f4a2826338b5d67e38/shavian.json");
+    return text.replace(/[\u{10450}-\u{1047F}]+/gu, word => Object.hasOwn(dictionary, word) ? dictionary[word] : word);
+}
+
+async function googleTranslate(target: string, text: string): Promise<string> {
+    const query = new URLSearchParams({ client: "gtx", sl: "auto", tl: target, dt: "t", dj: "1", source: "input", q: text });
+    const response = await fetch(`https://translate.googleapis.com/translate_a/single?${query}`);
+    if (!response.ok) throw new Error(`Translation HTTP ${response.status}`);
+    const data = await response.json<{ sentences?: { trans?: string; }[]; }>();
+    return data.sentences?.map(sentence => sentence.trans ?? "").join("") ?? "";
 }
 
 async function translateText(text: string): Promise<{ label: string; output: string; }> {
-    const words = text.toLowerCase().split(/\s+/).filter(Boolean);
-    const tokiHits = words.filter(w => Boolean(TOKI_DICT[w.replace(/[^a-z]/g, "")])).length;
-    if (settings.store.toki && words.length > 0 && tokiHits / words.length >= 0.5) {
-        return { label: "Toki Pona gloss", output: translateTokiPona(text) };
+    const target = settings.store.target.trim() || "en";
+    const isSitelen = settings.store.sitelen && SITELEN_RE.test(text);
+    if (isSitelen || (settings.store.toki && isTokiPona(text.toLowerCase()))) {
+        const source = isSitelen ? await translateSitelen(text) : text;
+        const response = await fetch("https://aiapi.serversmp.xyz/toki", {
+            method: "POST",
+            headers: { Accept: "application/json", "Content-Type": "application/json" },
+            body: JSON.stringify({ text: source, src: "tl", target: "en" }),
+        });
+        if (!response.ok) throw new Error(`Toki Pona translation HTTP ${response.status}`);
+        const { translation } = await response.json<{ translation?: string[]; }>();
+        const english = translation?.[0] ?? "";
+        return { label: isSitelen ? "Sitelen Pona" : "Toki Pona", output: english && target !== "en" ? await googleTranslate(target, english) : english };
     }
-    const tl = encodeURIComponent(settings.store.target || "en");
-    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${encodeURIComponent(text)}`;
-    const res = await fetch(url);
-    const data = await res.json<any>();
-    const out = Array.isArray(data?.[0]) ? data[0].map((s: any) => s?.[0] ?? "").join("") : "";
-    return { label: `→ ${settings.store.target || "en"}`, output: out };
+    if (settings.store.shavian && SHAVIAN_RE.test(text)) {
+        const english = await translateShavian(text);
+        return { label: "Shavian", output: target === "en" ? english : await googleTranslate(target, english) };
+    }
+    return { label: target, output: await googleTranslate(target, text) };
 }
 
-function handleTranslateClick(event: Equicord.UiClickEvent): void {
-    const msg = event.channelId && event.messageId
-        ? stores.message(event.channelId, event.messageId)
-        : undefined;
-    const text = String(msg?.content || "").trim() || (native.readClipboard?.() || "").trim();
+async function handleTranslateClick(event: Equicord.UiClickEvent): Promise<void> {
+    const msg = await getContextMessage(event);
+    const text = String(msg?.content || "").trim();
     if (!text) {
         native.showToast?.("Translate+: no message text to translate.", "warning");
         return;
@@ -118,8 +127,8 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.contextMenus.add("message", { id: "vc-translate-plus", label: "Translate+", onClick: handleTranslateClick }),
-            ui.messagePopover.add("translate-plus", { label: "Translate+", onClick: handleTranslateClick }),
+            ui.contextMenus.add("message", { icon: "icons/Language.svg", id: "vc-translate-plus", label: "Translate+", onClick: handleTranslateClick }),
+            ui.messagePopover.add("translate-plus", { icon: "icons/Language.svg", tooltip: "Translate+", label: "Translate+", onClick: handleTranslateClick }),
         );
     },
 
@@ -130,7 +139,7 @@ definePlugin({
     commands: [
         {
             name: "translateplus",
-            description: "Translate text (including Toki Pona glossing or Google Translate fallback)",
+            description: "Translate text (including Toki Pona, Sitelen Pona, and Shavian)",
             usage: "/translateplus <text>",
             execute(ctx) {
                 const text = ctx.rawArgs.trim();
@@ -138,23 +147,9 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /translateplus <text>");
                     return { cancel: true };
                 }
-                const words = text.toLowerCase().split(/\s+/).filter(Boolean);
-                const tokiHits = words.filter(w => Boolean(TOKI_DICT[w.replace(/[^a-z]/g, "")])).length;
-                if (settings.store.toki && words.length > 0 && tokiHits / words.length >= 0.5) {
-                    messages.sendBotMessage(ctx.channelId, `Toki Pona gloss: ${translateTokiPona(text)}`);
-                    return { cancel: true };
-                }
-                const tl = encodeURIComponent(settings.store.target || "en");
-                const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${encodeURIComponent(text)}`;
-                void fetch(url)
-                    .then(r => r.json<any>())
-                    .then(data => {
-                        const out = Array.isArray(data?.[0]) ? data[0].map((s: any) => s?.[0] ?? "").join("") : "";
-                        messages.sendBotMessage(ctx.channelId, out || "Translate+: empty translation response.");
-                    })
-                    .catch(() => {
-                        messages.sendBotMessage(ctx.channelId, "Translate+: translation request failed.");
-                    });
+                void translateText(text)
+                    .then(({ output }) => messages.sendBotMessage(ctx.channelId, output || "Translate+: empty translation response."))
+                    .catch(() => messages.sendBotMessage(ctx.channelId, "Translate+: translation request failed."));
                 return { cancel: true };
             },
         },

@@ -50,6 +50,7 @@ definePlugin({
     start() {
         const template = storage.get<string>(FMT_KEY, DEFAULT_FMT);
         removeSlot = ui.headerBar.add("discord-dev-banner", {
+            icon: "icons/Bug.svg",
             label: formatBanner(template),
             onClick() {
                 const info = native.getDebugInfo?.();

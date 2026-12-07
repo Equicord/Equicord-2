@@ -201,13 +201,35 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, rendered);
                 continue;
             }
-            let label = intern(&short_label(entry, 18));
             let arg = intern(&format!("message_decoration\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id));
-            let icon = entry.meta["icon"]
+            let icon = g.valid_icon(&entry.meta).map(intern);
+            let has_label = entry.meta["label"]
                 .as_str()
-                .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
-                .map(intern);
-            strip = g.button_for_icon(strip, arg, label, 1, 0, icon, on_message_slot_click);
+                .or_else(|| entry.meta["text"].as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
+                && entry.meta["showLabel"].as_bool() != Some(true);
+            if let (Some(icon_path), true) = (icon, icon_only) {
+                let tooltip = intern(&short_label(entry, 32));
+                let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+                let btn = g.slot_icon_button(
+                    arg,
+                    tooltip,
+                    icon_path,
+                    22.0,
+                    14.0,
+                    4.0,
+                    color,
+                    hover,
+                    bg,
+                    on_message_slot_click,
+                );
+                strip = g.child(strip, btn);
+            } else {
+                let label = intern(&short_label(entry, 18));
+                let variant = Gpui::slot_button_variant(&entry.meta);
+                strip = g.button_for_icon(strip, arg, label, variant, 0, icon, on_message_slot_click);
+            }
         }
         outer = g.child(outer, strip);
     }
@@ -237,13 +259,35 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, rendered);
                 continue;
             }
-            let label = intern(&short_label(entry, 24));
             let arg = intern(&format!("message_accessory\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id));
-            let icon = entry.meta["icon"]
+            let icon = g.valid_icon(&entry.meta).map(intern);
+            let has_label = entry.meta["label"]
                 .as_str()
-                .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
-                .map(intern);
-            strip = g.button_for_icon(strip, arg, label, 1, 0, icon, on_message_slot_click);
+                .or_else(|| entry.meta["text"].as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
+                && entry.meta["showLabel"].as_bool() != Some(true);
+            if let (Some(icon_path), true) = (icon, icon_only) {
+                let tooltip = intern(&short_label(entry, 32));
+                let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+                let btn = g.slot_icon_button(
+                    arg,
+                    tooltip,
+                    icon_path,
+                    24.0,
+                    16.0,
+                    4.0,
+                    color,
+                    hover,
+                    bg,
+                    on_message_slot_click,
+                );
+                strip = g.child(strip, btn);
+            } else {
+                let label = intern(&short_label(entry, 24));
+                let variant = Gpui::slot_button_variant(&entry.meta);
+                strip = g.button_for_icon(strip, arg, label, variant, 0, icon, on_message_slot_click);
+            }
         }
         outer = g.child(outer, strip);
     }

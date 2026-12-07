@@ -1,6 +1,11 @@
-const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
+const { OptionType, RestAPI, definePlugin, definePluginSettings, log, notifications, notices, storage, users } = equicord;
 
 const settings = definePluginSettings({
+    notices: {
+        type: OptionType.BOOLEAN,
+        description: "Also show a notice at the top of your screen when removed.",
+        default: false,
+    },
     offlineRemovals: {
         type: OptionType.BOOLEAN,
         description: "Notify you when starting discord if you were removed while offline.",
@@ -51,9 +56,15 @@ interface Group {
 let me: string | undefined;
 let lists: Lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
 let checking = false;
+let active = false;
+let initialCheck: number | undefined;
+const selfRemoved = new Set<string>();
 
-function notify(text: string) {
-    native.showToast?.(text);
+function notify(text: string, userId?: string) {
+    const user = userId && users.get(userId);
+    const icon = user && user.avatar ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png` : undefined;
+    notifications.show({ title: "Relationship Notifier", body: text, icon });
+    if (settings.store.notices) notices.show({ type: "warning", message: text });
 }
 
 function save() {
@@ -77,16 +88,17 @@ function leftGroup(id: string) {
     if (name == null) return;
     delete lists.groups[id];
     save();
-    if (settings.store.groups) notify(`You were removed from the group ${name}.`);
+    if (!selfRemoved.delete(id) && settings.store.groups) notify(`You were removed from the group ${name}.`);
 }
 
 async function syncAndRunChecks() {
-    if (checking) return;
+    if (checking || !active) return;
     checking = true;
     try {
         const [user, guilds, channels, relationships] = await Promise.all(
             ["/users/@me", "/users/@me/guilds", "/users/@me/channels", "/users/@me/relationships"].map(url => RestAPI.get(url)),
         );
+        if (!active) return;
         me = user.body.id as string;
         const old = storage.get<Lists | undefined>(me);
         lists = {
@@ -111,13 +123,13 @@ async function syncAndRunChecks() {
         }
         if (settings.store.friends) {
             for (const [id, name] of Object.entries(old.friends)) {
-                if (!(id in lists.friends)) notify(`You are no longer friends with ${name}.`);
+                if (!(id in lists.friends)) notify(`You are no longer friends with ${name}.`, id);
             }
         }
         if (settings.store.friendRequestCancels) {
             const kept = new Set(relationships.body.filter((r: Relationship) => [1, 2, 3, 4].includes(r.type)).map((r: Relationship) => r.id));
             for (const [id, name] of Object.entries(old.requests)) {
-                if (!kept.has(id)) notify(`Friend request from ${name} has been revoked.`);
+                if (!kept.has(id)) notify(`Friend request from ${name} has been revoked.`, id);
             }
         }
     } catch (e) {
@@ -134,8 +146,21 @@ definePlugin({
     tags: ["Friends", "Notifications"],
     settings,
     start() {
-        if (!native.showToast) log.warn("not supported on this Discord build");
-        setTimeout(syncAndRunChecks, 5000);
+        active = true;
+        initialCheck = setTimeout(syncAndRunChecks, 5000);
+    },
+    stop() {
+        active = false;
+        clearTimeout(initialCheck);
+        selfRemoved.clear();
+    },
+    onBeforeRestRequest(request) {
+        if (request.method !== "DELETE") return;
+        const id = /^\/users\/@me\/(?:relationships|guilds)\/(\d+)$/.exec(request.url)?.[1]
+            ?? /^\/channels\/(\d+)$/.exec(request.url)?.[1];
+        if (!id) return;
+        selfRemoved.add(id);
+        setTimeout(() => selfRemoved.delete(id), 10000);
     },
     gateway: {
         READY: syncAndRunChecks,
@@ -150,7 +175,7 @@ definePlugin({
             if (unavailable || name == null) return;
             delete lists.guilds[id];
             save();
-            if (settings.store.servers) notify(`You were removed from the server ${name}.`);
+            if (!selfRemoved.delete(id) && settings.store.servers) notify(`You were removed from the server ${name}.`);
         },
         CHANNEL_CREATE(channel: Group) {
             if (channel.type !== 3) return;
@@ -172,13 +197,15 @@ definePlugin({
             save();
         },
         RELATIONSHIP_REMOVE({ id, type }: Relationship) {
+            const wasFriend = Object.hasOwn(lists.friends, id);
+            const wasIncoming = Object.hasOwn(lists.requests, id);
             const name = lists.friends[id] ?? lists.requests[id] ?? users.get(id)?.username;
             delete lists.friends[id];
             delete lists.requests[id];
             save();
-            if (name == null) return;
-            if (type === 1 && settings.store.friends) notify(`${name} removed you as a friend.`);
-            if (type === 3 && settings.store.friendRequestCancels) notify(`A friend request from ${name} has been removed.`);
+            if (selfRemoved.delete(id) || name == null) return;
+            if ((type === 1 || wasFriend) && settings.store.friends) notify(`${name} removed you as a friend.`, id);
+            else if ((type === 3 || wasIncoming) && settings.store.friendRequestCancels) notify(`Friend request from ${name} has been revoked.`, id);
         },
     },
 });

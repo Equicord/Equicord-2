@@ -64,29 +64,16 @@ function collectExpressions(event: Equicord.UiClickEvent): FoundExpression[] {
         }
     }
 
-    if (results.length === 0 && guildId) {
+    if (event.value && guildId && /^\d+$/.test(event.value)) {
         const guild = stores.guild(guildId);
-        const stickers: any[] = Array.isArray(guild?.stickers) ? guild.stickers : [];
-        const emojis: any[] = Array.isArray(guild?.emojis) ? guild.emojis : [];
-        for (const s of stickers) {
-            if (!s?.id) continue;
-            results.push({
-                kind: "stickers",
-                id: String(s.id),
-                name: String(s.name || s.id),
-                url: `https://media.discordapp.net/stickers/${s.id}.png`,
-                guildId,
-            });
+        const sticker = guild?.stickers?.find((item: any) => item?.id === event.value);
+        if (sticker) {
+            const format = ({ 1: "png", 2: "png", 3: "json", 4: "gif" } as const)[sticker.format_type as 1 | 2 | 3 | 4] ?? "png";
+            results.push({ kind: "stickers", id: sticker.id, name: sticker.name, url: `https://media.discordapp.net/stickers/${sticker.id}.${format}`, guildId });
         }
-        for (const e of emojis) {
-            if (!e?.id) continue;
-            results.push({
-                kind: "emojis",
-                id: String(e.id),
-                name: String(e.name || e.id),
-                url: `https://cdn.discordapp.com/emojis/${e.id}.${e.animated ? "gif" : "png"}`,
-                guildId,
-            });
+        const emoji = guild?.emojis?.find((item: any) => item?.id === event.value);
+        if (emoji) {
+            results.push({ kind: "emojis", id: emoji.id, name: emoji.name, url: `https://cdn.discordapp.com/emojis/${emoji.id}.${emoji.animated ? "gif" : "png"}`, guildId });
         }
     }
 
@@ -108,6 +95,7 @@ definePlugin({
     start() {
         cleanups.push(
             ui.contextMenus.add("expression-picker", {
+                icon: "icons/ReactionPlus.svg",
                 id: "vc-clone-expression",
                 label: "Clone Emoji / Sticker",
                 onClick(event) {
@@ -129,6 +117,7 @@ definePlugin({
         if (settings.store.stickerCopyAndOpen) {
             cleanups.push(
                 ui.contextMenus.add("expression-picker", {
+                    icon: "icons/Link.svg",
                     id: "vc-copy-sticker-link",
                     label: "Copy Sticker Link",
                     onClick(event) {
@@ -151,6 +140,7 @@ definePlugin({
         if (settings.store.editAndDelete) {
             cleanups.push(
                 ui.contextMenus.add("expression-picker", {
+                    icon: "icons/Trash.svg",
                     id: "vc-delete-expression",
                     label: "Delete Expression",
                     danger: true,
@@ -161,7 +151,7 @@ definePlugin({
                             return;
                         }
                         const items = collectExpressions(event);
-                        const target = items[0];
+                        const target = items.find(item => item.id === event.value && item.guildId === guildId);
                         if (!target) {
                             native.showToast?.("ExpressionManager: no server emoji or sticker found to delete", "warning");
                             return;

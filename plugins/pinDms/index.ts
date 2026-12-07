@@ -84,14 +84,14 @@ definePlugin({
         if (Array.isArray(saved)) pinned = saved.filter(x => typeof x === "string");
         cleanups.push(
             ui.contextMenus.add("user-context", {
+                icon: "icons/Pin.svg",
                 id: "vc-pin-dm",
                 label: "Pin DM",
                 onClick(event) {
                     const ch = event.channelId ? stores.channel(event.channelId) : undefined;
-                    const isPrivate = ch && (Number(ch.type) === 1 || Number(ch.type) === 3);
+                    const isPrivate = ch && Number(ch.type) === 1 && ch.recipient_ids?.includes(event.userId);
                     const targetId = (isPrivate ? event.channelId : undefined)
-                        || (event.userId ? findDmChannelForUser(event.userId) : undefined)
-                        || event.channelId;
+                        || (event.userId ? findDmChannelForUser(event.userId) : undefined);
                     if (!targetId) {
                         native.showToast?.("PinDMs: no DM channel found for this user.", "warning");
                         return;
@@ -107,26 +107,24 @@ definePlugin({
                     );
                 },
             }),
-            ui.contextMenus.add("gdm-context", {
-                id: "vc-pin-gdm",
-                label: "Pin Group DM",
-                onClick(event) {
-                    const targetId = event.channelId;
-                    if (!targetId) {
-                        native.showToast?.("PinDMs: no Group DM channel selected.", "warning");
-                        return;
-                    }
-                    const nowPinned = togglePinChannel(targetId);
-                    const name = stores.channel(targetId)?.name || targetId;
-                    native.showToast?.(
-                        nowPinned
-                            ? `Pinned Group DM ${name} (${pinned.length} total).`
-                            : `Unpinned Group DM ${name} (${pinned.length} remaining).`,
-                        "success",
-                    );
-                },
-            }),
         );
+        cleanups.push(ui.contextMenus.add("channel-context", {
+            icon: "icons/Pin.svg",
+            id: "vc-pin-gdm",
+            label: "Pin Group DM",
+            onClick(event) {
+                const targetId = event.channelId;
+                if (!targetId || Number(stores.channel(targetId)?.type) !== 3) return;
+                const nowPinned = togglePinChannel(targetId);
+                const name = stores.channel(targetId)?.name || targetId;
+                native.showToast?.(
+                    nowPinned
+                        ? `Pinned Group DM ${name} (${pinned.length} total).`
+                        : `Unpinned Group DM ${name} (${pinned.length} remaining).`,
+                    "success",
+                );
+            },
+        }));
     },
 
     stop() {
@@ -142,6 +140,8 @@ definePlugin({
                 const sub = (ctx.args[0] || "list").toLowerCase();
                 const chId = ctx.args[1] || ctx.channelId;
                 if (sub === "pin") {
+                    const type = Number(stores.channel(chId)?.type);
+                    if (type !== 1 && type !== 3) return { reply: "Select a DM or group DM channel." };
                     if (!pinned.includes(chId)) {
                         pinned.push(chId);
                         void dataStore.set(STORE_KEY, pinned);

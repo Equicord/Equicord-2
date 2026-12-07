@@ -98,6 +98,7 @@ definePlugin({
     start() {
         if (settings.store.accountStandingButton) {
             removeHeader = ui.headerBar.add("equitweaks-standing", {
+                icon: "icons/Shield.svg",
                 label: "Account Standing",
                 onClick() {
                     void openAccountStanding();

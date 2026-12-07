@@ -35,17 +35,13 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("user-context", {
+            icon: "icons/UserArrowDiagonalBottomRight.svg",
             id: "fvu-follow-user",
             label: "Follow User",
             onClick(event) {
                 const userId = event.userId;
                 if (!userId) {
-                    if (followed) {
-                        followed = null;
-                        native.showToast?.("FollowVoiceUser: stopped following", "info");
-                    } else {
-                        native.showToast?.("FollowVoiceUser: right-click a friend or use /follow <userId>", "info");
-                    }
+                    native.showToast?.("Right-click a friend or use /follow <userId>.", "info");
                     return;
                 }
                 const user = stores.user(userId);
@@ -60,21 +56,7 @@ definePlugin({
                     return;
                 }
                 followed = { userId, lastChannelId: null };
-                const targetVs = stores.voiceState(userId);
-                const me = stores.me();
-                const myState = me?.id ? stores.voiceState(me.id) : undefined;
-                if (targetVs?.channel_id && (!settings.store.onlyWhenInVoice || myState?.channel_id)) {
-                    followed.lastChannelId = targetVs.channel_id;
-                    gateway.send(4, {
-                        guild_id: targetVs.guild_id ?? null,
-                        channel_id: targetVs.channel_id,
-                        self_mute: Boolean(myState?.self_mute),
-                        self_deaf: Boolean(myState?.self_deaf),
-                    });
-                    native.showToast?.(`FollowVoiceUser: following ${label} into <#${targetVs.channel_id}>`, "success");
-                } else {
-                    native.showToast?.(`FollowVoiceUser: now following ${label}`, "success");
-                }
+                native.showToast?.(`Now following ${label} when they switch voice channels.`, "success");
             },
         });
     },
@@ -102,8 +84,9 @@ definePlugin({
                     self_deaf: Boolean(myState?.self_deaf),
                 });
                 native.showToast?.(`FollowVoiceUser: following into <#${vs.channel_id}>`);
-            } else if (!vs.channel_id && settings.store.leaveWhenUserLeaves && myState?.channel_id) {
+            } else if (!vs.channel_id) {
                 followed.lastChannelId = null;
+                if (!settings.store.leaveWhenUserLeaves || !myState?.channel_id) return;
                 gateway.send(4, {
                     guild_id: myState.guild_id ?? null,
                     channel_id: null,
@@ -126,6 +109,7 @@ definePlugin({
                     return { reply: "FollowVoiceUser: stopped following." };
                 }
                 if (!/^\d{17,20}$/.test(arg)) return { reply: "Usage: /follow <userId|@user|stop>" };
+                if (!isFriend(arg)) return { reply: "FollowVoiceUser: select a friend." };
                 followed = { userId: arg, lastChannelId: null };
                 return { reply: `FollowVoiceUser: now following user ${arg}.` };
             },

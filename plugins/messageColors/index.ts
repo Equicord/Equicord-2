@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
 const RenderType = {
     FOREGROUND: 0,
@@ -77,12 +79,6 @@ function formatColorSummary(raw: string): string | null {
     return `${hex} | rgb(${r}, ${g}, ${b}) | hsl(${h}, ${s}%, ${l}%)`;
 }
 
-const RENDER_LABELS: Record<number, string> = {
-    [RenderType.FOREGROUND]: "Text color",
-    [RenderType.BLOCK]: "Block nearby",
-    [RenderType.BACKGROUND]: "Background color",
-};
-
 let removeDeco: (() => void) | null = null;
 
 definePlugin({
@@ -94,12 +90,11 @@ definePlugin({
 
     start() {
         removeDeco = ui.messageDecorations.add("message-colors", {
+            icon: "icons/PaintPalette.svg",
             label: "Message Colors",
             renderType: settings.store.renderType,
-            onClick(event) {
-                const msg = event.channelId && event.messageId
-                    ? stores.message(event.channelId, event.messageId)
-                    : undefined;
+            async onClick(event) {
+                const msg = await getContextMessage(event);
                 const content = String(msg?.content ?? "");
                 const matches = content.match(/#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g) ?? [];
                 const summaries = [...new Set(matches)]
@@ -114,9 +109,7 @@ definePlugin({
                     return;
                 }
 
-                const next = ((Number(settings.store.renderType) || 0) + 1) % 3 as 0 | 1 | 2;
-                settings.store.renderType = next;
-                native.showToast?.(`MessageColors render mode: ${RENDER_LABELS[next]}`, "info");
+                native.showToast?.("This message has no supported color codes.", "info");
             },
         });
     },

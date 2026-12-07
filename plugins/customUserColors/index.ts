@@ -1,16 +1,27 @@
 const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
 
 const STORE_KEY = "CustomUserColors_colors";
-const PRESET_COLORS = ["#5865f2", "#57f287", "#fee75c", "#eb459e", "#ed4245", "#1abc9c", "#e67e22", "#9b59b6"] as const;
 let colors: Record<string, string> = {};
-let removeMenu: (() => void) | null = null;
+const cleanups: (() => void)[] = [];
 
-function defaultColorForUser(userId: string): string {
-    let hash = 0;
-    for (let i = 0; i < userId.length; i++) {
-        hash = (hash * 31 + userId.charCodeAt(i)) >>> 0;
+function editColor(id: string, name: string) {
+    const current = colors[id];
+    const raw = (native.readClipboard?.() ?? "").trim();
+    const hex = /^#?[0-9a-fA-F]{6}$/.test(raw) ? `#${raw.replace(/^#/, "").toLowerCase()}` : "";
+    if (!hex && !current) {
+        ui.modals.alert(`Custom Color — ${name}`, "Copy a #RRGGBB color to the clipboard and select Set Color again.");
+        return;
     }
-    return PRESET_COLORS[hash % PRESET_COLORS.length];
+    ui.modals.confirm({
+        title: `Custom Color — ${name}`,
+        body: hex ? `Set the color to ${hex}?` : `Clear the current color (${current})?`,
+        confirmText: hex ? "Set Color" : "Clear Color",
+        onConfirm() {
+            if (hex) colors[id] = hex;
+            else delete colors[id];
+            void dataStore.set(STORE_KEY, colors);
+        },
+    });
 }
 
 const settings = definePluginSettings({
@@ -36,76 +47,34 @@ definePlugin({
     async start() {
         const saved = await dataStore.get<Record<string, string>>(STORE_KEY);
         if (saved && typeof saved === "object") colors = { ...saved };
-        removeMenu = ui.contextMenus.add("user-context", {
-            id: "vc-custom-user-color",
-            label: "Change User Color",
-            onClick(event) {
-                const userId = event.userId || "";
-                if (!userId) {
-                    const entries = Object.entries(colors);
-                    ui.modals.alert(
-                        "Custom User Colors",
-                        entries.length
-                            ? entries.slice(0, 15).map(([id, hex]) => `• ${stores.user(id)?.username || id}: ${hex}`).join("\n")
-                            : "No custom user colors saved yet. Use /usercolor <userId> <#rrggbb|clear>.",
-                    );
-                    return;
-                }
-
-                const user = stores.user(userId);
-                const displayName = user?.global_name || user?.username || userId;
-                const current = colors[userId];
-                const clip = (native.readClipboard?.() ?? "").trim();
-                const clipHex = /^#?[0-9a-fA-F]{6}$/.test(clip)
-                    ? (clip.startsWith("#") ? clip : `#${clip}`).toLowerCase()
-                    : "";
-
-                if (clipHex) {
-                    ui.modals.confirm({
-                        title: `Change User Color — ${displayName}`,
-                        body: `Set custom color for ${displayName} to ${clipHex}?\nCurrent color: ${current || "none"}`,
-                        confirmText: `Apply ${clipHex}`,
-                        onConfirm() {
-                            colors[userId] = clipHex;
-                            void dataStore.set(STORE_KEY, colors);
-                            native.showToast?.(`Set custom color for ${displayName} to ${clipHex}.`, "success");
-                        },
-                    });
-                    return;
-                }
-
-                if (current) {
-                    ui.modals.confirm({
-                        title: `Change User Color — ${displayName}`,
-                        body: `Current custom color: ${current}\nCopy a #RRGGBB hex code to your clipboard to change it, or confirm to clear.`,
-                        confirmText: "Clear Custom Color",
-                        onConfirm() {
-                            delete colors[userId];
-                            void dataStore.set(STORE_KEY, colors);
-                            native.showToast?.(`Cleared custom color for ${displayName}.`, "info");
-                        },
-                    });
-                    return;
-                }
-
-                const suggested = defaultColorForUser(userId);
-                ui.modals.confirm({
-                    title: `Change User Color — ${displayName}`,
-                    body: `No custom color is set for ${displayName}.\nCopy any #RRGGBB hex code to your clipboard to pick a specific color, or confirm to apply ${suggested}.`,
-                    confirmText: `Apply ${suggested}`,
-                    onConfirm() {
-                        colors[userId] = suggested;
-                        void dataStore.set(STORE_KEY, colors);
-                        native.showToast?.(`Set custom color for ${displayName} to ${suggested}.`, "success");
-                    },
-                });
-            },
-        });
+        cleanups.push(
+            ui.contextMenus.add("user-context", {
+                icon: "icons/EyeDropper.svg",
+                id: "vc-custom-user-color",
+                label: "Set Color",
+                onClick(event) {
+                    const id = event.userId;
+                    if (!id) return;
+                    const user = stores.user(id);
+                    editColor(id, user?.global_name || user?.username || id);
+                },
+            }),
+            ui.contextMenus.add("channel-context", {
+                icon: "icons/EyeDropper.svg",
+                id: "vc-custom-group-dm-color",
+                label: "Set Group DM Color",
+                onClick(event) {
+                    const id = event.channelId;
+                    if (!id) return;
+                    const channel = stores.channel(id);
+                    if (Number(channel?.type) === 3) editColor(id, channel?.name || "Group DM");
+                },
+            }),
+        );
     },
 
     stop() {
-        removeMenu?.();
-        removeMenu = null;
+        while (cleanups.length) cleanups.pop()?.();
     },
 
     commands: [

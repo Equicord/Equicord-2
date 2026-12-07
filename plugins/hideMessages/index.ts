@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native, stores } = equicord;
 
 const settings = definePluginSettings({
     hidePopoverButton: {
@@ -8,9 +10,30 @@ const settings = definePluginSettings({
     },
 });
 
-const hiddenMessages = new Set<string>();
+const hiddenMessages = new Map<string, { channelId: string; original: Record<string, unknown>; }>();
 const hiddenChannels = new Set<string>();
 const cleanups: (() => void)[] = [];
+
+async function hideMessage(event: { channelId?: string; messageId?: string; }): Promise<string> {
+    const { channelId, messageId } = event;
+    if (!channelId || !messageId) return "Select a message first.";
+    if (hiddenMessages.has(messageId)) return "This message is already hidden.";
+    const original = await getContextMessage(event);
+    if (!original) return "Could not find the selected message.";
+    if (!cleanups.length) return "HideMessages is disabled.";
+    if (hiddenMessages.has(messageId)) return "This message is already hidden.";
+    hiddenMessages.set(messageId, { channelId, original });
+    messages.updateMessage(channelId, messageId, { content: "[Hidden Message]", attachments: [], embeds: [], components: [], sticker_items: [], message_snapshots: [] });
+    return "Saved the temporary hide for this message.";
+}
+
+function clearHiddenMessages() {
+    for (const [messageId, { channelId, original }] of hiddenMessages) {
+        messages.updateMessage(channelId, messageId, original);
+    }
+    hiddenMessages.clear();
+    hiddenChannels.clear();
+}
 
 definePlugin({
     name: "HideMessages",
@@ -20,36 +43,40 @@ definePlugin({
     settings,
 
     start() {
-        const hideMsg = (event: { channelId?: string; messageId?: string }) => {
-            if (!event.messageId || !event.channelId) {
-                native.showToast?.("HideMessages: hover a message first or use /hidemsg <id>", "info");
-                return;
-            }
-            hiddenMessages.add(event.messageId);
-            messages.updateMessage(event.channelId, event.messageId, { content: "[Hidden Message]", attachments: [], embeds: [] });
-            native.showToast?.("Hid message until restart", "success");
+        const hideMsg = async (event: Equicord.UiClickEvent) => {
+            native.showToast?.(await hideMessage(event), "info");
         };
         cleanups.push(
-            ui.contextMenus.add("message", { id: "vc-hide-message", label: "Hide Message", onClick: hideMsg }),
+            ui.contextMenus.add("message", { icon: "icons/EyeSlash.svg", id: "vc-hide-message", label: "Hide Message", onClick: hideMsg }),
             ui.contextMenus.add("user-context", {
+                icon: "icons/EyeSlash.svg",
                 id: "vc-hide-dm",
                 label: "Hide DM",
                 onClick(event) {
-                    if (!event.channelId) { native.showToast?.("HideMessages: no DM channel in context", "warning"); return; }
-                    hiddenChannels.add(event.channelId);
-                    native.showToast?.("Hid DM messages until restart", "success");
+                    const channel = event.channelId ? stores.channel(event.channelId) : undefined;
+                    const dm = channel?.type === 1 ? channel : event.userId
+                        ? stores.channels().find(candidate => candidate.type === 1
+                            && (candidate.recipient_ids?.includes(event.userId)
+                                || candidate.recipients?.some((user: { id: string; }) => user.id === event.userId)))
+                        : undefined;
+                    if (!dm) {
+                        native.showToast?.("No direct message channel in context.", "warning");
+                        return;
+                    }
+                    const isHidden = !hiddenChannels.delete(dm.id);
+                    if (isHidden) hiddenChannels.add(dm.id);
+                    native.showToast?.(isHidden ? "Paused incoming messages for this DM." : "Resumed incoming messages for this DM.", "info");
                 },
             }),
         );
         if (!settings.store.hidePopoverButton) {
-            cleanups.push(ui.messagePopover.add("hide-message", { label: "Hide", onClick: hideMsg }));
+            cleanups.push(ui.messagePopover.add("hide-message", { icon: "icons/EyeSlash.svg", tooltip: "Hide Message", label: "Hide", onClick: hideMsg }));
         }
     },
 
     stop() {
         while (cleanups.length) cleanups.pop()?.();
-        hiddenMessages.clear();
-        hiddenChannels.clear();
+        clearHiddenMessages();
     },
 
     gatewayBefore: {
@@ -59,7 +86,10 @@ definePlugin({
             if (typeof data.channel_id === "string" && hiddenChannels.has(data.channel_id)) return false;
         },
         MESSAGE_UPDATE(data: Record<string, any>) {
-            if (typeof data?.id === "string" && hiddenMessages.has(data.id)) return false;
+            const hidden = typeof data?.id === "string" ? hiddenMessages.get(data.id) : undefined;
+            if (!hidden) return;
+            Object.assign(hidden.original, data);
+            return false;
         },
     },
 
@@ -75,14 +105,30 @@ definePlugin({
                     return { cancel: true };
                 }
                 if (arg.toLowerCase() === "clear") {
-                    hiddenMessages.clear();
-                    hiddenChannels.clear();
+                    clearHiddenMessages();
                     messages.sendBotMessage(ctx.channelId, "Cleared all temporarily hidden messages.");
                     return { cancel: true };
                 }
-                hiddenMessages.add(arg);
-                messages.updateMessage(ctx.channelId, arg, { content: "[Hidden Message]", attachments: [], embeds: [] });
-                messages.sendBotMessage(ctx.channelId, `Hidden message ${arg} until restart.`);
+                if (hiddenMessages.has(arg)) {
+                    messages.sendBotMessage(ctx.channelId, "This message is already hidden.");
+                    return { cancel: true };
+                }
+                const cached = stores.message(ctx.channelId, arg);
+                hiddenMessages.set(arg, {
+                    channelId: ctx.channelId,
+                    original: cached ? { ...cached } : { id: arg, channel_id: ctx.channelId },
+                });
+                if (cached) {
+                    messages.updateMessage(ctx.channelId, arg, {
+                        content: "[Hidden Message]",
+                        attachments: [],
+                        embeds: [],
+                        components: [],
+                        sticker_items: [],
+                        message_snapshots: [],
+                    });
+                }
+                messages.sendBotMessage(ctx.channelId, "Saved the temporary hide for this message.");
                 return { cancel: true };
             },
         },

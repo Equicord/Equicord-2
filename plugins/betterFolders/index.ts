@@ -77,7 +77,8 @@ definePlugin({
 
     start() {
         removeSlot = ui.serverList.add("better-folders", {
-            label: "Better Folders Sidebar",
+            icon: "icons/Folder.svg",
+            label: "Folders",
             sidebar: settings.store.sidebar,
             onClick() {
                 const rawFolders = userSettings.get<any[]>("guild_folders", []);
@@ -102,6 +103,10 @@ definePlugin({
                     confirmText: settings.store.sidebar ? "Disable Sidebar" : "Enable Sidebar",
                     onConfirm() {
                         settings.store.sidebar = !settings.store.sidebar;
+                        ui.serverList.update("better-folders", {
+                            sidebar: settings.store.sidebar,
+                            tooltip: settings.store.sidebar ? "Folder sidebar enabled" : "Folder sidebar disabled",
+                        });
                         native.showToast?.(
                             `BetterFolders sidebar ${settings.store.sidebar ? "enabled" : "disabled"}.`,
                             "info",

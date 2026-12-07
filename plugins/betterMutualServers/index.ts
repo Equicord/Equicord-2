@@ -1,12 +1,32 @@
-const { definePlugin, ui, stores, messages, native } = equicord;
+const { definePlugin, ui, stores, messages, native, RestAPI } = equicord;
 
 let removeSection: (() => void) | null = null;
 
-function getMutualServerLines(userId: string): string[] {
+async function getMutualServerLines(userId: string): Promise<string[]> {
     const lines: string[] = [];
+    let mutualGuilds: Set<string> | undefined;
+    try {
+        const { body } = await RestAPI.get<{ mutual_guilds?: { id: string }[] }>({
+            url: `/users/${userId}/profile`,
+            query: { with_mutual_guilds: true },
+        });
+        if (body?.mutual_guilds) mutualGuilds = new Set(body.mutual_guilds.map(guild => guild.id));
+    } catch {
+        // Cached memberships are still available offline.
+    }
     for (const guild of stores.guilds()) {
+        if (mutualGuilds && !mutualGuilds.has(guild.id)) continue;
         const members: any[] = Array.isArray(guild?.members) ? guild.members : [];
-        const m = members.find(x => String(x?.user?.id ?? x?.user_id ?? "") === userId);
+        let m = members.find(x => String(x?.user?.id ?? x?.user_id ?? "") === userId);
+        if (!m && mutualGuilds) {
+            try {
+                const { body } = await RestAPI.get<Record<string, any>>(`/guilds/${guild.id}/members/${userId}`);
+                m = body;
+            } catch {
+                lines.push(`• ${guild.name || guild.id}`);
+                continue;
+            }
+        }
         if (!m) continue;
         const roleIds: string[] = Array.isArray(m.roles) ? m.roles.map(String) : [];
         const rolesMap = new Map<string, string>();
@@ -31,8 +51,9 @@ definePlugin({
 
     start() {
         removeSection = ui.profileSections.add("better-mutual-servers", {
+            icon: "icons/Server.svg",
             label: "Mutual Servers (Roles & Join Dates)",
-            onClick(event) {
+            async onClick(event) {
                 const userId = event.userId || stores.me()?.id || "";
                 if (!userId) {
                     native.showToast?.("No user selected to inspect mutual servers.", "warning");
@@ -40,11 +61,12 @@ definePlugin({
                 }
                 const user = stores.user(userId);
                 const displayName = user?.global_name || user?.username || userId;
-                const lines = getMutualServerLines(userId);
+                const lines = await getMutualServerLines(userId);
                 if (!lines.length) {
                     native.showToast?.(`No cached mutual servers found for ${displayName}.`, "info");
                     return;
                 }
+                ui.profileSections.update("better-mutual-servers", { tooltip: "View roles and join dates in shared servers" });
                 ui.modals.alert(
                     `Mutual Servers — ${displayName} (${lines.length})`,
                     lines.join("\n"),
@@ -69,11 +91,12 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /mutuals <userId>");
                     return { cancel: true };
                 }
-                const lines = getMutualServerLines(userId);
-                messages.sendBotMessage(
-                    ctx.channelId,
-                    lines.length ? `Mutual servers for ${userId}:\n${lines.join("\n")}` : `No cached mutual servers found for ${userId}.`,
-                );
+                void getMutualServerLines(userId).then(lines => {
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        lines.length ? `Mutual servers for ${userId}:\n${lines.join("\n")}` : `No cached mutual servers found for ${userId}.`,
+                    );
+                });
                 return { cancel: true };
             },
         },

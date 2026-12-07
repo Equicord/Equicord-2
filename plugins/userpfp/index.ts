@@ -31,6 +31,10 @@ let customAvatars: Record<string, string> = {};
 let removeProfileSection: (() => void) | null = null;
 
 function resolveAvatar(userId: string): string | null {
+    const discordAvatar = stores.user(userId)?.avatar;
+    if (settings.store.preferNitro && typeof discordAvatar === "string" && discordAvatar.startsWith("a_")) {
+        return `https://cdn.discordapp.com/avatars/${userId}/${discordAvatar}.gif`;
+    }
     if (customAvatars[userId]) return customAvatars[userId];
     if (remoteAvatars[userId]) return remoteAvatars[userId];
     return null;
@@ -71,6 +75,7 @@ definePlugin({
 
     start() {
         removeProfileSection = ui.profileSections.add("userpfp-avatar", {
+            icon: "icons/UserCircle.svg",
             label: "UserPFP Avatar",
             overrideServerAvatars: settings.store.overrideServerAvatars,
             preferNitro: settings.store.preferNitro,
@@ -84,7 +89,9 @@ definePlugin({
                 const displayName = user?.global_name || user?.username || targetId;
                 const url = resolveAvatar(targetId);
                 if (url) {
-                    const source = customAvatars[targetId] ? "Custom (local)" : "UserPFP Database";
+                    const source = url === customAvatars[targetId] ? "Custom (local)"
+                        : url === remoteAvatars[targetId] ? "UserPFP Database"
+                        : "Discord";
                     ui.modals.confirm({
                         title: `UserPFP — ${displayName}`,
                         body: `Source: ${source}\nURL: ${url}`,
@@ -114,7 +121,11 @@ definePlugin({
                 native.showToast?.(`No UserPFP avatar found for ${displayName}. Use /userpfp ${targetId} <url>.`, "info");
             },
         });
-        void initData();
+        void initData().then(() => {
+            ui.profileSections.update("userpfp-avatar", {
+                tooltip: `Lookup available · ${Object.keys(remoteAvatars).length} database avatars`,
+            });
+        });
     },
 
     stop() {

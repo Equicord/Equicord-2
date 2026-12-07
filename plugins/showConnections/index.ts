@@ -45,6 +45,7 @@ definePlugin({
 
     start() {
         removeSection = ui.profileSections.add("show-connections", {
+            icon: "icons/Link.svg",
             label: "Connected Accounts",
             iconSize: settings.store.iconSize,
             showOnModal: settings.store.showOnModal,
@@ -59,14 +60,30 @@ definePlugin({
                 }
                 const user = stores.user(userId);
                 const displayName = user?.global_name || user?.username || userId;
-                void RestAPI.get<any>(`/users/${userId}/profile`)
-                    .then(res => {
+                void RestAPI.get<any>({
+                    url: `/users/${userId}/profile`,
+                    query: event.guildId ? { guild_id: event.guildId } : undefined,
+                })
+                    .then(async res => {
                         const list: any[] = Array.isArray(res.body?.connected_accounts) ? res.body.connected_accounts : [];
                         if (!list.length) {
                             native.showToast?.(`No public connections for ${displayName}.`, "info");
                             return;
                         }
-                        const lines = list.map(a => `• ${a.type}: ${a.name}${a.verified ? " ✓" : ""}`);
+                        const lines = list.map(a => `${a.type} · ${a.name}${a.verified ? " ✓" : ""}`);
+                        const github = list.find(account => account.type === "github");
+                        if (settings.store.showGithubOrgs && github?.name) {
+                            try {
+                                const response = await fetch(`https://api.github.com/users/${encodeURIComponent(github.name)}/orgs`);
+                                if (response.ok) {
+                                    const orgs = await response.json<{ login: string }[]>();
+                                    if (orgs.length) lines.push(`GitHub organizations · ${orgs.map(org => org.login).join(", ")}`);
+                                }
+                            } catch {
+                                // Discord connections remain available when GitHub is offline.
+                            }
+                        }
+                        ui.profileSections.update("show-connections", { showGithubOrgs: settings.store.showGithubOrgs });
                         ui.modals.confirm({
                             title: `Connected Accounts — ${displayName}`,
                             body: lines.join("\n"),

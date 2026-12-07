@@ -8,7 +8,7 @@ function findMediaInMessage(msg: Record<string, any> | undefined): { url: string
         const img = msg.attachments.find((a: any) =>
             String(a?.content_type ?? "").startsWith("image/")
             || /\.(?:png|jpe?g|gif|webp|avif)(?:\?|$)/i.test(String(a?.url ?? "")),
-        ) ?? msg.attachments.find((a: any) => a?.url);
+        );
         if (img?.url) {
             return { url: String(img.url), name: String(img.filename || "attachment") };
         }
@@ -34,6 +34,7 @@ definePlugin({
     start() {
         cleanups.push(
             ui.contextMenus.add("channel-attach", {
+                icon: "icons/ImageSparkle.svg",
                 id: "remix-upload",
                 label: "Remix Image",
                 onClick(event) {
@@ -67,8 +68,9 @@ definePlugin({
                 },
             }),
             ui.contextMenus.add("message", {
+                icon: "icons/ImageSparkle.svg",
                 id: "remix-message",
-                label: "Remix Media",
+                label: "Open Remix Source",
                 onClick(event) {
                     const msg = event.channelId && event.messageId
                         ? stores.message(event.channelId, event.messageId)

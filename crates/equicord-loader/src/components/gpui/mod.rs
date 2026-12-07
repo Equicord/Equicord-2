@@ -128,6 +128,7 @@ static CLIPBOARD: OnceLock<(usize, usize, [usize; 2], [usize; 2])> = OnceLock::n
 static BUTTON_FIELDS: OnceLock<(usize, usize)> = OnceLock::new();
 static SWITCH_DISABLED: OnceLock<usize> = OnceLock::new();
 static ICONS: OnceLock<Vec<(String, u16)>> = OnceLock::new();
+static ICON_SET: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
 static CLICK_APP: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_APP: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_SKIP_LOGGED: OnceLock<()> = OnceLock::new();
@@ -1365,6 +1366,8 @@ fn prepare_controls(image: &Image, developer_mode: usize) -> Result<(), String> 
     }
     match locate::icon_names(image, "icons/Settings.svg") {
         Ok(icons) => {
+            let set: std::collections::HashSet<String> = icons.iter().map(|(name, _)| name.clone()).collect();
+            let _ = ICON_SET.set(set);
             let _ = ICONS.set(icons);
         }
         Err(err) => crate::log(&format!("settings: native icon names unavailable: {err}")),
@@ -2156,6 +2159,125 @@ impl Gpui {
             style.px::<2>(style.layout.size, size);
             style.put(style.layout.text_color + 4, color);
         })
+    }
+
+    pub fn has_icon(&self, path: &str) -> bool {
+        if !(path.starts_with("icons/") && path.ends_with(".svg")) {
+            return false;
+        }
+        match ICON_SET.get() {
+            Some(set) => set.contains(path),
+            None => true,
+        }
+    }
+
+    pub fn valid_icon<'a>(&self, meta: &'a serde_json::Value) -> Option<&'a str> {
+        meta["icon"].as_str().filter(|path| self.has_icon(path))
+    }
+
+    /// Resolve Discord-native HSLA `(base, hover, optional_bg)` colors from plugin slot metadata
+    /// (`active?: boolean`, `color?: "default" | "brand" | "danger" | "positive" | "muted"`).
+    pub fn slot_icon_colors(meta: &serde_json::Value) -> ([f32; 4], [f32; 4], Option<[f32; 4]>) {
+        let active = meta["active"].as_bool().unwrap_or(false);
+        let color = meta["color"].as_str().unwrap_or("");
+        match color {
+            "danger" | "red" => (
+                [0.0, 0.82, 0.64, 1.0],
+                [0.0, 0.90, 0.74, 1.0],
+                if active { Some([0.0, 0.78, 0.56, 0.18]) } else { None },
+            ),
+            "positive" | "success" | "green" => (
+                [0.40, 0.66, 0.52, 1.0],
+                [0.40, 0.74, 0.64, 1.0],
+                if active { Some([0.40, 0.65, 0.45, 0.18]) } else { None },
+            ),
+            "brand" | "primary" => (
+                [0.65, 0.86, 0.68, 1.0],
+                [0.65, 0.92, 0.78, 1.0],
+                if active { Some([0.65, 0.72, 0.60, 0.20]) } else { None },
+            ),
+            "muted" => ([0.0, 0.0, 0.52, 1.0], [0.0, 0.0, 0.82, 1.0], None),
+            _ if active => (
+                [0.65, 0.86, 0.68, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                Some([0.65, 0.72, 0.60, 0.18]),
+            ),
+            _ => ([0.0, 0.0, 0.73, 1.0], [0.0, 0.0, 1.0, 1.0], None),
+        }
+    }
+
+    /// Resolve Mana button variant for labeled fallback buttons from slot metadata.
+    /// Mana variants: 0 = Primary (brand), 1 = Secondary, 2 = Danger, 4 = Positive.
+    pub fn slot_button_variant(meta: &serde_json::Value) -> u8 {
+        match meta["color"].as_str().unwrap_or("") {
+            "danger" | "red" => 2,
+            "positive" | "success" | "green" => 4,
+            "brand" | "primary" => 0,
+            _ if meta["active"].as_bool() == Some(true) => 0,
+            _ => 1,
+        }
+    }
+
+    /// Render a crisp Discord-native icon-only button matching Phoenix's toolbar/rail controls.
+    /// An invisible Mana button covers the full `box_size x box_size` hitbox for reliable click
+    /// dispatch while the bundled Discord SVG icon renders centered on top with hover tinting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn slot_icon_button(
+        &self,
+        arg: &'static str,
+        tooltip: &'static str,
+        icon: &'static str,
+        box_size: f32,
+        icon_size: f32,
+        radius: f32,
+        color: [f32; 4],
+        hover: [f32; 4],
+        bg: Option<[f32; 4]>,
+        click: fn(&'static str),
+    ) -> Div {
+        let btn_size = if box_size >= 36.0 {
+            2
+        } else if box_size >= 28.0 {
+            1
+        } else {
+            0
+        };
+        let action = [click as usize, arg.as_ptr() as usize, arg.len()];
+        let button = self.any_button_with(
+            self.div(),
+            arg,
+            tooltip,
+            1,
+            btn_size,
+            true,
+            None,
+            false,
+            action,
+            &BUTTON_FOR_CALLBACK,
+        );
+        let button = self.style(self.flex(button), |style| {
+            style.put(style.layout.align_items, 4u8); // Center
+            style.put(style.layout.justify_content, 4u8); // Center
+            style.put(style.layout.position, 1u8); // Absolute
+            style.px::<4>(style.layout.inset, 0.0);
+            style.put(style.layout.overflow, [2u8; 2]); // Hidden
+            style.put(style.layout.opacity, 1u32);
+            style.put(style.layout.opacity + 4, 0.0f32);
+        });
+        let glyph = self.hover_icon(icon, icon_size, color, hover);
+        let area = self.style(self.flex(self.div()), |style| {
+            style.px::<2>(style.layout.size, box_size);
+            style.put(style.layout.flex_shrink, 0.0f32);
+            style.put(style.layout.align_items, 4u8); // Center
+            style.put(style.layout.justify_content, 4u8); // Center
+            if radius > 0.0 {
+                style.px::<4>(style.layout.corner_radii, radius);
+            }
+            if let Some(bg) = bg {
+                style.background(bg);
+            }
+        });
+        self.child(self.child(area, button), glyph)
     }
 
     pub fn card_text(&self, text: &'static str, size: f32, bold: bool, dark: bool) -> Div {

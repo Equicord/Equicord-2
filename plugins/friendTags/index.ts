@@ -2,23 +2,61 @@ const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, m
 
 const STORE_KEY = "FriendTags_tags";
 let tagsMap: Record<string, string[]> = {};
+let draftTag = "";
 
 const settings = definePluginSettings({
     tagConfiguration: {
         type: OptionType.COMPONENT,
         description: "The tag configuration component",
         render(): Equicord.UiNode {
-            const count = Object.keys(tagsMap).length;
+            const rows: Equicord.UiNode[] = Object.entries(tagsMap).map(([tag, ids]) => ({
+                type: "row",
+                gap: 8,
+                children: [
+                    { type: "text", text: `&${tag} (${ids.length})` },
+                    { type: "button", id: `remove-${tag}`, label: "Remove", variant: "danger_secondary", action: `remove:${tag}` },
+                ],
+            }));
             return {
-                type: "text",
-                text: count > 0
-                    ? `${count} friend tag(s) configured. Use /friendtag add <tag> <userId> or /friendtag find <tag>.`
-                    : "No friend tags yet. Use /friendtag add <tag> <userId> to organize friends.",
-                color: "muted",
+                type: "stack",
+                gap: 8,
+                children: [
+                    ...rows,
+                    { type: "input", id: "new-tag", value: draftTag, placeholder: "New tag name", action: "tag-name" },
+                    { type: "button", id: "add-tag", label: "Add Tag", action: "add" },
+                ],
             };
+        },
+        onAction(action: string, value?: string) {
+            if (action === "tag-name") {
+                draftTag = value ?? "";
+            } else if (action === "add") {
+                const tag = normalizeTag(draftTag);
+                if (!tag || Object.hasOwn(tagsMap, tag)) return;
+                tagsMap[tag] = [];
+                draftTag = "";
+                void dataStore.set(STORE_KEY, tagsMap);
+            } else if (action.startsWith("remove:")) {
+                const tag = action.slice(7);
+                if (!Object.hasOwn(tagsMap, tag)) return;
+                ui.modals.confirm({
+                    title: "Remove Tag",
+                    body: `Remove &${tag} from all friends?`,
+                    confirmText: "Remove Tag",
+                    onConfirm() {
+                        delete tagsMap[tag];
+                        void dataStore.set(STORE_KEY, tagsMap);
+                    },
+                });
+            }
         },
     },
 });
+
+function normalizeTag(raw: string): string {
+    const tag = raw.trim().replace(/^&/, "").toLowerCase();
+    return /^[a-z0-9_-]{1,32}$/.test(tag) && !Object.hasOwn(Object.prototype, tag) ? tag : "";
+}
 
 let removeMenu: (() => void) | null = null;
 
@@ -33,51 +71,35 @@ definePlugin({
         const saved = await dataStore.get<Record<string, string[]>>(STORE_KEY);
         if (saved && typeof saved === "object") tagsMap = { ...saved };
         removeMenu = ui.contextMenus.add("user-context", {
+            icon: "icons/UserCheck.svg",
             id: "vc-friend-tags",
             label: "Manage Friend Tags",
             onClick(event) {
                 const userId = event.userId;
-                if (!userId) {
-                    const lines = Object.entries(tagsMap).map(([t, ids]) => `&${t} (${ids.length})`);
-                    ui.modals.alert(
-                        "FriendTags",
-                        lines.length ? `Configured tags:\n${lines.join("\n")}` : "No friend tags configured yet. Use /friendtag add <tag> <userId>.",
-                    );
-                    return;
-                }
+                if (!userId) return;
                 const user = stores.user(userId);
                 const name = user?.global_name || user?.username || userId;
-                const userTags = Object.entries(tagsMap)
-                    .filter(([, ids]) => ids.includes(userId))
-                    .map(([t]) => t);
-                if (userTags.length > 0) {
-                    ui.modals.confirm({
-                        title: `Friend Tags — ${name}`,
-                        body: `Current tags: ${userTags.map(t => `&${t}`).join(", ")}\n\nUse /friendtag add|remove <tag> ${userId} to edit specific tags.`,
-                        confirmText: "Clear User Tags",
-                        onConfirm() {
-                            for (const t of userTags) {
-                                tagsMap[t] = (tagsMap[t] ?? []).filter(id => id !== userId);
-                                if (tagsMap[t].length === 0) delete tagsMap[t];
-                            }
-                            void dataStore.set(STORE_KEY, tagsMap);
-                            native.showToast?.(`FriendTags: cleared tags for ${name}`, "info");
-                        },
-                    });
+                const names = Object.keys(tagsMap);
+                const requestedTag = normalizeTag(native.readClipboard?.() ?? "");
+                const tag = Object.hasOwn(tagsMap, requestedTag) ? requestedTag : names.length === 1 ? names[0] : "";
+                const assigned = Object.entries(tagsMap).filter(([, ids]) => ids.includes(userId)).map(([tag]) => `&${tag}`);
+                if (!tag) {
+                    const available = names.map(name => `&${name}`).join(", ") || "None";
+                    ui.modals.alert(`Friend Tags — ${name}`, `Assigned: ${assigned.join(", ") || "None"}\nAvailable: ${available}\n\nCopy an existing tag name, then select Manage Friend Tags to toggle it.`);
                     return;
                 }
-                const defaultTag = Object.keys(tagsMap)[0] || "favorites";
-                native.copyToClipboard?.(`/friendtag add ${defaultTag} ${userId}`);
+                const remove = tagsMap[tag].includes(userId);
                 ui.modals.confirm({
                     title: `Friend Tags — ${name}`,
-                    body: `${name} has no tags yet.\nCopied "/friendtag add ${defaultTag} ${userId}" to clipboard.\n\nClick below to quick-tag with &${defaultTag}.`,
-                    confirmText: `Tag &${defaultTag}`,
+                    body: remove ? `Remove &${tag} from ${name}?` : `Add &${tag} to ${name}?`,
+                    confirmText: remove ? "Remove Tag" : "Add Tag",
                     onConfirm() {
-                        const list = tagsMap[defaultTag] ?? [];
-                        if (!list.includes(userId)) list.push(userId);
-                        tagsMap[defaultTag] = list;
+                        if (!Object.hasOwn(tagsMap, tag)) return;
+                        const members = new Set(tagsMap[tag]);
+                        if (remove) members.delete(userId);
+                        else members.add(userId);
+                        tagsMap[tag] = [...members];
                         void dataStore.set(STORE_KEY, tagsMap);
-                        native.showToast?.(`FriendTags: tagged ${name} with &${defaultTag}`, "success");
                     },
                 });
             },
@@ -96,7 +118,7 @@ definePlugin({
             usage: "/friendtag <add|remove|find|list> [tag] [userId]",
             execute(ctx) {
                 const sub = (ctx.args[0] || "list").toLowerCase();
-                const tag = (ctx.args[1] || "").toLowerCase();
+                const tag = normalizeTag(ctx.args[1] ?? "");
                 const userId = ctx.args[2]?.replace(/\D/g, "") || "";
                 if (sub === "add" && tag && userId) {
                     const list = tagsMap[tag] ?? [];
@@ -106,7 +128,6 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, `Tagged user ${userId} with &${tag}.`);
                 } else if (sub === "remove" && tag && userId) {
                     tagsMap[tag] = (tagsMap[tag] ?? []).filter(id => id !== userId);
-                    if (tagsMap[tag].length === 0) delete tagsMap[tag];
                     void dataStore.set(STORE_KEY, tagsMap);
                     messages.sendBotMessage(ctx.channelId, `Removed &${tag} from user ${userId}.`);
                 } else if (sub === "find" && tag) {

@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
 const settings = definePluginSettings({
     onLink: {
@@ -30,29 +32,13 @@ const settings = definePluginSettings({
     },
 });
 
-const LINK_RE = /discord(?:app)?\.com\/channels\/[^/\s]+\/(\d+)\/(\d+)/;
-const DISPLAY_MODES = ["auto", "compact", "cozy"] as const;
+const LINK_RE = /https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/channels\/(?:@me|\d+)\/(\d+)\/(\d+)/i;
 let removeSlot: (() => void) | null = null;
 
-function previewLinkedMessage(cid: string, mid: string, onDone: (summary: string, ok: boolean) => void) {
-    const cached = stores.message(cid, mid);
-    if (cached) {
-        const who = cached.author?.username || "Unknown";
-        onDone(`${who}: ${cached.content || "(no text)"}`, true);
-        return;
-    }
-    void RestAPI.get<any[]>({ url: `/channels/${cid}/messages`, query: { around: mid, limit: 1 } })
-        .then(res => {
-            const msg = Array.isArray(res.body) ? res.body.find(x => String(x?.id) === mid) ?? res.body[0] : undefined;
-            if (!msg) {
-                onDone("MessageLinkTooltip: message not found.", false);
-                return;
-            }
-            onDone(`${msg.author?.username || "Unknown"}: ${msg.content || "(no text)"}`, true);
-        })
-        .catch(() => {
-            onDone("MessageLinkTooltip: failed to fetch linked message.", false);
-        });
+function summarize(message: Record<string, any>): string {
+    const author = message.author?.global_name || message.author?.username || "Unknown author";
+    const content = message.content || "(no text)";
+    return settings.store.display === "cozy" ? `${author}\n\n${content}` : `${author}: ${content}`;
 }
 
 definePlugin({
@@ -64,36 +50,24 @@ definePlugin({
 
     start() {
         removeSlot = ui.messageAccessories.add("message-link-tooltip", {
+            icon: "icons/Link.svg",
             label: "Message Link Tooltip",
             display: settings.store.display,
-            onClick(event) {
-                const msg = event.channelId && event.messageId
-                    ? stores.message(event.channelId, event.messageId)
-                    : undefined;
-                let targetCid: string | undefined;
-                let targetMid: string | undefined;
-
-                const linkMatch = msg?.content ? String(msg.content).match(LINK_RE) : null;
-                if (linkMatch) {
-                    targetCid = linkMatch[1];
-                    targetMid = linkMatch[2];
-                } else if (msg?.message_reference?.channel_id && msg?.message_reference?.message_id) {
-                    targetCid = String(msg.message_reference.channel_id);
-                    targetMid = String(msg.message_reference.message_id);
-                }
-
-                if (targetCid && targetMid) {
-                    previewLinkedMessage(targetCid, targetMid, (text, ok) => {
-                        if (ok) ui.modals.alert("Linked Message Preview", text);
-                        else native.showToast?.(text, "warning");
+            async onClick(event) {
+                const msg = await getContextMessage(event);
+                const link = settings.store.onLink ? String(msg?.content ?? "").match(LINK_RE) : null;
+                const reference = msg?.message_reference;
+                let preview = settings.store.onForward ? msg?.message_snapshots?.[0]?.message : undefined;
+                if (link) {
+                    preview = await getContextMessage({ channelId: link[1], messageId: link[2] });
+                } else if (!preview && settings.store.onReply && reference?.message_id) {
+                    preview = msg?.referenced_message ?? await getContextMessage({
+                        channelId: reference.channel_id || event.channelId,
+                        messageId: reference.message_id,
                     });
-                    return;
                 }
-
-                const idx = DISPLAY_MODES.indexOf(settings.store.display as (typeof DISPLAY_MODES)[number]);
-                const next = DISPLAY_MODES[(idx + 1) % DISPLAY_MODES.length];
-                settings.store.display = next;
-                native.showToast?.(`MessageLinkTooltip display style: ${next}`, "info");
+                if (preview) ui.modals.alert("Linked Message Preview", summarize(preview));
+                else native.showToast?.("No linked message preview available.", "info");
             },
         });
     },
@@ -114,8 +88,8 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /peeklink <https://discord.com/channels/...>");
                     return { cancel: true };
                 }
-                previewLinkedMessage(m[1], m[2], text => {
-                    messages.sendBotMessage(ctx.channelId, text);
+                void getContextMessage({ channelId: m[1], messageId: m[2] }).then(message => {
+                    messages.sendBotMessage(ctx.channelId, message ? summarize(message) : "Could not load the linked message.");
                 });
                 return { cancel: true };
             },

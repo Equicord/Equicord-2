@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, native, RestAPI } = equicord;
 
 const settings = definePluginSettings({
     hideArrow: {
@@ -20,9 +20,10 @@ definePlugin({
 
     start() {
         removeSlot = ui.profileSections.add("always-expand-roles", {
+            icon: "icons/ChevronSmallDown.svg",
             label: "Always Expand Roles",
             hideArrow: settings.store.hideArrow,
-            onClick(event) {
+            async onClick(event) {
                 const userId = event.userId || stores.me()?.id || "";
                 const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined) || "";
                 const guild = guildId ? stores.guild(String(guildId)) : undefined;
@@ -32,7 +33,15 @@ definePlugin({
                 const roleLines: string[] = [];
                 if (guild && userId) {
                     const members: any[] = Array.isArray(guild.members) ? guild.members : [];
-                    const member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === String(userId));
+                    let member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === String(userId));
+                    if (!member) {
+                        try {
+                            const { body } = await RestAPI.get<Record<string, any>>(`/guilds/${guild.id}/members/${userId}`);
+                            member = body;
+                        } catch {
+                            // Role details may be unavailable when offline.
+                        }
+                    }
                     const memberRoleIds = new Set<string>(Array.isArray(member?.roles) ? member.roles.map(String) : []);
                     const roles: any[] = (Array.isArray(guild.roles) ? guild.roles : [])
                         .filter(r => r?.id && memberRoleIds.has(String(r.id)))
@@ -58,6 +67,7 @@ definePlugin({
                     confirmText: settings.store.hideArrow ? "Show Collapse Arrow" : "Hide Collapse Arrow",
                     onConfirm() {
                         settings.store.hideArrow = !settings.store.hideArrow;
+                        ui.profileSections.update("always-expand-roles", { hideArrow: settings.store.hideArrow });
                         native.showToast?.(
                             `AlwaysExpandRoles: hideArrow ${settings.store.hideArrow ? "enabled" : "disabled"}.`,
                             "info",

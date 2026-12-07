@@ -162,6 +162,7 @@ definePlugin({
 
     start() {
         removeBtn = ui.chatButtons.add("file-upload", {
+            icon: "icons/Upload.svg",
             label: "FileUpload",
             service: settings.store.serviceType,
             onClick() {

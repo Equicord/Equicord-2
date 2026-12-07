@@ -1,10 +1,38 @@
-const { definePlugin, ui, stores, messages, native } = equicord;
+const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
+
+interface ProfileResponse {
+    user_profile?: { theme_colors?: number[]; };
+    guild_member_profile?: { theme_colors?: number[]; };
+}
 
 function toHex(color: number): string {
     return `#${(color & 0xffffff).toString(16).padStart(6, "0")}`;
 }
 
-let removeMenu: (() => void) | null = null;
+async function fetchColors(userId: string, guildId?: string): Promise<string | undefined> {
+    const { body } = await RestAPI.get<ProfileResponse>({
+        url: `/users/${userId}/profile`,
+        query: { guild_id: guildId },
+    });
+    const colors = guildId ? body?.guild_member_profile?.theme_colors : body?.user_profile?.theme_colors;
+    if (!Array.isArray(colors) || typeof colors[0] !== "number" || typeof colors[1] !== "number") return;
+    return `Primary-color ${toHex(colors[0])}, Secondary-Color ${toHex(colors[1])}`;
+}
+
+async function copyColors(userId?: string, guildId?: string): Promise<string> {
+    if (!userId) return "No user selected.";
+    try {
+        const formatted = await fetchColors(userId, guildId);
+        if (!formatted) return "No profile colors found.";
+        return native.copyToClipboard?.(formatted)
+            ? "Profile colors copied to clipboard."
+            : "Could not copy profile colors.";
+    } catch {
+        return "Could not fetch profile colors.";
+    }
+}
+
+const cleanups: (() => void)[] = [];
 
 definePlugin({
     name: "CopyProfileColors",
@@ -17,58 +45,44 @@ definePlugin({
     ],
 
     start() {
-        removeMenu = ui.contextMenus.add("user-context", {
-            id: "vc-copy-profile-colors",
-            label: "Copy Profile Colors",
-            onClick(event) {
-                const id = event.userId || stores.me()?.id || "";
-                const user = id ? stores.user(id) : undefined;
-                if (!user) { native.showToast?.("CopyProfileColors: user not cached", "warning"); return; }
-                const themeColors: number[] | undefined = Array.isArray(user.theme_colors) ? user.theme_colors : undefined;
-                if (themeColors && themeColors.length >= 2) {
-                    const hex = `${toHex(themeColors[0])}, ${toHex(themeColors[1])}`;
-                    native.copyToClipboard?.(hex);
-                    native.showToast?.(`Copied profile gradient: ${hex}`, "success");
-                } else if (typeof user.accent_color === "number") {
-                    const hex = toHex(user.accent_color);
-                    native.copyToClipboard?.(hex);
-                    native.showToast?.(`Copied accent color: ${hex}`, "success");
-                } else {
-                    native.showToast?.("CopyProfileColors: no profile colors cached for user", "info");
-                }
-            },
-        });
+        cleanups.push(
+            ui.contextMenus.add("user-context", {
+                icon: "icons/EyeDropper.svg",
+                id: "vc-copy-profile-colors",
+                label: "Copy Profile Colors",
+                async onClick(event) {
+                    native.showToast?.(await copyColors(event.userId));
+                },
+            }),
+            ui.contextMenus.add("user-context", {
+                icon: "icons/EyeDropper.svg",
+                id: "vc-copy-server-profile-colors",
+                label: "Copy Server Profile Colors",
+                async onClick(event) {
+                    const guildId = event.guildId || (event.channelId && stores.channel(event.channelId)?.guild_id);
+                    if (!guildId) {
+                        native.showToast?.("No server selected.");
+                        return;
+                    }
+                    native.showToast?.(await copyColors(event.userId, guildId));
+                },
+            }),
+        );
     },
 
     stop() {
-        removeMenu?.();
-        removeMenu = null;
+        while (cleanups.length) cleanups.pop()?.();
     },
 
     commands: [
         {
             name: "profilecolors",
-            description: "Copy a user's cached profile theme gradient or accent color as hex",
-            usage: "/profilecolors [userId]",
+            description: "Copy a user's profile theme gradient",
+            usage: "/profilecolors [userId] [guildId]",
             execute(ctx) {
-                const id = ctx.args[0]?.replace(/\D/g, "") || stores.me()?.id || "";
-                const user = id ? stores.user(id) : undefined;
-                if (!user) {
-                    messages.sendBotMessage(ctx.channelId, `User ${id || "(unknown)"} not found in stores.`);
-                    return { cancel: true };
-                }
-                const themeColors: number[] | undefined = Array.isArray(user.theme_colors) ? user.theme_colors : undefined;
-                if (themeColors && themeColors.length >= 2) {
-                    const hex = `${toHex(themeColors[0])}, ${toHex(themeColors[1])}`;
-                    native.copyToClipboard?.(hex);
-                    messages.sendBotMessage(ctx.channelId, `Copied profile gradient for ${id}: ${hex}`);
-                } else if (typeof user.accent_color === "number") {
-                    const hex = toHex(user.accent_color);
-                    native.copyToClipboard?.(hex);
-                    messages.sendBotMessage(ctx.channelId, `Copied profile accent color for ${id}: ${hex}`);
-                } else {
-                    messages.sendBotMessage(ctx.channelId, `No profile colors cached for user ${id}.`);
-                }
+                const userId = ctx.args[0]?.replace(/\D/g, "") || stores.me()?.id;
+                const guildId = ctx.args[1]?.replace(/\D/g, "") || undefined;
+                void copyColors(userId, guildId).then(result => messages.sendBotMessage(ctx.channelId, result));
                 return { cancel: true };
             },
         },

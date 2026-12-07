@@ -254,6 +254,7 @@ definePlugin({
         if (settings.store.clearLogsOnRestart) storage.set(LOGS_KEY, []);
         if (settings.store.ShowLogsButton) {
             removeBtn = ui.headerBar.add("mle-logs", {
+                icon: "icons/PaperClock.svg",
                 label: "Message Logs",
                 onClick(event) {
                     const logs = getLogs();

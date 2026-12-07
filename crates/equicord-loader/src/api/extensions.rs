@@ -281,7 +281,7 @@ mod tests {
             "chat_button",
             "",
             "silent-btn",
-            json!({ "label": "Silent", "icon": "icons/BellOff.svg" }),
+            json!({ "label": "Silent", "icon": "icons/BellSlash.svg" }),
         )
         .unwrap();
         assert!(register("ExtTestPlugin", "invalid_slot", "", "x", json!({})).is_err());
@@ -310,7 +310,7 @@ mod tests {
         assert!(updated.as_array().unwrap().iter().any(|v| {
             v["id"] == "silent-btn"
                 && v["meta"]["label"] == "Silent: ON"
-                && v["meta"]["icon"] == "icons/BellOff.svg"
+                && v["meta"]["icon"] == "icons/BellSlash.svg"
         }));
 
         set_hidden("chat_button", "ExtTestPlugin", "silent-btn", true);

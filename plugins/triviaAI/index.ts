@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
@@ -73,9 +75,51 @@ const settings = definePluginSettings({
     },
 });
 
+type PromptPart = { type: "text"; text: string; } | { type: "image_url"; image_url: { url: string; }; };
+type PromptMessage = { role: "user" | "assistant"; content: string | PromptPart[]; };
+
 const cleanups: (() => void)[] = [];
 
-async function queryAi(channelId: string, prompt: string): Promise<void> {
+function buildPrompt(message: Record<string, any>, ownId: string | undefined, selected: boolean): PromptMessage | undefined {
+    const text: string[] = typeof message.content === "string" && message.content.trim() ? [message.content] : [];
+    const urls = new Set<string>();
+    for (const embed of message.embeds ?? []) {
+        const fields = Array.isArray(embed.fields) ? embed.fields.map((field: { name?: string; value?: string; }) =>
+            field.name && field.value ? `${field.name}: ${field.value}` : "") : [];
+        text.push(...[embed.provider?.name, embed.author?.name, embed.title, embed.description, ...fields, embed.footer?.text]
+            .filter((part): part is string => typeof part === "string" && Boolean(part.trim())));
+        if (settings.store.supportImages) {
+            for (const image of [embed.image, embed.thumbnail, ...(embed.images ?? [])]) {
+                const url = image?.proxy_url || image?.url;
+                if (typeof url === "string" && url.startsWith("https://")) urls.add(url);
+            }
+        }
+    }
+    if (settings.store.supportImages) {
+        for (const attachment of message.attachments ?? []) {
+            const url = attachment.proxy_url || attachment.url;
+            if (attachment.content_type?.startsWith("image/") && typeof url === "string" && url.startsWith("https://")) {
+                urls.add(url);
+            }
+        }
+    }
+    if (!text.length && !urls.size) return;
+    const ownMessage = Boolean(ownId && message.author?.id === ownId);
+    if (!ownMessage && settings.store.passMessageAuthorName) {
+        const name = message.author?.username || "Unknown";
+        if (text.length) text[0] = `${name}: ${text[0]}`;
+        else text.push(`${name}:`);
+    }
+    const combined = text.join("\n\n");
+    const parts: PromptPart[] = [...urls].map(url => ({ type: "image_url", image_url: { url } }));
+    if (combined && parts.length) parts.unshift({ type: "text", text: combined });
+    return {
+        role: !selected && ownMessage && settings.store.treatSelfAsAssistant ? "assistant" : "user",
+        content: parts.length ? parts : combined,
+    };
+}
+
+async function queryAi(channelId: string, prompt: PromptMessage[], messageId?: string): Promise<void> {
     const apiKey = (settings.store.apiKey || "").trim();
     const endpoint = (settings.store.endpoint || "https://openrouter.ai/api/v1/chat/completions").trim();
     if (!apiKey) {
@@ -98,7 +142,7 @@ async function queryAi(channelId: string, prompt: string): Promise<void> {
             max_tokens: Number(settings.store.maxTokens) || 500,
             messages: [
                 { role: "system", content: sys },
-                { role: "user", content: prompt },
+                ...prompt,
             ],
         }),
     });
@@ -113,48 +157,56 @@ async function queryAi(channelId: string, prompt: string): Promise<void> {
         return;
     }
     if (settings.store.mode === "autoreply") {
-        await RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content: answer } });
+        const body: Equicord.Json = messageId ? {
+            content: answer,
+            message_reference: { channel_id: channelId, message_id: messageId },
+        } : { content: answer };
+        await RestAPI.post({ url: `/channels/${channelId}/messages`, body });
     } else {
-        native.copyToClipboard?.(answer);
+        if (settings.store.mode === "chatbar") native.copyToClipboard?.(answer);
         messages.sendBotMessage(channelId, `TriviaAI: ${answer}`);
     }
 }
 
-function handleTriviaClick(event: Equicord.UiClickEvent): void {
+async function handleTriviaClick(event: Equicord.UiClickEvent): Promise<void> {
     const channelId = event.channelId || "";
-    const msg = channelId && event.messageId
-        ? stores.message(channelId, event.messageId)
-        : undefined;
-    const rawContent = String(msg?.content || "").trim() || (native.readClipboard?.() || "").trim();
-    if (!channelId || !rawContent) {
-        native.showToast?.("TriviaAI: no message text found to answer.", "warning");
+    const msg = await getContextMessage(event);
+    if (!channelId || !msg) {
+        native.showToast?.("TriviaAI: could not load the selected message.", "warning");
         return;
     }
     if (!(settings.store.apiKey || "").trim()) {
         native.showToast?.("TriviaAI: set an API key in plugin settings first.", "warning");
         return;
     }
-    const ctxCount = Math.max(0, Number(settings.store.context) || 0);
-    let prompt = rawContent;
-    if (ctxCount > 0) {
-        const recent = stores.messages(channelId, ctxCount + 1);
-        const lines = recent
-            .filter(m => String(m?.content || "").trim().length > 0)
-            .map(m => {
-                const name = m?.author?.global_name || m?.author?.username || "User";
-                return settings.store.passMessageAuthorName ? `${name}: ${m.content}` : String(m.content);
-            });
-        if (lines.length) {
-            prompt = `${lines.join("\n")}\n\nQuestion: ${rawContent}`;
-        }
-    } else if (settings.store.passMessageAuthorName && msg?.author) {
-        const name = msg.author.global_name || msg.author.username || "User";
-        prompt = `${name}: ${rawContent}`;
+
+    const ownId = stores.me()?.id;
+    const question = buildPrompt(msg, ownId, true);
+    if (!question) {
+        native.showToast?.("TriviaAI: the selected message has no supported content.", "info");
+        return;
+    }
+
+    const contextCount = Math.max(0, Math.trunc(Number(settings.store.context) || 0));
+    const context = contextCount ? stores.messages(channelId, 200)
+        .filter(candidate => typeof candidate.id === "string" && (
+            candidate.id.length < msg.id.length
+            || (candidate.id.length === msg.id.length && candidate.id < msg.id)
+        ))
+        .slice(-contextCount)
+        .map(candidate => buildPrompt(candidate, ownId, false))
+        .filter((entry): entry is PromptMessage => entry !== undefined) : [];
+    const prompt = [...context, question];
+    if (settings.store.sendImagesAsBase64 && prompt.some(entry => Array.isArray(entry.content))) {
+        native.showToast?.("Inline image data is unavailable. Disable base64 mode to send image URLs.", "warning");
+        return;
     }
     native.showToast?.("TriviaAI: querying AI model…", "info");
-    void queryAi(channelId, prompt).catch(() => {
+    try {
+        await queryAi(channelId, prompt, msg.id);
+    } catch {
         native.showToast?.("TriviaAI: request failed.", "danger");
-    });
+    }
 }
 
 definePlugin({
@@ -166,8 +218,8 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.contextMenus.add("message", { id: "vc-trivia-ai", label: "Answer with TriviaAI", onClick: handleTriviaClick }),
-            ui.messagePopover.add("trivia-ai", { label: "TriviaAI", onClick: handleTriviaClick }),
+            ui.contextMenus.add("message", { icon: "icons/Robot.svg", id: "vc-trivia-ai", label: "Answer with TriviaAI", onClick: handleTriviaClick }),
+            ui.messagePopover.add("trivia-ai", { icon: "icons/Robot.svg", tooltip: "Answer with TriviaAI", label: "TriviaAI", onClick: handleTriviaClick }),
         );
     },
 
@@ -186,7 +238,7 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /trivia <question>");
                     return { cancel: true };
                 }
-                void queryAi(ctx.channelId, prompt).catch(() => {
+                void queryAi(ctx.channelId, [{ role: "user", content: prompt }]).catch(() => {
                     messages.sendBotMessage(ctx.channelId, "TriviaAI: request failed.");
                 });
                 return { cancel: true };

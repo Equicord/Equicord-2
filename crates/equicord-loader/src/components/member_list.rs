@@ -135,13 +135,35 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
             outer = g.child(outer, rendered);
             continue;
         }
-        let label = intern(&short_label(entry, 22));
         let arg = intern(&format!("member_list\x1f{}\x1f{}", entry.owner, entry.id));
-        let icon = entry.meta["icon"]
+        let icon = g.valid_icon(&entry.meta).map(intern);
+        let has_label = entry.meta["label"]
             .as_str()
-            .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
-            .map(intern);
-        strip = g.button_for_icon(strip, arg, label, 1, 0, icon, on_member_list_click);
+            .or_else(|| entry.meta["text"].as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
+            && entry.meta["showLabel"].as_bool() != Some(true);
+        if let (Some(icon_path), true) = (icon, icon_only) {
+            let tooltip = intern(&short_label(entry, 32));
+            let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+            let btn = g.slot_icon_button(
+                arg,
+                tooltip,
+                icon_path,
+                26.0,
+                16.0,
+                4.0,
+                color,
+                hover,
+                bg,
+                on_member_list_click,
+            );
+            strip = g.child(strip, btn);
+        } else {
+            let label = intern(&short_label(entry, 22));
+            let variant = Gpui::slot_button_variant(&entry.meta);
+            strip = g.button_for_icon(strip, arg, label, variant, 0, icon, on_member_list_click);
+        }
         has_buttons = true;
     }
 

@@ -75,6 +75,7 @@ definePlugin({
     start() {
         cleanups.push(
             ui.userArea.add("account-panel-server-profile", {
+                icon: "icons/UserSquare.svg",
                 label: "Server Profile",
                 prioritizeServerProfile: settings.store.prioritizeServerProfile,
                 onClick(event) {
@@ -82,6 +83,7 @@ definePlugin({
                 },
             }),
             ui.contextMenus.add("account", {
+                icon: "icons/UserSquare.svg",
                 id: "vc-view-server-profile",
                 label: "View Server Profile",
                 onClick(event) {

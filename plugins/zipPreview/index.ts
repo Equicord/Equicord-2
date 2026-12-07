@@ -1,4 +1,6 @@
-const { definePlugin, ui, stores, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { definePlugin, ui, native } = equicord;
 
 let removeSlot: (() => void) | null = null;
 
@@ -17,18 +19,17 @@ definePlugin({
 
     start() {
         removeSlot = ui.messageAccessories.add("zip-preview", {
-            label: "ZIP Contents Preview",
-            onClick(event) {
-                const msg = event.channelId && event.messageId
-                    ? stores.message(event.channelId, event.messageId)
-                    : undefined;
+            icon: "icons/File.svg",
+            label: "ZIP Attachments",
+            async onClick(event) {
+                const msg = await getContextMessage(event);
                 const attachments: any[] = Array.isArray(msg?.attachments) ? msg.attachments : [];
                 const archives = attachments.filter(a => {
                     const name = String(a?.filename ?? "");
                     const ct = String(a?.content_type ?? "");
                     return /\.(zip|jar|apk|epub|docx|xlsx)$/i.test(name) || ct.includes("zip");
                 });
-                const list = archives.length ? archives : attachments;
+                const list = archives;
                 if (!list.length) {
                     native.showToast?.("ZipPreview: no ZIP attachments found on this message.", "info");
                     return;
@@ -41,7 +42,7 @@ definePlugin({
                 });
                 const firstUrl = String(list[0]?.url || list[0]?.proxy_url || "");
                 ui.modals.confirm({
-                    title: archives.length ? `ZIP Attachments (${archives.length})` : `Message Attachments (${list.length})`,
+                    title: `ZIP Attachments (${archives.length})`,
                     body: lines.join("\n"),
                     confirmText: firstUrl ? "Open & Copy Link" : "Copy Details",
                     onConfirm() {

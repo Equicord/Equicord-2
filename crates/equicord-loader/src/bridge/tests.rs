@@ -1305,15 +1305,8 @@ fn clear_urls_cleans_with_cached_rules_then_fetched_ones() {
 
 #[test]
 fn relationship_notifier_toasts_removals_offline_and_live() {
-    static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut rig = Rig::new();
-    plugins::natives::register("showToast", |args| {
-        TOASTS
-            .lock()
-            .unwrap()
-            .push(args[0].as_str().ok_or("expected a string")?.to_owned());
-        Ok(Value::Null)
-    });
+    crate::api::notifications::clear_log();
     std::fs::create_dir_all(rig.home.join("plugins-data")).unwrap();
     std::fs::write(
         rig.home.join("plugins-data/RelationshipNotifier.json"),
@@ -1348,8 +1341,19 @@ fn relationship_notifier_toasts_removals_offline_and_live() {
             json: json!({ "status": 200, "headers": {}, "text": body.to_string() }).to_string(),
         });
     }
+    let drain_bodies = || -> Vec<String> {
+        let entries = crate::api::notifications::log_entries();
+        crate::api::notifications::clear_log();
+        entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter_map(|e| e["body"].as_str().map(str::to_owned))
+            .collect()
+    };
     assert_eq!(
-        std::mem::take(&mut *TOASTS.lock().unwrap()),
+        drain_bodies(),
         [
             "You are no longer in the group Old Group.",
             "You are no longer in the server Old Server.",
@@ -1380,12 +1384,12 @@ fn relationship_notifier_toasts_removals_offline_and_live() {
     rig.after("RELATIONSHIP_REMOVE", r#"{"id":"41","type":1}"#);
     settings_model::set("plugins.RelationshipNotifier.friends", true);
     assert_eq!(
-        std::mem::take(&mut *TOASTS.lock().unwrap()),
+        drain_bodies(),
         [
             "You were removed from the server Kept Server.",
             "You were removed from the server Joined.",
             "kept removed you as a friend.",
-            "A friend request from asking has been removed.",
+            "Friend request from asking has been revoked.",
             "You were removed from the group a, b.",
         ]
     );
@@ -4431,15 +4435,16 @@ fn batch6_rest_action_plugins_repeat_embeds_duplicate_delete_and_last_active() {
             "name": "Lab",
             "channels": [
                 { "id": "cat1", "guild_id": "g1", "name": "Ops", "type": 4, "permission_overwrites": [] },
-                { "id": "c1", "guild_id": "g1", "parent_id": "cat1", "name": "general", "type": 0 }
+                { "id": "c1", "guild_id": "g1", "parent_id": "cat1", "name": "general", "type": 0 },
+                { "id": "900000000000000009", "guild_id": "g1", "parent_id": "cat1", "name": "temp", "type": 0 }
             ]
         }]
     }).to_string());
     crate::api::state::ingest("MESSAGE_CREATE", &json!({
-        "id": "m1",
+        "id": "100000000000000001",
         "channel_id": "c1",
         "author": { "id": "200", "username": "bob" },
-        "content": "hello world",
+        "content": "hello world https://example.com",
         "flags": 4
     }).to_string());
 
@@ -4454,10 +4459,10 @@ fn batch6_rest_action_plugins_repeat_embeds_duplicate_delete_and_last_active() {
     }
 
     for cmd in [
-        "/repeat m1 reply",
-        "/showembeds m1",
+        "/repeat 100000000000000001 reply",
+        "/showembeds 100000000000000001",
         "/dupcategory cat1",
-        "/delchannel c9",
+        "/delchannel 900000000000000009",
         "/lastactive 200",
         "/lastactive 999",
     ] {
@@ -4467,10 +4472,10 @@ fn batch6_rest_action_plugins_repeat_embeds_duplicate_delete_and_last_active() {
     rig.pump();
 
     let calls = rest_log.lock().unwrap();
-    assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/channels/c1/messages" && r["body"]["message_reference"]["message_id"] == "m1"), "{calls:?}");
-    assert!(calls.iter().any(|r| r["method"] == "PATCH" && r["path"] == "/channels/c1/messages/m1" && r["body"]["flags"] == 0), "{calls:?}");
+    assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/channels/c1/messages" && r["body"]["message_reference"]["message_id"] == "100000000000000001"), "{calls:?}");
+    assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/unfurler/embed-urls"), "{calls:?}");
     assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"] == "/guilds/g1/channels"), "{calls:?}");
-    assert!(calls.iter().any(|r| r["method"] == "DELETE" && r["path"] == "/channels/c9"), "{calls:?}");
+    assert!(calls.iter().any(|r| r["method"] == "DELETE" && r["path"] == "/channels/900000000000000009"), "{calls:?}");
     assert!(calls.iter().any(|r| r["method"] == "GET" && r["path"].as_str().is_some_and(|p| p.starts_with("/guilds/g1/messages/search"))), "{calls:?}");
     crate::api::state::reset();
 }
@@ -5629,6 +5634,11 @@ fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
         assert_valid_ui_node(&rig.render_ui(plugin, key).unwrap(), &format!("{plugin}.{key}"));
     }
 
+    // Enable optional BetterBackreading chatbar button before verifying slot registrations
+    settings_model::set("plugins.BetterBackreading.addChatbarButton", true);
+    rig.disable("BetterBackreading");
+    rig.builtin("BetterBackreading");
+
     // Verify UI extension slots across Batch 16
     for (slot, owner) in [
         ("chat_button", "BetterBackreading"),
@@ -5650,8 +5660,9 @@ fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
             "{owner} should register {slot}"
         );
     }
+    settings_model::set("plugins.BetterBackreading.addChatbarButton", false);
 
-    // MessageLoggerEnhanced logs edited + deleted messages; XSOverlay forwards notifications
+    // MessageLoggerEnhanced logs edited + deleted messages
     crate::api::notifications::clear_log();
     rig.after("MESSAGE_CREATE", r#"{"id":"m1","channel_id":"dm1","author":{"id":"200","username":"alice","bot":false},"content":"before"}"#);
     rig.after("MESSAGE_UPDATE", r#"{"id":"m1","channel_id":"dm1","content":"after"}"#);
@@ -5662,11 +5673,6 @@ fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
     assert_eq!(mle_logs.len(), 2, "expected edit + delete entries: {mle_logs:?}");
     assert_eq!(mle_logs[0]["kind"], "edited");
     assert_eq!(mle_logs[1]["kind"], "deleted");
-
-    let notifs = crate::api::notifications::log_entries();
-    let arr = notifs.as_array().unwrap();
-    assert!(arr.iter().any(|n| n["title"].as_str().unwrap_or("").contains("alice") && n["body"].as_str().unwrap_or("").contains("before")), "{notifs}");
-    assert!(arr.iter().any(|n| n["title"].as_str().unwrap_or("").contains("XSOverlay: Incoming call")), "{notifs}");
 
     // Dragify /draginvite + /mlelogs + /themeswitch
     for cmd in ["/draginvite c1", "/mlelogs", "/themeswitch"] {
@@ -5780,21 +5786,80 @@ fn backend_user_settings_audio_processors_local_socket_and_debug_info() {
         assert_eq!(plays[0]["speed"], 1.5);
     }
 
-    // 2. Localhost UDP test via real XSOverlay plugin
+    // 2. Localhost UDP test via localSocket.sendUdp + XSOverlay WebSocket forwarding test
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
     let udp_port = udp.local_addr().unwrap().port();
     udp.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
-    settings_model::set("plugins.XSOverlay.preferUDP", true);
-    settings_model::put("plugins.XSOverlay.webSocketPort", json!(udp_port));
-    rig.builtin("XSOverlay");
-    rig.after("MESSAGE_CREATE", r#"{"id":"m99","channel_id":"dm1","author":{"id":"200","username":"alice","bot":false},"content":"hello VR!"}"#);
+    rig.load(
+        "UdpSmokeTester",
+        &format!(
+            r#"
+            const {{ definePlugin, localSocket }} = equicord;
+            definePlugin({{
+                name: "UdpSmokeTester",
+                description: "Tests localSocket.sendUdp",
+                start() {{
+                    localSocket.sendUdp({udp_port}, {{ sourceApp: "Equicord", content: "hello VR!" }});
+                }}
+            }});
+            "#
+        ),
+    );
     let mut buf = [0u8; 4096];
-    let (n, _) = udp.recv_from(&mut buf).expect("XSOverlay should send localhost UDP datagram");
-    let pkt: Value = serde_json::from_slice(&buf[..n]).expect("valid XSOverlay JSON");
+    let (n, _) = udp.recv_from(&mut buf).expect("localSocket should send localhost UDP datagram");
+    let pkt: Value = serde_json::from_slice(&buf[..n]).expect("valid UDP JSON");
     assert_eq!(pkt["sourceApp"], "Equicord");
     assert_eq!(pkt["content"], "hello VR!");
-    rig.disable("XSOverlay");
+
+    let xso_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind xsoverlay ws");
+    let xso_port = xso_listener.local_addr().unwrap().port();
+    let xso_got = std::sync::Arc::new(Mutex::new(String::new()));
+    let xso_got_srv = xso_got.clone();
+    let xso_server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = xso_listener.accept().expect("accept xso ws");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut req = vec![0u8; 1024];
+        let _ = stream.read(&mut req);
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+        stream.write_all(resp.as_bytes()).unwrap();
+        let mut h = [0u8; 2];
+        if stream.read_exact(&mut h).is_ok() {
+            let mut plen = (h[1] & 0x7f) as usize;
+            if plen == 126 {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).unwrap();
+                plen = u16::from_be_bytes(ext) as usize;
+            }
+            let mut mask = [0u8; 4];
+            stream.read_exact(&mut mask).unwrap();
+            let mut body = vec![0u8; plen];
+            stream.read_exact(&mut body).unwrap();
+            for (i, b) in body.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            *xso_got_srv.lock().unwrap() = String::from_utf8_lossy(&body).into_owned();
+        }
+    });
     settings_model::set("plugins.XSOverlay.preferUDP", false);
+    settings_model::put("plugins.XSOverlay.webSocketPort", json!(xso_port));
+    rig.builtin("XSOverlay");
+    rig.after("MESSAGE_CREATE", r#"{"id":"m99","channel_id":"dm1","author":{"id":"200","username":"alice","bot":false},"content":"hello VR!"}"#);
+    for _ in 0..40 {
+        rig.pump();
+        if !xso_got.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = xso_server.join();
+    let xso_payload = xso_got.lock().unwrap().clone();
+    let xso_pkt: Value = serde_json::from_str(&xso_payload).expect("valid XSOverlay WS JSON");
+    assert_eq!(xso_pkt["command"], "SendNotification");
+    let xso_inner: Value = serde_json::from_str(xso_pkt["jsonData"].as_str().unwrap()).expect("valid jsonData");
+    assert_eq!(xso_inner["sourceApp"], "Equicord");
+    assert_eq!(xso_inner["content"], "hello VR!");
+    rig.disable("XSOverlay");
     settings_model::put("plugins.XSOverlay.webSocketPort", json!(42070));
 
     // 3. Localhost RFC 6455 WebSocket test via real OrbolayBridge plugin

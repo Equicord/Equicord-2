@@ -27,6 +27,7 @@ definePlugin({
     start() {
         if (settings.store.toolbarDevMenu) {
             removeSlot = ui.headerBar.add("experiments-dev-menu", {
+                icon: "icons/Beaker.svg",
                 label: "Developer Menu",
                 onClick(event) {
                     const me = stores.me();

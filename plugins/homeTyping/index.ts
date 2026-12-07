@@ -10,7 +10,9 @@ function refreshTypingLabel(): void {
         if (info.expiresAt <= now) dmTypers.delete(uid);
     }
     ui.serverList.update("home-typing", {
-        label: dmTypers.size > 0 ? `Typing (${dmTypers.size})` : "DM Typing",
+        label: dmTypers.size ? `Typing · ${dmTypers.size}` : "DM Typing",
+        showLabel: dmTypers.size > 0,
+        active: dmTypers.size > 0,
     });
 }
 
@@ -22,6 +24,7 @@ definePlugin({
 
     start() {
         removeSlot = ui.serverList.add("home-typing", {
+            icon: "icons/ChatDots.svg",
             label: "DM Typing",
             onClick() {
                 refreshTypingLabel();
@@ -55,12 +58,23 @@ definePlugin({
         TYPING_START(data: Record<string, any>) {
             const cid = data?.channel_id ? String(data.channel_id) : "";
             const uid = data?.user_id ? String(data.user_id) : "";
-            if (!cid || !uid || data.guild_id) return;
+            if (!cid || !uid || uid === stores.me()?.id || data.guild_id) return;
             const ch = stores.channel(cid);
             if (ch?.guild_id) return;
             dmTypers.set(uid, { channelId: cid, expiresAt: Date.now() + 10_000 });
             refreshTypingLabel();
-            setTimeout(() => refreshTypingLabel(), 10_200);
+            setTimeout(refreshTypingLabel, 10_200);
+        },
+        MESSAGE_CREATE(data) {
+            const userId = data?.author?.id;
+            if (dmTypers.get(userId)?.channelId === data?.channel_id) {
+                dmTypers.delete(userId);
+                refreshTypingLabel();
+            }
+        },
+        READY() {
+            dmTypers.clear();
+            refreshTypingLabel();
         },
     },
 });

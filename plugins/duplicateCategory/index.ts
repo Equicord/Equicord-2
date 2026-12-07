@@ -2,37 +2,22 @@ const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
 
 let removeMenu: (() => void) | null = null;
 
-async function duplicateCategory(categoryId: string, notifyChannelId: string): Promise<void> {
-    const cat = stores.channel(categoryId);
-    if (!cat || !cat.guild_id) {
-        messages.sendBotMessage(notifyChannelId, `DuplicateCategory: category ${categoryId} not found in stores.`);
-        return;
-    }
-    const guildId = String(cat.guild_id);
-    const created = await RestAPI.post({
-        url: `/guilds/${guildId}/channels`,
+async function duplicateCategory(category: Record<string, any>, copyPermissions: boolean, name: string): Promise<void> {
+    await RestAPI.post({
+        url: `/guilds/${category.guild_id}/channels`,
         body: {
-            name: `${cat.name || "Category"} (Copy)`,
+            name,
             type: 4,
-            permission_overwrites: Array.isArray(cat.permission_overwrites) ? cat.permission_overwrites : [],
+            permission_overwrites: copyPermissions && Array.isArray(category.permission_overwrites)
+                ? category.permission_overwrites
+                : [],
         },
     });
-    const newParentId = created.body?.id;
-    const children = stores.channels(guildId).filter(c => c?.parent_id === categoryId);
-    for (const child of children) {
-        await RestAPI.post({
-            url: `/guilds/${guildId}/channels`,
-            body: {
-                name: child.name,
-                type: child.type,
-                parent_id: newParentId ?? null,
-                topic: child.topic ?? undefined,
-                nsfw: Boolean(child.nsfw),
-                permission_overwrites: Array.isArray(child.permission_overwrites) ? child.permission_overwrites : [],
-            },
-        });
-    }
-    messages.sendBotMessage(notifyChannelId, `Duplicated category "${cat.name}" with ${children.length} child channel(s).`);
+}
+
+function getCategory(id?: string): Record<string, any> | undefined {
+    const channel = id && stores.channel(id);
+    return channel && Number(channel.type) === 4 && channel.guild_id ? channel : undefined;
 }
 
 definePlugin({
@@ -43,33 +28,24 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("channel-context", {
+            icon: "icons/Copy.svg",
             id: "vc-duplicate-category",
             label: "Duplicate Category",
             onClick(event) {
-                const targetChannelId = event.channelId || "";
-                const ch = targetChannelId ? stores.channel(targetChannelId) : undefined;
-                const categoryId = Number(ch?.type) === 4
-                    ? targetChannelId
-                    : (ch?.parent_id ? String(ch.parent_id) : "");
-                const cat = categoryId ? stores.channel(categoryId) : undefined;
-                if (!cat || !cat.guild_id) {
-                    native.showToast?.("Select a category or a channel inside a category to duplicate.", "warning");
+                const category = getCategory(event.channelId);
+                if (!category) {
+                    native.showToast?.("Right-click a server category to duplicate it.", "warning");
                     return;
                 }
-                const guildId = String(cat.guild_id);
-                const childCount = stores.channels(guildId).filter(c => c?.parent_id === categoryId).length;
+                const name = String(category.name);
                 ui.modals.confirm({
                     title: "Duplicate Category",
-                    body: `Duplicate category "${cat.name || categoryId}" and its ${childCount} child channel(s) with permissions?`,
-                    confirmText: "Duplicate",
+                    body: `Create another category named “${name}” with the same permission overwrites?`,
+                    confirmText: "Create Category",
                     onConfirm() {
-                        void duplicateCategory(categoryId, targetChannelId)
-                            .then(() => {
-                                native.showToast?.(`Duplicated category "${cat.name || categoryId}" (${childCount} child channels).`, "success");
-                            })
-                            .catch(() => {
-                                native.showToast?.(`Failed to duplicate category "${cat.name || categoryId}".`, "danger");
-                            });
+                        void duplicateCategory(category, true, name)
+                            .then(() => native.showToast?.("Category created.", "success"))
+                            .catch(() => native.showToast?.("Could not create the category. Check your permissions.", "danger"));
                     },
                 });
             },
@@ -84,17 +60,18 @@ definePlugin({
     commands: [
         {
             name: "dupcategory",
-            description: "Duplicate a server category and its child channels with permissions",
-            usage: "/dupcategory <categoryId>",
+            description: "Duplicate a category with optional permission overwrites and a custom name",
+            usage: "/dupcategory <categoryId> [--without-permissions] [name]",
             execute(ctx) {
-                const catId = (ctx.args[0] || "").trim();
-                if (!catId) {
-                    messages.sendBotMessage(ctx.channelId, "Usage: /dupcategory <categoryId>");
-                    return { cancel: true };
-                }
-                void duplicateCategory(catId, ctx.channelId).catch(() => {
-                    messages.sendBotMessage(ctx.channelId, `DuplicateCategory: failed to duplicate category ${catId}.`);
-                });
+                const [id, ...args] = ctx.args;
+                const category = getCategory(id?.replace(/[<#>]/g, ""));
+                if (!category) return { reply: "Usage: /dupcategory <categoryId> [--without-permissions] [name]" };
+                const copyPermissions = args[0] !== "--without-permissions";
+                const name = args.slice(copyPermissions ? 0 : 1).join(" ").trim() || String(category.name);
+                if (name.length > 100) return { reply: "A category name can contain up to 100 characters." };
+                void duplicateCategory(category, copyPermissions, name)
+                    .then(() => messages.sendBotMessage(ctx.channelId, "Category created."))
+                    .catch(() => messages.sendBotMessage(ctx.channelId, "Could not create the category. Check your permissions."));
                 return { cancel: true };
             },
         },

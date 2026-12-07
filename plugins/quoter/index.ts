@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
@@ -52,38 +54,28 @@ definePlugin({
     settings,
 
     start() {
-        const quoteLatest = (event?: { messageId?: string; channelId?: string }) => {
-            let msg: any;
-            if (event?.channelId && event?.messageId) {
-                msg = stores.message(event.channelId, event.messageId);
-            }
-            if (!msg?.content && event?.channelId) {
-                msg = stores.messages(event.channelId, 1)[0];
-            }
+        const quoteMessage = async (event: Equicord.UiClickEvent) => {
+            const msg = await getContextMessage(event);
             if (!msg?.content) {
-                for (const c of stores.channels()) {
-                    const recent = stores.messages(c.id, 1)[0];
-                    if (recent?.content) { msg = recent; break; }
-                }
-            }
-            if (!msg?.content) {
-                native.showToast?.("Quoter: no cached text message yet", 2);
+                native.showToast?.("Quoter: no text on this message", 2);
                 return;
             }
             const author = msg.author?.global_name || msg.author?.username || "Unknown";
             const year = msg.timestamp ? String(msg.timestamp).slice(0, 4) : String(new Date().getFullYear());
             const wm = settings.store.showWatermark && settings.store.watermark ? `\n— ${settings.store.watermark}` : "";
-            const formatted = `> "${msg.content}"\n— **${author}**, ${year}${wm}`;
+            const quotedLines = String(msg.content).split(/\r?\n/).map(line => `> ${line}`).join("\n");
+            const formatted = `${quotedLines}\n— **${author}**, ${year}${wm}`;
             native.copyToClipboard?.(formatted);
-            native.showToast?.("Quoter: copied formatted quote to clipboard", 1);
+            ui.modals.alert("Quote copied", formatted);
         };
         cleanups.push(
             ui.contextMenus.add("message", {
+                icon: "icons/Quote.svg",
                 id: "vc-quote-message",
                 label: "Quote",
-                onClick: quoteLatest,
+                onClick: quoteMessage,
             }),
-            ui.messagePopover.add("quoter", { label: "Quote", onClick: quoteLatest }),
+            ui.messagePopover.add("quoter", { icon: "icons/Quote.svg", tooltip: "Quote Message", label: "Quote", onClick: quoteMessage }),
         );
     },
 

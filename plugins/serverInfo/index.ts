@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI } = equicord;
 
 const settings = definePluginSettings({
     sorting: {
@@ -14,22 +14,51 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
-function summarizeGuild(guildId: string): string {
-    const guild = stores.guild(guildId);
-    if (!guild) return `Server ${guildId} is not cached in stores.`;
-    const name = guild.name ?? guild.properties?.name ?? guildId;
-    const ownerId = guild.owner_id ?? guild.properties?.owner_id ?? "unknown";
-    const memberCount = guild.member_count ?? (Array.isArray(guild.members) ? guild.members.length : "?");
-    const channels = stores.channels(guildId).length;
-    const roles = Array.isArray(guild.roles) ? guild.roles.length : 0;
-    const emojis = Array.isArray(guild.emojis) ? guild.emojis.length : 0;
-    const stickers = Array.isArray(guild.stickers) ? guild.stickers.length : 0;
+function identifyMember(member: Record<string, any>): string {
+    return String(member?.user?.id ?? member?.user_id ?? "");
+}
+
+async function summarizeGuild(guildId: string): Promise<string> {
+    const cachedGuild = stores.guild(guildId);
+    const result = await RestAPI.get({ url: `/guilds/${guildId}`, query: { with_counts: true } }).catch(() => undefined);
+    const guild = result?.body ?? cachedGuild;
+    if (!guild) return `Could not load server ${guildId}.`;
+    const name = guild.name || guildId;
+    const ownerId = guild.owner_id;
+    const owner = ownerId ? stores.user(ownerId) : undefined;
+    const ownerName = owner?.global_name || owner?.username;
+    const memberCount = cachedGuild?.member_count ?? guild.approximate_member_count;
+    const date = new Date(Number(BigInt(guildId) >> 22n) + 1420070400000);
+    const channels = stores.channels(guildId);
+    const roles: Record<string, any>[] = guild.roles ?? cachedGuild?.roles ?? [];
+    const emojis: Record<string, any>[] = guild.emojis ?? cachedGuild?.emojis ?? [];
+    const stickers: Record<string, any>[] = guild.stickers ?? cachedGuild?.stickers ?? [];
+    const members: Record<string, any>[] = cachedGuild?.members ?? [];
+    const memberIds = new Set(members.map(identifyMember));
+    const relationshipNames = (relationships: Record<string, any>[]) => {
+        const users = relationships
+            .filter(relationship => memberIds.has(String(relationship.id)))
+            .map(relationship => stores.user(String(relationship.id)) ?? relationship.user ?? relationship);
+        if (settings.store.sorting !== "none") {
+            const byUsername = settings.store.sorting === "username";
+            const key = (user: Record<string, any>) => String((byUsername ? user.username : user.global_name || user.username) || user.id || "");
+            users.sort((left, right) => key(left).localeCompare(key(right)));
+        }
+        return users.map(user => user.global_name || user.username || user.id).filter(Boolean).join(", ");
+    };
+
     return [
-        `Server: ${name} (${guildId})`,
-        `Owner: ${ownerId}`,
-        `Members: ${memberCount} | Channels: ${channels} | Roles: ${roles}`,
-        `Emojis: ${emojis} | Stickers: ${stickers}`,
-    ].join("\n");
+        `${name} (${guildId})`,
+        guild.description || "",
+        `Created: ${date.toISOString().slice(0, 10)}`,
+        `Owner: ${ownerName ? `${ownerName} (${ownerId})` : ownerId || "Unknown"}`,
+        `Members: ${memberCount ?? "Unknown"}${cachedGuild?.member_count == null && memberCount != null ? " (approximate)" : ""}`,
+        `Channels: ${channels.length}`,
+        `Roles: ${roles.length}`,
+        `Emojis: ${emojis.length} | Stickers: ${stickers.length}`,
+        `Friends in cached members: ${relationshipNames(stores.friends()) || "None"}`,
+        `Blocked users in cached members: ${relationshipNames(stores.blocked()) || "None"}`,
+    ].filter(Boolean).join("\n");
 }
 
 definePlugin({
@@ -44,24 +73,22 @@ definePlugin({
     settings,
 
     start() {
-        for (const nav of ["guild-context", "guild-header-popout"]) {
-            cleanups.push(
-                ui.contextMenus.add(nav, {
-                    id: "vc-server-info",
-                    label: "Server Info",
-                    onClick(event) {
-                        const guildId = event.guildId
-                            || (event.channelId && stores.channel(event.channelId)?.guild_id)
-                            || stores.guilds()[0]?.id
-                            || "";
-                        ui.modals.alert(
-                            "Server Info",
-                            guildId ? summarizeGuild(guildId) : "No cached server found.",
-                        );
-                    },
-                }),
-            );
-        }
+        cleanups.push(
+            ui.contextMenus.add("guild-context", {
+                icon: "icons/CircleInformation.svg",
+                id: "vc-server-info",
+                label: "Server Info",
+                async onClick(event) {
+                    const guildId = event.guildId
+                        || (event.channelId && stores.channel(event.channelId)?.guild_id)
+                        || "";
+                    ui.modals.alert(
+                        "Server Info",
+                        guildId ? await summarizeGuild(guildId) : "No server selected.",
+                    );
+                },
+            }),
+        );
     },
 
     stop() {
@@ -75,11 +102,11 @@ definePlugin({
             usage: "/serverinfo [guildId]",
             execute(ctx) {
                 const guildId = ctx.args[0] || stores.channel(ctx.channelId)?.guild_id || "";
-                if (!guildId) {
+                if (!/^\d+$/.test(guildId)) {
                     messages.sendBotMessage(ctx.channelId, "Usage: /serverinfo <guildId>");
                     return { cancel: true };
                 }
-                messages.sendBotMessage(ctx.channelId, summarizeGuild(guildId));
+                void summarizeGuild(guildId).then(summary => messages.sendBotMessage(ctx.channelId, summary));
                 return { cancel: true };
             },
         },

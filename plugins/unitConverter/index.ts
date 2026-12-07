@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, stores, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
 const settings = definePluginSettings({
     myUnits: {
@@ -64,13 +66,13 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("unit-converter", {
+            icon: "icons/ArrowsLeftRight.svg",
+            tooltip: "Convert Units",
             label: "Convert Units",
             myUnits: settings.store.myUnits,
-            onClick(event) {
-                const msg = event.channelId && event.messageId
-                    ? stores.message(event.channelId, event.messageId)
-                    : undefined;
-                const text = String(msg?.content || "").trim() || (native.readClipboard?.() || "").trim();
+            async onClick(event) {
+                const msg = await getContextMessage(event);
+                const text = String(msg?.content || "").trim();
                 if (!text) {
                     native.showToast?.("UnitConverter: no message text to convert.", "warning");
                     return;

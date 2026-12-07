@@ -57,12 +57,13 @@ definePlugin({
         const saved = await dataStore.get<Record<string, string>>(ALIAS_KEY);
         if (saved && typeof saved === "object") aliasMap = { ...saved };
         removeMenu = ui.contextMenus.add("expression-picker", {
+            icon: "icons/Star.svg",
             id: "vc-emoji-alias",
             label: "Set Emoji Alias",
             onClick(event) {
                 const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
-                const source = typeof msg?.content === "string" ? msg.content : (native.readClipboard?.() || "");
-                const match = source.match(/<a?:([a-zA-Z0-9_]+):\d{17,20}>/);
+                const source = event.value ?? msg?.content ?? "";
+                const match = String(source).trim().match(/^<a?:([a-zA-Z0-9_]+):\d{17,20}>$/);
                 if (match) {
                     const alias = match[1].toLowerCase();
                     aliasMap[alias] = match[0];
@@ -76,12 +77,12 @@ definePlugin({
                     native.copyToClipboard?.(lines);
                     ui.modals.alert(
                         `FavoriteEmojiFirst — ${entries.length} Alias(es)`,
-                        `${lines}\n\nCopied list to clipboard. Copy a custom emoji or use /emojialias <alias> <emoji> to add more.`,
+                        `${lines}\n\nCopied list to clipboard. Select a custom emoji or use /emojialias <alias> <emoji> to add more.`,
                     );
                 } else {
                     ui.modals.alert(
                         "FavoriteEmojiFirst — Emoji Aliases",
-                        "No emoji aliases configured yet.\nCopy a custom emoji (<:name:id>) and click again, or run /emojialias <alias> <emoji>.",
+                        "No emoji aliases configured yet.\nSelect a custom emoji (<:name:id>), or run /emojialias <alias> <emoji>.",
                     );
                 }
             },
@@ -95,8 +96,8 @@ definePlugin({
 
     onBeforeMessageSend(_channelId, message) {
         if (!message.content || Object.keys(aliasMap).length === 0) return;
-        const next = message.content.replace(/:([a-zA-Z0-9_+-]+):/g, (full, name: string) => {
-            const replacement = aliasMap[name.toLowerCase()];
+        const next = message.content.replace(/<a?:[a-zA-Z0-9_]+:\d+>|:([a-zA-Z0-9_+-]+):/g, (full, name?: string) => {
+            const replacement = name && Object.hasOwn(aliasMap, name.toLowerCase()) ? aliasMap[name.toLowerCase()] : undefined;
             return replacement ?? full;
         });
         if (next !== message.content) message.content = next;
@@ -110,7 +111,7 @@ definePlugin({
             execute(ctx) {
                 const alias = (ctx.args[0] || "").replace(/^:|:$/g, "").toLowerCase();
                 const target = ctx.args.slice(1).join(" ").trim();
-                if (!alias || !target) {
+                if (!/^[a-z0-9_+-]+$/.test(alias) || !target) {
                     messages.sendBotMessage(ctx.channelId, "Usage: /emojialias <alias> <emoji|delete>");
                     return { cancel: true };
                 }

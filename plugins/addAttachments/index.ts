@@ -10,8 +10,9 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("message", {
+            icon: "icons/Attachment.svg",
             id: "vc-add-attachments",
-            label: "Add Attachment While Editing",
+            label: "Append Attachment Link",
             onClick(event) {
                 const { channelId, messageId } = event;
                 if (!channelId || !messageId) {
@@ -20,7 +21,7 @@ definePlugin({
                 }
                 const msg = stores.message(channelId, messageId);
                 const meId = stores.me()?.id;
-                if (msg?.author?.id && meId && String(msg.author.id) !== String(meId)) {
+                if (!msg || !meId || String(msg.author?.id) !== String(meId)) {
                     native.showToast?.("You can only edit attachments on your own messages.", "warning");
                     return;
                 }

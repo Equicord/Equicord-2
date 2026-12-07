@@ -72,11 +72,9 @@ function extractMediaUrl(event: Equicord.UiClickEvent): string | null {
             if (typeof url === "string" && url) return url;
         }
     }
-    if (typeof event.target === "string" && /^https?:\/\//i.test(event.target)) {
-        return event.target;
+    if (event.value && /^https?:\/\/\S+$/i.test(event.value)) {
+        return event.value;
     }
-    const clip = (native.readClipboard?.() || "").trim();
-    if (/^https?:\/\/\S+$/i.test(clip)) return clip;
     return null;
 }
 
@@ -125,6 +123,7 @@ definePlugin({
     start() {
         cleanups.push(
             ui.contextMenus.add("message", {
+                icon: "icons/Gif.svg",
                 id: "vc-gifmaker",
                 label: "Make GIF",
                 onClick(event) {
@@ -132,6 +131,7 @@ definePlugin({
                 },
             }),
             ui.contextMenus.add("image-context", {
+                icon: "icons/Gif.svg",
                 id: "vc-gifmaker",
                 label: "Make GIF",
                 onClick(event) {
@@ -139,6 +139,7 @@ definePlugin({
                 },
             }),
             ui.contextMenus.add("gif-picker", {
+                icon: "icons/Gif.svg",
                 id: "gif-maker-edit",
                 label: "Edit GIF",
                 onClick(event) {

@@ -1,15 +1,17 @@
-const { OptionType, definePlugin, definePluginSettings, stores, notifications, localSocket } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, localSocket, log } = equicord;
 
 const settings = definePluginSettings({
     webSocketPort: {
         type: OptionType.NUMBER,
         description: "Websocket port",
         default: 42070,
+        onChange: disconnect,
     },
     preferUDP: {
         type: OptionType.BOOLEAN,
         description: "Enable if you use an older build of XSOverlay unable to connect through websockets. This setting is ignored on web.",
         default: false,
+        onChange: disconnect,
     },
     botNotifications: {
         type: OptionType.BOOLEAN,
@@ -73,110 +75,239 @@ const settings = definePluginSettings({
         default: 0.2,
         markers: [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1],
     },
+    testNotification: {
+        type: OptionType.COMPONENT,
+        render(): Equicord.UiNode {
+            return { type: "button", id: "xsoverlay-test", label: "Send test notification", action: "test" };
+        },
+        onAction(action: string) {
+            if (action === "test") forward("Hello from Equicord!", "This is a test notification!");
+        },
+    },
 });
 
-let wsHandle: ReturnType<typeof localSocket.connectWs> | null = null;
-let wsOpen = false;
+const udpPort = 42069;
+type OverlayPacket = {
+    sender: string;
+    target: string;
+    command: string;
+    jsonData: string;
+    rawData: null;
+};
 
-function forwardToXSOverlay(title: string, content: string) {
-    const baseTimeout = Number(settings.store.timeout) || 3;
-    const timeout = settings.store.lengthBasedTimeout
-        ? Math.min(10, baseTimeout + Math.floor(content.length / 40))
-        : baseTimeout;
+type SocketState = {
+    handle?: ReturnType<typeof localSocket.connectWs>;
+    ready: boolean;
+    pending: OverlayPacket[];
+    deadline?: number;
+};
+
+let socket: SocketState | undefined;
+let active = false;
+const ringing = new Set<string>();
+const guildSettings = new Map<string, DiscordNotificationSettings>();
+
+interface DiscordNotificationSettings {
+    guild_id?: string | null;
+    muted?: boolean;
+    message_notifications?: number;
+    suppress_everyone?: boolean;
+    suppress_roles?: boolean;
+    channel_overrides?: {
+        channel_id: string;
+        muted?: boolean;
+        message_notifications?: number;
+    }[];
+}
+
+function disconnect() {
+    const previous = socket;
+    socket = undefined;
+    if (!previous) return;
+    clearTimeout(previous.deadline);
+    previous.handle?.close();
+}
+
+function sendPacket(state: SocketState, packet: OverlayPacket) {
+    try {
+        state.handle?.send(packet);
+    } catch (error) {
+        log.warn("Could not send XSOverlay notification", error);
+        if (socket === state) disconnect();
+    }
+}
+
+function forward(title: string, content: string) {
+    if (!active) return;
+    const size = content.length <= 100 ? 0 : content.length <= 200 ? 1 : content.length <= 300 ? 2 : 3;
     const notif = {
         type: 1,
-        timeout,
-        height: 110,
-        opacity: Number(settings.store.opacity) || 1,
-        volume: Number(settings.store.volume) || 0.2,
-        audioPath: settings.store.soundPath || "default",
+        timeout: settings.store.lengthBasedTimeout ? 3 + size : settings.store.timeout,
+        height: 100 + size * 50,
+        opacity: settings.store.opacity,
+        volume: settings.store.volume,
+        audioPath: settings.store.soundPath,
         title,
         content,
         useBase64Icon: false,
         icon: "default",
         sourceApp: "Equicord",
     };
-    const port = Math.max(1, Math.min(65535, Number(settings.store.webSocketPort) || 42070));
-    try {
-        if (settings.store.preferUDP) {
-            localSocket.sendUdp(port, notif);
-        } else if (wsHandle && wsOpen) {
-            wsHandle.send({
-                sender: "Equicord",
-                target: "xsoverlay",
-                command: "SendNotification",
-                jsonData: JSON.stringify(notif),
-                rawData: null,
-            });
+    if (settings.store.preferUDP) {
+        try {
+            localSocket.sendUdp(udpPort, { ...notif, messageType: notif.type });
+        } catch (error) {
+            log.warn("Could not send XSOverlay UDP notification", error);
         }
-    } catch {
-        // XSOverlay not running locally; ignore silently
+        return;
     }
+
+    const packet: OverlayPacket = {
+        sender: "Vencord",
+        target: "xsoverlay",
+        command: "SendNotification",
+        jsonData: JSON.stringify(notif),
+        rawData: null,
+    };
+    if (socket) {
+        if (socket.ready) sendPacket(socket, packet);
+        else if (socket.pending.length < 20) socket.pending.push(packet);
+        return;
+    }
+
+    const port = Math.trunc(settings.store.webSocketPort);
+    if (port < 1 || port > 65535 || !Number.isFinite(port)) return;
+    const state: SocketState = { ready: false, pending: [packet] };
+    socket = state;
+    const close = () => { if (socket === state) disconnect(); };
+    try {
+        state.handle = localSocket.connectWs(`ws://127.0.0.1:${port}/?client=Equicord`, {
+            onOpen() {
+                if (socket !== state) return;
+                clearTimeout(state.deadline);
+                state.ready = true;
+                for (const queued of state.pending.splice(0)) {
+                    if (socket !== state) break;
+                    sendPacket(state, queued);
+                }
+            },
+            onClose: close,
+            onError: close,
+        });
+        state.deadline = setTimeout(close, 3000);
+    } catch (error) {
+        close();
+        log.warn("Could not connect to XSOverlay", error);
+    }
+}
+
+function safeText(text: unknown) {
+    return String(text ?? "").replaceAll("<", "‹").replaceAll(">", "›");
+}
+
+function color(value: string, fallback: string) {
+    const hex = value.trim().replace(/^#/, "");
+    return /^[0-9a-f]{6}$/i.test(hex) ? `#${hex}` : fallback;
+}
+
+function observeCall(call: { channel_id: string; ringing?: string[]; }) {
+    const me = stores.me()?.id;
+    if (!me || !call.ringing) return;
+    if (!call.ringing.includes(me)) {
+        ringing.delete(call.channel_id);
+        return;
+    }
+    if (!settings.store.callNotifications || ringing.has(call.channel_id)) return;
+    ringing.add(call.channel_id);
+    const channel = stores.channel(call.channel_id);
+    const caller = channel?.name || stores.user(channel?.recipients?.[0]?.id ?? channel?.recipient_ids?.[0])?.username;
+    forward(`${safeText(caller || "Someone")} is calling you...`, "Incoming call");
+}
+
+function recordSettings(entry: DiscordNotificationSettings) {
+    guildSettings.set(entry.guild_id ?? "", entry);
+}
+
+function onMessage(msg: Record<string, any>) {
+    const me = stores.me()?.id;
+    const author = msg.author;
+    if (!me || !author || author.id === me || (author.bot && !settings.store.botNotifications)) return;
+    if ((Number(msg.flags) & 4096) || [2, 5].includes(stores.relationship(author.id)?.type)) return;
+    if (stores.status().status === "dnd") return;
+    const channel = stores.channel(msg.channel_id);
+    const guildId = msg.guild_id ?? channel?.guild_id;
+    const group = channel?.type === 3;
+    if (guildId ? !settings.store.serverNotifications : group ? !settings.store.groupDmNotifications : !settings.store.dmNotifications) return;
+
+    const config = guildSettings.get(guildId ?? "");
+    const channelConfig = config?.channel_overrides?.find(o => o.channel_id === msg.channel_id);
+    const parentConfig = config?.channel_overrides?.find(o => o.channel_id === channel?.parent_id);
+    if (config?.muted || channelConfig?.muted || parentConfig?.muted) return;
+    const roleIds: string[] = Array.isArray(msg.mention_roles) ? msg.mention_roles : [];
+    const guild = guildId ? stores.guild(guildId) : undefined;
+    const ownRoles: string[] = guild?.members?.find((member: { user?: { id: string } }) => member.user?.id === me)?.roles ?? [];
+    const mentioned = msg.mentions?.some((user: { id: string }) => user.id === me)
+        || (msg.mention_everyone && !config?.suppress_everyone)
+        || (!config?.suppress_roles && roleIds.some(id => ownRoles.includes(id)));
+    const level = [channelConfig?.message_notifications, parentConfig?.message_notifications, config?.message_notifications, guild?.default_message_notifications]
+        .find(value => value === 0 || value === 1 || value === 2);
+    if (level === 2 || ((level === 1 || (level === undefined && guildId)) && !mentioned)) return;
+
+    let title = safeText(author.username);
+    if (guildId) title += ` (${safeText(guild?.name || guildId)}, #${safeText(channel?.name || msg.channel_id)})`;
+    if (group) {
+        const names = channel?.recipients?.map((user: { username: string }) => user.username).join(", ");
+        title += ` (${safeText(channel.name || names || "Group DM")})`;
+    }
+    if (msg.referenced_message) title += " (reply)";
+
+    const pingColor = color(settings.store.pingColor, "#7289da");
+    const channelColor = color(settings.store.channelPingColor, "#8a2be2");
+    let content = safeText(msg.content)
+        .replace(/‹@!?(\d+)›/g, (_, id: string) => {
+            const user = msg.mentions?.find((user: { id: string }) => user.id === id) ?? stores.user(id);
+            return `<b><color=${pingColor}>@${safeText(user?.username || "unknown-user")}</color></b>`;
+        })
+        .replace(/‹@&(\d+)›/g, (_, id: string) => {
+            const role = guild?.roles?.find((role: { id: string }) => role.id === id);
+            const roleColor = role?.color ? `#${role.color.toString(16).padStart(6, "0")}` : pingColor;
+            return `<b><color=${roleColor}>@${safeText(role?.name || "unknown-role")}</color></b>`;
+        })
+        .replace(/‹#(\d+)›/g, (_, id: string) => `<b><color=${channelColor}>#${safeText(stores.channel(id)?.name || "unknown-channel")}</color></b>`)
+        .replace(/‹a?:(\w+):\d+›/g, ":$1:");
+    if (msg.embeds?.length) content += content ? " [embed]" : "sent message embed(s)";
+    if (msg.sticker_items?.length) content += content ? " [sticker]" : "sent a sticker";
+    for (const attachment of msg.attachments ?? []) {
+        const kind = attachment.content_type?.startsWith("image/") ? "image" : "attachment";
+        content += ` [${kind}: ${safeText(attachment.filename)}]`;
+    }
+    if (content.trim()) forward(title, content.trim());
 }
 
 definePlugin({
     name: "XSOverlay",
-    description: "Forwards discord notifications to XSOverlay, for easy viewing in VR",
+    description: "Forwards Discord notifications to XSOverlay for viewing in VR.",
     tags: ["Notifications"],
     authors: [{ name: "nyako", id: "118437263754395652" }],
     settings,
-
-    start() {
-        if (!settings.store.preferUDP) {
-            const port = Math.max(1, Math.min(65535, Number(settings.store.webSocketPort) || 42070));
-            try {
-                wsHandle = localSocket.connectWs(`ws://127.0.0.1:${port}/?client=Equicord`, {
-                    onOpen() {
-                        wsOpen = true;
-                    },
-                    onClose() {
-                        wsOpen = false;
-                        wsHandle = null;
-                    },
-                    onError() {
-                        wsOpen = false;
-                    },
-                });
-            } catch {
-                wsHandle = null;
-            }
-        }
-    },
-
+    start() { active = true; },
     stop() {
-        wsOpen = false;
-        wsHandle?.close();
-        wsHandle = null;
+        active = false;
+        ringing.clear();
+        guildSettings.clear();
+        disconnect();
     },
-
     gateway: {
-        CALL_UPDATE(data: Record<string, any>) {
-            const me = stores.me()?.id;
-            if (!settings.store.callNotifications || !me) return;
-            const ringing: string[] = Array.isArray(data?.ringing) ? data.ringing.map(String) : [];
-            if (!ringing.includes(me)) return;
-            const ch = stores.channel(String(data.channel_id ?? ""));
-            const title = "XSOverlay: Incoming call";
-            const body = `${ch?.name || "Call"} is calling you...`;
-            forwardToXSOverlay(title, body);
-            notifications.show({ title, body, color: settings.store.pingColor });
+        READY(data) {
+            ringing.clear();
+            guildSettings.clear();
+            const entries = data.user_guild_settings?.entries ?? data.user_guild_settings;
+            if (Array.isArray(entries)) entries.forEach(recordSettings);
         },
-        MESSAGE_CREATE(data: Record<string, any>) {
-            if (!data?.content) return;
-            if (data?.author?.bot && !settings.store.botNotifications) return;
-            const me = stores.me()?.id;
-            if (me && String(data?.author?.id ?? "") === me) return;
-            const cid = String(data?.channel_id ?? "");
-            const ch = stores.channel(cid);
-            const isGuild = Boolean(data?.guild_id || ch?.guild_id);
-            if (isGuild && !settings.store.serverNotifications) return;
-            if (!isGuild && ch?.type === 3 && !settings.store.groupDmNotifications) return;
-            if (!isGuild && ch?.type !== 3 && !settings.store.dmNotifications) return;
-            const author = String(data?.author?.username ?? "User");
-            const title = isGuild ? `${author} (#${ch?.name || cid})` : author;
-            const body = String(data.content).slice(0, 200);
-            forwardToXSOverlay(title, body);
-            notifications.show({ title, body, color: settings.store.pingColor });
-        },
+        USER_GUILD_SETTINGS_UPDATE: recordSettings,
+        CALL_CREATE: observeCall,
+        CALL_UPDATE: observeCall,
+        CALL_DELETE(call) { ringing.delete(call.channel_id); },
+        MESSAGE_CREATE: onMessage,
     },
 });

@@ -13,6 +13,7 @@ definePlugin({
 
     start() {
         removeSlot = ui.memberList.add("force-owner-crown", {
+            icon: "icons/Crown.svg",
             label: "Owner Crown",
             onClick(event) {
                 const gid = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined) || "";
@@ -24,10 +25,11 @@ definePlugin({
                 const ownerId = String(guild.owner_id);
                 const owner = stores.user(ownerId);
                 const label = owner?.global_name || owner?.username || ownerId;
+                ui.memberList.update("force-owner-crown", { tooltip: "Show or copy the current server owner" });
                 native.copyToClipboard?.(ownerId);
                 ui.modals.alert(
                     "ForceOwnerCrown — Server Owner",
-                    `👑 ${guild.name || gid}\nOwner: ${label} (${ownerId})\n\nOwner ID copied to clipboard.`,
+                    `${guild.name || gid}\nOwner: ${label} (${ownerId})\n\nOwner ID copied to clipboard.`,
                 );
             },
         });
@@ -52,7 +54,7 @@ definePlugin({
                 }
                 const owner = stores.user(String(guild.owner_id));
                 const label = owner?.global_name || owner?.username || String(guild.owner_id);
-                messages.sendBotMessage(ctx.channelId, `👑 Owner of ${guild.name || gid}: ${label} (<@${guild.owner_id}>)`);
+                messages.sendBotMessage(ctx.channelId, `Owner of ${guild.name || gid}: ${label} (<@${guild.owner_id}>)`);
                 return { cancel: true };
             },
         },

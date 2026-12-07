@@ -28,8 +28,9 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("channel-attach", {
+            icon: "icons/Microphone.svg",
             id: "vc-send-vmsg",
-            label: "Send Voice Message",
+            label: "Send Audio Link",
             onClick(event) {
                 const ch = event.channelId ? stores.channel(event.channelId) : undefined;
                 const chLabel = ch?.name ? `#${ch.name}` : (event.channelId || "current channel");

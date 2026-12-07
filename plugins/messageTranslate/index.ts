@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native, storage } = equicord;
 
 const settings = definePluginSettings({
     targetLanguage: {
@@ -63,7 +65,50 @@ const settings = definePluginSettings({
     },
 });
 
+type Translation = { text: string; source: string; };
+
+const CHANNEL_OVERRIDES = "MessageTranslate_channelOverrides";
+const translations = new Map<string, Promise<Translation>>();
 const cleanups: (() => void)[] = [];
+
+function translate(text: string): Promise<Translation> {
+    const target = settings.store.targetLanguage.trim() || "en";
+    const key = JSON.stringify([target, text]);
+    const cached = translations.get(key);
+    if (cached) return cached;
+
+    const query = new URLSearchParams({ client: "gtx", sl: "auto", tl: target, dt: "t", dj: "1", q: text });
+    const pending = fetch(`https://translate.googleapis.com/translate_a/single?${query}`)
+        .then(async response => {
+            if (!response.ok) throw new Error(`Translation HTTP ${response.status}`);
+            const data = await response.json<{ src?: string; sentences?: { trans?: string; }[]; }>();
+            const output = data.sentences?.map(sentence => sentence.trans ?? "").join("");
+            if (!output) throw new Error("Empty translation");
+            return { text: output, source: data.src || "unknown language" };
+        })
+        .catch(error => {
+            if (translations.get(key) === pending) translations.delete(key);
+            throw error;
+        });
+    translations.set(key, pending);
+    if (translations.size > 100) {
+        const oldest = translations.keys().next().value;
+        if (oldest !== undefined) translations.delete(oldest);
+    }
+    return pending;
+}
+
+function translationBody(original: string, result: Translation): string {
+    const indicator = settings.store.showIndicator ? `\n\nTranslated from ${result.source}` : "";
+    switch (settings.store.showOriginal) {
+        case "orig-in-subtext":
+            return `${result.text}\n\nOriginal:\n${original}${indicator}`;
+        case "trans-in-subtext":
+            return `${original}\n\nTranslation:\n${result.text}${indicator}`;
+        default:
+            return result.text + indicator;
+    }
+}
 
 definePlugin({
     name: "MessageTranslate",
@@ -75,35 +120,39 @@ definePlugin({
     start() {
         cleanups.push(
             ui.contextMenus.add("channel-context", {
+                icon: "icons/Language.svg",
                 id: "vc-toggle-auto-translate",
                 label: "Toggle Auto Translate",
-                onClick: () => {
-                    const next = !settings.store.autoTranslate;
-                    settings.store.autoTranslate = next;
-                    native.showToast?.(`Auto Translate: ${next ? "ON" : "OFF"}`, next ? 1 : 0);
+                onClick({ channelId }) {
+                    if (!channelId) return;
+                    const overrides = storage.get<Record<string, boolean>>(CHANNEL_OVERRIDES, {});
+                    const next = !(overrides[channelId] ?? settings.store.autoTranslate);
+                    storage.set(CHANNEL_OVERRIDES, { ...overrides, [channelId]: next });
+                    native.showToast?.(`Saved this channel's auto-translate preference: ${next ? "on" : "off"}.`, "info");
                 },
             }),
             ui.messagePopover.add("message-translate", {
+                icon: "icons/Language.svg",
+                tooltip: "Translate Message",
                 label: "Translate",
-                onClick(event) {
-                    const msg = (event.channelId && event.messageId && stores.message(event.channelId, event.messageId))
-                        || (event.channelId && stores.messages(event.channelId, 1)[0])
-                        || undefined;
+                async onClick(event) {
+                    const msg = await getContextMessage(event);
                     const text = typeof msg?.content === "string" ? msg.content.trim() : "";
                     if (!text) {
                         native.showToast?.("MessageTranslate: no text in hovered message", "warning");
                         return;
                     }
-                    const tl = encodeURIComponent(settings.store.targetLanguage || "en");
-                    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${encodeURIComponent(text)}`;
-                    void fetch(url)
-                        .then(r => r.json<any>())
-                        .then(data => {
-                            const out = Array.isArray(data?.[0]) ? data[0].map((s: any) => s?.[0] ?? "").join("") : "";
-                            if (!out) { native.showToast?.("MessageTranslate: empty response", "warning"); return; }
-                            ui.modals.alert(`Translation (${settings.store.targetLanguage || "en"})`, `${out}\n\nOriginal:\n${text}`);
-                        })
-                        .catch(() => native.showToast?.("MessageTranslate: request failed", "danger"));
+                    try {
+                        const result = await translate(text);
+                        ui.modals.confirm({
+                            title: "Message Translation",
+                            body: translationBody(text, result),
+                            confirmText: "Copy Translation",
+                            onConfirm: () => { native.copyToClipboard?.(result.text); },
+                        });
+                    } catch {
+                        native.showToast?.("MessageTranslate: translation request failed", "danger");
+                    }
                 },
             }),
         );
@@ -111,6 +160,7 @@ definePlugin({
 
     stop() {
         while (cleanups.length) cleanups.pop()?.();
+        translations.clear();
     },
 
     commands: [
@@ -124,18 +174,9 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /mtranslate <text>");
                     return { cancel: true };
                 }
-                const tl = encodeURIComponent(settings.store.targetLanguage || "en");
-                const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${encodeURIComponent(text)}`;
-                void fetch(url)
-                    .then(r => r.json<any>())
-                    .then(data => {
-                        const out = Array.isArray(data?.[0]) ? data[0].map((s: any) => s?.[0] ?? "").join("") : "";
-                        const tag = settings.store.showIndicator ? " (translated)" : "";
-                        messages.sendBotMessage(ctx.channelId, out ? `${out}${tag}` : "MessageTranslate: empty response.");
-                    })
-                    .catch(() => {
-                        messages.sendBotMessage(ctx.channelId, "MessageTranslate: translation request failed.");
-                    });
+                void translate(text)
+                    .then(result => messages.sendBotMessage(ctx.channelId, translationBody(text, result)))
+                    .catch(() => messages.sendBotMessage(ctx.channelId, "MessageTranslate: translation request failed."));
                 return { cancel: true };
             },
         },

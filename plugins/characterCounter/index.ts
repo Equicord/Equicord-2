@@ -1,14 +1,30 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
 const settings = definePluginSettings({
     colorEffects: {
         type: OptionType.BOOLEAN,
-        description: "Enable yellow/red colouring as you get closer to the character limit",
+        description: "Enable colouring as you get closer to the character limit",
         default: true,
     },
 });
 
-let removeBtn: (() => void) | null = null;
+const BUTTON_ID = "character-counter";
+let removeBtn: (() => void) | undefined;
+
+function count(text: string) {
+    const me = stores.me();
+    const limit = Number(me?.premium_type ?? me?.premiumType) === 2 ? 4000 : 2000;
+    const chars = text.length;
+    const fraction = chars / limit;
+    const label = `${chars}/${limit}`;
+    ui.chatButtons.update(BUTTON_ID, {
+        label,
+        showLabel: true,
+        color: settings.store.colorEffects && fraction >= 0.9 ? "danger" : "default",
+        variant: settings.store.colorEffects && fraction >= 0.9 ? "danger" : "secondary",
+    });
+    return label;
+}
 
 definePlugin({
     name: "CharacterCounter",
@@ -21,36 +37,31 @@ definePlugin({
     settings,
 
     start() {
-        removeBtn = ui.chatButtons.add("character-counter", {
-            label: "Char Count",
-            colorEffects: settings.store.colorEffects,
+        removeBtn = ui.chatButtons.add(BUTTON_ID, {
+            icon: "icons/Text.svg",
+            tooltip: "Count Clipboard Text",
             onClick() {
-                ui.modals.alert(
-                    "Character Counter",
-                    "Use /charcount <text> in chat to inspect exact character count (out of 2000), word count, and UTF-8 byte length.",
-                );
+                const text = native.readClipboard?.();
+                if (typeof text === "string") count(text);
             },
         });
     },
 
     stop() {
         removeBtn?.();
-        removeBtn = null;
+        removeBtn = undefined;
     },
 
-    commands: [
-        {
-            name: "charcount",
-            description: "Count characters, words, and UTF-8 bytes of a message",
-            usage: "/charcount <text>",
-            execute(ctx) {
-                const text = ctx.rawArgs;
-                const chars = Array.from(text).length;
-                const words = text.trim() ? text.trim().split(/\s+/).length : 0;
-                const bytes = new TextEncoder().encode(text).length;
-                messages.sendBotMessage(ctx.channelId, `${chars}/2000 chars | ${words} word(s) | ${bytes} bytes`);
-                return { cancel: true };
-            },
+    commands: [{
+        name: "charcount",
+        description: "Count characters, words, and UTF-8 bytes of text",
+        usage: "/charcount <text>",
+        execute(ctx) {
+            const text = ctx.rawArgs;
+            const chars = count(text);
+            const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+            const bytes = new TextEncoder().encode(text).length;
+            return { reply: `${chars} chars | ${words} word(s) | ${bytes} bytes` };
         },
-    ],
+    }],
 });

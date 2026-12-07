@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, native } = equicord;
 
 const STORE_KEY = "FavoriteAnything_items";
 let favorites: string[] = [];
@@ -27,9 +29,11 @@ definePlugin({
         const saved = await dataStore.get<string[]>(STORE_KEY);
         if (Array.isArray(saved)) favorites = saved.filter(x => typeof x === "string");
         removePopover = ui.messagePopover.add("favorite-anything", {
+            icon: "icons/StarOutline.svg",
+            tooltip: "Toggle Favorite Attachments",
             label: "Favorite Attachment",
-            onClick(event) {
-                const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+            async onClick(event) {
+                const msg = await getContextMessage(event);
                 const urls: string[] = [];
                 if (Array.isArray(msg?.attachments)) {
                     for (const a of msg.attachments) {

@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
@@ -93,12 +95,11 @@ definePlugin({
 
     start() {
         removeDeco = ui.messageDecorations.add("more-user-tags", {
+            icon: "icons/Tag.svg",
             label: "User Role Tags",
-            onClick(event) {
-                const msg = event.channelId && event.messageId
-                    ? stores.message(event.channelId, event.messageId)
-                    : undefined;
-                const userId = event.userId || (msg?.author?.id ? String(msg.author.id) : "") || String(stores.me()?.id ?? "");
+            async onClick(event) {
+                const msg = await getContextMessage(event);
+                const userId = msg?.author?.id || event.userId;
                 const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
                 if (!userId) {
                     native.showToast?.("MoreUserTags: no user available in context.", "warning");

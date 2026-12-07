@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
@@ -19,7 +21,7 @@ function collectAttachments(msg: Record<string, any>): string[] {
     for (const att of list) {
         if (!att) continue;
         if (!settings.store.downloadAllFileTypes && !isMediaAttachment(att)) continue;
-        const url = att.proxy_url || att.url;
+        const url = att.url || att.proxy_url;
         if (typeof url === "string" && url) urls.push(url);
     }
     return urls;
@@ -39,19 +41,26 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("download-all-attachments", {
+            icon: "icons/CloudDownload.svg",
+            tooltip: "Download All Attachments",
             label: "DL All",
-            onClick(event) {
-                const channelId = event.channelId || "";
-                const msg = (channelId && event.messageId && stores.message(channelId, event.messageId))
-                    || (channelId && stores.messages(channelId, 30).reverse().find(m => Array.isArray(m?.attachments) && m.attachments.length > 0))
-                    || undefined;
+            async onClick(event) {
+                const msg = await getContextMessage(event);
                 const urls = msg ? collectAttachments(msg) : [];
                 if (!urls.length) {
                     native.showToast?.("DownloadAllAttachments: no eligible attachments on message", "info");
                     return;
                 }
-                native.copyToClipboard?.(urls.join("\n"));
-                native.showToast?.(`Copied ${urls.length} attachment URL(s)`, "success");
+                ui.modals.confirm({
+                    title: "Message attachments",
+                    body: urls.join("\n"),
+                    confirmText: "Copy Links",
+                    onConfirm() {
+                        if (native.copyToClipboard?.(urls.join("\n"))) {
+                            native.showToast?.(`Copied ${urls.length} attachment link(s)`, "success");
+                        }
+                    },
+                });
             },
         });
     },

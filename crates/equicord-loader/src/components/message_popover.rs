@@ -132,13 +132,43 @@ extern "C" fn eq_message_popover_post(out: *mut [u64; 4], msg_ctx: *const u8) {
     });
 
     for entry in entries.iter().take(MAX_POPOVER_BUTTONS) {
-        let label = intern(&short_label(entry, 14));
+        if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
+            let owner = intern(&entry.owner);
+            let id = intern(&entry.id);
+            let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                &g,
+                "message_popover",
+                owner,
+                id,
+                &entry.meta["node"],
+            );
+            row = g.child(row, rendered);
+            continue;
+        }
         let arg = intern(&format!("message_popover\x1f{}\x1f{}", entry.owner, entry.id));
-        let icon = entry.meta["icon"]
-            .as_str()
-            .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
-            .map(intern);
-        row = g.button_for_icon(row, arg, label, 1, 0, icon, on_popover_button_click);
+        let icon = g.valid_icon(&entry.meta).map(intern);
+        let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
+        if let (Some(icon_path), false) = (icon, show_label) {
+            let tooltip = intern(&short_label(entry, 32));
+            let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+            let btn = g.slot_icon_button(
+                arg,
+                tooltip,
+                icon_path,
+                28.0,
+                18.0,
+                4.0,
+                color,
+                hover,
+                bg,
+                on_popover_button_click,
+            );
+            row = g.child(row, btn);
+        } else {
+            let label = intern(&short_label(entry, 14));
+            let variant = Gpui::slot_button_variant(&entry.meta);
+            row = g.button_for_icon(row, arg, label, variant, 0, icon, on_popover_button_click);
+        }
     }
 
     let row = g.push_any(row, orig);

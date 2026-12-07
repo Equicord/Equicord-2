@@ -112,15 +112,26 @@ function formatQuestsList(rawQuests: any[]): { count: number; lines: string[]; }
         Array.isArray(settings.store.ignoredQuestIDs) ? settings.store.ignoredQuestIDs.map(String) : [],
     );
     const list = rawQuests.filter(q => !ignored.has(String(q?.id ?? "")));
-    settings.store.questButtonBadgeCount = list.length;
-    ui.serverList.update("questify-button", { label: list.length > 0 ? `Quests (${list.length})` : "Quests" });
+    const unclaimed = list.filter(quest => {
+        const status = quest?.user_status;
+        const expiry = Date.parse(quest?.config?.expires_at || "");
+        return !status?.claimed_at && (status?.completed_at || !Number.isFinite(expiry) || expiry > Date.now());
+    }).length;
+    settings.store.questButtonBadgeCount = unclaimed;
+    ui.serverList.update("questify-button", {
+        label: unclaimed ? `Quests · ${unclaimed}` : "Quests",
+        tooltip: `${unclaimed} unclaimed quests`,
+        showLabel: unclaimed > 0,
+    });
     const lines = list.slice(0, 12).map(q => {
         const name = q?.config?.messages?.quest_name || q?.id || "Unknown Quest";
-        const status = q?.user_status?.completed_at
-            ? "Completed"
-            : q?.user_status?.enrolled_at
-                ? "Enrolled"
-                : "Available";
+        const status = q?.user_status?.claimed_at
+            ? "Claimed"
+            : q?.user_status?.completed_at
+                ? "Completed"
+                : q?.user_status?.enrolled_at
+                    ? "Enrolled"
+                    : "Available";
         return `• ${name} [${status}]`;
     });
     return { count: list.length, lines };
@@ -134,8 +145,9 @@ definePlugin({
     settings,
 
     start() {
-        if (!settings.store.disableQuestsEverything) {
+        if (!settings.store.disableQuestsEverything && String(settings.store.questButtonDisplay) !== "never") {
             removeBtn = ui.serverList.add("questify-button", {
+                icon: "icons/Quests.svg",
                 label: "Quests",
                 onClick() {
                     void RestAPI.get<any>("/quests/@me")
@@ -154,6 +166,17 @@ definePlugin({
                 },
             });
         }
+    },
+
+    gateway: {
+        QUESTS_USER_STATUS_UPDATE() {
+            if (!removeBtn) return;
+            void RestAPI.get<{ quests?: any[] }>("/quests/@me")
+                .then(({ body }) => {
+                    if (removeBtn && Array.isArray(body?.quests)) formatQuestsList(body.quests);
+                })
+                .catch(() => {});
+        },
     },
 
     stop() {

@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
@@ -11,16 +13,16 @@ const settings = definePluginSettings({
     },
 });
 
-const B64_RE = /\b(?:[A-Za-z0-9+/]{4}){2,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\b/g;
+const B64_RE = /(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![A-Za-z0-9+/=])|(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{2,3}={1,2}(?![A-Za-z0-9+/=])/g;
 
 function decodeBase64Matches(text: string): string[] {
     const out: string[] = [];
     const matches = text.match(B64_RE) ?? [];
     for (const token of matches) {
         try {
-            const decoded = atob(token);
-            // Keep printable UTF-8 / ASCII text
-            if (decoded.length >= 2 && /^[\x20-\x7e\r\n\t]+$/.test(decoded)) {
+            const bytes = Uint8Array.from(atob(token), character => character.charCodeAt(0));
+            const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+            if (decoded && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decoded)) {
                 out.push(decoded);
             }
         } catch {
@@ -41,20 +43,29 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("decode-base64", {
+            icon: "icons/AngleBrackets.svg",
+            tooltip: "Decode Base64",
             label: "Decode B64",
             clickMethod: settings.store.clickMethod,
-            onClick(event) {
-                const msg = (event.channelId && event.messageId && stores.message(event.channelId, event.messageId))
-                    || (event.channelId && stores.messages(event.channelId, 1)[0])
-                    || undefined;
+            async onClick(event) {
+                const msg = await getContextMessage(event);
                 const decoded = typeof msg?.content === "string" ? decodeBase64Matches(msg.content) : [];
                 if (decoded.length === 0) {
                     native.showToast?.("DecodeBase64: no base64 text found in message", "info");
                     return;
                 }
                 const joined = decoded.join("\n");
-                native.copyToClipboard?.(joined);
-                ui.modals.alert("Decoded Base64 (Copied)", joined);
+                if (settings.store.clickMethod === "Right") {
+                    native.copyToClipboard?.(joined);
+                    native.showToast?.("Copied decoded Base64", "success");
+                    return;
+                }
+                ui.modals.confirm({
+                    title: "Decoded Base64",
+                    body: joined,
+                    confirmText: "Copy",
+                    onConfirm: () => { native.copyToClipboard?.(joined); },
+                });
             },
         });
     },

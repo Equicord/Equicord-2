@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
@@ -42,10 +44,13 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("husk-react", {
+            icon: "icons/ChatSmile.svg",
+            tooltip: "React with Husk",
             label: "Husk",
-            onClick(event) {
+            async onClick(event) {
                 const channelId = event.channelId || "";
-                const msgId = event.messageId || (channelId && stores.messages(channelId, 1)[0]?.id) || "";
+                const msg = await getContextMessage(event);
+                const msgId = msg?.id;
                 if (!channelId || !msgId) {
                     native.showToast?.("Husk: no message in context", "warning");
                     return;

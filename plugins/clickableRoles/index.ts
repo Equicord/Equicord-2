@@ -54,15 +54,17 @@ definePlugin({
     start() {
         cleanups.push(
             ui.profileSections.add("clickable-roles", {
+                icon: "icons/Shield.svg",
                 label: "Clickable Roles",
                 onClick(event) {
                     inspectRoles(event);
                 },
             }),
             ui.memberList.add("clickable-roles", {
+                icon: "icons/Shield.svg",
                 label: "Clickable Roles",
                 onClick(event) {
-                    inspectRoles(event);
+                    inspectRoles({ ...event, userId: undefined });
                 },
             }),
         );

@@ -47,6 +47,7 @@ definePlugin({
 
     start() {
         removeHeader = ui.headerBar.add("command-palette", {
+            icon: "icons/MagnifyingGlass.svg",
             label: "Command Palette",
             hotkey: storage.get<string>(HOTKEY_KEY, "Ctrl+Shift+P"),
             onClick() {

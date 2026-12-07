@@ -58,6 +58,8 @@ function getActiveGhostedEntries(): [string, { lastMessageAt: number; authorId: 
     const now = Date.now();
     return Object.entries(ghostedDms).filter(([cid, info]) => {
         if (isExempt(cid)) return false;
+        if (settings.store.ignoreBots && stores.user(info.authorId)?.bot) return false;
+        if (settings.store.ignoreGroupDms && stores.channel(cid)?.type === 3) return false;
         if (maxMs > 0 && now - info.lastMessageAt > maxMs) return false;
         return true;
     });
@@ -67,7 +69,7 @@ function formatGhostedLines(entries: [string, { lastMessageAt: number; authorId:
     return entries.map(([cid, info]) => {
         const u = stores.user(info.authorId);
         const name = u?.global_name || u?.username || info.authorId;
-        return `👻 ${name} — https://discord.com/channels/@me/${cid}`;
+        return `${name} — https://discord.com/channels/@me/${cid}`;
     });
 }
 
@@ -75,7 +77,12 @@ const cleanups: (() => void)[] = [];
 
 function refreshGhostedBadge(): void {
     const count = getActiveGhostedEntries().length;
-    ui.serverList.update("ghosted-counter", { label: count > 0 ? `👻 ${count}` : "👻 0" });
+    ui.serverList.update("ghosted-counter", {
+        label: count ? `DMs · ${count}` : "Unanswered DMs",
+        tooltip: `${count} unanswered DMs`,
+        showLabel: count > 0,
+        active: count > 0,
+    });
 }
 
 definePlugin({
@@ -96,6 +103,7 @@ definePlugin({
         if (settings.store.showIndicator) {
             cleanups.push(
                 ui.serverList.add("ghosted-counter", {
+                    icon: "icons/ChatMarkUnread.svg",
                     label: "Ghosted DMs",
                     onClick() {
                         const entries = getActiveGhostedEntries();
@@ -125,14 +133,6 @@ definePlugin({
 
     stop() {
         while (cleanups.length) cleanups.pop()?.();
-    },
-
-    onBeforeMessageSend(channelId: string) {
-        if (channelId && ghostedDms[channelId]) {
-            delete ghostedDms[channelId];
-            void dataStore.set(STORE_KEY, ghostedDms);
-            refreshGhostedBadge();
-        }
     },
 
     gateway: {

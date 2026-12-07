@@ -6,99 +6,60 @@ function buildMessageUrl(guildId: string | null | undefined, channelId: string, 
     return `https://discord.com/channels/${guildId || "@me"}/${channelId}/${messageId}`;
 }
 
-function jumpToFirst(event: Equicord.UiClickEvent): void {
-    const channelId = event.channelId;
-    if (!channelId) {
-        native.showToast?.("JumpTo: no channel in context (use /jumpto first)", "warning");
-        return;
-    }
-    const guildId = event.guildId ?? stores.channel(channelId)?.guild_id ?? null;
-    const url = buildMessageUrl(guildId, channelId, "0");
-    native.copyToClipboard?.(url);
-    native.showToast?.(`JumpTo: copied first message link (${url})`, "success");
+function openMessage(guildId: string | null | undefined, channelId: string, messageId: string) {
+    native.openExternal?.(buildMessageUrl(guildId, channelId, messageId).replace("https://discord.com", "discord://-"));
 }
 
-function jumpToLast(event: Equicord.UiClickEvent): void {
+function jumpToFirst(event: Equicord.UiClickEvent) {
     const channelId = event.channelId;
-    if (!channelId) {
-        native.showToast?.("JumpTo: no channel in context (use /jumpto last)", "warning");
-        return;
-    }
-    const guildId = event.guildId ?? stores.channel(channelId)?.guild_id ?? null;
-    const cached = stores.messages(channelId, 1);
-    if (cached.length > 0 && cached[0]?.id) {
-        const url = buildMessageUrl(guildId, channelId, String(cached[0].id));
-        native.copyToClipboard?.(url);
-        native.showToast?.(`JumpTo: copied latest message link (${url})`, "success");
-        return;
-    }
-    void RestAPI.get<any[]>({ url: `/channels/${channelId}/messages`, query: { limit: 1 } })
-        .then(res => {
-            const id = res.body?.[0]?.id;
-            if (!id) {
-                native.showToast?.("JumpTo: no messages found in this channel", "info");
-                return;
-            }
-            const url = buildMessageUrl(guildId, channelId, String(id));
-            native.copyToClipboard?.(url);
-            native.showToast?.(`JumpTo: copied latest message link (${url})`, "success");
-        })
-        .catch(() => {
-            native.showToast?.("JumpTo: failed to fetch latest message", "danger");
+    if (!channelId) return;
+    const guildId = stores.channel(channelId)?.guild_id ?? event.guildId;
+    openMessage(guildId, channelId, "0");
+}
+
+async function jumpToLast(event: Equicord.UiClickEvent) {
+    const channelId = event.channelId;
+    if (!channelId) return;
+    try {
+        const guildId = stores.channel(channelId)?.guild_id ?? event.guildId;
+        const { body } = await RestAPI.get<{ id: string; }[]>({
+            url: `/channels/${channelId}/messages`,
+            query: { limit: 1 },
         });
+        if (body?.[0]?.id) openMessage(guildId, channelId, body[0].id);
+        else native.showToast?.("No messages found in this channel.", "info");
+    } catch {
+        native.showToast?.("Could not load the last message.", "danger");
+    }
 }
 
-function jumpToUserFirst(event: Equicord.UiClickEvent): void {
-    const userId = event.userId;
-    if (!userId) {
-        native.showToast?.("JumpTo: no user in context", "warning");
+function jumpToDm(event: Equicord.UiClickEvent, jump: (context: Equicord.UiClickEvent) => unknown) {
+    const channel = event.channelId && stores.channel(event.channelId);
+    if (!channel || Number(channel.type) !== 1 || !event.userId || !channel.recipient_ids?.includes(event.userId)) {
+        native.showToast?.("Select a user from their direct message.", "info");
         return;
     }
-    const dm = stores.channels().find(
-        c => Number(c?.type) === 1 && Array.isArray(c?.recipients) && c.recipients.some((r: any) => String(r?.id) === userId),
-    );
-    if (dm?.id) {
-        const url = buildMessageUrl(null, String(dm.id), "0");
-        native.copyToClipboard?.(url);
-        native.showToast?.(`JumpTo: copied first DM message link (${url})`, "success");
-        return;
-    }
-    void RestAPI.post<{ id?: string }>({ url: "/users/@me/channels", body: { recipient_id: userId } })
-        .then(res => {
-            const cid = res.body?.id;
-            if (!cid) {
-                native.showToast?.("JumpTo: could not open DM channel for user", "warning");
-                return;
-            }
-            const url = buildMessageUrl(null, String(cid), "0");
-            native.copyToClipboard?.(url);
-            native.showToast?.(`JumpTo: copied first DM message link (${url})`, "success");
-        })
-        .catch(() => {
-            native.showToast?.("JumpTo: failed to locate DM channel for user", "danger");
+    return jump({ ...event, guildId: undefined });
+}
+
+async function jumpToMessageAuthor(event: Equicord.UiClickEvent, first: boolean) {
+    const { channelId, messageId } = event;
+    if (!channelId || !messageId) return;
+    const guildId = stores.channel(channelId)?.guild_id ?? event.guildId;
+    const authorId = stores.message(channelId, messageId)?.author?.id ?? event.userId;
+    if (!authorId || !guildId) return;
+
+    try {
+        const { body } = await RestAPI.get<{ messages?: { id: string; author?: { id?: string; }; }[][]; }>({
+            url: `/guilds/${guildId}/messages/search`,
+            query: { channel_id: channelId, author_id: authorId, sort_by: "timestamp", sort_order: first ? "asc" : "desc" },
         });
-}
-
-function jumpToMessageAuthorFirst(event: Equicord.UiClickEvent): void {
-    const channelId = event.channelId;
-    if (!channelId) {
-        native.showToast?.("JumpTo: no channel in context", "warning");
-        return;
+        const target = body?.messages?.flat().find(message => message.author?.id === authorId);
+        if (target) openMessage(guildId, channelId, target.id);
+        else native.showToast?.("No messages from this user in this channel.", "info");
+    } catch {
+        native.showToast?.("Could not search for messages.", "danger");
     }
-    const msg = event.messageId ? stores.message(channelId, event.messageId) : undefined;
-    const authorId = (msg?.author?.id ? String(msg.author.id) : "") || event.userId || "";
-    if (!authorId) {
-        native.showToast?.("JumpTo: could not identify message author", "warning");
-        return;
-    }
-    const byAuthor = stores.messages(channelId, 200).filter(m => String(m?.author?.id ?? "") === authorId && m?.id);
-    const earliest = byAuthor.sort((a, b) => (BigInt(String(a.id)) < BigInt(String(b.id)) ? -1 : 1))[0];
-    const guildId = event.guildId ?? stores.channel(channelId)?.guild_id ?? null;
-    const targetId = earliest?.id ? String(earliest.id) : (event.messageId || "0");
-    const url = buildMessageUrl(guildId, channelId, targetId);
-    const authorName = msg?.author?.global_name || msg?.author?.username || stores.user(authorId)?.username || authorId;
-    native.copyToClipboard?.(url);
-    native.showToast?.(`JumpTo: copied earliest cached message link by ${authorName}`, "success");
 }
 
 definePlugin({
@@ -111,15 +72,15 @@ definePlugin({
     ],
 
     start() {
-        for (const nav of ["channel-context", "gdm-context", "thread-context"]) {
-            cleanups.push(
-                ui.contextMenus.add(nav, { id: "vc-jump-to-first", label: "Jump To First Message", onClick: jumpToFirst }),
-                ui.contextMenus.add(nav, { id: "vc-jump-to-last", label: "Jump To Last Message", onClick: jumpToLast }),
-            );
-        }
         cleanups.push(
-            ui.contextMenus.add("user-context", { id: "vc-jump-to-user-first", label: "Jump To First Message", onClick: jumpToUserFirst }),
-            ui.contextMenus.add("message", { id: "vc-jump-to-message-author", label: "Jump To Author's First Message", onClick: jumpToMessageAuthorFirst }),
+            ui.contextMenus.add("channel-context", { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-first", label: "Jump To First Message", onClick: jumpToFirst }),
+            ui.contextMenus.add("channel-context", { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-last", label: "Jump To Last Message", onClick: jumpToLast }),
+        );
+        cleanups.push(
+            ui.contextMenus.add("user-context", { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-user-first", label: "Jump To First DM", onClick: event => jumpToDm(event, jumpToFirst) }),
+            ui.contextMenus.add("user-context", { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-user-last", label: "Jump To Last DM", onClick: event => jumpToDm(event, jumpToLast) }),
+            ui.contextMenus.add("message", { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-author-first", label: "Jump To Author's First Message", onClick: event => jumpToMessageAuthor(event, true) }),
+            ui.contextMenus.add("message", { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-author-last", label: "Jump To Author's Last Message", onClick: event => jumpToMessageAuthor(event, false) }),
         );
     },
 

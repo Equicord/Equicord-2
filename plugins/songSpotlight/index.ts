@@ -1,6 +1,7 @@
 const { OptionType, definePlugin, definePluginSettings, storage, ui, stores, native } = equicord;
 
 const SONGS_KEY = "songs";
+const SONG_LIMIT = 6;
 
 const settings = definePluginSettings({
     collapseSongList: {
@@ -45,7 +46,7 @@ const settings = definePluginSettings({
                 const cur = storage.get<string[]>(SONGS_KEY, []);
                 const list = Array.isArray(cur) ? cur : [];
                 list.push(value.trim());
-                storage.set(SONGS_KEY, list.slice(-10));
+                storage.set(SONGS_KEY, list.slice(-SONG_LIMIT));
             } else if (action === "clear") {
                 storage.set(SONGS_KEY, []);
             }
@@ -64,6 +65,7 @@ definePlugin({
 
     start() {
         removeSection = ui.profileSections.add("song-spotlight", {
+            icon: "icons/Music.svg",
             label: "Song Spotlight",
             onClick(event) {
                 const targetId = event.userId || stores.me()?.id || "";
@@ -74,10 +76,16 @@ definePlugin({
                 const spotify = activities.find(a => a?.name === "Spotify" || a?.type === 2);
 
                 const rawSongs = storage.get<string[]>(SONGS_KEY, []);
-                const songs = Array.isArray(rawSongs) ? rawSongs.filter(Boolean) : [];
+                const ownProfile = targetId === stores.me()?.id;
+                const songs = ownProfile && Array.isArray(rawSongs) ? rawSongs.filter(Boolean) : [];
+                ui.profileSections.update("song-spotlight", { tooltip: "View spotlight tracks" });
                 const limit = Math.max(1, Number(settings.store.profileSongsLimit) || 3);
 
                 if (!songs.length && !spotify) {
+                    if (!ownProfile) {
+                        native.showToast?.("No track is available for this profile.", "info");
+                        return;
+                    }
                     const clip = (native.readClipboard?.() || "").trim();
                     if (/^https:\/\/\S+/.test(clip)) {
                         ui.modals.confirm({
@@ -103,10 +111,10 @@ definePlugin({
                 }
                 if (songs.length) {
                     lines.push(`Saved Spotlight Songs (${songs.length}):`);
-                    for (const s of songs.slice(0, limit)) {
+                    for (const s of songs.slice(0, settings.store.collapseSongList ? SONG_LIMIT : limit)) {
                         lines.push(`• ${s}`);
                     }
-                    if (songs.length > limit) {
+                    if (!settings.store.collapseSongList && songs.length > limit) {
                         lines.push(`… and ${songs.length - limit} more saved.`);
                     }
                 }

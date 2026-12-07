@@ -118,6 +118,7 @@ definePlugin({
 
     start() {
         removeBtn = ui.userArea.add("random-voice", {
+            icon: "icons/Headphones.svg",
             label: "Join Random Voice",
             onClick() {
                 joinRandomVoice();

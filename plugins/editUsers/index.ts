@@ -35,6 +35,7 @@ definePlugin({
         const saved = await dataStore.get<Record<string, UserOverride>>(STORE_KEY);
         if (saved && typeof saved === "object") overrides = { ...saved };
         removeMenu = ui.contextMenus.add("user-context", {
+            icon: "icons/Pencil.svg",
             id: "vc-edit-user",
             label: "Edit User",
             onClick(event) {
@@ -133,6 +134,7 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, `EditUsers: cleared override for ${userId}.`);
                     return { cancel: true };
                 }
+                if (rest.length > 32 || /[\r\n]/.test(rest)) return { reply: "Enter a single-line name of up to 32 characters." };
                 overrides[userId] = { ...(overrides[userId] ?? {}), username: rest };
                 void dataStore.set(STORE_KEY, overrides);
                 messages.sendBotMessage(ctx.channelId, `EditUsers: locally renamed ${userId} to "${rest}".`);

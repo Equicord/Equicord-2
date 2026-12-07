@@ -53,10 +53,11 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("user-context", {
+            icon: "icons/ScreenStream.svg",
             id: "vc-bigger-stream-preview",
             label: "View Stream Preview",
             onClick(event) {
-                const userId = event.userId || stores.me()?.id || "";
+                const userId = event.userId;
                 if (!userId) {
                     native.showToast?.("Select a streaming user to view their preview.", "warning");
                     return;

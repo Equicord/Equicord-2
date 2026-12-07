@@ -10,17 +10,17 @@ definePlugin({
 
     start() {
         removeMenu = ui.contextMenus.add("user-context", {
+            icon: "icons/Link.svg",
             id: "vc-copy-user-url",
             label: "Copy User URL",
-            onClick: () => {
-                const id = stores.me()?.id;
+            onClick(event) {
+                const id = event.userId;
                 if (!id) {
-                    native.showToast?.("CopyUserURLs: use /copyuserurl <userId>", 0);
+                    native.showToast?.("CopyUserURLs: no user selected", 0);
                     return;
                 }
                 const url = `<https://discord.com/users/${id}>`;
-                native.copyToClipboard?.(url);
-                native.showToast?.(`Copied ${url}`, 1);
+                if (native.copyToClipboard?.(url)) native.showToast?.(`Copied ${url}`, "success");
             },
         });
     },

@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use serde_json::json;
 
 #[cfg(target_arch = "aarch64")]
-use crate::api::{extensions, notifications, SharedString};
+use crate::api::{extensions, SharedString};
 #[cfg(target_arch = "aarch64")]
 use crate::bridge;
 #[cfg(target_arch = "aarch64")]
@@ -143,8 +143,6 @@ unsafe extern "C" fn on_menu_click(action: *const MenuAction, _window: *mut c_vo
         payload["userId"] = json!(ctx.user_id.to_string());
     }
     bridge::dispatch_event("equicord:context-menu-click", payload);
-    let msg = format!("{}: {}", act.owner, act.label);
-    notifications::show_with_kind(Box::leak(msg.into_boxed_str()), 0);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -350,8 +348,29 @@ extern "C" fn eq_menu_from_entries_detour(entries: *mut RawVecMenuEntry, out: *m
             let items: Vec<_> = extensions::all_entries()
                 .into_iter()
                 .filter(|e| {
+                    let target_matches = match target {
+                        "message" => matches!(e.target.as_str(), "message" | "" | "message-actions"),
+                        "user-context" => matches!(
+                            e.target.as_str(),
+                            "user-context" | "user-profile-actions" | "user-profile-overflow-menu"
+                        ),
+                        "channel-context" => matches!(
+                            e.target.as_str(),
+                            "channel-context" | "gdm-context" | "thread-context"
+                        ),
+                        "guild-context" => matches!(
+                            e.target.as_str(),
+                            "guild-context" | "guild-header-popout"
+                        ),
+                        "image-context" => matches!(
+                            e.target.as_str(),
+                            "image-context" | "attachment-context"
+                        ),
+                        "dev-context" => matches!(e.target.as_str(), "dev-context" | "role-context"),
+                        other => e.target == other,
+                    };
                     e.slot == "context_menu"
-                        && (e.target == target || (target == "message" && e.target.is_empty()))
+                        && target_matches
                         && !extensions::is_hidden(&e.slot, &e.owner, &e.id)
                 })
                 .take(MAX_INJECTED_ITEMS)
@@ -372,7 +391,13 @@ extern "C" fn eq_menu_from_entries_detour(entries: *mut RawVecMenuEntry, out: *m
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&ext.id);
                 let label_static = intern_str(label);
-                let color: u8 = if ext.meta["danger"].as_bool() == Some(true) { 2 } else { 0 };
+                let color: u8 = if ext.meta["danger"].as_bool() == Some(true)
+                    || ext.meta["color"].as_str() == Some("danger")
+                {
+                    2
+                } else {
+                    0
+                };
                 let disabled: u8 = u8::from(ext.meta["disabled"].as_bool() == Some(true));
                 let cb_ptr = callback_for(target, &ext.owner, &ext.id, label_static);
 

@@ -69,6 +69,7 @@ definePlugin({
 
     start() {
         removeProfileSection = ui.profileSections.add("usrbg-banner", {
+            icon: "icons/Image.svg",
             label: "USRBG Banner",
             nitroFirst: settings.store.nitroFirst,
             voiceBackground: settings.store.voiceBackground,
@@ -80,7 +81,12 @@ definePlugin({
                 }
                 const user = stores.user(targetId);
                 const displayName = user?.global_name || user?.username || targetId;
-                const url = getBannerUrl(targetId);
+                const remoteBanner = getBannerUrl(targetId);
+                const hash = user?.banner;
+                const nitroBanner = typeof hash === "string" && hash
+                    ? `https://cdn.discordapp.com/banners/${targetId}/${hash}.${hash.startsWith("a_") ? "gif" : "png"}`
+                    : null;
+                const url = settings.store.nitroFirst ? nitroBanner || remoteBanner : remoteBanner || nitroBanner;
                 if (url) {
                     ui.modals.confirm({
                         title: `USRBG Banner — ${displayName}`,
@@ -113,7 +119,11 @@ definePlugin({
                 });
             },
         });
-        void loadDatabase();
+        void loadDatabase().then(() => {
+            ui.profileSections.update("usrbg-banner", {
+                tooltip: `Lookup available · ${Object.keys(db?.users ?? {}).length} database banners`,
+            });
+        });
     },
 
     stop() {

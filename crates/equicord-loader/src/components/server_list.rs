@@ -138,13 +138,31 @@ extern "C" fn eq_server_list_post(out: *mut [u64; 4]) {
             col = g.child(col, rendered);
             continue;
         }
-        let label = intern(&short_label(entry, 12));
         let arg = intern(&format!("server_list\x1f{}\x1f{}", entry.owner, entry.id));
-        let icon = entry.meta["icon"]
-            .as_str()
-            .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
-            .map(intern);
-        col = g.button_for_icon(col, arg, label, 1, 0, icon, on_server_list_click);
+        let icon = g.valid_icon(&entry.meta).map(intern);
+        let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
+        if let (Some(icon_path), false) = (icon, show_label) {
+            let tooltip = intern(&short_label(entry, 32));
+            let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+            let rail_bg = bg.or(Some([0.65, 0.08, 0.22, 0.72]));
+            let btn = g.slot_icon_button(
+                arg,
+                tooltip,
+                icon_path,
+                40.0,
+                20.0,
+                20.0,
+                color,
+                hover,
+                rail_bg,
+                on_server_list_click,
+            );
+            col = g.child(col, btn);
+        } else {
+            let label = intern(&short_label(entry, 12));
+            let variant = Gpui::slot_button_variant(&entry.meta);
+            col = g.button_for_icon(col, arg, label, variant, 0, icon, on_server_list_click);
+        }
     }
 
     // SAFETY: `orig` was moved into `col`; `into_any` replaces `*out` with the wrapped `AnyElement`.

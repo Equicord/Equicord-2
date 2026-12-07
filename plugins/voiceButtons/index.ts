@@ -50,76 +50,84 @@ definePlugin({
     settings,
 
     start() {
+        const buttons: Equicord.UiNode[] = [];
+        if (settings.store.showChatButton) buttons.push({ type: "button", id: "chat", label: "Chat", action: "chat" });
+        if (settings.store.showMuteButton) buttons.push({ type: "button", id: "mute", label: "Mute", action: "mute" });
+        if (settings.store.showDeafenButton) buttons.push({ type: "button", id: "deafen", label: "Deafen", action: "deafen" });
+        if (!buttons.length) return;
         removeSlot = ui.memberList.add("voice-buttons", {
-            label: "Voice Quick Buttons",
-            position: settings.store.buttonPosition,
-            onClick(event) {
+            icon: "icons/Microphone.svg",
+            label: "Voice Actions",
+            node: { type: "row", gap: 4, wrap: true, children: buttons },
+            async onClick(event) {
                 const me = stores.me();
-                const targetId = event.userId || me?.id || "";
+                const targetId = event.userId;
                 if (!targetId) {
-                    native.showToast?.("VoiceButtons: no target user selected.", "warning");
+                    native.showToast?.("Select a voice participant first.", "info");
                     return;
                 }
-                if (me?.id && targetId === me.id) {
-                    const myVs = stores.voiceState(me.id);
-                    if (!myVs?.channel_id) {
-                        native.showToast?.("VoiceButtons: you are not currently in a voice channel.", "warning");
+                const self = targetId === me?.id;
+                if (self && settings.store.showButtonsSelf !== "display") return;
+                const user = stores.user(targetId);
+                const globalName = user?.global_name;
+                const username = user?.username;
+                const displayName = settings.store.whichNameToShow === "global"
+                    ? globalName || username || targetId
+                    : settings.store.whichNameToShow === "both" && globalName && username && globalName !== username
+                        ? `${globalName} (@${username})`
+                        : username || globalName || targetId;
+
+                if (event.action === "chat") {
+                    if (self) {
+                        native.openExternal?.("https://discord.com/channels/@me");
                         return;
                     }
-                    const nextMute = !Boolean(myVs.self_mute);
-                    gateway.send(4, {
-                        guild_id: myVs.guild_id ?? null,
-                        channel_id: myVs.channel_id,
-                        self_mute: nextMute,
-                        self_deaf: Boolean(myVs.self_deaf),
-                    });
-                    native.showToast?.(`VoiceButtons: ${nextMute ? "muted" : "unmuted"} yourself.`, "success");
-                    return;
-                }
-                const user = stores.user(targetId);
-                const displayName = user?.global_name || user?.username || targetId;
-                const targetVs = stores.voiceState(targetId);
-                const gid = event.guildId || targetVs?.guild_id || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
-                const ch = targetVs?.channel_id ? stores.channel(String(targetVs.channel_id)) : undefined;
-                const statusLine = targetVs?.channel_id
-                    ? `In voice: ${ch?.name || targetVs.channel_id}${targetVs.mute ? " (Server Muted)" : ""}${targetVs.deaf ? " (Server Deafened)" : ""}`
-                    : "Not in a tracked voice channel";
-
-                if (gid && settings.store.useServer) {
-                    const nextMute = !Boolean(targetVs?.mute);
-                    ui.modals.confirm({
-                        title: `Voice Quick Actions — ${displayName}`,
-                        body: statusLine,
-                        confirmText: nextMute ? "Server Mute" : "Server Unmute",
-                        onConfirm() {
-                            void RestAPI.patch({
-                                url: `/guilds/${gid}/members/${targetId}`,
-                                body: { mute: nextMute },
-                            })
-                                .then(() => native.showToast?.(`VoiceButtons: ${nextMute ? "server muted" : "server unmuted"} ${displayName}.`, "success"))
-                                .catch(() => native.showToast?.(`VoiceButtons: failed to update server mute for ${displayName}.`, "danger"));
-                        },
-                    });
-                    return;
-                }
-                ui.modals.confirm({
-                    title: `Voice Quick Actions — ${displayName}`,
-                    body: statusLine,
-                    confirmText: "Open DM Link",
-                    onConfirm() {
-                        void RestAPI.post<any>({
+                    try {
+                        const { body } = await RestAPI.post<{ id: string }>({
                             url: "/users/@me/channels",
                             body: { recipient_id: targetId },
-                        })
-                            .then(res => {
-                                const dmId = res.body?.id;
-                                if (dmId) {
-                                    const link = `https://discord.com/channels/@me/${dmId}`;
-                                    native.copyToClipboard?.(link);
-                                    native.showToast?.(`VoiceButtons: copied DM link for ${displayName}.`, "success");
-                                }
-                            })
-                            .catch(() => native.showToast?.(`VoiceButtons: failed to open DM with ${displayName}.`, "danger"));
+                        });
+                        if (body?.id) native.openExternal?.(`https://discord.com/channels/@me/${body.id}`);
+                    } catch {
+                        native.showToast?.(`Could not open a DM with ${displayName}.`, "danger");
+                    }
+                    return;
+                }
+                if (event.action !== "mute" && event.action !== "deafen") return;
+                const state = stores.voiceState(targetId);
+                if (!state?.channel_id) {
+                    native.showToast?.(`${displayName} is not in a tracked voice channel.`, "info");
+                    return;
+                }
+
+                const deafen = event.action === "deafen";
+                if (self && (!settings.store.useServer || !settings.store.serverSelf)) {
+                    const nextDeaf = deafen ? !state.self_deaf : Boolean(state.self_deaf);
+                    gateway.send(4, {
+                        guild_id: state.guild_id ?? null,
+                        channel_id: state.channel_id,
+                        self_mute: deafen ? nextDeaf || Boolean(state.self_mute) : !state.self_mute,
+                        self_deaf: nextDeaf,
+                    });
+                    return;
+                }
+
+                const guildId = state.guild_id || stores.channel(state.channel_id)?.guild_id;
+                if (!guildId || !settings.store.useServer) {
+                    native.showToast?.("Local participant audio controls are available in Discord's voice menu.", "info");
+                    return;
+                }
+                const next = !(deafen ? state.deaf : state.mute);
+                const verb = deafen ? (next ? "Deafen" : "Undeafen") : (next ? "Mute" : "Unmute");
+                ui.modals.confirm({
+                    title: `Server ${verb}`,
+                    body: displayName,
+                    confirmText: verb,
+                    onConfirm() {
+                        void RestAPI.patch({
+                            url: `/guilds/${guildId}/members/${targetId}`,
+                            body: deafen ? { deaf: next } : { mute: next },
+                        }).catch(() => native.showToast?.(`Could not update voice state for ${displayName}.`, "danger"));
                     },
                 });
             },

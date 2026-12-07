@@ -1,43 +1,97 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI } = equicord;
 
 const PermissionsSortOrder = {
     HighestRole: 0,
     LowestRole: 1,
 } as const;
 
-const PERMISSION_NAMES: [bigint, string][] = [
-    [1n << 0n, "CREATE_INSTANT_INVITE"],
-    [1n << 1n, "KICK_MEMBERS"],
-    [1n << 2n, "BAN_MEMBERS"],
-    [1n << 3n, "ADMINISTRATOR"],
-    [1n << 4n, "MANAGE_CHANNELS"],
-    [1n << 5n, "MANAGE_GUILD"],
-    [1n << 6n, "ADD_REACTIONS"],
-    [1n << 7n, "VIEW_AUDIT_LOG"],
-    [1n << 10n, "VIEW_CHANNEL"],
-    [1n << 11n, "SEND_MESSAGES"],
-    [1n << 13n, "MANAGE_MESSAGES"],
-    [1n << 14n, "EMBED_LINKS"],
-    [1n << 15n, "ATTACH_FILES"],
-    [1n << 16n, "READ_MESSAGE_HISTORY"],
-    [1n << 17n, "MENTION_EVERYONE"],
-    [1n << 20n, "CONNECT"],
-    [1n << 21n, "SPEAK"],
-    [1n << 22n, "MUTE_MEMBERS"],
-    [1n << 23n, "DEAFEN_MEMBERS"],
-    [1n << 24n, "MOVE_MEMBERS"],
-    [1n << 27n, "MANAGE_NICKNAMES"],
-    [1n << 28n, "MANAGE_ROLES"],
-    [1n << 29n, "MANAGE_WEBHOOKS"],
-    [1n << 40n, "MODERATE_MEMBERS"],
-];
+// Discord developer documentation, Bitwise Permission Flags.
+const PERMISSION_NAMES: Record<number, string> = {
+    0: "CREATE_INSTANT_INVITE",
+    1: "KICK_MEMBERS",
+    2: "BAN_MEMBERS",
+    3: "ADMINISTRATOR",
+    4: "MANAGE_CHANNELS",
+    5: "MANAGE_GUILD",
+    6: "ADD_REACTIONS",
+    7: "VIEW_AUDIT_LOG",
+    8: "PRIORITY_SPEAKER",
+    9: "STREAM",
+    10: "VIEW_CHANNEL",
+    11: "SEND_MESSAGES",
+    12: "SEND_TTS_MESSAGES",
+    13: "MANAGE_MESSAGES",
+    14: "EMBED_LINKS",
+    15: "ATTACH_FILES",
+    16: "READ_MESSAGE_HISTORY",
+    17: "MENTION_EVERYONE",
+    18: "USE_EXTERNAL_EMOJIS",
+    19: "VIEW_GUILD_INSIGHTS",
+    20: "CONNECT",
+    21: "SPEAK",
+    22: "MUTE_MEMBERS",
+    23: "DEAFEN_MEMBERS",
+    24: "MOVE_MEMBERS",
+    25: "USE_VAD",
+    26: "CHANGE_NICKNAME",
+    27: "MANAGE_NICKNAMES",
+    28: "MANAGE_ROLES",
+    29: "MANAGE_WEBHOOKS",
+    30: "MANAGE_GUILD_EXPRESSIONS",
+    31: "USE_APPLICATION_COMMANDS",
+    32: "REQUEST_TO_SPEAK",
+    33: "MANAGE_EVENTS",
+    34: "MANAGE_THREADS",
+    35: "CREATE_PUBLIC_THREADS",
+    36: "CREATE_PRIVATE_THREADS",
+    37: "USE_EXTERNAL_STICKERS",
+    38: "SEND_MESSAGES_IN_THREADS",
+    39: "USE_EMBEDDED_ACTIVITIES",
+    40: "MODERATE_MEMBERS",
+    41: "VIEW_CREATOR_MONETIZATION_ANALYTICS",
+    42: "USE_SOUNDBOARD",
+    43: "CREATE_GUILD_EXPRESSIONS",
+    44: "CREATE_EVENTS",
+    45: "USE_EXTERNAL_SOUNDS",
+    46: "SEND_VOICE_MESSAGES",
+    48: "SET_VOICE_CHANNEL_STATUS",
+    49: "SEND_POLLS",
+    50: "USE_EXTERNAL_APPS",
+    51: "PIN_MESSAGES",
+    52: "BYPASS_SLOWMODE",
+};
 
 function decodePermissions(bits: bigint): string[] {
     const names: string[] = [];
-    for (const [flag, label] of PERMISSION_NAMES) {
-        if ((bits & flag) === flag) names.push(label);
+    for (let index = 0; bits > 0n; index++, bits >>= 1n) {
+        if (bits & 1n) names.push(PERMISSION_NAMES[index] ?? `UNKNOWN_BIT_${index}`);
     }
     return names;
+}
+
+const ADMINISTRATOR = 1n << 3n;
+const ALL_PERMISSIONS = Object.keys(PERMISSION_NAMES).reduce((mask, bit) => mask | (1n << BigInt(bit)), 0n);
+
+interface Role {
+    id: string;
+    name: string;
+    position: number;
+    permissions: string;
+}
+
+interface Overwrite {
+    id: string;
+    type: number;
+    allow: string;
+    deny: string;
+}
+
+function bits(value: unknown): bigint {
+    return /^\d+$/.test(String(value)) ? BigInt(String(value)) : 0n;
+}
+
+function describe(value: unknown): string {
+    return decodePermissions(bits(value)).join(", ") || "None";
 }
 
 const settings = definePluginSettings({
@@ -53,6 +107,85 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
+function sortRoles(roles: Role[]): Role[] {
+    const direction = settings.store.permissionsSortOrder === PermissionsSortOrder.LowestRole ? 1 : -1;
+    return [...roles].sort((left, right) => direction * (left.position - right.position));
+}
+
+function overwritePermissions(base: bigint, overwrites: Overwrite[]): bigint {
+    const allow = overwrites.reduce((mask, item) => mask | bits(item.allow), 0n);
+    const deny = overwrites.reduce((mask, item) => mask | bits(item.deny), 0n);
+    return (base & ~deny) | allow;
+}
+
+function effectivePermissions(guildId: string, userId: string, roles: Role[], overwrites: Overwrite[]): bigint {
+    let base = roles.reduce((mask, role) => mask | bits(role.permissions), 0n);
+    if (base & ADMINISTRATOR) return base | ALL_PERMISSIONS;
+    const ids = new Set(roles.map(role => role.id));
+    base = overwritePermissions(base, overwrites.filter(item => item.type === 0 && item.id === guildId));
+    base = overwritePermissions(base, overwrites.filter(item => item.type === 0 && item.id !== guildId && ids.has(item.id)));
+    return overwritePermissions(base, overwrites.filter(item => item.type === 1 && item.id === userId));
+}
+
+async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "channel" | "user") {
+    const channel = event.channelId
+        ? stores.channel(event.channelId) ?? await RestAPI.get(`/channels/${event.channelId}`).then(res => res.body).catch(() => undefined)
+        : undefined;
+    const guildId = event.guildId || channel?.guild_id;
+    if (!guildId) {
+        ui.modals.alert("Permissions Viewer", "Select a server, server channel, or server member.");
+        return;
+    }
+
+    const cachedGuild = stores.guild(guildId);
+    const guild = cachedGuild?.roles?.length
+        ? cachedGuild
+        : await RestAPI.get(`/guilds/${guildId}`).then(res => res.body).catch(() => cachedGuild);
+    const roles = sortRoles(Array.isArray(guild?.roles) ? guild.roles : []);
+    const permissionChannel = channel?.type === 10 || channel?.type === 11 || channel?.type === 12
+        ? stores.channel(channel.parent_id)
+        : channel;
+    const overwrites: Overwrite[] = Array.isArray(permissionChannel?.permission_overwrites)
+        ? permissionChannel.permission_overwrites
+        : [];
+
+    if (scope === "channel") {
+        const lines = overwrites.map(item => {
+            const label = item.type === 0
+                ? roles.find(role => role.id === item.id)?.name
+                : stores.user(item.id)?.username;
+            return `${label || item.id}\nAllowed: ${describe(item.allow)}\nDenied: ${describe(item.deny)}`;
+        });
+        ui.modals.alert(`Permissions — ${channel?.name || event.channelId || guildId}`, lines.join("\n\n") || "No channel permission overwrites.");
+        return;
+    }
+
+    if (scope === "user") {
+        const userId = event.userId;
+        if (!userId) return;
+        const cachedMember = guild?.members?.find((member: any) => member?.user?.id === userId || member?.user_id === userId);
+        const member = cachedMember ?? await RestAPI.get(`/guilds/${guildId}/members/${userId}`).then(res => res.body).catch(() => undefined);
+        const isOwner = guild?.owner_id === userId;
+        if (!member && !isOwner) {
+            ui.modals.alert("Permissions Viewer", "Could not load this server member.");
+            return;
+        }
+        const assigned = new Set<string>(member?.roles ?? []);
+        const memberRoles = roles.filter(role => role.id === guildId || assigned.has(role.id));
+        const effective = isOwner ? ALL_PERMISSIONS : effectivePermissions(guildId, userId, memberRoles, overwrites);
+        const user = stores.user(userId) ?? member?.user;
+        const title = member?.nick || user?.global_name || user?.username || userId;
+        const sourceRoles = memberRoles.map(role => `${role.name}: ${describe(role.permissions)}`);
+        const heading = permissionChannel?.name ? `Permissions in #${permissionChannel.name}` : "Server permissions";
+        const summary = `${heading}: ${describe(effective)}`;
+        ui.modals.alert(`Permissions — ${title}`, [summary, ...sourceRoles].join("\n\n"));
+        return;
+    }
+
+    const lines = roles.map(role => `${role.name}: ${describe(role.permissions)}`);
+    ui.modals.alert(`Permissions — ${guild?.name || guildId}`, lines.join("\n\n") || "No roles found.");
+}
+
 definePlugin({
     name: "PermissionsViewer",
     description: "View the permissions a user or channel has, and the roles of a server",
@@ -64,33 +197,18 @@ definePlugin({
     settings,
 
     start() {
-        const showPerms = (event: { guildId?: string; channelId?: string; userId?: string }) => {
-            const guildId = event.guildId
-                || (event.channelId && stores.channel(event.channelId)?.guild_id)
-                || stores.guilds()[0]?.id
-                || "";
-            const guild = guildId ? stores.guild(guildId) : undefined;
-            if (!guild) {
-                ui.modals.alert("Permissions Viewer", "No cached server found for this context.");
-                return;
-            }
-            const roles: any[] = Array.isArray(guild.roles) ? [...guild.roles] : [];
-            roles.sort((a, b) => {
-                const pa = Number(a?.position ?? 0);
-                const pb = Number(b?.position ?? 0);
-                return Number(settings.store.permissionsSortOrder) === PermissionsSortOrder.LowestRole ? pa - pb : pb - pa;
-            });
-            const lines = roles.slice(0, 12).map(r => {
-                const decoded = decodePermissions(BigInt(r?.permissions ?? "0"));
-                return `${r?.name || r?.id}: ${decoded.slice(0, 6).join(", ") || "none"}${decoded.length > 6 ? ` (+${decoded.length - 6})` : ""}`;
-            });
-            ui.modals.alert(`Permissions — ${guild.name || guildId}`, lines.join("\n") || "No roles cached.");
-        };
-        cleanups.push(
-            ui.contextMenus.add("guild-context", { id: "vc-view-guild-perms", label: "View Permissions", onClick: showPerms }),
-            ui.contextMenus.add("channel-context", { id: "vc-view-channel-perms", label: "View Permissions", onClick: showPerms }),
-            ui.contextMenus.add("user-context", { id: "vc-view-user-perms", label: "View Permissions", onClick: showPerms }),
-        );
+        for (const [nav, scope] of [
+            ["guild-context", "guild"],
+            ["channel-context", "channel"],
+            ["user-context", "user"],
+        ] as const) {
+            cleanups.push(ui.contextMenus.add(nav, {
+                icon: "icons/Shield.svg",
+                id: `vc-view-${scope}-perms`,
+                label: "View Permissions",
+                onClick: event => showPermissions(event, scope),
+            }));
+        }
     },
 
     stop() {
@@ -123,14 +241,7 @@ definePlugin({
                     return { cancel: true };
                 }
 
-                const roles: any[] = Array.isArray(guild.roles) ? [...guild.roles] : [];
-                roles.sort((a, b) => {
-                    const pa = Number(a?.position ?? 0);
-                    const pb = Number(b?.position ?? 0);
-                    return Number(settings.store.permissionsSortOrder) === PermissionsSortOrder.LowestRole
-                        ? pa - pb
-                        : pb - pa;
-                });
+                const roles = sortRoles(Array.isArray(guild.roles) ? guild.roles : []);
 
                 if (second) {
                     const role = roles.find(r => String(r?.id) === second || String(r?.name).toLowerCase() === second.toLowerCase());
@@ -138,8 +249,7 @@ definePlugin({
                         messages.sendBotMessage(ctx.channelId, `Role "${second}" not found in server ${guildId}.`);
                         return { cancel: true };
                     }
-                    const bits = BigInt(role.permissions ?? "0");
-                    const decoded = decodePermissions(bits);
+                    const decoded = decodePermissions(bits(role.permissions));
                     messages.sendBotMessage(
                         ctx.channelId,
                         `Role ${role.name} (${role.id}): ${decoded.length ? decoded.join(", ") : "none"}`,
@@ -149,7 +259,7 @@ definePlugin({
 
                 const summary = roles
                     .slice(0, 10)
-                    .map(r => `${r.name}: ${decodePermissions(BigInt(r.permissions ?? "0")).join(", ") || "none"}`)
+                    .map(r => `${r.name}: ${describe(r.permissions)}`)
                     .join("\n");
                 messages.sendBotMessage(ctx.channelId, summary || `No roles cached for server ${guildId}.`);
                 return { cancel: true };

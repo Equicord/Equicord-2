@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { definePlugin, ui, stores, messages, native } = equicord;
 
 let removePopover: (() => void) | null = null;
@@ -10,20 +12,20 @@ definePlugin({
 
     start() {
         removePopover = ui.messagePopover.add("quick-mention", {
+            icon: "icons/At.svg",
+            tooltip: "Copy Mention",
             label: "Mention",
-            onClick(event) {
-                const channelId = event.channelId || "";
-                const msg = (channelId && event.messageId && stores.message(channelId, event.messageId))
-                    || (channelId && stores.messages(channelId, 1)[0])
-                    || undefined;
+            async onClick(event) {
+                const msg = await getContextMessage(event);
                 const authorId = msg?.author?.id;
                 if (!authorId) {
-                    native.showToast?.("QuickMention: no message author cached", "warning");
+                    native.showToast?.("QuickMention: could not load the selected message’s author", "warning");
                     return;
                 }
                 const mention = `<@${authorId}>`;
-                native.copyToClipboard?.(mention);
-                native.showToast?.(`Copied mention ${mention}`, "success");
+                if (native.copyToClipboard?.(mention)) {
+                    native.showToast?.(`Copied mention ${mention}`, "success");
+                }
             },
         });
     },

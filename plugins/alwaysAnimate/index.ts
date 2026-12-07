@@ -39,6 +39,7 @@ definePlugin({
 
     start() {
         removeSlot = ui.profileSections.add("always-animate", {
+            icon: "icons/Redo.svg",
             label: "Always Animate",
             icons: settings.store.icons,
             serverBanners: settings.store.serverBanners,
@@ -89,6 +90,7 @@ definePlugin({
                         settings.store.serverBanners = next;
                         settings.store.nameplates = next;
                         settings.store.roleGradients = next;
+                        ui.profileSections.update("always-animate", { icons: next, serverBanners: next });
                         native.showToast?.(`AlwaysAnimate: ${next ? "enabled" : "disabled"} all animation options.`, "info");
                     },
                 });

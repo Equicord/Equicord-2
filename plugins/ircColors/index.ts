@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
@@ -60,12 +62,17 @@ definePlugin({
 
     start() {
         removeDeco = ui.messageDecorations.add("irc-colors", {
+            icon: "icons/PaintPalette.svg",
             label: "IRC Username Colors",
             lightness: settings.store.lightness,
             saturation: settings.store.saturation,
-            onClick(event) {
-                const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
-                const userId = event.userId || (msg?.author?.id ? String(msg.author.id) : "") || stores.me()?.id || "0";
+            async onClick(event) {
+                const msg = await getContextMessage(event);
+                const userId = msg?.author?.id || event.userId;
+                if (!userId) {
+                    native.showToast?.("Could not identify the selected message’s author.", "info");
+                    return;
+                }
                 const hue = hashHue(userId);
                 const css = `hsl(${hue}, ${settings.store.saturation}%, ${settings.store.lightness}%)`;
                 const user = stores.user(userId);

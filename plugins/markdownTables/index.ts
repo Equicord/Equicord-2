@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
 
 const settings = definePluginSettings({
     hideToggle: {
@@ -8,30 +10,54 @@ const settings = definePluginSettings({
     },
 });
 
-function formatAlignedTable(raw: string): string {
-    const rows = raw
-        .split(";")
-        .map(r => r.split("|").map(c => c.trim()))
-        .filter(r => r.some(Boolean));
+function splitRow(line: string): string[] {
+    const stripped = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+    return stripped.split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, "|"));
+}
+
+function formatAlignedTable(rows: string[][], alignment: string[] = []): string {
     if (rows.length === 0) return "";
-    const cols = Math.max(...rows.map(r => r.length));
-    const widths = Array.from({ length: cols }, (_, ci) =>
-        Math.max(3, ...rows.map(r => (r[ci] ?? "").length)));
-    const fmtRow = (r: string[]) =>
-        `| ${widths.map((w, i) => (r[i] ?? "").padEnd(w, " ")).join(" | ")} |`;
-    const sep = `|-${widths.map(w => "-".repeat(w)).join("-|-")}-|`;
-    const out = [fmtRow(rows[0]), sep, ...rows.slice(1).map(fmtRow)];
-    return "```\n" + out.join("\n") + "\n```";
+    const cols = Math.max(...rows.map(row => row.length));
+    const widths = Array.from({ length: cols }, (_, index) =>
+        Math.max(3, ...rows.map(row => (row[index] ?? "").length)));
+    const formatRow = (row: string[]) => {
+        const cells = widths.map((width, index) => {
+            const cell = row[index] ?? "";
+            const align = alignment[index] ?? "";
+            if (align.startsWith(":") && align.endsWith(":")) {
+                const left = Math.floor((width - cell.length) / 2);
+                return cell.padStart(cell.length + left).padEnd(width);
+            }
+            return align.endsWith(":") ? cell.padStart(width) : cell.padEnd(width);
+        });
+        return `| ${cells.join(" | ")} |`;
+    };
+    const separator = `|-${widths.map(width => "-".repeat(width)).join("-|-")}-|`;
+    return [formatRow(rows[0]), separator, ...rows.slice(1).map(formatRow)].join("\n");
 }
 
 function extractMarkdownTable(content: string): string {
-    const lines = content
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .filter(l => l.includes("|") && !/^\|?[\s:-]+(?:\|[\s:-]+)+\|?$/.test(l));
-    if (lines.length < 2) return "";
-    const normalized = lines.map(l => l.replace(/^\|/, "").replace(/\|$/, "")).join(";");
-    return formatAlignedTable(normalized);
+    const lines = content.split(/\r?\n/);
+    const tables: string[] = [];
+    let insideCode = false;
+    for (let index = 0; index < lines.length - 1; index++) {
+        if (/^\s*(?:```|~~~)/.test(lines[index])) {
+            insideCode = !insideCode;
+            continue;
+        }
+        if (insideCode || !lines[index].includes("|")) continue;
+        const header = splitRow(lines[index]);
+        const alignment = splitRow(lines[index + 1]);
+        if (header.length !== alignment.length || !alignment.every(cell => /^:?-{3,}:?$/.test(cell))) continue;
+
+        const rows = [header];
+        index++;
+        while (lines[index + 1]?.includes("|")) {
+            rows.push(splitRow(lines[++index]));
+        }
+        tables.push(formatAlignedTable(rows, alignment));
+    }
+    return tables.join("\n\n");
 }
 
 let removeSlot: (() => void) | null = null;
@@ -45,24 +71,27 @@ definePlugin({
 
     start() {
         removeSlot = ui.messageAccessories.add("markdown-tables", {
+            icon: "icons/GridSquare.svg",
             label: "Markdown Tables",
             hideToggle: settings.store.hideToggle,
-            onClick(event) {
-                const msg = event.channelId && event.messageId
-                    ? stores.message(event.channelId, event.messageId)
-                    : undefined;
-                const formatted = msg?.content ? extractMarkdownTable(String(msg.content)) : "";
-                if (formatted) {
-                    native.copyToClipboard?.(formatted);
-                    ui.modals.alert("Rendered Markdown Table", formatted);
-                    native.showToast?.("Copied formatted table to clipboard.", "success");
+            async onClick(event) {
+                const msg = await getContextMessage(event);
+                const original = String(msg?.content ?? "");
+                const formatted = extractMarkdownTable(original);
+                if (!formatted) {
+                    native.showToast?.("This message has no Markdown table.", "info");
                     return;
                 }
-                settings.store.hideToggle = !settings.store.hideToggle;
-                native.showToast?.(
-                    `Markdown Tables: ${settings.store.hideToggle ? "always render tables" : "show Table/Raw toggle"}`,
-                    "info",
-                );
+                if (settings.store.hideToggle) {
+                    ui.modals.alert("Markdown Table", formatted);
+                    return;
+                }
+                ui.modals.confirm({
+                    title: "Markdown Table",
+                    body: formatted,
+                    confirmText: "View Raw",
+                    onConfirm: () => { ui.modals.alert("Raw Markdown", original); },
+                });
             },
         });
     },
@@ -78,9 +107,10 @@ definePlugin({
             description: "Format a semicolon-separated pipe table into an aligned monospace block",
             usage: "/table ColA|ColB; val1|val2",
             execute(ctx) {
-                const formatted = formatAlignedTable(ctx.rawArgs.trim());
+                const rows = ctx.rawArgs.split(";").map(splitRow).filter(row => row.some(Boolean));
+                const formatted = formatAlignedTable(rows);
                 if (!formatted) return { cancel: true };
-                return { content: formatted };
+                return { content: `\`\`\`\n${formatted}\n\`\`\`` };
             },
         },
     ],

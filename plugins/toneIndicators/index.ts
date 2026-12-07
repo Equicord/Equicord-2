@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, stores, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
 const BUILTIN_INDICATORS: Record<string, string> = {
     j: "Joking",
@@ -94,13 +96,12 @@ definePlugin({
 
     start() {
         removeDeco = ui.messageDecorations.add("tone-indicators", {
+            icon: "icons/ChatSmile.svg",
             label: "Tone Indicators",
             prefix: settings.store.prefix,
-            onClick(event) {
+            async onClick(event) {
                 const prefix = settings.store.prefix || "/";
-                const msg = event.channelId && event.messageId
-                    ? stores.message(event.channelId, event.messageId)
-                    : undefined;
+                const msg = await getContextMessage(event);
                 const content = String(msg?.content ?? "");
                 const found = content ? extractTonesFromText(content) : [];
                 if (found.length) {

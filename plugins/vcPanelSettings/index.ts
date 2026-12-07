@@ -90,6 +90,7 @@ definePlugin({
 
     start() {
         removeSlot = ui.userArea.add("vc-panel-settings", {
+            icon: "icons/Settings.svg",
             label: "Voice Panel Settings",
             onClick() {
                 const me = stores.me();

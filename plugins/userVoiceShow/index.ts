@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, gateway, native } = equicord;
 
 const settings = definePluginSettings({
@@ -21,11 +23,9 @@ const settings = definePluginSettings({
     },
 });
 
-function handleVoiceIndicatorClick(event: Equicord.UiClickEvent): void {
-    const msg = event.channelId && event.messageId
-        ? stores.message(event.channelId, event.messageId)
-        : undefined;
-    const userId = event.userId || msg?.author?.id || stores.me()?.id || "";
+async function handleVoiceIndicatorClick(event: Equicord.UiClickEvent): Promise<void> {
+    const msg = await getContextMessage(event);
+    const userId = msg?.author?.id || event.userId;
     if (!userId) {
         native.showToast?.("UserVoiceShow: no user selected.", "warning");
         return;
@@ -83,13 +83,13 @@ definePlugin({
 
     start() {
         if (settings.store.showInMessages) {
-            cleanups.push(ui.messageDecorations.add("user-voice-show", { label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
+            cleanups.push(ui.messageDecorations.add("user-voice-show", { icon: "icons/VoiceNormal.svg", label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
         }
         if (settings.store.showInMemberList) {
-            cleanups.push(ui.memberList.add("user-voice-show", { label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
+            cleanups.push(ui.memberList.add("user-voice-show", { icon: "icons/VoiceNormal.svg", label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
         }
         if (settings.store.showInUserProfileModal) {
-            cleanups.push(ui.profileSections.add("user-voice-show", { label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
+            cleanups.push(ui.profileSections.add("user-voice-show", { icon: "icons/VoiceNormal.svg", label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
         }
     },
 

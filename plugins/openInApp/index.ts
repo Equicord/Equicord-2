@@ -1,20 +1,122 @@
-const { definePlugin, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, stores, ui, RestAPI } = equicord;
 
-const RULES: [RegExp, (...m: string[]) => string][] = [
-    [/^https?:\/\/open\.spotify\.com\/(track|album|playlist|artist|episode|show)\/([A-Za-z0-9]+)/i, (_full, kind, id) => `spotify:${kind}:${id}`],
-    [/^https?:\/\/store\.steampowered\.com\/app\/(\d+)/i, (_full, id) => `steam://store/${id}`],
-    [/^https?:\/\/steamcommunity\.com\/(.+)/i, (_full, rest) => `steam://openurl/https://steamcommunity.com/${rest}`],
-    [/^https?:\/\/(?:www\.)?tidal\.com\/browse\/(track|album|playlist|artist)\/([A-Za-z0-9-]+)/i, (_full, kind, id) => `tidal://${kind}/${id}`],
-    [/^https?:\/\/music\.apple\.com\/(.+)/i, (_full, rest) => `itmss://music.apple.com/${rest}`],
-];
-
-function convertToAppUrl(url: string): string | null {
-    for (const [re, build] of RULES) {
-        const m = url.match(re);
-        if (m) return build(...m);
-    }
-    return null;
+interface AppRule {
+    match: RegExp;
+    replace: (...matches: string[]) => string;
+    shortLink?: RegExp;
+    profileLink?: (id: string) => string;
 }
+
+const rules = {
+    spotify: {
+        match: /^https:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}\/)?(track|album|artist|playlist|user|episode|prerelease)\/([^/?#]+)(?:[/?#].*)?$/i,
+        replace: (_, type, id) => `spotify://${type}/${id}`,
+        shortLink: /^https:\/\/spotify\.link\/.+$/i,
+        profileLink: id => `spotify://user/${encodeURIComponent(id)}`,
+    },
+    steam: {
+        match: /^https:\/\/(steamcommunity\.com|(?:help|store)\.steampowered\.com)\/.+$/i,
+        replace: url => `steam://openurl/${url}`,
+        shortLink: /^https:\/\/s\.team\/.+$/i,
+        profileLink: id => `steam://openurl/https://steamcommunity.com/profiles/${encodeURIComponent(id)}`,
+    },
+    epic: {
+        match: /^https:\/\/store\.epicgames\.com\/(.+)$/i,
+        replace: (_, path) => `com.epicgames.launcher://store/${path}`,
+    },
+    tidal: {
+        match: /^https:\/\/(?:listen\.)?tidal\.com\/(?:browse\/)?(track|album|artist|playlist|user|video|mix)\/([a-f0-9-]+)(?:[/?#].*)?$/i,
+        replace: (_, type, id) => `tidal://${type}/${id}`,
+    },
+    itunes: {
+        match: /^https:\/\/(?:geo\.)?music\.apple\.com\/(?:[a-z]{2}\/)?(album|artist|playlist|song|curator)\/([^/?#]+)\/?([^/?#]+)?(?:\?.*)?(?:#.*)?$/i,
+        replace: (_, type, name, id) => `itunes://music.apple.com/us/${type}/${name}${id ? `/${id}` : ""}`,
+    },
+    vrcx: {
+        match: /^https:\/\/vrchat\.com\/home\/(user|avatar|world|group)\/(.+)$/i,
+        replace: (_, type, id) => `vrcx://${type}/${id}`,
+    },
+    telegram: {
+        match: /^https:\/\/t\.me\/([a-zA-Z0-9_]+)$/i,
+        replace: (_, name) => `tg://resolve?domain=${name}`,
+    },
+} satisfies Record<string, AppRule>;
+
+const settings = definePluginSettings({
+    spotify: { type: OptionType.BOOLEAN, default: true, description: "Open Spotify links in the Spotify app" },
+    steam: { type: OptionType.BOOLEAN, default: true, description: "Open Steam links in the Steam app" },
+    epic: { type: OptionType.BOOLEAN, default: true, description: "Open Epic Games links in the Epic Games Launcher" },
+    tidal: { type: OptionType.BOOLEAN, default: true, description: "Open Tidal links in the Tidal app" },
+    itunes: { type: OptionType.BOOLEAN, default: true, description: "Open Apple Music links in the iTunes app" },
+    vrcx: { type: OptionType.BOOLEAN, default: true, description: "Open VRChat links in the VRCX app" },
+    telegram: { type: OptionType.BOOLEAN, default: true, description: "Open Telegram links in the Telegram app" },
+});
+
+function enabledRules() {
+    return (Object.keys(rules) as (keyof typeof rules)[])
+        .filter(key => settings.store[key])
+        .map<AppRule>(key => rules[key]);
+}
+
+function canOpen(url: string) {
+    return enabledRules().some(rule => rule.match.test(url) || rule.shortLink?.test(url));
+}
+
+async function appUrl(url: string) {
+    for (const rule of enabledRules()) {
+        if (rule.match.test(url)) return url.replace(rule.match, rule.replace);
+        if (!rule.shortLink?.test(url)) continue;
+
+        const response = await fetch(url);
+        const body = await response.text();
+        const candidates = [
+            response.headers.get("location"),
+            response.headers.get("content-location"),
+            ...[...body.matchAll(/<link\b[^>]*\brel=["']canonical["'][^>]*\bhref=["']([^"']+)["']/gi)].map(match => match[1]),
+            ...[...body.matchAll(/<meta\b[^>]*\bproperty=["']og:url["'][^>]*\bcontent=["']([^"']+)["']/gi)].map(match => match[1]),
+        ];
+        const resolved = candidates.find(candidate => candidate && rule.match.test(candidate));
+        return resolved ? resolved.replace(rule.match, rule.replace) : url;
+    }
+    return undefined;
+}
+
+function openUrl(url: string) {
+    if (!native.openExternal) throw new Error("Opening external links is unavailable on this build.");
+    native.openExternal(url);
+}
+
+async function openLink(url: string) {
+    const target = await appUrl(url);
+    if (!target) throw new Error("No enabled app handles this link.");
+    openUrl(target);
+}
+
+function report(error: unknown) {
+    native.showToast?.(error instanceof Error ? error.message : String(error), "warning");
+}
+
+async function openMessageLink({ channelId, messageId }: Equicord.UiClickEvent) {
+    if (!channelId || !messageId) return;
+    const message = stores.message(channelId, messageId)
+        ?? (await RestAPI.get(`/channels/${channelId}/messages/${messageId}`)).body;
+    const urls = [...String(message.content ?? "").matchAll(/https:\/\/[^\s<>]+/gi)]
+        .map(match => match[0].replace(/[),.!?;]+$/, ""))
+        .filter(canOpen);
+    for (const embed of message.embeds ?? []) {
+        if (typeof embed.url === "string" && canOpen(embed.url)) urls.push(embed.url);
+    }
+    const distinct = [...new Set(urls)];
+    if (distinct.length === 1) {
+        await openLink(distinct[0]);
+    } else if (distinct.length > 1) {
+        ui.modals.alert("Open in App", distinct.map(url => `/openapp ${url}`).join("\n"));
+    } else {
+        report("This message contains no supported app links.");
+    }
+}
+
+const cleanups: (() => void)[] = [];
 
 definePlugin({
     name: "OpenInApp",
@@ -24,28 +126,45 @@ definePlugin({
         { name: "V", id: "343383572805058560" },
         { name: "Chloe", id: "1084592643784331324" },
     ],
-
-    commands: [
-        {
-            name: "openapp",
-            description: "Convert a Spotify, Steam, Tidal, or Apple Music web URL to its native app URI and open it",
-            usage: "/openapp <url>",
-            execute(ctx) {
-                const raw = ctx.rawArgs.trim();
-                if (!raw) {
-                    messages.sendBotMessage(ctx.channelId, "Usage: /openapp <url>");
-                    return { cancel: true };
-                }
-                const appUri = convertToAppUrl(raw);
-                if (!appUri) {
-                    messages.sendBotMessage(ctx.channelId, `OpenInApp: no native app protocol rule matched "${raw}".`);
-                    return { cancel: true };
-                }
-                native.copyToClipboard?.(appUri);
-                native.openExternal?.(appUri);
-                messages.sendBotMessage(ctx.channelId, `Opened native URI: ${appUri}`);
-                return { cancel: true };
-            },
+    settings,
+    start() {
+        cleanups.push(ui.contextMenus.add("message", {
+            id: "open-in-app",
+            icon: "icons/LinkExternalMedium.svg",
+            label: "Open in App",
+            onClick: event => openMessageLink(event).catch(report),
+        }));
+        for (const platform of ["spotify", "steam"] as const) {
+            cleanups.push(ui.contextMenus.add("user-context", {
+                id: `open-in-app-${platform}`,
+                icon: "icons/LinkExternalMedium.svg",
+                label: platform === "spotify" ? "Open Spotify Profile" : "Open Steam Profile",
+                async onClick({ userId }) {
+                    if (!userId || !settings.store[platform]) return;
+                    try {
+                        const { body } = await RestAPI.get(`/users/${userId}/profile`);
+                        const account = body.connected_accounts?.find((item: { type: string }) => item.type === platform);
+                        if (!account?.id) throw new Error(`No public ${platform} account was found.`);
+                        openUrl(rules[platform].profileLink(account.id));
+                    } catch (error) {
+                        report(error);
+                    }
+                },
+            }));
+        }
+    },
+    stop() {
+        cleanups.splice(0).forEach(remove => remove());
+    },
+    commands: [{
+        name: "openapp",
+        description: "Open a supported web link in its native app",
+        usage: "/openapp <url>",
+        execute(ctx) {
+            const url = ctx.rawArgs.replace(/^<(.+)>$/, "$1");
+            if (!url) return { reply: "Usage: /openapp <url>" };
+            void openLink(url).catch(report);
+            return { cancel: true };
         },
-    ],
+    }],
 });

@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, users, native } = equicord;
 
 const settings = definePluginSettings({
@@ -33,12 +35,13 @@ definePlugin({
 
     start() {
         removeDeco = ui.messageDecorations.add("mention-avatars", {
+            icon: "icons/UserCircle.svg",
             label: "Mention Avatars",
             showAtSymbol: settings.store.showAtSymbol,
-            onClick(event) {
+            async onClick(event) {
                 const mentionedIds = new Set<string>();
                 if (event.channelId && event.messageId) {
-                    const msg = stores.message(event.channelId, event.messageId);
+                    const msg = await getContextMessage(event);
                     const content = String(msg?.content ?? "");
                     for (const match of content.matchAll(/<@!?(\d+)>/g)) {
                         if (match[1]) mentionedIds.add(match[1]);
@@ -49,7 +52,6 @@ definePlugin({
                         }
                     }
                 }
-                if (!mentionedIds.size && event.userId) mentionedIds.add(event.userId);
 
                 if (mentionedIds.size > 0) {
                     const prefix = settings.store.showAtSymbol ? "@" : "";
@@ -63,11 +65,7 @@ definePlugin({
                     return;
                 }
 
-                settings.store.showAtSymbol = !settings.store.showAtSymbol;
-                native.showToast?.(
-                    `MentionAvatars: @ symbol ${settings.store.showAtSymbol ? "shown" : "hidden"}.`,
-                    "info",
-                );
+                native.showToast?.("This message has no user mentions.", "info");
             },
         });
     },

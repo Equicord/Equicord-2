@@ -1,28 +1,58 @@
-const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
+
+const BUTTON_ID = "hide-chat-buttons";
 
 const settings = definePluginSettings({
     color: {
         type: OptionType.BOOLEAN,
-        description: "Color it red on open",
+        description: "Color it red when chat buttons are shown.",
         default: false,
+        onChange: refreshButton,
     },
     open: {
         type: OptionType.BOOLEAN,
-        description: "opened by default",
+        description: "Show chat buttons by default.",
         default: false,
+        onChange(value) {
+            buttonsVisible = value;
+            applyVisibility();
+        },
     },
 });
 
-let removeBtn: (() => void) | null = null;
+let removeBtn: (() => void) | undefined;
 let buttonsVisible = false;
+let syncTimer: number | undefined;
+const hiddenByPlugin = new Map<string, { slot: string; id: string; owner: string }>();
 
-function applyChatButtonsVisibility(visible: boolean): number {
-    let changed = 0;
-    for (const entry of ui.chatButtons.list()) {
-        if (entry.id === "hide-chat-buttons") continue;
-        if (ui.setHidden(entry.slot, entry.id, !visible, entry.owner)) changed++;
+function buttonState() {
+    return {
+        icon: buttonsVisible ? "icons/Eye.svg" : "icons/EyeSlash.svg",
+        tooltip: buttonsVisible ? "Hide Chat Buttons" : "Show Chat Buttons",
+        active: buttonsVisible,
+        color: buttonsVisible && settings.store.color ? "danger" : "default",
+    };
+}
+
+function refreshButton() {
+    if (removeBtn) ui.chatButtons.update(BUTTON_ID, buttonState());
+}
+
+function restoreButtons() {
+    for (const entry of hiddenByPlugin.values()) ui.setHidden(entry.slot, entry.id, false, entry.owner);
+    hiddenByPlugin.clear();
+}
+
+function applyVisibility() {
+    if (buttonsVisible) {
+        restoreButtons();
+    } else {
+        for (const entry of ui.chatButtons.list() as (Equicord.UiExtensionEntry & { hidden?: boolean })[]) {
+            if (entry.id === BUTTON_ID || entry.hidden) continue;
+            if (ui.setHidden(entry.slot, entry.id, true, entry.owner)) hiddenByPlugin.set(`${entry.owner}:${entry.id}`, entry);
+        }
     }
-    return changed;
+    refreshButton();
 }
 
 definePlugin({
@@ -33,27 +63,25 @@ definePlugin({
     settings,
 
     start() {
-        buttonsVisible = Boolean(settings.store.open);
-        removeBtn = ui.chatButtons.add("hide-chat-buttons", {
-            label: "Toggle Chat Buttons",
-            open: settings.store.open,
+        buttonsVisible = settings.store.open;
+        removeBtn = ui.chatButtons.add(BUTTON_ID, {
+            ...buttonState(),
             onClick() {
                 buttonsVisible = !buttonsVisible;
                 settings.store.open = buttonsVisible;
-                const affected = applyChatButtonsVisibility(buttonsVisible);
-                native.showToast?.(
-                    buttonsVisible
-                        ? `HideChatButtons: showing ${affected} chat button(s)`
-                        : `HideChatButtons: hid ${affected} chat button(s)`,
-                    "info",
-                );
+                applyVisibility();
             },
         });
+        applyVisibility();
+        syncTimer = setInterval(() => {
+            if (!buttonsVisible) applyVisibility();
+        }, 2000);
     },
 
     stop() {
-        applyChatButtonsVisibility(true);
+        clearInterval(syncTimer);
+        restoreButtons();
         removeBtn?.();
-        removeBtn = null;
+        removeBtn = undefined;
     },
 });

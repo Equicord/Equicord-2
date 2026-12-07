@@ -10,6 +10,7 @@ definePlugin({
 
     start() {
         removeSlot = ui.serverList.add("server-search", {
+            icon: "icons/MagnifyingGlass.svg",
             label: "Search Servers",
             onClick(event) {
                 const guilds = stores.guilds()
@@ -30,14 +31,16 @@ definePlugin({
                 ui.modals.confirm({
                     title: `Joined Servers (${guilds.length})`,
                     body: lines.join("\n"),
-                    confirmText: current ? "Copy Current Server URL" : "Copy Server Links",
+                    confirmText: current ? "Open Current Server" : "Copy Server Links",
                     onConfirm() {
-                        const text = current
-                            ? `https://discord.com/channels/${current.id}`
-                            : guilds.map(g => `${g.name || g.id} — https://discord.com/channels/${g.id}`).join("\n");
+                        if (current) {
+                            native.openExternal?.(`https://discord.com/channels/${current.id}`);
+                            return;
+                        }
+                        const text = guilds.map(g => `${g.name || g.id} — https://discord.com/channels/${g.id}`).join("\n");
                         native.copyToClipboard?.(text);
                         native.showToast?.(
-                            current ? `Copied URL for ${current.name || current.id}` : `Copied ${guilds.length} server links`,
+                            `Copied ${guilds.length} server links`,
                             "success",
                         );
                     },

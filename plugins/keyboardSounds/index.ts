@@ -1,9 +1,20 @@
 const { OptionType, definePlugin, definePluginSettings, native } = equicord;
 
-const PACK_SOUNDS: Record<string, string> = {
-    operagx: "https://github.com/Equicord/Equibored/raw/main/sounds/keyboardSounds/operagx/click1.wav",
-    osu: "https://github.com/Equicord/Equibored/raw/main/sounds/keyboardSounds/osu/key-press-1.wav",
+const base = "https://raw.githubusercontent.com/Equicord/Equibored/main/sounds/keyboardSounds";
+const packs = {
+    operagx: { keys: ["click1.wav", "click2.wav", "click3.wav"], enter: [] },
+    osu: { keys: ["key-press-1.mp3", "key-press-2.mp3", "key-press-3.mp3", "key-press-4.mp3"], enter: ["key-confirm.mp3"] },
 };
+
+function playSound(enter: boolean) {
+    const volume = Math.max(0, Math.min(100, settings.store.volume)) / 100;
+    if (!volume) return;
+    const name = settings.store.soundPack === "osu" ? "osu" : "operagx";
+    const pack = packs[name];
+    const files = enter && pack.enter.length ? pack.enter : pack.keys;
+    const file = files[Math.floor(Math.random() * files.length)];
+    native.playAudio?.(`${base}/${name}/${file}`, volume);
+}
 
 const settings = definePluginSettings({
     volume: {
@@ -20,23 +31,25 @@ const settings = definePluginSettings({
             { label: "osu!", value: "osu" },
         ],
     },
+    preview: {
+        type: OptionType.COMPONENT,
+        render(): Equicord.UiNode {
+            return { type: "button", id: "preview-keyboard-sound", label: "Preview sound", action: "preview" };
+        },
+        onAction(action: string) {
+            if (action === "preview") playSound(false);
+        },
+    },
 });
 
 definePlugin({
     name: "KeyboardSounds",
-    description: "Adds OperaGX or osu! sound effects when typing on your keyboard.",
+    description: "Plays OperaGX or osu! keyboard sounds when you send a message.",
     tags: ["Fun"],
     authors: [
         { name: "HypedDomi", id: "354191516979429376" },
         { name: "Etorix", id: "94597845868355584" },
     ],
     settings,
-
-    onBeforeMessageSend() {
-        const pack = settings.store.soundPack || "operagx";
-        const vol = Math.max(0, Math.min(1, (Number(settings.store.volume) || 100) / 100));
-        if (vol > 0) {
-            native.playAudio?.(PACK_SOUNDS[pack] ?? PACK_SOUNDS.operagx, vol);
-        }
-    },
+    onBeforeMessageSend() { playSound(true); },
 });

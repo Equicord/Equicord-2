@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native, RestAPI } = equicord;
 
 const settings = definePluginSettings({
     nitroFirst: {
@@ -21,7 +21,7 @@ function encode3y3(primaryHex: string, accentHex: string): string {
             out += String.fromCodePoint(code + 0xe0000);
         }
     }
-    return out;
+    return ` ${out}`;
 }
 
 function decode3y3(text: string): [string, string] | null {
@@ -32,8 +32,8 @@ function decode3y3(text: string): [string, string] | null {
             decoded += String.fromCodePoint(cp - 0xe0000);
         }
     }
-    const m = decoded.match(/\[#([0-9a-fA-F]{6}),#([0-9a-fA-F]{6})\]/);
-    return m ? [`#${m[1].toLowerCase()}`, `#${m[2].toLowerCase()}`] : null;
+    const m = decoded.match(/\[#([0-9a-fA-F]{1,6}),#([0-9a-fA-F]{1,6})\]/);
+    return m ? [`#${m[1].toLowerCase().padStart(6, "0")}`, `#${m[2].toLowerCase().padStart(6, "0")}`] : null;
 }
 
 let removeSection: (() => void) | null = null;
@@ -50,36 +50,42 @@ definePlugin({
 
     start() {
         removeSection = ui.profileSections.add("fake-profile-themes", {
+            icon: "icons/PaintPalette.svg",
             label: "Fake Profile Theme",
             nitroFirst: settings.store.nitroFirst,
-            onClick(event) {
+            async onClick(event) {
                 const userId = event.userId || stores.me()?.id || "";
-                const user = userId ? stores.user(userId) : undefined;
-                const bio = typeof user?.bio === "string" ? user.bio : "";
-                const decoded = bio ? decode3y3(bio) : null;
-                if (decoded) {
-                    const tag = encode3y3(decoded[0], decoded[1]);
-                    native.copyToClipboard?.(tag);
-                    ui.modals.alert(
-                        "FakeProfileThemes",
-                        `Decoded 3y3 theme for ${user?.username || userId}:\nPrimary: ${decoded[0]}\nAccent: ${decoded[1]}\nPriority: ${settings.store.nitroFirst ? "Nitro colors" : "Fake colors"}\n\nCopied invisible 3y3 tag to clipboard.`,
-                    );
+                if (!userId) return;
+                const user = stores.user(userId);
+                let profile = user;
+                try {
+                    const { body } = await RestAPI.get<{ user_profile?: Record<string, any> }>({
+                        url: `/users/${userId}/profile`,
+                        query: event.guildId ? { guild_id: event.guildId } : undefined,
+                    });
+                    profile = body?.user_profile ?? user;
+                } catch {
+                    // The cached profile may still contain theme colors.
+                }
+                const fake = typeof profile?.bio === "string" ? decode3y3(profile.bio) : null;
+                const raw = profile?.theme_colors;
+                const nitro = Array.isArray(raw) && raw.length >= 2
+                    ? raw.slice(0, 2).map(color => `#${(Number(color) & 0xffffff).toString(16).padStart(6, "0")}`)
+                    : null;
+                const pair = settings.store.nitroFirst ? nitro ?? fake : fake ?? nitro;
+                ui.profileSections.update("fake-profile-themes", { nitroFirst: settings.store.nitroFirst });
+                if (!pair) {
+                    native.showToast?.("This profile has no theme colors.", "info");
                     return;
                 }
-                const themeColors: number[] | undefined = Array.isArray(user?.theme_colors) ? user.theme_colors : undefined;
-                if (themeColors && themeColors.length >= 2) {
-                    const c1 = (themeColors[0] & 0xffffff).toString(16).padStart(6, "0");
-                    const c2 = (themeColors[1] & 0xffffff).toString(16).padStart(6, "0");
-                    const tag = encode3y3(c1, c2);
-                    native.copyToClipboard?.(tag);
-                    native.showToast?.(`FakeProfileThemes: copied 3y3 tag for #${c1} / #${c2}`, "success");
-                    return;
-                }
-                settings.store.nitroFirst = !settings.store.nitroFirst;
-                native.showToast?.(
-                    `FakeProfileThemes: priority set to ${settings.store.nitroFirst ? "Nitro colors" : "Fake colors"} (use /faketheme <#primary> <#accent>)`,
-                    "info",
-                );
+                ui.modals.confirm({
+                    title: "Profile Theme",
+                    body: `Primary ${pair[0]} · Accent ${pair[1]}`,
+                    confirmText: "Copy 3y3",
+                    onConfirm() {
+                        native.copyToClipboard?.(encode3y3(pair[0], pair[1]));
+                    },
+                });
             },
         });
     },

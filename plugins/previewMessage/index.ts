@@ -1,6 +1,11 @@
-const { definePlugin, ui, messages } = equicord;
+const { definePlugin, ui, native } = equicord;
 
-let removeBtn: (() => void) | null = null;
+let removeBtn: (() => void) | undefined;
+
+function preview(text?: string) {
+    if (text?.trim()) ui.modals.alert("Message Preview", text);
+    else ui.modals.alert("Message Preview", "Copy the draft text to your clipboard to preview it.");
+}
 
 definePlugin({
     name: "PreviewMessage",
@@ -10,39 +15,24 @@ definePlugin({
 
     start() {
         removeBtn = ui.chatButtons.add("preview-message", {
-            label: "Preview",
-            tooltip: "Preview message draft",
-            onClick() {
-                ui.modals.alert(
-                    "Preview Message",
-                    "Use /preview <message> in chat to render a local preview without sending it to the channel.",
-                );
-            },
+            icon: "icons/Eye.svg",
+            tooltip: "Preview Clipboard Text",
+            onClick: () => preview(native.readClipboard?.()),
         });
     },
 
     stop() {
         removeBtn?.();
-        removeBtn = null;
+        removeBtn = undefined;
     },
 
-    commands: [
-        {
-            name: "preview",
-            description: "Preview a draft message locally without sending it to the channel",
-            usage: "/preview <message>",
-            execute(ctx) {
-                const draft = ctx.rawArgs.trim();
-                if (!draft) {
-                    messages.sendBotMessage(ctx.channelId, "Usage: /preview <message>");
-                    return { cancel: true };
-                }
-                messages.sendBotMessage(ctx.channelId, {
-                    title: "Message Preview",
-                    content: draft,
-                });
-                return { cancel: true };
-            },
+    commands: [{
+        name: "preview",
+        description: "Preview text locally without sending it",
+        usage: "/preview <message>",
+        execute(ctx) {
+            preview(ctx.rawArgs);
+            return { cancel: true };
         },
-    ],
+    }],
 });

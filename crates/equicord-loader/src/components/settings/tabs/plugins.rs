@@ -1216,19 +1216,47 @@ pub(crate) fn render_extension_node(
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             g.switch_with(token, label, desc, value, disabled, ext_node_switch)
         }
+        "icon" => {
+            if let Some(icon_path) = g.valid_icon(node) {
+                let icon_path = intern(icon_path.to_owned());
+                let size = node["size"].as_f64().unwrap_or(16.0) as f32;
+                let (color, hover, _) = Gpui::slot_icon_colors(node);
+                g.hover_icon(icon_path, size, color, hover)
+            } else {
+                g.div()
+            }
+        }
         "button" => {
             let action = node["action"].as_str().unwrap_or("click");
             let token = intern(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
-            let label = intern(node["label"].as_str().unwrap_or_default().to_owned());
-            let variant = match node["variant"].as_str() {
-                Some("primary") => PRIMARY,
-                Some("danger") => DANGER,
-                Some("danger_secondary") => DANGER_SECONDARY,
-                Some("positive") => POSITIVE,
-                _ => SECONDARY,
-            };
+            let raw_label = node["label"].as_str().unwrap_or_default().trim();
+            let icon = g.valid_icon(node).map(|s| intern(s.to_owned()));
             let disabled = node["disabled"].as_bool().unwrap_or(false);
-            g.button_for_with(g.div(), token, label, variant, SMALL, disabled, ext_node_button)
+            if let (Some(icon_path), true, false) = (icon, raw_label.is_empty(), disabled) {
+                let tooltip = intern(
+                    node["tooltip"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(action)
+                        .to_owned(),
+                );
+                let (color, hover, bg) = Gpui::slot_icon_colors(node);
+                g.slot_icon_button(token, tooltip, icon_path, 26.0, 16.0, 4.0, color, hover, bg, ext_node_button)
+            } else {
+                let label = intern(raw_label.to_owned());
+                let variant = match node["variant"].as_str() {
+                    Some("primary") => PRIMARY,
+                    Some("danger") => DANGER,
+                    Some("danger_secondary") => DANGER_SECONDARY,
+                    Some("positive") => POSITIVE,
+                    _ => SECONDARY,
+                };
+                if !disabled && icon.is_some() {
+                    g.button_for_icon(g.div(), token, label, variant, SMALL, icon, ext_node_button)
+                } else {
+                    g.button_for_with(g.div(), token, label, variant, SMALL, disabled, ext_node_button)
+                }
+            }
         }
         _ => g.div(),
     }

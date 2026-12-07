@@ -152,13 +152,30 @@ extern "C" fn eq_user_area_post(out: *mut [[u64; 4]; 2]) {
             row = g.child(row, rendered);
             continue;
         }
-        let label = intern(&short_label(entry, 16));
         let arg = intern(&format!("user_area\x1f{}\x1f{}", entry.owner, entry.id));
-        let icon = entry.meta["icon"]
-            .as_str()
-            .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
-            .map(intern);
-        row = g.button_for_icon(row, arg, label, 1, 0, icon, on_user_area_click);
+        let icon = g.valid_icon(&entry.meta).map(intern);
+        let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
+        if let (Some(icon_path), false) = (icon, show_label) {
+            let tooltip = intern(&short_label(entry, 32));
+            let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+            let btn = g.slot_icon_button(
+                arg,
+                tooltip,
+                icon_path,
+                32.0,
+                20.0,
+                6.0,
+                color,
+                hover,
+                bg,
+                on_user_area_click,
+            );
+            row = g.child(row, btn);
+        } else {
+            let label = intern(&short_label(entry, 16));
+            let variant = Gpui::slot_button_variant(&entry.meta);
+            row = g.button_for_icon(row, arg, label, variant, 0, icon, on_user_area_click);
+        }
     }
 
     let row = g.push_any(row, first);

@@ -59,6 +59,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Adds a chatbar button to quickly switch channel opening position.",
         default: false,
+        onChange: syncButton,
     },
     clearSavedHistory: {
         type: OptionType.COMPONENT,
@@ -82,7 +83,31 @@ const settings = definePluginSettings({
     },
 });
 
-let removeBtn: (() => void) | null = null;
+let removeBtn: (() => void) | undefined;
+let removeMenu: (() => void) | undefined;
+
+function openingPosition() {
+    return SCROLL_MODES.find(mode => mode.value === settings.store.channelOpenScrollMode)?.label ?? "Channel Opening Position";
+}
+
+function syncButton() {
+    if (!settings.store.addChatbarButton) {
+        removeBtn?.();
+        removeBtn = undefined;
+        return;
+    }
+    if (removeBtn) return;
+    removeBtn = ui.chatButtons.add("better-backreading", {
+        icon: "icons/Clock.svg",
+        tooltip: openingPosition(),
+        onClick() {
+            const current = settings.store.channelOpenScrollMode;
+            const idx = SCROLL_MODES.findIndex(mode => mode.value === current);
+            settings.store.channelOpenScrollMode = SCROLL_MODES[(idx + 1) % SCROLL_MODES.length].value;
+            ui.chatButtons.update("better-backreading", { tooltip: openingPosition() });
+        },
+    });
+}
 
 definePlugin({
     name: "BetterBackreading",
@@ -92,30 +117,35 @@ definePlugin({
     settings,
 
     start() {
-        removeBtn = ui.chatButtons.add("better-backreading", {
-            label: "Channel Opening Position",
-            onClick(event) {
-                const current = settings.store.channelOpenScrollMode;
-                const idx = SCROLL_MODES.findIndex(m => m.value === current);
-                const next = SCROLL_MODES[(idx + 1) % SCROLL_MODES.length];
-                settings.store.channelOpenScrollMode = next.value;
-
-                if (event.channelId) {
-                    const recent = stores.messages(event.channelId, 1);
-                    const latestId = recent[0]?.id;
-                    if (latestId) {
-                        const saved = storage.get<Record<string, string>>(HISTORY_KEY, {});
-                        storage.set(HISTORY_KEY, { ...saved, [event.channelId]: String(latestId) });
-                    }
-                }
-
-                native.showToast?.(`Channel opening position: ${next.label}`, "info");
+        syncButton();
+        removeMenu = ui.contextMenus.add("message", {
+            id: "better-backreading-save",
+            icon: "icons/Pin.svg",
+            label: "Save Reading Position",
+            onClick({ channelId, messageId }) {
+                if (!channelId || !messageId) return;
+                const saved = storage.get<Record<string, string>>(HISTORY_KEY, {});
+                storage.set(HISTORY_KEY, { ...saved, [channelId]: messageId });
             },
         });
     },
 
     stop() {
         removeBtn?.();
-        removeBtn = null;
+        removeMenu?.();
+        removeBtn = removeMenu = undefined;
     },
+
+    commands: [{
+        name: "backread",
+        description: "Jump to the saved reading position in the current channel",
+        execute({ channelId }) {
+            const messageId = storage.get<Record<string, string>>(HISTORY_KEY, {})[channelId];
+            if (!messageId) return { reply: "Right-click a message to save a reading position." };
+            if (!native.openExternal) return { reply: "Opening Discord links is unavailable on this build." };
+            const guildId = stores.channel(channelId)?.guild_id ?? "@me";
+            native.openExternal(`discord://-/channels/${guildId}/${channelId}/${messageId}`);
+            return { cancel: true };
+        },
+    }],
 });

@@ -1,32 +1,52 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI, native } = equicord;
+import { DeeplLanguages, GoogleLanguages, KagiLanguages, deeplLanguageToGoogleLanguage } from "./languages";
 
-const LANGUAGES = [
-    { label: "Detect language", value: "auto" },
-    { label: "English", value: "en" },
-    { label: "Spanish", value: "es" },
-    { label: "French", value: "fr" },
-    { label: "German", value: "de" },
-    { label: "Italian", value: "it" },
-    { label: "Portuguese", value: "pt" },
-    { label: "Russian", value: "ru" },
-    { label: "Japanese", value: "ja" },
-    { label: "Korean", value: "ko" },
-    { label: "Chinese (Simplified)", value: "zh-CN" },
-    { label: "Arabic", value: "ar" },
-    { label: "Dutch", value: "nl" },
-    { label: "Polish", value: "pl" },
-    { label: "Turkish", value: "tr" },
-] as const;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, native, stores, ui } = equicord;
 
-const OUTPUT_LANGUAGES = LANGUAGES.filter(l => l.value !== "auto");
+const BUTTON_ID = "translate";
+const ICON = "icons/Language.svg";
+
+function languageOptions(source: boolean) {
+    const provider = settings.store.service;
+    const languages = provider === "kagi" ? KagiLanguages : provider === "google" ? GoogleLanguages : DeeplLanguages;
+    return Object.entries(languages)
+        .filter(([value]) => source || (value !== "auto" && value !== ""))
+        .map(([value, label]) => ({ label, value }));
+}
+
+function resetLanguageDefaults() {
+    const deepL = settings.store.service.startsWith("deepl");
+    settings.store.receivedInput = settings.store.sentInput = deepL ? "" : "auto";
+    settings.store.receivedOutput = settings.store.sentOutput = deepL ? "en-us" : "en";
+}
 
 async function translateText(text: string, from: string, to: string): Promise<string> {
     const service = settings.store.service;
+    if (service === "kagi") {
+        const token = settings.store.kagiSession.trim();
+        if (!token) throw new Error("Kagi session token is not configured.");
+
+        const response = await fetch("https://translate.kagi.com/api/translate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Cookie: `kagi_session=${token}` },
+            body: JSON.stringify({ text, from: from || "auto", to, model: "standard" }),
+        });
+        if (response.status === 401) throw new Error("Invalid or expired Kagi session token.");
+        if (!response.ok) throw new Error(`Kagi Translate HTTP ${response.status}`);
+        const data = await response.json<{ translation?: string }>();
+        if (!data.translation) throw new Error("Kagi did not return a translation.");
+        return data.translation;
+    }
+
     if (service === "deepl" || service === "deepl-pro") {
         const key = settings.store.deeplApiKey.trim();
-        if (!key) throw new Error("DeepL API key is not configured.");
+        if (!key) {
+            settings.store.service = "google";
+            resetLanguageDefaults();
+            native.showToast?.("DeepL API key is not set. Resetting to Google Translate.", "warning");
+            return googleTranslate(text, deeplLanguageToGoogleLanguage(from), deeplLanguageToGoogleLanguage(to));
+        }
         const host = service === "deepl-pro" ? "api.deepl.com" : "api-free.deepl.com";
-        const body: Record<string, unknown> = { text: [text], target_lang: to.toUpperCase().split("-")[0] };
+        const body: Record<string, unknown> = { text: [text], target_lang: (to === "en" ? "en-us" : to === "pt" ? "pt-br" : to).toUpperCase() };
         if (from && from !== "auto") body.source_lang = from.toUpperCase().split("-")[0];
         const res = await fetch(`https://${host}/v2/translate`, {
             method: "POST",
@@ -36,11 +56,21 @@ async function translateText(text: string, from: string, to: string): Promise<st
             },
             body: JSON.stringify(body),
         });
+        if (res.status === 456) {
+            native.showToast?.("DeepL API quota exceeded. Falling back to Google Translate.", "warning");
+            return googleTranslate(text, deeplLanguageToGoogleLanguage(from), deeplLanguageToGoogleLanguage(to));
+        }
         if (!res.ok) throw new Error(`DeepL HTTP ${res.status}`);
         const data = await res.json();
-        return data?.translations?.[0]?.text ?? text;
+        const translated = data?.translations?.[0]?.text;
+        if (typeof translated !== "string") throw new Error("DeepL did not return a translation.");
+        return translated;
     }
 
+    return googleTranslate(text, from, to);
+}
+
+async function googleTranslate(text: string, from: string, to: string): Promise<string> {
     const url =
         "https://translate.googleapis.com/translate_a/single?" +
         new URLSearchParams({
@@ -91,8 +121,9 @@ const settings = definePluginSettings({
             { label: "Google Translate", value: "google", default: true },
             { label: "DeepL Free - API key required", value: "deepl" },
             { label: "DeepL Pro - API key required", value: "deepl-pro" },
-            { label: "Kagi Translate - API key required", value: "kagi" },
+            { label: "Kagi Translate - session token required", value: "kagi" },
         ],
+        onChange: resetLanguageDefaults,
     },
     deeplApiKey: {
         type: OptionType.STRING,
@@ -108,11 +139,17 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Automatically translate your messages before sending.",
         default: false,
+        onChange: refreshButton,
     },
     showAutoTranslateTooltip: {
         type: OptionType.BOOLEAN,
         description: "Show a tooltip on the chat bar button when a message is auto-translated",
         default: true,
+    },
+    dismissedAutoTranslateAlert: {
+        type: OptionType.BOOLEAN,
+        default: false,
+        hidden: true,
     },
     manageTranslateSettings: {
         type: OptionType.COMPONENT,
@@ -129,7 +166,7 @@ const settings = definePluginSettings({
                     gap: 12,
                     children: [
                         { type: "text", text: "Sent From", size: 13, weight: 600, color: "muted", width: 136 },
-                        { type: "select", id: "tr-sent-in", value: settings.store.sentInput, options: LANGUAGES, grow: true, action: "sentInput" },
+                        { type: "select", id: "tr-sent-in", value: settings.store.sentInput, options: languageOptions(true), grow: true, action: "sentInput" },
                     ],
                 },
                 {
@@ -137,7 +174,7 @@ const settings = definePluginSettings({
                     gap: 12,
                     children: [
                         { type: "text", text: "Sent To", size: 13, weight: 600, color: "muted", width: 136 },
-                        { type: "select", id: "tr-sent-out", value: settings.store.sentOutput, options: OUTPUT_LANGUAGES, grow: true, action: "sentOutput" },
+                        { type: "select", id: "tr-sent-out", value: settings.store.sentOutput, options: languageOptions(false), grow: true, action: "sentOutput" },
                     ],
                 },
                 {
@@ -145,7 +182,7 @@ const settings = definePluginSettings({
                     gap: 12,
                     children: [
                         { type: "text", text: "Received From", size: 13, weight: 600, color: "muted", width: 136 },
-                        { type: "select", id: "tr-recv-in", value: settings.store.receivedInput, options: LANGUAGES, grow: true, action: "receivedInput" },
+                        { type: "select", id: "tr-recv-in", value: settings.store.receivedInput, options: languageOptions(true), grow: true, action: "receivedInput" },
                     ],
                 },
                 {
@@ -153,13 +190,13 @@ const settings = definePluginSettings({
                     gap: 12,
                     children: [
                         { type: "text", text: "Received To", size: 13, weight: 600, color: "muted", width: 136 },
-                        { type: "select", id: "tr-recv-out", value: settings.store.receivedOutput, options: OUTPUT_LANGUAGES, grow: true, action: "receivedOutput" },
+                        { type: "select", id: "tr-recv-out", value: settings.store.receivedOutput, options: languageOptions(false), grow: true, action: "receivedOutput" },
                     ],
                 },
             ],
         }),
         onAction: (action, value) => {
-            if (!value) return;
+            if (value === undefined) return;
             if (action === "sentInput") settings.store.sentInput = value;
             else if (action === "sentOutput") settings.store.sentOutput = value;
             else if (action === "receivedInput") settings.store.receivedInput = value;
@@ -167,6 +204,63 @@ const settings = definePluginSettings({
         },
     },
 });
+
+const removeSlots: (() => void)[] = [];
+let tooltipTimer: number | undefined;
+
+function buttonState() {
+    const active = settings.store.autoTranslate;
+    return { icon: ICON, active, color: active ? "brand" : "default", tooltip: "Open Translate" };
+}
+
+function refreshButton() {
+    ui.chatButtons.update(BUTTON_ID, buttonState());
+}
+
+function setAutoTranslate(active: boolean) {
+    settings.store.autoTranslate = active;
+    refreshButton();
+    if (active && !settings.store.dismissedAutoTranslateAlert) {
+        settings.store.dismissedAutoTranslateAlert = true;
+        ui.modals.alert("Auto-Translate Enabled", "Your messages will be translated by the selected provider before sending.");
+    }
+}
+
+function showTranslationError(error: unknown) {
+    native.showToast?.(`Translate failed: ${error instanceof Error ? error.message : String(error)}`, "danger");
+}
+
+async function translateMessage({ channelId, messageId }: Equicord.UiClickEvent) {
+    if (!channelId || !messageId) return;
+    try {
+        const message = stores.message(channelId, messageId)
+            ?? (await RestAPI.get(`/channels/${channelId}/messages/${messageId}`)).body;
+        const text = message.content || message.message_snapshots?.[0]?.message?.content
+            || message.embeds?.find((embed: { type: string }) => embed.type === "auto_moderation_message")?.description;
+        if (!text?.trim()) {
+            native.showToast?.("This message has no text to translate.", "info");
+            return;
+        }
+        ui.modals.alert("Translation", await translateText(text, settings.store.receivedInput, settings.store.receivedOutput));
+    } catch (error) {
+        showTranslationError(error);
+    }
+}
+
+async function translateAndSend(channelId: string, text: string, message: Equicord.OutgoingMessage, target: string, fallback: boolean) {
+    let content: string;
+    try {
+        content = await translateText(text, settings.store.sentInput, target);
+    } catch (error) {
+        showTranslationError(error);
+        if (!fallback) return;
+        content = text;
+    }
+    await RestAPI.post({
+        url: `/channels/${channelId}/messages`,
+        body: { content, flags: message.flags ?? 0, ...(message.nonce ? { nonce: message.nonce } : {}) },
+    });
+}
 
 definePlugin({
     name: "Translate",
@@ -179,24 +273,54 @@ definePlugin({
     tags: ["Chat", "Utility"],
     settings,
 
+    start() {
+        removeSlots.push(
+            ui.chatButtons.add(BUTTON_ID, {
+                ...buttonState(),
+                onClick() {
+                    const active = settings.store.autoTranslate;
+                    const from = languageOptions(true).find(option => option.value === settings.store.sentInput)?.label ?? settings.store.sentInput;
+                    const to = languageOptions(false).find(option => option.value === settings.store.sentOutput)?.label ?? settings.store.sentOutput;
+                    ui.modals.confirm({
+                        title: "Translate",
+                        body: `Outgoing messages: ${from} → ${to}. Choose languages under Translate in plugin settings.`,
+                        confirmText: active ? "Disable Auto-Translate" : "Enable Auto-Translate",
+                        onConfirm: () => setAutoTranslate(!active),
+                    });
+                },
+            }),
+            ui.messagePopover.add(BUTTON_ID, { icon: ICON, label: "Translate", tooltip: "Translate", onClick: translateMessage }),
+            ui.contextMenus.add("message", { id: BUTTON_ID, icon: ICON, label: "Translate", onClick: translateMessage }),
+        );
+    },
+
+    stop() {
+        clearTimeout(tooltipTimer);
+        removeSlots.splice(0).forEach(remove => remove());
+    },
+
+    commands: [{
+        name: "translate",
+        description: "Translate text into the configured outgoing language and send it",
+        usage: "/translate [language] <text>",
+        execute(ctx) {
+            if (!ctx.rawArgs) return { reply: "Usage: /translate [language] <text>" };
+            const explicit = ctx.args.length > 1 ? languageOptions(false).find(option => option.value === ctx.args[0]) : undefined;
+            const text = explicit ? ctx.rawArgs.slice(explicit.value.length).trimStart() : ctx.rawArgs;
+            void translateAndSend(ctx.channelId, text, ctx.message, explicit?.value ?? settings.store.sentOutput, false)
+                .catch(showTranslationError);
+            return { cancel: true };
+        },
+    }],
+
     onBeforeMessageSend(channelId, message) {
-        const raw = message.content?.trim();
-        if (!raw) return;
-
-        const cmd = raw.match(/^\/translate\s+([\s\S]+)$/i);
-        if (cmd) {
-            const text = cmd[1].trim();
-            translateText(text, settings.store.sentInput, settings.store.sentOutput)
-                .then(translated => RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content: translated } }))
-                .catch(err => native.showToast?.(`Translate failed: ${err?.message ?? err}`));
-            return { cancel: true };
+        if (!settings.store.autoTranslate || !message.content.trim() || message.content.startsWith("/")) return;
+        if (settings.store.showAutoTranslateTooltip) {
+            ui.chatButtons.update(BUTTON_ID, { tooltip: "Auto-Translate Enabled" });
+            clearTimeout(tooltipTimer);
+            tooltipTimer = setTimeout(refreshButton, 2000);
         }
-
-        if (settings.store.autoTranslate && !raw.startsWith("/")) {
-            translateText(raw, settings.store.sentInput, settings.store.sentOutput)
-                .then(translated => RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content: translated } }))
-                .catch(() => RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content: raw } }));
-            return { cancel: true };
-        }
+        void translateAndSend(channelId, message.content, message, settings.store.sentOutput, true).catch(showTranslationError);
+        return { cancel: true };
     },
 });

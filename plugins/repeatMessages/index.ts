@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
 
 const cleanups: (() => void)[] = [];
@@ -12,11 +14,10 @@ definePlugin({
     ],
 
     start() {
-        const repeatTarget = (event: { channelId?: string; messageId?: string }) => {
-            const channelId = event.channelId || stores.channels()[0]?.id || "";
-            if (!channelId) { native.showToast?.("RepeatMessages: no active channel", "warning"); return; }
-            const target = (event.messageId && stores.message(channelId, event.messageId))
-                || stores.messages(channelId, 1)[0];
+        const repeatTarget = async (event: Equicord.UiClickEvent) => {
+            const channelId = event.channelId;
+            if (!channelId) return;
+            const target = await getContextMessage(event);
             if (!target || typeof target.content !== "string" || !target.content.trim()) {
                 native.showToast?.("RepeatMessages: no text message to repeat", "warning");
                 return;
@@ -26,8 +27,8 @@ definePlugin({
                 .catch(() => native.showToast?.("RepeatMessages: failed to send", "danger"));
         };
         cleanups.push(
-            ui.contextMenus.add("message", { id: "vc-repeat-message", label: "Repeat", onClick: repeatTarget }),
-            ui.messagePopover.add("repeat-message", { label: "Repeat", onClick: repeatTarget }),
+            ui.contextMenus.add("message", { icon: "icons/Retry.svg", id: "vc-repeat-message", label: "Repeat", onClick: repeatTarget }),
+            ui.messagePopover.add("repeat-message", { icon: "icons/Retry.svg", tooltip: "Repeat Message", label: "Repeat", onClick: repeatTarget }),
         );
     },
 

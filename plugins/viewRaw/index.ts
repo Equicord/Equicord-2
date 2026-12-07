@@ -1,6 +1,44 @@
 import { getContextMessage } from "./messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
+
+const SENSITIVE_KEYS = new Set([
+    "email",
+    "phone",
+    "token",
+    "mfa_enabled",
+    "storeCountry",
+    "store_country",
+    "personalConnectionId",
+    "personal_connection_id",
+]);
+
+let running = false;
+let removeMessageContext: (() => void) | null = null;
+const cleanups: (() => void)[] = [];
+
+function getPopoverTooltip(): string {
+    return settings.store.clickMethod === "Right"
+        ? "Copy Raw (Click)"
+        : "View Raw";
+}
+
+function syncMessageContextMenu(): void {
+    if (!running) return;
+    if (settings.store.messageContextMenu) {
+        if (!removeMessageContext) {
+            removeMessageContext = ui.contextMenus.add("message", {
+                icon: "icons/AngleBrackets.svg",
+                id: "vc-view-message-raw",
+                label: "View Raw",
+                onClick: handleViewRaw("message"),
+            });
+        }
+    } else if (removeMessageContext) {
+        removeMessageContext();
+        removeMessageContext = null;
+    }
+}
 
 const settings = definePluginSettings({
     clickMethod: {
@@ -10,11 +48,21 @@ const settings = definePluginSettings({
             { label: "Left Click to view the raw content.", value: "Left", default: true },
             { label: "Right click to view the raw content.", value: "Right" },
         ],
+        onChange() {
+            if (!running) return;
+            ui.messagePopover.update("view-raw", {
+                tooltip: getPopoverTooltip(),
+                clickMethod: settings.store.clickMethod,
+            });
+        },
     },
     messageContextMenu: {
         description: "Show in message context menu",
         type: OptionType.BOOLEAN,
         default: false,
+        onChange() {
+            syncMessageContextMenu();
+        },
     },
     sortKeys: {
         description: "Alphabetically sort the keys of the raw data.",
@@ -28,13 +76,11 @@ const settings = definePluginSettings({
     },
 });
 
-const SENSITIVE_KEYS = new Set(["email", "phone", "token", "mfa_enabled", "storeCountry", "store_country", "personalConnectionId", "personal_connection_id"]);
-
 function sanitize(value: any): any {
     if (Array.isArray(value)) return value.map(sanitize);
     if (!value || typeof value !== "object") return value;
     const keys = Object.keys(value);
-    if (settings.store.sortKeys) keys.sort();
+    if (settings.store.sortKeys) keys.sort((a, b) => a.localeCompare(b));
     const out: Record<string, any> = {};
     for (const k of keys) {
         if (settings.store.stripSensitiveData && SENSITIVE_KEYS.has(k)) continue;
@@ -43,7 +89,84 @@ function sanitize(value: any): any {
     return out;
 }
 
-const cleanups: (() => void)[] = [];
+function cleanMessage(msg: Record<string, any>): Record<string, any> {
+    const copy = sanitize(msg);
+    if (copy && typeof copy === "object") {
+        delete copy.editHistory;
+        delete copy.deleted;
+        delete copy.firstEditTimestamp;
+        if (Array.isArray(copy.attachments)) {
+            for (const att of copy.attachments) {
+                if (att && typeof att === "object") delete att.deleted;
+            }
+        }
+    }
+    return copy;
+}
+
+function handleViewRaw(kind: "message" | "guild" | "channel" | "user" | "profile", fromPopover = false) {
+    return async (event: Equicord.UiClickEvent) => {
+        let data: any;
+        if (kind === "message") {
+            data = await getContextMessage(event);
+        } else if (kind === "guild") {
+            data = event.guildId ? stores.guild(event.guildId) : undefined;
+        } else if (kind === "channel") {
+            data = event.channelId ? stores.channel(event.channelId) : undefined;
+        } else if (kind === "profile") {
+            if (event.userId) {
+                try {
+                    const res = await RestAPI.get({
+                        url: `/users/${event.userId}/profile`,
+                        query: event.guildId ? { guild_id: event.guildId } : undefined,
+                    });
+                    data = res.body;
+                } catch {
+                    data = stores.user(event.userId);
+                }
+            }
+        } else {
+            data = event.userId ? stores.user(event.userId) : undefined;
+        }
+
+        if (!data) {
+            native.showToast?.(`ViewRaw: no ${kind} data in context`, "warning");
+            return;
+        }
+
+        if (kind === "message" && fromPopover && settings.store.clickMethod === "Right") {
+            const content = data.message_snapshots?.[0]?.message?.content ?? data.content;
+            if (typeof content !== "string" || !content) {
+                native.showToast?.("Can't copy empty message.", "danger");
+                return;
+            }
+            native.copyToClipboard?.(content);
+            native.showToast?.("Copied raw message content", "success");
+            return;
+        }
+
+        const cleaned = kind === "message" ? cleanMessage(data) : sanitize(data);
+        const formatted = JSON.stringify(cleaned, null, 4);
+        const rawContent = kind === "message"
+            ? (data.message_snapshots?.[0]?.message?.content ?? data.content)
+            : undefined;
+        const body = typeof rawContent === "string" && rawContent
+            ? `Message Content:\n${rawContent}\n\nMessage Data:\n${formatted}`
+            : formatted;
+        const typeLabel = kind.charAt(0).toUpperCase() + kind.slice(1);
+
+        ui.modals.confirm({
+            title: `Raw ${typeLabel} Data`,
+            body,
+            confirmText: `Copy ${typeLabel} Data`,
+            onConfirm() {
+                if (native.copyToClipboard?.(formatted)) {
+                    native.showToast?.(`${typeLabel} data copied to clipboard!`, "success");
+                }
+            },
+        });
+    };
+}
 
 definePlugin({
     name: "ViewRaw",
@@ -58,53 +181,29 @@ definePlugin({
     settings,
 
     start() {
-        const viewRaw = (kind: "message" | "guild" | "channel" | "user", fromPopover = false) => async (event: Equicord.UiClickEvent) => {
-            const data = kind === "message" ? await getContextMessage(event)
-                : kind === "guild" ? event.guildId && stores.guild(event.guildId)
-                : kind === "channel" ? event.channelId && stores.channel(event.channelId)
-                : event.userId && stores.user(event.userId);
-            if (!data) {
-                native.showToast?.(`ViewRaw: no ${kind} data in context`, "warning");
-                return;
-            }
-            if (kind === "message" && fromPopover && settings.store.clickMethod === "Right") {
-                const content = data.message_snapshots?.[0]?.message?.content ?? data.content;
-                if (typeof content === "string" && content) {
-                    native.copyToClipboard?.(content);
-                    native.showToast?.("Copied raw message content", "success");
-                    return;
-                }
-            }
-            const formatted = JSON.stringify(sanitize(data), null, 4);
-            ui.modals.confirm({
-                title: `Raw ${kind} data`,
-                body: formatted,
-                confirmText: "Copy JSON",
-                onConfirm() {
-                    if (native.copyToClipboard?.(formatted)) {
-                        native.showToast?.("Copied raw JSON", "success");
-                    }
-                },
-            });
-        };
+        running = true;
         cleanups.push(
             ui.messagePopover.add("view-raw", {
                 icon: "icons/AngleBrackets.svg",
-                tooltip: "View Raw",
+                tooltip: getPopoverTooltip(),
                 label: "View Raw",
                 clickMethod: settings.store.clickMethod,
-                onClick: viewRaw("message", true),
+                onClick: handleViewRaw("message", true),
             }),
-            ui.contextMenus.add("guild-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-guild-raw", label: "View Raw", onClick: viewRaw("guild") }),
-            ui.contextMenus.add("channel-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-channel-raw", label: "View Raw", onClick: viewRaw("channel") }),
-            ui.contextMenus.add("user-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-user-raw", label: "View Raw", onClick: viewRaw("user") }),
+            ui.contextMenus.add("guild-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-guild-raw", label: "View Raw", onClick: handleViewRaw("guild") }),
+            ui.contextMenus.add("channel-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-channel-raw", label: "View Raw", onClick: handleViewRaw("channel") }),
+            ui.contextMenus.add("thread-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-thread-raw", label: "View Raw", onClick: handleViewRaw("channel") }),
+            ui.contextMenus.add("gdm-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-gdm-raw", label: "View Raw", onClick: handleViewRaw("channel") }),
+            ui.contextMenus.add("user-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-user-raw", label: "View Raw", onClick: handleViewRaw("user") }),
+            ui.contextMenus.add("user-profile-overflow-menu", { icon: "icons/AngleBrackets.svg", id: "vc-view-profile-raw", label: "View Raw", onClick: handleViewRaw("profile") }),
         );
-        if (settings.store.messageContextMenu) {
-            cleanups.push(ui.contextMenus.add("message", { icon: "icons/AngleBrackets.svg", id: "vc-view-message-raw", label: "View Raw", onClick: viewRaw("message") }));
-        }
+        syncMessageContextMenu();
     },
 
     stop() {
+        running = false;
+        removeMessageContext?.();
+        removeMessageContext = null;
         while (cleanups.length) cleanups.pop()?.();
     },
 
@@ -115,7 +214,7 @@ definePlugin({
             usage: "/viewraw <message|channel|guild|user> [id]",
             execute(ctx) {
                 const kind = (ctx.args[0] || "channel").toLowerCase();
-                const id = ctx.args[1] || "";
+                const id = ctx.args[1]?.replace(/\D/g, "") || "";
                 let data: any;
                 if (kind === "message" || kind === "msg") {
                     data = id ? stores.message(ctx.channelId, id) : stores.messages(ctx.channelId, 1)[0];
@@ -131,7 +230,8 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, `ViewRaw: could not find ${kind} ${id || "(current)"}.`);
                     return { cancel: true };
                 }
-                const formatted = JSON.stringify(sanitize(data), null, 2);
+                const cleaned = kind === "message" || kind === "msg" ? cleanMessage(data) : sanitize(data);
+                const formatted = JSON.stringify(cleaned, null, 4);
                 native.copyToClipboard?.(formatted);
                 messages.sendBotMessage(ctx.channelId, `ViewRaw: copied ${formatted.length} bytes of ${kind} JSON to clipboard.`);
                 return { cancel: true };

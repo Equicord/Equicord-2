@@ -1,18 +1,44 @@
-const { definePlugin, native } = equicord;
+const { definePlugin, native, notices, stores } = equicord;
 
 let selfId: string | null = null;
 let streaming = false;
+let noticeId: string | null = null;
+
+function getSelfId(): string | null {
+    return selfId ?? stores.me()?.id ?? null;
+}
 
 function isOwnStream(streamKey: unknown): boolean {
-    if (typeof streamKey !== "string" || !selfId) return false;
+    const me = getSelfId();
+    if (typeof streamKey !== "string" || !me) return false;
     const parts = streamKey.split(":");
-    return parts[parts.length - 1] === selfId;
+    return parts[parts.length - 1] === me;
 }
 
 function setStreaming(active: boolean): void {
     if (streaming === active) return;
     streaming = active;
-    native.showToast?.(active ? "Streamer Mode enabled (streaming)" : "Streamer Mode disabled");
+    if (active) {
+        if (noticeId) notices.dismiss(noticeId);
+        noticeId = notices.show({
+            type: "STREAMER_MODE",
+            message: "Streamer Mode enabled while you are streaming.",
+            buttonText: "Dismiss",
+            onClick() {
+                if (noticeId) {
+                    notices.dismiss(noticeId);
+                    noticeId = null;
+                }
+            },
+        });
+        native.showToast?.("Streamer Mode enabled (streaming)", "info");
+    } else {
+        if (noticeId) {
+            notices.dismiss(noticeId);
+            noticeId = null;
+        }
+        native.showToast?.("Streamer Mode disabled", "info");
+    }
 }
 
 definePlugin({
@@ -21,7 +47,21 @@ definePlugin({
     authors: [{ name: "icedmarina", id: "594406131670188042" }],
     tags: ["Privacy", "Utility"],
 
+    start() {
+        selfId = stores.me()?.id ?? null;
+        if (selfId) {
+            const vs = stores.voiceState(selfId);
+            if (vs?.channel_id && vs?.self_stream) {
+                setStreaming(true);
+            }
+        }
+    },
+
     stop() {
+        if (noticeId) {
+            notices.dismiss(noticeId);
+            noticeId = null;
+        }
         selfId = null;
         streaming = false;
     },
@@ -30,14 +70,15 @@ definePlugin({
         READY(data: { user?: { id?: string } }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
         },
-        STREAM_CREATE(data: { stream_key?: string }) {
-            if (isOwnStream(data?.stream_key)) setStreaming(true);
+        STREAM_CREATE(data: { stream_key?: string; streamKey?: string }) {
+            if (isOwnStream(data?.stream_key ?? data?.streamKey)) setStreaming(true);
         },
-        STREAM_DELETE(data: { stream_key?: string }) {
-            if (isOwnStream(data?.stream_key)) setStreaming(false);
+        STREAM_DELETE(data: { stream_key?: string; streamKey?: string }) {
+            if (isOwnStream(data?.stream_key ?? data?.streamKey)) setStreaming(false);
         },
         VOICE_STATE_UPDATE(vs: { user_id?: string; self_stream?: boolean; channel_id?: string | null }) {
-            if (!selfId || vs?.user_id !== selfId) return;
+            const me = getSelfId();
+            if (!me || vs?.user_id !== me) return;
             setStreaming(Boolean(vs.channel_id && vs.self_stream));
         },
     },

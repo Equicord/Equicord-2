@@ -13,6 +13,8 @@ definePlugin({
     start() {
         removeDeco = ui.messageDecorations.add("pin-icon", {
             icon: "icons/Pin.svg",
+            iconOnly: true,
+            tooltip: "Pinned message",
             label: "Pin Status",
             async onClick(event) {
                 const message = await getContextMessage(event);
@@ -20,7 +22,7 @@ definePlugin({
                     native.showToast?.("Could not load the selected message.", "warning");
                     return;
                 }
-                native.showToast?.(message.pinned ? "This message is pinned." : "This message is unpinned.", "info");
+                native.showToast?.(message.pinned ? "This message is pinned." : "This message is not pinned.", "info");
             },
         });
     },

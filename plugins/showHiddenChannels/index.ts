@@ -1,15 +1,33 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, messages } = equicord;
 
 const VIEW_CHANNEL = 1n << 10n;
+const DISCORD_EPOCH = 1420070400000n;
+
+const ShowMode = {
+    LockIcon: 0,
+    LockIconRight: 1,
+    EyeIconRight: 2,
+} as const;
+
+const ChannelStyle = {
+    Classic: 0,
+    Muted: 1,
+} as const;
+
+const ChannelFilter = {
+    All: 0,
+    VoiceChannels: 1,
+    VoiceChannelsWithUsers: 2,
+} as const;
 
 const settings = definePluginSettings({
     channelFilter: {
         description: "Which hidden channels to show. Other hidden channels only show their name and topic if Discord didn't hide them, but in voice channels you can still see who's connected.",
         type: OptionType.SELECT,
         options: [
-            { label: "All hidden channels", value: 0, default: true },
-            { label: "Only voice and stage channels", value: 1 },
-            { label: "Only voice and stage channels with users connected", value: 2 },
+            { label: "All hidden channels", value: ChannelFilter.All, default: true },
+            { label: "Only voice and stage channels", value: ChannelFilter.VoiceChannels },
+            { label: "Only voice and stage channels with users connected", value: ChannelFilter.VoiceChannelsWithUsers },
         ],
         restartNeeded: true,
     },
@@ -17,8 +35,8 @@ const settings = definePluginSettings({
         description: "The style used to display hidden channels.",
         type: OptionType.SELECT,
         options: [
-            { label: "Classic", value: 0, default: true },
-            { label: "Muted", value: 1 },
+            { label: "Classic", value: ChannelStyle.Classic, default: true },
+            { label: "Muted", value: ChannelStyle.Muted },
         ],
         restartNeeded: true,
     },
@@ -26,20 +44,37 @@ const settings = definePluginSettings({
         description: "The mode used to display hidden channels.",
         type: OptionType.SELECT,
         options: [
-            { label: "Lock Icon replacing channel icon", value: 0, default: true },
-            { label: "Eye icon on the right", value: 1 },
-            { label: "Lock icon on the right", value: 2 },
+            { label: "Lock Icon replacing channel icon", value: ShowMode.LockIcon, default: true },
+            { label: "Eye icon on the right", value: ShowMode.EyeIconRight },
+            { label: "Lock icon on the right", value: ShowMode.LockIconRight },
         ],
         restartNeeded: true,
     },
 });
 
-function revealChannel(ch: Record<string, any>, occupiedChannels?: Set<string>): boolean {
-    if (!ch || !Array.isArray(ch.permission_overwrites)) return false;
-    const isVoice = ch.type === 2 || ch.type === 13;
-    const filter = Number(settings.store.channelFilter) || 0;
-    if (filter === 1 && !isVoice) return false;
-    if (filter === 2 && (!isVoice || !occupiedChannels?.has(String(ch.id)))) return false;
+const hiddenChannelIds = new Map<string, string>(); // channelId -> guildId
+
+function isVoiceChannel(type: unknown): boolean {
+    return type === 2 || type === 13;
+}
+
+function isPrivateChannel(type: unknown): boolean {
+    return type === 1 || type === 3;
+}
+
+function revealChannel(ch: Record<string, any>, guildId?: string, occupiedChannels?: Set<string>): boolean {
+    if (!ch || isPrivateChannel(ch.type) || !Array.isArray(ch.permission_overwrites)) return false;
+    const isVoice = isVoiceChannel(ch.type);
+    const filter = Number(settings.store.channelFilter) || ChannelFilter.All;
+    if (filter === ChannelFilter.VoiceChannels && !isVoice) return false;
+    if (filter === ChannelFilter.VoiceChannelsWithUsers) {
+        if (!isVoice) return false;
+        const chId = String(ch.id ?? "");
+        const hasUsers = occupiedChannels
+            ? occupiedChannels.has(chId)
+            : stores.voiceChannelUsers(chId).length > 0;
+        if (!hasUsers) return false;
+    }
 
     let wasHidden = false;
     for (const ow of ch.permission_overwrites) {
@@ -52,9 +87,19 @@ function revealChannel(ch: Record<string, any>, occupiedChannels?: Set<string>):
             }
         } catch {}
     }
-    if (wasHidden && typeof ch.name === "string" && !ch.name.includes("🔒")) {
-        const mode = Number(settings.store.showMode) || 0;
-        ch.name = mode === 0 ? `🔒-${ch.name}` : mode === 1 ? `${ch.name}-👁` : `${ch.name}-🔒`;
+
+    if (wasHidden) {
+        const id = String(ch.id ?? "");
+        const gId = String(guildId ?? ch.guild_id ?? "");
+        if (id && gId) hiddenChannelIds.set(id, gId);
+        if (typeof ch.name === "string" && !ch.name.includes("🔒") && !ch.name.includes("👁")) {
+            const mode = Number(settings.store.showMode) || ShowMode.LockIcon;
+            ch.name = mode === ShowMode.LockIcon
+                ? `🔒-${ch.name}`
+                : mode === ShowMode.EyeIconRight
+                    ? `${ch.name}-👁`
+                    : `${ch.name}-🔒`;
+        }
     }
     return wasHidden;
 }
@@ -69,9 +114,18 @@ function patchGuild(g: Record<string, any>): boolean {
     }
     let changed = false;
     for (const ch of g.channels) {
-        if (revealChannel(ch, occupied)) changed = true;
+        if (revealChannel(ch, g.id, occupied)) changed = true;
     }
     return changed;
+}
+
+function snowflakeDate(id: string): string {
+    try {
+        const ms = Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
+        return new Date(ms).toLocaleDateString();
+    } catch {
+        return "Unknown";
+    }
 }
 
 definePlugin({
@@ -89,6 +143,10 @@ definePlugin({
     ],
     tags: ["Servers", "Utility"],
     settings,
+
+    stop() {
+        hiddenChannelIds.clear();
+    },
 
     gatewayBefore: {
         READY(data: Record<string, any>) {
@@ -109,4 +167,35 @@ definePlugin({
             if (revealChannel(ch)) return ch;
         },
     },
+
+    commands: [
+        {
+            name: "hiddenchannels",
+            description: "List revealed hidden channels and their details in the current server",
+            usage: "/hiddenchannels [guildId]",
+            execute(ctx) {
+                const guildId = ctx.args[0] || stores.channel(ctx.channelId)?.guild_id;
+                if (!guildId) {
+                    messages.sendBotMessage(ctx.channelId, "Run this inside a server or pass a guild ID.");
+                    return { cancel: true };
+                }
+                const channels = stores.channels(guildId).filter(ch => hiddenChannelIds.has(String(ch?.id ?? "")));
+                if (!channels.length) {
+                    messages.sendBotMessage(ctx.channelId, "No revealed hidden channels cached in this server.");
+                    return { cancel: true };
+                }
+                const lines = channels.slice(0, 25).map(ch => {
+                    const extra: string[] = [`created ${snowflakeDate(String(ch.id))}`];
+                    if (isVoiceChannel(ch.type)) {
+                        const connected = stores.voiceChannelUsers(String(ch.id)).length;
+                        if (connected > 0) extra.push(`${connected} connected`);
+                    }
+                    if (ch.topic) extra.push(`topic: ${String(ch.topic).slice(0, 60)}`);
+                    return `• ${ch.name || ch.id} (${extra.join(", ")})`;
+                });
+                messages.sendBotMessage(ctx.channelId, `Hidden channels (${channels.length}):\n${lines.join("\n")}`);
+                return { cancel: true };
+            },
+        },
+    ],
 });

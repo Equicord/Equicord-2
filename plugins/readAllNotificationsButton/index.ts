@@ -1,10 +1,46 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI, native, stores, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, native, stores, ui, styles } = equicord;
+
+const STYLE_ID = "read-all-notifications-button";
+const STYLE_CSS = `.vc-ranb-button {
+    color: var(--interactive-icon-default);
+    padding: 0 0.5em;
+    width: var(--custom-guild-list-width, 100%);
+    max-width: none;
+    font-size: 14px;
+    white-space: nowrap;
+    box-sizing: border-box;
+}
+.vc-ranb-button:hover {
+    color: var(--interactive-icon-active);
+}`;
+
+let removeBtn: (() => void) | undefined;
+let removeStyle: (() => void) | undefined;
+let pending = false;
+
+function buildButtonMeta(compact: boolean): Omit<Equicord.UiSlotMeta, "onClick"> {
+    return {
+        icon: "icons/DoubleCheckmark.svg",
+        label: "Read All",
+        tooltip: "Read All",
+        color: "default",
+        showLabel: compact,
+        node: compact
+            ? { type: "button", id: "read-all", label: "Read All", size: "small", variant: "secondary", action: "ack" }
+            : undefined,
+    };
+}
 
 const settings = definePluginSettings({
     compact: {
         type: OptionType.BOOLEAN,
         default: false,
         description: "Show a small text button instead of a server list icon",
+        onChange(value) {
+            if (removeBtn) {
+                ui.serverList.update("read-all", buildButtonMeta(Boolean(value)));
+            }
+        },
     },
 });
 
@@ -18,8 +54,6 @@ const latest = new Map<string, string>();
 const acknowledged = new Map<string, string>();
 const guildChannels = new Set<string>();
 const joinedThreads = new Map<string, string>();
-let removeBtn: (() => void) | undefined;
-let pending = false;
 
 function rememberLatest(channelId?: string, messageId?: string): void {
     if (channelId && typeof messageId === "string" && /^\d+$/.test(messageId) && BigInt(messageId) > BigInt(latest.get(channelId) ?? "0")) {
@@ -56,16 +90,19 @@ async function readAll(): Promise<void> {
         }
     }
     if (!unread.length) {
-        native.showToast?.("All tracked server channels are already read.");
+        native.showToast?.("All tracked server channels are already read.", "info");
         return;
     }
     pending = true;
     try {
-        await RestAPI.post({ url: "/read-states/ack-bulk", body: { read_states: unread } });
-        for (const item of unread) rememberAck(item.channel_id, item.message_id);
-        native.showToast?.(`Marked ${unread.length} channel(s) as read.`);
+        for (let i = 0; i < unread.length; i += 100) {
+            const chunk = unread.slice(i, i + 100);
+            await RestAPI.post({ url: "/read-states/ack-bulk", body: { read_states: chunk } });
+            for (const item of chunk) rememberAck(item.channel_id, item.message_id);
+        }
+        native.showToast?.(`Marked ${unread.length} channel(s) as read.`, "success");
     } catch {
-        native.showToast?.("Failed to mark channels as read.");
+        native.showToast?.("Failed to mark channels as read.", "danger");
     } finally {
         pending = false;
     }
@@ -90,20 +127,19 @@ definePlugin({
     settings,
 
     start() {
+        removeStyle = styles.register(STYLE_ID, STYLE_CSS);
         removeBtn = ui.serverList.add("read-all", {
-            icon: "icons/DoubleCheckmark.svg",
-            label: "Read All",
-            tooltip: "Mark all unread server channels as read",
-            node: settings.store.compact
-                ? { type: "button", id: "read-all", label: "Read All", size: "small", action: "ack" }
-                : undefined,
+            ...buildButtonMeta(Boolean(settings.store.compact)),
             onClick: readAll,
         });
     },
 
     stop() {
+        removeStyle?.();
+        removeStyle = undefined;
         removeBtn?.();
         removeBtn = undefined;
+        pending = false;
         latest.clear();
         acknowledged.clear();
         joinedThreads.clear();
@@ -164,10 +200,14 @@ definePlugin({
         },
     },
 
-    onBeforeMessageSend(_channelId, message) {
-        if (/^\/readall$/i.test(message.content?.trim() ?? "")) {
-            void readAll();
-            return { cancel: true };
-        }
-    },
+    commands: [
+        {
+            name: "readall",
+            description: "Mark all unread server channels as read",
+            execute() {
+                void readAll();
+                return { cancel: true };
+            },
+        },
+    ],
 });

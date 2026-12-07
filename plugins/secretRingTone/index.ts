@@ -1,4 +1,19 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, audio } = equicord;
+
+const REGULAR_RINGTONE_RE = /(\/)call_ringing(\.[a-z0-9]+(?:[?#].*)?)$/i;
+
+let unregisterProcessor: (() => void) | null = null;
+
+function pickSecretRingtone(): string {
+    if (settings.store.onlySnow) return "call_ringing_snow_halation";
+    return Math.random() < 0.5 ? "call_ringing_beat" : "call_ringing_snow_halation";
+}
+
+function rewriteRingtone(input: { url: string; volume: number; speed: number; }) {
+    if (!REGULAR_RINGTONE_RE.test(input.url)) return;
+    const replacement = pickSecretRingtone();
+    return { url: input.url.replace(REGULAR_RINGTONE_RE, `$1${replacement}$2`) };
+}
 
 const settings = definePluginSettings({
     onlySnow: {
@@ -19,4 +34,14 @@ definePlugin({
         { name: "RamziAH", id: "1279957227612147747" },
     ],
     settings,
+
+    start() {
+        unregisterProcessor = audio.registerProcessor("secret-ringtone", rewriteRingtone);
+    },
+
+    stop() {
+        unregisterProcessor?.();
+        unregisterProcessor = null;
+        audio.clearRules();
+    },
 });

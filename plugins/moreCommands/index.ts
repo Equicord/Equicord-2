@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, messages, stores, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     addFreakyEnding: {
@@ -10,11 +10,13 @@ const settings = definePluginSettings({
         description: "Make every single message uwuified",
         type: OptionType.BOOLEAN,
         default: false,
+        restartNeeded: false,
     },
     uwuEverything: {
         description: "Makes *all* text uwuified - really bad idea",
         type: OptionType.BOOLEAN,
         default: false,
+        restartNeeded: true,
     },
 });
 
@@ -69,10 +71,32 @@ const kaomoji: Record<string, string> = {
     ending1: "Ꮺ ָ࣪ ۰ ͙⊹",
     uwu: "(>⩊<)",
     comfy: "(─‿‿─)♡",
+    lovehappy: "(*≧ω≦*)",
+    loveee: "(⁄ ⁄>⁄ ▽ ⁄<⁄ ⁄)",
+    give: "(ノ= ⩊ = )ノ",
+    lovegive: "ღゝ◡╹)ノ♡",
+    music: "(￣▽￣)/♫•¨•.¸¸♪",
+    stars: ".𖥔 ݁ ˖๋ ࣭ ⭑",
+    lovegiving: "⸜(｡˃ ᵕ ˂ )⸝♡",
     shrug: "¯\\_(ツ)_/¯",
 };
 
 let selfId: string | null = null;
+let startedAt = Date.now();
+const activeTimers = new Set<number>();
+
+function schedule(fn: () => void, ms: number): void {
+    const id = setTimeout(() => {
+        activeTimers.delete(id);
+        fn();
+    }, ms);
+    activeTimers.add(id);
+}
+
+function clearTimers(): void {
+    for (const id of activeTimers) clearTimeout(id);
+    activeTimers.clear();
+}
 
 function mock(input: string): string {
     let out = "";
@@ -124,6 +148,312 @@ function uwuify(message: string): string {
     return `${answer} ${endings[Math.floor(Math.random() * endings.length)]}`;
 }
 
+async function sendChannelText(channelId: string, content: string): Promise<void> {
+    await RestAPI.post({
+        url: `/channels/${channelId}/messages`,
+        body: { content },
+    });
+}
+
+const kaomojiCommands: Equicord.SlashCommand[] = Object.entries(kaomoji).map(([name, face]) => ({
+    name,
+    description: name === "lenny" ? "Sends a lenny face" : face,
+    usage: `/${name} [message]`,
+    execute(ctx) {
+        const arg = ctx.rawArgs.trim();
+        return { content: arg ? `${arg} ${face}` : face };
+    },
+}));
+
+const coreCommands: Equicord.SlashCommand[] = [
+    {
+        name: "systeminfo",
+        description: "Shows system information",
+        execute() {
+            const dbg = native.getDebugInfo?.();
+            if (!dbg) {
+                return { reply: "Failed to fetch system information" };
+            }
+            const info = [
+                `> **Platform**: ${dbg.os} (${dbg.arch})`,
+                `> **Client**: Equicord ${dbg.equicordVersion} (${dbg.gitHash})`,
+                `> **Plugins**: ${dbg.enabledCount}/${dbg.totalPlugins} enabled`,
+                `> **Commands**: ${dbg.commandCount}`,
+            ].join("\n");
+            return { content: info };
+        },
+    },
+    {
+        name: "getuptime",
+        description: "Returns the system uptime",
+        execute() {
+            const mins = Math.floor((Date.now() - startedAt) / 60000);
+            return { content: `> **System Uptime**: ${mins} minutes` };
+        },
+    },
+    {
+        name: "gettime",
+        description: "Returns the current server time",
+        execute() {
+            return { content: `> **Current Time**: ${new Date().toLocaleString()}` };
+        },
+    },
+    {
+        name: "choose",
+        description: "Randomly chooses from provided options",
+        usage: "/choose <option1, option2, ...>",
+        execute(ctx) {
+            const choices = ctx.rawArgs.split(",").map(c => c.trim()).filter(Boolean);
+            if (!choices.length) return { reply: "Usage: /choose <option1, option2, ...>" };
+            return { content: `I choose: ${choices[Math.floor(Math.random() * choices.length)]}` };
+        },
+    },
+    {
+        name: "rolldice",
+        description: "Roll a die with the specified number of sides",
+        usage: "/rolldice [sides]",
+        execute(ctx) {
+            const sides = Math.max(2, parseInt(ctx.rawArgs.trim() || "6", 10) || 6);
+            return { content: `You rolled a ${Math.floor(Math.random() * sides) + 1}!` };
+        },
+    },
+    {
+        name: "flipcoin",
+        description: "Flips a coin and returns heads or tails",
+        execute() {
+            return { content: `The coin landed on: ${Math.random() < 0.5 ? "Heads" : "Tails"}` };
+        },
+    },
+    {
+        name: "ask",
+        description: "Ask a yes/no question and get an answer",
+        usage: "/ask <question>",
+        execute(ctx) {
+            const question = ctx.rawArgs.trim();
+            if (!question) return { reply: "Usage: /ask <question>" };
+            const responses = ["Yes", "No", "Maybe", "Ask again later", "Definitely not", "It is certain"];
+            return { content: `${question} - ${responses[Math.floor(Math.random() * responses.length)]}` };
+        },
+    },
+    {
+        name: "randomanimal",
+        description: "Get a random cat or dog picture",
+        usage: "/randomanimal <cat|dog>",
+        execute(ctx) {
+            const animal = (ctx.args[0] || "cat").toLowerCase();
+            const url = animal === "dog"
+                ? "https://api.thedogapi.com/v1/images/search"
+                : animal === "cat"
+                    ? "https://api.thecatapi.com/v1/images/search"
+                    : "";
+            if (!url) return { reply: "Usage: /randomanimal <cat|dog>" };
+            void fetch(url)
+                .then(async res => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    const data = await res.json<Array<{ url?: string }>>();
+                    const img = data?.[0]?.url;
+                    if (!img) throw new Error("Empty result");
+                    await sendChannelText(ctx.channelId, img);
+                })
+                .catch(() => {
+                    messages.sendBotMessage(ctx.channelId, `Sorry, couldn't fetch a ${animal} picture right now 😿`);
+                });
+            return { cancel: true };
+        },
+    },
+    {
+        name: "randomnumber",
+        description: "Generates a random number between two values",
+        usage: "/randomnumber <min> <max>",
+        execute(ctx) {
+            const a = parseInt(ctx.args[0] ?? "", 10);
+            const b = parseInt(ctx.args[1] ?? "", 10);
+            const min = Number.isFinite(a) ? a : 0;
+            const max = Number.isFinite(b) ? b : 100;
+            const lo = Math.min(min, max);
+            const hi = Math.max(min, max);
+            return {
+                content: `Random number between ${lo} and ${hi}: ${Math.floor(Math.random() * (hi - lo + 1)) + lo}`,
+            };
+        },
+    },
+    {
+        name: "transform",
+        description: "Transform your text with the specified option",
+        usage: "/transform <toLowerCase|toUpperCase|toLocaleLowerCase|toLocaleUpperCase|same> [--repeat=N] [--reverse] [--normalize=NFC|NFD|NFKC|NFKD] <text>",
+        execute(ctx) {
+            const mode = ctx.args[0] ?? "";
+            const valid = ["toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase", "same"];
+            if (!valid.includes(mode)) {
+                return { reply: "Usage: /transform <toLowerCase|toUpperCase|toLocaleLowerCase|toLocaleUpperCase|same> [--repeat=N] [--reverse] [--normalize=NFC|NFD|NFKC|NFKD] <text>" };
+            }
+            let repeat = 1;
+            let reverse = false;
+            let normalize: "NFC" | "NFD" | "NFKC" | "NFKD" | undefined;
+            const textParts: string[] = [];
+            for (const token of ctx.args.slice(1)) {
+                if (token.startsWith("--repeat=")) {
+                    const n = parseInt(token.slice(9), 10);
+                    if (Number.isFinite(n) && n >= 1) repeat = Math.min(n, 50);
+                } else if (token === "--reverse") {
+                    reverse = true;
+                } else if (token.startsWith("--normalize=")) {
+                    const form = token.slice(12).toUpperCase();
+                    if (form === "NFC" || form === "NFD" || form === "NFKC" || form === "NFKD") normalize = form;
+                } else {
+                    textParts.push(token);
+                }
+            }
+            let text = textParts.join(" ");
+            if (!text) return { reply: "Provide text to transform." };
+            if (mode !== "same") {
+                text = (text as any)[mode]?.call(text) ?? text;
+            }
+            if (normalize) text = text.normalize(normalize);
+            if (reverse) text = text.split("").reverse().join("");
+            return { content: text.repeat(repeat) };
+        },
+    },
+    {
+        name: "wordcount",
+        description: "Counts the number of words in a message",
+        usage: "/wordcount <message>",
+        execute(ctx) {
+            const trimmed = ctx.rawArgs.trim();
+            if (!trimmed) return { reply: "Usage: /wordcount <message>" };
+            const count = trimmed.split(/\s+/).filter(Boolean).length;
+            return { reply: `The message contains ${count} words.` };
+        },
+    },
+    {
+        name: "countdown",
+        description: "Starts a countdown from a specified number",
+        usage: "/countdown <1-10>",
+        execute(ctx) {
+            const parsed = parseInt(ctx.args[0] || "5", 10);
+            const start = Math.min(parsed, 10);
+            if (!Number.isFinite(start) || start < 1) {
+                return { reply: "Please provide a valid number between 1 and 10!" };
+            }
+            messages.sendBotMessage(ctx.channelId, `Starting countdown from ${start}...`);
+            for (let i = start; i >= 0; i--) {
+                const step = start - i + 1;
+                const value = i;
+                schedule(() => {
+                    messages.sendBotMessage(ctx.channelId, value === 0 ? "🎉 Go! 🎉" : `${value}...`);
+                }, step * 1000);
+            }
+            return { cancel: true };
+        },
+    },
+    {
+        name: "nekos",
+        description: "Send Neko",
+        execute(ctx) {
+            void fetch("https://nekos.best/api/v2/neko")
+                .then(async res => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    const data = await res.json<{ results?: Array<{ url?: string }> }>();
+                    const url = data?.results?.[0]?.url;
+                    if (!url) throw new Error("Empty result");
+                    await sendChannelText(ctx.channelId, url);
+                })
+                .catch(() => {
+                    messages.sendBotMessage(ctx.channelId, "Failed to fetch a neko image.");
+                });
+            return { cancel: true };
+        },
+    },
+    {
+        name: "anime-boys",
+        description: "Send cute anime boys",
+        usage: "/anime-boys [cat]",
+        execute(ctx) {
+            const cat = ctx.args[0]?.toLowerCase() === "cat" || ctx.args[0]?.toLowerCase() === "true";
+            const sub = cat ? "animecatboys" : "cuteanimeboys";
+            void fetch(`https://www.reddit.com/r/${sub}/top.json?limit=100&t=all`)
+                .then(async res => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    const data = await res.json<{ data?: { children?: Array<{ data?: { url?: string } }> } }>();
+                    const children = data?.data?.children ?? [];
+                    if (!children.length) throw new Error("Empty result");
+                    const chosen = children[Math.floor(Math.random() * children.length)]?.data?.url;
+                    if (!chosen) throw new Error("No URL");
+                    await sendChannelText(ctx.channelId, chosen);
+                })
+                .catch(() => {
+                    messages.sendBotMessage(ctx.channelId, "Failed to fetch image from Reddit.");
+                });
+            return { cancel: true };
+        },
+    },
+    {
+        name: "ping",
+        description: "Pings the bot to check if it's responding",
+        execute() {
+            return { reply: "Pong!" };
+        },
+    },
+    {
+        name: "echo",
+        description: "Sends a message as Clyde (locally)",
+        usage: "/echo [message]",
+        execute(ctx) {
+            return { reply: ctx.rawArgs.trim() || "(empty)" };
+        },
+    },
+    {
+        name: "mock",
+        description: "mOcK PeOpLe",
+        usage: "/mock <message>",
+        execute(ctx) {
+            const arg = ctx.rawArgs.trim();
+            if (!arg) return { reply: "Usage: /mock <message>" };
+            return { content: mock(arg) };
+        },
+    },
+    {
+        name: "slap",
+        description: "Slap someone/something.",
+        usage: "/slap <victim>",
+        execute(ctx) {
+            const victim = ctx.rawArgs.trim();
+            if (!victim) return { reply: "Usage: /slap <victim>" };
+            const uid = selfId || (stores.me()?.id ? String(stores.me()!.id) : null);
+            const actor = uid ? `<@${uid}>` : "Someone";
+            return { content: `${actor} slaps ${victim} around a bit with a large trout` };
+        },
+    },
+    {
+        name: "freaky",
+        description: "it's freaky.",
+        usage: "/freaky <message>",
+        execute(ctx) {
+            return { content: makeFreaky(ctx.rawArgs) };
+        },
+    },
+    {
+        name: "morse",
+        description: "Translate to or from Morse code",
+        usage: "/morse <text>",
+        execute(ctx) {
+            const arg = ctx.rawArgs.trim();
+            if (!arg) return { reply: "Usage: /morse <text>" };
+            return { content: isMorse(arg) ? fromMorse(arg) : toMorse(arg) };
+        },
+    },
+    {
+        name: "uwuify",
+        description: "uwuifies your messages",
+        usage: "/uwuify <message>",
+        execute(ctx) {
+            const arg = ctx.rawArgs.trim();
+            if (!arg) return { reply: "Usage: /uwuify <message>" };
+            return { content: uwuify(arg) };
+        },
+    },
+];
+
 definePlugin({
     name: "MoreCommands",
     description: "Adds various fun and useful commands",
@@ -143,8 +473,16 @@ definePlugin({
     ],
     tags: ["Commands", "Fun", "Shortcuts"],
     settings,
+    commands: [...coreCommands, ...kaomojiCommands],
+
+    start() {
+        startedAt = Date.now();
+        const me = stores.me();
+        selfId = typeof me?.id === "string" ? me.id : null;
+    },
 
     stop() {
+        clearTimers();
         selfId = null;
     },
 
@@ -155,91 +493,7 @@ definePlugin({
     },
 
     onBeforeMessageSend(_channelId, message) {
-        const raw = message.content?.trim();
-        if (!raw) return;
-
-        if (raw.startsWith("/")) {
-            const m = raw.match(/^\/([a-z0-9-]+)(?:\s+([\s\S]*))?$/i);
-            if (m) {
-                const cmd = m[1].toLowerCase();
-                const arg = (m[2] ?? "").trim();
-
-                if (cmd in kaomoji) {
-                    message.content = arg ? `${arg} ${kaomoji[cmd]}` : kaomoji[cmd];
-                    return;
-                }
-                if (cmd === "mock" && arg) {
-                    message.content = mock(arg);
-                    return;
-                }
-                if (cmd === "uwuify" && arg) {
-                    message.content = uwuify(arg);
-                    return;
-                }
-                if (cmd === "freaky") {
-                    message.content = makeFreaky(arg);
-                    return;
-                }
-                if (cmd === "morse" && arg) {
-                    message.content = isMorse(arg) ? fromMorse(arg) : toMorse(arg);
-                    return;
-                }
-                if (cmd === "slap" && arg) {
-                    const actor = selfId ? `<@${selfId}>` : "Someone";
-                    message.content = `${actor} slaps ${arg} around a bit with a large trout`;
-                    return;
-                }
-                if (cmd === "choose" && arg) {
-                    const choices = arg.split(",").map(s => s.trim()).filter(Boolean);
-                    if (choices.length > 0) {
-                        message.content = `I choose: ${choices[Math.floor(Math.random() * choices.length)]}`;
-                        return;
-                    }
-                }
-                if (cmd === "rolldice") {
-                    const sides = Math.max(2, parseInt(arg || "6", 10) || 6);
-                    message.content = `You rolled a ${Math.floor(Math.random() * sides) + 1}!`;
-                    return;
-                }
-                if (cmd === "flipcoin") {
-                    message.content = `The coin landed on: ${Math.random() < 0.5 ? "Heads" : "Tails"}`;
-                    return;
-                }
-                if (cmd === "ask" && arg) {
-                    const answers = ["Yes", "No", "Maybe", "Ask again later", "Definitely not", "It is certain"];
-                    message.content = `${arg} - ${answers[Math.floor(Math.random() * answers.length)]}`;
-                    return;
-                }
-                if (cmd === "randomnumber") {
-                    const [a, b] = arg.split(/\s+/).map(n => parseInt(n, 10));
-                    const min = Number.isFinite(a) ? a : 0;
-                    const max = Number.isFinite(b) ? b : 100;
-                    const lo = Math.min(min, max);
-                    const hi = Math.max(min, max);
-                    message.content = `Random number between ${lo} and ${hi}: ${Math.floor(Math.random() * (hi - lo + 1)) + lo}`;
-                    return;
-                }
-                if (cmd === "gettime") {
-                    message.content = `> **Current Time**: ${new Date().toLocaleString()}`;
-                    return;
-                }
-                if (cmd === "ping") {
-                    native.showToast?.("Pong!");
-                    return { cancel: true };
-                }
-                if (cmd === "wordcount" && arg) {
-                    const count = arg.split(/\s+/).filter(Boolean).length;
-                    native.showToast?.(`The message contains ${count} words.`);
-                    return { cancel: true };
-                }
-                if (cmd === "echo") {
-                    native.showToast?.(arg || "(empty)");
-                    return { cancel: true };
-                }
-            }
-        }
-
-        if (settings.store.uwuEveryMessage) {
+        if (settings.store.uwuEveryMessage && message.content?.trim()) {
             message.content = uwuify(message.content);
         }
     },

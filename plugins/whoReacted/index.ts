@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, stores, messages, RestAPI } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, stores, messages, RestAPI, ui, native } = equicord;
 
 const settings = definePluginSettings({
     clickableAvatars: {
@@ -11,6 +13,8 @@ const settings = definePluginSettings({
 
 const MAX_CACHE = 500;
 const reactionUsers = new Map<string, Set<string>>();
+let unregMenu: (() => void) | null = null;
+let unregPopover: (() => void) | null = null;
 
 function emojiKey(emoji: any): string {
     if (!emoji) return "";
@@ -22,6 +26,7 @@ function cacheKey(channelId: string, messageId: string, emoji: string): string {
 }
 
 function recordReaction(channelId: string, messageId: string, emoji: string, userId: string): void {
+    if (!emoji) return;
     const key = cacheKey(channelId, messageId, emoji);
     let set = reactionUsers.get(key);
     if (!set) {
@@ -43,11 +48,90 @@ function removeReaction(channelId: string, messageId: string, emoji: string, use
     if (set.size === 0) reactionUsers.delete(key);
 }
 
+function clearMessageReactions(channelId: string, messageId: string, emoji?: string): void {
+    if (emoji !== undefined) {
+        reactionUsers.delete(cacheKey(channelId, messageId, emoji));
+        return;
+    }
+    const prefix = `${channelId}:${messageId}:`;
+    for (const key of Array.from(reactionUsers.keys())) {
+        if (key.startsWith(prefix)) reactionUsers.delete(key);
+    }
+}
+
 function formatUserName(userId: string): string {
     const u = stores.user(userId);
     if (u?.global_name) return `${u.global_name} (${u.username})`;
     if (u?.username) return String(u.username);
     return `<@${userId}>`;
+}
+
+function getTrackedReactionLines(channelId: string, messageId: string, filterEmoji?: string): string[] {
+    const prefix = `${channelId}:${messageId}:`;
+    const lines: string[] = [];
+    for (const [key, users] of reactionUsers.entries()) {
+        if (!key.startsWith(prefix)) continue;
+        const em = key.slice(prefix.length);
+        if (filterEmoji && em !== filterEmoji) continue;
+        const names = Array.from(users).map(formatUserName).join(", ");
+        lines.push(`${em}: ${names}`);
+    }
+    return lines;
+}
+
+async function fetchEmojiReactors(channelId: string, messageId: string, emoji: string): Promise<string[]> {
+    const res = await RestAPI.get<any[]>({
+        url: `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}`,
+        query: { limit: 100 },
+    });
+    const list = Array.isArray(res.body) ? res.body : [];
+    const names: string[] = [];
+    for (const u of list) {
+        if (u?.id) recordReaction(channelId, messageId, emoji, String(u.id));
+        const label = u?.global_name || u?.username || u?.id;
+        if (label) names.push(String(label));
+    }
+    return names;
+}
+
+async function openWhoReactedModal(event: Equicord.UiClickEvent): Promise<void> {
+    const msg = await getContextMessage(event);
+    const channelId = event.channelId ?? msg?.channel_id;
+    const messageId = event.messageId ?? msg?.id;
+    if (!channelId || !messageId) {
+        native.showToast?.("WhoReacted: could not resolve message.", "info");
+        return;
+    }
+    let lines = getTrackedReactionLines(channelId, messageId);
+    if (lines.length === 0 && Array.isArray(msg?.reactions) && msg.reactions.length > 0) {
+        const fetched: string[] = [];
+        for (const r of msg.reactions.slice(0, 10)) {
+            const key = emojiKey(r?.emoji);
+            if (!key) continue;
+            try {
+                const names = await fetchEmojiReactors(channelId, messageId, key);
+                if (names.length > 0) fetched.push(`${key}: ${names.join(", ")}`);
+            } catch {
+                // ignore individual reaction fetch failures
+            }
+        }
+        lines = fetched;
+    }
+    if (lines.length === 0) {
+        ui.modals.alert("Who Reacted", "No reactions found for this message.");
+        return;
+    }
+    const text = lines.join("\n");
+    ui.modals.confirm({
+        title: "Who Reacted",
+        body: text,
+        confirmText: "Copy List",
+        onConfirm() {
+            if (native.copyToClipboard?.(text)) {
+                native.showToast?.("Copied reactor list to clipboard.", "success");
+            }
+        },
+    });
 }
 
 definePlugin({
@@ -62,24 +146,74 @@ definePlugin({
     ],
     settings,
 
+    start() {
+        unregPopover = ui.messagePopover.add("who-reacted", {
+            icon: "icons/ViewReaction.svg",
+            tooltip: "View Reactors",
+            color: "default",
+            onClick(event) {
+                void openWhoReactedModal(event);
+            },
+        });
+
+        unregMenu = ui.contextMenus.add("message", {
+            id: "vc-who-reacted",
+            label: "Who Reacted",
+            icon: "icons/ViewReaction.svg",
+            onClick(event) {
+                void openWhoReactedModal(event);
+            },
+        });
+    },
+
     stop() {
+        unregPopover?.();
+        unregPopover = null;
+        unregMenu?.();
+        unregMenu = null;
         reactionUsers.clear();
     },
 
     gateway: {
+        READY() {
+            reactionUsers.clear();
+        },
         MESSAGE_REACTION_ADD(data: Record<string, any>) {
             if (!data?.channel_id || !data?.message_id || !data?.user_id || !data?.emoji) return;
             recordReaction(String(data.channel_id), String(data.message_id), emojiKey(data.emoji), String(data.user_id));
+        },
+        MESSAGE_REACTION_ADD_MANY(data: Record<string, any>) {
+            if (!data?.channel_id || !data?.message_id || !Array.isArray(data?.reactions)) return;
+            const channelId = String(data.channel_id);
+            const messageId = String(data.message_id);
+            for (const r of data.reactions) {
+                const key = emojiKey(r?.emoji);
+                if (!key || !Array.isArray(r?.users)) continue;
+                for (const uid of r.users) {
+                    if (uid) recordReaction(channelId, messageId, key, String(uid));
+                }
+            }
         },
         MESSAGE_REACTION_REMOVE(data: Record<string, any>) {
             if (!data?.channel_id || !data?.message_id || !data?.user_id || !data?.emoji) return;
             removeReaction(String(data.channel_id), String(data.message_id), emojiKey(data.emoji), String(data.user_id));
         },
+        MESSAGE_REACTION_REMOVE_EMOJI(data: Record<string, any>) {
+            if (!data?.channel_id || !data?.message_id || !data?.emoji) return;
+            clearMessageReactions(String(data.channel_id), String(data.message_id), emojiKey(data.emoji));
+        },
         MESSAGE_REACTION_REMOVE_ALL(data: Record<string, any>) {
             if (!data?.channel_id || !data?.message_id) return;
-            const prefix = `${data.channel_id}:${data.message_id}:`;
-            for (const key of Array.from(reactionUsers.keys())) {
-                if (key.startsWith(prefix)) reactionUsers.delete(key);
+            clearMessageReactions(String(data.channel_id), String(data.message_id));
+        },
+        MESSAGE_DELETE(data: Record<string, any>) {
+            if (!data?.channel_id || !data?.id) return;
+            clearMessageReactions(String(data.channel_id), String(data.id));
+        },
+        MESSAGE_DELETE_BULK(data: Record<string, any>) {
+            if (!data?.channel_id || !Array.isArray(data?.ids)) return;
+            for (const id of data.ids) {
+                if (id) clearMessageReactions(String(data.channel_id), String(id));
             }
         },
     },
@@ -95,22 +229,12 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "Usage: /whoreacted <messageId> [emoji]");
                     return { cancel: true };
                 }
-                const prefix = `${ctx.channelId}:${msgId}:`;
-                const lines: string[] = [];
-                for (const [key, users] of reactionUsers.entries()) {
-                    if (!key.startsWith(prefix)) continue;
-                    const em = key.slice(prefix.length);
-                    if (filterEmoji && em !== filterEmoji) continue;
-                    const names = Array.from(users).map(formatUserName).join(", ");
-                    lines.push(`${em}: ${names}`);
-                }
+                const lines = getTrackedReactionLines(ctx.channelId, msgId, filterEmoji);
                 if (lines.length > 0) {
                     messages.sendBotMessage(ctx.channelId, lines.join("\n"));
                 } else if (filterEmoji) {
-                    void RestAPI.get<any[]>(`/channels/${ctx.channelId}/messages/${msgId}/reactions/${encodeURIComponent(filterEmoji)}`)
-                        .then(res => {
-                            const list = Array.isArray(res.body) ? res.body : [];
-                            const names = list.map(u => u?.global_name || u?.username || u?.id).filter(Boolean);
+                    void fetchEmojiReactors(ctx.channelId, msgId, filterEmoji)
+                        .then(names => {
                             messages.sendBotMessage(
                                 ctx.channelId,
                                 names.length ? `${filterEmoji}: ${names.join(", ")}` : `No reactors found for ${filterEmoji}.`,
@@ -120,7 +244,29 @@ definePlugin({
                             messages.sendBotMessage(ctx.channelId, `No tracked reactions found for message ${msgId}.`);
                         });
                 } else {
-                    messages.sendBotMessage(ctx.channelId, `No tracked reactions found for message ${msgId}.`);
+                    const cachedMsg = stores.message(ctx.channelId, msgId);
+                    if (Array.isArray(cachedMsg?.reactions) && cachedMsg.reactions.length > 0) {
+                        void Promise.all(
+                            cachedMsg.reactions.slice(0, 10).map(async (r: any) => {
+                                const key = emojiKey(r?.emoji);
+                                if (!key) return null;
+                                try {
+                                    const names = await fetchEmojiReactors(ctx.channelId, msgId, key);
+                                    return names.length ? `${key}: ${names.join(", ")}` : null;
+                                } catch {
+                                    return null;
+                                }
+                            }),
+                        ).then(results => {
+                            const out = results.filter((x): x is string => Boolean(x));
+                            messages.sendBotMessage(
+                                ctx.channelId,
+                                out.length ? out.join("\n") : `No tracked reactions found for message ${msgId}.`,
+                            );
+                        });
+                    } else {
+                        messages.sendBotMessage(ctx.channelId, `No tracked reactions found for message ${msgId}.`);
+                    }
                 }
                 return { cancel: true };
             },

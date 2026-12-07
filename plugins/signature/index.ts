@@ -1,5 +1,9 @@
 const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
 
+let running = false;
+let removeButton: (() => void) | undefined;
+let removeMenu: (() => void) | undefined;
+
 const settings = definePluginSettings({
     name: {
         type: OptionType.STRING,
@@ -13,13 +17,13 @@ const settings = definePluginSettings({
     },
     showIcon: {
         type: OptionType.BOOLEAN,
-        description: "Show the signature toggle in the chat bar.",
+        description: "Show an icon for toggling the plugin in the chat bar",
         default: true,
         onChange: syncSlots,
     },
     contextMenu: {
         type: OptionType.BOOLEAN,
-        description: "Show the signature toggle in the chat input context menu.",
+        description: "Add option to toggle the functionality in the chat input context menu",
         default: true,
         onChange: syncSlots,
     },
@@ -31,17 +35,21 @@ const settings = definePluginSettings({
     },
 });
 
-let removeButton: (() => void) | undefined;
-let removeMenu: (() => void) | undefined;
-
 function buttonState() {
     const active = settings.store.isEnabled;
-    return { icon: "icons/Pencil.svg", active, color: active ? "danger" : "default", tooltip: active ? "Disable Signature" : "Enable Signature" };
+    return {
+        icon: "icons/Pencil.svg",
+        active,
+        color: active ? "brand" : "default",
+        tooltip: active ? "Disable Signature" : "Enable Signature",
+    };
 }
 
 function refreshButton() {
-    if (removeButton) ui.chatButtons.update("signature", buttonState());
-    if (removeMenu) ui.contextMenus.update("textarea-context", "signature", { label: buttonState().tooltip });
+    if (!running) return;
+    const state = buttonState();
+    if (removeButton) ui.chatButtons.update("signature", state);
+    if (removeMenu) ui.contextMenus.update("textarea-context", "vc-Signature", { label: state.tooltip, active: state.active });
 }
 
 function toggle(enabled = !settings.store.isEnabled) {
@@ -50,6 +58,7 @@ function toggle(enabled = !settings.store.isEnabled) {
 }
 
 function syncSlots() {
+    if (!running) return;
     if (settings.store.showIcon && !removeButton) {
         removeButton = ui.chatButtons.add("signature", {
             ...buttonState(),
@@ -61,9 +70,10 @@ function syncSlots() {
     }
     if (settings.store.contextMenu && !removeMenu) {
         removeMenu = ui.contextMenus.add("textarea-context", {
-            id: "signature",
+            id: "vc-Signature",
             icon: "icons/Pencil.svg",
             label: buttonState().tooltip,
+            active: settings.store.isEnabled,
             onClick: () => toggle(),
         });
     } else if (!settings.store.contextMenu && removeMenu) {
@@ -72,20 +82,23 @@ function syncSlots() {
     }
 }
 
-
 definePlugin({
     name: "Signature",
     description: "Automated fingerprint/end text",
     authors: [
         { name: "V", id: "343383572805058560" },
-        { name: "rini" },
+        { name: "rini", id: "0" },
         { name: "Im_Banana", id: "635250116688871425" },
         { name: "krystalskullofficial", id: "929208515883569182" },
     ],
     tags: ["Appearance", "Chat"],
     settings,
-    start: syncSlots,
+    start() {
+        running = true;
+        syncSlots();
+    },
     stop() {
+        running = false;
         removeButton?.();
         removeMenu?.();
         removeButton = removeMenu = undefined;
@@ -95,7 +108,7 @@ definePlugin({
         description: "Toggle your signature",
         usage: "/signature [true|false]",
         execute({ rawArgs }) {
-            const value = rawArgs.toLowerCase();
+            const value = rawArgs.trim().toLowerCase();
             if (value && value !== "true" && value !== "false") return { reply: "Usage: /signature [true|false]" };
             toggle(value ? value === "true" : undefined);
             return { reply: settings.store.isEnabled ? "Signature enabled!" : "Signature disabled!" };

@@ -51,13 +51,20 @@ definePlugin({
 
     start() {
         const buttons: Equicord.UiNode[] = [];
-        if (settings.store.showChatButton) buttons.push({ type: "button", id: "chat", label: "Chat", action: "chat" });
-        if (settings.store.showMuteButton) buttons.push({ type: "button", id: "mute", label: "Mute", action: "mute" });
-        if (settings.store.showDeafenButton) buttons.push({ type: "button", id: "deafen", label: "Deafen", action: "deafen" });
+        if (settings.store.showChatButton) {
+            buttons.push({ type: "button", id: "chat", label: "Chat", tooltip: "Open DMs", icon: "icons/Chat.svg", variant: "secondary", size: "small", action: "chat" });
+        }
+        if (settings.store.showMuteButton) {
+            buttons.push({ type: "button", id: "mute", label: "Mute", tooltip: "Mute / Unmute", icon: "icons/MicrophoneSlash.svg", variant: "secondary", size: "small", action: "mute" });
+        }
+        if (settings.store.showDeafenButton) {
+            buttons.push({ type: "button", id: "deafen", label: "Deafen", tooltip: "Deafen / Undeafen", icon: "icons/HeadphonesSlash.svg", variant: "secondary", size: "small", action: "deafen" });
+        }
         if (!buttons.length) return;
         removeSlot = ui.memberList.add("voice-buttons", {
             icon: "icons/Microphone.svg",
             label: "Voice Actions",
+            tooltip: "Quickly DM, mute, or deafen voice participants",
             node: { type: "row", gap: 4, wrap: true, children: buttons },
             async onClick(event) {
                 const me = stores.me();
@@ -71,11 +78,12 @@ definePlugin({
                 const user = stores.user(targetId);
                 const globalName = user?.global_name;
                 const username = user?.username;
+                const handle = username ? `@${username}` : targetId;
                 const displayName = settings.store.whichNameToShow === "global"
-                    ? globalName || username || targetId
-                    : settings.store.whichNameToShow === "both" && globalName && username && globalName !== username
-                        ? `${globalName} (@${username})`
-                        : username || globalName || targetId;
+                    ? globalName || handle
+                    : settings.store.whichNameToShow === "both" && globalName
+                        ? `${globalName} / ${handle}`
+                        : handle;
 
                 if (event.action === "chat") {
                     if (self) {
@@ -102,11 +110,16 @@ definePlugin({
 
                 const deafen = event.action === "deafen";
                 if (self && (!settings.store.useServer || !settings.store.serverSelf)) {
-                    const nextDeaf = deafen ? !state.self_deaf : Boolean(state.self_deaf);
+                    const nextDeaf = deafen
+                        ? !state.self_deaf
+                        : (state.self_mute ? false : Boolean(state.self_deaf));
+                    const nextMute = deafen
+                        ? nextDeaf
+                        : !state.self_mute;
                     gateway.send(4, {
                         guild_id: state.guild_id ?? null,
                         channel_id: state.channel_id,
-                        self_mute: deafen ? nextDeaf || Boolean(state.self_mute) : !state.self_mute,
+                        self_mute: nextMute,
                         self_deaf: nextDeaf,
                     });
                     return;
@@ -153,7 +166,9 @@ definePlugin({
                         messages.sendBotMessage(ctx.channelId, "VoiceButtons: you are not currently in a voice channel.");
                         return { cancel: true };
                     }
-                    const nextDeaf = target === "deaf" ? !myVs.self_deaf : Boolean(myVs.self_deaf);
+                    const nextDeaf = target === "deaf"
+                        ? !myVs.self_deaf
+                        : (myVs.self_mute ? false : Boolean(myVs.self_deaf));
                     const nextMute = target === "deaf" ? nextDeaf : !myVs.self_mute;
                     gateway.send(4, {
                         guild_id: myVs.guild_id ?? null,
@@ -163,9 +178,15 @@ definePlugin({
                     });
                     return { cancel: true };
                 }
-                const gid = myVs?.guild_id || stores.channel(ctx.channelId)?.guild_id;
+                const targetVs = stores.voiceState(target);
+                const gid = targetVs?.guild_id || myVs?.guild_id || stores.channel(ctx.channelId)?.guild_id;
                 if (gid && settings.store.useServer) {
-                    void RestAPI.patch({ url: `/guilds/${gid}/members/${target}`, body: { mute: true } });
+                    const nextMute = !Boolean(targetVs?.mute);
+                    void RestAPI.patch({ url: `/guilds/${gid}/members/${target}`, body: { mute: nextMute } })
+                        .then(() => native.showToast?.(`Server ${nextMute ? "muted" : "unmuted"} ${target}.`, "success"))
+                        .catch(() => native.showToast?.(`Could not update server mute for ${target}.`, "danger"));
+                } else {
+                    messages.sendBotMessage(ctx.channelId, "VoiceButtons: enable 'useServer' in a server channel to server-mute another user.");
                 }
                 return { cancel: true };
             },

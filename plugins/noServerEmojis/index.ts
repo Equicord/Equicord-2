@@ -4,6 +4,7 @@ const settings = definePluginSettings({
     shownEmojis: {
         description: "The types of emojis to show in the autocomplete menu.",
         type: OptionType.SELECT,
+        default: "onlyUnicode",
         options: [
             { label: "Only unicode emojis", value: "onlyUnicode", default: true },
             { label: "Unicode emojis and server emojis from current server", value: "currentServer" },
@@ -35,6 +36,12 @@ definePlugin({
             if (settings.store.shownEmojis === "onlyUnicode" && Array.isArray(g?.emojis) && g.emojis.length > 0) {
                 g.emojis = [];
                 return g;
+            }
+        },
+        GUILD_EMOJIS_UPDATE(data: Record<string, any>) {
+            if (settings.store.shownEmojis === "onlyUnicode" && Array.isArray(data?.emojis) && data.emojis.length > 0) {
+                data.emojis = [];
+                return data;
             }
         },
     },

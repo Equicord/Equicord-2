@@ -1,7 +1,8 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, stores, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, stores, messages, native, ui } = equicord;
 
 const STORAGE_KEY = "RecentDMSwitcher_history";
 let recentDmIds: string[] = [];
+let removeHeaderBtn: (() => void) | undefined;
 
 const settings = definePluginSettings({
     visualStyle: {
@@ -60,20 +61,48 @@ const settings = definePluginSettings({
             if (action === "clear") {
                 recentDmIds = [];
                 void dataStore.set(STORAGE_KEY, []);
-                native.showToast?.("Cleared RDMS history");
+                native.showToast?.("Cleared RDMS history", "success");
             }
         },
     },
 });
 
+function isDmChannel(ch: Record<string, any> | undefined): boolean {
+    if (!ch) return false;
+    if (typeof ch.type === "number") return ch.type === 1 || ch.type === 3;
+    return !ch.guild_id;
+}
+
+function formatDmName(id: string): string {
+    const ch = stores.channel(id);
+    if (!ch) return id;
+    if (ch.name) return String(ch.name);
+    if (Array.isArray(ch.recipients) && ch.recipients.length > 0) {
+        const names = ch.recipients
+            .map((r: any) => {
+                if (typeof r === "string") {
+                    const u = stores.user(r);
+                    return u?.global_name || u?.username || r;
+                }
+                return r?.global_name || r?.username || r?.id || "";
+            })
+            .filter(Boolean);
+        if (names.length) return names.join(", ");
+    }
+    return ch.type === 3 ? "Group DM" : "DM";
+}
+
 function touchDm(channelId: string): void {
     const ch = stores.channel(channelId);
-    if (!ch || ch.guild_id) return;
-    recentDmIds = [channelId, ...recentDmIds.filter(id => id !== channelId)].slice(
-        0,
-        Number(settings.store.amountOfUsers) || 20,
-    );
+    if (!isDmChannel(ch)) return;
+    const limit = Math.max(1, Number(settings.store.amountOfUsers) || 20);
+    recentDmIds = [channelId, ...recentDmIds.filter(id => id !== channelId)].slice(0, limit);
     void dataStore.set(STORAGE_KEY, recentDmIds);
+}
+
+function formatRecentLines(): string[] {
+    const limit = Math.max(1, Number(settings.store.amountOfUsers) || 20);
+    return recentDmIds.slice(0, limit).map((id, idx) => `${idx + 1}. ${formatDmName(id)} (https://discord.com/channels/@me/${id})`);
 }
 
 definePlugin({
@@ -86,6 +115,24 @@ definePlugin({
     async start() {
         const saved = await dataStore.get<string[]>(STORAGE_KEY);
         if (Array.isArray(saved)) recentDmIds = saved.filter(x => typeof x === "string");
+        removeHeaderBtn = ui.headerBar.add("recent-dm-switcher", {
+            icon: "icons/Chat.svg",
+            tooltip: "Recent DMs",
+            color: "default",
+            onClick() {
+                const lines = formatRecentLines();
+                ui.modals.alert(
+                    `Recent DMs (${recentDmIds.length})`,
+                    lines.length ? lines.join("\n") : "No recent DMs recorded yet.",
+                );
+            },
+        });
+    },
+
+    stop() {
+        removeHeaderBtn?.();
+        removeHeaderBtn = undefined;
+        recentDmIds = [];
     },
 
     onBeforeMessageSend(channelId: string) {
@@ -98,22 +145,34 @@ definePlugin({
                 touchDm(data.channel_id);
             }
         },
+        CHANNEL_DELETE(data: Record<string, any>) {
+            const id = typeof data?.id === "string" ? data.id : "";
+            if (!id) return;
+            const next = recentDmIds.filter(x => x !== id);
+            if (next.length !== recentDmIds.length) {
+                recentDmIds = next;
+                void dataStore.set(STORAGE_KEY, recentDmIds);
+            }
+        },
     },
 
     commands: [
         {
             name: "recentdms",
-            description: "List your most recently used DM channels",
+            description: "List or clear your most recently used DM channels",
+            usage: "/recentdms [clear]",
             execute(ctx) {
-                if (!recentDmIds.length) {
+                if ((ctx.args[0] || "").toLowerCase() === "clear") {
+                    recentDmIds = [];
+                    void dataStore.set(STORAGE_KEY, []);
+                    messages.sendBotMessage(ctx.channelId, "Cleared recent DM history.");
+                    return { cancel: true };
+                }
+                const lines = formatRecentLines();
+                if (!lines.length) {
                     messages.sendBotMessage(ctx.channelId, "No recent DMs recorded yet.");
                     return { cancel: true };
                 }
-                const lines = recentDmIds.slice(0, 10).map((id, idx) => {
-                    const ch = stores.channel(id);
-                    const name = ch?.name || ch?.recipients?.[0]?.username || id;
-                    return `${idx + 1}. ${name} (https://discord.com/channels/@me/${id})`;
-                });
                 messages.sendBotMessage(ctx.channelId, lines.join("\n"));
                 return { cancel: true };
             },

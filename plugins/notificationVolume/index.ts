@@ -1,5 +1,7 @@
 const { OptionType, definePlugin, definePluginSettings, audio } = equicord;
 
+let running = false;
+
 function applyScale(val?: number) {
     const raw = typeof val === "number" ? val : Number(settings.store.notificationVolume);
     const scale = Math.max(0, Math.min(2, (Number.isFinite(raw) ? raw : 100) / 100));
@@ -13,7 +15,7 @@ const settings = definePluginSettings({
         markers: [0, 25, 50, 75, 100],
         default: 100,
         onChange(v: number) {
-            applyScale(v);
+            if (running) applyScale(v);
         },
     },
 });
@@ -26,10 +28,12 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         applyScale();
     },
 
     stop() {
+        running = false;
         audio.clearRules();
     },
 });

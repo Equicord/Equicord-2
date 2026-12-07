@@ -1,17 +1,71 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, stores, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, RestAPI, native } = equicord;
+
+let running = false;
+let removePinBtn: (() => void) | null = null;
+let removeDeleteBtn: (() => void) | null = null;
+
+function syncButtons(): void {
+    if (!running) return;
+
+    if (settings.store.noShiftPin && !removePinBtn) {
+        removePinBtn = ui.messagePopover.add("show-all-message-buttons-pin", {
+            icon: "icons/Pin.svg",
+            tooltip: "Pin / Unpin Message (No Shift)",
+            async onClick(event) {
+                if (!event.channelId || !event.messageId) {
+                    native.showToast?.("ShowAllMessageButtons: select a message first.", "warning");
+                    return;
+                }
+                const msg = await getContextMessage(event);
+                const isPinned = Boolean(msg?.pinned);
+                const req = isPinned
+                    ? RestAPI.del(`/channels/${event.channelId}/pins/${event.messageId}`)
+                    : RestAPI.put(`/channels/${event.channelId}/pins/${event.messageId}`);
+                void req
+                    .then(() => native.showToast?.(isPinned ? "Message unpinned." : "Message pinned.", "success"))
+                    .catch(() => native.showToast?.("ShowAllMessageButtons: failed to update pin status.", "danger"));
+            },
+        });
+    } else if (!settings.store.noShiftPin && removePinBtn) {
+        removePinBtn();
+        removePinBtn = null;
+    }
+
+    if (settings.store.noShiftDelete && !removeDeleteBtn) {
+        removeDeleteBtn = ui.messagePopover.add("show-all-message-buttons-delete", {
+            icon: "icons/Trash.svg",
+            color: "danger",
+            tooltip: "Delete Message (No Shift)",
+            onClick(event) {
+                if (!event.channelId || !event.messageId) {
+                    native.showToast?.("ShowAllMessageButtons: select a message first.", "warning");
+                    return;
+                }
+                void RestAPI.del(`/channels/${event.channelId}/messages/${event.messageId}`)
+                    .then(() => native.showToast?.("Message deleted.", "success"))
+                    .catch(() => native.showToast?.("ShowAllMessageButtons: failed to delete message.", "danger"));
+            },
+        });
+    } else if (!settings.store.noShiftDelete && removeDeleteBtn) {
+        removeDeleteBtn();
+        removeDeleteBtn = null;
+    }
+}
 
 const settings = definePluginSettings({
     noShiftDelete: {
         type: OptionType.BOOLEAN,
         description: "Remove requirement to hold shift for deleting a message.",
         default: true,
+        onChange: syncButtons,
     },
     noShiftPin: {
         type: OptionType.BOOLEAN,
         description: "Remove requirement to hold shift for pinning a message.",
         default: true,
+        onChange: syncButtons,
     },
     noQuickReacts: {
         default: true,
@@ -21,8 +75,6 @@ const settings = definePluginSettings({
     },
 });
 
-let removeSlot: (() => void) | null = null;
-
 definePlugin({
     name: "ShowAllMessageButtons",
     description: "Always show all message buttons no matter if you are holding the shift key or not.",
@@ -31,57 +83,15 @@ definePlugin({
     settings,
 
     start() {
-        removeSlot = ui.messagePopover.add("show-all-message-buttons", {
-            icon: "icons/MoreHorizontal.svg",
-            tooltip: "Message Actions",
-            label: "Show All Message Buttons",
-            noShiftDelete: settings.store.noShiftDelete,
-            noShiftPin: settings.store.noShiftPin,
-            async onClick(event) {
-                if (event.channelId && event.messageId) {
-                    const msg = await getContextMessage(event);
-                    if (!msg) return;
-                    const meId = stores.me()?.id;
-                    const isOwn = Boolean(meId && msg?.author?.id === meId);
-                    const isPinned = Boolean(msg?.pinned);
-                    const preview = String(msg?.content || "(no text content)").slice(0, 120);
-                    if (isOwn && settings.store.noShiftDelete) {
-                        ui.modals.confirm({
-                            title: "Quick Delete Message",
-                            body: `Delete your message without holding Shift?\n\n"${preview}"`,
-                            confirmText: "Delete",
-                            onConfirm() {
-                                void RestAPI.del(`/channels/${event.channelId}/messages/${event.messageId}`)
-                                    .then(() => native.showToast?.("Message deleted.", "success"))
-                                    .catch(() => native.showToast?.("ShowAllMessageButtons: failed to delete message.", "danger"));
-                            },
-                        });
-                        return;
-                    }
-                    if (settings.store.noShiftPin) {
-                        ui.modals.confirm({
-                            title: isPinned ? "Quick Unpin Message" : "Quick Pin Message",
-                            body: `${isPinned ? "Unpin" : "Pin"} this message without holding Shift?\n\n"${preview}"`,
-                            confirmText: isPinned ? "Unpin" : "Pin",
-                            onConfirm() {
-                                const req = isPinned
-                                    ? RestAPI.del(`/channels/${event.channelId}/pins/${event.messageId}`)
-                                    : RestAPI.put(`/channels/${event.channelId}/pins/${event.messageId}`);
-                                void req
-                                    .then(() => native.showToast?.(isPinned ? "Message unpinned." : "Message pinned.", "success"))
-                                    .catch(() => native.showToast?.("ShowAllMessageButtons: failed to update pin status.", "danger"));
-                            },
-                        });
-                        return;
-                    }
-                }
-                native.showToast?.("No quick actions are enabled for this message.", "info");
-            },
-        });
+        running = true;
+        syncButtons();
     },
 
     stop() {
-        removeSlot?.();
-        removeSlot = null;
+        running = false;
+        removePinBtn?.();
+        removePinBtn = null;
+        removeDeleteBtn?.();
+        removeDeleteBtn = null;
     },
 });

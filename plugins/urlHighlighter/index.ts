@@ -3,19 +3,22 @@ const { OptionType, definePlugin, definePluginSettings, storage } = equicord;
 interface PatternEntry {
     pattern: string;
     label: string;
+    color?: string;
 }
 
+const DEFAULT_COLOR = "#eb7396";
 const STORAGE_KEY = "patterns";
-const URL_RE = /https?:\/\/[^\s<>()]+/gi;
+const URL_RE = /https?:\/\/[^\s<>()*`]+/gi;
 
 let draftPattern = "";
 let draftLabel = "";
+let draftColor = DEFAULT_COLOR;
 
 function loadPatterns(): PatternEntry[] {
     const raw = storage.get<unknown>(STORAGE_KEY, []);
     if (!Array.isArray(raw)) return [];
     return raw.filter(
-        (x): x is PatternEntry => Boolean(x && typeof x.pattern === "string" && x.pattern.length > 0),
+        (x): x is PatternEntry => Boolean(x && typeof x.pattern === "string" && x.pattern.trim().length > 0),
     );
 }
 
@@ -24,20 +27,67 @@ function savePatterns(list: PatternEntry[]): void {
 }
 
 function globToRegex(glob: string): RegExp {
-    const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+    const escaped = glob.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
     return new RegExp(escaped, "i");
 }
 
-function highlightText(text: string, rules: { re: RegExp; label: string }[]): string {
-    return text.replace(URL_RE, url => {
+function highlightSegment(text: string, rules: { re: RegExp; label: string }[]): string {
+    return text.replace(URL_RE, (url, offset: number, full: string) => {
+        const before = full.slice(Math.max(0, offset - 2), offset);
+        const after = full.slice(offset + url.length);
         for (const r of rules) {
             if (r.re.test(url)) {
+                const badge = r.label ? ` \`[${r.label}]\`` : "";
+                if (badge && after.startsWith(badge)) return url;
+                if (before === "**" && after.startsWith("**")) return url;
                 const formatted = settings.store.boldUrls ? `**${url}**` : url;
-                return r.label ? `${formatted} \`[${r.label}]\`` : `**${url}**`;
+                return r.label ? `${formatted}${badge}` : `**${url}**`;
             }
         }
         return url;
     });
+}
+
+function highlightText(text: string, rules: { re: RegExp; label: string }[]): string {
+    const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+    return parts.map((part, idx) => (idx % 2 === 1 ? part : highlightSegment(part, rules))).join("");
+}
+
+function processMessage(msg: Record<string, any>): Record<string, any> | void {
+    const entries = loadPatterns();
+    if (entries.length === 0) return;
+    const rules = entries.map(e => ({ re: globToRegex(e.pattern), label: e.label ?? "" }));
+    let changed = false;
+    if (typeof msg?.content === "string" && msg.content.includes("http")) {
+        const next = highlightText(msg.content, rules);
+        if (next !== msg.content) {
+            msg.content = next;
+            changed = true;
+        }
+    }
+    if (settings.store.highlightEmbeds && Array.isArray(msg?.embeds)) {
+        for (const embed of msg.embeds) {
+            if (typeof embed?.description === "string" && embed.description.includes("http")) {
+                const next = highlightText(embed.description, rules);
+                if (next !== embed.description) {
+                    embed.description = next;
+                    changed = true;
+                }
+            }
+            if (Array.isArray(embed?.fields)) {
+                for (const field of embed.fields) {
+                    if (typeof field?.value === "string" && field.value.includes("http")) {
+                        const next = highlightText(field.value, rules);
+                        if (next !== field.value) {
+                            field.value = next;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (changed) return msg;
 }
 
 const settings = definePluginSettings({
@@ -52,22 +102,24 @@ const settings = definePluginSettings({
                 padding: 10,
                 bordered: true,
                 children: [
-                    { type: "heading", title: "Highlighted URL Patterns", description: "Glob patterns like *github.com* or *docs.*." },
+                    { type: "heading", title: "URL Patterns", description: "Glob patterns like *.example.com or *github.com*." },
                     {
                         type: "row",
                         gap: 8,
                         children: [
-                            { type: "input", id: "uh-pat", value: draftPattern, placeholder: "Glob pattern (e.g. *github.com*)", action: "draftPattern" },
+                            { type: "input", id: "uh-pat", value: draftPattern, placeholder: "*.example.com", action: "draftPattern" },
                             { type: "input", id: "uh-lbl", value: draftLabel, placeholder: "Optional badge label", action: "draftLabel" },
-                            { type: "button", id: "uh-add", label: "Add", variant: "primary", size: "small", action: "add" },
+                            { type: "input", id: "uh-col", value: draftColor, placeholder: DEFAULT_COLOR, action: "draftColor" },
+                            { type: "button", id: "uh-add", label: "Add New", icon: "icons/PlusSmall.svg", variant: "primary", size: "small", action: "add" },
                         ],
                     },
                     ...list.map((entry, idx): Equicord.UiNode => ({
                         type: "row",
                         gap: 8,
+                        justify: "between",
                         children: [
-                            { type: "text", text: `${entry.pattern}${entry.label ? ` [${entry.label}]` : ""}`, size: 13 },
-                            { type: "button", id: `uh-del-${idx}`, label: "Remove", variant: "danger_secondary", size: "small", action: `delete:${idx}` },
+                            { type: "text", text: `${entry.pattern}${entry.label ? ` [${entry.label}]` : ""}${entry.color ? ` (${entry.color})` : ""}`, size: 13 },
+                            { type: "button", id: `uh-del-${idx}`, label: "Remove", icon: "icons/Trash.svg", variant: "danger_secondary", size: "small", action: `delete:${idx}` },
                         ],
                     })),
                 ],
@@ -76,10 +128,13 @@ const settings = definePluginSettings({
         onAction: (action, value) => {
             if (action === "draftPattern") draftPattern = (value ?? "").trim();
             else if (action === "draftLabel") draftLabel = (value ?? "").trim();
+            else if (action === "draftColor") draftColor = (value ?? "").trim() || DEFAULT_COLOR;
             else if (action === "add" && draftPattern) {
-                savePatterns([...loadPatterns(), { pattern: draftPattern, label: draftLabel }]);
+                const color = /^#[0-9a-fA-F]{6}$/.test(draftColor) ? draftColor : DEFAULT_COLOR;
+                savePatterns([...loadPatterns(), { pattern: draftPattern, label: draftLabel, color }]);
                 draftPattern = "";
                 draftLabel = "";
+                draftColor = DEFAULT_COLOR;
             } else if (action.startsWith("delete:")) {
                 const idx = Number(action.slice("delete:".length));
                 if (Number.isInteger(idx) && idx >= 0) {
@@ -112,33 +167,11 @@ definePlugin({
     stop() {
         draftPattern = "";
         draftLabel = "";
+        draftColor = DEFAULT_COLOR;
     },
 
     gatewayBefore: {
-        MESSAGE_CREATE(msg: Record<string, any>) {
-            const entries = loadPatterns();
-            if (entries.length === 0) return;
-            const rules = entries.map(e => ({ re: globToRegex(e.pattern), label: e.label }));
-            let changed = false;
-            if (typeof msg?.content === "string" && msg.content.includes("http")) {
-                const next = highlightText(msg.content, rules);
-                if (next !== msg.content) {
-                    msg.content = next;
-                    changed = true;
-                }
-            }
-            if (settings.store.highlightEmbeds && Array.isArray(msg?.embeds)) {
-                for (const embed of msg.embeds) {
-                    if (typeof embed?.description === "string" && embed.description.includes("http")) {
-                        const next = highlightText(embed.description, rules);
-                        if (next !== embed.description) {
-                            embed.description = next;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if (changed) return msg;
-        },
+        MESSAGE_CREATE: processMessage,
+        MESSAGE_UPDATE: processMessage,
     },
 });

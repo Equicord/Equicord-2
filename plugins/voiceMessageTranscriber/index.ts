@@ -1,6 +1,48 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, storage, ui, native } = equicord;
 
 const CACHE_KEY = "whisperCache";
+const IS_VOICE_MESSAGE = 1 << 13;
+
+const LEGACY_MODELS: Record<string, string> = {
+    "Xenova/whisper-tiny": "onnx-community/whisper-tiny",
+    "Xenova/whisper-base": "onnx-community/whisper-base",
+    "Xenova/whisper-small": "onnx-community/whisper-small",
+    "Xenova/whisper-medium": "onnx-community/whisper-large-v3-turbo",
+};
+
+const MODEL_SIZES: Record<string, { quantized: string; full: string; gpu: string }> = {
+    "onnx-community/whisper-tiny": { quantized: "~40 MB", full: "~150 MB", gpu: "~75 MB" },
+    "onnx-community/whisper-base": { quantized: "~77 MB", full: "~290 MB", gpu: "~145 MB" },
+    "onnx-community/whisper-small": { quantized: "~250 MB", full: "~970 MB", gpu: "~490 MB" },
+    "onnx-community/whisper-large-v3-turbo": { quantized: "~1.1 GB", full: "~3.2 GB", gpu: "~1.6 GB" },
+};
+
+let unregPopover: (() => void) | null = null;
+let unregMenu: (() => void) | null = null;
+
+function getCache(): Record<string, string> {
+    const raw = storage.get<unknown>(CACHE_KEY, {});
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, string>) : {};
+}
+
+function findVoiceAttachment(msg?: Record<string, any>): Record<string, any> | undefined {
+    if (!msg || !Array.isArray(msg.attachments)) return undefined;
+    const isVoice = (Number(msg.flags ?? 0) & IS_VOICE_MESSAGE) !== 0;
+    return msg.attachments.find((att: Record<string, any>) => {
+        const ogg = /^audio\/ogg\b/i.test(att?.content_type ?? "") || /\.ogg$/i.test(att?.filename ?? "");
+        return ogg || Boolean(att?.waveform) || (isVoice && String(att?.content_type ?? "").startsWith("audio/"));
+    });
+}
+
+function currentModelSummary(): string {
+    const model = String(settings.store.selectedModel || "onnx-community/whisper-base");
+    const sizes = MODEL_SIZES[model];
+    const mode = settings.store.useGpu ? "gpu" : settings.store.quantized ? "quantized" : "full";
+    const size = sizes ? sizes[mode] : "";
+    return `${model} (${settings.store.useGpu ? "GPU" : settings.store.quantized ? "CPU Quantized" : "CPU Full"}${size ? `, ${size}` : ""})`;
+}
 
 const settings = definePluginSettings({
     embed: {
@@ -42,16 +84,69 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Delete cached files from storage.",
         render(): Equicord.UiNode {
-            return { type: "button", id: "vmt-clear-cache", label: "Delete Cached Model Files", variant: "danger", action: "clear" };
+            const count = Object.keys(getCache()).length;
+            return {
+                type: "row",
+                gap: 8,
+                justify: "between",
+                children: [
+                    {
+                        type: "text",
+                        text: count > 0 ? `${count} cached transcription(s) stored locally` : "No cached transcriptions stored locally",
+                        color: "muted",
+                    },
+                    {
+                        type: "button",
+                        id: "vmt-clear-cache",
+                        label: "Delete Cached Model Files",
+                        icon: "icons/Trash.svg",
+                        variant: "danger",
+                        action: "clear",
+                    },
+                ],
+            };
         },
         onAction(action: string) {
             if (action === "clear") {
                 storage.set(CACHE_KEY, {});
-                native.showToast?.("Cleared cached Whisper transcription files.");
+                native.showToast?.("Cleared cached Whisper transcription files.", "success");
             }
         },
     },
 });
+
+async function handleTranscribeClick(event: Equicord.UiClickEvent): Promise<void> {
+    const msg = await getContextMessage(event);
+    const att = findVoiceAttachment(msg);
+    if (!att?.url) {
+        native.showToast?.("VoiceMessageTranscriber: no voice message attachment on this message.", "info");
+        return;
+    }
+    const cache = getCache();
+    const cached = cache[String(att.url)] || (msg?.id ? cache[String(msg.id)] : undefined);
+    if (cached) {
+        ui.modals.confirm({
+            title: "Voice Message Transcription",
+            body: cached,
+            confirmText: "Copy Text",
+            onConfirm() {
+                if (native.copyToClipboard?.(cached)) {
+                    native.showToast?.("Copied transcription to clipboard.", "success");
+                }
+            },
+        });
+        return;
+    }
+    ui.modals.alert(
+        "Voice Message Transcriber",
+        [
+            `Configured Whisper model: ${currentModelSummary()}`,
+            `Display mode: ${settings.store.embed ? "Embedded" : "Modal"}`,
+            "",
+            "On-device Whisper ONNX/WebGPU inference requires a native Rust Whisper/ONNX runtime hook in Phoenix.",
+        ].join("\n"),
+    );
+}
 
 definePlugin({
     name: "VoiceMessageTranscriber",
@@ -62,4 +157,36 @@ definePlugin({
         { name: "_.tt", id: "497966466617049089" },
     ],
     settings,
+
+    start() {
+        const migrated = LEGACY_MODELS[String(settings.store.selectedModel)];
+        if (migrated) {
+            settings.store.selectedModel = migrated as typeof settings.store.selectedModel;
+        }
+
+        unregPopover = ui.messagePopover.add("voice-message-transcribe", {
+            icon: "icons/Transcript.svg",
+            tooltip: "Transcribe Voice Message",
+            color: "default",
+            onClick(event) {
+                void handleTranscribeClick(event);
+            },
+        });
+
+        unregMenu = ui.contextMenus.add("message", {
+            id: "vc-transcribe-voice-message",
+            label: "Transcribe Voice Message",
+            icon: "icons/Transcript.svg",
+            onClick(event) {
+                void handleTranscribeClick(event);
+            },
+        });
+    },
+
+    stop() {
+        unregPopover?.();
+        unregPopover = null;
+        unregMenu?.();
+        unregMenu = null;
+    },
 });

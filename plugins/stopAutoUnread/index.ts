@@ -4,13 +4,13 @@ const { definePlugin } = equicord;
 // (message_notifications: 0) on channel override PATCHes when the user only opened/interacted with it.
 definePlugin({
     name: "StopAutoUnread",
-    description: "Stops Discord from automatically bumping a channels notification setting to All Messages",
+    description: 'Stops Discord from automatically bumping a channels notification setting to "All Messages"',
     authors: [{ name: "sobakintech", id: "745203026335236178" }],
     tags: ["Notifications"],
 
     onBeforeRestRequest(req) {
         if (req.method !== "PATCH" || !req.body || typeof req.body !== "object") return;
-        if (!/^\/users\/@me\/guilds\/\d+\/settings$/.test(req.url)) return;
+        if (!/^\/users\/@me\/guilds\/(?:\d+|@me)\/settings(?:\?|$)/.test(req.url)) return;
         const overrides = req.body.channel_overrides;
         if (!overrides || typeof overrides !== "object") return;
         let stripped = false;

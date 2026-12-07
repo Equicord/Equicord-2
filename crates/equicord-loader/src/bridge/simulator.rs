@@ -112,25 +112,26 @@ impl PhoenixMirror {
             })
         }));
 
-        MIRROR_TOASTS.lock().unwrap().clear();
-        MIRROR_AUDIO.lock().unwrap().clear();
-        MIRROR_SPEAK.lock().unwrap().clear();
-        MIRROR_OPENED.lock().unwrap().clear();
+        crate::api::notifications::clear_log();
+        MIRROR_TOASTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        MIRROR_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        MIRROR_SPEAK.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        MIRROR_OPENED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         plugins::natives::register("showToast", |args| {
             if let Some(msg) = args[0].as_str() {
-                MIRROR_TOASTS.lock().unwrap().push(msg.to_owned());
+                MIRROR_TOASTS.lock().unwrap_or_else(|e| e.into_inner()).push(msg.to_owned());
             }
             Ok(Value::Null)
         });
         plugins::natives::register("playAudio", |args| {
             if let Some(url) = args[0].as_str() {
-                MIRROR_AUDIO.lock().unwrap().push(url.to_owned());
+                MIRROR_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).push(url.to_owned());
             }
             Ok(Value::Null)
         });
         plugins::natives::register("speak", |args| {
             if let Some(txt) = args[0].as_str() {
-                MIRROR_SPEAK.lock().unwrap().push(txt.to_owned());
+                MIRROR_SPEAK.lock().unwrap_or_else(|e| e.into_inner()).push(txt.to_owned());
             }
             Ok(Value::Null)
         });
@@ -547,11 +548,15 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
     assert_eq!(ready.data()["guilds"][0]["voice_states"][0]["self_video"], false);
     assert_eq!(ready.data()["guilds"][0]["presences"][0]["activities"][0]["state"], "Stairway to Heaven");
 
-    // BetterSessions polled GET /auth/sessions on READY and toasted the new session!
+    // BetterSessions polled GET /auth/sessions on READY and notified the new session!
+    let notifs = crate::api::notifications::log_entries();
     assert!(
-        MIRROR_TOASTS.lock().unwrap().iter().any(|t| t.contains("Local Lab")),
-        "expected BetterSessions toast, got {:?}",
-        *MIRROR_TOASTS.lock().unwrap()
+        notifs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["body"].as_str().unwrap_or("").contains("Local Lab")),
+        "expected BetterSessions notification, got {notifs}"
     );
 
     // 2. Incoming filtering & multi-plugin enrichment on MESSAGE_CREATE:
@@ -739,6 +744,7 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
     assert!(!crate::api::state::query("messages", "1001", "50").as_array().unwrap().is_empty());
 
     // 10. Every OptionType.COMPONENT UI renders cleanly through the live worker thread:
+    settings_model::set("plugins.BlockKeywords.useRegex", true);
     for (plugin, key) in [
         ("TextReplace", "replace"),
         ("BlockKeywords", "regexHelper"),
@@ -774,6 +780,7 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
     // Clean up modified settings so subsequent tests see clean defaults.
     settings_model::put("plugins.TextReplace.stringRules", json!([]));
     settings_model::put("plugins.BlockKeywords.blockedWords", json!(""));
+    settings_model::set("plugins.BlockKeywords.useRegex", false);
     settings_model::put("plugins.NoReplyMention.userList", json!("1234567890123445,1234567890123445"));
     settings_model::put("plugins.InviteDefaults.inviteDuration", json!(604800));
     settings_model::put("plugins.InviteDefaults.maxUses", json!(0));

@@ -20,6 +20,15 @@ function rewriteActivities(activities: unknown): boolean {
     return changed;
 }
 
+function rewritePresenceList(presences: unknown): boolean {
+    if (!Array.isArray(presences)) return false;
+    let changed = false;
+    for (const p of presences) {
+        if (rewriteActivities(p?.activities)) changed = true;
+    }
+    return changed;
+}
+
 definePlugin({
     name: "ShowSongName",
     description: "Shows song name instead of artist for Spotify activity",
@@ -30,29 +39,46 @@ definePlugin({
         PRESENCE_UPDATE(data: any) {
             if (rewriteActivities(data?.activities)) return data;
         },
+        SESSIONS_REPLACE(data: any) {
+            if (!Array.isArray(data)) return;
+            let changed = false;
+            for (const session of data) {
+                if (rewriteActivities(session?.activities)) changed = true;
+            }
+            if (changed) return data;
+        },
         READY(data: any) {
             let changed = false;
-            if (Array.isArray(data?.presences)) {
-                for (const p of data.presences) {
-                    if (rewriteActivities(p?.activities)) changed = true;
-                }
-            }
+            if (rewritePresenceList(data?.presences)) changed = true;
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {
-                    if (Array.isArray(g?.presences)) {
-                        for (const p of g.presences) {
-                            if (rewriteActivities(p?.activities)) changed = true;
-                        }
-                    }
+                    if (rewritePresenceList(g?.presences)) changed = true;
+                }
+            }
+            if (changed) return data;
+        },
+        READY_SUPPLEMENTAL(data: any) {
+            let changed = false;
+            if (rewritePresenceList(data?.merged_presences?.friends)) changed = true;
+            if (Array.isArray(data?.merged_presences?.guilds)) {
+                for (const guildPresences of data.merged_presences.guilds) {
+                    if (rewritePresenceList(guildPresences)) changed = true;
                 }
             }
             if (changed) return data;
         },
         GUILD_CREATE(data: any) {
+            if (rewritePresenceList(data?.presences)) return data;
+        },
+        GUILD_MEMBER_LIST_UPDATE(data: any) {
+            if (!Array.isArray(data?.ops)) return;
             let changed = false;
-            if (Array.isArray(data?.presences)) {
-                for (const p of data.presences) {
-                    if (rewriteActivities(p?.activities)) changed = true;
+            for (const op of data.ops) {
+                if (rewriteActivities(op?.item?.member?.presence?.activities)) changed = true;
+                if (Array.isArray(op?.items)) {
+                    for (const item of op.items) {
+                        if (rewriteActivities(item?.member?.presence?.activities)) changed = true;
+                    }
                 }
             }
             if (changed) return data;

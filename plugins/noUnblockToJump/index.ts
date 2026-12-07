@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { definePlugin, ui, stores, native } = equicord;
 
 let removeMenu: (() => void) | null = null;
@@ -13,19 +15,24 @@ definePlugin({
             icon: "icons/ArrowAngleRightDown.svg",
             id: "vc-jump-without-unblocking",
             label: "Jump Without Unblocking",
-            onClick(event) {
+            async onClick(event) {
                 const channelId = event.channelId;
                 const messageId = event.messageId;
                 if (!channelId || !messageId) {
                     native.showToast?.("NoUnblockToJump: no target message selected.", "warning");
                     return;
                 }
-                const srcMsg = stores.message(channelId, messageId);
+                if (!native.openExternal) {
+                    native.showToast?.("NoUnblockToJump: external navigation is unavailable on this build.", "warning");
+                    return;
+                }
+                const srcMsg = await getContextMessage(event);
                 const ref = srcMsg?.message_reference;
                 const targetCid = String(ref?.channel_id || channelId);
                 const targetMid = String(ref?.message_id || messageId);
-                const guildId = String(ref?.guild_id || event.guildId || stores.channel(targetCid)?.guild_id || "@me");
-                native.openExternal?.(`discord://-/channels/${guildId}/${targetCid}/${targetMid}`);
+                const fallbackGuildId = targetCid === channelId ? event.guildId : undefined;
+                const guildId = String(ref?.guild_id || stores.channel(targetCid)?.guild_id || fallbackGuildId || "@me");
+                native.openExternal(`discord://-/channels/${guildId}/${targetCid}/${targetMid}`);
             },
         });
     },

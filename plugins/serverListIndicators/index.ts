@@ -1,9 +1,9 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const IndicatorType = {
-    SERVER: 1,
-    FRIEND: 2,
-    BOTH: 3,
+    SERVER: 1 << 0,
+    FRIEND: 1 << 1,
+    BOTH: (1 << 0) | (1 << 1),
 } as const;
 
 const settings = definePluginSettings({
@@ -19,17 +19,36 @@ const settings = definePluginSettings({
     },
 });
 
+const pendingJoinRequestGuildIds = new Set<string>();
+let removeSlot: (() => void) | null = null;
+
 function getIndicatorStats() {
-    const guildCount = stores.guilds().length;
+    const guilds = stores.guilds();
+    const joinedIds = new Set(guilds.map(g => String(g?.id ?? "")));
+    let pendingExtra = 0;
+    for (const id of pendingJoinRequestGuildIds) {
+        if (id && !joinedIds.has(id)) pendingExtra++;
+    }
+    const guildCount = guilds.length + pendingExtra;
     const friends = stores.friends();
     const onlineFriends = friends.filter(f => {
         const p = stores.presence(String(f?.id ?? ""));
-        return p?.status && p.status !== "offline" && p.status !== "invisible";
+        return Boolean(p?.status && p.status !== "offline" && p.status !== "invisible");
     });
     return { guildCount, totalFriends: friends.length, onlineFriends };
 }
 
-let removeSlot: (() => void) | null = null;
+function formatTooltip(mode: number, onlineCount: number, guildCount: number): string {
+    switch (mode) {
+        case IndicatorType.BOTH:
+            return `${onlineCount} Friends, ${guildCount} Servers`;
+        case IndicatorType.SERVER:
+            return `${guildCount} Servers`;
+        case IndicatorType.FRIEND:
+        default:
+            return `${onlineCount} Friends`;
+    }
+}
 
 function refreshIndicatorLabel(): void {
     if (!removeSlot) return;
@@ -37,16 +56,45 @@ function refreshIndicatorLabel(): void {
     const mode = Number(settings.store.mode) || IndicatorType.FRIEND;
     const children: Equicord.UiNode[] = [];
     if (mode & IndicatorType.FRIEND) {
-        children.push({ type: "notice", icon: "icons/Friends.svg", text: String(onlineFriends.length) });
+        children.push({
+            type: "row",
+            gap: 4,
+            children: [
+                { type: "icon", icon: "icons/Friends.svg", size: 12 },
+                { type: "text", text: String(onlineFriends.length), size: 12 },
+            ],
+        });
     }
     if (mode & IndicatorType.SERVER) {
-        children.push({ type: "notice", icon: "icons/Server.svg", text: String(guildCount) });
+        children.push({
+            type: "row",
+            gap: 4,
+            children: [
+                { type: "icon", icon: "icons/Server.svg", size: 12 },
+                { type: "text", text: String(guildCount), size: 12 },
+            ],
+        });
     }
     ui.serverList.update("server-list-indicators", {
+        icon: mode === IndicatorType.SERVER ? "icons/Server.svg" : "icons/Friends.svg",
         label: "Server & Friend Indicators",
-        tooltip: `${onlineFriends.length} online friends · ${guildCount} servers`,
+        tooltip: formatTooltip(mode, onlineFriends.length, guildCount),
+        mode,
         node: { type: "stack", gap: 2, children },
     });
+}
+
+function syncJoinRequestsFromReady(data: any): void {
+    pendingJoinRequestGuildIds.clear();
+    const list = data?.user_guild_join_requests;
+    if (!Array.isArray(list)) return;
+    for (const req of list) {
+        const guildId = String(req?.guild_id ?? "");
+        const status = String(req?.application_status ?? "");
+        if (guildId && (!status || status === "SUBMITTED" || status === "STARTED")) {
+            pendingJoinRequestGuildIds.add(guildId);
+        }
+    }
 }
 
 definePlugin({
@@ -60,10 +108,16 @@ definePlugin({
     settings,
 
     start() {
+        const mode = Number(settings.store.mode) || IndicatorType.FRIEND;
         removeSlot = ui.serverList.add("server-list-indicators", {
-            icon: "icons/Friends.svg",
+            icon: mode === IndicatorType.SERVER ? "icons/Server.svg" : "icons/Friends.svg",
             label: "Server & Friend Indicators",
-            mode: settings.store.mode,
+            tooltip: "Server & Friend Indicators",
+            mode,
+            onClick() {
+                const { guildCount, totalFriends, onlineFriends } = getIndicatorStats();
+                native.showToast?.(`${onlineFriends.length}/${totalFriends} online friends · ${guildCount} servers`, "info");
+            },
         });
         refreshIndicatorLabel();
     },
@@ -71,16 +125,40 @@ definePlugin({
     stop() {
         removeSlot?.();
         removeSlot = null;
+        pendingJoinRequestGuildIds.clear();
     },
 
     gateway: {
-        READY() { refreshIndicatorLabel(); },
-        GUILD_CREATE() { refreshIndicatorLabel(); },
+        READY(data) {
+            syncJoinRequestsFromReady(data);
+            refreshIndicatorLabel();
+        },
+        READY_SUPPLEMENTAL() { refreshIndicatorLabel(); },
+        GUILD_CREATE(g) {
+            if (g?.id) pendingJoinRequestGuildIds.delete(String(g.id));
+            refreshIndicatorLabel();
+        },
         GUILD_DELETE() { refreshIndicatorLabel(); },
         PRESENCE_UPDATE() { refreshIndicatorLabel(); },
         RELATIONSHIP_ADD() { refreshIndicatorLabel(); },
         RELATIONSHIP_REMOVE() { refreshIndicatorLabel(); },
         RELATIONSHIP_UPDATE() { refreshIndicatorLabel(); },
+        USER_GUILD_JOIN_REQUEST_UPDATE(data) {
+            const guildId = String(data?.request?.guild_id ?? data?.guild_id ?? "");
+            const status = String(data?.request?.application_status ?? data?.status ?? "");
+            if (guildId) {
+                if (status === "APPROVED" || status === "REJECTED") pendingJoinRequestGuildIds.delete(guildId);
+                else pendingJoinRequestGuildIds.add(guildId);
+                refreshIndicatorLabel();
+            }
+        },
+        USER_GUILD_JOIN_REQUEST_DELETE(data) {
+            const guildId = String(data?.guild_id ?? "");
+            if (guildId) {
+                pendingJoinRequestGuildIds.delete(guildId);
+                refreshIndicatorLabel();
+            }
+        },
     },
 
     commands: [

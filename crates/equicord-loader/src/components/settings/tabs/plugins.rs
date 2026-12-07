@@ -1176,6 +1176,16 @@ pub(crate) fn render_extension_node(
             container
         }
         "divider" => g.divider(),
+        "icon" => {
+            if let Some(icon_path) = g.valid_icon(node) {
+                let icon_path = intern(icon_path.to_owned());
+                let size = node["size"].as_f64().unwrap_or(16.0) as f32;
+                let (color, hover, _) = Gpui::slot_icon_colors(node);
+                g.hover_icon(icon_path, size, color, hover)
+            } else {
+                g.div()
+            }
+        }
         "heading" => {
             let title = intern(node["title"].as_str().unwrap_or_default().to_owned());
             let mut box_div = g.child(g.stack(2.0), g.text(title, 13.0, 700.0, TEXT));
@@ -1215,16 +1225,6 @@ pub(crate) fn render_extension_node(
             let value = node["value"].as_bool().unwrap_or(false);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             g.switch_with(token, label, desc, value, disabled, ext_node_switch)
-        }
-        "icon" => {
-            if let Some(icon_path) = g.valid_icon(node) {
-                let icon_path = intern(icon_path.to_owned());
-                let size = node["size"].as_f64().unwrap_or(16.0) as f32;
-                let (color, hover, _) = Gpui::slot_icon_colors(node);
-                g.hover_icon(icon_path, size, color, hover)
-            } else {
-                g.div()
-            }
         }
         "button" => {
             let action = node["action"].as_str().unwrap_or("click");
@@ -1301,6 +1301,16 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             container
         }
         "divider" => g.divider(),
+        "icon" => {
+            if let Some(icon_path) = g.valid_icon(node) {
+                let icon_path = intern(icon_path.to_owned());
+                let size = node["size"].as_f64().unwrap_or(16.0) as f32;
+                let (color, hover, _) = Gpui::slot_icon_colors(node);
+                g.hover_icon(icon_path, size, color, hover)
+            } else {
+                g.div()
+            }
+        }
         "heading" => {
             let title = intern(node["title"].as_str().unwrap_or_default().to_owned());
             let mut box_div = g.child(g.stack(4.0), g.text(title, 15.0, 700.0, TEXT));

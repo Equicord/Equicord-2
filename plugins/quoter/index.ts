@@ -1,6 +1,13 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native, styles, users } = equicord;
+
+const FONT_STYLE_ID = "quoter-font-style";
+const FONT_CSS = `@import url('https://fonts.googleapis.com/css2?family=M+PLUS+Rounded+1c:wght@300&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Open+Sans:ital,wght@0,300..800;1,300..800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Momo+Signature&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400..700;1,400..700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Merriweather:wght@300;400;700&display=swap');`;
 
 const settings = definePluginSettings({
     quoteFont: {
@@ -41,6 +48,24 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
+function fixUpQuote(quote: string): string {
+    return quote.replace(/<@!?(\d+)>/g, (match, userId: string) => {
+        const user = stores.user(userId) ?? users.get(userId);
+        return user?.username ? `@${user.username}` : match;
+    });
+}
+
+function formatQuote(msg: Record<string, any>): string {
+    const cleanText = fixUpQuote(String(msg.content));
+    const displayName = msg.author?.global_name || msg.author?.username || "Unknown";
+    const handle = msg.author?.username ? ` (@${msg.author.username})` : "";
+    const year = msg.timestamp ? String(msg.timestamp).slice(0, 4) : String(new Date().getFullYear());
+    const wmText = (settings.store.watermark || "").slice(0, 32).trim();
+    const wm = settings.store.showWatermark && wmText ? `\n— ${wmText}` : "";
+    const quotedLines = cleanText.split(/\r?\n/).map(line => `> ${line}`).join("\n");
+    return `${quotedLines}\n— **${displayName}**${handle}, ${year}${wm}`;
+}
+
 definePlugin({
     name: "Quoter",
     description: "Adds the ability to create an inspirational quote image from a message.",
@@ -54,28 +79,31 @@ definePlugin({
     settings,
 
     start() {
+        cleanups.push(styles.register(FONT_STYLE_ID, FONT_CSS));
         const quoteMessage = async (event: Equicord.UiClickEvent) => {
             const msg = await getContextMessage(event);
             if (!msg?.content) {
-                native.showToast?.("Quoter: no text on this message", 2);
+                native.showToast?.("Quoter: no text on this message", "warning");
                 return;
             }
-            const author = msg.author?.global_name || msg.author?.username || "Unknown";
-            const year = msg.timestamp ? String(msg.timestamp).slice(0, 4) : String(new Date().getFullYear());
-            const wm = settings.store.showWatermark && settings.store.watermark ? `\n— ${settings.store.watermark}` : "";
-            const quotedLines = String(msg.content).split(/\r?\n/).map(line => `> ${line}`).join("\n");
-            const formatted = `${quotedLines}\n— **${author}**, ${year}${wm}`;
+            const formatted = formatQuote(msg);
             native.copyToClipboard?.(formatted);
-            ui.modals.alert("Quote copied", formatted);
+            ui.modals.alert("Catch Them In 4K.", formatted);
         };
         cleanups.push(
             ui.contextMenus.add("message", {
                 icon: "icons/Quote.svg",
-                id: "vc-quote-message",
+                id: "vc-quote",
                 label: "Quote",
                 onClick: quoteMessage,
             }),
-            ui.messagePopover.add("quoter", { icon: "icons/Quote.svg", tooltip: "Quote Message", label: "Quote", onClick: quoteMessage }),
+            ui.messagePopover.add("quoter", {
+                icon: "icons/Quote.svg",
+                tooltip: "Quote Message",
+                label: "Quote",
+                color: "default",
+                onClick: quoteMessage,
+            }),
         );
     },
 
@@ -90,15 +118,13 @@ definePlugin({
             usage: "/quote [messageId]",
             execute(ctx) {
                 const msgId = ctx.args[0];
-                const msg = msgId ? stores.message(ctx.channelId, msgId) : stores.messages(ctx.channelId, 1)[0];
+                const recent = stores.messages(ctx.channelId, 20);
+                const msg = msgId ? stores.message(ctx.channelId, msgId) : recent[recent.length - 1];
                 if (!msg?.content) {
                     messages.sendBotMessage(ctx.channelId, "Quoter: no cached text message found.");
                     return { cancel: true };
                 }
-                const author = msg.author?.global_name || msg.author?.username || "Unknown";
-                const year = msg.timestamp ? String(msg.timestamp).slice(0, 4) : String(new Date().getFullYear());
-                const wm = settings.store.showWatermark && settings.store.watermark ? `\n— ${settings.store.watermark}` : "";
-                const formatted = `> "${msg.content}"\n— **${author}**, ${year}${wm}`;
+                const formatted = formatQuote(msg);
                 native.copyToClipboard?.(formatted);
                 messages.sendBotMessage(ctx.channelId, `Copied quote:\n${formatted}`);
                 return { cancel: true };

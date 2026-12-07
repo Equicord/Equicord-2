@@ -1,32 +1,48 @@
 const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
+const SLOT_ID = "typing-tweaks";
+const TYPING_TTL_MS = 10_000;
+
+const activeTypers = new Map<string, Map<string, number>>();
+let removeSlot: (() => void) | null = null;
+let pruneTimer: number | undefined;
+
 const settings = definePluginSettings({
     showAvatars: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show avatars in the typing indicator",
+        onChange: updateSlotMeta,
     },
     showRoleColors: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show role colors in the typing indicator",
+        onChange: updateSlotMeta,
     },
     alternativeFormatting: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show a more useful message when several users are typing",
+        onChange: updateSlotMeta,
     },
     amITyping: {
         type: OptionType.BOOLEAN,
         default: false,
         restartNeeded: true,
         description: "Shows you if other people can see you typing",
+        onChange: updateSlotMeta,
     },
 });
 
-const TYPING_TTL_MS = 10_000;
-const activeTypers = new Map<string, Map<string, number>>();
-let removeSlot: (() => void) | null = null;
+function shouldIncludeUser(uid: string): boolean {
+    if (!uid) return false;
+    const rel = stores.relationship(uid);
+    if (rel?.type === 2 || rel?.user_ignored) return false;
+    const myId = stores.me()?.id;
+    if (myId && uid === myId) return settings.store.amITyping;
+    return true;
+}
 
 function getCurrentTypers(channelId: string): string[] {
     const channelMap = activeTypers.get(channelId);
@@ -38,11 +54,53 @@ function getCurrentTypers(channelId: string): string[] {
             channelMap.delete(uid);
             continue;
         }
+        if (!shouldIncludeUser(uid)) continue;
         const user = stores.user(uid);
         names.push(user?.global_name || user?.username || uid);
     }
     if (channelMap.size === 0) activeTypers.delete(channelId);
     return names;
+}
+
+function formatTypingLine(names: string[]): string {
+    if (names.length === 0) return "Currently typing: nobody in this channel";
+    if (names.length === 1) return `${names[0]} is typing...`;
+    if (names.length === 2) return `${names[0]} and ${names[1]} are typing...`;
+    if (names.length === 3) return `${names[0]}, ${names[1]}, and ${names[2]} are typing...`;
+    if (settings.store.alternativeFormatting) {
+        return `${names[0]}, ${names[1]}, and ${names.length - 2} others are typing...`;
+    }
+    return "Several people are typing...";
+}
+
+function pruneAllExpired(): void {
+    const now = Date.now();
+    for (const [cid, channelMap] of activeTypers.entries()) {
+        for (const [uid, expiresAt] of channelMap.entries()) {
+            if (expiresAt <= now) channelMap.delete(uid);
+        }
+        if (channelMap.size === 0) activeTypers.delete(cid);
+    }
+}
+
+function slotMeta(): Omit<Equicord.UiSlotMeta, "onClick"> {
+    pruneAllExpired();
+    const hasTypers = activeTypers.size > 0;
+    return {
+        icon: "icons/Keyboard.svg",
+        label: "Typing Tweaks",
+        tooltip: hasTypers ? "Typing Tweaks (users typing)" : "Typing Tweaks",
+        active: hasTypers,
+        color: hasTypers ? "brand" : "default",
+        showAvatars: settings.store.showAvatars,
+        showRoleColors: settings.store.showRoleColors,
+        alternativeFormatting: settings.store.alternativeFormatting,
+        amITyping: settings.store.amITyping,
+    };
+}
+
+function updateSlotMeta(): void {
+    ui.chatButtons.update(SLOT_ID, slotMeta());
 }
 
 definePlugin({
@@ -57,22 +115,17 @@ definePlugin({
     settings,
 
     start() {
-        removeSlot = ui.chatButtons.add("typing-tweaks", {
-            icon: "icons/Keyboard.svg",
-            label: "Typing Tweaks",
-            showAvatars: settings.store.showAvatars,
-            showRoleColors: settings.store.showRoleColors,
-            alternativeFormatting: settings.store.alternativeFormatting,
+        removeSlot = ui.chatButtons.add(SLOT_ID, {
+            ...slotMeta(),
             onClick(event) {
                 const typers = event.channelId ? getCurrentTypers(event.channelId) : [];
                 const statusLines = [
-                    typers.length
-                        ? `Currently typing: ${typers.join(", ")}`
-                        : "Currently typing: nobody in this channel",
+                    formatTypingLine(typers),
                     "",
                     `Show Avatars: ${settings.store.showAvatars ? "On" : "Off"}`,
                     `Show Role Colors: ${settings.store.showRoleColors ? "On" : "Off"}`,
                     `Alternative Formatting: ${settings.store.alternativeFormatting ? "On" : "Off"}`,
+                    `Am I Typing: ${settings.store.amITyping ? "On" : "Off"}`,
                 ];
                 ui.modals.confirm({
                     title: "Typing Tweaks",
@@ -80,6 +133,7 @@ definePlugin({
                     confirmText: settings.store.alternativeFormatting ? "Disable Alt Formatting" : "Enable Alt Formatting",
                     onConfirm() {
                         settings.store.alternativeFormatting = !settings.store.alternativeFormatting;
+                        updateSlotMeta();
                         native.showToast?.(
                             `TypingTweaks: alternative formatting ${settings.store.alternativeFormatting ? "enabled" : "disabled"}.`,
                             "info",
@@ -88,9 +142,14 @@ definePlugin({
                 });
             },
         });
+        pruneTimer = setInterval(() => {
+            if (activeTypers.size > 0) updateSlotMeta();
+        }, 3000);
     },
 
     stop() {
+        clearInterval(pruneTimer);
+        pruneTimer = undefined;
         removeSlot?.();
         removeSlot = null;
         activeTypers.clear();
@@ -100,19 +159,23 @@ definePlugin({
         TYPING_START(data: Record<string, any>) {
             const channelId = data?.channel_id ? String(data.channel_id) : "";
             const userId = data?.user_id ? String(data.user_id) : "";
-            if (!channelId || !userId) return;
+            if (!channelId || !userId || !shouldIncludeUser(userId)) return;
             let channelMap = activeTypers.get(channelId);
             if (!channelMap) {
                 channelMap = new Map<string, number>();
                 activeTypers.set(channelId, channelMap);
             }
             channelMap.set(userId, Date.now() + TYPING_TTL_MS);
+            updateSlotMeta();
         },
         MESSAGE_CREATE(data: Record<string, any>) {
             const channelId = data?.channel_id ? String(data.channel_id) : "";
             const userId = data?.author?.id ? String(data.author.id) : "";
             if (!channelId || !userId) return;
-            activeTypers.get(channelId)?.delete(userId);
+            if (activeTypers.get(channelId)?.delete(userId)) {
+                if (activeTypers.get(channelId)?.size === 0) activeTypers.delete(channelId);
+                updateSlotMeta();
+            }
         },
     },
 });

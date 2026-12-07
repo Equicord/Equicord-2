@@ -1,3 +1,5 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const settings = definePluginSettings({
@@ -17,6 +19,8 @@ const DISCORD_MEDIA_HOSTS = new Set([
     "images-ext-2.discordapp.net",
 ]);
 
+const MEDIA_EXTENSION = /\.(?:mp4|m4v|webm|mov|mkv|ogv|avi|gifv|ogg|mp3|wav)$/i;
+
 function discordMediaUrl(value: unknown): string | undefined {
     if (typeof value !== "string") return;
     try {
@@ -29,12 +33,25 @@ function discordMediaUrl(value: unknown): string | undefined {
     }
 }
 
+function base64Url(value: string): string {
+    let binary = "";
+    for (const byte of new TextEncoder().encode(value)) binary += String.fromCharCode(byte);
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function isMediaUrl(value: unknown): boolean {
+    const href = discordMediaUrl(value);
+    if (!href) return false;
+    return MEDIA_EXTENSION.test(new URL(href).pathname);
+}
+
 function extractMediaFromMessage(message: Record<string, any> | undefined): string | undefined {
     if (!message) return;
     const attachments: Record<string, any>[] = Array.isArray(message.attachments) ? message.attachments : [];
     for (const attachment of attachments) {
-        if (/^(video|audio)\//.test(attachment.content_type ?? "") || /\.(?:mp4|webm|mov|mkv|avi|m4v|gifv|ogg|mp3|wav)(?:\?|$)/i.test(attachment.url ?? "")) {
-            const url = discordMediaUrl(attachment.url);
+        const isTypedMedia = /^(video|audio)\//.test(attachment.content_type ?? "");
+        if (isTypedMedia || isMediaUrl(attachment.url) || isMediaUrl(attachment.proxy_url)) {
+            const url = discordMediaUrl(attachment.url) ?? discordMediaUrl(attachment.proxy_url);
             if (url) return url;
         }
     }
@@ -44,16 +61,24 @@ function extractMediaFromMessage(message: Record<string, any> | undefined): stri
     }
 }
 
-function openMediaInMpv(event: Equicord.UiClickEvent) {
-    const message = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+function launchInMpv(url: string): boolean {
+    if (!native.openExternal) {
+        native.showToast?.("Failed to open mpv: external URL launching is unavailable on this build.", "critical");
+        return false;
+    }
+    native.openExternal(`mpv-handler://play/${base64Url(url)}`);
+    return true;
+}
+
+async function openMediaInMpv(event: Equicord.UiClickEvent) {
+    const message = await getContextMessage(event);
     const url = discordMediaUrl(event.value) ?? extractMediaFromMessage(message);
     if (!url) {
         native.showToast?.("Select a Discord video or audio attachment.", "warning");
         return;
     }
-    native.openExternal?.(`mpv://${url}`);
+    launchInMpv(url);
 }
-
 
 definePlugin({
     name: "OpenInMpv",
@@ -68,13 +93,13 @@ definePlugin({
                 icon: "icons/Play.svg",
                 id: "vc-open-in-mpv",
                 label: "Open in mpv",
-                onClick: openMediaInMpv,
+                onClick: event => void openMediaInMpv(event),
             }),
             ui.contextMenus.add("image-context", {
                 icon: "icons/Play.svg",
                 id: "vc-open-media-mpv",
                 label: "Open in mpv",
-                onClick: openMediaInMpv,
+                onClick: event => void openMediaInMpv(event),
             }),
         );
     },
@@ -86,16 +111,17 @@ definePlugin({
     commands: [
         {
             name: "mpv",
-            description: "Open a video URL (or latest video attachment in this channel) via mpv:// handler",
+            description: "Open a video URL (or latest video attachment in this channel) via mpv-handler://",
             usage: "/mpv [url]",
             execute(ctx) {
-                const raw = ctx.rawArgs.trim();
+                const raw = ctx.rawArgs.trim().replace(/^<(.+)>$/, "$1");
                 const url = raw
                     ? discordMediaUrl(raw)
                     : stores.messages(ctx.channelId, 20).reverse().map(extractMediaFromMessage).find(Boolean);
                 if (!url) return { reply: "Usage: /mpv <DiscordMediaUrl>" };
-                native.openExternal?.(`mpv://${url}`);
-                messages.sendBotMessage(ctx.channelId, "Sent the link to the registered mpv URL handler.");
+                if (launchInMpv(url)) {
+                    messages.sendBotMessage(ctx.channelId, "Sent the link to the registered mpv-handler:// URL handler.");
+                }
                 return { cancel: true };
             },
         },

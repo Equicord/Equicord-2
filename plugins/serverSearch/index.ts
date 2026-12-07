@@ -12,6 +12,7 @@ definePlugin({
         removeSlot = ui.serverList.add("server-search", {
             icon: "icons/MagnifyingGlass.svg",
             label: "Search Servers",
+            tooltip: "Search",
             onClick(event) {
                 const guilds = stores.guilds()
                     .slice()
@@ -34,7 +35,7 @@ definePlugin({
                     confirmText: current ? "Open Current Server" : "Copy Server Links",
                     onConfirm() {
                         if (current) {
-                            native.openExternal?.(`https://discord.com/channels/${current.id}`);
+                            native.openExternal?.(`discord://-/channels/${current.id}`);
                             return;
                         }
                         const text = guilds.map(g => `${g.name || g.id} — https://discord.com/channels/${g.id}`).join("\n");

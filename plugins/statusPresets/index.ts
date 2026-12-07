@@ -1,15 +1,19 @@
-const { OptionType, definePlugin, definePluginSettings, storage, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, RestAPI, messages, native, ui } = equicord;
 
 interface StatusPreset {
     text: string;
     status: string;
     emojiName?: string;
+    clearAfter?: "NEVER" | "TODAY" | "30M" | "1H" | "4H";
 }
 
 const STORAGE_KEY = "presets";
 let draftName = "";
 let draftText = "";
+let draftEmoji = "";
 let draftStatus = "online";
+let draftClearAfter: StatusPreset["clearAfter"] = "NEVER";
+let removeUserArea: (() => void) | null = null;
 
 function loadPresets(): Record<string, StatusPreset> {
     const raw = storage.get<unknown>(STORAGE_KEY, {});
@@ -20,16 +24,40 @@ function savePresets(map: Record<string, StatusPreset>): void {
     storage.set(STORAGE_KEY, map as unknown as Equicord.Json);
 }
 
+function computeExpiresAt(clearAfter?: StatusPreset["clearAfter"]): string | undefined {
+    if (!clearAfter || clearAfter === "NEVER") return undefined;
+    const now = new Date();
+    if (clearAfter === "TODAY") {
+        return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).toISOString();
+    }
+    const deltaMs = clearAfter === "30M"
+        ? 30 * 60_000
+        : clearAfter === "1H"
+            ? 60 * 60_000
+            : clearAfter === "4H"
+                ? 4 * 60 * 60_000
+                : 0;
+    return deltaMs > 0 ? new Date(now.getTime() + deltaMs).toISOString() : undefined;
+}
+
 function applyPreset(name: string, preset: StatusPreset): void {
+    const expiresAt = computeExpiresAt(preset.clearAfter);
+    const hasCustom = Boolean(preset.text || preset.emojiName);
+    const customStatus: Record<string, Equicord.Json> | null = hasCustom
+        ? {
+            text: preset.text || "",
+            ...(preset.emojiName ? { emoji_name: preset.emojiName } : {}),
+            ...(expiresAt ? { expires_at: expiresAt } : {}),
+        }
+        : null;
+
     const body: Record<string, Equicord.Json> = {
         status: preset.status || "online",
-        custom_status: preset.text
-            ? { text: preset.text, ...(preset.emojiName ? { emoji_name: preset.emojiName } : {}) }
-            : null,
+        custom_status: customStatus,
     };
     RestAPI.patch({ url: "/users/@me/settings", body })
-        .then(() => native.showToast?.(`Applied status preset "${name}"`))
-        .catch(() => native.showToast?.(`Failed to apply status preset "${name}"`));
+        .then(() => native.showToast?.(`Applied status preset "${name}"`, "success"))
+        .catch(() => native.showToast?.(`Failed to apply status preset "${name}"`, "critical"));
 }
 
 const settings = definePluginSettings({
@@ -46,8 +74,15 @@ const settings = definePluginSettings({
                     gap: 8,
                     children: [
                         { type: "input", id: "sp-name", value: draftName, placeholder: "Preset name (e.g. coding)", action: "draftName" },
-                        { type: "input", id: "sp-text", value: draftText, placeholder: "Custom status text", action: "draftText" },
+                        { type: "input", id: "sp-emoji", value: draftEmoji, placeholder: "Emoji (optional)", action: "draftEmoji" },
                     ],
+                },
+                {
+                    type: "input",
+                    id: "sp-text",
+                    value: draftText,
+                    placeholder: "Custom status text",
+                    action: "draftText",
                 },
                 {
                     type: "row",
@@ -66,18 +101,40 @@ const settings = definePluginSettings({
                             ],
                             action: "draftStatus",
                         },
+                        {
+                            type: "select",
+                            id: "sp-clear",
+                            value: draftClearAfter ?? "NEVER",
+                            grow: true,
+                            options: [
+                                { label: "Don't clear", value: "NEVER" },
+                                { label: "Today", value: "TODAY" },
+                                { label: "30 minutes", value: "30M" },
+                                { label: "1 hour", value: "1H" },
+                                { label: "4 hours", value: "4H" },
+                            ],
+                            action: "draftClearAfter",
+                        },
                         { type: "button", id: "sp-save", label: "Save Preset", variant: "primary", size: "small", action: "save" },
                     ],
                 },
             ];
             for (const [name, p] of entries) {
+                const emojiPrefix = p.emojiName ? `${p.emojiName} ` : "";
                 children.push({
                     type: "row",
                     gap: 8,
+                    justify: "between",
                     children: [
-                        { type: "text", text: `${name}: [${p.status}] ${p.text || "(no text)"}`, size: 13 },
-                        { type: "button", id: `sp-apply-${name}`, label: "Apply", variant: "positive", size: "small", action: `apply:${name}` },
-                        { type: "button", id: `sp-del-${name}`, label: "Delete", variant: "danger_secondary", size: "small", action: `delete:${name}` },
+                        { type: "text", text: `${name}: [${p.status}] ${emojiPrefix}${p.text || "(no text)"}`, size: 13 },
+                        {
+                            type: "row",
+                            gap: 4,
+                            children: [
+                                { type: "button", id: `sp-apply-${name}`, label: "Apply", variant: "positive", size: "small", action: `apply:${name}` },
+                                { type: "button", id: `sp-del-${name}`, label: "Delete", variant: "danger_secondary", size: "small", action: `delete:${name}` },
+                            ],
+                        },
                     ],
                 });
             }
@@ -86,13 +143,23 @@ const settings = definePluginSettings({
         onAction: (action, value) => {
             if (action === "draftName") draftName = (value ?? "").trim();
             else if (action === "draftText") draftText = value ?? "";
+            else if (action === "draftEmoji") draftEmoji = (value ?? "").trim();
             else if (action === "draftStatus" && value) draftStatus = value;
+            else if (action === "draftClearAfter" && value) draftClearAfter = value as StatusPreset["clearAfter"];
             else if (action === "save" && draftName) {
                 const map = loadPresets();
-                map[draftName] = { text: draftText.trim(), status: draftStatus };
+                map[draftName] = {
+                    text: draftText.trim(),
+                    status: draftStatus,
+                    ...(draftEmoji ? { emojiName: draftEmoji } : {}),
+                    ...(draftClearAfter && draftClearAfter !== "NEVER" ? { clearAfter: draftClearAfter } : {}),
+                };
                 savePresets(map);
                 draftName = "";
                 draftText = "";
+                draftEmoji = "";
+                draftClearAfter = "NEVER";
+                native.showToast?.("Successfully Saved Status", "success");
             } else if (action.startsWith("apply:")) {
                 const key = action.slice("apply:".length);
                 const preset = loadPresets()[key];
@@ -114,22 +181,72 @@ definePlugin({
     tags: ["Activity", "Utility"],
     settings,
 
-    stop() {
-        draftName = "";
-        draftText = "";
-        draftStatus = "online";
+    start() {
+        removeUserArea = ui.userArea.add("status-presets", {
+            icon: "icons/UserStatus.svg",
+            tooltip: "Status Presets",
+            onClick() {
+                const entries = Object.entries(loadPresets());
+                if (!entries.length) {
+                    native.showToast?.("No status presets saved yet. Add presets in StatusPresets settings.", "info");
+                    return;
+                }
+                const lines = entries.map(([k, p]) => `• ${k}: [${p.status}] ${p.emojiName ? `${p.emojiName} ` : ""}${p.text || "(no text)"}`);
+                const [firstName, firstPreset] = entries[0];
+                ui.modals.confirm({
+                    title: "Status Presets",
+                    body: `${lines.join("\n")}\n\nUse /status <name> to apply any preset.`,
+                    confirmText: `Apply "${firstName}"`,
+                    onConfirm() {
+                        applyPreset(firstName, firstPreset);
+                    },
+                });
+            },
+        });
     },
 
-    onBeforeMessageSend(_channelId, message) {
-        const m = message.content?.trim().match(/^\/status\s+(.+)$/i);
-        if (!m) return;
-        const name = m[1].trim();
-        const preset = loadPresets()[name];
-        if (!preset) {
-            native.showToast?.(`StatusPresets: unknown preset "${name}".`);
-            return { cancel: true };
-        }
-        applyPreset(name, preset);
-        return { cancel: true };
+    stop() {
+        removeUserArea?.();
+        removeUserArea = null;
+        draftName = "";
+        draftText = "";
+        draftEmoji = "";
+        draftStatus = "online";
+        draftClearAfter = "NEVER";
     },
+
+    commands: [
+        {
+            name: "status",
+            description: "Apply a saved status preset, clear custom status, or list presets",
+            usage: "<preset|clear|list>",
+            execute(ctx) {
+                const name = ctx.rawArgs.trim();
+                const presets = loadPresets();
+                if (!name || name.toLowerCase() === "list") {
+                    const keys = Object.keys(presets);
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        keys.length
+                            ? `Saved status presets: ${keys.join(", ")}`
+                            : "No status presets saved yet. Add them in StatusPresets settings.",
+                    );
+                    return { cancel: true };
+                }
+                if (name.toLowerCase() === "clear") {
+                    RestAPI.patch({ url: "/users/@me/settings", body: { custom_status: null } })
+                        .then(() => native.showToast?.("Cleared custom status.", "success"))
+                        .catch(() => native.showToast?.("Failed to clear custom status.", "critical"));
+                    return { cancel: true };
+                }
+                const preset = presets[name];
+                if (!preset) {
+                    native.showToast?.(`StatusPresets: unknown preset "${name}".`, "warning");
+                    return { cancel: true };
+                }
+                applyPreset(name, preset);
+                return { cancel: true };
+            },
+        },
+    ],
 });

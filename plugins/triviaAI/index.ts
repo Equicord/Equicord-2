@@ -84,10 +84,19 @@ function buildPrompt(message: Record<string, any>, ownId: string | undefined, se
     const text: string[] = typeof message.content === "string" && message.content.trim() ? [message.content] : [];
     const urls = new Set<string>();
     for (const embed of message.embeds ?? []) {
-        const fields = Array.isArray(embed.fields) ? embed.fields.map((field: { name?: string; value?: string; }) =>
-            field.name && field.value ? `${field.name}: ${field.value}` : "") : [];
-        text.push(...[embed.provider?.name, embed.author?.name, embed.title, embed.description, ...fields, embed.footer?.text]
-            .filter((part): part is string => typeof part === "string" && Boolean(part.trim())));
+        const fields = Array.isArray(embed.fields)
+            ? embed.fields.map((field: { name?: string; value?: string; }) =>
+                field.name && field.value ? `**${field.name}**: ${field.value}` : null)
+            : [];
+        const embedParts = [
+            embed.provider?.name ? `> ${embed.provider.name}` : null,
+            embed.author?.name ? `**${embed.author.name}**` : null,
+            embed.title ? `## ${embed.title}` : null,
+            typeof embed.description === "string" && embed.description.trim() ? embed.description : null,
+            ...fields,
+            embed.footer?.text ? `_${embed.footer.text}_` : null,
+        ].filter((part): part is string => typeof part === "string" && Boolean(part.trim()));
+        if (embedParts.length) text.push(embedParts.join("\n"));
         if (settings.store.supportImages) {
             for (const image of [embed.image, embed.thumbnail, ...(embed.images ?? [])]) {
                 const url = image?.proxy_url || image?.url;
@@ -122,14 +131,15 @@ function buildPrompt(message: Record<string, any>, ownId: string | undefined, se
 async function queryAi(channelId: string, prompt: PromptMessage[], messageId?: string): Promise<void> {
     const apiKey = (settings.store.apiKey || "").trim();
     const endpoint = (settings.store.endpoint || "https://openrouter.ai/api/v1/chat/completions").trim();
-    if (!apiKey) {
-        messages.sendBotMessage(channelId, "TriviaAI: set an API key in plugin settings first.");
+    const model = (settings.store.model || "").trim();
+    if (!apiKey || !endpoint || !model) {
+        messages.sendBotMessage(channelId, "TriviaAI: API settings are incomplete. Configure API key, endpoint, and model in plugin settings.");
         return;
     }
     const me = stores.me();
     const sys = (settings.store.systemPrompt || "")
-        .replaceAll("{current_user}", me?.username || "User")
-        .replaceAll("{current_time}", new Date().toISOString());
+        .replaceAll("{current_user}", me?.username || "Unknown User")
+        .replaceAll("{current_time}", new Date().toString());
 
     const res = await fetch(endpoint, {
         method: "POST",
@@ -138,7 +148,7 @@ async function queryAi(channelId: string, prompt: PromptMessage[], messageId?: s
             Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-            model: settings.store.model || "google/gemini-3-flash-preview",
+            model,
             max_tokens: Number(settings.store.maxTokens) || 500,
             messages: [
                 { role: "system", content: sys },
@@ -146,12 +156,19 @@ async function queryAi(channelId: string, prompt: PromptMessage[], messageId?: s
             ],
         }),
     });
-    if (!res.ok) {
-        messages.sendBotMessage(channelId, `TriviaAI: endpoint returned HTTP ${res.status}.`);
+    const rawBody = await res.text();
+    let data: { error?: { message?: string; }; choices?: { message?: { content?: string; }; }[]; } = {};
+    try {
+        data = JSON.parse(rawBody);
+    } catch {
+        // non-JSON response handled below
+    }
+    if (!res.ok || data.error) {
+        const errMsg = data.error?.message || rawBody.slice(0, 200) || `HTTP ${res.status}`;
+        messages.sendBotMessage(channelId, `TriviaAI: ${errMsg}`);
         return;
     }
-    const data = await res.json<any>();
-    const answer = String(data?.choices?.[0]?.message?.content ?? "").trim();
+    const answer = String(data.choices?.[0]?.message?.content ?? "").trim();
     if (!answer) {
         messages.sendBotMessage(channelId, "TriviaAI: empty answer from model.");
         return;
@@ -218,8 +235,8 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.contextMenus.add("message", { icon: "icons/Robot.svg", id: "vc-trivia-ai", label: "Answer with TriviaAI", onClick: handleTriviaClick }),
-            ui.messagePopover.add("trivia-ai", { icon: "icons/Robot.svg", tooltip: "Answer with TriviaAI", label: "TriviaAI", onClick: handleTriviaClick }),
+            ui.contextMenus.add("message", { icon: "icons/Robot.svg", id: "vc-trivia-ai", label: "Answer With AI", onClick: handleTriviaClick }),
+            ui.messagePopover.add("trivia-ai", { icon: "icons/Robot.svg", tooltip: "Answer With AI", label: "Answer With AI", onClick: handleTriviaClick }),
         );
     },
 

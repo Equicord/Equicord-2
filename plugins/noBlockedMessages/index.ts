@@ -1,34 +1,40 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores } = equicord;
 
 const settings = definePluginSettings({
     alsoHideIgnoredUsers: {
         type: OptionType.BOOLEAN,
         description: "Also hide messages from ignored users.",
         default: true,
+        restartNeeded: false,
     },
     disableNotifications: {
         type: OptionType.BOOLEAN,
         description: "Hide new message notifications for blocked users. Always true if \"Default Hide Users\" is enabled below and the user triggering the notification is not exempted in \"Override Users\".",
         default: false,
+        restartNeeded: false,
     },
     allowAutoModMessages: {
         type: OptionType.BOOLEAN,
         description: "Allow messages sent by AutoMod to bypass filtering.",
         default: true,
+        restartNeeded: false,
     },
     hideBlockedUserReplies: {
         type: OptionType.BOOLEAN,
         description: "Hide replies to blocked users.",
         default: false,
+        restartNeeded: false,
     },
     defaultHideUsers: {
         type: OptionType.BOOLEAN,
         description: "If enabled, messages from blocked users will be completely hidden and any messages from user IDs in the override list will be collapsed (default Discord behavior) instead. If disabled, messages from blocked users will be collapsed and any messages from user IDs in the override list will be completely hidden instead.",
         default: true,
+        restartNeeded: false,
     },
     overrideUsers: {
         type: OptionType.STRING,
         description: "Comma separated list of user IDs which will be hidden or collapsed instead of the default behavior selected above.",
+        restartNeeded: false,
         default: "",
     },
 });
@@ -81,16 +87,51 @@ function isUserSuppressed(userId: string | undefined): boolean {
     if (!userId) return false;
     if (blockedUsers.has(userId)) return true;
     if (settings.store.alsoHideIgnoredUsers && ignoredUsers.has(userId)) return true;
+    const rel = stores.relationship(userId);
+    if (rel) {
+        if (rel.type === 2) return true;
+        if (settings.store.alsoHideIgnoredUsers && Boolean(rel.user_ignored)) return true;
+    }
     return false;
 }
 
+function resolveAuthorId(msg: Record<string, any>): string | undefined {
+    if (typeof msg.author?.id === "string") return msg.author.id;
+    if (typeof msg.id === "string") {
+        const cached = messageAuthors.get(msg.id);
+        if (cached) return cached;
+        if (typeof msg.channel_id === "string") {
+            const stored = stores.message(msg.channel_id, msg.id);
+            if (typeof stored?.author?.id === "string") return stored.author.id;
+        }
+    }
+    return undefined;
+}
+
+function resolveReferenceAuthorId(msg: Record<string, any>): string | undefined {
+    if (typeof msg.referenced_message?.author?.id === "string") {
+        return msg.referenced_message.author.id;
+    }
+    const ref = msg.message_reference;
+    if (typeof ref?.message_id === "string") {
+        const cached = messageAuthors.get(ref.message_id);
+        if (cached) return cached;
+        const refChan = typeof ref.channel_id === "string" ? ref.channel_id : msg.channel_id;
+        if (typeof refChan === "string") {
+            const stored = stores.message(refChan, ref.message_id);
+            if (typeof stored?.author?.id === "string") return stored.author.id;
+        }
+    }
+    return undefined;
+}
+
 function evaluateMessage(msg: Record<string, any>): { suppressed: boolean; hide: boolean } {
-    const authorId: string | undefined = msg.author?.id;
+    const authorId = resolveAuthorId(msg);
     const interactionUserId: string | undefined = msg.interaction?.user?.id ?? msg.interaction_metadata?.user?.id;
 
     let prefixCmdAuthorId: string | undefined;
     if (msg.author?.bot && msg.message_reference?.message_id) {
-        prefixCmdAuthorId = msg.referenced_message?.author?.id ?? messageAuthors.get(msg.message_reference.message_id);
+        prefixCmdAuthorId = resolveReferenceAuthorId(msg);
     }
 
     const suppressed =
@@ -106,22 +147,26 @@ function evaluateMessage(msg: Record<string, any>): { suppressed: boolean; hide:
     return { suppressed, hide };
 }
 
-function shouldHideMessage(msg: Record<string, any>): boolean {
-    if (!msg || !msg.author?.id) return false;
+function shouldHideMessage(msg: Record<string, any>, isNewMessage: boolean): boolean {
+    if (!msg) return false;
     if (msg.type === 24 && settings.store.allowAutoModMessages) return false;
 
     const own = evaluateMessage(msg);
-    if (own.suppressed) return own.hide || settings.store.disableNotifications;
+    if (own.suppressed) {
+        return own.hide || (isNewMessage && settings.store.disableNotifications);
+    }
 
     if (settings.store.hideBlockedUserReplies) {
         const refMsg = msg.referenced_message;
         if (refMsg && typeof refMsg === "object") {
             const refEval = evaluateMessage(refMsg);
-            if (refEval.suppressed) return refEval.hide || settings.store.disableNotifications;
+            if (refEval.suppressed) {
+                return refEval.hide || (isNewMessage && settings.store.disableNotifications);
+            }
         } else if (msg.message_reference?.message_id) {
-            const refAuthorId = messageAuthors.get(msg.message_reference.message_id);
+            const refAuthorId = resolveReferenceAuthorId(msg);
             if (isUserSuppressed(refAuthorId)) {
-                return !keepSuppressedMessage(refAuthorId!) || settings.store.disableNotifications;
+                return !keepSuppressedMessage(refAuthorId!) || (isNewMessage && settings.store.disableNotifications);
             }
         }
     }
@@ -146,6 +191,9 @@ definePlugin({
         blockedUsers.clear();
         ignoredUsers.clear();
         messageAuthors.clear();
+        for (const rel of stores.blocked()) {
+            recordRelationship(rel);
+        }
     },
 
     stop() {
@@ -181,11 +229,12 @@ definePlugin({
         MESSAGE_CREATE(data: Record<string, any>) {
             if (!data) return;
             cacheMessageAuthor(data.id, data.author?.id);
-            if (shouldHideMessage(data)) return false;
+            if (shouldHideMessage(data, true)) return false;
         },
         MESSAGE_UPDATE(data: Record<string, any>) {
             if (!data) return;
-            if (shouldHideMessage(data)) return false;
+            if (data.author?.id) cacheMessageAuthor(data.id, data.author.id);
+            if (shouldHideMessage(data, false)) return false;
         },
     },
 });

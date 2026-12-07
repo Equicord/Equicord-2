@@ -107,9 +107,24 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
-function sortRoles(roles: Role[]): Role[] {
+function sortRolesDescending(roles: Role[]): Role[] {
+    return [...roles].sort((left, right) => right.position - left.position);
+}
+
+function sortUserRoles(roles: Role[]): Role[] {
     const direction = settings.store.permissionsSortOrder === PermissionsSortOrder.LowestRole ? 1 : -1;
     return [...roles].sort((left, right) => direction * (left.position - right.position));
+}
+
+function sortPermissionOverwrites(overwrites: Overwrite[], roles: Role[]): Overwrite[] {
+    const positions = new Map(roles.map(role => [role.id, role.position]));
+    return [...overwrites].sort((a, b) => {
+        if (a.type !== b.type) return a.type - b.type;
+        if (a.type === 0 && b.type === 0) {
+            return (positions.get(b.id) ?? -Infinity) - (positions.get(a.id) ?? -Infinity);
+        }
+        return 0;
+    });
 }
 
 function overwritePermissions(base: bigint, overwrites: Overwrite[]): bigint {
@@ -127,6 +142,20 @@ function effectivePermissions(guildId: string, userId: string, roles: Role[], ov
     return overwritePermissions(base, overwrites.filter(item => item.type === 1 && item.id === userId));
 }
 
+function describeGrantedPermissions(memberRoles: Role[], isOwner: boolean): string {
+    const ordered = sortUserRoles(memberRoles);
+    const grants: string[] = [];
+    if (isOwner) grants.push("SERVER_OWNER (Owner)");
+    for (const [bitKey, name] of Object.entries(PERMISSION_NAMES)) {
+        const bit = 1n << BigInt(bitKey);
+        const grantingRole = ordered.find(role => (bits(role.permissions) & bit) === bit);
+        if (grantingRole) {
+            grants.push(`${name} (${grantingRole.name})`);
+        }
+    }
+    return grants.join(", ") || "None";
+}
+
 async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "channel" | "user") {
     const channel = event.channelId
         ? stores.channel(event.channelId) ?? await RestAPI.get(`/channels/${event.channelId}`).then(res => res.body).catch(() => undefined)
@@ -141,20 +170,22 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
     const guild = cachedGuild?.roles?.length
         ? cachedGuild
         : await RestAPI.get(`/guilds/${guildId}`).then(res => res.body).catch(() => cachedGuild);
-    const roles = sortRoles(Array.isArray(guild?.roles) ? guild.roles : []);
-    const permissionChannel = channel?.type === 10 || channel?.type === 11 || channel?.type === 12
+    const roles = sortRolesDescending(Array.isArray(guild?.roles) ? guild.roles : []);
+    const isThread = channel?.type === 10 || channel?.type === 11 || channel?.type === 12;
+    const permissionChannel = isThread && channel?.parent_id
         ? stores.channel(channel.parent_id)
+            ?? await RestAPI.get(`/channels/${channel.parent_id}`).then(res => res.body).catch(() => undefined)
         : channel;
     const overwrites: Overwrite[] = Array.isArray(permissionChannel?.permission_overwrites)
-        ? permissionChannel.permission_overwrites
+        ? sortPermissionOverwrites(permissionChannel.permission_overwrites, roles)
         : [];
 
     if (scope === "channel") {
         const lines = overwrites.map(item => {
             const label = item.type === 0
-                ? roles.find(role => role.id === item.id)?.name
-                : stores.user(item.id)?.username;
-            return `${label || item.id}\nAllowed: ${describe(item.allow)}\nDenied: ${describe(item.deny)}`;
+                ? roles.find(role => role.id === item.id)?.name ?? "Unknown Role"
+                : stores.user(item.id)?.username ?? "Unknown User";
+            return `${label} (${item.id})\nAllowed: ${describe(item.allow)}\nDenied: ${describe(item.deny)}`;
         });
         ui.modals.alert(`Permissions — ${channel?.name || event.channelId || guildId}`, lines.join("\n\n") || "No channel permission overwrites.");
         return;
@@ -175,10 +206,12 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
         const effective = isOwner ? ALL_PERMISSIONS : effectivePermissions(guildId, userId, memberRoles, overwrites);
         const user = stores.user(userId) ?? member?.user;
         const title = member?.nick || user?.global_name || user?.username || userId;
-        const sourceRoles = memberRoles.map(role => `${role.name}: ${describe(role.permissions)}`);
-        const heading = permissionChannel?.name ? `Permissions in #${permissionChannel.name}` : "Server permissions";
+        const sortLabel = settings.store.permissionsSortOrder === PermissionsSortOrder.LowestRole ? "Lowest Role" : "Highest Role";
+        const grantedSummary = `Granted by (${sortLabel}): ${describeGrantedPermissions(memberRoles, isOwner)}`;
+        const sourceRoles = sortUserRoles(memberRoles).map(role => `${role.name}: ${describe(role.permissions)}`);
+        const heading = permissionChannel?.name ? `Effective permissions in #${permissionChannel.name}` : "Server permissions";
         const summary = `${heading}: ${describe(effective)}`;
-        ui.modals.alert(`Permissions — ${title}`, [summary, ...sourceRoles].join("\n\n"));
+        ui.modals.alert(`Permissions — ${title}`, [summary, grantedSummary, ...sourceRoles].join("\n\n"));
         return;
     }
 
@@ -197,18 +230,25 @@ definePlugin({
     settings,
 
     start() {
-        for (const [nav, scope] of [
-            ["guild-context", "guild"],
-            ["channel-context", "channel"],
-            ["user-context", "user"],
+        for (const [nav, id, scope] of [
+            ["guild-context", "vc-view-guild-perms", "guild"],
+            ["guild-header-popout", "vc-view-guild-header-perms", "guild"],
+            ["channel-context", "vc-view-channel-perms", "channel"],
+            ["user-context", "vc-view-user-perms", "user"],
         ] as const) {
             cleanups.push(ui.contextMenus.add(nav, {
                 icon: "icons/Shield.svg",
-                id: `vc-view-${scope}-perms`,
+                id,
                 label: "View Permissions",
-                onClick: event => showPermissions(event, scope),
+                onClick: event => void showPermissions(event, scope),
             }));
         }
+        cleanups.push(ui.profileSections.add("vc-profile-view-perms", {
+            icon: "icons/Shield.svg",
+            label: "View Permissions",
+            tooltip: "View Permissions",
+            onClick: event => void showPermissions(event, "user"),
+        }));
     },
 
     stop() {
@@ -219,10 +259,10 @@ definePlugin({
         {
             name: "perms",
             description: "Inspect decoded Discord role permissions for a server or role bitfield",
-            usage: "/perms [guildId] [roleId|bitfield]",
+            usage: "/perms [guildId] [roleName|roleId|bitfield]",
             execute(ctx) {
                 const first = ctx.args[0] || "";
-                const second = ctx.args[1] || "";
+                const second = ctx.args.slice(1).join(" ").trim();
 
                 // Direct bitfield decode if single numeric argument and not a cached guild
                 if (first && !second && !stores.guild(first) && /^\d+$/.test(first)) {
@@ -241,7 +281,7 @@ definePlugin({
                     return { cancel: true };
                 }
 
-                const roles = sortRoles(Array.isArray(guild.roles) ? guild.roles : []);
+                const roles = sortRolesDescending(Array.isArray(guild.roles) ? guild.roles : []);
 
                 if (second) {
                     const role = roles.find(r => String(r?.id) === second || String(r?.name).toLowerCase() === second.toLowerCase());

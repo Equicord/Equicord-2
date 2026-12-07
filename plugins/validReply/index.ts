@@ -1,11 +1,15 @@
-const { definePlugin, RestAPI } = equicord;
+const { definePlugin, RestAPI, stores, messages } = equicord;
 
 const msgCache = new Map<string, Record<string, any>>();
+const deletedReplies = new Set<string>();
 const inFlight = new Set<string>();
+const waiters = new Map<string, Array<{ channelId: string; messageId: string }>>();
+let running = false;
 
 function rememberMessage(msg: Record<string, any>): void {
     if (typeof msg?.channel_id !== "string" || typeof msg?.id !== "string") return;
     const key = `${msg.channel_id}:${msg.id}`;
+    deletedReplies.delete(key);
     if (msgCache.size >= 1500) {
         const oldest = msgCache.keys().next().value;
         if (oldest !== undefined) msgCache.delete(oldest);
@@ -13,18 +17,47 @@ function rememberMessage(msg: Record<string, any>): void {
     msgCache.set(key, msg);
 }
 
-function prefetchReply(channelId: string, messageId: string): void {
+function addWaiter(key: string, channelId?: string, messageId?: string): void {
+    if (!channelId || !messageId) return;
+    const list = waiters.get(key) ?? [];
+    if (!list.some(w => w.channelId === channelId && w.messageId === messageId)) {
+        list.push({ channelId, messageId });
+        waiters.set(key, list);
+    }
+}
+
+function prefetchReply(channelId: string, messageId: string, parentChannelId?: string, parentMessageId?: string): void {
     const key = `${channelId}:${messageId}`;
-    if (msgCache.has(key) || inFlight.has(key)) return;
+    if (msgCache.has(key) || deletedReplies.has(key)) return;
+    addWaiter(key, parentChannelId, parentMessageId);
+    if (inFlight.has(key)) return;
     inFlight.add(key);
     RestAPI.get<any>({ url: `/channels/${channelId}/messages?limit=1&around=${messageId}` })
         .then(res => {
+            if (!running) return;
             const list = Array.isArray(res.body) ? res.body : [];
             const found = list.find((m: any) => m?.id === messageId);
-            if (found) rememberMessage(found);
+            if (found) {
+                rememberMessage(found);
+                const pending = waiters.get(key);
+                if (pending) {
+                    for (const w of pending) {
+                        messages.updateMessage(w.channelId, w.messageId, { referenced_message: found });
+                    }
+                }
+            } else {
+                if (deletedReplies.size >= 500) {
+                    const oldest = deletedReplies.values().next().value;
+                    if (oldest !== undefined) deletedReplies.delete(oldest);
+                }
+                deletedReplies.add(key);
+            }
         })
         .catch(() => {})
-        .finally(() => inFlight.delete(key));
+        .finally(() => {
+            inFlight.delete(key);
+            waiters.delete(key);
+        });
 }
 
 function hydrateReply(msg: Record<string, any>): boolean {
@@ -32,12 +65,13 @@ function hydrateReply(msg: Record<string, any>): boolean {
     const chId = String(msg.message_reference.channel_id ?? msg.channel_id ?? "");
     const refId = String(msg.message_reference.message_id);
     if (!chId || !refId) return false;
-    const cached = msgCache.get(`${chId}:${refId}`);
+    const key = `${chId}:${refId}`;
+    const cached = msgCache.get(key) ?? stores.message(chId, refId);
     if (cached) {
         msg.referenced_message = cached;
         return true;
     }
-    prefetchReply(chId, refId);
+    prefetchReply(chId, refId, typeof msg.channel_id === "string" ? msg.channel_id : undefined, typeof msg.id === "string" ? msg.id : undefined);
     return false;
 }
 
@@ -47,9 +81,16 @@ definePlugin({
     authors: [{ name: "newwares", id: "421405303951851520" }],
     tags: ["Chat", "Utility"],
 
+    start() {
+        running = true;
+    },
+
     stop() {
+        running = false;
         msgCache.clear();
+        deletedReplies.clear();
         inFlight.clear();
+        waiters.clear();
     },
 
     gatewayBefore: {

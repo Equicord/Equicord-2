@@ -2,48 +2,69 @@ import { getContextMessage } from "../viewRaw/messageContext";
 
 const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
+function syncSlotMeta() {
+    ui.messageDecorations.update("role-color-everywhere", {
+        chatMentions: settings.store.chatMentions,
+        colorChatMessages: settings.store.colorChatMessages,
+        messageSaturation: settings.store.messageSaturation,
+    });
+    ui.memberList.update("role-color-everywhere", {
+        memberList: settings.store.memberList,
+        voiceUsers: settings.store.voiceUsers,
+        reactorsList: settings.store.reactorsList,
+        pollResults: settings.store.pollResults,
+    });
+}
+
 const settings = definePluginSettings({
     chatMentions: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show role colors in chat mentions (including in the message box)",
         restartNeeded: true,
+        onChange: syncSlotMeta,
     },
     memberList: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show role colors in member list role headers",
         restartNeeded: true,
+        onChange: syncSlotMeta,
     },
     voiceUsers: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show role colors in the voice chat user list",
         restartNeeded: true,
+        onChange: syncSlotMeta,
     },
     reactorsList: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show role colors in the reactors list",
         restartNeeded: true,
+        onChange: syncSlotMeta,
     },
     pollResults: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show role colors in the poll results",
         restartNeeded: true,
+        onChange: syncSlotMeta,
     },
     colorChatMessages: {
         type: OptionType.BOOLEAN,
         default: false,
         description: "Color chat messages based on the author's role color",
         restartNeeded: true,
+        onChange: syncSlotMeta,
     },
     messageSaturation: {
         type: OptionType.SLIDER,
         description: "Intensity of message coloring.",
         markers: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
         default: 30,
+        onChange: syncSlotMeta,
     },
 });
 
@@ -53,13 +74,28 @@ function toHexColor(color: number): string {
     return `#${(color >>> 0).toString(16).padStart(6, "0").slice(-6)}`;
 }
 
-function getTopColoredRole(guildId: string | undefined, userId: string | undefined): { name: string; hex: string; } | null {
-    if (!guildId || !userId) return null;
+function getTopColoredRole(
+    guildId: string | undefined,
+    userId: string | undefined,
+    fallbackRoleIds?: string[],
+): { name: string; hex: string; } | null {
+    if (!guildId) return null;
     const guild = stores.guild(guildId);
     if (!guild) return null;
-    const members: any[] = Array.isArray(guild.members) ? guild.members : [];
-    const member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === userId);
-    const roleIds = new Set<string>(Array.isArray(member?.roles) ? member.roles.map(String) : []);
+
+    const roleIds = new Set<string>();
+    if (Array.isArray(fallbackRoleIds)) {
+        for (const id of fallbackRoleIds) roleIds.add(String(id));
+    }
+    if (roleIds.size === 0 && userId) {
+        const members: any[] = Array.isArray(guild.members) ? guild.members : [];
+        const member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === userId);
+        if (Array.isArray(member?.roles)) {
+            for (const id of member.roles) roleIds.add(String(id));
+        }
+    }
+    if (roleIds.size === 0) return null;
+
     const roles: any[] = Array.isArray(guild.roles) ? guild.roles : [];
     const colored = roles
         .filter(r => roleIds.has(String(r?.id)) && Number(r?.color) > 0)
@@ -86,13 +122,18 @@ definePlugin({
             ui.messageDecorations.add("role-color-everywhere", {
                 icon: "icons/PaintPalette.svg",
                 label: "Role Colors",
+                tooltip: "Copy author's top role color",
                 chatMentions: settings.store.chatMentions,
                 colorChatMessages: settings.store.colorChatMessages,
+                messageSaturation: settings.store.messageSaturation,
                 async onClick(event) {
                     const msg = await getContextMessage(event);
                     const userId = msg?.author?.id || event.userId;
-                    const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
-                    const topRole = getTopColoredRole(guildId, userId);
+                    const guildId = event.guildId
+                        || msg?.guild_id
+                        || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
+                    const memberRoles = Array.isArray(msg?.member?.roles) ? msg.member.roles.map(String) : undefined;
+                    const topRole = getTopColoredRole(guildId, userId, memberRoles);
                     if (topRole) {
                         native.copyToClipboard?.(topRole.hex);
                         native.showToast?.(`Top role "${topRole.name}": ${topRole.hex} (copied)`, "success");
@@ -104,7 +145,11 @@ definePlugin({
             ui.memberList.add("role-color-everywhere", {
                 icon: "icons/PaintPalette.svg",
                 label: "Role Color Headers",
+                tooltip: "View or copy server role colors",
                 memberList: settings.store.memberList,
+                voiceUsers: settings.store.voiceUsers,
+                reactorsList: settings.store.reactorsList,
+                pollResults: settings.store.pollResults,
                 onClick(event) {
                     const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
                     if (event.userId && guildId) {

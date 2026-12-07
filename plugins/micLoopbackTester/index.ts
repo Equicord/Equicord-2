@@ -11,9 +11,9 @@ definePlugin({
     start() {
         removeButton = ui.userArea.add("mic-loopback-tester", {
             icon: "icons/MicrophoneSlash.svg",
-            tooltip: "Mic Loopback Unavailable",
+            tooltip: "Mic Test Loopback (Unavailable)",
             active: false,
-            color: "default",
+            color: "muted",
             disabled: true,
         });
     },

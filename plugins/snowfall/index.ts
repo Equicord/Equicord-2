@@ -1,6 +1,16 @@
 const { OptionType, definePlugin, definePluginSettings } = equicord;
 
 const settings = definePluginSettings({
+    about: {
+        type: OptionType.COMPONENT,
+        description: "Information",
+        render: (): Equicord.UiNode => ({
+            type: "notice",
+            icon: "icons/ExperimentalSnowflake.svg",
+            color: "info",
+            text: "Adds a snowfall effect on top of Discord's interface. May cause lag on lower-end systems. Full GPUI particle overlay rendering requires a native overlay hook.",
+        }),
+    },
     typeOfSnow: {
         description: "Change the type of snow displayed (Affects performance).",
         type: OptionType.SELECT,

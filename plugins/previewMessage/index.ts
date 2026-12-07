@@ -1,10 +1,18 @@
-const { definePlugin, ui, native } = equicord;
+const { definePlugin, ui, native, stores } = equicord;
 
 let removeBtn: (() => void) | undefined;
 
-function preview(text?: string) {
-    if (text?.trim()) ui.modals.alert("Message Preview", text);
-    else ui.modals.alert("Message Preview", "Copy the draft text to your clipboard to preview it.");
+function preview(text?: string, channelId?: string) {
+    const content = text?.trim();
+    if (!content) {
+        ui.modals.alert("Message Preview", "Copy draft text to your clipboard or run /preview <message> to preview it.");
+        return;
+    }
+    const me = stores.me();
+    const authorName = me?.global_name || me?.username || "You";
+    const ch = channelId ? stores.channel(channelId) : undefined;
+    const channelLabel = ch?.name ? ` in #${ch.name}` : "";
+    ui.modals.alert(`Message Preview — ${authorName}${channelLabel}`, content);
 }
 
 definePlugin({
@@ -16,8 +24,9 @@ definePlugin({
     start() {
         removeBtn = ui.chatButtons.add("preview-message", {
             icon: "icons/Eye.svg",
-            tooltip: "Preview Clipboard Text",
-            onClick: () => preview(native.readClipboard?.()),
+            tooltip: "Preview Message",
+            color: "default",
+            onClick: event => preview(native.readClipboard?.(), event.channelId),
         });
     },
 
@@ -31,7 +40,7 @@ definePlugin({
         description: "Preview text locally without sending it",
         usage: "/preview <message>",
         execute(ctx) {
-            preview(ctx.rawArgs);
+            preview(ctx.rawArgs, ctx.channelId);
             return { cancel: true };
         },
     }],

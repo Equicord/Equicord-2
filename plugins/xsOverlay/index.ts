@@ -78,7 +78,14 @@ const settings = definePluginSettings({
     testNotification: {
         type: OptionType.COMPONENT,
         render(): Equicord.UiNode {
-            return { type: "button", id: "xsoverlay-test", label: "Send test notification", action: "test" };
+            return {
+                type: "button",
+                id: "xsoverlay-test",
+                label: "Send test notification",
+                icon: "icons/Bell.svg",
+                variant: "primary",
+                action: "test",
+            };
         },
         onAction(action: string) {
             if (action === "test") forward("Hello from Equicord!", "This is a test notification!");
@@ -140,9 +147,11 @@ function sendPacket(state: SocketState, packet: OverlayPacket) {
 function forward(title: string, content: string) {
     if (!active) return;
     const size = content.length <= 100 ? 0 : content.length <= 200 ? 1 : content.length <= 300 ? 2 : 3;
+    const rawTimeout = Number(settings.store.timeout);
+    const baseTimeout = Number.isFinite(rawTimeout) ? Math.max(0, rawTimeout) : 3;
     const notif = {
         type: 1,
-        timeout: settings.store.lengthBasedTimeout ? 3 + size : settings.store.timeout,
+        timeout: settings.store.lengthBasedTimeout ? 3 + size : baseTimeout,
         height: 100 + size * 50,
         opacity: settings.store.opacity,
         volume: settings.store.volume,
@@ -220,7 +229,11 @@ function observeCall(call: { channel_id: string; ringing?: string[]; }) {
     if (!settings.store.callNotifications || ringing.has(call.channel_id)) return;
     ringing.add(call.channel_id);
     const channel = stores.channel(call.channel_id);
-    const caller = channel?.name || stores.user(channel?.recipients?.[0]?.id ?? channel?.recipient_ids?.[0])?.username;
+    const firstRecipient = channel?.recipients?.[0];
+    const caller =
+        channel?.name
+        || firstRecipient?.username
+        || stores.user(firstRecipient?.id ?? channel?.recipient_ids?.[0])?.username;
     forward(`${safeText(caller || "Someone")} is calling you...`, "Incoming call");
 }
 
@@ -256,8 +269,12 @@ function onMessage(msg: Record<string, any>) {
     let title = safeText(author.username);
     if (guildId) title += ` (${safeText(guild?.name || guildId)}, #${safeText(channel?.name || msg.channel_id)})`;
     if (group) {
-        const names = channel?.recipients?.map((user: { username: string }) => user.username).join(", ");
-        title += ` (${safeText(channel.name || names || "Group DM")})`;
+        const names = Array.isArray(channel?.recipients)
+            ? channel.recipients.map((user: { username?: string }) => user?.username).filter(Boolean).join(", ")
+            : Array.isArray(channel?.recipient_ids)
+                ? channel.recipient_ids.map((id: string) => stores.user(id)?.username).filter(Boolean).join(", ")
+                : "";
+        title += ` (${safeText(channel?.name || names || "Group DM")})`;
     }
     if (msg.referenced_message) title += " (reply)";
 
@@ -286,7 +303,7 @@ function onMessage(msg: Record<string, any>) {
 
 definePlugin({
     name: "XSOverlay",
-    description: "Forwards Discord notifications to XSOverlay for viewing in VR.",
+    description: "Forwards discord notifications to XSOverlay, for easy viewing in VR",
     tags: ["Notifications"],
     authors: [{ name: "nyako", id: "118437263754395652" }],
     settings,

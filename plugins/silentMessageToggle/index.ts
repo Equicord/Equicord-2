@@ -1,5 +1,9 @@
 const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
 
+const SUPPRESS_NOTIFICATIONS = 1 << 12; // 4096
+const IS_VOICE_MESSAGE = 1 << 13; // 8192
+const SEND_MESSAGE_URL_RE = /^\/channels\/(\d+)\/messages(?:\?|$)/;
+
 const settings = definePluginSettings({
     silent: {
         type: OptionType.BOOLEAN,
@@ -35,7 +39,7 @@ function buttonState() {
     return {
         icon: active ? "icons/BellSlash.svg" : "icons/Bell.svg",
         active,
-        color: active ? "danger" : "default",
+        color: active ? "brand" : "default",
         tooltip: active ? "Disable Silent Message" : "Enable Silent Message",
     };
 }
@@ -49,9 +53,19 @@ function refreshButton() {
     if (removeBtn) ui.chatButtons.update("silent-message", buttonState());
 }
 
+function consumeSilentFlag(channelId: string): number {
+    if (!settings.store.silent) return 0;
+    if (settings.store.persistState === "none" && armedChannel && channelId !== armedChannel) {
+        reset();
+        return 0;
+    }
+    if (settings.store.autoDisable) reset();
+    return SUPPRESS_NOTIFICATIONS;
+}
+
 definePlugin({
     name: "SilentMessageToggle",
-    description: "Adds a chat bar button and setting to toggle sending a silent message.",
+    description: "Adds a button to the chat bar to toggle sending a silent message.",
     authors: [
         { name: "Nuckyz", id: "235834946571337729" },
         { name: "CatNoir", id: "260371016348336128" },
@@ -78,12 +92,16 @@ definePlugin({
         armedChannel = undefined;
     },
     onBeforeMessageSend(channelId, msg) {
-        if (!settings.store.silent) return;
-        if (settings.store.persistState === "none" && armedChannel && channelId !== armedChannel) {
-            reset();
-            return;
-        }
-        if (settings.store.autoDisable) reset();
-        msg.flags |= 4096;
+        const flag = consumeSilentFlag(channelId);
+        if (flag) msg.flags |= flag;
+    },
+    onBeforeRestRequest(req) {
+        if (req.method !== "POST" || !req.body || typeof req.body !== "object") return;
+        const match = SEND_MESSAGE_URL_RE.exec(req.url);
+        if (!match) return;
+        const flags = Number(req.body.flags ?? 0);
+        if ((flags & IS_VOICE_MESSAGE) === 0 || (flags & SUPPRESS_NOTIFICATIONS) !== 0) return;
+        const flag = consumeSilentFlag(match[1]);
+        if (flag) req.body.flags = flags | flag;
     },
 });

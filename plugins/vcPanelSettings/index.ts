@@ -81,6 +81,19 @@ const settings = definePluginSettings({
 
 let removeSlot: (() => void) | null = null;
 
+function syncVoiceSlotState(): void {
+    const me = stores.me();
+    const vs = me?.id ? stores.voiceState(me.id) : undefined;
+    const inVoice = Boolean(vs?.channel_id);
+    const muted = Boolean(vs?.self_mute);
+    const chName = inVoice ? (stores.channel(String(vs?.channel_id))?.name || String(vs?.channel_id)) : "";
+    ui.userArea.update("vc-panel-settings", {
+        tooltip: inVoice ? `Voice Panel Settings — ${chName}` : "Voice Panel Settings",
+        active: inVoice,
+        color: muted ? "danger" : inVoice ? "positive" : "default",
+    });
+}
+
 definePlugin({
     name: "VCPanelSettings",
     description: "Control voice settings right from the voice panel",
@@ -92,6 +105,7 @@ definePlugin({
         removeSlot = ui.userArea.add("vc-panel-settings", {
             icon: "icons/Settings.svg",
             label: "Voice Panel Settings",
+            tooltip: "Voice Panel Settings",
             onClick() {
                 const me = stores.me();
                 const vs = me?.id ? stores.voiceState(me.id) : undefined;
@@ -147,10 +161,21 @@ definePlugin({
                 });
             },
         });
+        syncVoiceSlotState();
     },
 
     stop() {
         removeSlot?.();
         removeSlot = null;
+    },
+
+    gateway: {
+        READY() {
+            syncVoiceSlotState();
+        },
+        VOICE_STATE_UPDATE(vs: Record<string, any>) {
+            const me = stores.me();
+            if (me?.id && vs?.user_id === me.id) syncVoiceSlotState();
+        },
     },
 });

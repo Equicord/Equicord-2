@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, stores, ui, native } = equicord;
 
 const settings = definePluginSettings({
     waitAfter: {
@@ -17,19 +17,77 @@ const settings = definePluginSettings({
 
 let selfId: string | null = null;
 const userVoice = new Map<string, { guildId: string; channelId: string }>();
+const menuCleanups: (() => void)[] = [];
 
-async function runBulkPatch(guildId: string, userIds: string[], body: Record<string, Equicord.Json>, label: string): Promise<void> {
+function recordGuildVoiceStates(g: Record<string, any>): void {
+    if (typeof g?.id !== "string" || !Array.isArray(g.voice_states)) return;
+    for (const vs of g.voice_states) {
+        if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string") {
+            userVoice.set(vs.user_id, { guildId: g.id, channelId: vs.channel_id });
+        }
+    }
+}
+
+function getChannelVoiceContext(preferredChannelId?: string, preferredGuildId?: string): { guildId: string; channelId: string; userIds: string[] } | null {
+    const meId = selfId ?? stores.me()?.id ?? null;
+    const selfState = meId ? userVoice.get(meId) : undefined;
+    const channelId = preferredChannelId || selfState?.channelId || (meId ? stores.voiceState(meId)?.channel_id : undefined);
+    if (!channelId) return null;
+
+    const ch = stores.channel(channelId);
+    const guildId = preferredGuildId || ch?.guild_id || (selfState && selfState.channelId === channelId ? selfState.guildId : undefined);
+    if (!guildId) return null;
+
+    const ids = new Set<string>();
+    for (const [uid, st] of userVoice) {
+        if (st.guildId === guildId && st.channelId === channelId) ids.add(uid);
+    }
+    for (const st of stores.voiceChannelUsers(channelId)) {
+        if (typeof st?.user_id === "string") ids.add(st.user_id);
+    }
+    return { guildId, channelId, userIds: Array.from(ids) };
+}
+
+async function runBulkPatch(
+    guildId: string,
+    userIds: string[],
+    body: Record<string, Equicord.Json>,
+    label: string,
+    bypassSelf = false,
+): Promise<void> {
+    const meId = selfId ?? stores.me()?.id ?? null;
+    const targets = bypassSelf ? userIds : userIds.filter(uid => uid !== meId);
+    if (targets.length === 0) {
+        native.showToast?.("VoiceChatUtilities: no other users in voice channel.", "info");
+        return;
+    }
+
     const batch = Math.max(1, Math.round(Number(settings.store.waitAfter) || 5));
     const waitMs = Math.max(0, (Number(settings.store.waitSeconds) || 2) * 1000);
     let count = 0;
-    for (const uid of userIds) {
+    for (const uid of targets) {
         await RestAPI.patch({ url: `/guilds/${guildId}/members/${uid}`, body }).catch(() => {});
         count++;
-        if (count % batch === 0 && count < userIds.length && waitMs > 0) {
+        if (count % batch === 0 && count < targets.length && waitMs > 0) {
             await new Promise(resolve => setTimeout(resolve, waitMs));
         }
     }
-    native.showToast?.(`VoiceChatUtilities: ${label} ${count} user(s).`);
+    native.showToast?.(`VoiceChatUtilities: ${label} ${count} user(s).`, "success");
+}
+
+function mentionVoiceUsers(ctx: { userIds: string[] }): string | null {
+    const meId = selfId ?? stores.me()?.id ?? null;
+    const mentions = ctx.userIds
+        .filter(uid => uid && uid !== meId)
+        .map(uid => `<@${uid}>`);
+    if (mentions.length === 0) {
+        native.showToast?.("VoiceChatUtilities: no other users in voice channel.", "info");
+        return null;
+    }
+    const text = `${mentions.join(" ")} `;
+    native.copyToClipboard?.(text);
+    native.showToast?.(`Copied ${mentions.length} voice mention(s) to clipboard.`, "success");
+    return text;
 }
 
 definePlugin({
@@ -42,25 +100,107 @@ definePlugin({
     tags: ["Chat", "Servers", "Voice"],
     settings,
 
+    start() {
+        const me = stores.me();
+        if (typeof me?.id === "string") selfId = me.id;
+        for (const g of stores.guilds()) recordGuildVoiceStates(g);
+
+        const items: Array<{ id: string; label: string; icon: string; danger?: boolean; run: (ev: Equicord.UiClickEvent) => void }> = [
+            {
+                id: "voice-tools-mention-all",
+                label: "Voice Tools: Mention all Users",
+                icon: "icons/At.svg",
+                run(ev) {
+                    const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
+                    if (!ctx) {
+                        native.showToast?.("VoiceChatUtilities: select or join a server voice channel first.", "info");
+                        return;
+                    }
+                    mentionVoiceUsers(ctx);
+                },
+            },
+            {
+                id: "voice-tools-disconnect-all",
+                label: "Voice Tools: Disconnect all",
+                icon: "icons/PhoneHangUp.svg",
+                danger: true,
+                run(ev) {
+                    const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
+                    if (!ctx) return;
+                    void runBulkPatch(ctx.guildId, ctx.userIds, { channel_id: null }, "disconnected", false);
+                },
+            },
+            {
+                id: "voice-tools-mute-all",
+                label: "Voice Tools: Mute all",
+                icon: "icons/MicrophoneSlash.svg",
+                run(ev) {
+                    const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
+                    if (!ctx) return;
+                    void runBulkPatch(ctx.guildId, ctx.userIds, { mute: true }, "muted", false);
+                },
+            },
+            {
+                id: "voice-tools-unmute-all",
+                label: "Voice Tools: Unmute all",
+                icon: "icons/Microphone.svg",
+                run(ev) {
+                    const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
+                    if (!ctx) return;
+                    void runBulkPatch(ctx.guildId, ctx.userIds, { mute: false }, "unmuted", false);
+                },
+            },
+            {
+                id: "voice-tools-deafen-all",
+                label: "Voice Tools: Deafen all",
+                icon: "icons/HeadphonesSlash.svg",
+                run(ev) {
+                    const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
+                    if (!ctx) return;
+                    void runBulkPatch(ctx.guildId, ctx.userIds, { deaf: true }, "deafened", false);
+                },
+            },
+            {
+                id: "voice-tools-undeafen-all",
+                label: "Voice Tools: Undeafen all",
+                icon: "icons/Headphones.svg",
+                run(ev) {
+                    const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
+                    if (!ctx) return;
+                    void runBulkPatch(ctx.guildId, ctx.userIds, { deaf: false }, "undeafened", false);
+                },
+            },
+        ];
+
+        for (const item of items) {
+            menuCleanups.push(
+                ui.contextMenus.add("channel-context", {
+                    id: item.id,
+                    label: item.label,
+                    icon: item.icon,
+                    danger: item.danger,
+                    onClick: item.run,
+                }),
+            );
+        }
+    },
+
     stop() {
+        while (menuCleanups.length) menuCleanups.pop()?.();
         selfId = null;
         userVoice.clear();
     },
 
     gateway: {
-        READY(data: { user?: { id?: string }; guilds?: { id?: string; voice_states?: { user_id?: string; channel_id?: string }[] }[] }) {
+        READY(data: { user?: { id?: string }; guilds?: Record<string, any>[] }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
             userVoice.clear();
             if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (typeof g?.id !== "string" || !Array.isArray(g.voice_states)) continue;
-                    for (const vs of g.voice_states) {
-                        if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string") {
-                            userVoice.set(vs.user_id, { guildId: g.id, channelId: vs.channel_id });
-                        }
-                    }
-                }
+                for (const g of data.guilds) recordGuildVoiceStates(g);
             }
+        },
+        GUILD_CREATE(g: Record<string, any>) {
+            recordGuildVoiceStates(g);
         },
         VOICE_STATE_UPDATE(vs: { user_id?: string; guild_id?: string; channel_id?: string | null }) {
             if (typeof vs?.user_id !== "string") return;
@@ -75,38 +215,34 @@ definePlugin({
     onBeforeMessageSend(_channelId, message) {
         const raw = message.content?.trim();
         if (!raw || !raw.startsWith("/vc")) return;
-        const m = raw.match(/^\/(vcmove|vcmuteall|vcunmuteall|vcdeafenall|vcundeafenall|vcdisconnectall)(?:\s+(\d+))?$/i);
+        const m = raw.match(/^\/(vcmove|vcmuteall|vcunmuteall|vcdeafenall|vcundeafenall|vcdisconnectall|vcmentionall)(?:\s+(\d+))?$/i);
         if (!m) return;
 
-        const selfState = selfId ? userVoice.get(selfId) : undefined;
-        if (!selfState) {
-            native.showToast?.("VoiceChatUtilities: join a server voice channel first.");
+        const ctx = getChannelVoiceContext();
+        if (!ctx) {
+            native.showToast?.("VoiceChatUtilities: join a server voice channel first.", "warning");
             return { cancel: true };
-        }
-        const targets: string[] = [];
-        for (const [uid, st] of userVoice) {
-            if (st.guildId === selfState.guildId && st.channelId === selfState.channelId) {
-                targets.push(uid);
-            }
         }
         const cmd = m[1].toLowerCase();
         if (cmd === "vcmove") {
             const dest = m[2];
             if (!dest) {
-                native.showToast?.("VoiceChatUtilities: usage /vcmove <targetChannelId>");
+                native.showToast?.("VoiceChatUtilities: usage /vcmove <targetChannelId>", "info");
                 return { cancel: true };
             }
-            runBulkPatch(selfState.guildId, targets, { channel_id: dest }, "moved");
+            void runBulkPatch(ctx.guildId, ctx.userIds, { channel_id: dest }, "moved", true);
         } else if (cmd === "vcmuteall") {
-            runBulkPatch(selfState.guildId, targets, { mute: true }, "muted");
+            void runBulkPatch(ctx.guildId, ctx.userIds, { mute: true }, "muted", false);
         } else if (cmd === "vcunmuteall") {
-            runBulkPatch(selfState.guildId, targets, { mute: false }, "unmuted");
+            void runBulkPatch(ctx.guildId, ctx.userIds, { mute: false }, "unmuted", false);
         } else if (cmd === "vcdeafenall") {
-            runBulkPatch(selfState.guildId, targets, { deaf: true }, "deafened");
+            void runBulkPatch(ctx.guildId, ctx.userIds, { deaf: true }, "deafened", false);
         } else if (cmd === "vcundeafenall") {
-            runBulkPatch(selfState.guildId, targets, { deaf: false }, "undeafened");
+            void runBulkPatch(ctx.guildId, ctx.userIds, { deaf: false }, "undeafened", false);
         } else if (cmd === "vcdisconnectall") {
-            runBulkPatch(selfState.guildId, targets, { channel_id: null }, "disconnected");
+            void runBulkPatch(ctx.guildId, ctx.userIds, { channel_id: null }, "disconnected", false);
+        } else if (cmd === "vcmentionall") {
+            mentionVoiceUsers(ctx);
         }
         return { cancel: true };
     },

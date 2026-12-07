@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings, native, stores, ui, RestAPI } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, native, ui, RestAPI } = equicord;
 
 interface AppRule {
     match: RegExp;
@@ -12,6 +14,7 @@ const rules = {
         match: /^https:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}\/)?(track|album|artist|playlist|user|episode|prerelease)\/([^/?#]+)(?:[/?#].*)?$/i,
         replace: (_, type, id) => `spotify://${type}/${id}`,
         shortLink: /^https:\/\/spotify\.link\/.+$/i,
+        // Phoenix's native.openExternal requires a scheme with "://".
         profileLink: id => `spotify://user/${encodeURIComponent(id)}`,
     },
     steam: {
@@ -42,9 +45,23 @@ const rules = {
     },
 } satisfies Record<string, AppRule>;
 
+function syncProfileMenuVisibility(platform: "spotify" | "steam", enabled: boolean) {
+    ui.setHidden("context_menu", `open-in-app-${platform}`, !enabled);
+}
+
 const settings = definePluginSettings({
-    spotify: { type: OptionType.BOOLEAN, default: true, description: "Open Spotify links in the Spotify app" },
-    steam: { type: OptionType.BOOLEAN, default: true, description: "Open Steam links in the Steam app" },
+    spotify: {
+        type: OptionType.BOOLEAN,
+        default: true,
+        description: "Open Spotify links in the Spotify app",
+        onChange: enabled => syncProfileMenuVisibility("spotify", enabled),
+    },
+    steam: {
+        type: OptionType.BOOLEAN,
+        default: true,
+        description: "Open Steam links in the Steam app",
+        onChange: enabled => syncProfileMenuVisibility("steam", enabled),
+    },
     epic: { type: OptionType.BOOLEAN, default: true, description: "Open Epic Games links in the Epic Games Launcher" },
     tidal: { type: OptionType.BOOLEAN, default: true, description: "Open Tidal links in the Tidal app" },
     itunes: { type: OptionType.BOOLEAN, default: true, description: "Open Apple Music links in the iTunes app" },
@@ -62,46 +79,60 @@ function canOpen(url: string) {
     return enabledRules().some(rule => rule.match.test(url) || rule.shortLink?.test(url));
 }
 
-async function appUrl(url: string) {
+async function appUrl(url: string): Promise<{ target: string; converted: boolean; } | undefined> {
     for (const rule of enabledRules()) {
-        if (rule.match.test(url)) return url.replace(rule.match, rule.replace);
+        if (rule.match.test(url)) return { target: url.replace(rule.match, rule.replace), converted: true };
         if (!rule.shortLink?.test(url)) continue;
 
         const response = await fetch(url);
-        const body = await response.text();
-        const candidates = [
+        const directCandidates = [
+            response.url,
             response.headers.get("location"),
             response.headers.get("content-location"),
+        ];
+        const directResolved = directCandidates.find(candidate => candidate && rule.match.test(candidate));
+        if (directResolved) {
+            return { target: directResolved.replace(rule.match, rule.replace), converted: true };
+        }
+
+        const body = await response.text();
+        const htmlCandidates = [
             ...[...body.matchAll(/<link\b[^>]*\brel=["']canonical["'][^>]*\bhref=["']([^"']+)["']/gi)].map(match => match[1]),
             ...[...body.matchAll(/<meta\b[^>]*\bproperty=["']og:url["'][^>]*\bcontent=["']([^"']+)["']/gi)].map(match => match[1]),
+            ...[...body.matchAll(/<meta\b[^>]*\bhttp-equiv=["']refresh["'][^>]*\bcontent=["'][^"']*url=([^"';\s]+)/gi)].map(match => match[1]),
         ];
-        const resolved = candidates.find(candidate => candidate && rule.match.test(candidate));
-        return resolved ? resolved.replace(rule.match, rule.replace) : url;
+        const resolved = htmlCandidates.find(candidate => candidate && rule.match.test(candidate));
+        return resolved
+            ? { target: resolved.replace(rule.match, rule.replace), converted: true }
+            : { target: response.url || url, converted: false };
     }
     return undefined;
 }
 
-function openUrl(url: string) {
+function openUrl(url: string, notifyNative = true) {
     if (!native.openExternal) throw new Error("Opening external links is unavailable on this build.");
     native.openExternal(url);
+    if (notifyNative) native.showToast?.("Opened link in native app", "success");
 }
 
 async function openLink(url: string) {
-    const target = await appUrl(url);
-    if (!target) throw new Error("No enabled app handles this link.");
-    openUrl(target);
+    const resolved = await appUrl(url);
+    if (!resolved) throw new Error("No enabled app handles this link.");
+    openUrl(resolved.target, resolved.converted);
 }
 
 function report(error: unknown) {
     native.showToast?.(error instanceof Error ? error.message : String(error), "warning");
 }
 
-async function openMessageLink({ channelId, messageId }: Equicord.UiClickEvent) {
-    if (!channelId || !messageId) return;
-    const message = stores.message(channelId, messageId)
-        ?? (await RestAPI.get(`/channels/${channelId}/messages/${messageId}`)).body;
+async function openMessageLink(event: Equicord.UiClickEvent) {
+    const message = await getContextMessage(event);
+    if (!message) {
+        report("Could not load the selected message.");
+        return;
+    }
     const urls = [...String(message.content ?? "").matchAll(/https:\/\/[^\s<>]+/gi)]
-        .map(match => match[0].replace(/[),.!?;]+$/, ""))
+        .map(match => match[0].replace(/[),.!?;\]'"|]+$/, ""))
         .filter(canOpen);
     for (const embed of message.embeds ?? []) {
         if (typeof embed.url === "string" && canOpen(embed.url)) urls.push(embed.url);
@@ -137,10 +168,14 @@ definePlugin({
         for (const platform of ["spotify", "steam"] as const) {
             cleanups.push(ui.contextMenus.add("user-context", {
                 id: `open-in-app-${platform}`,
-                icon: "icons/LinkExternalMedium.svg",
+                icon: platform === "spotify" ? "icons/SpotifyNeutral.svg" : "icons/SteamNeutral.svg",
                 label: platform === "spotify" ? "Open Spotify Profile" : "Open Steam Profile",
                 async onClick({ userId }) {
-                    if (!userId || !settings.store[platform]) return;
+                    if (!userId) return;
+                    if (!settings.store[platform]) {
+                        report(`${platform === "spotify" ? "Spotify" : "Steam"} link handling is disabled in OpenInApp settings.`);
+                        return;
+                    }
                     try {
                         const { body } = await RestAPI.get(`/users/${userId}/profile`);
                         const account = body.connected_accounts?.find((item: { type: string }) => item.type === platform);
@@ -151,6 +186,7 @@ definePlugin({
                     }
                 },
             }));
+            syncProfileMenuVisibility(platform, settings.store[platform]);
         }
     },
     stop() {
@@ -161,7 +197,7 @@ definePlugin({
         description: "Open a supported web link in its native app",
         usage: "/openapp <url>",
         execute(ctx) {
-            const url = ctx.rawArgs.replace(/^<(.+)>$/, "$1");
+            const url = ctx.rawArgs.trim().replace(/^<(.+)>$/, "$1");
             if (!url) return { reply: "Usage: /openapp <url>" };
             void openLink(url).catch(report);
             return { cancel: true };

@@ -24,22 +24,32 @@ const settings = definePluginSettings({
     },
 });
 
-function grantReadOnlyModBits(g: Record<string, any>): boolean {
-    if (!Array.isArray(g?.roles)) return false;
+function extraBits(): bigint {
     let extra = 0n;
     if (settings.store.showTimeouts || settings.store.showModView) extra |= MODERATE_MEMBERS;
     if (settings.store.showInvitesPaused) extra |= MANAGE_GUILD;
+    return extra;
+}
+
+function patchRole(r: Record<string, any>, extra: bigint): boolean {
+    if (!r || r.permissions === undefined || extra === 0n) return false;
+    try {
+        const p = BigInt(r.permissions);
+        if ((p & extra) !== extra) {
+            r.permissions = (p | extra).toString();
+            return true;
+        }
+    } catch {}
+    return false;
+}
+
+function grantReadOnlyModBits(g: Record<string, any>): boolean {
+    if (!Array.isArray(g?.roles)) return false;
+    const extra = extraBits();
     if (extra === 0n) return false;
     let changed = false;
     for (const r of g.roles) {
-        if (!r || r.permissions === undefined) continue;
-        try {
-            const p = BigInt(r.permissions);
-            if ((p & extra) !== extra) {
-                r.permissions = (p | extra).toString();
-                changed = true;
-            }
-        } catch {}
+        if (patchRole(r, extra)) changed = true;
     }
     return changed;
 }
@@ -62,6 +72,12 @@ definePlugin({
         },
         GUILD_CREATE(g: Record<string, any>) {
             if (grantReadOnlyModBits(g)) return g;
+        },
+        GUILD_ROLE_CREATE(data: Record<string, any>) {
+            if (patchRole(data?.role, extraBits())) return data;
+        },
+        GUILD_ROLE_UPDATE(data: Record<string, any>) {
+            if (patchRole(data?.role, extraBits())) return data;
         },
     },
 });

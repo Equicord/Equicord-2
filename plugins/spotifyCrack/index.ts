@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores } = equicord;
 
 const settings = definePluginSettings({
     noSpotifyAutoPause: {
@@ -17,6 +17,10 @@ const settings = definePluginSettings({
 
 let lastSpotifyActivity: Record<string, any> | null = null;
 
+function isSpotifyActivity(a: any): boolean {
+    return Boolean(a && a.type === 2 && (String(a.name ?? "").toLowerCase() === "spotify" || a.id === "spotify:1"));
+}
+
 definePlugin({
     name: "SpotifyCrack",
     description: "Free listen along, no auto-pausing in voice chat, and allows activity to continue playing when idling",
@@ -27,6 +31,13 @@ definePlugin({
     ],
     settings,
 
+    start() {
+        const acts = stores.status()?.activities;
+        if (Array.isArray(acts)) {
+            lastSpotifyActivity = acts.find(isSpotifyActivity) ?? null;
+        }
+    },
+
     stop() {
         lastSpotifyActivity = null;
     },
@@ -35,7 +46,7 @@ definePlugin({
         PRESENCE_UPDATE(d: Record<string, any>) {
             if (!d || typeof d !== "object") return;
             const acts: any[] = Array.isArray(d.activities) ? d.activities : [];
-            const spotify = acts.find(a => a?.type === 2 && String(a?.name ?? "").toLowerCase() === "spotify");
+            const spotify = acts.find(isSpotifyActivity);
             if (spotify) {
                 lastSpotifyActivity = spotify;
                 return;

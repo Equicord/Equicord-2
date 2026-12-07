@@ -13,18 +13,19 @@ definePlugin({
     start() {
         removePopover = ui.messagePopover.add("quick-mention", {
             icon: "icons/At.svg",
-            tooltip: "Copy Mention",
-            label: "Mention",
+            tooltip: "Quick Mention",
+            label: "Quick Mention",
+            color: "default",
             async onClick(event) {
                 const msg = await getContextMessage(event);
                 const authorId = msg?.author?.id;
                 if (!authorId) {
-                    native.showToast?.("QuickMention: could not load the selected message’s author", "warning");
+                    native.showToast?.("QuickMention: could not load the selected message's author", "warning");
                     return;
                 }
-                const mention = `<@${authorId}>`;
+                const mention = `<@${authorId}> `;
                 if (native.copyToClipboard?.(mention)) {
-                    native.showToast?.(`Copied mention ${mention}`, "success");
+                    native.showToast?.(`Copied mention ${mention.trim()}`, "success");
                 }
             },
         });
@@ -42,17 +43,18 @@ definePlugin({
             usage: "/qmention [messageId]",
             execute(ctx) {
                 const msgId = ctx.args[0];
+                const recent = stores.messages(ctx.channelId, 20);
                 const msg = msgId
                     ? stores.message(ctx.channelId, msgId)
-                    : stores.messages(ctx.channelId, 1)[0];
+                    : recent[recent.length - 1];
                 const authorId = msg?.author?.id;
                 if (!authorId) {
                     messages.sendBotMessage(ctx.channelId, "QuickMention: no cached message author found.");
                     return { cancel: true };
                 }
-                const mention = `<@${authorId}>`;
+                const mention = `<@${authorId}> `;
                 native.copyToClipboard?.(mention);
-                messages.sendBotMessage(ctx.channelId, `Copied mention: ${mention}`);
+                messages.sendBotMessage(ctx.channelId, `Copied mention: ${mention.trim()}`);
                 return { cancel: true };
             },
         },

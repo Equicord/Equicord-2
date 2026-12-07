@@ -19,7 +19,15 @@ function resetLanguageDefaults() {
     settings.store.receivedOutput = settings.store.sentOutput = deepL ? "en-us" : "en";
 }
 
-async function translateText(text: string, from: string, to: string): Promise<string> {
+interface TranslationResult {
+    text: string;
+    sourceLanguage: string;
+}
+
+const MAX_ACCESSORIES = 100;
+const translationAccessories = new Map<string, () => void>();
+
+async function translateTextWithMeta(text: string, from: string, to: string): Promise<TranslationResult> {
     const service = settings.store.service;
     if (service === "kagi") {
         const token = settings.store.kagiSession.trim();
@@ -32,9 +40,12 @@ async function translateText(text: string, from: string, to: string): Promise<st
         });
         if (response.status === 401) throw new Error("Invalid or expired Kagi session token.");
         if (!response.ok) throw new Error(`Kagi Translate HTTP ${response.status}`);
-        const data = await response.json<{ translation?: string }>();
+        const data = await response.json<{ translation?: string; detected_language?: { label?: string; }; }>();
         if (!data.translation) throw new Error("Kagi did not return a translation.");
-        return data.translation;
+        return {
+            text: data.translation,
+            sourceLanguage: data.detected_language?.label || from || "auto",
+        };
     }
 
     if (service === "deepl" || service === "deepl-pro") {
@@ -43,7 +54,7 @@ async function translateText(text: string, from: string, to: string): Promise<st
             settings.store.service = "google";
             resetLanguageDefaults();
             native.showToast?.("DeepL API key is not set. Resetting to Google Translate.", "warning");
-            return googleTranslate(text, deeplLanguageToGoogleLanguage(from), deeplLanguageToGoogleLanguage(to));
+            return googleTranslateWithMeta(text, deeplLanguageToGoogleLanguage(from), deeplLanguageToGoogleLanguage(to));
         }
         const host = service === "deepl-pro" ? "api.deepl.com" : "api-free.deepl.com";
         const body: Record<string, unknown> = { text: [text], target_lang: (to === "en" ? "en-us" : to === "pt" ? "pt-br" : to).toUpperCase() };
@@ -56,21 +67,31 @@ async function translateText(text: string, from: string, to: string): Promise<st
             },
             body: JSON.stringify(body),
         });
+        if (res.status === 403) throw new Error("Invalid DeepL API key or version.");
         if (res.status === 456) {
             native.showToast?.("DeepL API quota exceeded. Falling back to Google Translate.", "warning");
-            return googleTranslate(text, deeplLanguageToGoogleLanguage(from), deeplLanguageToGoogleLanguage(to));
+            return googleTranslateWithMeta(text, deeplLanguageToGoogleLanguage(from), deeplLanguageToGoogleLanguage(to));
         }
         if (!res.ok) throw new Error(`DeepL HTTP ${res.status}`);
         const data = await res.json();
-        const translated = data?.translations?.[0]?.text;
+        const entry = data?.translations?.[0];
+        const translated = entry?.text;
         if (typeof translated !== "string") throw new Error("DeepL did not return a translation.");
-        return translated;
+        const detectedCode = typeof entry?.detected_source_language === "string"
+            ? entry.detected_source_language.toLowerCase()
+            : from;
+        const label = (DeeplLanguages as Record<string, string>)[detectedCode] ?? detectedCode;
+        return { text: translated, sourceLanguage: label };
     }
 
-    return googleTranslate(text, from, to);
+    return googleTranslateWithMeta(text, from, to);
 }
 
-async function googleTranslate(text: string, from: string, to: string): Promise<string> {
+async function translateText(text: string, from: string, to: string): Promise<string> {
+    return (await translateTextWithMeta(text, from, to)).text;
+}
+
+async function googleTranslateWithMeta(text: string, from: string, to: string): Promise<TranslationResult> {
     const url =
         "https://translate.googleapis.com/translate_a/single?" +
         new URLSearchParams({
@@ -86,7 +107,10 @@ async function googleTranslate(text: string, from: string, to: string): Promise<
     if (!res.ok) throw new Error(`Google Translate HTTP ${res.status}`);
     const data = await res.json();
     const sentences = Array.isArray(data?.sentences) ? data.sentences : [];
-    return sentences.map((s: any) => s?.trans ?? "").join("") || text;
+    const translated = sentences.map((s: any) => s?.trans ?? "").join("") || text;
+    const srcCode = typeof data?.src === "string" ? data.src : (from || "auto");
+    const sourceLanguage = (GoogleLanguages as Record<string, string>)[srcCode] ?? srcCode;
+    return { text: translated, sourceLanguage };
 }
 
 const settings = definePluginSettings({
@@ -241,7 +265,35 @@ async function translateMessage({ channelId, messageId }: Equicord.UiClickEvent)
             native.showToast?.("This message has no text to translate.", "info");
             return;
         }
-        ui.modals.alert("Translation", await translateText(text, settings.store.receivedInput, settings.store.receivedOutput));
+        const result = await translateTextWithMeta(text, settings.store.receivedInput, settings.store.receivedOutput);
+        const existing = translationAccessories.get(messageId);
+        if (existing) {
+            existing();
+            translationAccessories.delete(messageId);
+        }
+        if (translationAccessories.size >= MAX_ACCESSORIES) {
+            const oldest = translationAccessories.keys().next().value;
+            if (oldest !== undefined) {
+                translationAccessories.get(oldest)?.();
+                translationAccessories.delete(oldest);
+            }
+        }
+        const dispose = ui.messageAccessories.add(
+            `translation-${messageId}`,
+            {
+                icon: ICON,
+                label: `Translated from ${result.sourceLanguage}`,
+                text: result.text,
+                tooltip: "Click to dismiss translation",
+                onClick() {
+                    dispose();
+                    translationAccessories.delete(messageId);
+                },
+            },
+            messageId,
+        );
+        translationAccessories.set(messageId, dispose);
+        ui.modals.alert(`Translation (from ${result.sourceLanguage})`, result.text);
     } catch (error) {
         showTranslationError(error);
     }
@@ -296,7 +348,12 @@ definePlugin({
 
     stop() {
         clearTimeout(tooltipTimer);
+        tooltipTimer = undefined;
         removeSlots.splice(0).forEach(remove => remove());
+        for (const dispose of translationAccessories.values()) {
+            dispose();
+        }
+        translationAccessories.clear();
     },
 
     commands: [{

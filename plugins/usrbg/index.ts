@@ -29,6 +29,7 @@ const settings = definePluginSettings({
 
 let db: UsrbgData | null = null;
 let removeProfileSection: (() => void) | null = null;
+let running = false;
 
 function getBannerUrl(userId: string): string | null {
     if (!db?.users?.[userId]) return null;
@@ -68,9 +69,11 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         removeProfileSection = ui.profileSections.add("usrbg-banner", {
             icon: "icons/Image.svg",
             label: "USRBG Banner",
+            tooltip: "Look up user's USRBG banner",
             nitroFirst: settings.store.nitroFirst,
             voiceBackground: settings.store.voiceBackground,
             onClick(event) {
@@ -120,6 +123,7 @@ definePlugin({
             },
         });
         void loadDatabase().then(() => {
+            if (!running) return;
             ui.profileSections.update("usrbg-banner", {
                 tooltip: `Lookup available · ${Object.keys(db?.users ?? {}).length} database banners`,
             });
@@ -127,6 +131,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         removeProfileSection?.();
         removeProfileSection = null;
     },

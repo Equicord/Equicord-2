@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores } = equicord;
 
 const settings = definePluginSettings({
     userList: {
@@ -32,8 +32,14 @@ const settings = definePluginSettings({
 });
 
 const MAX_CACHE = 2000;
+const MAX_MEMBERS = 5000;
 const msgAuthors = new Map<string, { authorId: string; guildId?: string }>();
 const memberRoles = new Map<string, string[]>();
+
+function parseIdList(raw: unknown): Set<string> {
+    if (typeof raw !== "string" || !raw) return new Set();
+    return new Set(raw.split(/[\s,]+/).filter(Boolean));
+}
 
 function cacheMessage(id: unknown, authorId: unknown, guildId: unknown): void {
     if (typeof id !== "string" || typeof authorId !== "string") return;
@@ -49,15 +55,32 @@ function cacheMessage(id: unknown, authorId: unknown, guildId: unknown): void {
 
 function recordMember(guildId: string, userId: string, roles: unknown): void {
     if (!Array.isArray(roles)) return;
-    memberRoles.set(`${guildId}:${userId}`, roles.map(String));
+    const key = `${guildId}:${userId}`;
+    if (!memberRoles.has(key) && memberRoles.size >= MAX_MEMBERS) {
+        const first = memberRoles.keys().next().value;
+        if (first !== undefined) memberRoles.delete(first);
+    }
+    memberRoles.set(key, roles.map(String));
+}
+
+function recordGuildMembers(guildId: unknown, members: unknown): void {
+    if (typeof guildId !== "string" || !Array.isArray(members)) return;
+    for (const m of members) {
+        const uid = m?.user?.id ?? m?.user_id;
+        if (typeof uid === "string") recordMember(guildId, uid, m?.roles);
+    }
 }
 
 function shouldMention(authorId: string, guildId?: string): boolean {
-    let isListed = settings.store.userList.includes(authorId);
+    const users = parseIdList(settings.store.userList);
+    let isListed = users.has(authorId);
     if (guildId && !isListed) {
-        const roles = memberRoles.get(`${guildId}:${authorId}`);
-        if (roles && roles.some(role => settings.store.roleList.includes(role))) {
-            isListed = true;
+        const roleSet = parseIdList(settings.store.roleList);
+        if (roleSet.size > 0) {
+            const roles = memberRoles.get(`${guildId}:${authorId}`);
+            if (roles && roles.some(role => roleSet.has(role))) {
+                isListed = true;
+            }
         }
     }
     return settings.store.shouldPingListed ? isListed : !isListed;
@@ -76,26 +99,34 @@ definePlugin({
     tags: ["Chat", "Notifications"],
     settings,
 
+    start() {
+        for (const g of stores.guilds()) {
+            recordGuildMembers(g?.id, g?.members);
+        }
+    },
+
     stop() {
         msgAuthors.clear();
         memberRoles.clear();
     },
 
     gateway: {
-        READY(data: { guilds?: { id?: string; members?: { user?: { id?: string }; roles?: unknown }[] }[] }) {
+        READY(data: { guilds?: { id?: string; members?: unknown }[] }) {
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {
-                    if (typeof g?.id !== "string" || !Array.isArray(g.members)) continue;
-                    for (const m of g.members) {
-                        if (typeof m?.user?.id === "string") recordMember(g.id, m.user.id, m.roles);
-                    }
+                    recordGuildMembers(g?.id, g?.members);
                 }
             }
         },
-        GUILD_CREATE(g: { id?: string; members?: { user?: { id?: string }; roles?: unknown }[] }) {
-            if (typeof g?.id !== "string" || !Array.isArray(g.members)) return;
-            for (const m of g.members) {
-                if (typeof m?.user?.id === "string") recordMember(g.id, m.user.id, m.roles);
+        GUILD_CREATE(g: { id?: string; members?: unknown }) {
+            recordGuildMembers(g?.id, g?.members);
+        },
+        GUILD_MEMBERS_CHUNK(chunk: { guild_id?: string; members?: unknown }) {
+            recordGuildMembers(chunk?.guild_id, chunk?.members);
+        },
+        GUILD_MEMBER_ADD(m: { guild_id?: string; user?: { id?: string }; roles?: unknown }) {
+            if (typeof m?.guild_id === "string" && typeof m?.user?.id === "string") {
+                recordMember(m.guild_id, m.user.id, m.roles);
             }
         },
         GUILD_MEMBER_UPDATE(m: { guild_id?: string; user?: { id?: string }; roles?: unknown }) {
@@ -109,16 +140,47 @@ definePlugin({
                 recordMember(msg.guild_id, msg.author.id, msg.member.roles);
             }
         },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            if (msg?.id && msg?.author?.id) {
+                cacheMessage(msg.id, msg.author.id, msg.guild_id);
+            }
+        },
     },
 
     onBeforeRestRequest(req) {
         if (req.method !== "POST" || !req.body || typeof req.body !== "object") return;
-        if (!/^\/channels\/\d+\/messages$/.test(req.url)) return;
-        const refId: unknown = req.body.message_reference?.message_id;
+        const urlMatch = /^\/channels\/(\d+)\/messages$/.exec(req.url);
+        if (!urlMatch) return;
+        const ref = req.body.message_reference;
+        if (!ref || typeof ref !== "object") return;
+        // Ignore forwarded messages (type === 1); only handle replies (type undefined or 0).
+        if (ref.type !== undefined && ref.type !== 0) return;
+        const refId: unknown = ref.message_id;
         if (typeof refId !== "string" || !refId) return;
 
-        const target = msgAuthors.get(refId);
-        const ping = target ? shouldMention(target.authorId, target.guildId) : !settings.store.shouldPingListed;
+        const channelId = urlMatch[1];
+        let target = msgAuthors.get(refId);
+        if (!target) {
+            const cached = stores.message(channelId, refId);
+            const authorId = cached?.author?.id;
+            if (typeof authorId === "string") {
+                const guildId = typeof cached?.guild_id === "string"
+                    ? cached.guild_id
+                    : (typeof stores.channel(channelId)?.guild_id === "string"
+                        ? (stores.channel(channelId)!.guild_id as string)
+                        : undefined);
+                target = { authorId, guildId };
+            }
+        } else if (!target.guildId) {
+            const chGuild = stores.channel(channelId)?.guild_id;
+            if (typeof chGuild === "string") {
+                target = { authorId: target.authorId, guildId: chGuild };
+            }
+        }
+
+        const isExempt = target ? shouldMention(target.authorId, target.guildId) : !settings.store.shouldPingListed;
+        const wasSuppressed = req.body.allowed_mentions?.replied_user === false;
+        const ping = settings.store.inverseShiftReply ? wasSuppressed !== isExempt : !wasSuppressed && isExempt;
 
         if (!req.body.allowed_mentions || typeof req.body.allowed_mentions !== "object") {
             req.body.allowed_mentions = { parse: ["users", "roles", "everyone"] };

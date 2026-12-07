@@ -1,4 +1,6 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores } = equicord;
+
+const AUTO_MODERATION_ACTION = 24;
 
 const PRONOUN_MAP: Record<string, string> = {
     he: "he/him",
@@ -28,15 +30,16 @@ const settings = definePluginSettings({
 });
 
 let selfId: string | null = null;
-const cache = new Map<string, string>(); // userId -> formatted pronouns ("" = none)
+const cache = new Map<string, string>(); // userId -> raw pronouns ("" = none)
 const inFlight = new Set<string>();
 
 function formatPronouns(raw: string): string {
-    if (!raw) return "";
+    const cleaned = raw.trim().replace(/\n+/g, "");
+    if (!cleaned) return "";
     if (settings.store.pronounsFormat === "CAPITALIZED") {
-        return raw.replace(/\b[a-z]/g, c => c.toUpperCase());
+        return cleaned.replace(/\b[a-z]/g, c => c.toUpperCase());
     }
-    return raw.toLowerCase();
+    return cleaned.toLowerCase();
 }
 
 function prefetchPronouns(userId: string): void {
@@ -71,6 +74,11 @@ definePlugin({
     tags: ["Chat", "Appearance"],
     settings,
 
+    start() {
+        const me = stores.me();
+        if (typeof me?.id === "string") selfId = me.id;
+    },
+
     stop() {
         selfId = null;
         cache.clear();
@@ -78,16 +86,38 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { user?: { id?: string } }) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
+        READY(data: { user?: { id?: string; pronouns?: string }; user_profile?: { pronouns?: string } }) {
+            if (typeof data?.user?.id === "string") {
+                selfId = data.user.id;
+                const ownPronouns = data.user_profile?.pronouns ?? data.user.pronouns;
+                if (typeof ownPronouns === "string" && ownPronouns.trim()) {
+                    cache.set(selfId, ownPronouns.trim());
+                }
+            }
+        },
+        USER_UPDATE(data: { id?: string; pronouns?: string }) {
+            if (typeof data?.id === "string" && typeof data?.pronouns === "string" && data.pronouns.trim()) {
+                cache.set(data.id, data.pronouns.trim());
+            }
         },
     },
 
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
             const uid = msg?.author?.id;
-            if (typeof uid !== "string" || msg.author?.bot) return;
-            if (!settings.store.showSelf && uid === selfId) return;
+            if (typeof uid !== "string" || msg.author?.bot || msg.author?.system || msg.type === AUTO_MODERATION_ACTION) return;
+            const currentSelfId = selfId ?? stores.me()?.id ?? null;
+            if (!settings.store.showSelf && uid === currentSelfId) return;
+
+            const directPronouns = typeof msg.member?.pronouns === "string" && msg.member.pronouns.trim()
+                ? msg.member.pronouns
+                : typeof msg.author?.pronouns === "string" && msg.author.pronouns.trim()
+                    ? msg.author.pronouns
+                    : undefined;
+            if (directPronouns && !cache.has(uid)) {
+                cache.set(uid, directPronouns);
+            }
+
             if (!cache.has(uid)) {
                 prefetchPronouns(uid);
                 return;
@@ -95,6 +125,7 @@ definePlugin({
             const raw = cache.get(uid);
             if (!raw) return;
             const formatted = formatPronouns(raw);
+            if (!formatted) return;
             const tag = `(${formatted})`;
             if (msg.member && typeof msg.member === "object") {
                 const base = msg.member.nick || msg.author.global_name || msg.author.username || "";
@@ -104,6 +135,9 @@ definePlugin({
                 }
             } else if (typeof msg.author.global_name === "string" && !msg.author.global_name.includes(tag)) {
                 msg.author.global_name = `${msg.author.global_name} ${tag}`;
+                return msg;
+            } else if (typeof msg.author.username === "string" && !msg.author.username.includes(tag)) {
+                msg.author.global_name = `${msg.author.username} ${tag}`;
                 return msg;
             }
         },

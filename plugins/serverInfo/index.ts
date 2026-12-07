@@ -1,5 +1,7 @@
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI } = equicord;
 
+const VERIFICATION_LEVELS = ["None", "Low", "Medium", "High", "Highest"] as const;
+
 const settings = definePluginSettings({
     sorting: {
         type: OptionType.SELECT,
@@ -18,46 +20,98 @@ function identifyMember(member: Record<string, any>): string {
     return String(member?.user?.id ?? member?.user_id ?? "");
 }
 
+function sortUsers(users: Record<string, any>[]): Record<string, any>[] {
+    if (settings.store.sorting === "none") return users;
+    const byUsername = settings.store.sorting === "username";
+    const key = (user: Record<string, any>) =>
+        String((byUsername ? user.username : user.global_name || user.username) || user.id || "");
+    return [...users].sort((left, right) => key(left).localeCompare(key(right)));
+}
+
+function formatUserName(user: Record<string, any>): string {
+    return String(user.global_name || user.username || user.id || "");
+}
+
 async function summarizeGuild(guildId: string): Promise<string> {
+    if (!/^\d+$/.test(guildId)) return `Invalid server ID: ${guildId}`;
+
     const cachedGuild = stores.guild(guildId);
     const result = await RestAPI.get({ url: `/guilds/${guildId}`, query: { with_counts: true } }).catch(() => undefined);
     const guild = result?.body ?? cachedGuild;
     if (!guild) return `Could not load server ${guildId}.`;
+
     const name = guild.name || guildId;
-    const ownerId = guild.owner_id;
-    const owner = ownerId ? stores.user(ownerId) : undefined;
+    const ownerId = guild.owner_id ? String(guild.owner_id) : "";
+    let owner = ownerId ? stores.user(ownerId) : undefined;
+    if (!owner && ownerId) {
+        const ownerRes = await RestAPI.get(`/users/${ownerId}`).catch(() => undefined);
+        owner = ownerRes?.body;
+    }
     const ownerName = owner?.global_name || owner?.username;
+
+    const createdAt = new Date(Number((BigInt(guildId) >> 22n) + 1420070400000n));
+    const joinedAtRaw = cachedGuild?.joined_at ?? guild.joined_at;
+    const joinedAt = joinedAtRaw ? new Date(joinedAtRaw) : null;
+    const vanity = guild.vanity_url_code ?? cachedGuild?.vanity_url_code;
+    const locale = guild.preferred_locale ?? cachedGuild?.preferred_locale ?? "-";
+    const verificationLevel = VERIFICATION_LEVELS[guild.verification_level ?? cachedGuild?.verification_level] ?? "?";
+    const boostCount = guild.premium_subscription_count ?? cachedGuild?.premium_subscription_count ?? 0;
+    const boostTier = guild.premium_tier ?? cachedGuild?.premium_tier ?? 0;
     const memberCount = cachedGuild?.member_count ?? guild.approximate_member_count;
-    const date = new Date(Number(BigInt(guildId) >> 22n) + 1420070400000);
     const channels = stores.channels(guildId);
     const roles: Record<string, any>[] = guild.roles ?? cachedGuild?.roles ?? [];
     const emojis: Record<string, any>[] = guild.emojis ?? cachedGuild?.emojis ?? [];
     const stickers: Record<string, any>[] = guild.stickers ?? cachedGuild?.stickers ?? [];
-    const members: Record<string, any>[] = cachedGuild?.members ?? [];
-    const memberIds = new Set(members.map(identifyMember));
-    const relationshipNames = (relationships: Record<string, any>[]) => {
-        const users = relationships
-            .filter(relationship => memberIds.has(String(relationship.id)))
-            .map(relationship => stores.user(String(relationship.id)) ?? relationship.user ?? relationship);
-        if (settings.store.sorting !== "none") {
-            const byUsername = settings.store.sorting === "username";
-            const key = (user: Record<string, any>) => String((byUsername ? user.username : user.global_name || user.username) || user.id || "");
-            users.sort((left, right) => key(left).localeCompare(key(right)));
-        }
-        return users.map(user => user.global_name || user.username || user.id).filter(Boolean).join(", ");
+
+    const members: Record<string, any>[] = Array.isArray(cachedGuild?.members) ? cachedGuild.members : [];
+    const memberIds = new Set(members.map(identifyMember).filter(Boolean));
+
+    const relationshipSummary = (relationships: Record<string, any>[]) => {
+        const matched = relationships
+            .filter(rel => memberIds.has(String(rel.id)))
+            .map(rel => stores.user(String(rel.id)) ?? rel.user ?? rel);
+        const sorted = sortUsers(matched);
+        return sorted.length
+            ? `(${sorted.length}) ${sorted.slice(0, 15).map(formatUserName).filter(Boolean).join(", ")}${sorted.length > 15 ? ` +${sorted.length - 15} more` : ""}`
+            : "None";
     };
+
+    const meId = stores.me()?.id ? String(stores.me()!.id) : "";
+    const allGuilds = stores.guilds();
+    const mutualMembers: Array<{ user: Record<string, any>; count: number; }> = [];
+    for (const uid of memberIds) {
+        if (!uid || uid === meId) continue;
+        let mutualCount = 0;
+        for (const g of allGuilds) {
+            const gMembers: any[] = Array.isArray(g?.members) ? g.members : [];
+            if (gMembers.some(m => identifyMember(m) === uid)) mutualCount++;
+        }
+        if (mutualCount > 1) {
+            mutualMembers.push({ user: stores.user(uid) ?? { id: uid }, count: mutualCount });
+        }
+    }
+    mutualMembers.sort((a, b) => b.count - a.count);
+    const mutualSummary = mutualMembers.length
+        ? `(${mutualMembers.length}) ${mutualMembers.slice(0, 10).map(m => `${formatUserName(m.user)} (${m.count})`).join(", ")}${mutualMembers.length > 10 ? ` +${mutualMembers.length - 10} more` : ""}`
+        : "None";
 
     return [
         `${name} (${guildId})`,
         guild.description || "",
-        `Created: ${date.toISOString().slice(0, 10)}`,
-        `Owner: ${ownerName ? `${ownerName} (${ownerId})` : ownerId || "Unknown"}`,
+        `Server Owner: ${ownerName ? `${ownerName} (${ownerId})` : ownerId || "Unknown"}`,
+        `Created At: ${createdAt.toLocaleString()} (${createdAt.toISOString().slice(0, 10)})`,
+        `Joined At: ${joinedAt && !Number.isNaN(joinedAt.getTime()) ? joinedAt.toLocaleString() : "-"}`,
+        `Vanity Link: ${vanity ? `discord.gg/${vanity}` : "-"}`,
+        `Preferred Locale: ${locale}`,
+        `Verification Level: ${verificationLevel}`,
+        `Server Boosts: ${boostCount} (Level ${boostTier})`,
         `Members: ${memberCount ?? "Unknown"}${cachedGuild?.member_count == null && memberCount != null ? " (approximate)" : ""}`,
         `Channels: ${channels.length}`,
-        `Roles: ${roles.length}`,
+        `Roles: ${Math.max(0, roles.length - 1)}`,
         `Emojis: ${emojis.length} | Stickers: ${stickers.length}`,
-        `Friends in cached members: ${relationshipNames(stores.friends()) || "None"}`,
-        `Blocked users in cached members: ${relationshipNames(stores.blocked()) || "None"}`,
+        `Friends: ${relationshipSummary(stores.friends())}`,
+        `Mutual Users: ${mutualSummary}`,
+        `Blocked Users: ${relationshipSummary(stores.blocked())}`,
     ].filter(Boolean).join("\n");
 }
 

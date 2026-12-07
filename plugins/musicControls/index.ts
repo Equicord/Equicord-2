@@ -1,6 +1,293 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native, ui, stores } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, dataStore, native, ui, stores, localSocket, messages } = equicord;
 
 const CACHE_KEY = "lyricsCache";
+const DATASTORE_LYRICS_KEY = "MusicControlsLyricsCache";
+const BASE_URL_LYRICA = "https://lyrica.thororen.com/lyrics/";
+
+interface SyncedLyric {
+    time: number;
+    text: string | null;
+}
+
+type ProviderKey = "Lyrica" | "Translated" | "Romanized" | "None";
+
+interface LyricsData {
+    useLyric: ProviderKey;
+    lyricsVersions: Partial<Record<ProviderKey, SyncedLyric[] | null>>;
+}
+
+interface ActiveTrack {
+    service: "Spotify" | "Tidal" | "Music";
+    id: string;
+    name: string;
+    artist: string;
+    album?: string;
+    link?: string;
+    isPlaying: boolean;
+    positionMs: number;
+    updatedAt: number;
+    durationMs: number;
+}
+
+const LANGUAGES = [
+    { value: "auto", label: "Detect language" },
+    { value: "af", label: "Afrikaans" },
+    { value: "sq", label: "Albanian" },
+    { value: "am", label: "Amharic" },
+    { value: "ar", label: "Arabic" },
+    { value: "hy", label: "Armenian" },
+    { value: "as", label: "Assamese" },
+    { value: "ay", label: "Aymara" },
+    { value: "az", label: "Azerbaijani" },
+    { value: "bm", label: "Bambara" },
+    { value: "eu", label: "Basque" },
+    { value: "be", label: "Belarusian" },
+    { value: "bn", label: "Bengali" },
+    { value: "bho", label: "Bhojpuri" },
+    { value: "bs", label: "Bosnian" },
+    { value: "bg", label: "Bulgarian" },
+    { value: "ca", label: "Catalan" },
+    { value: "ceb", label: "Cebuano" },
+    { value: "ny", label: "Chichewa" },
+    { value: "zh-CN", label: "Chinese (Simplified)" },
+    { value: "zh-TW", label: "Chinese (Traditional)" },
+    { value: "co", label: "Corsican" },
+    { value: "hr", label: "Croatian" },
+    { value: "cs", label: "Czech" },
+    { value: "da", label: "Danish" },
+    { value: "dv", label: "Dhivehi" },
+    { value: "doi", label: "Dogri" },
+    { value: "nl", label: "Dutch" },
+    { value: "en", label: "English", default: true },
+    { value: "eo", label: "Esperanto" },
+    { value: "et", label: "Estonian" },
+    { value: "ee", label: "Ewe" },
+    { value: "tl", label: "Filipino" },
+    { value: "fi", label: "Finnish" },
+    { value: "fr", label: "French" },
+    { value: "fy", label: "Frisian" },
+    { value: "gl", label: "Galician" },
+    { value: "ka", label: "Georgian" },
+    { value: "de", label: "German" },
+    { value: "el", label: "Greek" },
+    { value: "gn", label: "Guarani" },
+    { value: "gu", label: "Gujarati" },
+    { value: "ht", label: "Haitian Creole" },
+    { value: "ha", label: "Hausa" },
+    { value: "haw", label: "Hawaiian" },
+    { value: "iw", label: "Hebrew" },
+    { value: "hi", label: "Hindi" },
+    { value: "hmn", label: "Hmong" },
+    { value: "hu", label: "Hungarian" },
+    { value: "is", label: "Icelandic" },
+    { value: "ig", label: "Igbo" },
+    { value: "ilo", label: "Ilocano" },
+    { value: "id", label: "Indonesian" },
+    { value: "ga", label: "Irish" },
+    { value: "it", label: "Italian" },
+    { value: "ja", label: "Japanese" },
+    { value: "jw", label: "Javanese" },
+    { value: "kn", label: "Kannada" },
+    { value: "kk", label: "Kazakh" },
+    { value: "km", label: "Khmer" },
+    { value: "rw", label: "Kinyarwanda" },
+    { value: "gom", label: "Konkani" },
+    { value: "ko", label: "Korean" },
+    { value: "kri", label: "Krio" },
+    { value: "ku", label: "Kurdish (Kurmanji)" },
+    { value: "ckb", label: "Kurdish (Sorani)" },
+    { value: "ky", label: "Kyrgyz" },
+    { value: "lo", label: "Lao" },
+    { value: "la", label: "Latin" },
+    { value: "lv", label: "Latvian" },
+    { value: "ln", label: "Lingala" },
+    { value: "lt", label: "Lithuanian" },
+    { value: "lg", label: "Luganda" },
+    { value: "lb", label: "Luxembourgish" },
+    { value: "mk", label: "Macedonian" },
+    { value: "mai", label: "Maithili" },
+    { value: "mg", label: "Malagasy" },
+    { value: "ms", label: "Malay" },
+    { value: "ml", label: "Malayalam" },
+    { value: "mt", label: "Maltese" },
+    { value: "mi", label: "Maori" },
+    { value: "mr", label: "Marathi" },
+    { value: "mni-Mtei", label: "Meiteilon (Manipuri)" },
+    { value: "lus", label: "Mizo" },
+    { value: "mn", label: "Mongolian" },
+    { value: "my", label: "Myanmar (Burmese)" },
+    { value: "ne", label: "Nepali" },
+    { value: "no", label: "Norwegian" },
+    { value: "or", label: "Odia (Oriya)" },
+    { value: "om", label: "Oromo" },
+    { value: "ps", label: "Pashto" },
+    { value: "fa", label: "Persian" },
+    { value: "pl", label: "Polish" },
+    { value: "pt", label: "Portuguese" },
+    { value: "pa", label: "Punjabi" },
+    { value: "qu", label: "Quechua" },
+    { value: "ro", label: "Romanian" },
+    { value: "ru", label: "Russian" },
+    { value: "sm", label: "Samoan" },
+    { value: "sa", label: "Sanskrit" },
+    { value: "gd", label: "Scots Gaelic" },
+    { value: "nso", label: "Sepedi" },
+    { value: "sr", label: "Serbian" },
+    { value: "st", label: "Sesotho" },
+    { value: "sn", label: "Shona" },
+    { value: "sd", label: "Sindhi" },
+    { value: "si", label: "Sinhala" },
+    { value: "sk", label: "Slovak" },
+    { value: "sl", label: "Slovenian" },
+    { value: "so", label: "Somali" },
+    { value: "es", label: "Spanish" },
+    { value: "su", label: "Sundanese" },
+    { value: "sw", label: "Swahili" },
+    { value: "sv", label: "Swedish" },
+    { value: "tg", label: "Tajik" },
+    { value: "ta", label: "Tamil" },
+    { value: "tt", label: "Tatar" },
+    { value: "te", label: "Telugu" },
+    { value: "th", label: "Thai" },
+    { value: "ti", label: "Tigrinya" },
+    { value: "ts", label: "Tsonga" },
+    { value: "tr", label: "Turkish" },
+    { value: "tk", label: "Turkmen" },
+    { value: "ak", label: "Twi" },
+    { value: "uk", label: "Ukrainian" },
+    { value: "ur", label: "Urdu" },
+    { value: "ug", label: "Uyghur" },
+    { value: "uz", label: "Uzbek" },
+    { value: "vi", label: "Vietnamese" },
+    { value: "cy", label: "Welsh" },
+    { value: "xh", label: "Xhosa" },
+    { value: "yi", label: "Yiddish" },
+    { value: "yo", label: "Yoruba" },
+    { value: "zu", label: "Zulu" },
+] as const;
+
+const nullLyricCache = new Set<string>();
+
+async function clearLyricsCache(): Promise<void> {
+    nullLyricCache.clear();
+    storage.set(CACHE_KEY, {});
+    await dataStore.set(DATASTORE_LYRICS_KEY, {});
+}
+
+async function removeTranslations(): Promise<void> {
+    const cache = (await dataStore.get<Record<string, LyricsData | null>>(DATASTORE_LYRICS_KEY)) ?? {};
+    const next: Record<string, LyricsData | null> = {};
+    for (const [trackId, data] of Object.entries(cache)) {
+        if (!data) continue;
+        const { Translated: _removed, ...rest } = data.lyricsVersions || {};
+        next[trackId] = { lyricsVersions: rest, useLyric: "Lyrica" };
+    }
+    await dataStore.set(DATASTORE_LYRICS_KEY, next);
+}
+
+let tidalWs: ReturnType<typeof localSocket.connectWs> | null = null;
+let tidalConnected = false;
+let tidalDestroyed = false;
+let tidalReconnectTimer: number | undefined;
+let tidalReconnectDelay = 5000;
+let tidalTrack: ActiveTrack | null = null;
+let tidalRepeat: 0 | 1 | 2 = 0;
+let tidalShuffle = false;
+let tidalVolume = 100;
+let removeSlot: (() => void) | null = null;
+
+function syncTidalConnection(): void {
+    const wantTidal = settings.store.showTidalControls || settings.store.showTidalLyrics;
+    if (wantTidal && !tidalWs && !tidalDestroyed) {
+        connectTidalWs();
+    } else if (!wantTidal && tidalWs) {
+        disconnectTidalWs();
+    }
+}
+
+function disconnectTidalWs(): void {
+    if (tidalReconnectTimer !== undefined) {
+        clearTimeout(tidalReconnectTimer);
+        tidalReconnectTimer = undefined;
+    }
+    tidalConnected = false;
+    tidalWs?.close();
+    tidalWs = null;
+    tidalTrack = null;
+    refreshMusicSlot();
+}
+
+function connectTidalWs(): void {
+    if (tidalDestroyed || tidalWs) return;
+    const url = (settings.store.websocketURL || "ws://localhost:24123").trim();
+    if (!url) return;
+    try {
+        tidalWs = localSocket.connectWs(url, {
+            onOpen() {
+                tidalConnected = true;
+                tidalReconnectDelay = 5000;
+                tidalWs?.send({ action: "subscribe", all: true, fields: ["currentTime"] });
+            },
+            onMessage(raw) {
+                try {
+                    const msg = JSON.parse(raw);
+                    if (msg?.type === "update" && msg.all && msg.fields) {
+                        const f = msg.fields;
+                        if (f.track) {
+                            const artist = f.track.artist?.name || f.track.artists?.[0]?.name || "Unknown Artist";
+                            tidalTrack = {
+                                service: "Tidal",
+                                id: `tidal:${f.track.id ?? f.track.title ?? "0"}`,
+                                name: String(f.track.title || "Unknown Title"),
+                                artist: String(artist),
+                                album: f.track.album?.title ? String(f.track.album.title) : undefined,
+                                link: typeof f.track.url === "string" ? f.track.url : undefined,
+                                isPlaying: Boolean(f.playing ?? tidalTrack?.isPlaying ?? true),
+                                positionMs: Math.round(Number(f.currentTime || 0) * 1000),
+                                updatedAt: Date.now(),
+                                durationMs: Math.round(Number(f.duration || f.track.duration || 0) * 1000),
+                            };
+                        } else if (f.track === null) {
+                            tidalTrack = null;
+                        }
+                        if (f.playing !== undefined && tidalTrack) tidalTrack.isPlaying = Boolean(f.playing);
+                        if (f.repeatMode !== undefined) tidalRepeat = f.repeatMode;
+                        if (f.shuffle !== undefined) tidalShuffle = Boolean(f.shuffle);
+                        if (f.volume !== undefined) tidalVolume = Number(f.volume);
+                        refreshMusicSlot();
+                    }
+                } catch {
+                    // Ignore malformed Tidal frames.
+                }
+            },
+            onClose() {
+                tidalConnected = false;
+                tidalWs = null;
+                tidalTrack = null;
+                refreshMusicSlot();
+                if (!tidalDestroyed && (settings.store.showTidalControls || settings.store.showTidalLyrics)) {
+                    tidalReconnectTimer = setTimeout(() => {
+                        tidalReconnectTimer = undefined;
+                        connectTidalWs();
+                    }, tidalReconnectDelay);
+                    tidalReconnectDelay = Math.min(tidalReconnectDelay * 2, 300_000);
+                }
+            },
+            onError() {
+                tidalConnected = false;
+            },
+        });
+    } catch {
+        tidalWs = null;
+        tidalConnected = false;
+    }
+}
+
+function sendTidalAction(payload: Record<string, any>): boolean {
+    if (!tidalWs || !tidalConnected) return false;
+    tidalWs.send(payload);
+    return true;
+}
 
 const settings = definePluginSettings({
     hoverControls: {
@@ -24,14 +311,12 @@ const settings = definePluginSettings({
     translateTo: {
         description: "Translate lyrics to - Changing this will clear existing translations",
         type: OptionType.SELECT,
-        options: [
-            { label: "English", value: "en", default: true },
-            { label: "Spanish", value: "es" },
-            { label: "French", value: "fr" },
-            { label: "German", value: "de" },
-            { label: "Japanese", value: "ja" },
-            { label: "Korean", value: "ko" },
-        ],
+        options: LANGUAGES,
+        onChange() {
+            void removeTranslations().then(() => {
+                native.showToast?.("Translations cleared", "success");
+            });
+        },
     },
     lyricsConversion: {
         description: "Automatically translate or romanize lyrics",
@@ -51,18 +336,26 @@ const settings = definePluginSettings({
         description: "Lyric offset in milliseconds",
         type: OptionType.SLIDER,
         default: 0,
-        markers: [-2500, -2000, -1500, -1000, -500, 0, 500, 1000, 1500, 2000, 2500],
+        markers: [-2500, -2250, -2000, -1750, -1500, -1250, -1000, -750, -500, -250, 0, 250, 500, 750, 1000, 1250, 1500, 1750, 2000, 2250, 2500],
     },
     purgeLyricsCache: {
         description: "Purge the lyrics cache",
         type: OptionType.COMPONENT,
         render(): Equicord.UiNode {
-            return { type: "button", id: "mc-purge", label: "Purge Cache", variant: "danger", action: "purge" };
+            return {
+                type: "button",
+                id: "mc-purge",
+                label: "Purge Cache",
+                icon: "icons/Trash.svg",
+                variant: "danger",
+                action: "purge",
+            };
         },
         onAction(action: string) {
             if (action === "purge") {
-                storage.set(CACHE_KEY, {});
-                native.showToast?.("Lyrics cache purged");
+                void clearLyricsCache().then(() => {
+                    native.showToast?.("Lyrics cache purged", "success");
+                });
             }
         },
     },
@@ -106,7 +399,7 @@ const settings = definePluginSettings({
         render(): Equicord.UiNode {
             return {
                 type: "text",
-                text: "Install TidaLuna and enable @vmohammad/api to connect Tidal controls.",
+                text: "Install TidaLuna and enable @vmohammad/api in TidalLuna settings → Plugin stores to connect Tidal controls.",
                 size: 12,
                 color: "muted",
             };
@@ -116,11 +409,13 @@ const settings = definePluginSettings({
         description: "Show Tidal Player",
         type: OptionType.BOOLEAN,
         default: false,
+        onChange() { syncTidalConnection(); },
     },
     showTidalLyrics: {
         description: "Show Tidal Controls",
         type: OptionType.BOOLEAN,
         default: false,
+        onChange() { syncTidalConnection(); },
     },
     websocketURL: {
         type: OptionType.STRING,
@@ -130,17 +425,146 @@ const settings = definePluginSettings({
     },
 });
 
-let removeSlot: (() => void) | null = null;
-
-function refreshMusicLabel(): void {
-    if (!removeSlot) return;
+function getPresenceTrack(): ActiveTrack | null {
     const status = stores.status();
     const activities = Array.isArray(status?.activities) ? status.activities : [];
     const track = activities.find(
         a => Number(a?.type) === 2 || /spotify|tidal|music/i.test(String(a?.name ?? "")),
     );
-    const label = track ? `♪ ${String(track.details || track.name || "Playing")}` : "Music";
-    ui.userArea.update("music-controls", { label });
+    if (!track) return null;
+    const isSpotify = /spotify/i.test(String(track.name ?? "")) || Boolean(track.sync_id);
+    const syncId = track.sync_id ? String(track.sync_id) : "";
+    const link = syncId
+        ? (settings.store.useSpotifyUris
+            ? `spotify:track:${syncId}`
+            : `https://open.spotify.com/track/${syncId}`)
+        : undefined;
+    const startMs = Number(track.timestamps?.start || 0);
+    const endMs = Number(track.timestamps?.end || 0);
+    return {
+        service: isSpotify ? "Spotify" : "Music",
+        id: syncId || `${track.state || ""}:${track.details || track.name || ""}`,
+        name: String(track.details || track.name || "Unknown Track"),
+        artist: String(track.state || "Unknown Artist"),
+        album: track.assets?.large_text ? String(track.assets.large_text) : undefined,
+        link,
+        isPlaying: true,
+        positionMs: startMs ? Math.max(0, Date.now() - startMs) : 0,
+        updatedAt: Date.now(),
+        durationMs: startMs && endMs && endMs > startMs ? endMs - startMs : 0,
+    };
+}
+
+function getActiveTrack(): ActiveTrack | null {
+    return tidalTrack ?? getPresenceTrack();
+}
+
+async function fetchLyrica(artist: string, song: string): Promise<SyncedLyric[] | null> {
+    const primaryArtist = artist.split(/;|,/)[0]?.trim() || artist;
+    const params = new URLSearchParams({ artist: primaryArtist, song, timestamps: "true" });
+    const res = await fetch(`${BASE_URL_LYRICA}?${params}`);
+    if (!res.ok) return null;
+    const data = await res.json<{ status?: string; data?: { timed_lyrics?: Array<{ text: string; start_time: number; }> } }>();
+    const lines = data?.data?.timed_lyrics;
+    if (data?.status !== "success" || !Array.isArray(lines) || !lines.length) return null;
+    return lines.map(line => {
+        const trimmed = String(line.text ?? "").trim();
+        return {
+            time: Number(line.start_time || 0) / 1000,
+            text: trimmed === "" || trimmed === "♪" ? null : trimmed,
+        };
+    });
+}
+
+async function convertLyrics(lyrics: SyncedLyric[], targetLang: string, romanize: boolean): Promise<SyncedLyric[] | null> {
+    const unique = [...new Set(lyrics.map(l => l.text).filter((t): t is string => Boolean(t)))];
+    const mapped = new Map<string, string>();
+    await Promise.all(unique.slice(0, 80).map(async line => {
+        const q = new URLSearchParams({
+            client: "gtx",
+            sl: "auto",
+            tl: romanize ? "" : (targetLang || "en"),
+            dt: romanize ? "rm" : "t",
+            dj: "1",
+            source: "input",
+            q: line,
+        });
+        try {
+            const res = await fetch(`https://translate.googleapis.com/translate_a/single?${q}`);
+            if (!res.ok) return;
+            const json = await res.json<{ sentences?: Array<{ trans?: string; src_translit?: string }> }>();
+            const first = json?.sentences?.[0];
+            const out = romanize ? first?.src_translit : first?.trans;
+            if (out) mapped.set(line, out);
+        } catch {
+            // Leave untranslated line intact on error.
+        }
+    }));
+    if (!mapped.size) return null;
+    return lyrics.map(l => ({ ...l, text: l.text ? (mapped.get(l.text) ?? l.text) : null }));
+}
+
+async function getTrackLyrics(track: ActiveTrack): Promise<SyncedLyric[] | null> {
+    const cache = (await dataStore.get<Record<string, LyricsData | null>>(DATASTORE_LYRICS_KEY)) ?? {};
+    let entry = cache[track.id] ?? null;
+
+    if (!entry) {
+        if (nullLyricCache.has(track.id)) return null;
+        const base = await fetchLyrica(track.artist, track.name);
+        if (!base) {
+            nullLyricCache.add(track.id);
+            if (!settings.store.showFailedToasts) {
+                native.showToast?.(`No lyrics found for ${track.name}`, "warning");
+            }
+            return null;
+        }
+        entry = { useLyric: "Lyrica", lyricsVersions: { Lyrica: base } };
+        await dataStore.set(DATASTORE_LYRICS_KEY, { ...cache, [track.id]: entry });
+    }
+
+    const conversion = settings.store.lyricsConversion;
+    const baseLines = entry.lyricsVersions.Lyrica;
+    if (conversion === "Translated" && baseLines) {
+        if (!entry.lyricsVersions.Translated) {
+            const translated = await convertLyrics(baseLines, settings.store.translateTo || "en", false);
+            if (translated) {
+                entry.lyricsVersions.Translated = translated;
+                entry.useLyric = "Translated";
+                await dataStore.set(DATASTORE_LYRICS_KEY, { ...cache, [track.id]: entry });
+            }
+        }
+        return entry.lyricsVersions.Translated ?? baseLines;
+    }
+    if (conversion === "Romanized" && baseLines) {
+        if (!entry.lyricsVersions.Romanized) {
+            const romanized = await convertLyrics(baseLines, "", true);
+            if (romanized) {
+                entry.lyricsVersions.Romanized = romanized;
+                entry.useLyric = "Romanized";
+                await dataStore.set(DATASTORE_LYRICS_KEY, { ...cache, [track.id]: entry });
+            }
+        }
+        return entry.lyricsVersions.Romanized ?? baseLines;
+    }
+    return baseLines ?? null;
+}
+
+function currentTrackPositionSec(track: ActiveTrack): number {
+    const elapsed = track.isPlaying ? (Date.now() - track.updatedAt) : 0;
+    return (track.positionMs + elapsed + (Number(settings.store.lyricDelay) || 0)) / 1000;
+}
+
+function refreshMusicSlot(): void {
+    if (!removeSlot) return;
+    const track = getActiveTrack();
+    const tooltip = track
+        ? `${track.service}: ${track.name} — ${track.artist}`
+        : "Music Controls";
+    ui.userArea.update("music-controls", {
+        tooltip,
+        active: Boolean(track),
+        color: track ? "brand" : "default",
+    });
 }
 
 definePlugin({
@@ -159,40 +583,39 @@ definePlugin({
     ],
     settings,
 
-    start() {
+    async start() {
+        tidalDestroyed = false;
+        await dataStore.delMany(["SpotifyLyricsCache", "SpotifyLyricsCacheNew"]);
         removeSlot = ui.userArea.add("music-controls", {
             icon: "icons/RecordPlayer.svg",
-            label: "Music Controls",
-            onClick() {
-                const status = stores.status();
-                const activities = Array.isArray(status?.activities) ? status.activities : [];
-                const track = activities.find(
-                    a => Number(a?.type) === 2 || /spotify|tidal|music/i.test(String(a?.name ?? "")),
-                );
-                const cache = storage.get<Record<string, any>>(CACHE_KEY, {}) ?? {};
-                const cacheCount = Object.keys(cache).length;
+            tooltip: "Music Controls",
+            active: false,
+            color: "default",
+            async onClick() {
+                const track = getActiveTrack();
+                const dsCache = (await dataStore.get<Record<string, any>>(DATASTORE_LYRICS_KEY)) ?? {};
+                const cacheCount = Object.keys(dsCache).length;
 
                 if (track) {
-                    const title = String(track.details || track.name || "Unknown Track");
-                    const artist = String(track.state || "Unknown Artist");
-                    const album = track.assets?.large_text ? `\nAlbum: ${track.assets.large_text}` : "";
-                    const syncId = track.sync_id ? String(track.sync_id) : "";
-                    const trackLink = syncId
-                        ? (settings.store.useSpotifyUris
-                            ? `spotify://track/${syncId}`
-                            : `https://open.spotify.com/track/${syncId}`)
-                        : "";
-                    const body = `Service: ${track.name || "Music"}\nTrack: ${title}\nArtist: ${artist}${album}`
+                    const album = track.album ? `\nAlbum: ${track.album}` : "";
+                    const trackLink = track.link ?? "";
+                    const body = `Service: ${track.service}\nTrack: ${track.name}\nArtist: ${track.artist}${album}`
                         + (trackLink ? `\nLink: ${trackLink}` : "")
+                        + (track.service === "Tidal" ? `\nState: ${track.isPlaying ? "Playing" : "Paused"} | Vol: ${tidalVolume}% | Shuffle: ${tidalShuffle ? "On" : "Off"}` : "")
                         + `\nCached lyrics entries: ${cacheCount}`;
                     ui.modals.confirm({
                         title: "Now Playing — Music Controls",
                         body,
                         confirmText: trackLink ? "Copy & Open Track" : "Copy Track Info",
                         onConfirm() {
-                            const copyVal = trackLink || `${title} — ${artist}`;
+                            const copyVal = trackLink || `${track.name} — ${track.artist}`;
                             native.copyToClipboard?.(copyVal);
-                            if (trackLink) native.openExternal?.(trackLink);
+                            if (trackLink) {
+                                const openTarget = track.service === "Tidal"
+                                    ? trackLink.replace("http://www.tidal.com", "tidal://")
+                                    : trackLink;
+                                native.openExternal?.(openTarget);
+                            }
                             native.showToast?.(`Copied: ${copyVal}`, "success");
                         },
                     });
@@ -202,22 +625,115 @@ definePlugin({
                 const lines = [
                     "No active listening presence detected.",
                     `Spotify controls: ${settings.store.showSpotifyControls ? "On" : "Off"} | Lyrics: ${settings.store.showSpotifyLyrics ? "On" : "Off"}`,
-                    `Tidal controls: ${settings.store.showTidalControls ? "On" : "Off"} | WS: ${settings.store.websocketURL}`,
+                    `Tidal controls: ${settings.store.showTidalControls ? "On" : "Off"} | Connected: ${tidalConnected ? "Yes" : "No"} (${settings.store.websocketURL})`,
                     `Lyrics cache entries: ${cacheCount}`,
                 ];
                 ui.modals.alert("Music Controls", lines.join("\n"));
             },
         });
-        refreshMusicLabel();
+        syncTidalConnection();
+        refreshMusicSlot();
     },
 
     stop() {
+        tidalDestroyed = true;
+        disconnectTidalWs();
         removeSlot?.();
         removeSlot = null;
+        nullLyricCache.clear();
     },
 
     gateway: {
-        READY() { refreshMusicLabel(); },
-        PRESENCE_UPDATE() { refreshMusicLabel(); },
+        READY() { refreshMusicSlot(); },
+        PRESENCE_UPDATE() { refreshMusicSlot(); },
     },
+
+    commands: [
+        {
+            name: "lyrics",
+            description: "Fetch synced lyrics for the currently playing Spotify or Tidal track",
+            execute(ctx) {
+                const track = getActiveTrack();
+                if (!track) {
+                    return { reply: settings.store.showMusicNoteOnNoLyrics ? "♪ No active music track detected." : "No active music track detected." };
+                }
+                void getTrackLyrics(track)
+                    .then(lines => {
+                        if (!lines?.length) {
+                            messages.sendBotMessage(
+                                ctx.channelId,
+                                settings.store.showMusicNoteOnNoLyrics
+                                    ? `♪ No lyrics found for ${track.name} — ${track.artist}.`
+                                    : `No lyrics found for ${track.name} — ${track.artist}.`,
+                            );
+                            return;
+                        }
+                        const posSec = currentTrackPositionSec(track);
+                        const activeIdx = Math.max(0, lines.findIndex((l, i) => l.time <= posSec && (i === lines.length - 1 || lines[i + 1].time > posSec)));
+                        const slice = lines.slice(Math.max(0, activeIdx - 2), activeIdx + 6)
+                            .map((l, idx) => {
+                                const realIdx = Math.max(0, activeIdx - 2) + idx;
+                                const text = l.text ?? "♪";
+                                return realIdx === activeIdx ? `▶ ${text}` : `  ${text}`;
+                            });
+                        messages.sendBotMessage(ctx.channelId, `${track.name} — ${track.artist}\n${slice.join("\n")}`);
+                    })
+                    .catch(() => {
+                        if (!settings.store.showFailedToasts) {
+                            messages.sendBotMessage(ctx.channelId, `Failed to fetch lyrics for ${track.name}.`);
+                        }
+                    });
+                return { cancel: true };
+            },
+        },
+        {
+            name: "tidal",
+            description: "Control Tidal playback over TidaLuna WebSocket",
+            usage: "/tidal <play|pause|toggle|next|prev|shuffle|repeat|volume <1-100>>",
+            execute(ctx) {
+                const sub = (ctx.args[0] || "").toLowerCase();
+                if (!tidalConnected) {
+                    return { reply: `Tidal WebSocket not connected (${settings.store.websocketURL}). Enable Tidal controls in settings.` };
+                }
+                if (sub === "play") {
+                    sendTidalAction({ action: "resume" });
+                    return { reply: "Tidal: resumed playback." };
+                }
+                if (sub === "pause") {
+                    sendTidalAction({ action: "pause" });
+                    return { reply: "Tidal: paused playback." };
+                }
+                if (sub === "toggle") {
+                    sendTidalAction({ action: "toggle" });
+                    return { reply: "Tidal: toggled playback." };
+                }
+                if (sub === "next") {
+                    sendTidalAction({ action: "next" });
+                    return { reply: "Tidal: skipped to next track." };
+                }
+                if (sub === "prev" || sub === "previous") {
+                    sendTidalAction({ action: "previous" });
+                    return { reply: "Tidal: previous track." };
+                }
+                if (sub === "shuffle") {
+                    tidalShuffle = !tidalShuffle;
+                    sendTidalAction({ action: "setShuffleMode", shuffle: tidalShuffle });
+                    return { reply: `Tidal: shuffle ${tidalShuffle ? "on" : "off"}.` };
+                }
+                if (sub === "repeat") {
+                    tidalRepeat = ((tidalRepeat + 1) % 3) as 0 | 1 | 2;
+                    sendTidalAction({ action: "setRepeatMode", mode: tidalRepeat });
+                    return { reply: `Tidal: repeat mode ${["off", "all", "one"][tidalRepeat]}.` };
+                }
+                if (sub === "volume") {
+                    const vol = Math.max(1, Math.min(100, Math.round(Number(ctx.args[1]))));
+                    if (!Number.isFinite(vol)) return { reply: "Usage: /tidal volume <1-100>" };
+                    tidalVolume = vol;
+                    sendTidalAction({ action: "volume", volume: vol });
+                    return { reply: `Tidal: volume set to ${vol}%.` };
+                }
+                return { reply: "Usage: /tidal <play|pause|toggle|next|prev|shuffle|repeat|volume <1-100>>" };
+            },
+        },
+    ],
 });

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, stores, userSettings } = equicord;
 
 const settings = definePluginSettings({
     statusToSet: {
@@ -18,9 +18,29 @@ let currentStatus = "online";
 let savedStatus: string | null = null;
 let inVoice = false;
 
+function getSelfId(): string | null {
+    return selfId ?? stores.me()?.id ?? null;
+}
+
 function applyStatus(next: string): void {
     currentStatus = next;
     RestAPI.patch({ url: "/users/@me/settings", body: { status: next } }).catch(() => {});
+}
+
+function syncVoiceStatus(nowInVoice: boolean): void {
+    if (nowInVoice === inVoice) return;
+    inVoice = nowInVoice;
+
+    if (nowInVoice) {
+        if (currentStatus !== settings.store.statusToSet) {
+            savedStatus = currentStatus;
+            applyStatus(settings.store.statusToSet);
+        }
+    } else if (savedStatus && savedStatus !== settings.store.statusToSet) {
+        const restore = savedStatus;
+        savedStatus = null;
+        applyStatus(restore);
+    }
 }
 
 definePlugin({
@@ -29,6 +49,15 @@ definePlugin({
     authors: [{ name: "smuki", id: "691517398523576331" }],
     tags: ["Activity", "Customisation", "Voice"],
     settings,
+
+    start() {
+        selfId = stores.me()?.id ?? null;
+        const storedStatus = userSettings.get<string>("status") || stores.status()?.status;
+        if (typeof storedStatus === "string" && storedStatus) currentStatus = storedStatus;
+        if (selfId) {
+            inVoice = Boolean(stores.voiceState(selfId)?.channel_id);
+        }
+    },
 
     stop() {
         if (savedStatus && inVoice) {
@@ -40,38 +69,40 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { user?: { id?: string }; sessions?: { status?: string }[] }) {
+        READY(data: { user?: { id?: string }; sessions?: { status?: string }[]; user_settings?: { status?: string } }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
             if (Array.isArray(data?.sessions) && typeof data.sessions[0]?.status === "string") {
                 currentStatus = data.sessions[0].status;
+            } else if (typeof data?.user_settings?.status === "string") {
+                currentStatus = data.user_settings.status;
             }
         },
-        SESSIONS_REPLACE(data: { status?: string }[]) {
-            if (Array.isArray(data) && typeof data[0]?.status === "string") {
-                currentStatus = data[0].status;
+        SESSIONS_REPLACE(data: { status?: string }[] | { sessions?: { status?: string }[] }) {
+            const sessions = Array.isArray(data) ? data : data?.sessions;
+            if (Array.isArray(sessions) && typeof sessions[0]?.status === "string") {
+                currentStatus = sessions[0].status;
+            }
+        },
+        USER_SETTINGS_UPDATE(data: { status?: string }) {
+            if (typeof data?.status === "string") {
+                currentStatus = data.status;
             }
         },
         PRESENCE_UPDATE(data: { user?: { id?: string }; status?: string }) {
-            if (selfId && data?.user?.id === selfId && typeof data.status === "string") {
+            const me = getSelfId();
+            if (me && data?.user?.id === me && typeof data.status === "string") {
                 currentStatus = data.status;
             }
         },
         VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null }) {
-            if (!selfId || vs?.user_id !== selfId) return;
-            const nowInVoice = Boolean(vs.channel_id);
-            if (nowInVoice === inVoice) return;
-            inVoice = nowInVoice;
-
-            if (nowInVoice) {
-                if (currentStatus !== settings.store.statusToSet) {
-                    savedStatus = currentStatus;
-                    applyStatus(settings.store.statusToSet);
-                }
-            } else if (savedStatus && savedStatus !== settings.store.statusToSet) {
-                const restore = savedStatus;
-                savedStatus = null;
-                applyStatus(restore);
-            }
+            const me = getSelfId();
+            if (!me || vs?.user_id !== me) return;
+            syncVoiceStatus(Boolean(vs.channel_id));
+        },
+        VOICE_CHANNEL_STATUS_UPDATE() {
+            const me = getSelfId();
+            if (!me) return;
+            syncVoiceStatus(Boolean(stores.voiceState(me)?.channel_id));
         },
     },
 });

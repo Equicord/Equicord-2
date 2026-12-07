@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI, files, native, log } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, files, native, log, stores } = equicord;
 
 type Scope = "myMessages" | "othersMessages" | "allMessages";
 type RuleKind = "stringRules" | "regexRules";
@@ -387,10 +387,10 @@ async function exportRules() {
     const json = JSON.stringify({ stringRules, regexRules }, (key, value) => key === "id" ? undefined : value, 4);
     try {
         const saved = await files.saveJson("textreplace-rules.json", json);
-        if (saved) native.showToast?.("Rules exported successfully.");
+        if (saved) native.showToast?.("Rules exported successfully.", "success");
     } catch (err) {
         log.error("Failed to export rules:", err);
-        native.showToast?.("Could not export rules.");
+        native.showToast?.("Could not export rules.", "critical");
     }
 }
 
@@ -415,10 +415,10 @@ async function importRules() {
                 }));
             writeRules(kind, [...existing, ...incoming, makeEmptyRule()]);
         }
-        native.showToast?.("Rules imported successfully.");
+        native.showToast?.("Rules imported successfully.", "success");
     } catch (err) {
         log.error("Failed to import rules:", err);
-        native.showToast?.("Could not import rules. Choose a valid TextReplace JSON file.");
+        native.showToast?.("Could not import rules. Choose a valid TextReplace JSON file.", "critical");
     }
 }
 
@@ -519,7 +519,8 @@ const settings = definePluginSettings({
 });
 
 function modifyIncoming(message: { content?: string; author?: { id?: string; }; [key: string]: unknown; }) {
-    if (!message.content || !selfId || !message.author?.id || message.author.id === selfId) return;
+    const currentUserId = selfId ?? stores.me()?.id;
+    if (!message.content || !currentUserId || !message.author?.id || message.author.id === currentUserId) return;
     const next = applyRules(message.content, "othersMessages");
     if (next !== message.content) return { ...message, content: next };
 }
@@ -552,6 +553,10 @@ definePlugin({
 
     stop() {
         selfId = null;
+        testInput = "";
+        searchQueries.stringRules = "";
+        searchQueries.regexRules = "";
+        expandedIds.clear();
     },
 
     gateway: {

@@ -243,6 +243,11 @@ definePlugin({
                 selfStatus = data[0].status;
             }
         },
+        USER_SETTINGS_UPDATE(data: { status?: string; }) {
+            if (typeof data?.status === "string") {
+                selfStatus = data.status;
+            }
+        },
         PRESENCE_UPDATE(data: { user?: { id?: string; }; status?: string; }) {
             const myId = selfId ?? stores.me()?.id ?? null;
             if (myId && data?.user?.id === myId && typeof data.status === "string") {
@@ -265,7 +270,7 @@ definePlugin({
             if (!myId || !msg || !msg.content || !msg.author?.id) return;
             if (msg.author.id === myId) return;
 
-            const currentStatus = stores.status()?.status || selfStatus;
+            const currentStatus = selfStatus || stores.status()?.status;
             if (currentStatus !== settings.store.statusToUse) return;
             if (settings.store.respectSilentPings && (Number(msg.flags) & SILENT_PING_FLAG)) return;
 

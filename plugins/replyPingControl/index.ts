@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI, log } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, stores, log } = equicord;
 
 const settings = definePluginSettings({
     alwaysPingOnReply: {
@@ -29,6 +29,7 @@ interface GatewayUser {
 
 interface GatewayMessage {
     id?: string;
+    channel_id?: string;
     author?: { id: string; };
     mentions?: GatewayUser[];
     referenced_message?: { author?: { id: string; }; } | null;
@@ -39,6 +40,16 @@ interface GatewayMessage {
 const MAX_OWN_MESSAGES = 500;
 let selfUser: GatewayUser | null = null;
 const ownMessages = new Set<string>();
+
+function getSelfUser(): GatewayUser | null {
+    if (selfUser?.id) return selfUser;
+    const me = stores.me();
+    if (me?.id) {
+        selfUser = me as GatewayUser;
+        return selfUser;
+    }
+    return null;
+}
 
 function parseIds(raw: string): string[] {
     if (!raw) return [];
@@ -65,7 +76,7 @@ definePlugin({
     settings,
 
     async start() {
-        if (selfUser) return;
+        if (getSelfUser()) return;
         try {
             const res = await RestAPI.get<GatewayUser>("/users/@me");
             if (res.body?.id) selfUser = res.body;
@@ -87,7 +98,8 @@ definePlugin({
             if (data?.id && (!selfUser || data.id === selfUser.id)) selfUser = data;
         },
         MESSAGE_CREATE(message: GatewayMessage) {
-            if (selfUser && message.author?.id === selfUser.id && message.id) {
+            const me = getSelfUser();
+            if (me && message.author?.id === me.id && message.id) {
                 rememberOwnMessage(message.id);
             }
         },
@@ -95,23 +107,33 @@ definePlugin({
 
     gatewayBefore: {
         MESSAGE_CREATE(message: GatewayMessage) {
-            if (!selfUser || !message.author?.id || message.author.id === selfUser.id) return;
+            const me = getSelfUser();
+            if (!me || !message.author?.id || message.author.id === me.id) return;
 
             const refAuthorId = message.referenced_message?.author?.id;
             const refMessageId = message.message_reference?.message_id;
-            const isReplyToSelf = refAuthorId
-                ? refAuthorId === selfUser.id
-                : Boolean(refMessageId && ownMessages.has(refMessageId));
+            const refChannelId = message.message_reference?.channel_id ?? message.channel_id;
+            let isReplyToSelf = false;
+            if (refAuthorId) {
+                isReplyToSelf = refAuthorId === me.id;
+            } else if (refMessageId) {
+                if (ownMessages.has(refMessageId)) {
+                    isReplyToSelf = true;
+                } else if (refChannelId) {
+                    const cachedRef = stores.message(refChannelId, refMessageId);
+                    isReplyToSelf = cachedRef?.author?.id === me.id;
+                }
+            }
             if (!isReplyToSelf) return;
 
             const authorId = message.author.id;
             const mentions = Array.isArray(message.mentions) ? message.mentions : [];
-            const alreadyMentionsSelf = mentions.some(mention => mention.id === selfUser!.id);
+            const alreadyMentionsSelf = mentions.some(mention => mention.id === me.id);
 
             const blacklist = parseIds(settings.store.replyPingBlacklist);
             if (blacklist.includes(authorId)) {
                 if (!alreadyMentionsSelf) return;
-                return { ...message, mentions: mentions.filter(mention => mention.id !== selfUser!.id) };
+                return { ...message, mentions: mentions.filter(mention => mention.id !== me.id) };
             }
 
             const whitelist = parseIds(settings.store.replyPingWhitelist);
@@ -119,11 +141,11 @@ definePlugin({
 
             if (shouldPing) {
                 if (alreadyMentionsSelf) return;
-                return { ...message, mentions: [...mentions, selfUser] };
+                return { ...message, mentions: [...mentions, me] };
             }
 
             if (!alreadyMentionsSelf) return;
-            return { ...message, mentions: mentions.filter(mention => mention.id !== selfUser!.id) };
+            return { ...message, mentions: mentions.filter(mention => mention.id !== me.id) };
         },
     },
 });

@@ -1,7 +1,144 @@
-const { OptionType, definePlugin, definePluginSettings, storage, ui, stores, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, audio, storage, ui, stores, native } = equicord;
 
 const SONGS_KEY = "songs";
 const SONG_LIMIT = 6;
+const API_BASE = "https://dc.songspotlight.nexpid.xyz/";
+
+interface ApiSong {
+    service: string;
+    type: string;
+    id: string;
+}
+
+let draftUrl = "";
+let removeSection: (() => void) | null = null;
+let activePlayer: ReturnType<typeof audio.createPlayer> | null = null;
+const remoteCache = new Map<string, { urls: string[]; at: number }>();
+
+function getSavedSongs(): string[] {
+    const raw = storage.get<string[]>(SONGS_KEY, []);
+    return Array.isArray(raw) ? raw.filter(x => typeof x === "string" && x.trim().length > 0) : [];
+}
+
+function saveSongs(list: string[]) {
+    storage.set(SONGS_KEY, list.slice(0, SONG_LIMIT));
+}
+
+function isValidSongUrl(input: string): boolean {
+    try {
+        const u = new URL(input);
+        return u.protocol === "https:" || u.protocol === "http:";
+    } catch {
+        return false;
+    }
+}
+
+function apiSongToUrl(song: ApiSong): string | null {
+    if (!song?.service || !song?.type || !song?.id) return null;
+    switch (song.service) {
+        case "spotify":
+            return `https://open.spotify.com/${song.type}/${song.id}`;
+        case "apple-music":
+        case "appleMusic":
+            return `https://music.apple.com/${song.type}/${song.id}`;
+        case "soundcloud":
+            return `https://soundcloud.com/${song.id}`;
+        case "songlink":
+            return `https://song.link/${song.id}`;
+        default:
+            return null;
+    }
+}
+
+function labelForUrl(url: string): string {
+    try {
+        const u = new URL(url);
+        const host = u.hostname.replace(/^www\./, "");
+        const path = u.pathname.length > 36 ? `${u.pathname.slice(0, 36)}…` : u.pathname;
+        return `${host}${path}`;
+    } catch {
+        return url.slice(0, 48);
+    }
+}
+
+async function fetchRemoteSongs(userId: string): Promise<string[]> {
+    const cached = remoteCache.get(userId);
+    if (cached && Date.now() - cached.at < 60_000) return cached.urls;
+    try {
+        const res = await fetch(`${API_BASE}api/data/${encodeURIComponent(userId)}`);
+        if (!res.ok) return [];
+        const data = await res.json();
+        if (!Array.isArray(data)) return [];
+        const urls = data
+            .map((entry: any) => (typeof entry === "string" ? entry : apiSongToUrl(entry)))
+            .filter((x): x is string => Boolean(x));
+        remoteCache.set(userId, { urls, at: Date.now() });
+        return urls;
+    } catch {
+        return [];
+    }
+}
+
+function showProfileSongsModal(displayName: string, ownProfile: boolean, songs: string[], spotify: any) {
+    const limit = Math.max(1, Number(settings.store.profileSongsLimit) || 3);
+
+    if (!songs.length && !spotify) {
+        if (!ownProfile) {
+            native.showToast?.("No track is available for this profile.", "info");
+            return;
+        }
+        const clip = (native.readClipboard?.() || "").trim();
+        if (isValidSongUrl(clip)) {
+            ui.modals.confirm({
+                title: "Song Spotlight",
+                body: `No spotlight songs saved yet.\n\nAdd clipboard link to Song Spotlight?\n${clip}`,
+                confirmText: "Add Song",
+                onConfirm() {
+                    saveSongs([clip]);
+                    native.showToast?.("SongSpotlight: added song from clipboard.", "success");
+                },
+            });
+        } else {
+            native.showToast?.("SongSpotlight: no spotlight songs saved yet. Add links in plugin settings.", "info");
+        }
+        return;
+    }
+
+    const lines: string[] = [];
+    if (spotify) {
+        const track = [spotify.details, spotify.state].filter(Boolean).join(" — ");
+        lines.push(`Now Playing (${spotify.name || "Listening"}): ${track || "Active track"}`);
+        if (songs.length) lines.push("");
+    }
+    if (songs.length) {
+        const shown = settings.store.collapseSongList ? SONG_LIMIT : limit;
+        lines.push(`Spotlight Songs (${songs.length}):`);
+        for (const s of songs.slice(0, shown)) {
+            lines.push(`• ${s}`);
+        }
+        if (!settings.store.collapseSongList && songs.length > limit) {
+            lines.push(`… and ${songs.length - limit} more saved.`);
+        }
+    }
+
+    const firstUrl = songs[0];
+    ui.modals.confirm({
+        title: `Song Spotlight — ${displayName}`,
+        body: lines.join("\n"),
+        confirmText: firstUrl ? "Open First Song" : "Copy Track Info",
+        onConfirm() {
+            if (firstUrl) {
+                native.copyToClipboard?.(firstUrl);
+                if (isValidSongUrl(firstUrl)) native.openExternal?.(firstUrl);
+                native.showToast?.("SongSpotlight: opened & copied spotlight song.", "success");
+            } else if (spotify) {
+                const track = [spotify.details, spotify.state].filter(Boolean).join(" — ");
+                native.copyToClipboard?.(track || spotify.name || "Spotify");
+                native.showToast?.("SongSpotlight: copied currently playing track.", "success");
+            }
+        },
+    });
+}
 
 const settings = definePluginSettings({
     collapseSongList: {
@@ -20,41 +157,192 @@ const settings = definePluginSettings({
         description: "Volume of song previews when played",
         markers: [0, 25, 50, 100],
         default: 100,
+        onChange(val) {
+            activePlayer?.setVolume(Math.max(0, Math.min(1, val / 100)));
+        },
     },
     manager: {
         type: OptionType.COMPONENT,
         description: "Manage Song Spotlight tracks",
         render(): Equicord.UiNode {
-            const songs = storage.get<string[]>(SONGS_KEY, []);
-            return {
-                type: "stack",
+            const songs = getSavedSongs();
+            const songRows: Equicord.UiNode[] = songs.map((url, idx) => ({
+                type: "row",
+                gap: 6,
+                justify: "between",
                 children: [
-                    { type: "text", text: `Spotlight songs saved: ${Array.isArray(songs) ? songs.length : 0}`, size: 12, color: "muted" },
+                    { type: "text", text: `${idx + 1}. ${labelForUrl(url)}`, size: 12 },
+                    {
+                        type: "row",
+                        gap: 4,
+                        children: [
+                            {
+                                type: "button",
+                                id: `ss-open-${idx}`,
+                                label: "Open",
+                                icon: "icons/LinkExternalSmall.svg",
+                                variant: "secondary",
+                                size: "small",
+                                action: `open:${idx}`,
+                            },
+                            {
+                                type: "button",
+                                id: `ss-rm-${idx}`,
+                                label: "Remove",
+                                variant: "danger_secondary",
+                                size: "small",
+                                action: `remove:${idx}`,
+                            },
+                        ],
+                    },
+                ],
+            }));
+
+            return {
+                type: "card",
+                gap: 8,
+                padding: 10,
+                bordered: true,
+                children: [
+                    {
+                        type: "heading",
+                        title: `Songs (${songs.length}/${SONG_LIMIT})`,
+                        description: "Add Spotify, Apple Music, SoundCloud, or SongLink URLs to showcase on your profile.",
+                    },
+                    ...(songRows.length
+                        ? songRows
+                        : [{ type: "text" as const, text: "No spotlight songs saved yet.", size: 12, color: "muted" as const }]),
                     {
                         type: "input",
                         id: "ss-add-url",
-                        value: "",
-                        placeholder: "Paste Spotify / Apple Music / SoundCloud link and press enter",
-                        action: "add-song",
+                        value: draftUrl,
+                        placeholder: "https://open.spotify.com/track/...",
+                        action: "draft-url",
                     },
-                    { type: "button", id: "ss-clear", label: "Clear Spotlight Songs", variant: "danger", action: "clear" },
+                    {
+                        type: "row",
+                        gap: 6,
+                        wrap: true,
+                        children: [
+                            {
+                                type: "button",
+                                id: "ss-add",
+                                label: "Add Song",
+                                icon: "icons/Music.svg",
+                                variant: "primary",
+                                size: "small",
+                                disabled: songs.length >= SONG_LIMIT,
+                                action: "add-song",
+                            },
+                            {
+                                type: "button",
+                                id: "ss-copy",
+                                label: "Copy to clipboard",
+                                variant: "secondary",
+                                size: "small",
+                                disabled: songs.length === 0,
+                                action: "copy",
+                            },
+                            {
+                                type: "button",
+                                id: "ss-import",
+                                label: "Import from clipboard",
+                                variant: "secondary",
+                                size: "small",
+                                action: "import",
+                            },
+                            {
+                                type: "button",
+                                id: "ss-clear",
+                                label: "Delete songs",
+                                variant: "danger",
+                                size: "small",
+                                disabled: songs.length === 0,
+                                action: "clear",
+                            },
+                        ],
+                    },
                 ],
             };
         },
         onAction(action: string, value?: string) {
-            if (action === "add-song" && value?.trim()) {
-                const cur = storage.get<string[]>(SONGS_KEY, []);
-                const list = Array.isArray(cur) ? cur : [];
-                list.push(value.trim());
-                storage.set(SONGS_KEY, list.slice(-SONG_LIMIT));
-            } else if (action === "clear") {
-                storage.set(SONGS_KEY, []);
+            if (action === "draft-url") {
+                draftUrl = value ?? "";
+                return;
+            }
+            if (action === "add-song") {
+                const candidate = (value ?? draftUrl).trim();
+                if (!candidate || !isValidSongUrl(candidate)) {
+                    native.showToast?.("Invalid URL", "critical");
+                    return;
+                }
+                const list = getSavedSongs();
+                if (list.length >= SONG_LIMIT) {
+                    native.showToast?.(`You can save at most ${SONG_LIMIT} songs.`, "warning");
+                    return;
+                }
+                if (list.includes(candidate)) {
+                    native.showToast?.("Song is already in your Spotlight.", "warning");
+                    return;
+                }
+                list.push(candidate);
+                saveSongs(list);
+                draftUrl = "";
+                native.showToast?.("Added song to Song Spotlight!", "success");
+                return;
+            }
+            if (action.startsWith("open:")) {
+                const idx = Number(action.slice(5));
+                const url = getSavedSongs()[idx];
+                if (url && isValidSongUrl(url)) native.openExternal?.(url);
+                return;
+            }
+            if (action.startsWith("remove:")) {
+                const idx = Number(action.slice(7));
+                const list = getSavedSongs();
+                if (idx >= 0 && idx < list.length) {
+                    list.splice(idx, 1);
+                    saveSongs(list);
+                }
+                return;
+            }
+            if (action === "copy") {
+                native.copyToClipboard?.(JSON.stringify(getSavedSongs()));
+                native.showToast?.("Copied Song Spotlight data to clipboard!", "success");
+                return;
+            }
+            if (action === "import") {
+                const raw = (native.readClipboard?.() || "").trim();
+                let parsed: unknown;
+                try {
+                    parsed = JSON.parse(raw);
+                } catch {
+                    native.showToast?.("No JSON in clipboard!", "critical");
+                    return;
+                }
+                if (!Array.isArray(parsed)) {
+                    native.showToast?.("Invalid Song Spotlight data in clipboard!", "critical");
+                    return;
+                }
+                const urls = parsed
+                    .map(entry => (typeof entry === "string" ? entry : apiSongToUrl(entry)))
+                    .filter((u): u is string => Boolean(u && isValidSongUrl(u)))
+                    .slice(0, SONG_LIMIT);
+                if (!urls.length) {
+                    native.showToast?.("Invalid Song Spotlight data in clipboard!", "critical");
+                    return;
+                }
+                saveSongs(urls);
+                native.showToast?.("Imported songs from clipboard!", "success");
+                return;
+            }
+            if (action === "clear") {
+                saveSongs([]);
+                native.showToast?.("Successfully deleted songs!", "success");
             }
         },
     },
 });
-
-let removeSection: (() => void) | null = null;
 
 definePlugin({
     name: "SongSpotlight",
@@ -67,6 +355,7 @@ definePlugin({
         removeSection = ui.profileSections.add("song-spotlight", {
             icon: "icons/Music.svg",
             label: "Song Spotlight",
+            tooltip: "View spotlight tracks",
             onClick(event) {
                 const targetId = event.userId || stores.me()?.id || "";
                 const user = targetId ? stores.user(targetId) : undefined;
@@ -75,66 +364,14 @@ definePlugin({
                 const activities: any[] = Array.isArray(presence?.activities) ? presence.activities : [];
                 const spotify = activities.find(a => a?.name === "Spotify" || a?.type === 2);
 
-                const rawSongs = storage.get<string[]>(SONGS_KEY, []);
-                const ownProfile = targetId === stores.me()?.id;
-                const songs = ownProfile && Array.isArray(rawSongs) ? rawSongs.filter(Boolean) : [];
-                ui.profileSections.update("song-spotlight", { tooltip: "View spotlight tracks" });
-                const limit = Math.max(1, Number(settings.store.profileSongsLimit) || 3);
-
-                if (!songs.length && !spotify) {
-                    if (!ownProfile) {
-                        native.showToast?.("No track is available for this profile.", "info");
-                        return;
-                    }
-                    const clip = (native.readClipboard?.() || "").trim();
-                    if (/^https:\/\/\S+/.test(clip)) {
-                        ui.modals.confirm({
-                            title: "Song Spotlight",
-                            body: `No spotlight songs saved yet.\n\nAdd clipboard link to Song Spotlight?\n${clip}`,
-                            confirmText: "Add Song",
-                            onConfirm() {
-                                storage.set(SONGS_KEY, [clip]);
-                                native.showToast?.("SongSpotlight: added song from clipboard.", "success");
-                            },
-                        });
-                    } else {
-                        native.showToast?.("SongSpotlight: no spotlight songs saved yet. Add links in plugin settings.", "info");
-                    }
-                    return;
+                const ownProfile = !targetId || targetId === stores.me()?.id;
+                if (ownProfile) {
+                    showProfileSongsModal(displayName, true, getSavedSongs(), spotify);
+                } else {
+                    fetchRemoteSongs(targetId)
+                        .then(remote => showProfileSongsModal(displayName, false, remote, spotify))
+                        .catch(() => showProfileSongsModal(displayName, false, [], spotify));
                 }
-
-                const lines: string[] = [];
-                if (spotify) {
-                    const track = [spotify.details, spotify.state].filter(Boolean).join(" — ");
-                    lines.push(`Now Playing (${spotify.name || "Listening"}): ${track || "Active track"}`);
-                    if (songs.length) lines.push("");
-                }
-                if (songs.length) {
-                    lines.push(`Saved Spotlight Songs (${songs.length}):`);
-                    for (const s of songs.slice(0, settings.store.collapseSongList ? SONG_LIMIT : limit)) {
-                        lines.push(`• ${s}`);
-                    }
-                    if (!settings.store.collapseSongList && songs.length > limit) {
-                        lines.push(`… and ${songs.length - limit} more saved.`);
-                    }
-                }
-                const firstUrl = songs[0];
-                ui.modals.confirm({
-                    title: `Song Spotlight — ${displayName}`,
-                    body: lines.join("\n"),
-                    confirmText: firstUrl ? "Open First Song" : "Copy Track Info",
-                    onConfirm() {
-                        if (firstUrl) {
-                            native.copyToClipboard?.(firstUrl);
-                            if (/^https?:\/\//i.test(firstUrl)) native.openExternal?.(firstUrl);
-                            native.showToast?.("SongSpotlight: opened & copied spotlight song.", "success");
-                        } else if (spotify) {
-                            const track = [spotify.details, spotify.state].filter(Boolean).join(" — ");
-                            native.copyToClipboard?.(track || spotify.name || "Spotify");
-                            native.showToast?.("SongSpotlight: copied currently playing track.", "success");
-                        }
-                    },
-                });
             },
         });
     },
@@ -142,5 +379,9 @@ definePlugin({
     stop() {
         removeSection?.();
         removeSection = null;
+        activePlayer?.delete();
+        activePlayer = null;
+        remoteCache.clear();
+        draftUrl = "";
     },
 });

@@ -1,7 +1,8 @@
 const { definePlugin } = equicord;
 
-function unindent(message: { content: string; }) {
-    message.content = message.content.replace(/```(.|\n)*?```/g, block => {
+function unindentContent(content: string): string {
+    if (!content.includes("```")) return content;
+    return content.replace(/```(.|\n)*?```/g, block => {
         const lines = block.split("\n");
         if (lines.length < 2) return block;
         const suffix = lines[lines.length - 1] === "```" ? lines.pop()! : "";
@@ -11,11 +12,25 @@ function unindent(message: { content: string; }) {
     });
 }
 
+function unindent(message: { content: string; }) {
+    message.content = unindentContent(message.content);
+}
+
+function unindentIncoming(message: Record<string, any>) {
+    if (typeof message?.content !== "string" || !message.content.includes("```")) return;
+    const next = unindentContent(message.content);
+    if (next !== message.content) return { ...message, content: next };
+}
+
 definePlugin({
     name: "Unindent",
     description: "Trims leading indentation from codeblocks",
     authors: [{ name: "V", id: "343383572805058560" }],
     tags: ["Chat", "Utility"],
+    gatewayBefore: {
+        MESSAGE_CREATE: unindentIncoming,
+        MESSAGE_UPDATE: unindentIncoming,
+    },
     onBeforeMessageSend(_, message) {
         unindent(message);
     },

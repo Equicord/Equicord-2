@@ -2,6 +2,10 @@ const { OptionType, definePlugin, definePluginSettings, gateway, stores, ui, not
 
 const NOTIFICATION_AUDIO_URL = "https://raw.githubusercontent.com/Equicord/Equibored/main/sounds/waitForSlot/notification.mp3";
 
+let waitingChannelId: string | null = null;
+let activeNoticeId: string | null = null;
+let removeMenu: (() => void) | null = null;
+
 function joinVoice(channel: Record<string, any>) {
     const me = stores.me();
     const current = me?.id ? stores.voiceState(me.id) : undefined;
@@ -13,8 +17,13 @@ function joinVoice(channel: Record<string, any>) {
     });
 }
 
-let waitingChannelId: string | null = null;
-let removeMenu: (() => void) | null = null;
+function setWaitingChannel(channelId: string | null) {
+    waitingChannelId = channelId;
+    ui.contextMenus.update("channel-context", "vc-wait-for-slot", {
+        label: channelId ? "Leave Queue" : "Join Queue",
+        icon: "icons/Hourglass.svg",
+    });
+}
 
 const settings = definePluginSettings({
     autoJoin: {
@@ -53,19 +62,19 @@ definePlugin({
                 }
                 const chName = ch.name || channelId;
                 if (waitingChannelId === channelId) {
-                    waitingChannelId = null;
-                    native.showToast?.(`WaitForSlot: left queue for ${chName}.`, "info");
+                    setWaitingChannel(null);
+                    native.showToast?.(`WaitForSlot: left queue for #${chName}.`, "info");
                     return;
                 }
                 const limit = Number(ch.user_limit ?? 0);
                 const occupants = stores.voiceChannelUsers(channelId);
                 if (!limit || occupants.length < limit) {
-                    native.showToast?.(`There is already room in ${chName}.`, "info");
+                    native.showToast?.(`There is already room in #${chName}.`, "info");
                     return;
                 }
-                waitingChannelId = channelId;
+                setWaitingChannel(channelId);
                 native.showToast?.(
-                    `WaitForSlot: queued for ${chName} (${occupants.length}/${limit} users). Click again to cancel.`,
+                    `WaitForSlot: queued for #${chName} (${occupants.length}/${limit} users). Click again to cancel.`,
                     "success",
                 );
             },
@@ -73,40 +82,63 @@ definePlugin({
     },
 
     stop() {
+        if (activeNoticeId) {
+            notices.dismiss(activeNoticeId);
+            activeNoticeId = null;
+        }
         removeMenu?.();
         removeMenu = null;
         waitingChannelId = null;
     },
 
     gateway: {
+        CHANNEL_DELETE(ch: { id?: string }) {
+            if (waitingChannelId && ch?.id === waitingChannelId) {
+                setWaitingChannel(null);
+            }
+        },
         VOICE_STATE_UPDATE() {
             if (!waitingChannelId) return;
-            const ch = stores.channel(waitingChannelId);
-            if (!ch) {
-                waitingChannelId = null;
+            const me = stores.me();
+            if (me?.id && stores.voiceState(me.id)?.channel_id === waitingChannelId) {
+                setWaitingChannel(null);
                 return;
             }
-            const limit = Number(ch.user_limit ?? 0);
+            const ch = stores.channel(waitingChannelId);
+            const limit = Number(ch?.user_limit ?? 0);
+            if (!ch || !limit) {
+                setWaitingChannel(null);
+                return;
+            }
             const occupants = stores.voiceChannelUsers(waitingChannelId);
-            if (limit > 0 && occupants.length >= limit) return;
+            if (occupants.length >= limit) return;
 
             const targetId = waitingChannelId;
-            waitingChannelId = null;
-            if (settings.store.notificationSound) native.playAudio?.(NOTIFICATION_AUDIO_URL);
+            setWaitingChannel(null);
+            if (settings.store.notificationSound) {
+                native.playAudio?.(NOTIFICATION_AUDIO_URL);
+            }
             if (settings.store.autoJoin) {
                 joinVoice(ch);
-                native.showToast?.(`WaitForSlot: slot opened in ${ch.name || targetId}, joining!`);
+                native.showToast?.(`WaitForSlot: slot opened in #${ch.name || targetId}, joining!`, "success");
             } else {
-                notices.show({
+                if (activeNoticeId) {
+                    notices.dismiss(activeNoticeId);
+                    activeNoticeId = null;
+                }
+                const noticeId = notices.show({
                     type: "INFO",
-                    message: `A slot opened in ${ch.name || targetId}!`,
+                    message: `Hey, someone just left #${ch.name || targetId} and there's a spot for you now!`,
                     buttonText: "Join",
                     onOkClick() {
+                        notices.dismiss(noticeId);
+                        if (activeNoticeId === noticeId) activeNoticeId = null;
                         joinVoice(ch);
-                        native.showToast?.(`WaitForSlot: joining ${ch.name || targetId}!`, "success");
+                        native.showToast?.(`WaitForSlot: joining #${ch.name || targetId}!`, "success");
                     },
                 });
-                native.showToast?.(`WaitForSlot: a slot opened in ${ch.name || targetId}!`);
+                activeNoticeId = noticeId;
+                native.showToast?.(`WaitForSlot: a slot opened in #${ch.name || targetId}!`, "info");
             }
         },
     },
@@ -119,7 +151,7 @@ definePlugin({
             execute(ctx) {
                 const arg = (ctx.args[0] ?? "").replace(/[<#>]/g, "").trim();
                 if (!arg || arg.toLowerCase() === "cancel" || arg.toLowerCase() === "stop") {
-                    waitingChannelId = null;
+                    setWaitingChannel(null);
                     return { reply: "WaitForSlot: left voice queue." };
                 }
                 if (!/^\d{17,20}$/.test(arg)) return { reply: "Usage: /waitforslot <channelId|cancel>" };
@@ -127,7 +159,7 @@ definePlugin({
                 if (!channel || Number(channel.type) !== 2 || !channel.guild_id) return { reply: "Select a server voice channel." };
                 const limit = Number(channel.user_limit);
                 if (!limit || stores.voiceChannelUsers(arg).length < limit) return { reply: "That voice channel already has space." };
-                waitingChannelId = arg;
+                setWaitingChannel(arg);
                 return { reply: `WaitForSlot: waiting for an open slot in voice channel ${arg}.` };
             },
         },

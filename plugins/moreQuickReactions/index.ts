@@ -6,6 +6,11 @@ const settings = definePluginSettings({
         type: OptionType.NUMBER,
         restartNeeded: true,
         default: 5,
+        onChange(value) {
+            const clamped = Math.max(0, Math.min(42, Math.floor(Number(value) || 0)));
+            if (clamped !== value) settings.store.reactionCount = clamped;
+            if (removeMenu) ui.contextMenus.update("message", "vc-more-quick-reactions", { reactionCount: clamped });
+        },
     },
     frequentEmojis: {
         description: "Use frequently used emojis instead of favorite emojis",
@@ -38,14 +43,25 @@ const settings = definePluginSettings({
 });
 
 const DEFAULT_EMOJIS = ["👍", "❤️", "😂", "🔥", "😮", "😢", "🎉", "👀"];
+const SNOWFLAKE_RE = /^\d{17,20}$/;
 
 function reactionLimit(): number {
     const count = Number(settings.store.reactionCount);
     return Number.isFinite(count) ? Math.max(0, Math.min(42, Math.floor(count))) : 5;
 }
 
+function encodeReactionEmoji(emoji: string): string {
+    const cleaned = emoji.replace(/^<a?:([^:>]+):(\d+)>$/, "$1:$2");
+    const customMatch = /^([^:]+):(\d+)$/.exec(cleaned);
+    if (customMatch) {
+        return `${encodeURIComponent(customMatch[1])}:${customMatch[2]}`;
+    }
+    return encodeURIComponent(cleaned);
+}
+
 function pickQuickEmojis(channelId: string): string[] {
     const count = reactionLimit();
+    if (count === 0) return [];
     const counts = new Map<string, number>();
     if (settings.store.frequentEmojis) {
         for (const m of stores.messages(channelId, 50)) {
@@ -66,6 +82,12 @@ function pickQuickEmojis(channelId: string): string[] {
 }
 
 let removeMenu: (() => void) | null = null;
+const pendingTimers = new Set<number>();
+
+function clearTimers(): void {
+    for (const id of pendingTimers) clearTimeout(id);
+    pendingTimers.clear();
+}
 
 definePlugin({
     name: "MoreQuickReactions",
@@ -83,7 +105,7 @@ definePlugin({
             icon: "icons/ReactionPlus.svg",
             id: "vc-more-quick-reactions",
             label: "Quick Reactions",
-            reactionCount: settings.store.reactionCount,
+            reactionCount: reactionLimit(),
             onClick(event) {
                 const channelId = event.channelId;
                 const messageId = event.messageId;
@@ -92,6 +114,10 @@ definePlugin({
                     return;
                 }
                 const candidates = pickQuickEmojis(channelId);
+                if (!candidates.length) {
+                    native.showToast?.("MoreQuickReactions: reaction count is set to 0.", "warning");
+                    return;
+                }
                 const msg = stores.message(channelId, String(messageId));
                 const alreadyMine = new Set<string>();
                 if (Array.isArray(msg?.reactions)) {
@@ -102,8 +128,11 @@ definePlugin({
                     }
                 }
                 const chosen = candidates.find(e => !alreadyMine.has(e));
-                if (!chosen) return;
-                void RestAPI.put(`/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(chosen)}/@me`)
+                if (!chosen) {
+                    native.showToast?.("Already reacted with all configured quick reactions.", "info");
+                    return;
+                }
+                void RestAPI.put(`/channels/${channelId}/messages/${messageId}/reactions/${encodeReactionEmoji(chosen)}/@me`)
                     .then(() => {
                         native.showToast?.(`Reacted with ${chosen}`, "success");
                     })
@@ -115,6 +144,7 @@ definePlugin({
     },
 
     stop() {
+        clearTimers();
         removeMenu?.();
         removeMenu = null;
     },
@@ -123,19 +153,35 @@ definePlugin({
         {
             name: "qreact",
             description: "Quickly add one or more reactions to a message",
-            usage: "/qreact <messageId> <emoji...>",
+            usage: "/qreact [messageId] <emoji...>",
             execute(ctx) {
-                const msgId = ctx.args[0] || stores.messages(ctx.channelId, 1)[0]?.id;
-                const emojis = ctx.args.slice(1);
+                const hasExplicitId = SNOWFLAKE_RE.test(ctx.args[0] ?? "");
+                const msgId = hasExplicitId
+                    ? ctx.args[0]
+                    : stores.messages(ctx.channelId, 1)[0]?.id;
+                const emojis = hasExplicitId ? ctx.args.slice(1) : ctx.args;
                 if (!msgId || emojis.length === 0) {
-                    messages.sendBotMessage(ctx.channelId, "Usage: /qreact <messageId> <emoji1> [emoji2...]");
+                    messages.sendBotMessage(ctx.channelId, "Usage: /qreact [messageId] <emoji1> [emoji2...]");
                     return { cancel: true };
                 }
-                for (const em of emojis.slice(0, reactionLimit())) {
-                    const clean = em.replace(/^<a?:([^:>]+):(\d+)>$/, "$1:$2");
-                    void RestAPI.put(`/channels/${ctx.channelId}/messages/${msgId}/reactions/${encodeURIComponent(clean)}/@me`)
-                        .catch(() => native.showToast?.(`Failed to add reaction ${clean}.`, "danger"));
-                }
+                const limit = Math.max(1, reactionLimit());
+                const batch = emojis.slice(0, limit);
+                batch.forEach((em, idx) => {
+                    const encoded = encodeReactionEmoji(em);
+                    const send = () => {
+                        void RestAPI.put(`/channels/${ctx.channelId}/messages/${msgId}/reactions/${encoded}/@me`)
+                            .catch(() => native.showToast?.(`Failed to add reaction ${em}.`, "danger"));
+                    };
+                    if (idx === 0) {
+                        send();
+                    } else {
+                        const timerId = setTimeout(() => {
+                            pendingTimers.delete(timerId);
+                            send();
+                        }, idx * 260);
+                        pendingTimers.add(timerId);
+                    }
+                });
                 return { cancel: true };
             },
         },

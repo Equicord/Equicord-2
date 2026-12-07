@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native, gateway } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, native, gateway } = equicord;
 
 const STORAGE_KEY = "lastVoiceSession";
 
@@ -7,6 +7,8 @@ interface SavedSession {
     channelId: string;
     isDm: boolean;
     savedAt: number;
+    selfMute?: boolean;
+    selfDeaf?: boolean;
 }
 
 let selfId: string | null = null;
@@ -31,9 +33,9 @@ const settings = definePluginSettings({
         type: OptionType.SELECT,
         description: "Do not reconnect if the call has ended or the voice channel is empty or does not exist.",
         options: [
-            { label: "None", value: "none" },
-            { label: "DMs only", value: "dms" },
-            { label: "Servers only", value: "servers" },
+            { label: "None", value: "none", default: false },
+            { label: "DMs only", value: "dms", default: false },
+            { label: "Servers only", value: "servers", default: false },
             { label: "DMs and Servers", value: "both", default: true },
         ],
     },
@@ -44,13 +46,49 @@ const settings = definePluginSettings({
     },
 });
 
+function recordGuildVoiceStates(g: Record<string, any>): void {
+    if (!Array.isArray(g?.voice_states)) return;
+    for (const vs of g.voice_states) {
+        if (typeof vs?.channel_id === "string" && typeof vs?.user_id === "string") {
+            let s = channelOccupants.get(vs.channel_id);
+            if (!s) {
+                s = new Set();
+                channelOccupants.set(vs.channel_id, s);
+            }
+            s.add(vs.user_id);
+        }
+    }
+}
+
+function isSelfCurrentlyInVoice(): boolean {
+    const meId = selfId ?? stores.me()?.id ?? null;
+    if (!meId) return false;
+    for (const set of channelOccupants.values()) {
+        if (set.has(meId)) return true;
+    }
+    return Boolean(stores.voiceState(meId)?.channel_id);
+}
+
 function shouldSkipEmpty(session: SavedSession): boolean {
     const mode = settings.store.preventReconnectIfCallEnded;
     if (mode === "none") return false;
     if (mode === "dms" && !session.isDm) return false;
     if (mode === "servers" && session.isDm) return false;
+
+    const meId = selfId ?? stores.me()?.id ?? null;
+    const others = new Set<string>();
     const occ = channelOccupants.get(session.channelId);
-    return !occ || occ.size === 0;
+    if (occ) {
+        for (const uid of occ) {
+            if (uid !== meId) others.add(uid);
+        }
+    }
+    for (const st of stores.voiceChannelUsers(session.channelId)) {
+        if (typeof st?.user_id === "string" && st.user_id !== meId) {
+            others.add(st.user_id);
+        }
+    }
+    return others.size === 0;
 }
 
 definePlugin({
@@ -62,6 +100,29 @@ definePlugin({
     ],
     tags: ["Servers", "Utility", "Voice"],
     settings,
+
+    start() {
+        const me = stores.me();
+        if (typeof me?.id === "string") selfId = me.id;
+        for (const g of stores.guilds()) recordGuildVoiceStates(g);
+        if (selfId) {
+            const vs = stores.voiceState(selfId);
+            if (typeof vs?.channel_id === "string") {
+                const isDm = !vs.guild_id || dmChannels.has(vs.channel_id);
+                if (!settings.store.applyOnlyToDms || isDm) {
+                    const session: SavedSession = {
+                        guildId: typeof vs.guild_id === "string" ? vs.guild_id : null,
+                        channelId: vs.channel_id,
+                        isDm,
+                        savedAt: Date.now(),
+                        selfMute: Boolean(vs.self_mute),
+                        selfDeaf: Boolean(vs.self_deaf),
+                    };
+                    storage.set(STORAGE_KEY, session as unknown as Equicord.Json);
+                }
+            }
+        }
+    },
 
     stop() {
         if (rejoinTimer !== null) {
@@ -75,6 +136,10 @@ definePlugin({
 
     gateway: {
         READY(data: Record<string, any>) {
+            if (rejoinTimer !== null) {
+                clearTimeout(rejoinTimer);
+                rejoinTimer = null;
+            }
             if (typeof data?.user?.id === "string") selfId = data.user.id;
             dmChannels.clear();
             channelOccupants.clear();
@@ -84,19 +149,7 @@ definePlugin({
                 }
             }
             if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (!Array.isArray(g?.voice_states)) continue;
-                    for (const vs of g.voice_states) {
-                        if (typeof vs?.channel_id === "string" && typeof vs?.user_id === "string") {
-                            let s = channelOccupants.get(vs.channel_id);
-                            if (!s) {
-                                s = new Set();
-                                channelOccupants.set(vs.channel_id, s);
-                            }
-                            s.add(vs.user_id);
-                        }
-                    }
-                }
+                for (const g of data.guilds) recordGuildVoiceStates(g);
             }
 
             const saved = storage.get<SavedSession | null>(STORAGE_KEY, null);
@@ -106,8 +159,7 @@ definePlugin({
                 storage.delete(STORAGE_KEY);
                 return;
             }
-            if (settings.store.applyOnlyToDms && !saved.isDm) return;
-            if (shouldSkipEmpty(saved)) {
+            if (settings.store.applyOnlyToDms && !saved.isDm) {
                 storage.delete(STORAGE_KEY);
                 return;
             }
@@ -116,17 +168,36 @@ definePlugin({
             const delayMs = Math.max(0, (Number.isFinite(rawDelay) ? rawDelay : 2) * 1000);
             rejoinTimer = setTimeout(() => {
                 rejoinTimer = null;
+                const latest = storage.get<SavedSession | null>(STORAGE_KEY, null) ?? saved;
+                const latestAgeSec = (Date.now() - latest.savedAt) / 1000;
+                if (latestAgeSec > (Number(settings.store.rejoinTimeout) || 30)) {
+                    storage.delete(STORAGE_KEY);
+                    return;
+                }
+                if (settings.store.applyOnlyToDms && !latest.isDm) {
+                    storage.delete(STORAGE_KEY);
+                    return;
+                }
+                if (isSelfCurrentlyInVoice() || shouldSkipEmpty(latest)) {
+                    storage.delete(STORAGE_KEY);
+                    return;
+                }
                 storage.delete(STORAGE_KEY);
                 gateway.send(4, {
-                    guild_id: saved.guildId,
-                    channel_id: saved.channelId,
-                    self_mute: false,
-                    self_deaf: false,
+                    guild_id: latest.guildId,
+                    channel_id: latest.channelId,
+                    self_mute: Boolean(latest.selfMute),
+                    self_deaf: Boolean(latest.selfDeaf),
                 });
-                native.showToast?.(`VoiceRejoin: rejoining voice channel #${saved.channelId}`);
+                const ch = stores.channel(latest.channelId);
+                const chLabel = ch?.name ? `#${ch.name} (${latest.channelId})` : `#${latest.channelId}`;
+                native.showToast?.(`VoiceRejoin: rejoining voice channel ${chLabel}`, "info");
             }, delayMs);
         },
-        VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; guild_id?: string | null }) {
+        GUILD_CREATE(g: Record<string, any>) {
+            recordGuildVoiceStates(g);
+        },
+        VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; guild_id?: string | null; self_mute?: boolean; self_deaf?: boolean }) {
             if (typeof vs?.user_id !== "string") return;
             for (const set of channelOccupants.values()) set.delete(vs.user_id);
             if (typeof vs.channel_id === "string") {
@@ -146,6 +217,8 @@ definePlugin({
                             channelId: vs.channel_id,
                             isDm,
                             savedAt: Date.now(),
+                            selfMute: Boolean(vs.self_mute),
+                            selfDeaf: Boolean(vs.self_deaf),
                         };
                         storage.set(STORAGE_KEY, session as unknown as Equicord.Json);
                     }

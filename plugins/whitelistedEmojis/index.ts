@@ -1,7 +1,8 @@
-const { OptionType, definePlugin, definePluginSettings, storage, files, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, files, ui, native } = equicord;
 
 const STORAGE_KEY = "whitelistedEmojis";
 let draftEmoji = "";
+const menuCleanups: (() => void)[] = [];
 
 function loadWhitelist(): string[] {
     const raw = storage.get<unknown>(STORAGE_KEY, []);
@@ -9,11 +10,56 @@ function loadWhitelist(): string[] {
 }
 
 function saveWhitelist(list: string[]): void {
-    storage.set(STORAGE_KEY, [...new Set(list)]);
+    storage.set(STORAGE_KEY, [...new Set(list.filter(Boolean))]);
+}
+
+function notifyToast(text: string, kind: "info" | "success" | "danger" = "success"): void {
+    if (settings.store.disableToasts) return;
+    native.showToast?.(text, kind);
+}
+
+function extractImportedEntries(parsed: unknown): string[] | null {
+    const rawArr = Array.isArray(parsed)
+        ? parsed
+        : (parsed && typeof parsed === "object" && Array.isArray((parsed as { emojis?: unknown }).emojis)
+            ? (parsed as { emojis: unknown[] }).emojis
+            : null);
+    if (!rawArr) return null;
+    const out: string[] = [];
+    for (const item of rawArr) {
+        if (typeof item === "string" && item.trim()) {
+            out.push(item.trim());
+        } else if (item && typeof item === "object") {
+            const obj = item as { id?: string; name?: string; surrogates?: string };
+            if (typeof obj.id === "string" && obj.id) out.push(obj.id);
+            else if (typeof obj.surrogates === "string" && obj.surrogates) out.push(obj.surrogates);
+            else if (typeof obj.name === "string" && obj.name) out.push(obj.name);
+        }
+    }
+    return out;
 }
 
 const CUSTOM_EMOJI_RE = /<a?:([a-zA-Z0-9_]+):(\d+)>/g;
 const UNICODE_EMOJI_RE = /\p{Extended_Pictographic}/gu;
+
+function filterMessageContent(msg: Record<string, any>): Record<string, any> | undefined {
+    const list = loadWhitelist();
+    if (list.length === 0 || typeof msg?.content !== "string") return;
+    const allow = new Set(list);
+    let next = msg.content;
+    if (settings.store.serverEmojis) {
+        next = next.replace(CUSTOM_EMOJI_RE, (full, name: string, id: string) =>
+            allow.has(id) || allow.has(name) || allow.has(full) ? full : "",
+        );
+    }
+    if (settings.store.defaultEmojis) {
+        next = next.replace(UNICODE_EMOJI_RE, ch => (allow.has(ch) ? ch : ""));
+    }
+    if (next !== msg.content) {
+        msg.content = next;
+        return msg;
+    }
+}
 
 const settings = definePluginSettings({
     defaultEmojis: {
@@ -47,17 +93,18 @@ const settings = definePluginSettings({
                         gap: 8,
                         children: [
                             { type: "input", id: "we-input", value: draftEmoji, placeholder: "Emoji name, ID, or Unicode emoji", action: "draft" },
-                            { type: "button", id: "we-add", label: "Whitelist", variant: "primary", size: "small", action: "add" },
+                            { type: "button", id: "we-add", label: "Whitelist", icon: "icons/PlusSmall.svg", variant: "primary", size: "small", action: "add" },
                         ],
                     },
                     ...(list.length === 0
-                        ? [{ type: "text" as const, text: "No emojis whitelisted yet (plugin passes all emojis until at least one is whitelisted).", size: 12, color: "muted" as const }]
+                        ? [{ type: "text" as const, text: "No emojis in the whitelist.", size: 12, color: "muted" as const }]
                         : list.map((e): Equicord.UiNode => ({
                               type: "row",
                               gap: 8,
+                              justify: "between",
                               children: [
                                   { type: "text", text: e, size: 13 },
-                                  { type: "button", id: `we-del-${e}`, label: "Remove", variant: "danger_secondary", size: "small", action: `remove:${e}` },
+                                  { type: "button", id: `we-del-${e}`, label: "Remove", icon: "icons/Trash.svg", variant: "danger_secondary", size: "small", action: `remove:${e}` },
                               ],
                           }))),
                 ],
@@ -67,13 +114,18 @@ const settings = definePluginSettings({
             if (action === "draft") {
                 draftEmoji = (value ?? "").trim();
             } else if (action === "add" && draftEmoji) {
-                saveWhitelist([...loadWhitelist(), draftEmoji]);
-                if (!settings.store.disableToasts) native.showToast?.(`Whitelisted emoji: ${draftEmoji}`);
+                const current = loadWhitelist();
+                if (current.includes(draftEmoji)) {
+                    notifyToast(`"${draftEmoji}" is already in the list`, "danger");
+                } else {
+                    saveWhitelist([...current, draftEmoji]);
+                    notifyToast(`Added "${draftEmoji}" to the list`, "success");
+                }
                 draftEmoji = "";
             } else if (action.startsWith("remove:")) {
                 const target = action.slice("remove:".length);
                 saveWhitelist(loadWhitelist().filter(e => e !== target));
-                if (!settings.store.disableToasts) native.showToast?.(`Removed emoji: ${target}`);
+                notifyToast(`Removed "${target}" from the list`, "success");
             }
         },
     },
@@ -83,11 +135,16 @@ const settings = definePluginSettings({
         render: (): Equicord.UiNode => ({
             type: "row",
             gap: 8,
-            children: [{ type: "button", id: "we-export", label: "Export Emojis", variant: "secondary", size: "small", action: "export" }],
+            children: [{ type: "button", id: "we-export", label: "Export Emojis", icon: "icons/Download.svg", variant: "secondary", size: "small", action: "export" }],
         }),
         onAction: action => {
             if (action === "export") {
-                files.saveJson("whitelisted-emojis.json", JSON.stringify(loadWhitelist(), null, 2)).catch(() => {});
+                files
+                    .saveJson("whitelisted-emojis.json", JSON.stringify(loadWhitelist(), null, 2))
+                    .then(ok => {
+                        if (ok) notifyToast("Successfully exported emojis", "success");
+                    })
+                    .catch(() => {});
             }
         },
     },
@@ -97,7 +154,7 @@ const settings = definePluginSettings({
         render: (): Equicord.UiNode => ({
             type: "row",
             gap: 8,
-            children: [{ type: "button", id: "we-import", label: "Import Emojis", variant: "secondary", size: "small", action: "import" }],
+            children: [{ type: "button", id: "we-import", label: "Import Emojis", icon: "icons/Upload.svg", variant: "secondary", size: "small", action: "import" }],
         }),
         onAction: action => {
             if (action === "import") {
@@ -105,25 +162,32 @@ const settings = definePluginSettings({
                     .pickJson()
                     .then(text => {
                         if (!text) return;
-                        const parsed = JSON.parse(text);
-                        if (Array.isArray(parsed)) saveWhitelist(parsed.map(String));
+                        const entries = extractImportedEntries(JSON.parse(text));
+                        if (entries) {
+                            saveWhitelist(entries);
+                            notifyToast("Successfully imported emojis", "success");
+                        } else {
+                            notifyToast("Invalid JSON data", "danger");
+                        }
                     })
-                    .catch(() => {});
+                    .catch(err => {
+                        notifyToast(`Failed to import emojis: ${err}`, "danger");
+                    });
             }
         },
     },
     resetEmojis: {
         type: OptionType.COMPONENT,
-        description: "Reset Whitelisted Emojis",
+        description: "Reset Emojis",
         render: (): Equicord.UiNode => ({
             type: "row",
             gap: 8,
-            children: [{ type: "button", id: "we-reset", label: "Reset Whitelist", variant: "danger", size: "small", action: "reset" }],
+            children: [{ type: "button", id: "we-reset", label: "Reset Emojis", icon: "icons/Trash.svg", variant: "danger", size: "small", action: "reset" }],
         }),
         onAction: action => {
             if (action === "reset") {
                 saveWhitelist([]);
-                if (!settings.store.disableToasts) native.showToast?.("Reset whitelisted emojis.");
+                notifyToast("Reset emojis", "success");
             }
         },
     },
@@ -136,28 +200,61 @@ definePlugin({
     tags: ["Chat", "Emotes"],
     settings,
 
+    start() {
+        menuCleanups.push(
+            ui.contextMenus.add("guild-context", {
+                id: "add-white-list-guild-emojis",
+                label: "Add All Guild Emojis",
+                icon: "icons/ExperimentalCreateEmoji.svg",
+                onClick(event) {
+                    const guild = event.guildId ? stores.guild(event.guildId) : undefined;
+                    const emojis: Array<{ id?: string; name?: string }> = Array.isArray(guild?.emojis) ? guild.emojis : [];
+                    if (emojis.length === 0) {
+                        notifyToast("No custom emojis found for this server.", "info");
+                        return;
+                    }
+                    const current = new Set(loadWhitelist());
+                    let added = 0;
+                    for (const em of emojis) {
+                        const key = em.id || em.name;
+                        if (key && !current.has(key)) {
+                            current.add(key);
+                            added++;
+                        }
+                    }
+                    saveWhitelist(Array.from(current));
+                    notifyToast(`Added ${added} emojis to the list, ${emojis.length - added} already in the list`, "success");
+                },
+            }),
+            ui.contextMenus.add("guild-context", {
+                id: "remove-white-list-guild-emojis",
+                label: "Remove All Guild Emojis",
+                icon: "icons/Trash.svg",
+                danger: true,
+                onClick(event) {
+                    const guild = event.guildId ? stores.guild(event.guildId) : undefined;
+                    const emojis: Array<{ id?: string; name?: string }> = Array.isArray(guild?.emojis) ? guild.emojis : [];
+                    const toRemove = new Set<string>();
+                    for (const em of emojis) {
+                        if (em.id) toRemove.add(em.id);
+                        if (em.name) toRemove.add(em.name);
+                    }
+                    const current = loadWhitelist();
+                    const next = current.filter(entry => !toRemove.has(entry));
+                    saveWhitelist(next);
+                    notifyToast(`Removed ${current.length - next.length} emojis from the list`, "success");
+                },
+            }),
+        );
+    },
+
     stop() {
+        while (menuCleanups.length) menuCleanups.pop()?.();
         draftEmoji = "";
     },
 
     gatewayBefore: {
-        MESSAGE_CREATE(msg: Record<string, any>) {
-            const list = loadWhitelist();
-            if (list.length === 0 || typeof msg?.content !== "string") return;
-            const allow = new Set(list);
-            let next = msg.content;
-            if (settings.store.serverEmojis) {
-                next = next.replace(CUSTOM_EMOJI_RE, (full, name: string, id: string) =>
-                    allow.has(id) || allow.has(name) || allow.has(full) ? full : "",
-                );
-            }
-            if (settings.store.defaultEmojis) {
-                next = next.replace(UNICODE_EMOJI_RE, ch => (allow.has(ch) ? ch : ""));
-            }
-            if (next !== msg.content) {
-                msg.content = next;
-                return msg;
-            }
-        },
+        MESSAGE_CREATE: filterMessageContent,
+        MESSAGE_UPDATE: filterMessageContent,
     },
 });

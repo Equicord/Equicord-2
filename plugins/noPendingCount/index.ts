@@ -1,5 +1,7 @@
 const { OptionType, definePlugin, definePluginSettings } = equicord;
 
+const PREMIUM_OFFER_URL_RE = /^\/users\/@me\/billing\/user-(?:trial-)?offers?(?:\/|\?|$)/;
+
 const settings = definePluginSettings({
     hideFriendRequestsCount: {
         type: OptionType.BOOLEAN,
@@ -21,6 +23,14 @@ const settings = definePluginSettings({
     },
 });
 
+function clearMessageRequestFlag(ch: Record<string, any>): boolean {
+    if (ch?.is_message_request && !ch.is_spam) {
+        ch.is_message_request = false;
+        return true;
+    }
+    return false;
+}
+
 definePlugin({
     name: "NoPendingCount",
     description: "Removes the ping count of incoming friend requests, message requests, and nitro offers.",
@@ -38,10 +48,7 @@ definePlugin({
             }
             if (settings.store.hideMessageRequestsCount && Array.isArray(data?.private_channels)) {
                 for (const ch of data.private_channels) {
-                    if (ch?.is_message_request && !ch.is_spam) {
-                        ch.is_message_request = false;
-                        changed = true;
-                    }
+                    if (clearMessageRequestFlag(ch)) changed = true;
                 }
             }
             if (changed) return data;
@@ -49,5 +56,26 @@ definePlugin({
         RELATIONSHIP_ADD(r: { type?: number }) {
             if (settings.store.hideFriendRequestsCount && r?.type === 3) return false;
         },
+        RELATIONSHIP_UPDATE(r: { type?: number }) {
+            if (settings.store.hideFriendRequestsCount && r?.type === 3) return false;
+        },
+        CHANNEL_CREATE(ch: Record<string, any>) {
+            if (settings.store.hideMessageRequestsCount && clearMessageRequestFlag(ch)) return ch;
+        },
+        CHANNEL_UPDATE(ch: Record<string, any>) {
+            if (settings.store.hideMessageRequestsCount && clearMessageRequestFlag(ch)) return ch;
+        },
+        USER_TRIAL_OFFER_UPDATE() {
+            if (settings.store.hidePremiumOffersCount) return false;
+        },
+        USER_DISCOUNT_OFFER_UPDATE() {
+            if (settings.store.hidePremiumOffersCount) return false;
+        },
+    },
+
+    onBeforeRestRequest(req) {
+        if (settings.store.hidePremiumOffersCount && PREMIUM_OFFER_URL_RE.test(req.url)) {
+            return { cancel: true };
+        }
     },
 });

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, RestAPI, native } = equicord;
 
 const sedRegex =
     /^s(?<sep>[/|$#@!])(?<match>(?!\1)(?:(?![^\\]\1).)*.|)\1(?<replace>(?!\1)(?:(?![^\\]\1).)*.|)\1?(?<modes>[rgmisudyv]*)$/;
@@ -20,6 +20,43 @@ interface LastOwnMessage {
 let selfId: string | null = null;
 const lastOwnByChannel = new Map<string, LastOwnMessage>();
 
+function getSelfId(): string | null {
+    if (selfId) return selfId;
+    const me = stores.me();
+    if (typeof me?.id === "string") {
+        selfId = me.id;
+        return selfId;
+    }
+    return null;
+}
+
+function isEditableMessageType(type: unknown): boolean {
+    return type === undefined || type === 0 || type === 19;
+}
+
+function getLastOwnMessage(channelId: string): LastOwnMessage | undefined {
+    const cached = lastOwnByChannel.get(channelId);
+    if (cached) return cached;
+
+    const meId = getSelfId();
+    if (!meId) return undefined;
+
+    const recent = stores.messages(channelId, 50);
+    for (let i = recent.length - 1; i >= 0; i--) {
+        const msg = recent[i];
+        if (msg?.author?.id === meId && typeof msg.id === "string" && isEditableMessageType(msg.type)) {
+            const entry: LastOwnMessage = {
+                id: msg.id,
+                content: typeof msg.content === "string" ? msg.content : "",
+                hasAttachments: Array.isArray(msg.attachments) && msg.attachments.length > 0,
+            };
+            lastOwnByChannel.set(channelId, entry);
+            return entry;
+        }
+    }
+    return undefined;
+}
+
 definePlugin({
     name: "SedEnhanced",
     description: "Expands on Discord's rudimentary `sed` support.",
@@ -33,6 +70,7 @@ definePlugin({
 
     start() {
         lastOwnByChannel.clear();
+        getSelfId();
     },
 
     stop() {
@@ -41,11 +79,12 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { user?: { id?: string } }) {
+        READY(data: { user?: { id?: string; }; }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
         },
         MESSAGE_CREATE(msg: Record<string, any>) {
-            if (!selfId || msg?.author?.id !== selfId) return;
+            const meId = getSelfId();
+            if (!meId || msg?.author?.id !== meId || !isEditableMessageType(msg.type)) return;
             if (typeof msg.channel_id !== "string" || typeof msg.id !== "string") return;
             lastOwnByChannel.set(msg.channel_id, {
                 id: msg.id,
@@ -60,7 +99,7 @@ definePlugin({
             if (typeof msg.content === "string") prev.content = msg.content;
             if (Array.isArray(msg.attachments)) prev.hasAttachments = msg.attachments.length > 0;
         },
-        MESSAGE_DELETE(data: { channel_id?: string; id?: string }) {
+        MESSAGE_DELETE(data: { channel_id?: string; id?: string; }) {
             if (typeof data?.channel_id !== "string" || typeof data?.id !== "string") return;
             if (lastOwnByChannel.get(data.channel_id)?.id === data.id) {
                 lastOwnByChannel.delete(data.channel_id);
@@ -74,7 +113,7 @@ definePlugin({
         const groups = matchObj?.groups;
         if (!groups || groups.match == null || groups.replace == null || groups.modes == null) return;
 
-        const toEdit = lastOwnByChannel.get(channelId);
+        const toEdit = getLastOwnMessage(channelId);
         if (!toEdit) return { cancel: true };
 
         let pattern = groups.match;
@@ -100,16 +139,28 @@ definePlugin({
 
         const replaced = flags.includes("g")
             ? typeof find === "string"
-                ? toEdit.content.split(find).join(replace)
-                : toEdit.content.replace(find.global ? find : new RegExp(find.source, `${find.flags}g`), replace)
+                ? toEdit.content.replaceAll(find, replace)
+                : toEdit.content.replaceAll(find.global ? find : new RegExp(find.source, `${find.flags}g`), replace)
             : toEdit.content.replace(find, replace);
 
         if (!replaced.trim() && !toEdit.hasAttachments) {
-            lastOwnByChannel.delete(channelId);
-            RestAPI.del({ url: `/channels/${channelId}/messages/${toEdit.id}` }).catch(() => {});
+            RestAPI.del({ url: `/channels/${channelId}/messages/${toEdit.id}` })
+                .then(() => {
+                    if (lastOwnByChannel.get(channelId)?.id === toEdit.id) {
+                        lastOwnByChannel.delete(channelId);
+                    }
+                })
+                .catch(() => {
+                    native.showToast?.("SedEnhanced: failed to delete message.", "danger");
+                });
         } else if (replaced !== toEdit.content) {
-            toEdit.content = replaced;
-            RestAPI.patch({ url: `/channels/${channelId}/messages/${toEdit.id}`, body: { content: replaced } }).catch(() => {});
+            RestAPI.patch({ url: `/channels/${channelId}/messages/${toEdit.id}`, body: { content: replaced } })
+                .then(() => {
+                    toEdit.content = replaced;
+                })
+                .catch(() => {
+                    native.showToast?.("SedEnhanced: failed to edit message.", "danger");
+                });
         }
 
         return { cancel: true };

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, userSettings } = equicord;
 
 const SteamStatus = {
     Online: "online",
@@ -7,6 +7,8 @@ const SteamStatus = {
     Offline: "offline",
     None: "none",
 } as const;
+
+type SteamStatusValue = (typeof SteamStatus)[keyof typeof SteamStatus];
 
 const settings = definePluginSettings({
     onlineStatus: {
@@ -61,6 +63,33 @@ const settings = definePluginSettings({
 });
 
 let lastSynced = "";
+let stopSettingsListener: (() => void) | null = null;
+
+function mapDiscordStatus(discordStatus: string): SteamStatusValue | "" {
+    switch (discordStatus) {
+        case "online": return settings.store.onlineStatus as SteamStatusValue;
+        case "idle": return settings.store.idleStatus as SteamStatusValue;
+        case "dnd": return settings.store.dndStatus as SteamStatusValue;
+        case "invisible": return settings.store.invisibleStatus as SteamStatusValue;
+        default: return "";
+    }
+}
+
+function syncToSteam(discordStatus: string, showCurrentGame?: boolean): void {
+    const activityHidden = showCurrentGame === false
+        || (showCurrentGame === undefined && userSettings.get<boolean>("show_current_game", true) === false);
+
+    let target: SteamStatusValue | "";
+    if (settings.store.goInvisibleIfActivityIsHidden && activityHidden) {
+        target = SteamStatus.Invisible;
+    } else {
+        target = mapDiscordStatus(discordStatus);
+    }
+
+    if (!target || target === SteamStatus.None || target === lastSynced) return;
+    lastSynced = target;
+    native.openExternal?.(`steam://friends/status/${target}`);
+}
 
 definePlugin({
     name: "SteamStatusSync",
@@ -69,21 +98,27 @@ definePlugin({
     authors: [{ name: "niko", id: "341377368075796483" }],
     settings,
 
+    start() {
+        stopSettingsListener = userSettings.onChange(data => {
+            if (!data || typeof data !== "object") return;
+            const status = typeof data.status === "string" ? data.status : userSettings.get<string>("status", "");
+            const showGame = typeof data.show_current_game === "boolean" ? data.show_current_game : undefined;
+            if (status || showGame !== undefined) {
+                syncToSteam(status, showGame);
+            }
+        });
+    },
+
     stop() {
+        stopSettingsListener?.();
+        stopSettingsListener = null;
         lastSynced = "";
     },
 
     gatewaySend: {
         PRESENCE_UPDATE(d: Record<string, any>) {
             const st = typeof d?.status === "string" ? d.status : "";
-            let mapped = "";
-            if (st === "online") mapped = String(settings.store.onlineStatus);
-            else if (st === "idle") mapped = String(settings.store.idleStatus);
-            else if (st === "dnd") mapped = String(settings.store.dndStatus);
-            else if (st === "invisible") mapped = String(settings.store.invisibleStatus);
-            if (!mapped || mapped === SteamStatus.None || mapped === lastSynced) return;
-            lastSynced = mapped;
-            native.openExternal?.(`steam://friends/status/${mapped}`);
+            if (st) syncToSteam(st);
         },
     },
 });

@@ -1,14 +1,17 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { definePlugin, ui, stores, native } = equicord;
 
+const VALID_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/avif"]);
 const cleanups: Array<() => void> = [];
 
 function findMediaInMessage(msg: Record<string, any> | undefined): { url: string; name: string; } | null {
     if (!msg) return null;
     if (Array.isArray(msg.attachments)) {
-        const img = msg.attachments.find((a: any) =>
-            String(a?.content_type ?? "").startsWith("image/")
-            || /\.(?:png|jpe?g|gif|webp|avif)(?:\?|$)/i.test(String(a?.url ?? "")),
-        );
+        const img = msg.attachments.find((a: any) => {
+            const ct = String(a?.content_type ?? "").toLowerCase().split(";")[0].trim();
+            return VALID_MEDIA_TYPES.has(ct) || /\.(?:png|jpe?g|gif|webp|avif)(?:\?|$)/i.test(String(a?.url ?? ""));
+        });
         if (img?.url) {
             return { url: String(img.url), name: String(img.filename || "attachment") };
         }
@@ -34,15 +37,16 @@ definePlugin({
     start() {
         cleanups.push(
             ui.contextMenus.add("channel-attach", {
-                icon: "icons/ImageSparkle.svg",
-                id: "remix-upload",
-                label: "Remix Image",
+                icon: "icons/Remix.svg",
+                id: "vc-remix",
+                label: "Remix",
                 onClick(event) {
                     const clip = String(native.readClipboard?.() ?? "").trim();
                     let mediaUrl = /^https?:\/\/\S+$/i.test(clip) ? clip : "";
                     let mediaName = "clipboard image";
                     if (!mediaUrl && event.channelId) {
-                        for (const m of stores.messages(event.channelId, 20).reverse()) {
+                        const recent = [...stores.messages(event.channelId, 20)].reverse();
+                        for (const m of recent) {
                             const found = findMediaInMessage(m);
                             if (found) {
                                 mediaUrl = found.url;
@@ -57,7 +61,7 @@ definePlugin({
                     }
                     native.copyToClipboard?.(mediaUrl);
                     ui.modals.confirm({
-                        title: `Remix Image — ${mediaName}`,
+                        title: `Remix — ${mediaName}`,
                         body: `Source URL (copied to clipboard):\n${mediaUrl}`,
                         confirmText: "Open Image",
                         onConfirm() {
@@ -68,13 +72,11 @@ definePlugin({
                 },
             }),
             ui.contextMenus.add("message", {
-                icon: "icons/ImageSparkle.svg",
-                id: "remix-message",
-                label: "Open Remix Source",
-                onClick(event) {
-                    const msg = event.channelId && event.messageId
-                        ? stores.message(event.channelId, event.messageId)
-                        : undefined;
+                icon: "icons/Remix.svg",
+                id: "vc-remix",
+                label: "Remix",
+                async onClick(event) {
+                    const msg = await getContextMessage(event);
                     const found = findMediaInMessage(msg);
                     if (!found) {
                         native.showToast?.("Remix: no image or media attachment found on this message.", "warning");
@@ -82,7 +84,7 @@ definePlugin({
                     }
                     native.copyToClipboard?.(found.url);
                     ui.modals.confirm({
-                        title: `Remix Media — ${found.name}`,
+                        title: `Remix — ${found.name}`,
                         body: `Media URL (copied to clipboard):\n${found.url}`,
                         confirmText: "Open Media",
                         onConfirm() {

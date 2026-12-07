@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, notifications, native } = equicord;
 
 const settings = definePluginSettings({
     friendDirectMessages: {
@@ -55,13 +55,47 @@ function parseList(raw: string): string[] {
     return raw.split(/[,\s]+/).map(s => s.trim()).filter(Boolean);
 }
 
+function isFriend(userId: string): boolean {
+    if (friends.has(userId)) return true;
+    return stores.relationship(userId)?.type === 1;
+}
+
+function isBlocked(userId: string): boolean {
+    if (blocked.has(userId)) return true;
+    return stores.relationship(userId)?.type === 2;
+}
+
 function isFriendAllowlisted(userId: string): boolean {
-    if (!friends.has(userId)) return false;
+    if (!isFriend(userId)) return false;
     const ignored = parseList(settings.store.ignoredFriends);
     if (ignored.includes(userId)) return false;
     const allowed = parseList(settings.store.allowedFriends);
     if (allowed.length === 0) return true;
     return allowed.includes(userId);
+}
+
+function resolveUserName(userId: string): string {
+    const cached = userNames.get(userId);
+    if (cached) return cached;
+    const u = stores.user(userId);
+    if (u) {
+        const name = String(u.global_name || u.globalName || u.username || userId);
+        userNames.set(userId, name);
+        return name;
+    }
+    return userId;
+}
+
+function resolveChannelName(channelId: string): string {
+    const cached = channelNames.get(channelId);
+    if (cached) return cached;
+    const ch = stores.channel(channelId);
+    if (ch?.name) {
+        const name = String(ch.name);
+        channelNames.set(channelId, name);
+        return name;
+    }
+    return channelId;
 }
 
 function humanJoin(items: string[]): string {
@@ -105,6 +139,27 @@ definePlugin({
     tags: ["Servers", "Utility", "Voice"],
     settings,
 
+    start() {
+        const me = stores.me();
+        if (typeof me?.id === "string") {
+            selfId = me.id;
+            const vs = stores.voiceState(me.id);
+            selfVoiceChannel = typeof vs?.channel_id === "string" ? vs.channel_id : null;
+        }
+        for (const f of stores.friends()) {
+            const id = f?.id ?? f?.user?.id;
+            if (typeof id === "string") {
+                friends.add(id);
+                if (f.user) userNames.set(id, f.user.global_name || f.user.username || id);
+            }
+        }
+        for (const b of stores.blocked()) {
+            const id = b?.id ?? b?.user?.id;
+            if (typeof id === "string") blocked.add(id);
+        }
+        for (const g of stores.guilds()) recordGuild(g);
+    },
+
     stop() {
         selfId = null;
         selfVoiceChannel = null;
@@ -143,6 +198,11 @@ definePlugin({
                 channelNames.set(ch.id, ch.name);
             }
         },
+        CHANNEL_UPDATE(ch: { id?: string; name?: string }) {
+            if (typeof ch?.id === "string" && typeof ch?.name === "string") {
+                channelNames.set(ch.id, ch.name);
+            }
+        },
         RELATIONSHIP_ADD(rel: { id?: string; type?: number; user?: { id?: string; username?: string; global_name?: string } }) {
             const id = rel?.id ?? rel?.user?.id;
             if (typeof id !== "string") return;
@@ -176,7 +236,7 @@ definePlugin({
                 selfVoiceChannel = channelId;
                 return;
             }
-            if (settings.store.ignoreBlockedUsers && blocked.has(userId)) return;
+            if (settings.store.ignoreBlockedUsers && isBlocked(userId)) return;
             if (oldChannelId === channelId) return;
 
             if (settings.store.friendDirectMessages && !oldChannelId && channelId && isFriendAllowlisted(userId)) {
@@ -184,12 +244,14 @@ definePlugin({
 
                 let extra = "";
                 if (settings.store.friendDirectMessagesShowMembers || settings.store.friendDirectMessagesShowMemberCount) {
-                    const others: string[] = [];
+                    const otherIds = new Set<string>();
                     for (const [uid, cid] of userVoiceChannel.entries()) {
-                        if (cid === channelId && uid !== userId) {
-                            others.push(userNames.get(uid) ?? uid);
-                        }
+                        if (cid === channelId && uid !== userId) otherIds.add(uid);
                     }
+                    for (const st of stores.voiceChannelUsers(channelId)) {
+                        if (typeof st?.user_id === "string" && st.user_id !== userId) otherIds.add(st.user_id);
+                    }
+                    const others = Array.from(otherIds).map(resolveUserName);
                     if (others.length === 0) {
                         extra = ", nobody else is in the voice channel";
                     } else {
@@ -203,9 +265,16 @@ definePlugin({
                     }
                 }
 
-                const who = userNames.get(userId) ?? userId;
-                const chName = channelNames.get(channelId) ?? channelId;
-                native.showToast?.(`${who} joined voice channel #${chName}${extra}`);
+                const who = resolveUserName(userId);
+                const chName = resolveChannelName(channelId);
+                const msg = `${who} joined voice channel #${chName}${extra}`;
+                native.showToast?.(msg, "info");
+                if (!settings.store.friendDirectMessagesSilent) {
+                    notifications.show({
+                        title: `${who} joined voice`,
+                        body: `Joined voice channel #${chName}${extra}`,
+                    });
+                }
             }
         },
     },

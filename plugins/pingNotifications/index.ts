@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, stores } = equicord;
 
 const settings = definePluginSettings({
     friends: {
@@ -45,6 +45,16 @@ const channels = new Map<string, ChannelInfo>();
 const mutedGuilds = new Set<string>();
 const mutedChannels = new Set<string>();
 
+function isMuteActive(muted: unknown, muteConfig: Record<string, any> | null | undefined): boolean {
+    if (!muted) return false;
+    const endTime = muteConfig?.end_time;
+    if (typeof endTime === "string") {
+        const parsed = Date.parse(endTime);
+        if (!Number.isNaN(parsed) && parsed <= Date.now()) return false;
+    }
+    return true;
+}
+
 function recordChannel(ch: Record<string, any>, guildId?: string): void {
     if (!ch || typeof ch.id !== "string") return;
     const recipients = Array.isArray(ch.recipients)
@@ -65,15 +75,33 @@ function recordChannel(ch: Record<string, any>, guildId?: string): void {
 function recordGuildSettings(entry: Record<string, any>): void {
     if (!entry) return;
     if (typeof entry.guild_id === "string") {
-        if (entry.muted) mutedGuilds.add(entry.guild_id);
+        if (isMuteActive(entry.muted, entry.mute_config)) mutedGuilds.add(entry.guild_id);
         else mutedGuilds.delete(entry.guild_id);
     }
     if (Array.isArray(entry.channel_overrides)) {
         for (const ov of entry.channel_overrides) {
             if (typeof ov?.channel_id !== "string") continue;
-            if (ov.muted) mutedChannels.add(ov.channel_id);
+            if (isMuteActive(ov.muted, ov.mute_config)) mutedChannels.add(ov.channel_id);
             else mutedChannels.delete(ov.channel_id);
         }
+    }
+}
+
+function hydrateFromStores(): void {
+    const me = stores.me();
+    if (typeof me?.id === "string") selfId = me.id;
+    const status = stores.status()?.status;
+    if (typeof status === "string" && status) selfStatus = status;
+    for (const rel of stores.friends()) {
+        const id = rel?.id ?? rel?.user?.id;
+        if (typeof id === "string") friends.add(id);
+    }
+    for (const rel of stores.blocked()) {
+        const id = rel?.id ?? rel?.user?.id;
+        if (typeof id === "string") blocked.add(id);
+    }
+    for (const ch of stores.channels()) {
+        recordChannel(ch);
     }
 }
 
@@ -82,7 +110,8 @@ function formatContent(message: Record<string, any>): string {
     if (Array.isArray(message.mentions)) {
         for (const user of message.mentions) {
             if (user?.id && user?.username) {
-                content = content.replace(new RegExp(`<@!?${user.id}>`, "g"), `@${user.username}`);
+                const escapedId = String(user.id).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                content = content.replace(new RegExp(`<@!?${escapedId}>`, "g"), `@${user.username}`);
             }
         }
     }
@@ -117,10 +146,12 @@ definePlugin({
         channels.clear();
         mutedGuilds.clear();
         mutedChannels.clear();
+        hydrateFromStores();
     },
 
     stop() {
         selfId = null;
+        selfStatus = "online";
         friends.clear();
         blocked.clear();
         channels.clear();
@@ -136,6 +167,9 @@ definePlugin({
             }
             friends.clear();
             blocked.clear();
+            channels.clear();
+            mutedGuilds.clear();
+            mutedChannels.clear();
             if (Array.isArray(data?.relationships)) {
                 for (const rel of data.relationships) {
                     const id = rel?.id ?? rel?.user?.id;
@@ -188,20 +222,41 @@ definePlugin({
         CHANNEL_UPDATE(ch: Record<string, any>) {
             recordChannel(ch);
         },
+        CHANNEL_DELETE(ch: { id?: string }) {
+            if (typeof ch?.id === "string") {
+                channels.delete(ch.id);
+                mutedChannels.delete(ch.id);
+            }
+        },
         GUILD_CREATE(g: { id?: string; channels?: Record<string, any>[] }) {
             if (Array.isArray(g?.channels)) {
                 for (const ch of g.channels) recordChannel(ch, g.id);
+            }
+        },
+        GUILD_DELETE(g: { id?: string }) {
+            if (typeof g?.id !== "string") return;
+            mutedGuilds.delete(g.id);
+            for (const [id, ch] of channels) {
+                if (ch.guildId === g.id) channels.delete(id);
             }
         },
         USER_GUILD_SETTINGS_UPDATE(entry: Record<string, any>) {
             recordGuildSettings(entry);
         },
         MESSAGE_CREATE(msg: Record<string, any>) {
-            if (!msg?.channel_id || !selfId) return;
-            if (msg.author?.id === selfId) return;
+            const currentUserId = selfId ?? (typeof stores.me()?.id === "string" ? String(stores.me()!.id) : null);
+            if (!msg?.channel_id || !currentUserId) return;
+            if (msg.author?.id === currentUserId) return;
             if (selfStatus === "dnd") return;
 
-            const ch = channels.get(msg.channel_id);
+            let ch = channels.get(msg.channel_id);
+            if (!ch) {
+                const storeCh = stores.channel(msg.channel_id);
+                if (storeCh) {
+                    recordChannel(storeCh);
+                    ch = channels.get(msg.channel_id);
+                }
+            }
             const guildId: string | undefined = typeof msg.guild_id === "string" ? msg.guild_id : ch?.guildId;
             const isDM = !guildId || ch?.type === 1 || ch?.type === 3;
 
@@ -209,7 +264,7 @@ definePlugin({
             if (settings.store.ignoreMuted && blocked.has(msg.author?.id)) return;
 
             const directMention =
-                Array.isArray(msg.mentions) && msg.mentions.some((u: any) => u?.id === selfId);
+                Array.isArray(msg.mentions) && msg.mentions.some((u: any) => u?.id === currentUserId);
 
             let shouldNotify = false;
             if (settings.store.mentions && directMention) {

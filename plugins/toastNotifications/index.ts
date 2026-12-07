@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, stores } = equicord;
 
 const ID_REGEX = /^\d{17,20}$/;
 
@@ -25,7 +25,7 @@ const settings = definePluginSettings({
         type: OptionType.SLIDER,
         description: "Time in seconds notifications will be shown for.",
         default: 5,
-        markers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15],
+        markers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     },
     opacity: {
         type: OptionType.SLIDER,
@@ -93,6 +93,7 @@ const settings = definePluginSettings({
                     type: "button",
                     id: "toast-example",
                     label: "Show Example Notification",
+                    icon: "icons/Bell.svg",
                     variant: "primary",
                     size: "small",
                     action: "example",
@@ -168,9 +169,14 @@ function recordGuildSettings(entry: Record<string, any>): void {
     });
 }
 
-function shouldNotifyForGuildMessage(msg: Record<string, any>, ch: ChannelInfo): boolean {
+function isFriend(userId: string): boolean {
+    if (friends.has(userId)) return true;
+    return stores.relationship(userId)?.type === 1;
+}
+
+function shouldNotifyForGuildMessage(msg: Record<string, any>, ch: ChannelInfo, currentSelfId: string): boolean {
     if (notifyFor.includes(ch.id)) return true;
-    if (settings.store.friendServerNotifications && friends.has(msg.author?.id)) return true;
+    if (settings.store.friendServerNotifications && isFriend(msg.author?.id)) return true;
 
     const gs = ch.guildId ? guildSettings.get(ch.guildId) : undefined;
     if (!gs) return false;
@@ -182,7 +188,9 @@ function shouldNotifyForGuildMessage(msg: Record<string, any>, ch: ChannelInfo):
     const level = overrideLevel !== undefined ? overrideLevel : gs.messageNotifications;
     if (level === 2) return false; // NO_MESSAGES
     if (level === 0) return true; // ALL_MESSAGES
-    return typeof msg.content === "string" && selfId !== null && msg.content.includes(`<@${selfId}>`);
+    const content = typeof msg.content === "string" ? msg.content : "";
+    if (content.includes(`<@${currentSelfId}>`) || content.includes(`<@!${currentSelfId}>`)) return true;
+    return Array.isArray(msg.mentions) && msg.mentions.some((m: any) => m?.id === currentSelfId);
 }
 
 definePlugin({
@@ -199,12 +207,24 @@ definePlugin({
     start() {
         ignoredUsers = parseIdList(settings.store.ignoreUsers);
         notifyFor = parseIdList(settings.store.notifyFor);
+        const me = stores.me();
+        if (typeof me?.id === "string") selfId = me.id;
+        const st = stores.status();
+        if (typeof st?.status === "string" && st.status) selfStatus = st.status;
+        for (const f of stores.friends()) {
+            const id = f?.id ?? f?.user?.id;
+            if (typeof id === "string") friends.add(id);
+        }
+        for (const ch of stores.channels()) {
+            recordChannel(ch);
+        }
     },
 
     stop() {
         ignoredUsers = [];
         notifyFor = [];
         selfId = null;
+        selfStatus = "online";
         friends.clear();
         channels.clear();
         guildSettings.clear();
@@ -270,19 +290,30 @@ definePlugin({
             recordGuildSettings(entry);
         },
         MESSAGE_CREATE(msg: Record<string, any>) {
-            if (!selfId || !msg?.channel_id || !msg?.author?.id) return;
-            if (msg.author.id === selfId) return;
+            const currentSelfId = selfId ?? (typeof stores.me()?.id === "string" ? stores.me()!.id : null);
+            if (!currentSelfId || !msg?.channel_id || !msg?.author?.id) return;
+            if (msg.author.id === currentSelfId) return;
             if (ignoredUsers.includes(msg.author.id)) return;
-            if (settings.store.respectDoNotDisturb && selfStatus === "dnd") return;
+            const currentStatus = selfStatus || stores.status()?.status || "online";
+            if (settings.store.respectDoNotDisturb && currentStatus === "dnd") return;
 
-            const ch: ChannelInfo = channels.get(msg.channel_id) ?? {
-                id: msg.channel_id,
-                type: msg.guild_id ? 0 : 1,
-                guildId: typeof msg.guild_id === "string" ? msg.guild_id : undefined,
-            };
+            const cachedStoreCh = stores.channel(msg.channel_id);
+            const ch: ChannelInfo = channels.get(msg.channel_id) ?? (cachedStoreCh
+                ? {
+                    id: msg.channel_id,
+                    name: typeof cachedStoreCh.name === "string" ? cachedStoreCh.name : undefined,
+                    type: typeof cachedStoreCh.type === "number" ? cachedStoreCh.type : (msg.guild_id ? 0 : 1),
+                    guildId: typeof cachedStoreCh.guild_id === "string" ? cachedStoreCh.guild_id : (typeof msg.guild_id === "string" ? msg.guild_id : undefined),
+                    parentId: typeof cachedStoreCh.parent_id === "string" ? cachedStoreCh.parent_id : undefined,
+                }
+                : {
+                    id: msg.channel_id,
+                    type: msg.guild_id ? 0 : 1,
+                    guildId: typeof msg.guild_id === "string" ? msg.guild_id : undefined,
+                });
 
             if (ch.guildId) {
-                if (!shouldNotifyForGuildMessage(msg, ch)) return;
+                if (!shouldNotifyForGuildMessage(msg, ch, currentSelfId)) return;
             } else {
                 const isGroup = ch.type === 3;
                 if (!isGroup && !settings.store.directMessages) return;
@@ -292,7 +323,12 @@ definePlugin({
 
             const author = msg.author.global_name || msg.author.username || "Unknown";
             const place = ch.name ? ` in #${ch.name}` : "";
-            const body = typeof msg.content === "string" ? msg.content.slice(0, 160) : "";
+            let body = typeof msg.content === "string" ? msg.content.slice(0, 160) : "";
+            if (!body) {
+                if (Array.isArray(msg.attachments) && msg.attachments.length > 0) body = "[Attachment]";
+                else if (Array.isArray(msg.sticker_items) && msg.sticker_items.length > 0) body = "[Sticker]";
+                else if (Array.isArray(msg.embeds) && msg.embeds.length > 0) body = "[Embed]";
+            }
             native.showToast?.(`${author}${place}: ${body}`);
         },
     },

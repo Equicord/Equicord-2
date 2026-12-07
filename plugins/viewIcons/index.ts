@@ -36,7 +36,9 @@ function userAvatar(userId: string, user: Record<string, any>): string {
     if (user.avatar) return assetUrl(`avatars/${userId}`, user.avatar);
     const index = user.discriminator && user.discriminator !== "0"
         ? Number(user.discriminator) % 5
-        : Number((BigInt(userId) >> 22n) % 6n);
+        : /^\d+$/.test(userId)
+            ? Number((BigInt(userId) >> 22n) % 6n)
+            : 0;
     return `${CDN}/embed/avatars/${index}.png`;
 }
 
@@ -71,6 +73,7 @@ async function fetchUserAsset(event: Equicord.UiClickEvent, kind: "avatar" | "ba
     }
     let user = stores.user(id);
     let member = guildId && stores.guild(guildId)?.members?.find((item: any) => item?.user?.id === id || item?.user_id === id);
+    let profileBanner: string | undefined;
     try {
         if (
             !user
@@ -80,10 +83,11 @@ async function fetchUserAsset(event: Equicord.UiClickEvent, kind: "avatar" | "ba
         ) {
             const { body } = await RestAPI.get({
                 url: `/users/${id}/profile`,
-                query: { guild_id: guildId },
+                query: guildId ? { guild_id: guildId } : undefined,
             });
             user = body?.user ?? user;
             member = body?.guild_member ?? member;
+            profileBanner = body?.user_profile?.banner ?? body?.user?.banner;
         }
     } catch {
         // Cache entries can still supply the user's standard avatar.
@@ -93,15 +97,17 @@ async function fetchUserAsset(event: Equicord.UiClickEvent, kind: "avatar" | "ba
         case "avatar":
             showAsset("Avatar", user && userAvatar(id, user));
             break;
-        case "banner":
-            showAsset("Banner", user?.banner ? assetUrl(`banners/${id}`, user.banner) : undefined);
+        case "banner": {
+            const bannerHash = profileBanner ?? user?.banner;
+            showAsset("Banner", bannerHash ? assetUrl(`banners/${id}`, bannerHash) : undefined);
             break;
+        }
         case "member":
             showAsset("Server Avatar", member?.avatar ? assetUrl(`guilds/${guildId}/users/${id}/avatars`, member.avatar) : undefined);
             break;
         case "decoration": {
             const asset = user?.avatar_decoration_data?.asset ?? user?.avatar_decoration;
-            showAsset("Avatar Decoration", typeof asset === "string" ? `${CDN}/avatar-decoration-presets/${asset}.png?size=${settings.store.imgSize}` : undefined);
+            showAsset("Avatar Decoration", typeof asset === "string" ? `${CDN}/avatar-decoration-presets/${asset}.png?size=${settings.store.imgSize}&passthrough=true` : undefined);
             break;
         }
     }
@@ -189,12 +195,14 @@ definePlugin({
                 },
             }),
         );
-        cleanups.push(ui.contextMenus.add("channel-context", {
-            icon: "icons/Image.svg",
-            id: "vc-view-gdm-icon",
-            label: "View Group DM Icon",
-            onClick: showGroupIcon,
-        }));
+        for (const nav of ["gdm-context", "channel-context"]) {
+            cleanups.push(ui.contextMenus.add(nav, {
+                icon: "icons/Image.svg",
+                id: "vc-view-gdm-icon",
+                label: "View Group DM Icon",
+                onClick: showGroupIcon,
+            }));
+        }
     },
 
     stop() {

@@ -1,11 +1,31 @@
 const { OptionType, definePlugin, definePluginSettings, ui, gateway, stores, messages, native } = equicord;
 
+const NO_SERVERS = "__NONE__";
+
 const settings = definePluginSettings({
     keybind: {
         type: OptionType.COMPONENT,
         description: "RandomVoice keybind",
         render(): Equicord.UiNode {
-            return { type: "text", text: "Use /randomvc to jump into a random voice channel matching your filters.", color: "muted" };
+            return {
+                type: "stack",
+                gap: 6,
+                children: [
+                    {
+                        type: "switch",
+                        id: "rv-keybind-enabled",
+                        label: "Enable RandomVoice keybind",
+                        description: "Use /randomvc or the user area button to join a matching voice channel.",
+                        value: Boolean(settings.store.keybindEnabled),
+                        action: "toggle-keybind",
+                    },
+                ],
+            };
+        },
+        onAction(action: string) {
+            if (action === "toggle-keybind") {
+                settings.store.keybindEnabled = !settings.store.keybindEnabled;
+            }
         },
     },
     keybindEnabled: { description: "Show the random voice keybind controls", type: OptionType.BOOLEAN, default: false, hidden: true },
@@ -58,32 +78,83 @@ const settings = definePluginSettings({
 });
 
 let removeBtn: (() => void) | null = null;
+let lastKnownSelfChannelId: string | null = null;
+
+function parseAllowedServers(raw: string): Set<string> | null {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return null;
+    if (trimmed === NO_SERVERS) return new Set();
+    const ids = trimmed
+        .split(/[/,]/)
+        .map(s => s.trim())
+        .filter(id => id && id !== NO_SERVERS);
+    return new Set(ids);
+}
+
+function matchesOperation(op: string, left: number, right: number): boolean {
+    if (op === "==") return left === right;
+    if (op === ">") return left < right;
+    return left > right;
+}
+
+function hasStateFilters(): boolean {
+    return Boolean(settings.store.mute || settings.store.deafen || settings.store.video || settings.store.stream);
+}
+
+function matchesStateFilters(vs: Record<string, any>): boolean {
+    if (settings.store.mute && !vs.self_mute) return false;
+    if (settings.store.deafen && !vs.self_deaf) return false;
+    if (settings.store.video && !vs.self_video) return false;
+    if (settings.store.stream && !vs.self_stream) return false;
+    return true;
+}
+
+function matchesChannelFilters(ch: Record<string, any>, users: Record<string, any>[]): boolean {
+    const usersInChannel = users.length;
+    const channelLimit = Number(ch.user_limit || 0) || 99;
+    const spacesLeft = channelLimit - usersInChannel;
+
+    if (!matchesOperation(String(settings.store.spacesLeftOperation), spacesLeft, Number(settings.store.spacesLeft))) return false;
+    if (!matchesOperation(String(settings.store.UserAmountOperation), usersInChannel, Number(settings.store.UserAmount))) return false;
+    if (!matchesOperation(String(settings.store.vcLimitOperation), channelLimit, Number(settings.store.vcLimit))) return false;
+
+    if (!hasStateFilters()) return true;
+    const hasMatch = users.some(matchesStateFilters);
+    if (settings.store.includeStates && !hasMatch) return false;
+    if (settings.store.avoidStates && hasMatch) return false;
+    return true;
+}
 
 function joinRandomVoice(replyChannelId?: string) {
-    const allowedServers = new Set(
-        String(settings.store.Servers || "").split(",").map(s => s.trim()).filter(Boolean),
-    );
+    const allowedServers = parseAllowedServers(settings.store.Servers);
+    const meId = String(stores.me()?.id ?? "");
+    const currentChannelId = meId ? String(stores.voiceState(meId)?.channel_id ?? "") : "";
     const friendIds = settings.store.prioritizeFriends
         ? new Set(stores.friends().map(f => String(f?.id ?? f?.user?.id ?? "")).filter(Boolean))
         : null;
 
-    const candidates = stores.channels().filter(ch => {
+    const joinable = stores.channels().filter(ch => {
         const t = Number(ch?.type);
         if (t !== 2 && !(t === 13 && !settings.store.avoidStages)) return false;
-        if (allowedServers.size > 0 && !allowedServers.has(String(ch.guild_id ?? ""))) return false;
+        if (allowedServers !== null && !allowedServers.has(String(ch.guild_id ?? ""))) return false;
         if (settings.store.avoidAfk && ch.guild_id) {
             const guild = stores.guild(String(ch.guild_id));
             if (guild?.afk_channel_id && String(guild.afk_channel_id) === String(ch.id)) return false;
         }
+        if (currentChannelId && String(ch.id) === currentChannelId) return false;
         const limit = Number(ch.user_limit ?? 0);
         const occ = stores.voiceChannelUsers(String(ch.id)).length;
         if (limit > 0 && occ >= limit) return false;
         return true;
     });
 
+    const anyOccupied = joinable.some(ch => stores.voiceChannelUsers(String(ch.id)).length > 0);
+    const filtered = joinable.filter(ch => matchesChannelFilters(ch, stores.voiceChannelUsers(String(ch.id))));
+    const candidates = filtered.length > 0 ? filtered : (anyOccupied ? [] : joinable);
+
     if (!candidates.length) {
-        if (replyChannelId) messages.sendBotMessage(replyChannelId, "RandomVoice: no eligible voice channels found.");
-        else native.showToast?.("RandomVoice: no eligible voice channels found.", "warning");
+        if (replyChannelId) messages.sendBotMessage(replyChannelId, "RandomVoice: failed to find a voice channel.");
+        else native.showToast?.("Failed to find a voice channel.", "warning");
         return;
     }
 
@@ -101,6 +172,7 @@ function joinRandomVoice(replyChannelId?: string) {
         channel_id: picked.id,
         self_mute: Boolean(settings.store.selfMute),
         self_deaf: Boolean(settings.store.selfDeafen),
+        self_video: Boolean(settings.store.autoCamera),
     });
     native.showToast?.(`RandomVoice: joining #${picked.name || picked.id}`, "success");
 }
@@ -118,8 +190,10 @@ definePlugin({
 
     start() {
         removeBtn = ui.userArea.add("random-voice", {
-            icon: "icons/Headphones.svg",
-            label: "Join Random Voice",
+            icon: "icons/Dice.svg",
+            tooltip: "Random Voice",
+            label: "Random Voice",
+            color: "default",
             onClick() {
                 joinRandomVoice();
             },
@@ -129,6 +203,29 @@ definePlugin({
     stop() {
         removeBtn?.();
         removeBtn = null;
+        lastKnownSelfChannelId = null;
+    },
+
+    gateway: {
+        VOICE_STATE_UPDATE(vs: Record<string, any>) {
+            const meId = String(stores.me()?.id ?? "");
+            if (!meId) return;
+            const userId = String(vs?.user_id ?? "");
+            const newChannelId = vs?.channel_id ? String(vs.channel_id) : null;
+
+            if (userId === meId) {
+                lastKnownSelfChannelId = newChannelId;
+                return;
+            }
+            if (!settings.store.leaveEmpty) return;
+            const myChannelId = String(stores.voiceState(meId)?.channel_id ?? lastKnownSelfChannelId ?? "");
+            if (!myChannelId || newChannelId === myChannelId) return;
+
+            const others = stores.voiceChannelUsers(myChannelId).filter(u => String(u?.user_id ?? u?.id ?? "") !== meId);
+            if (others.length === 0) {
+                joinRandomVoice();
+            }
+        },
     },
 
     commands: [

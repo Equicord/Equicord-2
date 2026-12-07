@@ -1,16 +1,82 @@
-const { definePlugin, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
 
-const ENGINES: Record<string, string> = {
-    google: "https://lens.google.com/uploadbyurl?url=",
-    yandex: "https://yandex.com/images/search?rpt=imageview&url=",
-    saucenao: "https://saucenao.com/search.php?url=",
-    iqdb: "https://iqdb.org/?url=",
-    bing: "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:",
-    tineye: "https://www.tineye.com/search?url=",
-    imgops: "https://imgops.com/start?url=",
+const { definePlugin, ui, messages, native } = equicord;
+
+const Engines: Record<string, string> = {
+    Google: "https://lens.google.com/uploadbyurl?url=",
+    Yandex: "https://yandex.com/images/search?rpt=imageview&url=",
+    SauceNAO: "https://saucenao.com/search.php?url=",
+    IQDB: "https://iqdb.org/?url=",
+    Bing: "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:",
+    TinEye: "https://www.tineye.com/search?url=",
+    ImgOps: "https://imgops.com/start?url=",
 };
 
+const ENGINE_KEYS: Record<string, string> = Object.fromEntries(
+    Object.entries(Engines).map(([name, url]) => [name.toLowerCase(), url]),
+);
+
+const MAX_CHANNELS = 200;
 const lastImageByChannel = new Map<string, string>();
+const cleanups: (() => void)[] = [];
+
+function extractImageUrl(msg: Record<string, any> | undefined): string | null {
+    if (!msg) return null;
+    if (Array.isArray(msg.attachments)) {
+        const att = msg.attachments.find((a: any) =>
+            a?.content_type?.startsWith?.("image/")
+            || /\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(a?.filename ?? ""),
+        );
+        if (typeof att?.url === "string" && /^https?:\/\//i.test(att.url)) return att.url;
+    }
+    if (Array.isArray(msg.embeds)) {
+        for (const embed of msg.embeds) {
+            const url = embed?.image?.url ?? embed?.thumbnail?.url;
+            if (typeof url === "string" && /^https?:\/\//i.test(url)) return url;
+        }
+    }
+    if (typeof msg.content === "string") {
+        const match = msg.content.match(/https?:\/\/\S+\.(?:png|jpe?g|gif|webp|avif|bmp)(?:\?\S*)?/i);
+        if (match) return match[0];
+    }
+    return null;
+}
+
+function trackMessageImage(msg: Record<string, any>) {
+    const ch = msg?.channel_id;
+    if (typeof ch !== "string") return;
+    const url = extractImageUrl(msg);
+    if (!url) return;
+    lastImageByChannel.delete(ch);
+    lastImageByChannel.set(ch, url);
+    if (lastImageByChannel.size > MAX_CHANNELS) {
+        const oldest = lastImageByChannel.keys().next().value;
+        if (oldest !== undefined) lastImageByChannel.delete(oldest);
+    }
+}
+
+function searchImage(src: string, engineUrl: string) {
+    native.openExternal?.(`${engineUrl}${encodeURIComponent(src)}`);
+}
+
+function searchAllEngines(src: string) {
+    for (const url of Object.values(Engines)) {
+        searchImage(src, url);
+    }
+}
+
+async function resolveContextImage(event: Equicord.UiClickEvent): Promise<string | null> {
+    const msg = await getContextMessage(event);
+    const fromMsg = extractImageUrl(msg);
+    if (fromMsg) return fromMsg;
+    if (event.channelId) {
+        const cached = lastImageByChannel.get(event.channelId);
+        if (cached) return cached;
+    }
+    const clip = native.readClipboard?.()?.trim();
+    if (clip && /^https?:\/\/\S+/i.test(clip)) return clip;
+    return null;
+}
 
 definePlugin({
     name: "ReverseImageSearch",
@@ -21,35 +87,118 @@ definePlugin({
     ],
     tags: ["Media", "Utility"],
 
+    start() {
+        for (const [name, baseUrl] of Object.entries(Engines)) {
+            cleanups.push(
+                ui.contextMenus.add("image-context", {
+                    id: `search-image-${name}`,
+                    label: `Search Image: ${name}`,
+                    icon: "icons/MagnifyingGlass.svg",
+                    async onClick(event) {
+                        const src = await resolveContextImage(event);
+                        if (!src) {
+                            native.showToast?.("ReverseImageSearch: No image URL found.", "warning");
+                            return;
+                        }
+                        searchImage(src, baseUrl);
+                    },
+                }),
+            );
+        }
+
+        cleanups.push(
+            ui.contextMenus.add("image-context", {
+                id: "search-image-all",
+                label: "Search Image: All",
+                icon: "icons/LinkExternalSmall.svg",
+                async onClick(event) {
+                    const src = await resolveContextImage(event);
+                    if (!src) {
+                        native.showToast?.("ReverseImageSearch: No image URL found.", "warning");
+                        return;
+                    }
+                    searchAllEngines(src);
+                },
+            }),
+            ui.contextMenus.add("message", {
+                id: "search-image-google",
+                label: "Search Image (Google)",
+                icon: "icons/MagnifyingGlass.svg",
+                async onClick(event) {
+                    const src = await resolveContextImage(event);
+                    if (!src) {
+                        native.showToast?.("ReverseImageSearch: No image found in this message.", "warning");
+                        return;
+                    }
+                    searchImage(src, Engines.Google);
+                },
+            }),
+            ui.contextMenus.add("message", {
+                id: "search-image-all",
+                label: "Search Image (All Engines)",
+                icon: "icons/LinkExternalSmall.svg",
+                async onClick(event) {
+                    const src = await resolveContextImage(event);
+                    if (!src) {
+                        native.showToast?.("ReverseImageSearch: No image found in this message.", "warning");
+                        return;
+                    }
+                    searchAllEngines(src);
+                },
+            }),
+        );
+    },
+
     stop() {
+        while (cleanups.length) cleanups.pop()?.();
         lastImageByChannel.clear();
     },
 
     gateway: {
         MESSAGE_CREATE(msg: Record<string, any>) {
-            const ch = msg?.channel_id;
-            if (typeof ch !== "string") return;
-            const att = Array.isArray(msg.attachments)
-                ? msg.attachments.find((a: any) => a?.content_type?.startsWith?.("image/") || /\.(png|jpe?g|gif|webp)$/i.test(a?.filename ?? ""))
-                : null;
-            const url = att?.url ?? msg.embeds?.[0]?.image?.url ?? msg.embeds?.[0]?.thumbnail?.url;
-            if (typeof url === "string" && url.startsWith("https://")) {
-                lastImageByChannel.set(ch, url);
-            }
+            trackMessageImage(msg);
+        },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            trackMessageImage(msg);
         },
     },
 
-    onBeforeMessageSend(channelId, message) {
-        const m = message.content?.trim().match(/^\/ris(?:\s+(google|yandex|saucenao|iqdb|bing|tineye|imgops))?(?:\s+(https?:\/\/\S+))?$/i);
-        if (!m) return;
-        const engineKey = (m[1] ?? "google").toLowerCase();
-        const imgUrl = m[2] ?? lastImageByChannel.get(channelId);
-        if (!imgUrl) {
-            native.showToast?.("ReverseImageSearch: no recent image found in this channel (or pass an image URL).");
-            return { cancel: true };
-        }
-        const base = ENGINES[engineKey] ?? ENGINES.google;
-        native.openExternal?.(`${base}${encodeURIComponent(imgUrl)}`);
-        return { cancel: true };
-    },
+    commands: [
+        {
+            name: "ris",
+            description: "Reverse image search the latest image in this channel or a given URL",
+            usage: "/ris [google|yandex|saucenao|iqdb|bing|tineye|imgops|all] [imageUrl]",
+            execute(ctx) {
+                const args = ctx.args;
+                let engineKey = "google";
+                let imgUrl: string | undefined;
+
+                if (args[0]) {
+                    const firstLower = args[0].toLowerCase();
+                    if (firstLower === "all" || firstLower in ENGINE_KEYS) {
+                        engineKey = firstLower;
+                        if (args[1] && /^https?:\/\/\S+$/i.test(args[1])) imgUrl = args[1];
+                    } else if (/^https?:\/\/\S+$/i.test(args[0])) {
+                        imgUrl = args[0];
+                    }
+                }
+
+                imgUrl ??= lastImageByChannel.get(ctx.channelId);
+                if (!imgUrl) {
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        "ReverseImageSearch: no recent image found in this channel (or pass an image URL).",
+                    );
+                    return { cancel: true };
+                }
+
+                if (engineKey === "all") {
+                    searchAllEngines(imgUrl);
+                } else {
+                    searchImage(imgUrl, ENGINE_KEYS[engineKey] ?? Engines.Google);
+                }
+                return { cancel: true };
+            },
+        },
+    ],
 });

@@ -1,51 +1,890 @@
-const { OptionType, definePlugin, definePluginSettings, gateway, stores, messages, native } = equicord;
+import { md5Hex } from "./md5";
+
+const { OptionType, definePlugin, definePluginSettings, gateway, localSocket, stores, messages, native, log } = equicord;
 
 const NameFormat = {
     StatusName: "status-name",
     ArtistFirst: "artist-first",
     SongFirst: "song-first",
-    ArtistOnly: "artist-only",
-    SongOnly: "song-only",
-    AlbumName: "album-name",
+    ArtistOnly: "artist",
+    SongOnly: "song",
+    AlbumName: "album",
 } as const;
 
+type ServiceKey = "abs" | "tosu" | "sfm" | "jf" | "gr" | "nd" | "px";
+
+const SERVICE_TABS: ReadonlyArray<{ key: ServiceKey; label: string; enableKey: keyof typeof settings.store; }> = [
+    { key: "abs", label: "AudioBookShelf", enableKey: "abs_enabled" },
+    { key: "tosu", label: "osu!", enableKey: "tosu_enabled" },
+    { key: "sfm", label: "stats.fm", enableKey: "sfm_enabled" },
+    { key: "jf", label: "Jellyfin", enableKey: "jf_enabled" },
+    { key: "gr", label: "Gensokyo Radio", enableKey: "gr_enabled" },
+    { key: "nd", label: "Navidrome", enableKey: "nd_enabled" },
+    { key: "px", label: "Plex", enableKey: "px_enabled" },
+];
+
+let selectedTab: ServiceKey = "abs";
+let running = false;
+let pollTimer: number | null = null;
+let lastActivitySummary = "";
+let absToken: string | null = null;
+const ndLastFmCache = new Map<string, string | null>();
+let ndCurrentTrackId: string | undefined;
+let ndStartTs: number | undefined;
+let ndPauseTs: number | undefined;
+
+let tosuSocket: ReturnType<typeof localSocket.connectWs> | null = null;
+let tosuReconnectTimer: number | null = null;
+let tosuThrottleTimer: number | null = null;
+let tosuIdleTimer: number | null = null;
+let tosuInThrottle = false;
+let tosuLatestActivity: Record<string, any> | null = null;
+
+function formatDurationMs(ms: number): string {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    const mm = h > 0 ? String(m).padStart(2, "0") : String(m);
+    const ss = String(s).padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function normalizeUrl(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+        return new URL(withScheme).href.replace(/\/$/, "");
+    } catch {
+        return null;
+    }
+}
+
+function sendPresenceActivity(activity: Record<string, any> | null): void {
+    const status = stores.status()?.status || "online";
+    if (!activity) {
+        gateway.send(3, { since: null, activities: [], status, afk: false });
+        lastActivitySummary = "";
+        return;
+    }
+    gateway.send(3, {
+        since: null,
+        activities: [activity],
+        status,
+        afk: false,
+    });
+    const detail = [activity.details, activity.state].filter(Boolean).join(" — ");
+    lastActivitySummary = detail ? `${activity.name}: ${detail}` : String(activity.name || "RichPresence");
+}
+
+function clearPresence(): void {
+    sendPresenceActivity(null);
+}
+
+// --- Service 1: Gensokyo Radio ---
+async function pollGensokyoRadio(): Promise<Record<string, any> | null> {
+    const res = await fetch("https://gensokyoradio.net/api/station/playing/");
+    if (!res.ok) return null;
+    const data = await res.json<any>();
+    const title = data?.SONGINFO?.TITLE;
+    if (!title) return null;
+    const artist = data?.SONGINFO?.ARTIST || "";
+    const album = data?.SONGINFO?.ALBUM || undefined;
+    const start = Number(data?.SONGTIMES?.SONGSTART);
+    const end = Number(data?.SONGTIMES?.SONGEND);
+    return {
+        application_id: "1253772057926303804",
+        name: "Gensokyo Radio",
+        details: title,
+        state: artist || undefined,
+        timestamps: Number.isFinite(start) && Number.isFinite(end) && start > 0 && end > 0
+            ? { start: start * 1000, end: end * 1000 }
+            : undefined,
+        assets: {
+            large_text: album,
+            small_text: "Gensokyo Radio",
+        },
+        type: 2,
+        flags: 1,
+    };
+}
+
+// --- Service 2: stats.fm ---
+async function pollStatsFm(): Promise<Record<string, any> | null> {
+    const username = settings.store.sfm_username.trim();
+    if (!username) return null;
+    const appId = "1325126169179197500";
+    const currentActivities = stores.status()?.activities ?? [];
+    if (settings.store.sfm_hideWithExternalRPC && currentActivities.some((a: any) => a?.application_id && a.application_id !== appId)) {
+        return null;
+    }
+    if (settings.store.sfm_hideWithSpotify && currentActivities.some((a: any) => a?.type === 2 && a?.application_id !== appId)) {
+        return null;
+    }
+
+    const res = await fetch(`https://api.stats.fm/api/v1/users/${encodeURIComponent(username)}/streams/current`);
+    if (!res.ok) return null;
+    const json = await res.json<any>();
+    const track = json?.item?.track;
+    if (!track?.name) return null;
+
+    const artists = Array.isArray(track.artists) && track.artists.length
+        ? track.artists[0]?.name ?? "Unknown"
+        : "Unknown";
+    const albums = Array.isArray(track.albums)
+        ? track.albums.map((a: any) => a?.name).filter(Boolean).join(", ") || "Unknown"
+        : "Unknown";
+    const statusName = (() => {
+        switch (settings.store.sfm_nameFormat) {
+            case NameFormat.ArtistFirst: return `${artists} - ${track.name}`;
+            case NameFormat.SongFirst: return `${track.name} - ${artists}`;
+            case NameFormat.ArtistOnly: return artists;
+            case NameFormat.SongOnly: return track.name;
+            case NameFormat.AlbumName: return albums || settings.store.sfm_statusName;
+            default: return settings.store.sfm_statusName || "Stats.fm";
+        }
+    })();
+
+    const buttons: Array<{ label: string; url: string; }> = [];
+    if (settings.store.sfm_shareUsername) {
+        buttons.push({ label: "Stats.fm Profile", url: `https://stats.fm/${username}` });
+    }
+    if (settings.store.sfm_shareSong && track.id != null) {
+        buttons.push({ label: "View Song", url: `https://stats.fm/track/${track.id}` });
+    }
+
+    return {
+        application_id: appId,
+        name: statusName,
+        details: track.name,
+        state: artists,
+        assets: {
+            large_text: albums || undefined,
+            ...(settings.store.sfm_showLogo ? { small_text: "Stats.fm" } : {}),
+        },
+        buttons: buttons.length ? buttons.map(b => b.label) : undefined,
+        metadata: buttons.length ? { button_urls: buttons.map(b => b.url) } : undefined,
+        type: settings.store.sfm_useListeningStatus ? 2 : 0,
+        flags: 1,
+    };
+}
+
+// --- Service 3: Jellyfin ---
+async function pollJellyfin(): Promise<Record<string, any> | null> {
+    const baseUrl = normalizeUrl(settings.store.jf_serverUrl);
+    const apiKey = settings.store.jf_apiKey.trim();
+    const userId = settings.store.jf_userId.trim();
+    if (!baseUrl || !apiKey || !userId) return null;
+
+    const res = await fetch(`${baseUrl}/Sessions`, {
+        method: "GET",
+        headers: {
+            Accept: "application/json",
+            Authorization: `MediaBrowser Token="${apiKey}"`,
+        },
+    });
+    if (!res.ok) return null;
+    const sessions = await res.json<any[]>();
+    if (!Array.isArray(sessions)) return null;
+    const session = sessions.find(s => s?.UserId === userId && s?.NowPlayingItem);
+    if (!session?.NowPlayingItem) return null;
+
+    const item = session.NowPlayingItem;
+    const playState = session.PlayState;
+    const isPaused = Boolean(playState?.IsPaused);
+    if (isPaused && !settings.store.jf_showPausedState) return null;
+
+    const media = {
+        name: item.Name || "Unknown",
+        type: item.Type || "Unknown",
+        artist: item.Artists?.[0] || item.AlbumArtist,
+        album: item.Album,
+        seriesName: item.SeriesName,
+        seasonNumber: item.ParentIndexNumber as number | undefined,
+        episodeNumber: item.IndexNumber as number | undefined,
+        year: item.ProductionYear as number | undefined,
+        duration: item.RunTimeTicks ? Math.floor(item.RunTimeTicks / 10000000) : undefined,
+        position: playState?.PositionTicks ? Math.floor(playState.PositionTicks / 10000000) : undefined,
+    };
+
+    const privacy = settings.store.jf_privacyMode;
+    const type = settings.store.jf_overrideType !== "off"
+        ? parseInt(String(settings.store.jf_overrideType), 10)
+        : (media.type === "Audio" ? 2 : 3);
+
+    let appName: string;
+    switch (settings.store.jf_nameDisplay || "default") {
+        case "full":
+            if (media.type === "Episode" && media.seriesName) {
+                appName = privacy ? `${media.seriesName} - [Episode Hidden]` : `${media.seriesName} - ${media.name}`;
+            } else if (media.type === "Audio") {
+                appName = privacy ? "[Track Hidden]" : `${media.artist || "Unknown Artist"} - ${media.name}`;
+            } else {
+                appName = privacy ? "[Movie Hidden]" : media.name || "Jellyfin";
+            }
+            break;
+        case "custom":
+            appName = (settings.store.jf_customName || "{name} on Jellyfin")
+                .replace(/\{name\}/g, privacy ? "[Title Hidden]" : media.name || "")
+                .replace(/\{series\}/g, privacy ? "[Series Hidden]" : media.seriesName || "")
+                .replace(/\{season\}/g, media.seasonNumber?.toString() || "")
+                .replace(/\{episode\}/g, media.episodeNumber?.toString() || "")
+                .replace(/\{artist\}/g, privacy ? "[Artist Hidden]" : media.artist || "")
+                .replace(/\{album\}/g, privacy ? "[Album Hidden]" : media.album || "")
+                .replace(/\{year\}/g, media.year?.toString() || "");
+            break;
+        default:
+            appName = media.type === "Episode" && media.seriesName
+                ? media.seriesName
+                : (privacy ? "[Media Hidden]" : media.name || "Jellyfin");
+            break;
+    }
+
+    let details = media.type === "Episode" && media.seriesName
+        ? (privacy ? "Watching a TV Show" : media.seriesName)
+        : (privacy ? "Watching Something" : media.name);
+    if (isPaused) details += " - Paused";
+
+    let state: string | undefined;
+    if (media.type === "Episode" && media.seriesName) {
+        const s = media.seasonNumber;
+        const e = media.episodeNumber;
+        const fmt = settings.store.jf_episodeFormat || "long";
+        let ep = "";
+        if (s != null && e != null) {
+            if (fmt === "short") ep = `${s}x${String(e).padStart(2, "0")}`;
+            else if (fmt === "fulltext") ep = `Season ${s} Episode ${e}`;
+            else ep = `S${String(s).padStart(2, "0")}E${String(e).padStart(2, "0")}`;
+        } else if (s != null) {
+            ep = fmt === "fulltext" ? `Season ${s}` : `S${String(s).padStart(2, "0")}`;
+        } else if (e != null) {
+            ep = fmt === "fulltext" ? `Episode ${e}` : `E${String(e).padStart(2, "0")}`;
+        }
+        state = settings.store.jf_showEpisodeName && media.name && !privacy ? `${ep} - ${media.name}` : ep;
+    } else if (privacy) {
+        state = media.type === "Audio" ? "Listening to music" : (media.year ? "(????)" : undefined);
+    } else {
+        state = media.artist || (media.year ? `(${media.year})` : undefined);
+    }
+
+    if (isPaused) {
+        const time = media.position != null && media.duration != null
+            ? `${formatDurationMs(media.position * 1000)} / ${formatDurationMs(media.duration * 1000)}`
+            : undefined;
+        state = [state, time].filter(Boolean).join(" - ") || "Paused";
+    }
+
+    const timestamps = !isPaused && media.position != null && media.duration != null
+        ? { start: Date.now() - media.position * 1000, end: Date.now() + (media.duration - media.position) * 1000 }
+        : undefined;
+
+    return {
+        application_id: "1381368130164625469",
+        name: appName,
+        details,
+        state: state || "something",
+        assets: { large_text: media.seriesName || media.album || undefined },
+        timestamps,
+        type,
+        flags: 1,
+    };
+}
+
+// --- Service 4: Plex ---
+async function pollPlex(): Promise<Record<string, any> | null> {
+    const baseUrl = normalizeUrl(settings.store.px_serverUrl);
+    const token = settings.store.px_token.trim();
+    const username = settings.store.px_username.trim();
+    if (!baseUrl || !token || !username) return null;
+
+    const res = await fetch(`${baseUrl}/status/sessions?X-Plex-Token=${encodeURIComponent(token)}`, {
+        headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const data = await res.json<any>();
+    const sessions: any[] = data?.MediaContainer?.Metadata ?? [];
+    const mine = sessions.filter(s => s?.User?.title?.toLowerCase() === username.toLowerCase());
+    const session = mine.find(s => s?.Player?.state === "playing") ?? mine[0];
+    if (!session) return null;
+
+    const isPaused = session.Player?.state !== "playing";
+    if (isPaused && !settings.store.px_showPausedState) return null;
+
+    const privacy = settings.store.px_privacyMode;
+    const isEpisode = session.type === "episode";
+    const isTrack = session.type === "track";
+    const name = session.title || "Unknown";
+    const position = session.viewOffset ?? 0;
+    const duration = session.duration as number | undefined;
+
+    let details: string;
+    let state: string | undefined;
+    if (privacy) {
+        details = isTrack ? "Listening to music" : isEpisode ? "Watching a TV Show" : "Watching a Movie";
+    } else if (isEpisode) {
+        details = session.grandparentTitle || name;
+        const se = `S${String(session.parentIndex ?? 0).padStart(2, "0")}E${String(session.index ?? 0).padStart(2, "0")}`;
+        state = settings.store.px_showEpisodeName ? `${se} - ${name}` : se;
+    } else if (isTrack) {
+        details = name;
+        state = session.originalTitle || session.grandparentTitle;
+    } else {
+        details = name;
+        state = session.year ? `(${session.year})` : undefined;
+    }
+
+    if (isPaused) {
+        details += " - Paused";
+        const time = duration ? `${formatDurationMs(position)} / ${formatDurationMs(duration)}` : undefined;
+        state = [state, time].filter(Boolean).join(" - ") || "Paused";
+    }
+
+    return {
+        application_id: "1571314810077843628",
+        name: privacy || isTrack ? "Plex" : isEpisode ? session.grandparentTitle || name : name,
+        details,
+        state: state || "Plex",
+        assets: { large_text: privacy ? undefined : session.parentTitle },
+        timestamps: !isPaused && duration
+            ? { start: Date.now() - position, end: Date.now() + duration - position }
+            : undefined,
+        type: isTrack ? 2 : 3,
+        flags: 1,
+    };
+}
+
+// --- Service 5: Navidrome (Subsonic API) ---
+function formatNavidromeString(tpl: string, track: Record<string, any>): string {
+    return (tpl || "")
+        .replaceAll("{song}", track.title ?? "")
+        .replaceAll("{artist}", track.artist ?? "")
+        .replaceAll("{album}", track.album ?? "")
+        .replaceAll("{year}", track.year ? String(track.year) : "")
+        .replaceAll("{quality}", track.suffix ? `${String(track.suffix).toUpperCase()}${track.bitRate ? ` ${track.bitRate}kbps` : ""}` : "");
+}
+
+async function pollNavidrome(): Promise<Record<string, any> | null> {
+    const baseUrl = normalizeUrl(settings.store.nd_serverUrl);
+    const username = settings.store.nd_username.trim();
+    const password = settings.store.nd_password;
+    if (!baseUrl || !username || !password) return null;
+
+    const salt = Math.random().toString(36).substring(2, 8);
+    const token = md5Hex(password + salt);
+    const q = `u=${encodeURIComponent(username)}&t=${token}&s=${salt}&v=1.12.0&c=equicord-rpc&f=json`;
+    const res = await fetch(`${baseUrl}/rest/getNowPlaying?${q}`);
+    if (!res.ok) return null;
+    const data = await res.json<any>();
+    const entries = data?.["subsonic-response"]?.nowPlaying?.entry;
+    if (!Array.isArray(entries) || !entries.length) {
+        ndCurrentTrackId = undefined;
+        return null;
+    }
+    const track = entries.find((e: any) => e?.username?.toLowerCase() === username.toLowerCase());
+    if (!track) return null;
+
+    const isPaused = String(track.state || "").toLowerCase() === "paused";
+    if (isPaused && settings.store.nd_hideOnPause) {
+        ndPauseTs = undefined;
+        return null;
+    }
+
+    const durationMs = (track.duration ?? 0) * 1000;
+    if (track.id !== ndCurrentTrackId || !ndStartTs) {
+        ndCurrentTrackId = track.id;
+        const elapsedMs = track.positionMs ?? ((track.minutesAgo ?? 0) * 60 * 1000);
+        ndStartTs = Date.now() - elapsedMs;
+    } else if (track.positionMs !== undefined && !isPaused) {
+        if (Math.abs((Date.now() - ndStartTs) - track.positionMs) > 2000) {
+            ndStartTs = Date.now() - track.positionMs;
+        }
+    }
+    if (isPaused) {
+        ndPauseTs ??= Date.now();
+    } else {
+        ndPauseTs = undefined;
+    }
+
+    const endTs = ndStartTs + durationMs;
+    if (!isPaused && durationMs > 0 && Date.now() >= endTs) return null;
+
+    const actType = Number(settings.store.nd_activityType ?? 2);
+    const isPlayingType = actType === 0;
+    const name = !isPlayingType ? formatNavidromeString(settings.store.nd_nameString || "Navidrome", track) : "Navidrome";
+    const details = formatNavidromeString(settings.store.nd_detailsString, track);
+    let state = formatNavidromeString(settings.store.nd_stateString, track);
+    if (isPaused) state = state ? `${state} (Paused)` : "Paused";
+
+    const assets: Record<string, any> = {};
+    if (settings.store.nd_showAlbum && settings.store.nd_largeTextString) {
+        const largeText = formatNavidromeString(settings.store.nd_largeTextString, track);
+        if (largeText) {
+            if (isPlayingType) state = state ? `${state} • ${largeText}` : largeText;
+            else assets.large_text = largeText;
+        }
+    }
+    if (settings.store.nd_showSmallImage) assets.small_text = "Navidrome";
+
+    const statusDisplayMap: Record<string, number> = { off: 0, artist: 1, track: 2 };
+    const appId = settings.store.nd_clientId.trim() || "1470554657506984069";
+
+    return {
+        application_id: appId,
+        name: name || "Navidrome",
+        details: details || undefined,
+        state: state || undefined,
+        status_display_type: statusDisplayMap[settings.store.nd_statusDisplayType] ?? 1,
+        type: isPaused && !settings.store.nd_hideOnPause ? 0 : actType,
+        flags: 1,
+        timestamps: isPaused && !settings.store.nd_hideOnPause
+            ? { start: ndPauseTs }
+            : { start: ndStartTs, end: durationMs > 0 ? endTs : undefined },
+        assets,
+    };
+}
+
+// --- Service 6: AudioBookShelf ---
+async function pollAudioBookShelf(): Promise<Record<string, any> | null> {
+    const baseUrl = normalizeUrl(settings.store.abs_serverUrl);
+    const username = settings.store.abs_username.trim();
+    const password = settings.store.abs_password;
+    if (!baseUrl || !username || !password) return null;
+
+    if (!absToken) {
+        const loginRes = await fetch(`${baseUrl}/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, password }),
+        });
+        if (!loginRes.ok) return null;
+        const loginData = await loginRes.json<any>();
+        absToken = loginData?.user?.token ?? null;
+        if (!absToken) return null;
+    }
+
+    const res = await fetch(`${baseUrl}/api/me/listening-sessions`, {
+        headers: { Authorization: `Bearer ${absToken}` },
+    });
+    if (res.status === 401) {
+        absToken = null;
+        return null;
+    }
+    if (!res.ok) return null;
+    const data = await res.json<{ sessions?: any[]; }>();
+    const active = (data?.sessions ?? []).find(s => s?.updatedAt && !s?.isFinished);
+    if (!active?.updatedAt || (Date.now() - active.updatedAt) / 1000 > 30) return null;
+
+    const media = active.mediaMetadata;
+    if (!media) return null;
+    const author = media.author || media.publisher;
+    const series = media.series?.[0]?.name;
+    const state = series && author ? `${series} • ${author}` : (author || "AudioBook");
+    const timestamps = active.currentTime != null && active.duration != null
+        ? {
+            start: Date.now() - active.currentTime * 1000,
+            end: Date.now() + (active.duration - active.currentTime) * 1000,
+        }
+        : undefined;
+
+    return {
+        application_id: "1381423044907503636",
+        name: "AudioBookShelf",
+        details: media.title || "Unknown",
+        state,
+        assets: { large_text: series || author || undefined },
+        timestamps,
+        type: 2,
+        flags: 1,
+    };
+}
+
+// --- Service 7: osu! (tosu via localSocket.connectWs) ---
+const TOSU_GAME_STATES: Record<number, string> = {
+    0: "Main Menu",
+    1: "Edit",
+    4: "Song Select (Edit)",
+    5: "Song Select (Play)",
+    6: "Select Drawings",
+    10: "Update",
+    11: "Lobby",
+    12: "Match Setup",
+    13: "Select Multi",
+    14: "Ranking Vs",
+    15: "Online Selection",
+    16: "Options Offset Wizard",
+    17: "Ranking Tag Coop",
+    18: "Ranking Team",
+    19: "Beatmap Import",
+    20: "Package Updater",
+    21: "Benchmark",
+    22: "Tourney",
+    23: "Charts",
+};
+
+const TOSU_BANCHO_STATES: Record<number, string> = {
+    0: "Idle", 1: "AFK", 2: "Playing", 3: "Editing", 4: "Modding",
+    5: "Multiplayer", 6: "Watching", 7: "Testing", 8: "Submitting",
+    9: "Paused", 10: "Lobby", 11: "Multiplaying", 12: "osu!direct",
+};
+
+function parseTosuMessage(raw: string): Record<string, any> | null {
+    try {
+        const json = JSON.parse(raw);
+        if (json?.error || !json?.state || !json?.beatmap || !json?.profile) return null;
+        const { state, session, profile, beatmap, play, resultsScreen } = json;
+        const activity: Record<string, any> = {
+            application_id: "367827983903490050",
+            name: "osu!",
+            type: 0,
+            timestamps: session?.playTime != null ? { start: Date.now() - session.playTime } : undefined,
+            flags: 1,
+        };
+        const stars = beatmap?.stats?.stars?.total?.toFixed?.(2) ?? "0.00";
+        if (state.number === 2 && play) {
+            const isPlaying = profile.banchoStatus?.number === 2;
+            activity.type = isPlaying ? 0 : 3;
+            const hideSelf = settings.store.tosu_privacyMode && play.playerName === profile.name;
+            const player = isPlaying || hideSelf ? "" : `${play.playerName} | `;
+            const mods = play.mods?.name ? `+${play.mods.name} ` : "";
+            activity.name = `${player}${beatmap.artist} - ${beatmap.title} [${beatmap.version}] ${mods}(${beatmap.mapper}, ${stars}*)`;
+            const isFc = play.hits?.[0] === 0 && play.hits?.sliderBreaks === 0;
+            const combo = isFc ? `${play.combo?.current ?? 0}x` : `${play.combo?.current ?? 0}x/${play.combo?.max ?? 0}x`;
+            const pp = isFc
+                ? `${Math.round(play.pp?.current ?? 0)}pp`
+                : `${Math.round(play.pp?.current ?? 0)}pp/${Math.round(play.pp?.fc ?? 0)}pp`;
+            activity.details = `${(play.accuracy ?? 0).toFixed(2)}% | ${combo} | ${pp}`;
+            activity.state = [
+                play.hits?.[100] > 0 ? `${play.hits[100]}x100` : "",
+                play.hits?.[50] > 0 ? `${play.hits[50]}x50` : "",
+                play.hits?.[0] > 0 ? `${play.hits[0]}xMiss` : "",
+                play.hits?.sliderBreaks > 0 ? `${play.hits.sliderBreaks}xSB` : "",
+            ].filter(Boolean).join(" | ") || undefined;
+        } else if (state.number === 7 && resultsScreen) {
+            activity.type = 3;
+            const mods = resultsScreen.mods?.name ? `+${resultsScreen.mods.name} ` : "";
+            activity.name = `${resultsScreen.playerName} | ${beatmap.artist} - ${beatmap.title} [${beatmap.version}] ${mods}(${beatmap.mapper}, ${stars}*)`;
+            const fc = resultsScreen.maxCombo === beatmap.stats?.maxCombo
+                ? "FC"
+                : `| ${resultsScreen.maxCombo}x/${beatmap.stats?.maxCombo ?? 0}x`;
+            const pp = !resultsScreen.pp?.current
+                ? ""
+                : Math.round(resultsScreen.pp.current) === Math.round(resultsScreen.pp.fc)
+                    ? `| ${Math.round(resultsScreen.pp.current)}pp`
+                    : `| ${Math.round(resultsScreen.pp.current)}pp/${Math.round(resultsScreen.pp.fc)}pp`;
+            activity.details = `${(resultsScreen.accuracy ?? 0).toFixed(2)}% ${fc} ${pp}`.trim();
+            activity.state = [
+                resultsScreen.hits?.[100] > 0 ? `${resultsScreen.hits[100]}x100` : "",
+                resultsScreen.hits?.[50] > 0 ? `${resultsScreen.hits[50]}x50` : "",
+                resultsScreen.hits?.[0] > 0 ? `${resultsScreen.hits[0]}xMiss` : "",
+            ].filter(Boolean).join(" | ") || undefined;
+        } else {
+            activity.type = 2;
+            const mods = play?.mods?.name ? `+${play.mods.name} ` : "";
+            activity.name = `${beatmap.artist} - ${beatmap.title} [${beatmap.version}] ${mods}(${beatmap.mapper}, ${stars}*)`;
+            activity.details = TOSU_GAME_STATES[state.number] ?? "Idle";
+            activity.state = TOSU_BANCHO_STATES[profile.banchoStatus?.number] ?? undefined;
+        }
+        return activity;
+    } catch {
+        return null;
+    }
+}
+
+function stopTosu(): void {
+    if (tosuReconnectTimer !== null) {
+        clearTimeout(tosuReconnectTimer);
+        tosuReconnectTimer = null;
+    }
+    if (tosuThrottleTimer !== null) {
+        clearTimeout(tosuThrottleTimer);
+        tosuThrottleTimer = null;
+    }
+    if (tosuIdleTimer !== null) {
+        clearTimeout(tosuIdleTimer);
+        tosuIdleTimer = null;
+    }
+    tosuInThrottle = false;
+    tosuLatestActivity = null;
+    if (tosuSocket) {
+        try { tosuSocket.close(); } catch { /* ignore */ }
+        tosuSocket = null;
+    }
+}
+
+function startTosu(): void {
+    stopTosu();
+    if (!running || !settings.store.servicesEnabled || !settings.store.tosu_enabled) return;
+    const host = (settings.store.tosu_serverUrl || "127.0.0.1:24050").trim().replace(/^ws:\/\//i, "").replace(/\/$/, "");
+    const url = `ws://${host}/websocket/v2`;
+    try {
+        tosuSocket = localSocket.connectWs(url, {
+            onMessage(data) {
+                if (tosuInThrottle) return;
+                tosuInThrottle = true;
+                tosuThrottleTimer = setTimeout(() => { tosuInThrottle = false; }, 3000);
+                if (tosuIdleTimer !== null) clearTimeout(tosuIdleTimer);
+                tosuIdleTimer = setTimeout(() => {
+                    tosuLatestActivity = null;
+                    clearPresence();
+                }, 6000);
+                const act = parseTosuMessage(data);
+                tosuLatestActivity = act;
+                sendPresenceActivity(act);
+            },
+            onError() {
+                tosuSocket?.close();
+            },
+            onClose() {
+                tosuSocket = null;
+                if (running && settings.store.servicesEnabled && settings.store.tosu_enabled) {
+                    tosuReconnectTimer = setTimeout(startTosu, 5000);
+                }
+            },
+        });
+    } catch (err) {
+        log.warn(`tosu connect failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+}
+
+function syncServices(): void {
+    if (!running) return;
+    if (!settings.store.servicesEnabled) {
+        stopTosu();
+        if (lastActivitySummary) clearPresence();
+        return;
+    }
+    if (settings.store.tosu_enabled) {
+        if (!tosuSocket) startTosu();
+    } else {
+        stopTosu();
+    }
+    void pollActiveService(false);
+}
+
+async function pollActiveService(notify: boolean): Promise<void> {
+    if (!settings.store.servicesEnabled) return;
+
+    const pollers: Array<{ enabled: boolean; fn: () => Promise<Record<string, any> | null>; }> = [
+        { enabled: settings.store.abs_enabled, fn: pollAudioBookShelf },
+        { enabled: settings.store.sfm_enabled, fn: pollStatsFm },
+        { enabled: settings.store.jf_enabled, fn: pollJellyfin },
+        { enabled: settings.store.px_enabled, fn: pollPlex },
+        { enabled: settings.store.nd_enabled, fn: pollNavidrome },
+        { enabled: settings.store.gr_enabled, fn: pollGensokyoRadio },
+    ];
+
+    for (const poller of pollers) {
+        if (!poller.enabled) continue;
+        try {
+            const activity = await poller.fn();
+            if (activity) {
+                sendPresenceActivity(activity);
+                if (notify) native.showToast?.(`RPC: ${lastActivitySummary}`, "success");
+                return;
+            }
+        } catch {
+            // ignore transient network errors and try next enabled service
+        }
+    }
+
+    if (settings.store.tosu_enabled && tosuLatestActivity) {
+        sendPresenceActivity(tosuLatestActivity);
+        if (notify) native.showToast?.(`RPC: ${lastActivitySummary}`, "success");
+        return;
+    }
+
+    if (notify) native.showToast?.("RichPresence: no active track from enabled services", "info");
+}
+
+function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
+    const s = settings.store;
+    const textInput = (key: keyof typeof settings.store, label: string, placeholder: string): Equicord.UiNode => ({
+        type: "stack",
+        gap: 4,
+        children: [
+            { type: "text", text: label, size: 12, color: "muted" },
+            { type: "input", id: `rpc-in-${String(key)}`, value: String(s[key] ?? ""), placeholder, action: `set:${String(key)}` },
+        ],
+    });
+    const toggle = (key: keyof typeof settings.store, label: string, description?: string): Equicord.UiNode => ({
+        type: "switch",
+        id: `rpc-sw-${String(key)}`,
+        label,
+        description,
+        value: Boolean(s[key]),
+        action: `bool:${String(key)}`,
+    });
+    const select = (key: keyof typeof settings.store, label: string, options: ReadonlyArray<{ label: string; value: string; }>): Equicord.UiNode => ({
+        type: "stack",
+        gap: 4,
+        children: [
+            { type: "text", text: label, size: 12, color: "muted" },
+            { type: "select", id: `rpc-sel-${String(key)}`, value: String(s[key] ?? options[0]?.value ?? ""), options, action: `sel:${String(key)}` },
+        ],
+    });
+
+    switch (tab) {
+        case "abs":
+            return [
+                toggle("abs_enabled", "Enable AudioBookShelf", "Display currently playing audiobooks."),
+                textInput("abs_serverUrl", "Server URL", "https://abs.example.com"),
+                textInput("abs_username", "Username", "AudioBookShelf username"),
+                textInput("abs_password", "Password", "AudioBookShelf password"),
+            ];
+        case "tosu":
+            return [
+                toggle("tosu_enabled", "Enable osu! (tosu)", "Connect to local tosu WebSocket."),
+                textInput("tosu_serverUrl", "Server URL", "127.0.0.1:24050"),
+                toggle("tosu_privacyMode", "Privacy Mode", "Hides your username inside the presence."),
+            ];
+        case "sfm":
+            return [
+                toggle("sfm_enabled", "Enable stats.fm", "Show currently playing track via stats.fm."),
+                textInput("sfm_username", "Username", "stats.fm username"),
+                textInput("sfm_statusName", "Custom Status Text", "Stats.fm"),
+                select("sfm_nameFormat", "Name Format", [
+                    { label: "Use custom status name", value: NameFormat.StatusName },
+                    { label: "Use format 'artist - song'", value: NameFormat.ArtistFirst },
+                    { label: "Use format 'song - artist'", value: NameFormat.SongFirst },
+                    { label: "Use artist name only", value: NameFormat.ArtistOnly },
+                    { label: "Use song name only", value: NameFormat.SongOnly },
+                    { label: "Use album name", value: NameFormat.AlbumName },
+                ]),
+                toggle("sfm_useListeningStatus", "Show Listening Status"),
+                toggle("sfm_showLogo", "Show Stats.fm Logo"),
+                toggle("sfm_shareUsername", "Show Profile Link"),
+                toggle("sfm_shareSong", "Show Song Link"),
+                toggle("sfm_hideWithSpotify", "Hide With Spotify"),
+                toggle("sfm_hideWithExternalRPC", "Hide With External RPC"),
+                toggle("sfm_alwaysHideArt", "Disable Album Art"),
+            ];
+        case "jf":
+            return [
+                toggle("jf_enabled", "Enable Jellyfin", "Show what you're playing on Jellyfin."),
+                textInput("jf_serverUrl", "Server URL", "https://jellyfin.example.com"),
+                textInput("jf_apiKey", "API Key", "Jellyfin API token"),
+                textInput("jf_userId", "User ID", "Jellyfin user ID"),
+                select("jf_nameDisplay", "Name Display", [
+                    { label: "Series/Movie Name", value: "default" },
+                    { label: "Series - Episode/Track/Movie Name", value: "full" },
+                    { label: "Custom", value: "custom" },
+                ]),
+                textInput("jf_customName", "Custom Name Template", "{name} on Jellyfin"),
+                select("jf_episodeFormat", "Episode Format", [
+                    { label: "S01E01", value: "long" },
+                    { label: "1x01", value: "short" },
+                    { label: "Season 1 Episode 1", value: "fulltext" },
+                ]),
+                select("jf_overrideType", "Override Presence Type", [
+                    { label: "Off", value: "off" },
+                    { label: "Listening", value: "2" },
+                    { label: "Playing", value: "0" },
+                    { label: "Streaming", value: "1" },
+                    { label: "Watching", value: "3" },
+                ]),
+                toggle("jf_showEpisodeName", "Show Episode Name"),
+                toggle("jf_showPausedState", "Show When Paused"),
+                toggle("jf_privacyMode", "Privacy Mode"),
+            ];
+        case "gr":
+            return [
+                toggle("gr_enabled", "Enable Gensokyo Radio", "Discord rich presence for Gensokyo Radio."),
+                select("gr_refreshInterval", "Refresh Interval (seconds)", [
+                    { label: "1s", value: "1" },
+                    { label: "2s", value: "2" },
+                    { label: "2.5s", value: "2.5" },
+                    { label: "3s", value: "3" },
+                    { label: "5s", value: "5" },
+                    { label: "10s", value: "10" },
+                    { label: "15s", value: "15" },
+                ]),
+            ];
+        case "nd":
+            return [
+                toggle("nd_enabled", "Enable Navidrome", "Show what you're listening to via Navidrome."),
+                textInput("nd_serverUrl", "Server URL", "https://navidrome.example.com"),
+                textInput("nd_username", "Username", "Navidrome username"),
+                textInput("nd_password", "Password", "Navidrome password"),
+                textInput("nd_clientId", "Client ID (optional)", "1470554657506984069"),
+                select("nd_activityType", "Activity Type", [
+                    { label: "Listening", value: "2" },
+                    { label: "Playing", value: "0" },
+                    { label: "Watching", value: "3" },
+                ]),
+                select("nd_statusDisplayType", "Status Display Type", [
+                    { label: "Don't show", value: "off" },
+                    { label: "Show artist name", value: "artist" },
+                    { label: "Show track name", value: "track" },
+                ]),
+                textInput("nd_nameString", "Activity Name Format", "Navidrome"),
+                textInput("nd_detailsString", "Details Format", "{song}"),
+                textInput("nd_stateString", "State Format", "{artist}"),
+                textInput("nd_largeTextString", "Large Text Format", "{album}"),
+                toggle("nd_showAlbum", "Show Album"),
+                toggle("nd_showSmallImage", "Show Small Image"),
+                toggle("nd_hideOnPause", "Hide On Pause"),
+            ];
+        case "px":
+            return [
+                toggle("px_enabled", "Enable Plex", "Show what you're playing on Plex."),
+                textInput("px_serverUrl", "Server URL", "https://1-2-3-4.abc123.plex.direct:32400"),
+                textInput("px_token", "Plex Token", "X-Plex-Token"),
+                textInput("px_username", "Plex Username", "Plex username"),
+                toggle("px_showEpisodeName", "Show Episode Name"),
+                toggle("px_showCover", "Show Cover Art"),
+                toggle("px_showPausedState", "Show When Paused"),
+                toggle("px_privacyMode", "Privacy Mode"),
+            ];
+    }
+}
+
 const settings = definePluginSettings({
-    servicesEnabled: { description: "Enable rich presence services.", type: OptionType.BOOLEAN, default: true, restartNeeded: false },
+    servicesEnabled: {
+        description: "Enable rich presence services.",
+        type: OptionType.BOOLEAN,
+        default: true,
+        restartNeeded: false,
+        onChange: () => syncServices(),
+    },
     serviceSettings: {
         type: OptionType.COMPONENT,
         description: "Service configuration.",
         render(): Equicord.UiNode {
-            const services = [
-                { key: "sfm", label: "stats.fm", enabled: settings.store.sfm_enabled },
-                { key: "gr", label: "Gensokyo Radio", enabled: settings.store.gr_enabled },
-                { key: "jf", label: "Jellyfin", enabled: settings.store.jf_enabled },
-                { key: "px", label: "Plex", enabled: settings.store.px_enabled },
-                { key: "nd", label: "Navidrome", enabled: settings.store.nd_enabled },
-                { key: "abs", label: "AudioBookShelf", enabled: settings.store.abs_enabled },
-                { key: "tosu", label: "osu! (tosu)", enabled: settings.store.tosu_enabled },
-            ];
             return {
                 type: "stack",
-                gap: 6,
+                gap: 8,
                 children: [
                     {
                         type: "row",
                         gap: 6,
                         wrap: true,
-                        children: services.map(svc => ({
-                            type: "button" as const,
-                            id: `rpc-toggle-${svc.key}`,
-                            label: `${svc.enabled ? "✓ " : ""}${svc.label}`,
-                            variant: svc.enabled ? ("primary" as const) : ("secondary" as const),
-                            action: `toggle:${svc.key}`,
-                        })),
+                        children: SERVICE_TABS.map(tab => {
+                            const active = selectedTab === tab.key;
+                            const on = Boolean(settings.store[tab.enableKey]);
+                            return {
+                                type: "button" as const,
+                                id: `rpc-tab-${tab.key}`,
+                                label: `${on ? "● " : ""}${tab.label}`,
+                                variant: active ? ("primary" as const) : ("secondary" as const),
+                                active,
+                                action: `tab:${tab.key}`,
+                            };
+                        }),
+                    },
+                    {
+                        type: "card",
+                        gap: 8,
+                        padding: 10,
+                        bordered: true,
+                        children: renderTabFields(selectedTab),
                     },
                     {
                         type: "row",
                         gap: 6,
                         children: [
-                            { type: "button", id: "rpc-refresh", label: "Refresh Presence", variant: "secondary", action: "refresh" },
-                            { type: "button", id: "rpc-clear", label: "Clear Presence", variant: "danger_secondary", action: "clear" },
+                            { type: "button", id: "rpc-refresh", label: "Refresh Presence", icon: "icons/Refresh.svg", variant: "secondary", action: "refresh" },
+                            { type: "button", id: "rpc-clear", label: "Clear Presence", icon: "icons/Trash.svg", variant: "danger_secondary", action: "clear" },
                         ],
                     },
                     {
@@ -56,7 +895,7 @@ const settings = definePluginSettings({
                 ],
             };
         },
-        onAction(action) {
+        onAction(action, value) {
             if (action === "refresh") {
                 void pollActiveService(true);
                 return;
@@ -66,33 +905,45 @@ const settings = definePluginSettings({
                 native.showToast?.("RichPresence cleared", "info");
                 return;
             }
-            if (action.startsWith("toggle:")) {
-                const k = action.slice(7);
-                const map: Record<string, keyof typeof settings.store> = {
-                    sfm: "sfm_enabled",
-                    gr: "gr_enabled",
-                    jf: "jf_enabled",
-                    px: "px_enabled",
-                    nd: "nd_enabled",
-                    abs: "abs_enabled",
-                    tosu: "tosu_enabled",
-                };
-                const field = map[k];
-                if (field) {
-                    const next = !settings.store[field];
-                    (settings.store as Record<string, unknown>)[field] = next;
-                    if (next) void pollActiveService(false);
+            if (action.startsWith("tab:")) {
+                const k = action.slice(4) as ServiceKey;
+                if (SERVICE_TABS.some(t => t.key === k)) selectedTab = k;
+                return;
+            }
+            if (action.startsWith("set:")) {
+                const key = action.slice(4);
+                (settings.store as Record<string, unknown>)[key] = value ?? "";
+                if (key === "abs_serverUrl" || key === "abs_username" || key === "abs_password") absToken = null;
+                if (key === "tosu_serverUrl" && settings.store.tosu_enabled) startTosu();
+                return;
+            }
+            if (action.startsWith("bool:")) {
+                const key = action.slice(5);
+                const next = !Boolean((settings.store as Record<string, unknown>)[key]);
+                (settings.store as Record<string, unknown>)[key] = next;
+                syncServices();
+                return;
+            }
+            if (action.startsWith("sel:")) {
+                const key = action.slice(4);
+                const raw = value ?? "";
+                if (key === "gr_refreshInterval" || key === "nd_refreshInterval" || key === "nd_activityType") {
+                    const num = Number(raw);
+                    if (!Number.isNaN(num)) (settings.store as Record<string, unknown>)[key] = num;
+                } else {
+                    (settings.store as Record<string, unknown>)[key] = raw;
                 }
+                syncServices();
             }
         },
     },
-    abs_enabled: { description: "Enable AudioBookShelf presence.", type: OptionType.BOOLEAN, default: false, hidden: true },
-    tosu_enabled: { description: "Enable osu! (tosu) presence.", type: OptionType.BOOLEAN, default: false, hidden: true },
-    sfm_enabled: { description: "Enable stats.fm presence.", type: OptionType.BOOLEAN, default: false, hidden: true },
-    jf_enabled: { description: "Enable Jellyfin presence.", type: OptionType.BOOLEAN, default: false, hidden: true },
-    gr_enabled: { description: "Enable Gensokyo Radio presence.", type: OptionType.BOOLEAN, default: false, hidden: true },
-    nd_enabled: { description: "Enable Navidrome presence.", type: OptionType.BOOLEAN, default: false, hidden: true },
-    px_enabled: { description: "Enable Plex presence.", type: OptionType.BOOLEAN, default: false, hidden: true },
+    abs_enabled: { description: "Enable AudioBookShelf presence.", type: OptionType.BOOLEAN, default: false, hidden: true, onChange: () => syncServices() },
+    tosu_enabled: { description: "Enable osu! (tosu) presence.", type: OptionType.BOOLEAN, default: false, hidden: true, onChange: () => syncServices() },
+    sfm_enabled: { description: "Enable stats.fm presence.", type: OptionType.BOOLEAN, default: false, hidden: true, onChange: () => syncServices() },
+    jf_enabled: { description: "Enable Jellyfin presence.", type: OptionType.BOOLEAN, default: false, hidden: true, onChange: () => syncServices() },
+    gr_enabled: { description: "Enable Gensokyo Radio presence.", type: OptionType.BOOLEAN, default: false, hidden: true, onChange: () => syncServices() },
+    nd_enabled: { description: "Enable Navidrome presence.", type: OptionType.BOOLEAN, default: false, hidden: true, onChange: () => syncServices() },
+    px_enabled: { description: "Enable Plex presence.", type: OptionType.BOOLEAN, default: false, hidden: true, onChange: () => syncServices() },
     abs_serverUrl: { description: "AudioBookShelf server URL.", type: OptionType.STRING, default: "", hidden: true },
     abs_username: { description: "AudioBookShelf username.", type: OptionType.STRING, default: "", hidden: true },
     abs_password: { description: "AudioBookShelf password.", type: OptionType.STRING, default: "", hidden: true },
@@ -230,61 +1081,6 @@ const settings = definePluginSettings({
     nd_hideOnPause: { description: "Hide Rich Presence when music is paused", type: OptionType.BOOLEAN, default: true, hidden: true },
 });
 
-let pollTimer: number | null = null;
-let lastActivitySummary = "";
-
-function sendActivity(name: string, details: string, state: string, type = 2): void {
-    const status = stores.status()?.status || "online";
-    gateway.send(3, {
-        since: null,
-        activities: [{ name, type, details, state }],
-        status,
-        afk: false,
-    });
-    lastActivitySummary = `${name}: ${details}${state ? ` — ${state}` : ""}`;
-}
-
-function clearPresence(): void {
-    const status = stores.status()?.status || "online";
-    gateway.send(3, { since: null, activities: [], status, afk: false });
-    lastActivitySummary = "";
-}
-
-async function pollActiveService(notify: boolean): Promise<void> {
-    if (!settings.store.servicesEnabled) return;
-    if (settings.store.gr_enabled) {
-        try {
-            const data = await fetch("https://gensokyoradio.net/api/station/playing/").then(r => r.json<any>());
-            const title = data?.SONGINFO?.TITLE || "";
-            const artist = data?.SONGINFO?.ARTIST || "";
-            if (title) {
-                sendActivity("Gensokyo Radio", title, artist, 2);
-                if (notify) native.showToast?.(`RPC: ${title} — ${artist}`, "success");
-                return;
-            }
-        } catch {
-            // ignore transient network errors
-        }
-    }
-    if (settings.store.sfm_enabled && settings.store.sfm_username.trim()) {
-        try {
-            const user = encodeURIComponent(settings.store.sfm_username.trim());
-            const data = await fetch(`https://api.stats.fm/api/v1/users/${user}/streams/current`).then(r => r.json<any>());
-            const track = data?.item?.track;
-            if (track?.name) {
-                const artists = Array.isArray(track.artists) ? track.artists.map((a: any) => a?.name).filter(Boolean).join(", ") : "";
-                const name = settings.store.sfm_statusName || "Stats.fm";
-                sendActivity(name, track.name, artists, settings.store.sfm_useListeningStatus ? 2 : 0);
-                if (notify) native.showToast?.(`RPC: ${track.name} — ${artists}`, "success");
-                return;
-            }
-        } catch {
-            // ignore transient network errors
-        }
-    }
-    if (notify) native.showToast?.("RichPresence: no active track from enabled services", "info");
-}
-
 definePlugin({
     name: "RichPresence",
     description: "Unified rich presence hub for AudioBookShelf, osu!, stats.fm, Jellyfin, Plex, Navidrome, and Gensokyo Radio.",
@@ -305,17 +1101,26 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
+        absToken = null;
         pollTimer = setInterval(() => {
             void pollActiveService(false);
         }, Math.max(5, Number(settings.store.gr_refreshInterval) || 15) * 1000);
-        void pollActiveService(false);
+        syncServices();
     },
 
     stop() {
+        running = false;
         if (pollTimer !== null) {
             clearInterval(pollTimer);
             pollTimer = null;
         }
+        stopTosu();
+        absToken = null;
+        ndLastFmCache.clear();
+        ndCurrentTrackId = undefined;
+        ndStartTs = undefined;
+        ndPauseTs = undefined;
         if (lastActivitySummary) clearPresence();
     },
 
@@ -333,7 +1138,10 @@ definePlugin({
                     void pollActiveService(true);
                     messages.sendBotMessage(ctx.channelId, "RichPresence: refreshing enabled services...");
                 } else {
-                    messages.sendBotMessage(ctx.channelId, lastActivitySummary || "RichPresence: no active broadcast. Enable a service in Settings or run `/rpc refresh`.");
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        lastActivitySummary || "RichPresence: no active broadcast. Enable a service in Settings or run `/rpc refresh`.",
+                    );
                 }
                 return { cancel: true };
             },

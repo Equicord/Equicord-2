@@ -24,14 +24,19 @@ const settings = definePluginSettings({
 });
 
 async function handleVoiceIndicatorClick(event: Equicord.UiClickEvent): Promise<void> {
-    const msg = await getContextMessage(event);
-    const userId = msg?.author?.id || event.userId;
+    let userId = event.userId;
+    let fallbackAuthorName: string | undefined;
+    if (!userId && event.messageId) {
+        const msg = await getContextMessage(event);
+        userId = msg?.author?.id;
+        fallbackAuthorName = msg?.author?.global_name || msg?.author?.username;
+    }
     if (!userId) {
         native.showToast?.("UserVoiceShow: no user selected.", "warning");
         return;
     }
     const user = stores.user(userId);
-    const displayName = user?.global_name || user?.username || msg?.author?.username || userId;
+    const displayName = user?.global_name || user?.username || fallbackAuthorName || userId;
     const vs = stores.voiceState(userId);
     if (!vs?.channel_id) {
         native.showToast?.(`${displayName} is not currently in a tracked voice channel.`, "info");
@@ -57,11 +62,13 @@ async function handleVoiceIndicatorClick(event: Equicord.UiClickEvent): Promise<
         body: lines.join("\n"),
         confirmText: "Join Voice Channel",
         onConfirm() {
+            const myId = stores.me()?.id;
+            const myVs = myId ? stores.voiceState(myId) : undefined;
             gateway.send(4, {
                 guild_id: vs.guild_id ?? null,
                 channel_id: channelId,
-                self_mute: false,
-                self_deaf: false,
+                self_mute: Boolean(myVs?.self_mute),
+                self_deaf: Boolean(myVs?.self_deaf),
             });
             native.showToast?.(`Joining ${chName}…`, "success");
         },
@@ -82,14 +89,21 @@ definePlugin({
     settings,
 
     start() {
+        const meta: Equicord.UiSlotMeta = {
+            icon: "icons/VoiceNormal.svg",
+            label: "Voice Channel",
+            tooltip: "View or join user's Voice Channel",
+            iconOnly: true,
+            onClick: handleVoiceIndicatorClick,
+        };
         if (settings.store.showInMessages) {
-            cleanups.push(ui.messageDecorations.add("user-voice-show", { icon: "icons/VoiceNormal.svg", label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
+            cleanups.push(ui.messageDecorations.add("user-voice-show", meta));
         }
         if (settings.store.showInMemberList) {
-            cleanups.push(ui.memberList.add("user-voice-show", { icon: "icons/VoiceNormal.svg", label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
+            cleanups.push(ui.memberList.add("user-voice-show", meta));
         }
         if (settings.store.showInUserProfileModal) {
-            cleanups.push(ui.profileSections.add("user-voice-show", { icon: "icons/VoiceNormal.svg", label: "Voice Indicator", onClick: handleVoiceIndicatorClick }));
+            cleanups.push(ui.nicknameIcons.add("user-voice-show", meta));
         }
     },
 

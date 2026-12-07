@@ -5,12 +5,36 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "Comma-separated Discord user IDs to silence pings and server badges.",
         default: "",
+        restartNeeded: false,
     },
 });
 
-function silence(message: { author?: { id: string; }; }) {
-    const muted = settings.store.mutedUserIds.split(",").map(id => id.trim()).filter(Boolean);
-    if (message.author && muted.includes(message.author.id)) return { ...message, mention_everyone: false, mention_roles: [], mentions: [] };
+let cachedRaw = "";
+let cachedSet = new Set<string>();
+
+function getMutedIds(): Set<string> {
+    const raw = settings.store.mutedUserIds ?? "";
+    if (raw !== cachedRaw) {
+        cachedRaw = raw;
+        cachedSet = new Set(raw.split(",").map(id => id.trim()).filter(Boolean));
+    }
+    return cachedSet;
+}
+
+function silenceMessage(message: Record<string, any>) {
+    const muted = getMutedIds();
+    if (!muted.size) return;
+    const authorId = String(message?.author?.id ?? "");
+    if (!authorId || !muted.has(authorId)) return;
+    return { ...message, mention_everyone: false, mention_roles: [], mentions: [] };
+}
+
+function silenceNotification(event: Record<string, any>) {
+    const muted = getMutedIds();
+    if (!muted.size) return;
+    const msg = event?.message ?? event?.notification?.message;
+    const authorId = String(msg?.author?.id ?? "");
+    if (authorId && muted.has(authorId)) return false;
 }
 
 definePlugin({
@@ -19,8 +43,13 @@ definePlugin({
     authors: [{ name: "DKA", id: "119386840624005121" }],
     tags: ["Notifications"],
     settings,
+    stop() {
+        cachedRaw = "";
+        cachedSet.clear();
+    },
     gatewayBefore: {
-        MESSAGE_CREATE: silence,
-        MESSAGE_UPDATE: silence,
+        MESSAGE_CREATE: silenceMessage,
+        MESSAGE_UPDATE: silenceMessage,
+        NOTIFICATION_CREATE: silenceNotification,
     },
 });

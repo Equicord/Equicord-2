@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, native, stores } = equicord;
 
 type SplitMode = "characters" | "spaces" | "newlines";
 
@@ -7,11 +7,14 @@ const NITRO_MESSAGE_LIMIT = 4000;
 const SLOWMODE_BUFFER_MS = 250;
 const VALID_MODES = new Set<SplitMode>(["characters", "spaces", "newlines"]);
 
+const SEND_DELAY_MARKERS = Array.from({ length: 20 }, (_, i) => (i + 1) * 0.5);
+const SLOWMODE_MAX_MARKERS = Array.from({ length: 30 }, (_, i) => i + 1);
+
 const settings = definePluginSettings({
     sendDelay: {
         type: OptionType.SLIDER,
         description: "Minimum delay between each chunk in seconds.",
-        markers: [0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10],
+        markers: SEND_DELAY_MARKERS,
         default: 1,
     },
     splitMode: {
@@ -31,13 +34,15 @@ const settings = definePluginSettings({
     slowmodeMax: {
         type: OptionType.SLIDER,
         description: "Maximum slowmode duration allowed when splitting messages.",
-        markers: [1, 2, 3, 5, 10, 15, 20, 30],
+        markers: SLOWMODE_MAX_MARKERS,
         default: 5,
     },
 });
 
+let running = false;
 let premiumType = 0;
 const channelSlowmodes = new Map<string, number>();
+const activeTimers = new Set<number>();
 
 function findSplitIndex(content: string, limit: number, mode: SplitMode): number {
     if (mode === "characters") return limit;
@@ -84,26 +89,52 @@ function getSplitMode(): SplitMode {
     return VALID_MODES.has(val as SplitMode) ? (val as SplitMode) : "newlines";
 }
 
+function getMessageLimit(): number {
+    const type = premiumType || Number(stores.me()?.premium_type ?? 0);
+    return type === 2 ? NITRO_MESSAGE_LIMIT : MESSAGE_LIMIT;
+}
+
+function getChannelSlowmode(channelId: string): number {
+    const cached = channelSlowmodes.get(channelId);
+    if (cached !== undefined) return cached;
+    const ch = stores.channel(channelId);
+    return typeof ch?.rate_limit_per_user === "number" ? ch.rate_limit_per_user : 0;
+}
+
 function scheduleRemainingChunks(channelId: string, chunks: string[], delayMs: number): void {
     let index = 0;
     const total = chunks.length + 1;
 
+    const schedule = (fn: () => void) => {
+        const id = setTimeout(() => {
+            activeTimers.delete(id);
+            fn();
+        }, delayMs);
+        activeTimers.add(id);
+    };
+
     const sendNext = () => {
-        if (index >= chunks.length) return;
+        if (!running || index >= chunks.length) return;
         const content = chunks[index];
         RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content } })
             .then(() => {
+                if (!running) return;
                 index++;
                 if (index < chunks.length) {
-                    setTimeout(sendNext, delayMs);
+                    schedule(sendNext);
                 }
             })
             .catch(() => {
-                native.showToast?.(`Only ${index + 1}/${total} message parts were sent.`);
+                const unsent = chunks.slice(index).join("");
+                if (unsent) {
+                    native.copyToClipboard?.(unsent);
+                    native.showToast?.("Unsent message parts copied to clipboard.", "warning");
+                }
+                native.showToast?.(`Only ${index + 1}/${total} message parts were sent.`, "critical");
             });
     };
 
-    setTimeout(sendNext, delayMs);
+    schedule(sendNext);
 }
 
 definePlugin({
@@ -117,10 +148,16 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         channelSlowmodes.clear();
+        const me = stores.me();
+        if (typeof me?.premium_type === "number") premiumType = me.premium_type;
     },
 
     stop() {
+        running = false;
+        for (const id of activeTimers) clearTimeout(id);
+        activeTimers.clear();
         channelSlowmodes.clear();
         premiumType = 0;
     },
@@ -150,12 +187,12 @@ definePlugin({
     },
 
     onBeforeMessageSend(channelId, message) {
-        const limit = premiumType === 2 ? NITRO_MESSAGE_LIMIT : MESSAGE_LIMIT;
+        const limit = getMessageLimit();
         if (!message.content || message.content.length <= limit) return;
 
-        const slowmode = channelSlowmodes.get(channelId) ?? 0;
+        const slowmode = getChannelSlowmode(channelId);
         if (slowmode > 0 && (!settings.store.splitInSlowmode || slowmode > settings.store.slowmodeMax)) {
-            native.showToast?.("Cannot split this message because of the channel's slowmode.");
+            native.showToast?.("Cannot split this message because of the channel's slowmode.", "critical");
             return { cancel: true };
         }
 
@@ -165,7 +202,6 @@ definePlugin({
         const configuredDelay = Math.max(0.5, Number(settings.store.sendDelay) || 1) * 1000;
         const delayMs = slowmode > 0 ? Math.max(configuredDelay, slowmode * 1000 + SLOWMODE_BUFFER_MS) : configuredDelay;
 
-        // Let Phoenix send chunk 0 natively, then deliver the remaining chunks via REST.
         scheduleRemainingChunks(channelId, chunks.slice(1), delayMs);
         message.content = chunks[0];
     },

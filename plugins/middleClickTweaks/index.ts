@@ -23,6 +23,11 @@ const settings = definePluginSettings({
         type: OptionType.NUMBER,
         description: "Milliseconds until pasting is enabled again after a middle click.",
         default: 100,
+        onChange(newValue) {
+            if (newValue < 1) {
+                settings.store.pasteThreshold = 1;
+            }
+        },
     },
 });
 

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, ui, RestAPI, messages, native } = equicord;
 
 interface VoiceLogEntry {
     ts: number;
@@ -7,6 +7,19 @@ interface VoiceLogEntry {
     username: string;
     kind: string;
     detail: string;
+    oldChannelId?: string | null;
+    newChannelId?: string | null;
+    soundId?: string;
+    applicationId?: string;
+    activityName?: string;
+}
+
+interface PreviousVoiceState {
+    channelId: string | null;
+    mute: boolean;
+    deaf: boolean;
+    video: boolean;
+    stream: boolean;
 }
 
 const STORAGE_KEY = "entries";
@@ -15,13 +28,125 @@ const MAX_ENTRIES = 200;
 const blockedUsers = new Set<string>();
 const userNames = new Map<string, string>();
 const channelNames = new Map<string, string>();
-const prevStates = new Map<string, { channelId: string | null; mute: boolean; deaf: boolean; video: boolean; stream: boolean }>();
+const prevStates = new Map<string, PreviousVoiceState>();
+const loggedActivities = new Set<string>();
+const appNameCache = new Map<string, string>();
+
+let selfId: string | null = null;
+let callStartTime: number | null = null;
+let unregHeaderBar: (() => void) | null = null;
+let unregContextMenu: (() => void) | null = null;
+
+function getEntries(): VoiceLogEntry[] {
+    const raw = storage.get<unknown>(STORAGE_KEY, []);
+    return Array.isArray(raw) ? (raw as VoiceLogEntry[]) : [];
+}
 
 function appendLog(entry: VoiceLogEntry): void {
-    const raw = storage.get<unknown>(STORAGE_KEY, []);
-    const list: VoiceLogEntry[] = Array.isArray(raw) ? (raw as VoiceLogEntry[]).slice(-(MAX_ENTRIES - 1)) : [];
+    const list = getEntries().slice(-(MAX_ENTRIES - 1));
     list.push(entry);
     storage.set(STORAGE_KEY, list as unknown as Equicord.Json);
+}
+
+function clearLogs(channelId?: string): void {
+    if (!channelId) {
+        storage.set(STORAGE_KEY, []);
+        return;
+    }
+    const remaining = getEntries().filter(e => e.channelId !== channelId);
+    storage.set(STORAGE_KEY, remaining as unknown as Equicord.Json);
+}
+
+function isBlocked(userId: string): boolean {
+    if (!settings.store.ignoreBlockedUsers) return false;
+    if (blockedUsers.has(userId)) return true;
+    return stores.relationship(userId)?.type === 2;
+}
+
+function resolveUserName(userId: string): string {
+    const cached = userNames.get(userId);
+    if (cached) return cached;
+    const u = stores.user(userId);
+    if (u) {
+        const name = String(u.global_name || u.globalName || u.username || userId);
+        userNames.set(userId, name);
+        return name;
+    }
+    return userId;
+}
+
+function resolveChannelName(channelId: string): string {
+    const cached = channelNames.get(channelId);
+    if (cached) return cached;
+    const ch = stores.channel(channelId);
+    if (ch?.name) {
+        const name = String(ch.name);
+        channelNames.set(channelId, name);
+        return name;
+    }
+    return channelId;
+}
+
+function formatElapsedTime(startMs: number | null, eventMs: number): string | null {
+    if (!startMs) return null;
+    const elapsed = eventMs - startMs;
+    if (elapsed < 0) return null;
+    const totalMinutes = Math.floor(elapsed / 60000);
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    if (hours > 0) return `${hours}h ${minutes}m into call`;
+    if (minutes > 0) return `${minutes}m into call`;
+    return "start of call";
+}
+
+function formatEntryLine(entry: VoiceLogEntry): string {
+    const time = new Date(entry.ts).toTimeString().slice(0, 8);
+    const elapsed = formatElapsedTime(callStartTime, entry.ts);
+    const suffix = elapsed ? ` (${elapsed})` : "";
+    return `[${time}] ${entry.username} ${entry.detail}${suffix}`;
+}
+
+function openVoiceChannelLogModal(channelId?: string): void {
+    const selfState = selfId ? (prevStates.get(selfId) ?? stores.voiceState(selfId)) : undefined;
+    const targetChannelId = channelId || (selfState && "channelId" in selfState ? selfState.channelId : (selfState as any)?.channel_id) || undefined;
+    const all = getEntries();
+    const filtered = targetChannelId ? all.filter(e => e.channelId === targetChannelId) : all;
+    const title = targetChannelId ? `#${resolveChannelName(targetChannelId)} logs` : "Voice Channel Logs";
+
+    if (filtered.length === 0) {
+        ui.modals.alert(title, "No logs to display.");
+        return;
+    }
+
+    const body = filtered.slice(-30).map(formatEntryLine).join("\n");
+    ui.modals.confirm({
+        title,
+        body,
+        confirmText: "Clear logs",
+        onConfirm() {
+            clearLogs(targetChannelId);
+            native.showToast?.(`Cleared ${title}.`, "info");
+        },
+    });
+}
+
+async function resolveAppName(appId: string): Promise<string> {
+    const cached = appNameCache.get(appId);
+    if (cached) return cached;
+    try {
+        const res = await RestAPI.get<Array<{ id?: string; name?: string }>>({
+            url: "/applications/public",
+            query: { application_ids: appId },
+        });
+        const name = Array.isArray(res.body) ? res.body[0]?.name : undefined;
+        if (name) {
+            appNameCache.set(appId, name);
+            return name;
+        }
+    } catch {
+        // Fallback below
+    }
+    return "Unknown activity";
 }
 
 const settings = definePluginSettings({
@@ -119,15 +244,59 @@ definePlugin({
     tags: ["Servers", "Utility", "Voice"],
     settings,
 
+    start() {
+        const me = stores.me();
+        if (typeof me?.id === "string") {
+            selfId = me.id;
+            const myVs = stores.voiceState(me.id);
+            if (myVs?.channel_id) {
+                callStartTime = Date.now();
+            }
+        }
+        for (const rel of stores.blocked()) {
+            if (typeof rel?.id === "string") blockedUsers.add(rel.id);
+        }
+        for (const g of stores.guilds()) {
+            recordGuild(g);
+        }
+
+        unregHeaderBar = ui.headerBar.add("voice-channel-logs", {
+            icon: "icons/Transcript.svg",
+            tooltip: "Voice Channel Logs",
+            color: "default",
+            onClick(event) {
+                openVoiceChannelLogModal(event.channelId);
+            },
+        });
+
+        unregContextMenu = ui.contextMenus.add("channel-context", {
+            id: "vc-view-voice-channel-logs",
+            label: "View Voice Channel Logs",
+            icon: "icons/Transcript.svg",
+            onClick(event) {
+                openVoiceChannelLogModal(event.channelId);
+            },
+        });
+    },
+
     stop() {
+        unregHeaderBar?.();
+        unregHeaderBar = null;
+        unregContextMenu?.();
+        unregContextMenu = null;
         blockedUsers.clear();
         userNames.clear();
         channelNames.clear();
         prevStates.clear();
+        loggedActivities.clear();
+        appNameCache.clear();
+        selfId = null;
+        callStartTime = null;
     },
 
     gateway: {
         READY(data: Record<string, any>) {
+            if (typeof data?.user?.id === "string") selfId = data.user.id;
             blockedUsers.clear();
             if (Array.isArray(data?.relationships)) {
                 for (const r of data.relationships) {
@@ -141,32 +310,76 @@ definePlugin({
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
         },
+        RELATIONSHIP_ADD(r: { id?: string; type?: number }) {
+            if (typeof r?.id !== "string") return;
+            if (r.type === 2) blockedUsers.add(r.id);
+            else blockedUsers.delete(r.id);
+        },
+        RELATIONSHIP_REMOVE(r: { id?: string }) {
+            if (typeof r?.id === "string") blockedUsers.delete(r.id);
+        },
         VOICE_STATE_UPDATE(vs: Record<string, any>) {
             const uid = vs?.user_id;
             if (typeof uid !== "string") return;
-            if (settings.store.ignoreBlockedUsers && blockedUsers.has(uid)) return;
+            if (isBlocked(uid)) return;
             if (vs.member?.user) {
                 userNames.set(uid, vs.member.nick || vs.member.user.global_name || vs.member.user.username || uid);
             }
-            const username = userNames.get(uid) ?? uid;
+            const username = resolveUserName(uid);
             const prev = prevStates.get(uid) ?? { channelId: null, mute: false, deaf: false, video: false, stream: false };
-            const next = {
+            const next: PreviousVoiceState = {
                 channelId: typeof vs.channel_id === "string" ? vs.channel_id : null,
                 mute: Boolean(vs.mute),
                 deaf: Boolean(vs.deaf),
                 video: Boolean(vs.self_video),
                 stream: Boolean(vs.self_stream),
             };
-            prevStates.set(uid, next);
+            if (next.channelId) {
+                prevStates.set(uid, next);
+            } else {
+                prevStates.delete(uid);
+            }
             const now = Date.now();
+
+            if (uid === selfId && prev.channelId !== next.channelId) {
+                if (next.channelId) {
+                    callStartTime = now;
+                } else {
+                    callStartTime = null;
+                    loggedActivities.clear();
+                }
+            }
 
             if (settings.store.logJoinLeave && prev.channelId !== next.channelId) {
                 if (!prev.channelId && next.channelId) {
-                    appendLog({ ts: now, channelId: next.channelId, userId: uid, username, kind: "join", detail: `joined #${channelNames.get(next.channelId) ?? next.channelId}` });
+                    appendLog({
+                        ts: now,
+                        channelId: next.channelId,
+                        userId: uid,
+                        username,
+                        kind: "join",
+                        detail: `joined #${resolveChannelName(next.channelId)}`,
+                    });
                 } else if (prev.channelId && !next.channelId) {
-                    appendLog({ ts: now, channelId: prev.channelId, userId: uid, username, kind: "leave", detail: `left #${channelNames.get(prev.channelId) ?? prev.channelId}` });
+                    appendLog({
+                        ts: now,
+                        channelId: prev.channelId,
+                        userId: uid,
+                        username,
+                        kind: "leave",
+                        detail: `left #${resolveChannelName(prev.channelId)}`,
+                    });
                 } else if (prev.channelId && next.channelId) {
-                    appendLog({ ts: now, channelId: next.channelId, userId: uid, username, kind: "move", detail: `moved to #${channelNames.get(next.channelId) ?? next.channelId}` });
+                    appendLog({
+                        ts: now,
+                        channelId: next.channelId,
+                        userId: uid,
+                        username,
+                        kind: "move",
+                        oldChannelId: prev.channelId,
+                        newChannelId: next.channelId,
+                        detail: `moved from #${resolveChannelName(prev.channelId)} to #${resolveChannelName(next.channelId)}`,
+                    });
                 }
             }
             if (next.channelId) {
@@ -186,19 +399,118 @@ definePlugin({
         },
         VOICE_CHANNEL_EFFECT_SEND(data: { user_id?: string; channel_id?: string; sound_id?: string }) {
             if (!settings.store.logSoundboard || !data?.sound_id || !data?.channel_id || !data?.user_id) return;
-            if (settings.store.ignoreBlockedUsers && blockedUsers.has(data.user_id)) return;
+            if (isBlocked(data.user_id)) return;
             appendLog({
                 ts: Date.now(),
                 channelId: data.channel_id,
                 userId: data.user_id,
-                username: userNames.get(data.user_id) ?? data.user_id,
+                username: resolveUserName(data.user_id),
                 kind: "soundboard",
+                soundId: String(data.sound_id),
                 detail: `played sound ${data.sound_id}`,
             });
-            const vol = Number(settings.store.soundboardVolume) || 0;
-            if (vol > 0) {
-                native.playAudio?.(`https://cdn.discordapp.com/soundboard-sounds/${data.sound_id}`, vol);
+        },
+        EMBEDDED_ACTIVITY_UPDATE_V2(data: {
+            application_id?: string;
+            applicationId?: string;
+            location?: { channel_id?: string };
+            participants?: Array<{ user_id?: string }>;
+        }) {
+            if (!settings.store.logActivity) return;
+            const channelId = data?.location?.channel_id;
+            const appId = data?.application_id || data?.applicationId;
+            if (!channelId || !appId) return;
+
+            const participants = Array.isArray(data.participants) ? data.participants : [];
+            const currentUserIds = new Set<string>();
+            const joined: string[] = [];
+
+            for (const p of participants) {
+                if (typeof p?.user_id !== "string") continue;
+                currentUserIds.add(p.user_id);
+                if (isBlocked(p.user_id)) continue;
+                const key = `${p.user_id}-${appId}`;
+                if (loggedActivities.has(key)) continue;
+                loggedActivities.add(key);
+                joined.push(p.user_id);
             }
+
+            const left: string[] = [];
+            for (const key of Array.from(loggedActivities)) {
+                if (!key.endsWith(`-${appId}`)) continue;
+                const uid = key.slice(0, -(appId.length + 1));
+                if (!currentUserIds.has(uid)) {
+                    loggedActivities.delete(key);
+                    left.push(uid);
+                }
+            }
+
+            if (!joined.length && !left.length) return;
+
+            const now = Date.now();
+            void resolveAppName(appId).then(activityName => {
+                for (const uid of joined) {
+                    appendLog({
+                        ts: now,
+                        channelId,
+                        userId: uid,
+                        username: resolveUserName(uid),
+                        kind: "activity",
+                        applicationId: appId,
+                        activityName,
+                        detail: `started activity ${activityName}`,
+                    });
+                }
+                for (const uid of left) {
+                    appendLog({
+                        ts: now,
+                        channelId,
+                        userId: uid,
+                        username: resolveUserName(uid),
+                        kind: "activity_stop",
+                        applicationId: appId,
+                        activityName,
+                        detail: `left activity ${activityName}`,
+                    });
+                }
+            });
         },
     },
+
+    commands: [
+        {
+            name: "vclogs",
+            description: "View, preview soundboard audio from, or clear voice channel logs",
+            usage: "/vclogs [channelId | clear | play <soundId> | download <soundId>]",
+            execute(ctx) {
+                const arg0 = (ctx.args[0] ?? "").toLowerCase();
+                if (arg0 === "clear") {
+                    const target = ctx.args[1];
+                    clearLogs(target);
+                    messages.sendBotMessage(ctx.channelId, target ? `Cleared voice logs for ${target}.` : "Cleared all voice channel logs.");
+                    return { cancel: true };
+                }
+                if (arg0 === "play" && ctx.args[1]) {
+                    const vol = Number(settings.store.soundboardVolume) || 0;
+                    if (vol <= 0) {
+                        messages.sendBotMessage(ctx.channelId, "Soundboard preview volume is 0 (disabled).");
+                    } else {
+                        native.playAudio?.(`https://cdn.discordapp.com/soundboard-sounds/${ctx.args[1]}`, vol);
+                        messages.sendBotMessage(ctx.channelId, `Previewing soundboard sound ${ctx.args[1]}.`);
+                    }
+                    return { cancel: true };
+                }
+                if (arg0 === "download" && ctx.args[1]) {
+                    const url = `https://cdn.discordapp.com/soundboard-sounds/${ctx.args[1]}`;
+                    native.openExternal?.(url);
+                    native.copyToClipboard?.(url);
+                    messages.sendBotMessage(ctx.channelId, `Soundboard URL (${settings.store.soundboardFileType}): ${url}`);
+                    return { cancel: true };
+                }
+                const targetChannelId = ctx.args[0] || undefined;
+                openVoiceChannelLogModal(targetChannelId);
+                return { cancel: true };
+            },
+        },
+    ],
 });

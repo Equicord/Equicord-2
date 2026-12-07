@@ -3,7 +3,7 @@ const { OptionType, RestAPI, definePlugin, definePluginSettings, log, notificati
 const settings = definePluginSettings({
     notices: {
         type: OptionType.BOOLEAN,
-        description: "Also show a notice at the top of your screen when removed.",
+        description: "Also show a notice at the top of your screen when removed (use this if you don't want to miss any notifications).",
         default: false,
     },
     offlineRemovals: {
@@ -50,19 +50,23 @@ interface Group {
     id: string;
     type: number;
     name?: string | null;
+    icon?: string | null;
     recipients?: { username: string; }[];
 }
 
 let me: string | undefined;
 let lists: Lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
+const guildIcons = new Map<string, string>();
+const groupIcons = new Map<string, string>();
 let checking = false;
 let active = false;
 let initialCheck: number | undefined;
 const selfRemoved = new Set<string>();
+const selfRemovedTimers = new Map<string, number>();
 
-function notify(text: string, userId?: string) {
+function notify(text: string, userId?: string, iconUrl?: string) {
     const user = userId && users.get(userId);
-    const icon = user && user.avatar ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png` : undefined;
+    const icon = iconUrl ?? (user && user.avatar ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png` : undefined);
     notifications.show({ title: "Relationship Notifier", body: text, icon });
     if (settings.store.notices) notices.show({ type: "warning", message: text });
 }
@@ -83,12 +87,23 @@ function track({ id, type, user }: Relationship) {
     if (type === 3) lists.requests[id] = name;
 }
 
+function consumeSelfRemoved(id: string): boolean {
+    const timer = selfRemovedTimers.get(id);
+    if (timer !== undefined) {
+        clearTimeout(timer);
+        selfRemovedTimers.delete(id);
+    }
+    return selfRemoved.delete(id);
+}
+
 function leftGroup(id: string) {
     const name = lists.groups[id];
     if (name == null) return;
+    const icon = groupIcons.get(id);
     delete lists.groups[id];
+    groupIcons.delete(id);
     save();
-    if (!selfRemoved.delete(id) && settings.store.groups) notify(`You were removed from the group ${name}.`);
+    if (!consumeSelfRemoved(id) && settings.store.groups) notify(`You were removed from the group ${name}.`, undefined, icon);
 }
 
 async function syncAndRunChecks() {
@@ -101,6 +116,14 @@ async function syncAndRunChecks() {
         if (!active) return;
         me = user.body.id as string;
         const old = storage.get<Lists | undefined>(me);
+        guildIcons.clear();
+        groupIcons.clear();
+        for (const g of guilds.body as Array<{ id: string; icon?: string | null; }>) {
+            if (g.icon) guildIcons.set(g.id, `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png`);
+        }
+        for (const ch of channels.body as Group[]) {
+            if (ch.type === 3 && ch.icon) groupIcons.set(ch.id, `https://cdn.discordapp.com/channel-icons/${ch.id}/${ch.icon}.png`);
+        }
         lists = {
             guilds: Object.fromEntries(guilds.body.map((guild: { id: string; name: string; }) => [guild.id, guild.name])),
             groups: Object.fromEntries(channels.body.filter((channel: Group) => channel.type === 3).map((group: Group) => [group.id, groupName(group)])),
@@ -151,35 +174,66 @@ definePlugin({
     },
     stop() {
         active = false;
+        checking = false;
         clearTimeout(initialCheck);
+        initialCheck = undefined;
+        for (const timer of selfRemovedTimers.values()) clearTimeout(timer);
+        selfRemovedTimers.clear();
         selfRemoved.clear();
+        guildIcons.clear();
+        groupIcons.clear();
+        me = undefined;
+        lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
     },
     onBeforeRestRequest(request) {
         if (request.method !== "DELETE") return;
-        const id = /^\/users\/@me\/(?:relationships|guilds)\/(\d+)$/.exec(request.url)?.[1]
-            ?? /^\/channels\/(\d+)$/.exec(request.url)?.[1];
+        const match = /(?:^|\/api\/v\d+)\/(?:users\/@me\/(?:relationships|guilds)|channels)\/(\d+)(?:\?|$)/.exec(request.url);
+        const id = match?.[1];
         if (!id) return;
         selfRemoved.add(id);
-        setTimeout(() => selfRemoved.delete(id), 10000);
+        const prev = selfRemovedTimers.get(id);
+        if (prev !== undefined) clearTimeout(prev);
+        selfRemovedTimers.set(id, setTimeout(() => {
+            selfRemoved.delete(id);
+            selfRemovedTimers.delete(id);
+        }, 10000));
     },
     gateway: {
         READY: syncAndRunChecks,
-        GUILD_CREATE(guild: { id: string; name?: string; properties?: { name: string; }; unavailable?: boolean; }) {
+        GUILD_CREATE(guild: { id: string; name?: string; icon?: string | null; properties?: { name: string; icon?: string | null; }; unavailable?: boolean; }) {
             const name = guild.properties?.name ?? guild.name;
             if (guild.unavailable || !name) return;
             lists.guilds[guild.id] = name;
+            const icon = guild.properties?.icon ?? guild.icon;
+            if (icon) guildIcons.set(guild.id, `https://cdn.discordapp.com/icons/${guild.id}/${icon}.png`);
+            save();
+        },
+        GUILD_UPDATE(guild: { id: string; name?: string; icon?: string | null; }) {
+            if (!guild?.id || !guild.name || !(guild.id in lists.guilds)) return;
+            lists.guilds[guild.id] = guild.name;
+            if (guild.icon) guildIcons.set(guild.id, `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png`);
             save();
         },
         GUILD_DELETE({ id, unavailable }: { id: string; unavailable?: boolean; }) {
             const name = lists.guilds[id];
             if (unavailable || name == null) return;
+            const icon = guildIcons.get(id);
             delete lists.guilds[id];
+            guildIcons.delete(id);
             save();
-            if (!selfRemoved.delete(id) && settings.store.servers) notify(`You were removed from the server ${name}.`);
+            if (!consumeSelfRemoved(id) && settings.store.servers) notify(`You were removed from the server ${name}.`, undefined, icon);
         },
         CHANNEL_CREATE(channel: Group) {
             if (channel.type !== 3) return;
             lists.groups[channel.id] = groupName(channel);
+            if (channel.icon) groupIcons.set(channel.id, `https://cdn.discordapp.com/channel-icons/${channel.id}/${channel.icon}.png`);
+            save();
+        },
+        CHANNEL_UPDATE(channel: Group) {
+            if (channel.type !== 3 || !(channel.id in lists.groups)) return;
+            const updated = groupName(channel);
+            if (updated) lists.groups[channel.id] = updated;
+            if (channel.icon) groupIcons.set(channel.id, `https://cdn.discordapp.com/channel-icons/${channel.id}/${channel.icon}.png`);
             save();
         },
         CHANNEL_DELETE({ id, type }: Group) {
@@ -203,7 +257,7 @@ definePlugin({
             delete lists.friends[id];
             delete lists.requests[id];
             save();
-            if (selfRemoved.delete(id) || name == null) return;
+            if (consumeSelfRemoved(id) || name == null) return;
             if ((type === 1 || wasFriend) && settings.store.friends) notify(`${name} removed you as a friend.`, id);
             else if ((type === 3 || wasIncoming) && settings.store.friendRequestCancels) notify(`Friend request from ${name} has been revoked.`, id);
         },

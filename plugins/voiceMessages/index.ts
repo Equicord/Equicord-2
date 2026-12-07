@@ -30,7 +30,7 @@ definePlugin({
         removeMenu = ui.contextMenus.add("channel-attach", {
             icon: "icons/Microphone.svg",
             id: "vc-send-vmsg",
-            label: "Send Audio Link",
+            label: "Send Voice Message",
             onClick(event) {
                 const ch = event.channelId ? stores.channel(event.channelId) : undefined;
                 const chLabel = ch?.name ? `#${ch.name}` : (event.channelId || "current channel");
@@ -39,9 +39,9 @@ definePlugin({
                 const audioSettings = `Noise Suppression: ${settings.store.noiseSuppression ? "On" : "Off"} | Echo Cancellation: ${settings.store.echoCancellation ? "On" : "Off"}`;
                 if (event.channelId && isAudioUrl) {
                     ui.modals.confirm({
-                        title: `Send Audio to ${chLabel}`,
+                        title: `Send Voice Message to ${chLabel}`,
                         body: `${audioSettings}\n\nSend audio link from clipboard?\n${clip}`,
-                        confirmText: "Send Audio Link",
+                        confirmText: "Send Voice Message",
                         onConfirm() {
                             void RestAPI.post({
                                 url: `/channels/${event.channelId}/messages`,
@@ -54,10 +54,11 @@ definePlugin({
                     return;
                 }
                 ui.modals.confirm({
-                    title: `Voice Messages — ${chLabel}`,
+                    title: `Record Voice Message — ${chLabel}`,
                     body: [
                         audioSettings,
                         "",
+                        "Native microphone capture & OggOpus attachment upload require native recorder support.",
                         "Tip: copy an audio URL (.ogg/.opus/.mp3/.wav) to your clipboard and click Send Voice Message again to post it here.",
                     ].join("\n"),
                     confirmText: settings.store.noiseSuppression ? "Disable Noise Suppression" : "Enable Noise Suppression",

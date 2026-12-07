@@ -1,21 +1,29 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, stores, ui, native } = equicord;
+
+const DisplayStyle = {
+    Tooltip: "tooltip",
+    Inline: "ssalggnikool",
+} as const;
 
 const settings = definePluginSettings({
     displayStyle: {
         description: "How to display the timeout duration",
         type: OptionType.SELECT,
         options: [
-            { label: "In the Tooltip", value: "tooltip" },
-            { label: "Next to the timeout icon", value: "ssalggnikool", default: true },
+            { label: "In the Tooltip", value: DisplayStyle.Tooltip },
+            { label: "Next to the timeout icon", value: DisplayStyle.Inline, default: true },
         ],
     },
 });
 
 const timeouts = new Map<string, number>(); // guildId:userId -> epoch ms
+let removeDeco: (() => void) | null = null;
 
 function recordMember(guildId: string, m: Record<string, any>): void {
-    const uid = m?.user?.id;
-    if (typeof uid !== "string") return;
+    const uid = m?.user?.id ?? m?.user_id;
+    if (typeof uid !== "string" || !uid) return;
     const key = `${guildId}:${uid}`;
     if (typeof m.communication_disabled_until === "string") {
         const until = Date.parse(m.communication_disabled_until);
@@ -25,6 +33,14 @@ function recordMember(guildId: string, m: Record<string, any>): void {
         }
     }
     timeouts.delete(key);
+}
+
+function hydrateFromStores(): void {
+    for (const g of stores.guilds()) {
+        if (typeof g?.id === "string" && Array.isArray(g.members)) {
+            for (const m of g.members) recordMember(g.id, m);
+        }
+    }
 }
 
 function formatRemaining(ms: number): string {
@@ -39,6 +55,31 @@ function formatRemaining(ms: number): string {
     return `${s}s`;
 }
 
+function enrichMessage(msg: Record<string, any>): boolean {
+    if (typeof msg?.guild_id !== "string" || typeof msg?.author?.id !== "string") return false;
+    const key = `${msg.guild_id}:${msg.author.id}`;
+    if (msg.member && typeof msg.member === "object" && "communication_disabled_until" in msg.member) {
+        recordMember(msg.guild_id, { ...msg.member, user: msg.author });
+    }
+    if (settings.store.displayStyle === DisplayStyle.Tooltip) return false;
+    const until = timeouts.get(key);
+    if (!until) return false;
+    const rem = until - Date.now();
+    if (rem <= 0) {
+        timeouts.delete(key);
+        return false;
+    }
+    const badge = `[timed out: ${formatRemaining(rem)}]`;
+    if (msg.member && typeof msg.member === "object") {
+        const base = msg.member.nick || msg.author.global_name || msg.author.username || "";
+        if (base && !base.includes("[timed out:")) {
+            msg.member.nick = `${base} ${badge}`;
+            return true;
+        }
+    }
+    return false;
+}
+
 definePlugin({
     name: "ShowTimeoutDuration",
     description: "Shows how much longer a user's timeout will last, either in the timeout icon tooltip or next to it",
@@ -49,12 +90,42 @@ definePlugin({
     tags: ["Servers", "Utility"],
     settings,
 
+    start() {
+        hydrateFromStores();
+        removeDeco = ui.messageDecorations.add("show-timeout-duration", {
+            icon: "icons/ClockWarning.svg",
+            label: "Timeout Remaining",
+            tooltip: "Check user's remaining timeout duration",
+            async onClick(event) {
+                const msg = await getContextMessage(event);
+                const userId = msg?.author?.id || event.userId;
+                const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
+                if (!userId || !guildId) {
+                    native.showToast?.("ShowTimeoutDuration: no server member context.", "info");
+                    return;
+                }
+                const until = timeouts.get(`${guildId}:${userId}`);
+                if (!until || until <= Date.now()) {
+                    timeouts.delete(`${guildId}:${userId}`);
+                    native.showToast?.("This user is not currently timed out.", "info");
+                    return;
+                }
+                const user = stores.user(userId);
+                const name = user?.global_name || user?.username || msg?.author?.username || userId;
+                const rem = formatRemaining(until - Date.now());
+                native.showToast?.(`${name}: ${rem} timeout remaining (ends ${new Date(until).toLocaleString()})`, "warning");
+            },
+        });
+    },
+
     stop() {
+        removeDeco?.();
+        removeDeco = null;
         timeouts.clear();
     },
 
     gateway: {
-        READY(data: { guilds?: Record<string, any>[] }) {
+        READY(data: { guilds?: Record<string, any>[]; }) {
             if (!Array.isArray(data?.guilds)) return;
             for (const g of data.guilds) {
                 if (typeof g?.id === "string" && Array.isArray(g.members)) {
@@ -67,29 +138,37 @@ definePlugin({
                 for (const m of g.members) recordMember(g.id, m);
             }
         },
+        GUILD_MEMBER_ADD(m: Record<string, any>) {
+            if (typeof m?.guild_id === "string") recordMember(m.guild_id, m);
+        },
         GUILD_MEMBER_UPDATE(m: Record<string, any>) {
             if (typeof m?.guild_id === "string") recordMember(m.guild_id, m);
+        },
+        GUILD_MEMBERS_CHUNK(data: Record<string, any>) {
+            if (typeof data?.guild_id === "string" && Array.isArray(data.members)) {
+                for (const m of data.members) recordMember(data.guild_id, m);
+            }
+        },
+        GUILD_MEMBER_LIST_UPDATE(data: Record<string, any>) {
+            const guildId = typeof data?.guild_id === "string" ? data.guild_id : "";
+            if (!guildId || !Array.isArray(data?.ops)) return;
+            for (const op of data.ops) {
+                if (op?.item?.member) recordMember(guildId, op.item.member);
+                if (Array.isArray(op?.items)) {
+                    for (const item of op.items) {
+                        if (item?.member) recordMember(guildId, item.member);
+                    }
+                }
+            }
         },
     },
 
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
-            if (typeof msg?.guild_id !== "string" || typeof msg?.author?.id !== "string") return;
-            const until = timeouts.get(`${msg.guild_id}:${msg.author.id}`);
-            if (!until) return;
-            const rem = until - Date.now();
-            if (rem <= 0) {
-                timeouts.delete(`${msg.guild_id}:${msg.author.id}`);
-                return;
-            }
-            const badge = `[timed out: ${formatRemaining(rem)}]`;
-            if (msg.member && typeof msg.member === "object") {
-                const base = msg.member.nick || msg.author.global_name || msg.author.username || "";
-                if (base && !base.includes("[timed out:")) {
-                    msg.member.nick = `${base} ${badge}`;
-                    return msg;
-                }
-            }
+            if (enrichMessage(msg)) return msg;
+        },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            if (enrichMessage(msg)) return msg;
         },
     },
 });

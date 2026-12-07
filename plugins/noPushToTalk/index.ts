@@ -2,7 +2,21 @@ const { definePlugin } = equicord;
 
 const USE_VAD = 1n << 25n;
 
-function allowVadOnChannel(ch: Record<string, any>): boolean {
+function patchRole(r: Record<string, any> | undefined): boolean {
+    if (!r || r.permissions === undefined || r.permissions === null) return false;
+    try {
+        const perms = BigInt(r.permissions);
+        if ((perms & USE_VAD) === 0n) {
+            r.permissions = (perms | USE_VAD).toString();
+            return true;
+        }
+    } catch {
+        // Ignore malformed bitfields.
+    }
+    return false;
+}
+
+function allowVadOnChannel(ch: Record<string, any> | undefined): boolean {
     if (!ch || !Array.isArray(ch.permission_overwrites)) return false;
     let changed = false;
     for (const ow of ch.permission_overwrites) {
@@ -20,21 +34,15 @@ function allowVadOnChannel(ch: Record<string, any>): boolean {
     return changed;
 }
 
-function patchGuild(g: Record<string, any>): boolean {
+function patchGuild(g: Record<string, any> | undefined): boolean {
+    if (!g || typeof g !== "object") return false;
     let changed = false;
-    if (Array.isArray(g?.roles)) {
+    if (Array.isArray(g.roles)) {
         for (const r of g.roles) {
-            if (!r || r.permissions === undefined) continue;
-            try {
-                const perms = BigInt(r.permissions);
-                if ((perms & USE_VAD) === 0n) {
-                    r.permissions = (perms | USE_VAD).toString();
-                    changed = true;
-                }
-            } catch {}
+            if (patchRole(r)) changed = true;
         }
     }
-    if (Array.isArray(g?.channels)) {
+    if (Array.isArray(g.channels)) {
         for (const ch of g.channels) {
             if (allowVadOnChannel(ch)) changed = true;
         }
@@ -59,6 +67,15 @@ definePlugin({
         },
         GUILD_CREATE(g: Record<string, any>) {
             if (patchGuild(g)) return g;
+        },
+        GUILD_UPDATE(g: Record<string, any>) {
+            if (patchGuild(g)) return g;
+        },
+        GUILD_ROLE_CREATE(data: Record<string, any>) {
+            if (patchRole(data?.role)) return data;
+        },
+        GUILD_ROLE_UPDATE(data: Record<string, any>) {
+            if (patchRole(data?.role)) return data;
         },
         CHANNEL_CREATE(ch: Record<string, any>) {
             if (allowVadOnChannel(ch)) return ch;

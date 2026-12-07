@@ -2,23 +2,97 @@ const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
 
 const cleanups: (() => void)[] = [];
 
+const YOUTUBE_RE = /(https?:\/\/)?(?:m\.|www\.)?(youtu\.be|youtube\.com)\/(embed\/|v\/|watch\?v=|watch\?.+&v=|shorts\/)?((\w|-){11})(?:\S+)?/;
+const START_PARAM_RE = /^(?:(\d+h)?(\d+m)?(\d+s)?(\d+)?)?$/;
+const URL_RE = /https?:\/\/[^\s<>]+/g;
+
 function normalizeUrl(value: string): string {
     try {
-        const url = new URL(value);
-        if (url.protocol !== "https:" && url.protocol !== "http:") return "";
-        if (url.hostname === "x.com" || url.hostname === "www.x.com") url.hostname = "twitter.com";
-        if (url.hostname === "tiktok.com" || url.hostname === "www.tiktok.com") {
-            url.searchParams.set("enable_tiktok_webview", "true");
+        const parsed = new URL(value);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+        let url = parsed.href;
+
+        // Normalize YouTube links to https://www.youtube.com/watch?v=<id>(&start=<seconds>)
+        if (YOUTUBE_RE.test(url)) {
+            const params = new URLSearchParams(parsed.search);
+            let start = 0;
+            const startParam = params.get("start") || params.get("t");
+            if (startParam && START_PARAM_RE.test(startParam)) {
+                const hours = startParam.match(/(\d+)h/);
+                const minutes = startParam.match(/(\d+)m/);
+                const seconds = startParam.match(/(\d+)s/);
+                const unqualified = startParam.match(/(\d+)$/);
+                if (hours) start += parseInt(hours[1], 10) * 3600;
+                if (minutes) start += parseInt(minutes[1], 10) * 60;
+                if (seconds) start += parseInt(seconds[1], 10);
+                if (unqualified) start += parseInt(unqualified[1], 10);
+            }
+            url = url.replace(YOUTUBE_RE, `https://www.youtube.com/watch?v=$4${start ? `&start=${start}` : ""}`);
         }
-        return url.href;
+
+        const out = new URL(url);
+        if (out.hostname === "x.com" || out.hostname === "www.x.com") out.hostname = "twitter.com";
+        if ((out.hostname === "tiktok.com" || out.hostname === "www.tiktok.com") && !out.searchParams.has("enable_tiktok_webview")) {
+            out.searchParams.append("enable_tiktok_webview", "true");
+        }
+        return out.href;
     } catch {
         return "";
     }
 }
 
 function getMessageLinks(message: Record<string, any>): string[] {
-    const links = String(message.content ?? "").match(/https?:\/\/[^\s<>]+/g) ?? [];
-    return [...new Set(links.map(normalizeUrl).filter(Boolean))];
+    const raw: string[] = [];
+    const content = String(message.content ?? "");
+    const contentMatches = content.match(URL_RE);
+    if (contentMatches) raw.push(...contentMatches);
+
+    const embeds: Record<string, any>[] = Array.isArray(message.embeds) ? message.embeds : [];
+    for (const embed of embeds) {
+        const desc = String(embed?.rawDescription ?? embed?.description ?? "");
+        const descMatches = desc.match(URL_RE);
+        if (descMatches) raw.push(...descMatches);
+        if (Array.isArray(embed?.fields)) {
+            for (const field of embed.fields) {
+                const fieldMatches = String(field?.value ?? "").match(URL_RE);
+                if (fieldMatches) raw.push(...fieldMatches);
+            }
+        }
+    }
+
+    return [...new Set(raw.map(normalizeUrl).filter(Boolean))];
+}
+
+function getExistingEmbedUrls(message: Record<string, any>): Set<string> {
+    const urls = new Set<string>();
+    const embeds: Record<string, any>[] = Array.isArray(message.embeds) ? message.embeds : [];
+    for (const embed of embeds) {
+        const n = normalizeUrl(embed?.url ?? "");
+        if (n) urls.add(n);
+    }
+    const attachments: Record<string, any>[] = Array.isArray(message.attachments) ? message.attachments : [];
+    for (const att of attachments) {
+        const n = normalizeUrl(att?.url ?? "");
+        if (n) urls.add(n);
+    }
+    return urls;
+}
+
+function isUrlInMessage(message: Record<string, any>, normalizedTarget: string): boolean {
+    const content = String(message.content ?? "");
+    for (const u of content.match(URL_RE) ?? []) {
+        if (u === normalizedTarget || normalizeUrl(u) === normalizedTarget) return true;
+    }
+    const embeds: Record<string, any>[] = Array.isArray(message.embeds) ? message.embeds : [];
+    for (const embed of embeds) {
+        if (normalizeUrl(embed?.url ?? "") === normalizedTarget) continue;
+        const desc = String(embed?.rawDescription ?? embed?.description ?? "");
+        if (desc.includes(normalizedTarget)) return true;
+        if (Array.isArray(embed?.fields) && embed.fields.some((f: any) => String(f?.value ?? "").includes(normalizedTarget))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 async function loadMessage(channelId: string, messageId: string): Promise<Record<string, any> | undefined> {
@@ -28,22 +102,22 @@ async function loadMessage(channelId: string, messageId: string): Promise<Record
         url: `/channels/${channelId}/messages`,
         query: { around: messageId, limit: 1 },
     });
-    return body?.find(message => message.id === messageId);
+    return Array.isArray(body) ? body.find(message => message.id === messageId) : undefined;
 }
 
 async function updateEmbeds(channelId: string, messageId: string, mode: "show" | "remove", selectedUrl?: string): Promise<string> {
     const message = await loadMessage(channelId, messageId);
     if (!message) return "Could not load that message.";
     const embeds: Record<string, any>[] = Array.isArray(message.embeds) ? message.embeds : [];
-    const existingUrls = new Set(embeds.map(embed => normalizeUrl(embed.url ?? "")));
+    const existingUrls = getExistingEmbedUrls(message);
     const links = getMessageLinks(message);
     const url = selectedUrl ? normalizeUrl(selectedUrl) : links.find(link => existingUrls.has(link) === (mode === "remove"));
     if (!url) return mode === "show" ? "No link without a preview was found." : "No removable link preview was found.";
 
     if (mode === "remove") {
-        if (!links.includes(url) || !existingUrls.has(url)) return "No removable link preview was found.";
+        if (!isUrlInMessage(message, url) || !existingUrls.has(url)) return "No removable link preview was found.";
         return messages.updateMessage(channelId, messageId, {
-            embeds: embeds.filter(embed => normalizeUrl(embed.url ?? "") !== url),
+            embeds: embeds.filter(embed => normalizeUrl(embed?.url ?? "") !== url),
         }) ? "Removed the local embed." : "The message is unavailable in the local cache.";
     }
 
@@ -51,13 +125,21 @@ async function updateEmbeds(channelId: string, messageId: string, mode: "show" |
         url: "/unfurler/embed-urls",
         body: { urls: [url] },
     });
-    const added = body?.embeds?.filter(embed => !existingUrls.has(normalizeUrl(embed.url ?? ""))) ?? [];
-    if (!added.length) return "Discord did not return a preview for that link.";
+    const added = body?.embeds?.filter(embed => !existingUrls.has(normalizeUrl(embed?.url ?? ""))) ?? [];
+    if (!added.length) return "No embeds found";
+
     const latest = stores.message(channelId, messageId);
     const currentEmbeds: Record<string, any>[] = Array.isArray(latest?.embeds) ? latest.embeds : embeds;
-    const latestUrls = new Set(currentEmbeds.map(embed => normalizeUrl(embed.url ?? "")));
-    const nextEmbeds = [...currentEmbeds, ...added.filter(embed => !latestUrls.has(normalizeUrl(embed.url ?? "")))];
-    return messages.updateMessage(channelId, messageId, { embeds: nextEmbeds })
+    const latestUrls = new Set(currentEmbeds.map(embed => normalizeUrl(embed?.url ?? "")));
+    const nextEmbeds = [...currentEmbeds, ...added.filter(embed => !latestUrls.has(normalizeUrl(embed?.url ?? "")))];
+    const content = String(latest?.content ?? message.content ?? "");
+    nextEmbeds.sort((a, b) => content.indexOf(String(a?.url ?? "")) - content.indexOf(String(b?.url ?? "")));
+
+    const currentFlags = Number(latest?.flags ?? message.flags ?? 0);
+    const patch: Record<string, any> = { embeds: nextEmbeds };
+    if ((currentFlags & 4) !== 0) patch.flags = currentFlags & ~4;
+
+    return messages.updateMessage(channelId, messageId, patch)
         ? "Added the local embed."
         : "The message is unavailable in the local cache.";
 }
@@ -71,7 +153,7 @@ function onEmbedAction(mode: "show" | "remove") {
         try {
             native.showToast?.(await updateEmbeds(event.channelId, event.messageId, mode, event.value));
         } catch {
-            native.showToast?.("Could not update the local embed.", "danger");
+            native.showToast?.("Failed to get embed", "danger");
         }
     };
 }
@@ -115,7 +197,7 @@ definePlugin({
                 if (!/^\d+$/.test(messageId)) return { reply: "Usage: /showembeds <messageId>" };
                 void updateEmbeds(ctx.channelId, messageId, "show")
                     .then(result => messages.sendBotMessage(ctx.channelId, result))
-                    .catch(() => messages.sendBotMessage(ctx.channelId, "Could not load a link preview."));
+                    .catch(() => messages.sendBotMessage(ctx.channelId, "Failed to get embed"));
                 return { cancel: true };
             },
         },

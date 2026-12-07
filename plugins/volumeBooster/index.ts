@@ -3,7 +3,7 @@ const { OptionType, definePlugin, definePluginSettings } = equicord;
 const settings = definePluginSettings({
     multiplier: {
         // The native VolumeBooster hook reads this setting directly.
-        description: "Multiply the maximum volume for voice users and streams.",
+        description: "Volume Multiplier",
         type: OptionType.SLIDER,
         markers: [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5],
         default: 2,

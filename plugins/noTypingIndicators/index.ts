@@ -20,7 +20,8 @@ definePlugin({
     tags: ["Chat"],
     settings,
     gatewayBefore: {
-        TYPING_START(data: { guild_id?: string; }) {
+        TYPING_START(data: { guild_id?: string | null; } | null | undefined) {
+            if (!data) return;
             if (data.guild_id ? settings.store.servers : settings.store.directMessages) return false;
         },
     },

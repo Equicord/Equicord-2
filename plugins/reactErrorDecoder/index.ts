@@ -16,6 +16,27 @@ async function ensureCodes(): Promise<Record<string, string> | null> {
     return errorCodes;
 }
 
+function parseErrorInput(rawArgs: string, args: readonly string[]): { code: string; extraArgs: string[]; } | null {
+    const first = args[0]?.trim();
+    if (!first) return null;
+    if (/^https?:\/\//i.test(first)) {
+        try {
+            const url = new URL(first);
+            const fromQuery = url.searchParams.get("invariant");
+            const pathCode = url.pathname.match(/\/errors\/(\d+)/)?.[1];
+            const code = fromQuery || pathCode;
+            if (code) {
+                const urlArgs = url.searchParams.getAll("args[]");
+                return { code, extraArgs: urlArgs.length ? urlArgs : args.slice(1) };
+            }
+        } catch {
+            // fall through
+        }
+    }
+    const cleanCode = first.replace(/^#/, "");
+    return { code: cleanCode, extraArgs: args.slice(1) };
+}
+
 definePlugin({
     name: "ReactErrorDecoder",
     description: 'Replaces "Minified React Error" with the actual error.',
@@ -32,14 +53,15 @@ definePlugin({
     commands: [
         {
             name: "reacterror",
-            description: "Decode a Minified React Error code (usage: /reacterror <code> [arg1 ...])",
+            description: "Decode a Minified React Error code or react.dev/errors URL",
+            usage: "/reacterror <code|url> [args...]",
             execute(ctx) {
-                const code = ctx.args[0];
-                if (!code) {
-                    messages.sendBotMessage(ctx.channelId, "Usage: `/reacterror <code> [args...]`");
+                const parsed = parseErrorInput(ctx.rawArgs, ctx.args);
+                if (!parsed) {
+                    messages.sendBotMessage(ctx.channelId, "Usage: `/reacterror <code|url> [args...]`");
                     return { cancel: true };
                 }
-                const extraArgs = ctx.args.slice(1);
+                const { code, extraArgs } = parsed;
                 void ensureCodes().then(codes => {
                     const tpl = codes?.[code];
                     if (!tpl) {

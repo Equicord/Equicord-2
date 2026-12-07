@@ -4,25 +4,44 @@ let removeSection: (() => void) | null = null;
 
 function recipientIds(channel: Record<string, any>): string[] {
     if (Array.isArray(channel.recipient_ids)) return channel.recipient_ids.map(String);
-    return Array.isArray(channel.recipients) ? channel.recipients.map(recipient => String(recipient.id)) : [];
+    return Array.isArray(channel.recipients)
+        ? channel.recipients
+            .map(r => (typeof r === "string" ? r : r?.id))
+            .filter(Boolean)
+            .map(String)
+        : [];
 }
 
-function findMutualGroupDMs(userId: string) {
+function snowflakeOrder(value: unknown): bigint {
+    try {
+        return BigInt(String(value ?? "0"));
+    } catch {
+        return 0n;
+    }
+}
+
+function findMutualGroupDMs(userId: string): Record<string, any>[] {
     return stores.channels()
         .filter(channel => channel.type === 3 && recipientIds(channel).includes(userId))
-        .sort((a, b) => String(b.last_message_id ?? b.id).localeCompare(
-            String(a.last_message_id ?? a.id), undefined, { numeric: true },
-        ));
+        .sort((a, b) => {
+            const bi = snowflakeOrder(b.last_message_id ?? b.id);
+            const ai = snowflakeOrder(a.last_message_id ?? a.id);
+            return bi > ai ? 1 : bi < ai ? -1 : 0;
+        });
 }
 
 function formatGroupDMLines(gdms: Record<string, any>[]): string[] {
+    const meId = stores.me()?.id ? String(stores.me()!.id) : "";
     return gdms.map(channel => {
         const ids = recipientIds(channel);
-        const names = ids.map(id => {
-            const user = stores.user(id);
-            return stores.relationship(id)?.nickname || user?.global_name || user?.username || id;
-        });
-        return `${channel.name || names.join(", ")} · ${ids.length + 1} members`;
+        const names = ids
+            .filter(id => id !== meId)
+            .map(id => {
+                const user = stores.user(id);
+                return stores.relationship(id)?.nickname || user?.global_name || user?.username || id;
+            });
+        const totalMembers = new Set([...ids, ...(meId ? [meId] : [])]).size;
+        return `${channel.name || names.join(", ")} · ${totalMembers} Members`;
     });
 }
 
@@ -36,6 +55,8 @@ definePlugin({
         removeSection = ui.profileSections.add("mutual-group-dms", {
             icon: "icons/Friends.svg",
             label: "Mutual Group DMs",
+            tooltip: "View shared group conversations",
+            color: "default",
             onClick(event) {
                 const userId = event.userId
                     || (event.channelId && event.messageId
@@ -46,17 +67,19 @@ definePlugin({
                     return;
                 }
                 const user = stores.user(userId);
-                if (user?.bot || userId === stores.me()?.id) return;
+                if (user?.bot || userId === String(stores.me()?.id ?? "")) {
+                    native.showToast?.("Mutual Group DMs are not available for bots or your own profile.", "info");
+                    return;
+                }
                 const label = String(user?.global_name || user?.username || userId);
                 const gdms = findMutualGroupDMs(userId);
                 if (!gdms.length) {
-                    native.showToast?.(`No cached mutual Group DMs with ${label}.`, "info");
+                    native.showToast?.(`You don't have any group chats in common with ${label}.`, "info");
                     return;
                 }
                 const lines = formatGroupDMLines(gdms);
-                ui.profileSections.update("mutual-group-dms", { tooltip: "View shared group conversations" });
                 ui.modals.confirm({
-                    title: `Mutual Group DMs with ${label} (${gdms.length})`,
+                    title: `${gdms.length} Mutual Group${gdms.length !== 1 ? "s" : ""} with ${label}`,
                     body: lines.join("\n"),
                     confirmText: "Open Most Recent Group",
                     onConfirm() {
@@ -86,7 +109,9 @@ definePlugin({
                 const lines = formatGroupDMLines(findMutualGroupDMs(userId));
                 messages.sendBotMessage(
                     ctx.channelId,
-                    lines.length ? `Mutual Group DMs with ${userId}:\n${lines.join("\n")}` : `No cached mutual Group DMs with ${userId}.`,
+                    lines.length
+                        ? `Mutual Group DMs with ${userId} (${lines.length}):\n${lines.join("\n")}`
+                        : `You don't have any group chats in common with ${userId}.`,
                 );
                 return { cancel: true };
             },

@@ -1,14 +1,21 @@
 const { definePlugin } = equicord;
 
-const MASKED_LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
+// Matches fenced code blocks, inline code spans, or markdown masked links `[label](url)` / `[label](<url>)`
+// (supporting one level of balanced parentheses in URLs such as Wikipedia articles).
+const TOKEN_RE = /```[\s\S]*?```|`[^`\n]+`|\[([^\]]+)\]\((<?)(https?:\/\/(?:[^)\s>(]|\([^)\s>]*\))+)(>?)\)/g;
 
 function unmaskRedundantLinks(content: string): string {
-    return content.replace(MASKED_LINK_RE, (full, label: string, url: string) => {
-        // When text matches the URL or looks like accidental masked paste, unwrap cleanly.
-        const trimmed = label.trim();
-        if (trimmed === url || /^https?:\/\//i.test(trimmed)) return url;
-        return full;
-    });
+    return content.replace(
+        TOKEN_RE,
+        (full, label: string | undefined, openAngle: string | undefined, url: string | undefined, closeAngle: string | undefined) => {
+            if (label === undefined || url === undefined) return full;
+            const trimmed = label.trim().replace(/^<|>$/g, "");
+            if (trimmed === url || /^https?:\/\//i.test(trimmed)) {
+                return openAngle === "<" && closeAngle === ">" ? `<${url}>` : url;
+            }
+            return full;
+        },
+    );
 }
 
 definePlugin({

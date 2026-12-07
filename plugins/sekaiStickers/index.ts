@@ -23,6 +23,7 @@ definePlugin({
         removeBtn = ui.chatButtons.add("sekai-stickers", {
             icon: "icons/StickerPlus.svg",
             label: "Sekai Stickers",
+            tooltip: "Sekai Stickers",
             onClick() {
                 ui.modals.confirm({
                     title: "Sekai Stickers",

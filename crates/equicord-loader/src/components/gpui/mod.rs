@@ -18,6 +18,7 @@ pub use widgets::Choice;
 
 #[repr(C, align(16))]
 pub struct Div([u8; 0x88]);
+pub type Action = (&'static str, &'static str, f32, fn());
 
 #[repr(C, align(16))]
 struct Switch([u8; 0x258]);
@@ -382,7 +383,7 @@ fn prepare_overlay(image: &Image, style_mut: usize) -> Result<(usize, usize), St
         .into_iter()
         .flat_map(|location| image.lea_refs(location))
         .filter_map(|site| image.function_start(site))
-        .flat_map(|deferred| modal::callers(image, deferred))
+        .flat_map(|deferred| image.callers(deferred))
         .collect();
     let [site] = sites[..] else {
         return Err(format!("deferred() caller not unique ({} matches)", sites.len()));
@@ -654,7 +655,7 @@ pub fn prepare(image: &Image, developer_mode: usize) -> Result<(), String> {
 fn prepare_controls(image: &Image, developer_mode: usize) -> Result<(), String> {
     let basics = BASICS.get().ok_or("GPUI builders not located")?;
     let controls = controls(image, developer_mode, basics)?;
-    artwork::prepare(image, controls.builders.allocate)?;
+    artwork::ready(controls.builders.allocate);
     match prepare_hover(image, basics.text_block) {
         Ok(hover) => {
             let _ = HOVER.set(hover);
@@ -1224,12 +1225,7 @@ impl Gpui {
         out
     }
 
-    pub fn action_row(
-        &self,
-        equal_width: bool,
-        backplate: Option<[f32; 4]>,
-        actions: &[(&'static str, &'static str, f32, fn())],
-    ) -> Div {
+    pub fn action_row(&self, equal_width: bool, backplate: Option<[f32; 4]>, actions: &[Action]) -> Div {
         let mut row = self.style(self.flex(self.div()), |style| {
             if cfg!(windows) {
                 style.px::<2>(style.layout.gap, if equal_width { 0.0 } else { 8.0 });
@@ -1406,6 +1402,7 @@ impl Gpui {
         out
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub fn into_any(&self, mut d: Div, sret: *mut u8) {
         // SAFETY: sret points at the 32-byte AnyElement slot handed to the hook.
         unsafe {

@@ -47,6 +47,19 @@ definePlugin({
             }
             if (changed) return data;
         },
+        READY_SUPPLEMENTAL(data: any) {
+            let changed = false;
+            if (Array.isArray(data?.guilds)) {
+                for (const g of data.guilds) {
+                    if (Array.isArray(g?.voice_states)) {
+                        for (const vs of g.voice_states) {
+                            if (disableVideoInState(vs)) changed = true;
+                        }
+                    }
+                }
+            }
+            if (changed) return data;
+        },
         GUILD_CREATE(data: any) {
             let changed = false;
             if (Array.isArray(data?.voice_states)) {

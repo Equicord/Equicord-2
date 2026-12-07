@@ -6,19 +6,26 @@ const Spacing = {
     ROOMY: 2,
 } as const;
 
+let running = false;
 let removeSection: (() => void) | null = null;
+const githubOrgsCache = new Map<string, string[]>();
 
-function getEffectiveIconSize(): number {
-    return Math.max(1, Number(settings.store.iconSize) || 32);
+function getEffectiveIconSize(override?: number): number {
+    return Math.max(1, Number(override ?? settings.store.iconSize) || 32);
 }
 
-function syncSection(): void {
+function syncSection(override?: {
+    iconSize?: number;
+    iconSpacing?: number;
+    showGithubOrgs?: boolean;
+    showOnModal?: boolean;
+}): void {
     if (!removeSection) return;
     ui.profileSections.update("show-connections", {
-        iconSize: getEffectiveIconSize(),
-        iconSpacing: settings.store.iconSpacing,
-        showGithubOrgs: settings.store.showGithubOrgs,
-        showOnModal: settings.store.showOnModal,
+        iconSize: getEffectiveIconSize(override?.iconSize),
+        iconSpacing: override?.iconSpacing ?? settings.store.iconSpacing,
+        showGithubOrgs: override?.showGithubOrgs ?? settings.store.showGithubOrgs,
+        showOnModal: override?.showOnModal ?? settings.store.showOnModal,
     });
 }
 
@@ -37,6 +44,11 @@ function getPlatformUrl(account: Record<string, any>): string | null {
         case "spotify": return id ? `https://open.spotify.com/user/${id}` : null;
         case "tiktok": return name ? `https://www.tiktok.com/@${name}` : null;
         case "bluesky": return name ? `https://bsky.app/profile/${name}` : null;
+        case "instagram": return name ? `https://www.instagram.com/${name}` : null;
+        case "facebook": return id ? `https://www.facebook.com/${id}` : null;
+        case "ebay": return name ? `https://www.ebay.com/usr/${name}` : null;
+        case "soundcloud": return name ? `https://soundcloud.com/${name}` : null;
+        case "roblox": return id ? `https://www.roblox.com/users/${id}/profile` : null;
         case "xbox": return name ? `https://www.xbox.com/en-US/play/user/${name}` : null;
         case "domain": return account?.name ? `https://${String(account.name)}` : null;
         default: return null;
@@ -44,11 +56,16 @@ function getPlatformUrl(account: Record<string, any>): string | null {
 }
 
 async function fetchGithubOrgs(username: string): Promise<string[]> {
+    const key = username.toLowerCase();
+    const cached = githubOrgsCache.get(key);
+    if (cached) return cached;
     try {
         const response = await fetch(`https://api.github.com/users/${encodeURIComponent(username)}/orgs`);
         if (!response.ok) return [];
         const orgs = await response.json<{ login?: string; }[]>();
-        return Array.isArray(orgs) ? orgs.map(org => String(org?.login ?? "")).filter(Boolean) : [];
+        const list = Array.isArray(orgs) ? orgs.map(org => String(org?.login ?? "")).filter(Boolean) : [];
+        githubOrgsCache.set(key, list);
+        return list;
     } catch {
         return [];
     }
@@ -76,15 +93,18 @@ const settings = definePluginSettings({
         description: "Icon size (px)",
         default: 32,
         onChange(val: number) {
+            const clamped = val < 1 ? 1 : val;
             if (val < 1) settings.store.iconSize = 1;
-            syncSection();
+            syncSection({ iconSize: clamped });
         },
     },
     iconSpacing: {
         type: OptionType.SELECT,
         description: "Icon margin",
         default: Spacing.COZY,
-        onChange: syncSection,
+        onChange(val: number) {
+            syncSection({ iconSpacing: val });
+        },
         options: [
             { label: "Compact", value: Spacing.COMPACT },
             { label: "Cozy", value: Spacing.COZY, default: true },
@@ -95,13 +115,17 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show GitHub organizations the user is a member of",
         default: true,
-        onChange: syncSection,
+        onChange(val: boolean) {
+            syncSection({ showGithubOrgs: val });
+        },
     },
     showOnModal: {
         type: OptionType.BOOLEAN,
         description: "Show connected accounts in the full-size profile modal",
         default: true,
-        onChange: syncSection,
+        onChange(val: boolean) {
+            syncSection({ showOnModal: val });
+        },
     },
 });
 
@@ -113,6 +137,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         removeSection = ui.profileSections.add("show-connections", {
             icon: "icons/Link.svg",
             label: "Connected Accounts",
@@ -137,12 +162,14 @@ definePlugin({
                     query: event.guildId ? { guild_id: event.guildId } : undefined,
                 })
                     .then(async res => {
+                        if (!running) return;
                         const list: any[] = Array.isArray(res.body?.connected_accounts) ? res.body.connected_accounts : [];
                         if (!list.length) {
                             native.showToast?.(`No public connections for ${displayName}.`, "info");
                             return;
                         }
                         const lines = await formatConnections(list);
+                        if (!running) return;
                         ui.modals.confirm({
                             title: `Connected Accounts — ${displayName}`,
                             body: lines.join("\n"),
@@ -154,6 +181,7 @@ definePlugin({
                         });
                     })
                     .catch(() => {
+                        if (!running) return;
                         native.showToast?.(`ShowConnections: could not fetch profile for ${displayName}.`, "danger");
                     });
             },
@@ -161,8 +189,10 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         removeSection?.();
         removeSection = null;
+        githubOrgsCache.clear();
     },
 
     commands: [

@@ -11,6 +11,34 @@ interface SavedLocation {
 
 let lastLocation: SavedLocation | null = null;
 let activeNoticeId: string | null = null;
+let loadPromise: Promise<void> | null = null;
+let restoredThisSession = false;
+
+function showRestoreNotice(): void {
+    if (!lastLocation?.channelId || restoredThisSession) return;
+    const target = lastLocation;
+    const ch = stores.channel(target.channelId);
+    if (!ch && target.guildId !== "@favorites") return;
+    restoredThisSession = true;
+    const label = ch?.name ? `#${ch.name}` : (target.guildId === "@favorites" ? "Favorites" : target.channelId);
+    const jumpUrl = ch
+        ? `discord://-/channels/${target.guildId || "@me"}/${target.channelId}`
+        : `discord://-/channels/@favorites`;
+    native.showToast?.(`KeepCurrentChannel: last channel was ${label}`);
+    if (activeNoticeId) notices.dismiss(activeNoticeId);
+    activeNoticeId = notices.show({
+        type: "GENERIC",
+        message: `KeepCurrentChannel: return to your previous channel (${label})`,
+        buttonText: "Jump",
+        onOkClick() {
+            native.openExternal?.(jumpUrl);
+            if (activeNoticeId) {
+                notices.dismiss(activeNoticeId);
+                activeNoticeId = null;
+            }
+        },
+    });
+}
 
 function rememberLocation(channelId: string): void {
     if (!channelId) return;
@@ -30,11 +58,15 @@ definePlugin({
     tags: ["Utility", "Organisation"],
     authors: [{ name: "Nuckyz", id: "235834946571337729" }],
 
-    async start() {
-        const saved = await dataStore.get<SavedLocation>(STORE_KEY);
-        if (saved && typeof saved.channelId === "string") {
-            lastLocation = saved;
-        }
+    start() {
+        restoredThisSession = false;
+        loadPromise = dataStore.get<SavedLocation>(STORE_KEY).then(saved => {
+            if (saved && typeof saved.channelId === "string" && !lastLocation) {
+                lastLocation = saved;
+            }
+            if (stores.me()?.id) showRestoreNotice();
+        });
+        return loadPromise;
     },
 
     stop() {
@@ -43,6 +75,8 @@ definePlugin({
             activeNoticeId = null;
         }
         lastLocation = null;
+        loadPromise = null;
+        restoredThisSession = false;
     },
 
     onBeforeMessageSend(channelId: string) {
@@ -56,27 +90,15 @@ definePlugin({
     },
 
     gateway: {
-        READY() {
-            if (lastLocation?.channelId) {
-                const ch = stores.channel(lastLocation.channelId);
-                if (ch) {
-                    const label = ch.name ? `#${ch.name}` : lastLocation.channelId;
-                    const target = lastLocation;
-                    native.showToast?.(`KeepCurrentChannel: last channel was ${label}`);
-                    if (activeNoticeId) notices.dismiss(activeNoticeId);
-                    activeNoticeId = notices.show({
-                        type: "GENERIC",
-                        message: `KeepCurrentChannel: return to your previous channel (${label})`,
-                        buttonText: "Jump",
-                        onOkClick() {
-                            native.openExternal?.(`discord://-/channels/${target.guildId || "@me"}/${target.channelId}`);
-                            if (activeNoticeId) {
-                                notices.dismiss(activeNoticeId);
-                                activeNoticeId = null;
-                            }
-                        },
-                    });
-                }
+        async READY() {
+            if (loadPromise) await loadPromise;
+            restoredThisSession = false;
+            showRestoreNotice();
+        },
+        MESSAGE_CREATE(data: Record<string, any>) {
+            const me = stores.me();
+            if (me?.id && data?.author?.id === me.id && typeof data?.channel_id === "string") {
+                rememberLocation(data.channel_id);
             }
         },
         CHANNEL_DELETE(data: Record<string, any>) {

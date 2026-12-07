@@ -45,10 +45,12 @@ let removeMemberList: (() => void) | undefined;
 let removeNicknameIcon: (() => void) | undefined;
 let removeMessageDeco: (() => void) | undefined;
 let removeStyle: (() => void) | undefined;
+let running = false;
 
 const platforms = new Map<string, Record<string, string>>(); // userId -> { desktop: "online", ... }
 
 function syncSlots(): void {
+    if (!running) return;
     const meta = {
         icon: "icons/UserPlatform.svg",
         tooltip: "Platform Indicators",
@@ -211,11 +213,13 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         removeStyle = styles.register(STYLE_ID, STYLE_CSS);
         syncSlots();
     },
 
     stop() {
+        running = false;
         removeStyle?.();
         removeStyle = undefined;
         removeMemberList?.();
@@ -228,17 +232,32 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { user?: { id?: string }; sessions?: unknown[]; presences?: any[]; guilds?: { presences?: { user?: { id?: string }; client_status?: Record<string, unknown> }[] }[] }) {
+        READY(data: {
+            user?: { id?: string };
+            sessions?: unknown[];
+            presences?: any[];
+            merged_presences?: { friends?: any[]; guilds?: any[][] };
+            guilds?: { presences?: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[] }[];
+        }) {
             if (Array.isArray(data?.sessions)) {
                 recordOwnSessions(data.sessions, data.user?.id);
             }
             if (Array.isArray(data?.presences)) {
-                for (const p of data.presences) recordClientStatus(p?.user?.id, p?.client_status);
+                for (const p of data.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
+            }
+            if (Array.isArray(data?.merged_presences?.friends)) {
+                for (const p of data.merged_presences.friends) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
+            }
+            if (Array.isArray(data?.merged_presences?.guilds)) {
+                for (const gp of data.merged_presences.guilds) {
+                    if (!Array.isArray(gp)) continue;
+                    for (const p of gp) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
+                }
             }
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {
                     if (!Array.isArray(g?.presences)) continue;
-                    for (const p of g.presences) recordClientStatus(p?.user?.id, p?.client_status);
+                    for (const p of g.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
                 }
             }
             syncSlots();
@@ -257,6 +276,7 @@ definePlugin({
         },
         SESSIONS_REPLACE(sessions: unknown[]) {
             recordOwnSessions(sessions);
+            syncSlots();
         },
     },
 
@@ -270,14 +290,7 @@ definePlugin({
             if (keys.length === 0) return;
             const badges = platformBadges(keys);
             if (!badges) return;
-            if (msg.member && typeof msg.member === "object") {
-                const base = msg.member.nick || msg.author.global_name || msg.author.username || "";
-                if (base && !base.includes(badges)) {
-                    msg.member.nick = `${base} ${badges}`;
-                    return msg;
-                }
-            }
-            // Also update message decoration tooltip with latest observed author platforms
+            // Update message decoration tooltip with latest observed author platforms
             if (removeMessageDeco) {
                 const primary = keys[0];
                 ui.messageDecorations.update("platform-indicators", {
@@ -285,6 +298,13 @@ definePlugin({
                     tooltip: `${msg.author.global_name || msg.author.username}: ${formatPlatformTooltip(cs)}`,
                     iconOnly: true,
                 });
+            }
+            if (msg.member && typeof msg.member === "object") {
+                const base = msg.member.nick || msg.author.global_name || msg.author.username || "";
+                if (base && !base.includes(badges)) {
+                    msg.member.nick = `${base} ${badges}`;
+                    return msg;
+                }
             }
         },
     },

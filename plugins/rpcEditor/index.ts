@@ -77,6 +77,7 @@ function parseField(text: string, original: Record<string, any>): string {
         .replaceAll(":small_text:", String(original.assets?.small_text ?? ""));
 }
 
+let running = false;
 let rules: AppIdSetting[] = [];
 
 function persistRules() {
@@ -117,8 +118,15 @@ const ACTIVITY_TYPE_OPTIONS = [
     { label: "Competing", value: "5" },
 ] as const;
 
+const STREAM_URL_RE = /https?:\/\/(www\.)?(twitch\.tv|youtube\.com)\/\w+/;
+
 function renderRunningActivities(): Equicord.UiNode {
-    const acts = (stores.status()?.activities ?? []).filter((a: any) => a?.application_id);
+    const acts = (stores.status()?.activities ?? []).filter((a: any) => {
+        if (!a?.application_id) return false;
+        const flags = Number(a.flags ?? 0);
+        const isSpotify = (flags & (16 | 32)) === (16 | 32);
+        return !isSpotify;
+    });
     if (!acts.length) {
         return { type: "text", text: "Currently running activities: none detected.", color: "muted", size: 12 };
     }
@@ -164,7 +172,12 @@ const settings = definePluginSettings({
                     children.push(
                         { type: "select", id: `rpce-type-${idx}`, value: String(rule.newActivityType), options: ACTIVITY_TYPE_OPTIONS, action: `type:${idx}` },
                         ...(rule.newActivityType === 1
-                            ? [{ type: "input" as const, id: `rpce-stream-${idx}`, value: rule.newStreamUrl, placeholder: "Stream URL (Twitch or YouTube)", action: `set:${idx}:newStreamUrl` }]
+                            ? [
+                                { type: "input" as const, id: `rpce-stream-${idx}`, value: rule.newStreamUrl, placeholder: "Stream URL (Twitch or YouTube)", action: `set:${idx}:newStreamUrl` },
+                                ...(rule.newStreamUrl && !STREAM_URL_RE.test(rule.newStreamUrl)
+                                    ? [{ type: "notice" as const, color: "warn" as const, text: "Stream URL must be a valid Twitch or YouTube URL." }]
+                                    : []),
+                            ]
                             : [{ type: "input" as const, id: `rpce-name-${idx}`, value: rule.newName, placeholder: "New name (first line)", action: `set:${idx}:newName` }]),
                         { type: "input", id: `rpce-details-${idx}`, value: rule.newDetails, placeholder: "New details", action: `set:${idx}:newDetails` },
                         { type: "input", id: `rpce-state-${idx}`, value: rule.newState, placeholder: "New state", action: `set:${idx}:newState` },
@@ -254,16 +267,20 @@ definePlugin({
     settings,
 
     async start() {
+        running = true;
         const saved = await dataStore.get<any[]>(APP_IDS_KEY);
+        if (!running) return;
         if (Array.isArray(saved) && saved.length > 0) {
             rules = saved.map(normalizeRule);
         } else {
             const legacy = await dataStore.get<any[]>(LEGACY_UPSTREAM_KEY);
+            if (!running) return;
             rules = Array.isArray(legacy) ? legacy.map(normalizeRule) : [];
         }
     },
 
     stop() {
+        running = false;
         rules = [];
     },
 

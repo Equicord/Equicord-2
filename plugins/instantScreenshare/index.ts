@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, native, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, native, ui, messages } = equicord;
 
 const SOURCE_KEY = "preferredSource";
 
@@ -35,6 +35,9 @@ const settings = definePluginSettings({
                     ? [{ label: "Video Input / Capture Device (camera:0)", value: "camera:0" }]
                     : []),
             ];
+            if (current && !presets.some(p => p.value === current)) {
+                presets.push({ label: `Custom (${current})`, value: current });
+            }
             return {
                 type: "stack",
                 gap: 6,
@@ -120,6 +123,12 @@ function triggerStreamCreate(guildId: string | null, channelId: string): void {
     hasStreamed = true;
 }
 
+function triggerStreamDelete(key: string): void {
+    gateway.send(19, { stream_key: key });
+    isStreaming = false;
+    streamKey = null;
+}
+
 definePlugin({
     name: "InstantScreenshare",
     description: "Instantly screenshare when joining a voice channel with support for desktop sources, windows, and video input devices (cameras, capture cards)",
@@ -162,13 +171,18 @@ definePlugin({
 
     gateway: {
         STREAM_CREATE(data: Record<string, any>) {
-            if (typeof data?.stream_key === "string") {
+            const me = stores.me();
+            if (typeof data?.stream_key === "string" && (!me?.id || data.stream_key.endsWith(`:${me.id}`))) {
                 streamKey = data.stream_key;
                 isStreaming = true;
             }
         },
         STREAM_DELETE(data: Record<string, any>) {
-            if (!streamKey || data?.stream_key === streamKey) {
+            const me = stores.me();
+            if (
+                typeof data?.stream_key === "string"
+                && (data.stream_key === streamKey || (me?.id && data.stream_key.endsWith(`:${me.id}`)))
+            ) {
                 streamKey = null;
                 isStreaming = false;
             }
@@ -218,4 +232,34 @@ definePlugin({
             native.showToast?.("InstantScreenshare: started stream in voice channel");
         },
     },
+
+    commands: [
+        {
+            name: "screenshare",
+            description: "Toggle instant screenshare on or off in your current voice channel",
+            execute(ctx) {
+                const me = stores.me();
+                const vs = me?.id ? stores.voiceState(String(me.id)) : undefined;
+                const channelId = vs?.channel_id ? String(vs.channel_id) : lastChannelId;
+                if (!channelId) {
+                    messages.sendBotMessage(ctx.channelId, "InstantScreenshare: join a voice channel first.");
+                    return { cancel: true };
+                }
+                const ch = stores.channel(channelId);
+                if (ch?.type === 13) {
+                    messages.sendBotMessage(ctx.channelId, "InstantScreenshare: cannot screenshare in a Stage channel.");
+                    return { cancel: true };
+                }
+                if (isStreaming && streamKey) {
+                    triggerStreamDelete(streamKey);
+                    native.showToast?.("InstantScreenshare: stopped stream", "info");
+                    return { cancel: true };
+                }
+                const guildId: string | null = vs?.guild_id ?? ch?.guild_id ?? null;
+                triggerStreamCreate(guildId, channelId);
+                native.showToast?.("InstantScreenshare: started stream in voice channel", "success");
+                return { cancel: true };
+            },
+        },
+    ],
 });

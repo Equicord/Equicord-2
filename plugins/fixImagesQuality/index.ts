@@ -3,7 +3,7 @@ const { OptionType, definePlugin, definePluginSettings } = equicord;
 const settings = definePluginSettings({
     originalImagesInChat: {
         type: OptionType.BOOLEAN,
-        description: "Also load the original image in Chat. WARNING: Animated images will always animate and may use more memory.",
+        description: "Also load the original image in Chat. WARNING: Animated images will always animate and may cause lag.",
         default: false,
     },
 });
@@ -24,6 +24,7 @@ function upgradeImageUrl(rawUrl: unknown, width?: number, height?: number): stri
             return url.toString();
         }
         if (typeof width === "number" && typeof height === "number" && width > 0 && height > 0) {
+            url.searchParams.set("animated", "true");
             const pixels = width * height;
             if (pixels <= PIXEL_LIMIT) {
                 url.searchParams.delete("width");

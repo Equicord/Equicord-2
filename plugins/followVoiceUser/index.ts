@@ -85,8 +85,9 @@ definePlugin({
     },
 
     gateway: {
-        VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; guild_id?: string | null }) {
-            if (!followed || vs?.user_id !== followed.userId) return;
+        VOICE_STATE_UPDATE(vs: { user_id?: string | number; channel_id?: string | null; guild_id?: string | null }) {
+            const uid = vs?.user_id !== undefined ? String(vs.user_id) : "";
+            if (!followed || uid !== followed.userId) return;
             if (!isFriend(followed.userId)) return;
             const me = stores.me();
             const myState = me?.id ? stores.voiceState(me.id) : undefined;
@@ -113,26 +114,49 @@ definePlugin({
                 });
             }
         },
+        RELATIONSHIP_REMOVE(data: { id?: string | number }) {
+            const removedId = data?.id !== undefined ? String(data.id) : "";
+            if (followed && removedId === followed.userId) {
+                followed = null;
+                updateMenuLabel();
+            }
+        },
     },
 
     commands: [
         {
             name: "follow",
-            description: "Follow a friend across voice channels (usage: /follow <userId> or /follow stop)",
-            usage: "/follow <userId|stop>",
+            description: "Follow a friend across voice channels (usage: /follow <userId|username> or /follow stop)",
+            usage: "/follow <userId|username|stop>",
             execute(ctx) {
-                const arg = (ctx.args[0] ?? "").replace(/[<@!>]/g, "").trim();
-                if (!arg || arg.toLowerCase() === "stop" || arg.toLowerCase() === "off") {
+                const raw = (ctx.args[0] ?? "").trim();
+                const cleaned = raw.replace(/[<@!>]/g, "").trim();
+                if (!cleaned || cleaned.toLowerCase() === "stop" || cleaned.toLowerCase() === "off") {
                     followed = null;
                     updateMenuLabel();
                     return { reply: "FollowVoiceUser: stopped following." };
                 }
-                if (!/^\d{17,20}$/.test(arg)) return { reply: "Usage: /follow <userId|@user|stop>" };
-                if (stores.me()?.id === arg) return { reply: "FollowVoiceUser: you cannot follow yourself." };
-                if (!isFriend(arg)) return { reply: "FollowVoiceUser: select a friend." };
-                followed = { userId: arg, lastChannelId: null };
+                let targetId = /^\d+$/.test(cleaned) ? cleaned : "";
+                if (!targetId) {
+                    const lower = cleaned.toLowerCase();
+                    const friend = stores.friends().find(rel => {
+                        const uid = String(rel?.id ?? "");
+                        const u = uid ? stores.user(uid) : undefined;
+                        return (
+                            u?.username?.toLowerCase() === lower
+                            || u?.global_name?.toLowerCase() === lower
+                        );
+                    });
+                    if (friend?.id) targetId = String(friend.id);
+                }
+                if (!targetId) return { reply: "Usage: /follow <userId|@user|username|stop>" };
+                if (stores.me()?.id === targetId) return { reply: "FollowVoiceUser: you cannot follow yourself." };
+                if (!isFriend(targetId)) return { reply: "FollowVoiceUser: select a friend." };
+                followed = { userId: targetId, lastChannelId: null };
                 updateMenuLabel();
-                return { reply: `FollowVoiceUser: now following user ${arg}.` };
+                const user = stores.user(targetId);
+                const label = user?.global_name || user?.username || targetId;
+                return { reply: `FollowVoiceUser: now following ${label} (${targetId}).` };
             },
         },
     ],

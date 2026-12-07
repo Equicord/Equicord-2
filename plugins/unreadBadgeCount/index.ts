@@ -58,6 +58,7 @@ definePlugin({
 
     gateway: {
         READY(data: Record<string, any>) {
+            unreadCounts.clear();
             mutedGuilds.clear();
             mutedChannels.clear();
             mutedThreads.clear();
@@ -87,6 +88,12 @@ definePlugin({
             if (!cid) return;
             if (data?.muted) mutedThreads.add(cid);
             else if (data?.muted === false) mutedThreads.delete(cid);
+        },
+        THREAD_DELETE(data: Record<string, any>) {
+            const cid = data?.id ? String(data.id) : "";
+            if (!cid) return;
+            unreadCounts.delete(cid);
+            mutedThreads.delete(cid);
         },
         MESSAGE_CREATE(data: Record<string, any>) {
             const cid = data?.channel_id ? String(data.channel_id) : "";

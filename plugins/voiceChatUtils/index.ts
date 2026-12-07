@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, RestAPI, stores, ui, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, stores, ui, native, messages } = equicord;
 
 const settings = definePluginSettings({
     waitAfter: {
@@ -16,8 +16,40 @@ const settings = definePluginSettings({
 });
 
 let selfId: string | null = null;
+let runGeneration = 0;
+const activeTimers = new Set<number>();
 const userVoice = new Map<string, { guildId: string; channelId: string }>();
 const menuCleanups: (() => void)[] = [];
+
+function sleepCancellable(ms: number): Promise<void> {
+    return new Promise(resolve => {
+        const id = setTimeout(() => {
+            activeTimers.delete(id);
+            resolve();
+        }, ms);
+        activeTimers.add(id);
+    });
+}
+
+function listOtherVoiceChannels(guildId: string, currentChannelId: string): Array<{ id: string; name: string }> {
+    return stores.channels(guildId)
+        .filter(ch => (ch?.type === 2 || ch?.type === 13) && typeof ch?.id === "string" && ch.id !== currentChannelId)
+        .map(ch => ({ id: String(ch.id), name: String(ch.name || ch.id) }));
+}
+
+function resolveMoveDestination(guildId: string, currentChannelId: string, query: string): { id: string; name: string } | null {
+    const trimmed = query.trim();
+    if (!trimmed) return null;
+    if (/^\d{15,22}$/.test(trimmed)) {
+        const ch = stores.channel(trimmed);
+        return { id: trimmed, name: String(ch?.name || trimmed) };
+    }
+    const lower = trimmed.toLowerCase();
+    const candidates = listOtherVoiceChannels(guildId, currentChannelId);
+    return candidates.find(c => c.name.toLowerCase() === lower)
+        ?? candidates.find(c => c.name.toLowerCase().includes(lower))
+        ?? null;
+}
 
 function recordGuildVoiceStates(g: Record<string, any>): void {
     if (typeof g?.id !== "string" || !Array.isArray(g.voice_states)) return;
@@ -64,15 +96,20 @@ async function runBulkPatch(
 
     const batch = Math.max(1, Math.round(Number(settings.store.waitAfter) || 5));
     const waitMs = Math.max(0, (Number(settings.store.waitSeconds) || 2) * 1000);
+    const gen = runGeneration;
     let count = 0;
     for (const uid of targets) {
+        if (gen !== runGeneration) return;
         await RestAPI.patch({ url: `/guilds/${guildId}/members/${uid}`, body }).catch(() => {});
         count++;
         if (count % batch === 0 && count < targets.length && waitMs > 0) {
-            await new Promise(resolve => setTimeout(resolve, waitMs));
+            await sleepCancellable(waitMs);
+            if (gen !== runGeneration) return;
         }
     }
-    native.showToast?.(`VoiceChatUtilities: ${label} ${count} user(s).`, "success");
+    if (gen === runGeneration) {
+        native.showToast?.(`VoiceChatUtilities: ${label} ${count} user(s).`, "success");
+    }
 }
 
 function mentionVoiceUsers(ctx: { userIds: string[] }): string | null {
@@ -126,7 +163,10 @@ definePlugin({
                 danger: true,
                 run(ev) {
                     const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
-                    if (!ctx) return;
+                    if (!ctx) {
+                        native.showToast?.("VoiceChatUtilities: select or join a server voice channel first.", "info");
+                        return;
+                    }
                     void runBulkPatch(ctx.guildId, ctx.userIds, { channel_id: null }, "disconnected", false);
                 },
             },
@@ -136,7 +176,10 @@ definePlugin({
                 icon: "icons/MicrophoneSlash.svg",
                 run(ev) {
                     const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
-                    if (!ctx) return;
+                    if (!ctx) {
+                        native.showToast?.("VoiceChatUtilities: select or join a server voice channel first.", "info");
+                        return;
+                    }
                     void runBulkPatch(ctx.guildId, ctx.userIds, { mute: true }, "muted", false);
                 },
             },
@@ -146,7 +189,10 @@ definePlugin({
                 icon: "icons/Microphone.svg",
                 run(ev) {
                     const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
-                    if (!ctx) return;
+                    if (!ctx) {
+                        native.showToast?.("VoiceChatUtilities: select or join a server voice channel first.", "info");
+                        return;
+                    }
                     void runBulkPatch(ctx.guildId, ctx.userIds, { mute: false }, "unmuted", false);
                 },
             },
@@ -156,7 +202,10 @@ definePlugin({
                 icon: "icons/HeadphonesSlash.svg",
                 run(ev) {
                     const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
-                    if (!ctx) return;
+                    if (!ctx) {
+                        native.showToast?.("VoiceChatUtilities: select or join a server voice channel first.", "info");
+                        return;
+                    }
                     void runBulkPatch(ctx.guildId, ctx.userIds, { deaf: true }, "deafened", false);
                 },
             },
@@ -166,8 +215,45 @@ definePlugin({
                 icon: "icons/Headphones.svg",
                 run(ev) {
                     const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
-                    if (!ctx) return;
+                    if (!ctx) {
+                        native.showToast?.("VoiceChatUtilities: select or join a server voice channel first.", "info");
+                        return;
+                    }
                     void runBulkPatch(ctx.guildId, ctx.userIds, { deaf: false }, "undeafened", false);
+                },
+            },
+            {
+                id: "voice-tools-move-all",
+                label: "Voice Tools: Move all",
+                icon: "icons/ArrowsLeftRight.svg",
+                run(ev) {
+                    const ctx = getChannelVoiceContext(ev.channelId, ev.guildId);
+                    if (!ctx) {
+                        native.showToast?.("VoiceChatUtilities: select or join a server voice channel first.", "info");
+                        return;
+                    }
+                    const others = listOtherVoiceChannels(ctx.guildId, ctx.channelId);
+                    if (others.length === 0) {
+                        native.showToast?.("VoiceChatUtilities: no other voice channels in this server.", "info");
+                        return;
+                    }
+                    if (others.length === 1) {
+                        const dest = others[0];
+                        ui.modals.confirm({
+                            title: "Move all users",
+                            body: `Move ${ctx.userIds.length} user(s) to #${dest.name}?`,
+                            confirmText: "Move all",
+                            onConfirm() {
+                                void runBulkPatch(ctx.guildId, ctx.userIds, { channel_id: dest.id }, `moved to #${dest.name}`, true);
+                            },
+                        });
+                        return;
+                    }
+                    const listText = others.map(c => `- #${c.name} (${c.id})`).join("\n");
+                    ui.modals.alert(
+                        "Move all users",
+                        `Run /vcmove <channelId or name> to move all ${ctx.userIds.length} user(s) to another voice channel:\n\n${listText}`,
+                    );
                 },
             },
         ];
@@ -186,6 +272,9 @@ definePlugin({
     },
 
     stop() {
+        runGeneration++;
+        for (const id of activeTimers) clearTimeout(id);
+        activeTimers.clear();
         while (menuCleanups.length) menuCleanups.pop()?.();
         selfId = null;
         userVoice.clear();
@@ -212,38 +301,111 @@ definePlugin({
         },
     },
 
-    onBeforeMessageSend(_channelId, message) {
-        const raw = message.content?.trim();
-        if (!raw || !raw.startsWith("/vc")) return;
-        const m = raw.match(/^\/(vcmove|vcmuteall|vcunmuteall|vcdeafenall|vcundeafenall|vcdisconnectall|vcmentionall)(?:\s+(\d+))?$/i);
-        if (!m) return;
-
-        const ctx = getChannelVoiceContext();
-        if (!ctx) {
-            native.showToast?.("VoiceChatUtilities: join a server voice channel first.", "warning");
-            return { cancel: true };
-        }
-        const cmd = m[1].toLowerCase();
-        if (cmd === "vcmove") {
-            const dest = m[2];
-            if (!dest) {
-                native.showToast?.("VoiceChatUtilities: usage /vcmove <targetChannelId>", "info");
+    commands: [
+        {
+            name: "vcmove",
+            description: "Move all users in your current voice channel to another voice channel",
+            usage: "/vcmove <channelId|channelName>",
+            execute(ctx) {
+                const vc = getChannelVoiceContext();
+                if (!vc) {
+                    messages.sendBotMessage(ctx.channelId, "VoiceChatUtilities: join a server voice channel first.");
+                    return { cancel: true };
+                }
+                const dest = resolveMoveDestination(vc.guildId, vc.channelId, ctx.rawArgs);
+                if (!dest) {
+                    const others = listOtherVoiceChannels(vc.guildId, vc.channelId);
+                    const hint = others.length ? ` Available: ${others.map(c => `${c.name} (${c.id})`).join(", ")}` : "";
+                    messages.sendBotMessage(ctx.channelId, `VoiceChatUtilities: usage /vcmove <channelId|channelName>.${hint}`);
+                    return { cancel: true };
+                }
+                void runBulkPatch(vc.guildId, vc.userIds, { channel_id: dest.id }, `moved to #${dest.name}`, true);
                 return { cancel: true };
-            }
-            void runBulkPatch(ctx.guildId, ctx.userIds, { channel_id: dest }, "moved", true);
-        } else if (cmd === "vcmuteall") {
-            void runBulkPatch(ctx.guildId, ctx.userIds, { mute: true }, "muted", false);
-        } else if (cmd === "vcunmuteall") {
-            void runBulkPatch(ctx.guildId, ctx.userIds, { mute: false }, "unmuted", false);
-        } else if (cmd === "vcdeafenall") {
-            void runBulkPatch(ctx.guildId, ctx.userIds, { deaf: true }, "deafened", false);
-        } else if (cmd === "vcundeafenall") {
-            void runBulkPatch(ctx.guildId, ctx.userIds, { deaf: false }, "undeafened", false);
-        } else if (cmd === "vcdisconnectall") {
-            void runBulkPatch(ctx.guildId, ctx.userIds, { channel_id: null }, "disconnected", false);
-        } else if (cmd === "vcmentionall") {
-            mentionVoiceUsers(ctx);
-        }
-        return { cancel: true };
-    },
+            },
+        },
+        {
+            name: "vcmuteall",
+            description: "Server mute all other users in your current voice channel",
+            usage: "/vcmuteall",
+            execute(ctx) {
+                const vc = getChannelVoiceContext();
+                if (!vc) {
+                    messages.sendBotMessage(ctx.channelId, "VoiceChatUtilities: join a server voice channel first.");
+                    return { cancel: true };
+                }
+                void runBulkPatch(vc.guildId, vc.userIds, { mute: true }, "muted", false);
+                return { cancel: true };
+            },
+        },
+        {
+            name: "vcunmuteall",
+            description: "Server unmute all other users in your current voice channel",
+            usage: "/vcunmuteall",
+            execute(ctx) {
+                const vc = getChannelVoiceContext();
+                if (!vc) {
+                    messages.sendBotMessage(ctx.channelId, "VoiceChatUtilities: join a server voice channel first.");
+                    return { cancel: true };
+                }
+                void runBulkPatch(vc.guildId, vc.userIds, { mute: false }, "unmuted", false);
+                return { cancel: true };
+            },
+        },
+        {
+            name: "vcdeafenall",
+            description: "Server deafen all other users in your current voice channel",
+            usage: "/vcdeafenall",
+            execute(ctx) {
+                const vc = getChannelVoiceContext();
+                if (!vc) {
+                    messages.sendBotMessage(ctx.channelId, "VoiceChatUtilities: join a server voice channel first.");
+                    return { cancel: true };
+                }
+                void runBulkPatch(vc.guildId, vc.userIds, { deaf: true }, "deafened", false);
+                return { cancel: true };
+            },
+        },
+        {
+            name: "vcundeafenall",
+            description: "Server undeafen all other users in your current voice channel",
+            usage: "/vcundeafenall",
+            execute(ctx) {
+                const vc = getChannelVoiceContext();
+                if (!vc) {
+                    messages.sendBotMessage(ctx.channelId, "VoiceChatUtilities: join a server voice channel first.");
+                    return { cancel: true };
+                }
+                void runBulkPatch(vc.guildId, vc.userIds, { deaf: false }, "undeafened", false);
+                return { cancel: true };
+            },
+        },
+        {
+            name: "vcdisconnectall",
+            description: "Disconnect all other users in your current voice channel",
+            usage: "/vcdisconnectall",
+            execute(ctx) {
+                const vc = getChannelVoiceContext();
+                if (!vc) {
+                    messages.sendBotMessage(ctx.channelId, "VoiceChatUtilities: join a server voice channel first.");
+                    return { cancel: true };
+                }
+                void runBulkPatch(vc.guildId, vc.userIds, { channel_id: null }, "disconnected", false);
+                return { cancel: true };
+            },
+        },
+        {
+            name: "vcmentionall",
+            description: "Copy mentions for all other users in your current voice channel",
+            usage: "/vcmentionall",
+            execute(ctx) {
+                const vc = getChannelVoiceContext();
+                if (!vc) {
+                    messages.sendBotMessage(ctx.channelId, "VoiceChatUtilities: join a server voice channel first.");
+                    return { cancel: true };
+                }
+                mentionVoiceUsers(vc);
+                return { cancel: true };
+            },
+        },
+    ],
 });

@@ -11,12 +11,50 @@ const settings = definePluginSettings({
 const CUSTOM_EMOJI_RE = /<(a?):([^:]+):(\d+)>/g;
 const CDN_EMOJI_RE = /https?:\/\/cdn\.discordapp\.com\/emojis\/(\d+)\.(png|webp|gif)(?:\?([^\s]+))?/i;
 
+const UNICODE_EMOJI_RE = /\p{Extended_Pictographic}/u;
+
+const SHORTCODE_TO_UNICODE: Record<string, string> = {
+    alien: "👽",
+    skull: "💀",
+    fire: "🔥",
+    heart: "❤️",
+    thumbsup: "👍",
+    "+1": "👍",
+    thumbsdown: "👎",
+    "-1": "👎",
+    joy: "😂",
+    sob: "😭",
+    sparkles: "✨",
+    tada: "🎉",
+    eyes: "👀",
+    100: "💯",
+    thinking: "🤔",
+    wave: "👋",
+    clap: "👏",
+    check: "✅",
+    white_check_mark: "✅",
+    x: "❌",
+    warning: "⚠️",
+    rocket: "🚀",
+    star: "⭐",
+};
+
+const UNICODE_TO_SHORTCODE: Record<string, string> = Object.fromEntries(
+    Object.entries(SHORTCODE_TO_UNICODE)
+        .filter(([k]) => !k.startsWith("+") && !k.startsWith("-"))
+        .map(([k, v]) => [v, k]),
+);
+
 function formatEmojiMarkdown(name: string, id?: string, animated?: boolean): string {
     const cleanName = name.replace(/~\d+$/, "");
     if (!id) {
         const isAsciiShortcode = /^[a-z0-9_+-]+$/i.test(cleanName);
-        if (settings.store.copyUnicode && !isAsciiShortcode) {
-            return cleanName;
+        if (settings.store.copyUnicode) {
+            if (!isAsciiShortcode) return cleanName;
+            return SHORTCODE_TO_UNICODE[cleanName.toLowerCase()] ?? `:${cleanName}:`;
+        }
+        if (!isAsciiShortcode && UNICODE_TO_SHORTCODE[cleanName]) {
+            return `:${UNICODE_TO_SHORTCODE[cleanName]}:`;
         }
         return `:${cleanName}:`;
     }
@@ -64,17 +102,35 @@ function extractEmojiMarkdown(input: string): string | undefined {
         return formatEmojiMarkdown(guildEmoji.name, guildEmoji.id, guildEmoji.animated);
     }
 
+    if (UNICODE_EMOJI_RE.test(trimmed)) {
+        const match = trimmed.match(/\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*/gu);
+        if (match?.length) {
+            return match.map(ch => formatEmojiMarkdown(ch)).join(" ");
+        }
+    }
+
     return undefined;
 }
 
 const cleanups: (() => void)[] = [];
+
+function extractReactionEmoji(message: Record<string, any> | undefined): string | undefined {
+    const reactions: any[] = Array.isArray(message?.reactions) ? message.reactions : [];
+    for (const r of reactions) {
+        const e = r?.emoji;
+        if (e?.name) {
+            return formatEmojiMarkdown(String(e.name), e.id ? String(e.id) : undefined, Boolean(e.animated));
+        }
+    }
+    return undefined;
+}
 
 function copySelectedEmoji(event: Equicord.UiClickEvent) {
     const message = event.channelId && event.messageId
         ? stores.message(event.channelId, event.messageId)
         : undefined;
     const raw = event.value?.trim() || String(message?.content ?? "").trim();
-    const formatted = extractEmojiMarkdown(raw);
+    const formatted = extractEmojiMarkdown(raw) ?? extractReactionEmoji(message);
     if (!formatted) {
         native.showToast?.("Select a custom emoji or a message containing one.", "info");
         return;

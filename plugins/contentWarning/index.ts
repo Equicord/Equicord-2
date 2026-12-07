@@ -1,9 +1,25 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, messages, styles } = equicord;
 
 const WORDS_KEY = "ContentWarning_words";
 const LEGACY_WORDS_KEY = "ContentWarning_flaggedWords";
+const CONTENT_WARNING_CSS = `
+.vc-content-warning-container {
+    filter: blur(5px) brightness(30%);
+    transition: filter 0.2s ease-in-out;
+    cursor: pointer;
+}
+.vc-content-warning-enter {
+    filter: none;
+}
+.vc-content-warning-leave {
+    filter: blur(5px) brightness(30%);
+}
+`.trim();
+
 let flaggedWords: string[] = [];
 let draftWord = "";
+let removeStyle: (() => void) | null = null;
+let started = false;
 
 function persistWords(): void {
     void dataStore.set(WORDS_KEY, flaggedWords);
@@ -118,14 +134,25 @@ definePlugin({
     settings,
 
     async start() {
+        started = true;
+        removeStyle = styles.register("content-warning", CONTENT_WARNING_CSS);
         const saved = await dataStore.get<string[]>(WORDS_KEY);
         const legacy = !saved ? await dataStore.get<string[]>(LEGACY_WORDS_KEY) : undefined;
+        if (!started) return;
         const source = Array.isArray(saved) ? saved : Array.isArray(legacy) ? legacy : [];
-        flaggedWords = source.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        const loaded = source.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        for (const word of loaded) {
+            if (!flaggedWords.some(w => w.toLowerCase() === word.toLowerCase())) {
+                flaggedWords.push(word);
+            }
+        }
         if (!saved && legacy) persistWords();
     },
 
     stop() {
+        started = false;
+        removeStyle?.();
+        removeStyle = null;
         flaggedWords = [];
         draftWord = "";
     },

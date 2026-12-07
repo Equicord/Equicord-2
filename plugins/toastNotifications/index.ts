@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native, stores } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, stores, userSettings } = equicord;
 
 const ID_REGEX = /^\d{17,20}$/;
 
@@ -68,7 +68,6 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "A list of user IDs (separate by commas) to ignore displaying notifications for.",
         default: "",
-        placeholder: "000000000000000000,111111111111111111,222222222222222222",
         onChange: () => {
             ignoredUsers = parseIdList(settings.store.ignoreUsers);
         },
@@ -77,7 +76,6 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "A list of channel IDs (separate by commas) to always receive notifications from.",
         default: "",
-        placeholder: "000000000000000000,111111111111111111,222222222222222222",
         onChange: () => {
             notifyFor = parseIdList(settings.store.notifyFor);
         },
@@ -114,6 +112,7 @@ interface ChannelInfo {
     type: number;
     guildId?: string;
     parentId?: string;
+    recipients?: string[];
 }
 
 interface GuildNotifSettings {
@@ -124,6 +123,8 @@ interface GuildNotifSettings {
 
 let selfId: string | null = null;
 let selfStatus = "online";
+let streamerModeEnabled = false;
+let activeToastExpiries: number[] = [];
 const friends = new Set<string>();
 const channels = new Map<string, ChannelInfo>();
 const guildSettings = new Map<string, GuildNotifSettings>();
@@ -131,12 +132,18 @@ const dmMutedChannels = new Set<string>();
 
 function recordChannel(ch: Record<string, any>, guildId?: string): void {
     if (!ch || typeof ch.id !== "string") return;
+    const recipients = Array.isArray(ch.recipients)
+        ? ch.recipients
+            .map((r: any) => (typeof r?.username === "string" ? r.username : null))
+            .filter((u: string | null): u is string => Boolean(u))
+        : undefined;
     channels.set(ch.id, {
         id: ch.id,
         name: typeof ch.name === "string" ? ch.name : undefined,
         type: typeof ch.type === "number" ? ch.type : 0,
         guildId: typeof ch.guild_id === "string" ? ch.guild_id : guildId,
         parentId: typeof ch.parent_id === "string" ? ch.parent_id : undefined,
+        recipients,
     });
 }
 
@@ -207,6 +214,8 @@ definePlugin({
     start() {
         ignoredUsers = parseIdList(settings.store.ignoreUsers);
         notifyFor = parseIdList(settings.store.notifyFor);
+        streamerModeEnabled = Boolean(userSettings.get("streamer_mode", false));
+        activeToastExpiries = [];
         const me = stores.me();
         if (typeof me?.id === "string") selfId = me.id;
         const st = stores.status();
@@ -225,6 +234,8 @@ definePlugin({
         notifyFor = [];
         selfId = null;
         selfStatus = "online";
+        streamerModeEnabled = false;
+        activeToastExpiries = [];
         friends.clear();
         channels.clear();
         guildSettings.clear();
@@ -281,10 +292,23 @@ definePlugin({
         CHANNEL_UPDATE(ch: Record<string, any>) {
             recordChannel(ch);
         },
+        CHANNEL_DELETE(ch: Record<string, any>) {
+            if (typeof ch?.id === "string") {
+                channels.delete(ch.id);
+                dmMutedChannels.delete(ch.id);
+            }
+        },
         GUILD_CREATE(g: { id?: string; channels?: Record<string, any>[] }) {
             if (Array.isArray(g?.channels)) {
                 for (const ch of g.channels) recordChannel(ch, g.id);
             }
+        },
+        GUILD_DELETE(g: { id?: string }) {
+            if (typeof g?.id === "string") guildSettings.delete(g.id);
+        },
+        STREAMER_MODE_UPDATE(data: { value?: boolean; enabled?: boolean }) {
+            if (typeof data?.value === "boolean") streamerModeEnabled = data.value;
+            else if (typeof data?.enabled === "boolean") streamerModeEnabled = data.enabled;
         },
         USER_GUILD_SETTINGS_UPDATE(entry: Record<string, any>) {
             recordGuildSettings(entry);
@@ -296,6 +320,7 @@ definePlugin({
             if (ignoredUsers.includes(msg.author.id)) return;
             const currentStatus = selfStatus || stores.status()?.status || "online";
             if (settings.store.respectDoNotDisturb && currentStatus === "dnd") return;
+            if (settings.store.disableInStreamerMode && (streamerModeEnabled || Boolean(userSettings.get("streamer_mode", false)))) return;
 
             const cachedStoreCh = stores.channel(msg.channel_id);
             const ch: ChannelInfo = channels.get(msg.channel_id) ?? (cachedStoreCh
@@ -305,6 +330,11 @@ definePlugin({
                     type: typeof cachedStoreCh.type === "number" ? cachedStoreCh.type : (msg.guild_id ? 0 : 1),
                     guildId: typeof cachedStoreCh.guild_id === "string" ? cachedStoreCh.guild_id : (typeof msg.guild_id === "string" ? msg.guild_id : undefined),
                     parentId: typeof cachedStoreCh.parent_id === "string" ? cachedStoreCh.parent_id : undefined,
+                    recipients: Array.isArray(cachedStoreCh.recipients)
+                        ? cachedStoreCh.recipients
+                            .map((r: any) => (typeof r?.username === "string" ? r.username : null))
+                            .filter((u: string | null): u is string => Boolean(u))
+                        : undefined,
                 }
                 : {
                     id: msg.channel_id,
@@ -321,9 +351,29 @@ definePlugin({
                 if (dmMutedChannels.has(ch.id)) return;
             }
 
+            const now = Date.now();
+            const timeoutMs = Math.max(1, settings.store.timeout || 5) * 1000;
+            const maxVisible = Math.max(1, settings.store.maxNotifications || 3);
+            activeToastExpiries = activeToastExpiries.filter(exp => exp > now);
+            if (activeToastExpiries.length >= maxVisible) return;
+            activeToastExpiries.push(now + timeoutMs);
+
             const author = msg.author.global_name || msg.author.username || "Unknown";
-            const place = ch.name ? ` in #${ch.name}` : "";
-            let body = typeof msg.content === "string" ? msg.content.slice(0, 160) : "";
+            let place = "";
+            if (ch.guildId) {
+                const guildName = stores.guild(ch.guildId)?.name;
+                if (guildName && ch.name) place = ` in ${guildName} › #${ch.name}`;
+                else if (ch.name) place = ` in #${ch.name}`;
+                else if (guildName) place = ` in ${guildName}`;
+            } else if (ch.type === 3) {
+                const rawGroup = ch.name?.trim() || (ch.recipients?.slice(0, 3).join(", ") ?? "");
+                if (rawGroup) {
+                    const groupName = rawGroup.length > 20 ? `${rawGroup.slice(0, 20)}...` : rawGroup;
+                    place = ` in ${groupName}`;
+                }
+            }
+            const rawBody = typeof msg.content === "string" ? msg.content : "";
+            let body = rawBody.length > 500 ? `${rawBody.slice(0, 500)}...` : rawBody;
             if (!body) {
                 if (Array.isArray(msg.attachments) && msg.attachments.length > 0) body = "[Attachment]";
                 else if (Array.isArray(msg.sticker_items) && msg.sticker_items.length > 0) body = "[Sticker]";

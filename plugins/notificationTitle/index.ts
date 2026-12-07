@@ -41,17 +41,26 @@ function formatChannelName(channel: Record<string, any> | undefined, withPrefix 
     if (channel.type === CHANNEL_GROUP_DM) {
         if (typeof channel.name === "string" && channel.name) return channel.name;
         const meId = stores.me()?.id;
-        if (Array.isArray(channel.recipients)) {
+        if (Array.isArray(channel.recipients) && channel.recipients.length > 0) {
             const names = channel.recipients
                 .filter((r: any) => r && r.id !== meId)
                 .map((r: any) => getDisplayName(undefined, r));
+            if (names.length > 0) return names.join(", ");
+        }
+        if (Array.isArray(channel.recipient_ids) && channel.recipient_ids.length > 0) {
+            const names = channel.recipient_ids
+                .filter((id: any) => typeof id === "string" && id !== meId)
+                .map((id: string) => getDisplayName(undefined, stores.user(id) ?? { id }));
             if (names.length > 0) return names.join(", ");
         }
         return "Group DM";
     }
     const name = typeof channel.name === "string" ? channel.name : "";
     if (!name) return "";
-    // Prefix text/announcement/forum/media/thread channels with `#` when requested.
+    if (THREAD_TYPES.has(channel.type)) {
+        return `"${name}"`;
+    }
+    // Prefix text/announcement/forum/media channels with `#` when requested.
     const isVoice = channel.type === 2 || channel.type === 13;
     return withPrefix && !isVoice ? `#${name}` : name;
 }
@@ -65,22 +74,23 @@ function makeTitle(channel: Record<string, any> | undefined, message: Record<str
     let title = username;
     if (message.type === MESSAGE_TYPE_REPLY && message.referenced_message?.author) {
         const refAuthor = message.referenced_message.author;
-        const replyUser = stores.user(refAuthor.id) ?? refAuthor;
-        const replyUsername = getDisplayName(guildId, replyUser, message.referenced_message.member);
+        const replyUsername = getDisplayName(guildId, refAuthor, message.referenced_message.member);
         title = `${username} replying to ${replyUsername}`;
     }
 
-    if (channel && channel.type !== CHANNEL_DM) {
+    if (channel?.type !== CHANNEL_DM && (channel || guildId)) {
         const guild = guildId ? stores.guild(guildId) : undefined;
-        const parent = typeof channel.parent_id === "string" ? stores.channel(channel.parent_id) : undefined;
+        const parent = typeof channel?.parent_id === "string" ? stores.channel(channel.parent_id) : undefined;
 
-        let where: string;
-        if (THREAD_TYPES.has(channel.type)) {
-            const threadLabel = formatChannelName(channel, false);
-            const parentLabel = formatChannelName(parent, true);
-            where = parentLabel ? `${threadLabel} in ${parentLabel}` : threadLabel;
-        } else {
-            where = formatChannelName(channel, true);
+        let where = "";
+        if (channel) {
+            if (THREAD_TYPES.has(channel.type)) {
+                const threadLabel = formatChannelName(channel, false);
+                const parentLabel = formatChannelName(parent, true);
+                where = parentLabel ? `${threadLabel} in ${parentLabel}` : threadLabel;
+            } else {
+                where = formatChannelName(channel, true);
+            }
         }
 
         if (guild?.name) {
@@ -111,16 +121,30 @@ function formatBody(message: Record<string, any>): string {
     return "";
 }
 
+function hasMentionedRole(guildId: string | undefined, mentionRoles: unknown, meId: string): boolean {
+    if (!guildId || !Array.isArray(mentionRoles) || mentionRoles.length === 0) return false;
+    const guild = stores.guild(guildId);
+    if (!Array.isArray(guild?.members)) return false;
+    const selfMember = guild.members.find((m: any) => (m?.user?.id ?? m?.user_id) === meId);
+    if (!Array.isArray(selfMember?.roles) || selfMember.roles.length === 0) return false;
+    const myRoles = new Set(selfMember.roles.map(String));
+    return mentionRoles.some(r => myRoles.has(String(r)));
+}
+
 function shouldNotify(channel: Record<string, any> | undefined, message: Record<string, any>, meId: string): boolean {
     if (!message?.author?.id || message.author.id === meId) return false;
     if (((message.flags ?? 0) & SUPPRESS_NOTIFICATIONS_FLAG) !== 0) return false;
     if (stores.relationship(message.author.id)?.type === 2) return false;
     if (stores.status()?.status === "dnd") return false;
 
-    if (channel?.type === CHANNEL_DM || channel?.type === CHANNEL_GROUP_DM) return true;
+    const guildId = typeof channel?.guild_id === "string"
+        ? channel.guild_id
+        : (typeof message.guild_id === "string" ? message.guild_id : undefined);
+
+    if (channel?.type === CHANNEL_DM || channel?.type === CHANNEL_GROUP_DM || (!channel && !guildId)) return true;
     if (message.mention_everyone === true) return true;
     if (Array.isArray(message.mentions) && message.mentions.some((m: any) => m?.id === meId)) return true;
-    if (message.type === MESSAGE_TYPE_REPLY && message.referenced_message?.author?.id === meId) return true;
+    if (hasMentionedRole(guildId, message.mention_roles, meId)) return true;
     return false;
 }
 

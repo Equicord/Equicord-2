@@ -159,6 +159,7 @@ definePlugin({
     ],
     settings,
     start() {
+        cleanups.splice(0).forEach(remove => remove());
         cleanups.push(ui.contextMenus.add("message", {
             id: "open-in-app",
             icon: "icons/LinkExternalMedium.svg",
@@ -178,7 +179,7 @@ definePlugin({
                     }
                     try {
                         const { body } = await RestAPI.get(`/users/${userId}/profile`);
-                        const account = body.connected_accounts?.find((item: { type: string }) => item.type === platform);
+                        const account = body?.connected_accounts?.find((item: { type?: string }) => item?.type === platform);
                         if (!account?.id) throw new Error(`No public ${platform} account was found.`);
                         openUrl(rules[platform].profileLink(account.id));
                     } catch (error) {

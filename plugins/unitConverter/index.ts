@@ -5,6 +5,7 @@ const { OptionType, definePlugin, definePluginSettings, ui, messages, native } =
 const POPOVER_ID = "unit-converter";
 const MAX_ACCESSORIES = 100;
 const accessoryDisposers = new Map<string, () => void>();
+let running = false;
 
 const settings = definePluginSettings({
     myUnits: {
@@ -30,23 +31,23 @@ const fmt = (n: number) => Number(n.toFixed(2)).toString();
 // Matches metric units -> converts to imperial
 const METRIC_TO_IMPERIAL: ConversionRule[] = [
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(km\/h|kmph|kph|kilometers?\/h)\b/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(km\/h|kmph|kph|kilometers?\/h)\b/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 0.621371)} mph`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*°?c(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*°?c(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 9 / 5 + 32)} °F`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:km|kms|kilometers?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:km|kms|kilometers?)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 0.621371)} mi`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:cm|centimeters?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:cm|centimeters?)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) / 2.54)} in`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:m|meters?)(?!\w|\/)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:m|meters?)(?!\w|\/)/gi,
         convert: (_, v) => {
             const totalFeet = parseFloat(v) * 3.28084;
             const wholeFeet = Math.trunc(totalFeet);
@@ -56,15 +57,15 @@ const METRIC_TO_IMPERIAL: ConversionRule[] = [
         },
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:kg|kilo(?:gram)?s?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:kg|kilo(?:gram)?s?)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 2.20462)} lb`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:grams?|g)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:grams?|g)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 0.035274)} oz`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:liters?|litres?|l)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:liters?|litres?|l)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 0.264172)} gal`,
     },
 ];
@@ -72,47 +73,47 @@ const METRIC_TO_IMPERIAL: ConversionRule[] = [
 // Matches imperial units -> converts to metric
 const IMPERIAL_TO_METRIC: ConversionRule[] = [
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:mph|m\/h)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:mph|m\/h)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 1.60934)} km/h`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*°?f(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*°?f(?!\w)/gi,
         convert: (_, v) => `${fmt((parseFloat(v) - 32) * 5 / 9)} °C`,
     },
     {
-        regex: /(\d+)'\s*(\d+(?:\.\d+)?)(?:"|'')?/g,
+        regex: /(?<![A-Za-z0-9_])(\d+)'\s*(\d+(?:\.\d+)?)(?:"|'')?/g,
         convert: (_, ft, inch) => `${fmt(parseFloat(ft) * 0.3048 + parseFloat(inch) * 0.0254)} m`,
     },
     {
-        regex: /(\d+)\s*(?:f(?:ee|oo)?t)\s*(\d+(?:\.\d+)?)\s*(?:in(?:ches?)?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(\d+)\s*(?:f(?:ee|oo)?t)\s*(\d+(?:\.\d+)?)\s*(?:in(?:ches?)?)(?!\w)/gi,
         convert: (_, ft, inch) => `${fmt(parseFloat(ft) * 0.3048 + parseFloat(inch) * 0.0254)} m`,
     },
     {
-        regex: /(\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)\s*(\d+(?:\.\d+)?)\s*(?:ozs?|ounces?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)\s*(\d+(?:\.\d+)?)\s*(?:ozs?|ounces?)(?!\w)/gi,
         convert: (_, lb, oz) => `${fmt(parseFloat(lb) * 0.453592 + parseFloat(oz) * 0.0283495)} kg`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:mi|miles?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:mi|miles?)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 1.60934)} km`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:f(?:ee|oo)?t)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:f(?:ee|oo)?t)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 0.3048)} m`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:in(?:ches?)?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:in(?:ches?)?)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 2.54)} cm`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 0.453592)} kg`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:ozs?|ounces?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:ozs?|ounces?)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 28.3495)} g`,
     },
     {
-        regex: /(-?\d+(?:\.\d+)?)\s*(?:gal|gallons?)(?!\w)/gi,
+        regex: /(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:gal|gallons?)(?!\w)/gi,
         convert: (_, v) => `${fmt(parseFloat(v) * 3.78541)} L`,
     },
 ];
@@ -179,6 +180,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         removePopover = ui.messagePopover.add(POPOVER_ID, {
             icon: "icons/ArrowsLeftRight.svg",
             tooltip: "Convert Units",
@@ -186,6 +188,7 @@ definePlugin({
             myUnits: settings.store.myUnits,
             async onClick(event) {
                 const msg = await getContextMessage(event);
+                if (!running) return;
                 const text = String(msg?.content || "").trim();
                 if (!text) {
                     native.showToast?.("UnitConverter: no message text to convert.", "warning");
@@ -218,12 +221,36 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         removePopover?.();
         removePopover = null;
         for (const dispose of accessoryDisposers.values()) {
             dispose();
         }
         accessoryDisposers.clear();
+    },
+
+    gateway: {
+        MESSAGE_DELETE(data: Record<string, any>) {
+            const id = typeof data?.id === "string" ? data.id : "";
+            if (!id) return;
+            const dispose = accessoryDisposers.get(id);
+            if (dispose) {
+                dispose();
+                accessoryDisposers.delete(id);
+            }
+        },
+        MESSAGE_DELETE_BULK(data: Record<string, any>) {
+            if (!Array.isArray(data?.ids)) return;
+            for (const id of data.ids) {
+                const key = String(id);
+                const dispose = accessoryDisposers.get(key);
+                if (dispose) {
+                    dispose();
+                    accessoryDisposers.delete(key);
+                }
+            }
+        },
     },
 
     commands: [

@@ -1,8 +1,17 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, messages, userSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, userSettings, native, styles } = equicord;
+
+const STYLE_ID = "message-link-tooltip";
+const STYLE_CSS = `
+.c98-message-link-tooltip {
+    width: max-content;
+    max-width: 80vw;
+}
+`;
 
 let removeSlot: (() => void) | null = null;
+let removeStyle: (() => void) | null = null;
 
 const settings = definePluginSettings({
     onLink: {
@@ -26,6 +35,7 @@ const settings = definePluginSettings({
     display: {
         description: "Display style",
         type: OptionType.SELECT,
+        default: "auto",
         options: [
             { label: "Same as message", value: "auto", default: true },
             { label: "Compact", value: "compact" },
@@ -61,6 +71,7 @@ definePlugin({
     settings,
 
     start() {
+        removeStyle = styles.register(STYLE_ID, STYLE_CSS);
         removeSlot = ui.messageAccessories.add("message-link-tooltip", {
             icon: "icons/Link.svg",
             label: "Message Link Tooltip",
@@ -80,7 +91,8 @@ definePlugin({
 
                 if (link) {
                     preview = await getContextMessage({ channelId: link[1], messageId: link[2] });
-                } else if (isForward && settings.store.onForward) {
+                }
+                if (!preview && isForward && settings.store.onForward) {
                     if (reference?.channel_id && reference?.message_id) {
                         preview = await getContextMessage({
                             channelId: reference.channel_id,
@@ -88,7 +100,8 @@ definePlugin({
                         });
                     }
                     preview ??= msg.message_snapshots?.[0]?.message;
-                } else if (!isForward && settings.store.onReply && reference?.message_id) {
+                }
+                if (!preview && !isForward && settings.store.onReply && reference?.message_id) {
                     preview = msg.referenced_message ?? await getContextMessage({
                         channelId: reference.channel_id || event.channelId,
                         messageId: reference.message_id,
@@ -104,6 +117,8 @@ definePlugin({
     stop() {
         removeSlot?.();
         removeSlot = null;
+        removeStyle?.();
+        removeStyle = null;
     },
 
     commands: [

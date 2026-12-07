@@ -68,6 +68,7 @@ function formatBytes(bytes: number): string {
 }
 
 let removePopover: (() => void) | null = null;
+let active = false;
 
 definePlugin({
     name: "DownloadAllAttachments",
@@ -80,12 +81,14 @@ definePlugin({
     settings,
 
     start() {
+        active = true;
         removePopover = ui.messagePopover.add("download-all-attachments", {
             icon: "icons/CloudDownload.svg",
             tooltip: "Download All Attachments",
             label: "Download All Attachments",
             async onClick(event) {
                 const msg = await getContextMessage(event);
+                if (!active) return;
                 const entries = msg ? collectAttachments(msg) : [];
                 if (!entries.length) {
                     native.showToast?.("No eligible attachments on this message.", "info");
@@ -93,7 +96,7 @@ definePlugin({
                 }
                 const totalBytes = entries.reduce((sum, a) => sum + a.size, 0);
                 if (totalBytes > MAX_ZIP_BYTES) {
-                    native.showToast?.("These attachments are too large to bundle. Save them one by one instead.", "critical");
+                    native.showToast?.("These attachments are too large to zip. Save them one by one instead.", "critical");
                     return;
                 }
                 const urls = entries.map(e => e.url);
@@ -113,6 +116,7 @@ definePlugin({
     },
 
     stop() {
+        active = false;
         removePopover?.();
         removePopover = null;
     },
@@ -136,9 +140,17 @@ definePlugin({
                     messages.sendBotMessage(ctx.channelId, "No eligible attachments found (enable downloadAllFileTypes for non-media files).");
                     return { cancel: true };
                 }
+                const totalBytes = entries.reduce((sum, a) => sum + a.size, 0);
+                if (totalBytes > MAX_ZIP_BYTES) {
+                    messages.sendBotMessage(ctx.channelId, "These attachments are too large to zip. Save them one by one instead.");
+                    return { cancel: true };
+                }
                 const urls = entries.map(e => e.url);
                 native.copyToClipboard?.(urls.join("\n"));
-                messages.sendBotMessage(ctx.channelId, `Copied ${entries.length} attachment URL(s) from message ${msg.id}.`);
+                messages.sendBotMessage(
+                    ctx.channelId,
+                    `Copied ${entries.length} attachment ${entries.length === 1 ? "URL" : "URLs"} from message ${msg.id}.`,
+                );
                 return { cancel: true };
             },
         },

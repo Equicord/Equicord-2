@@ -66,7 +66,7 @@ async function fetchUserAsset(event: Equicord.UiClickEvent, kind: "avatar" | "ba
         native.showToast?.("No user selected.", "info");
         return;
     }
-    const guildId = kind === "member" ? getGuildId(event) : undefined;
+    const guildId = kind === "member" || kind === "banner" ? getGuildId(event) : undefined;
     if (kind === "member" && !guildId) {
         native.showToast?.("No server selected.", "info");
         return;
@@ -74,10 +74,11 @@ async function fetchUserAsset(event: Equicord.UiClickEvent, kind: "avatar" | "ba
     let user = stores.user(id);
     let member = guildId && stores.guild(guildId)?.members?.find((item: any) => item?.user?.id === id || item?.user_id === id);
     let profileBanner: string | undefined;
+    let memberBanner: string | undefined;
     try {
         if (
             !user
-            || (kind === "banner" && !user.banner)
+            || (kind === "banner" && (!user.banner || Boolean(guildId)))
             || (kind === "decoration" && !user.avatar_decoration_data && !user.avatar_decoration)
             || (kind === "member" && !member?.avatar)
         ) {
@@ -88,6 +89,7 @@ async function fetchUserAsset(event: Equicord.UiClickEvent, kind: "avatar" | "ba
             user = body?.user ?? user;
             member = body?.guild_member ?? member;
             profileBanner = body?.user_profile?.banner ?? body?.user?.banner;
+            memberBanner = body?.guild_member_profile?.banner ?? body?.guild_member?.banner;
         }
     } catch {
         // Cache entries can still supply the user's standard avatar.
@@ -98,6 +100,10 @@ async function fetchUserAsset(event: Equicord.UiClickEvent, kind: "avatar" | "ba
             showAsset("Avatar", user && userAvatar(id, user));
             break;
         case "banner": {
+            if (guildId && memberBanner) {
+                showAsset("Server Banner", assetUrl(`guilds/${guildId}/users/${id}/banners`, memberBanner));
+                break;
+            }
             const bannerHash = profileBanner ?? user?.banner;
             showAsset("Banner", bannerHash ? assetUrl(`banners/${id}`, bannerHash) : undefined);
             break;
@@ -116,7 +122,10 @@ async function fetchUserAsset(event: Equicord.UiClickEvent, kind: "avatar" | "ba
 async function showGroupIcon(event: Equicord.UiClickEvent) {
     if (!event.channelId) return;
     let channel = stores.channel(event.channelId);
-    if (channel && Number(channel.type) !== 3) return;
+    if (channel && Number(channel.type) !== 3) {
+        native.showToast?.("This channel is not a Group DM.", "info");
+        return;
+    }
     if (!channel?.icon) {
         try {
             channel = (await RestAPI.get(`/channels/${event.channelId}`)).body;
@@ -125,7 +134,10 @@ async function showGroupIcon(event: Equicord.UiClickEvent) {
             return;
         }
     }
-    if (Number(channel?.type) !== 3) return;
+    if (Number(channel?.type) !== 3) {
+        native.showToast?.("This channel is not a Group DM.", "info");
+        return;
+    }
     showAsset("Group DM Icon", channel?.icon ? assetUrl(`channel-icons/${event.channelId}`, channel.icon) : undefined);
 }
 
@@ -190,7 +202,8 @@ definePlugin({
                 async onClick(event) {
                     const guildId = getGuildId(event);
                     if (!guildId) return;
-                    const guild = await RestAPI.get(`/guilds/${guildId}`).then(res => res.body).catch(() => stores.guild(guildId));
+                    const cached = stores.guild(guildId);
+                    const guild = cached?.banner ? cached : await RestAPI.get(`/guilds/${guildId}`).then(res => res.body).catch(() => cached);
                     showAsset("Server Banner", guild?.banner ? assetUrl(`banners/${guildId}`, guild.banner) : undefined);
                 },
             }),

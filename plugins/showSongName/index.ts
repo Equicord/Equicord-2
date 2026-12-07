@@ -50,6 +50,11 @@ definePlugin({
         READY(data: any) {
             let changed = false;
             if (rewritePresenceList(data?.presences)) changed = true;
+            if (Array.isArray(data?.sessions)) {
+                for (const session of data.sessions) {
+                    if (rewriteActivities(session?.activities)) changed = true;
+                }
+            }
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {
                     if (rewritePresenceList(g?.presences)) changed = true;

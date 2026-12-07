@@ -24,6 +24,7 @@ interface LastMessage {
     content: string;
     hasAttachments: boolean;
     timestampMs: number;
+    type?: number;
 }
 
 interface ChannelMeta {
@@ -77,6 +78,7 @@ function getLastMessage(channelId: string): LastMessage | undefined {
         content: typeof latest.content === "string" ? latest.content : "",
         hasAttachments: Array.isArray(latest.attachments) && latest.attachments.length > 0,
         timestampMs: Number.isFinite(latestTs) ? latestTs : Date.now(),
+        type: typeof latest.type === "number" ? latest.type : undefined,
     };
     lastByChannel.set(channelId, entry);
     return entry;
@@ -126,6 +128,7 @@ definePlugin({
                 content: typeof msg.content === "string" ? msg.content : "",
                 hasAttachments: Array.isArray(msg.attachments) && msg.attachments.length > 0,
                 timestampMs: Number.isFinite(ts) ? ts : Date.now(),
+                type: typeof msg.type === "number" ? msg.type : undefined,
             });
         },
         MESSAGE_UPDATE(msg: Record<string, any>) {
@@ -141,13 +144,22 @@ definePlugin({
                 lastByChannel.delete(data.channel_id);
             }
         },
+        MESSAGE_DELETE_BULK(data: { channel_id?: string; ids?: string[] }) {
+            if (typeof data?.channel_id !== "string" || !Array.isArray(data?.ids)) return;
+            const lastId = lastByChannel.get(data.channel_id)?.id;
+            if (lastId && data.ids.includes(lastId)) {
+                lastByChannel.delete(data.channel_id);
+            }
+        },
     },
 
     onBeforeMessageSend(channelId, message) {
         const meId = selfId ?? (typeof stores.me()?.id === "string" ? stores.me()!.id : null);
         if (!meId || !message.content) return;
+        if ((message as Record<string, any>).message_reference) return;
         const last = getLastMessage(channelId);
         if (!last || last.authorId !== meId) return;
+        if (last.type !== undefined && last.type !== 0 && last.type !== 19) return;
 
         const ch = getChannelMeta(channelId);
         if (ch?.isGroupDM && ch.name && ch.name === last.content) return;
@@ -162,9 +174,7 @@ definePlugin({
         if (newContent.length > maxLength) return;
 
         const prevContent = last.content;
-        const prevTs = last.timestampMs;
         last.content = newContent;
-        last.timestampMs = Date.now();
 
         RestAPI.patch({
             url: `/channels/${channelId}/messages/${last.id}`,
@@ -172,7 +182,6 @@ definePlugin({
         }).catch(() => {
             if (lastByChannel.get(channelId)?.id === last.id) {
                 last.content = prevContent;
-                last.timestampMs = prevTs;
             }
             native.showToast?.("MessageBurst: failed to edit previous message.", "warning");
         });

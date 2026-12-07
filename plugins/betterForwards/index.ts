@@ -43,14 +43,31 @@ const settings = definePluginSettings({
     },
 });
 
+interface CachedAttachment {
+    id?: string;
+    url: string;
+}
+
 interface CachedMessage {
     channelId: string;
     content: string;
-    attachments: string[];
+    attachments: CachedAttachment[];
+    messageReference?: Record<string, any>;
 }
 
 const cachedMessages = new Map<string, CachedMessage>();
 const cleanups: (() => void)[] = [];
+
+function extractAttachments(list: unknown): CachedAttachment[] {
+    if (!Array.isArray(list)) return [];
+    const out: CachedAttachment[] = [];
+    for (const a of list) {
+        if (typeof a?.url === "string" && a.url) {
+            out.push({ id: a.id != null ? String(a.id) : undefined, url: a.url });
+        }
+    }
+    return out;
+}
 
 function extractSnowflakeDate(snowflake: string): string {
     try {
@@ -68,13 +85,14 @@ function cacheMessage(msg: Record<string, any>): void {
         if (oldest !== undefined) cachedMessages.delete(oldest);
     }
     const contentMessage = msg.message_snapshots?.[0]?.message ?? msg;
-    const attachments = Array.isArray(contentMessage.attachments)
-        ? contentMessage.attachments.map((a: any) => a?.url).filter((u: unknown): u is string => typeof u === "string")
-        : [];
+    const attachments = extractAttachments(contentMessage.attachments);
     cachedMessages.set(msg.id, {
         channelId: typeof msg.channel_id === "string" ? msg.channel_id : "",
         content: typeof contentMessage.content === "string" ? contentMessage.content : "",
         attachments,
+        messageReference: msg.message_reference && typeof msg.message_reference === "object"
+            ? msg.message_reference
+            : undefined,
     });
 }
 
@@ -82,13 +100,11 @@ function resolveOriginalMessage(channelId: string | undefined, messageId: string
     const stored = channelId ? stores.message(channelId, messageId) : undefined;
     if (stored) {
         const contentMessage = stored.message_snapshots?.[0]?.message ?? stored;
-        const attachments = Array.isArray(contentMessage.attachments)
-            ? contentMessage.attachments.map((a: any) => a?.url).filter((u: unknown): u is string => typeof u === "string")
-            : [];
         return {
             channelId: String(stored.channel_id ?? channelId ?? ""),
             content: typeof contentMessage.content === "string" ? contentMessage.content : "",
-            attachments,
+            attachments: extractAttachments(contentMessage.attachments),
+            messageReference: stored.message_reference,
         };
     }
     return cachedMessages.get(messageId) ?? null;
@@ -120,7 +136,7 @@ definePlugin({
                         return;
                     }
                     const msg = stores.message(event.channelId, event.messageId);
-                    const ref = msg?.message_reference;
+                    const ref = msg?.message_reference ?? cachedMessages.get(event.messageId)?.messageReference;
                     if (!ref || ref.type !== 1) {
                         native.showToast?.("BetterForwards: this message is not a forward.", "info");
                         return;
@@ -135,6 +151,14 @@ definePlugin({
                             const res = await RestAPI.get({ url: `/guilds/${originGuildId}/widget.json` });
                             if (res.ok && typeof res.body?.name === "string") {
                                 guildName = res.body.name;
+                            } else if (res.ok && typeof res.body?.instant_invite === "string") {
+                                const code = URL.parse(res.body.instant_invite)?.pathname.split("/").filter(Boolean).pop();
+                                if (code) {
+                                    const inv = await RestAPI.get({ url: `/invites/${encodeURIComponent(code)}` });
+                                    if (inv.ok && typeof inv.body?.guild?.name === "string") {
+                                        guildName = inv.body.guild.name;
+                                    }
+                                }
                             }
                         } catch { }
                     }
@@ -208,20 +232,30 @@ definePlugin({
         const additionalMessage = typeof req.body.content === "string" ? req.body.content.trim() : "";
         const suffix = additionalMessage ? `\n${additionalMessage}` : "";
 
-        if (!trimmedContent && orig.attachments.length === 0 && !additionalMessage) return;
+        const onlyAttachmentIdsRaw = req.body.forward_only?.only_attachment_ids ?? ref.forward_only?.only_attachment_ids;
+        const onlyAttachmentIds = Array.isArray(onlyAttachmentIdsRaw)
+            ? new Set(onlyAttachmentIdsRaw.map(String))
+            : null;
+        const selectedAttachments = (onlyAttachmentIds
+            ? orig.attachments.filter(a => a.id !== undefined && onlyAttachmentIds.has(a.id))
+            : orig.attachments
+        ).map(a => a.url);
+
+        if (!trimmedContent && selectedAttachments.length === 0 && !additionalMessage) return;
 
         delete req.body.message_reference;
-        if (orig.attachments.length > 0) {
+        delete req.body.forward_only;
+        if (selectedAttachments.length > 0) {
             const chunkSize = 5;
-            const firstGroup = orig.attachments.slice(0, chunkSize);
+            const firstGroup = selectedAttachments.slice(0, chunkSize);
             let firstText = `${prefix}${newLine}Attachments:${newLine}${firstGroup.join(newLine)}`;
-            if (orig.attachments.length <= chunkSize) firstText += suffix;
+            if (selectedAttachments.length <= chunkSize) firstText += suffix;
             req.body.content = firstText;
 
-            for (let i = chunkSize; i < orig.attachments.length; i += chunkSize) {
-                const group = orig.attachments.slice(i, i + chunkSize);
+            for (let i = chunkSize; i < selectedAttachments.length; i += chunkSize) {
+                const group = selectedAttachments.slice(i, i + chunkSize);
                 let chunkText = `${newLine}${group.join(newLine)}`;
-                if (i + chunkSize >= orig.attachments.length) chunkText += suffix;
+                if (i + chunkSize >= selectedAttachments.length) chunkText += suffix;
                 void RestAPI.post({
                     url: `/channels/${destChannelId}/messages`,
                     body: { content: chunkText },

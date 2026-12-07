@@ -75,42 +75,57 @@ const settings = definePluginSettings({
             return {
                 type: "stack",
                 gap: 10,
-                children: TAG_DEFS.map(def => {
-                    const cfg = configs[def.name];
-                    return {
-                        type: "card",
-                        gap: 6,
-                        padding: 10,
-                        bordered: true,
-                        children: [
-                            { type: "heading", title: `${def.displayName} Tag`, description: def.description },
-                            {
-                                type: "input",
-                                id: `mut-text-${def.name}`,
-                                value: cfg.text,
-                                placeholder: `Text on tag (default: ${def.displayName})`,
-                                action: `text:${def.name}`,
-                            },
-                            {
-                                type: "switch",
-                                id: `mut-chat-${def.name}`,
-                                label: "Show in messages",
-                                value: cfg.showInChat,
-                                action: `chat:${def.name}`,
-                            },
-                            {
-                                type: "switch",
-                                id: `mut-notchat-${def.name}`,
-                                label: "Show in member list and profiles",
-                                value: cfg.showInNotChat,
-                                action: `notchat:${def.name}`,
-                            },
-                        ],
-                    };
-                }),
+                children: [
+                    ...TAG_DEFS.map(def => {
+                        const cfg = configs[def.name];
+                        return {
+                            type: "card" as const,
+                            gap: 6,
+                            padding: 10,
+                            bordered: true,
+                            children: [
+                                { type: "heading" as const, title: `${def.displayName} Tag`, description: def.description },
+                                {
+                                    type: "input" as const,
+                                    id: `mut-text-${def.name}`,
+                                    value: cfg.text,
+                                    placeholder: `Text on tag (default: ${def.displayName})`,
+                                    action: `text:${def.name}`,
+                                },
+                                {
+                                    type: "switch" as const,
+                                    id: `mut-chat-${def.name}`,
+                                    label: "Show in messages",
+                                    value: cfg.showInChat,
+                                    action: `chat:${def.name}`,
+                                },
+                                {
+                                    type: "switch" as const,
+                                    id: `mut-notchat-${def.name}`,
+                                    label: "Show in member list and profiles",
+                                    value: cfg.showInNotChat,
+                                    action: `notchat:${def.name}`,
+                                },
+                            ],
+                        };
+                    }),
+                    {
+                        type: "button" as const,
+                        id: "mut-reset",
+                        label: "Reset All Tags to Defaults",
+                        icon: "icons/Trash.svg",
+                        variant: "danger_secondary" as const,
+                        action: "reset",
+                    },
+                ],
             };
         },
         onAction(action: string, value?: string) {
+            if (action === "reset") {
+                storage.delete(TAG_CONFIG_KEY);
+                native.showToast?.("MoreUserTags settings reset to defaults.", "info");
+                return;
+            }
             const [kind, tagName] = action.split(":") as [string, TagName];
             if (!TAG_DEFS.some(t => t.name === tagName)) return;
             const cfg = getTagConfigs()[tagName];
@@ -196,6 +211,8 @@ function computeChannelPermissions(guild: Record<string, any>, channel: Record<s
 
 function isWebhookMessage(msg: Record<string, any> | undefined): boolean {
     if (!msg?.webhook_id) return false;
+    const disc = msg.author?.discriminator;
+    if (disc !== undefined && disc !== null && String(disc) !== "0000" && String(disc) !== "0") return false;
     const isFollowed = msg.type === 0 && Boolean(msg.message_reference) && !settings.store.showWebhookTagFully;
     return !isFollowed;
 }

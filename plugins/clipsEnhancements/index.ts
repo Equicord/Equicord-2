@@ -83,7 +83,7 @@ definePlugin({
         for (const list of lists) {
             if (!Array.isArray(list)) continue;
             for (const item of list) {
-                if (!item || typeof item !== "object" || !item.is_clip || item.application_id) continue;
+                if (!item || typeof item !== "object" || !item.is_clip) continue;
                 const activityName = String(item.title || item.filename || "");
                 const appId = getApplicationId(activityName);
                 if (appId) {

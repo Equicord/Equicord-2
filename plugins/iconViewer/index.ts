@@ -1,15 +1,51 @@
 import { iconPaths } from "./icons";
 
-const { OptionType, definePlugin, definePluginSettings, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, messages, native, ui } = equicord;
+
+const COLOR_OPTIONS = [
+    { label: "Default", value: "default" },
+    { label: "Brand", value: "brand" },
+    { label: "Danger", value: "danger" },
+    { label: "Positive", value: "positive" },
+    { label: "Muted", value: "muted" },
+] as const;
+
+const SIZE_OPTIONS = [
+    { label: "xxs (12px)", value: "12" },
+    { label: "xs (14px)", value: "14" },
+    { label: "sm (16px)", value: "16" },
+    { label: "md (20px)", value: "20" },
+    { label: "lg (24px)", value: "24" },
+    { label: "xl (32px)", value: "32" },
+] as const;
+
+type PreviewColor = typeof COLOR_OPTIONS[number]["value"];
 
 const pageSize = 12;
 let query = "";
 let page = 0;
+let previewColor: PreviewColor = "default";
+let previewSize = "20";
+
+function iconDisplayName(path: string): string {
+    return path.slice(6, -4);
+}
+
+function searchMatch(term: string, path: string): boolean {
+    const needle = term.trim().toLowerCase();
+    if (!needle) return true;
+    if (path.toLowerCase().includes(needle)) return true;
+
+    const name = iconDisplayName(path);
+    const words = name.replace(/([A-Z]([a-z]+)?)/g, " $1").trim().toLowerCase().split(/[\s._-]+/).filter(Boolean);
+    const keywords = needle.split(/\s+/).filter(Boolean);
+    if (!keywords.length) return true;
+    return keywords.every(k => words.some(w => w.includes(k))) || words.every(w => keywords.includes(w));
+}
 
 function search(term: string): readonly string[] {
-    const needle = term.trim().toLowerCase();
-    if (!needle) return iconPaths;
-    return iconPaths.filter(path => path.toLowerCase().includes(needle));
+    if (!term.trim()) return iconPaths;
+    return iconPaths.filter(path => searchMatch(term, path));
 }
 
 const settings = definePluginSettings({
@@ -21,6 +57,7 @@ const settings = definePluginSettings({
             const maxPage = Math.max(0, Math.ceil(matches.length / pageSize) - 1);
             if (page > maxPage) page = maxPage;
             const first = page * pageSize;
+            const sizePx = Number(previewSize) || 20;
 
             const previews = matches.slice(first, first + pageSize).map((path): Equicord.UiNode => ({
                 type: "row",
@@ -31,18 +68,33 @@ const settings = definePluginSettings({
                         type: "row",
                         gap: 8,
                         children: [
-                            { type: "icon", icon: path, size: 20, color: "default" },
-                            { type: "text", text: path.slice(6, -4), size: 13 },
+                            { type: "icon", icon: path, size: sizePx, color: previewColor },
+                            { type: "text", text: iconDisplayName(path), size: 13 },
                         ],
                     },
                     {
-                        type: "button",
-                        id: path,
-                        label: "Copy path",
-                        icon: "icons/Copy.svg",
-                        variant: "secondary",
-                        size: "small",
-                        action: `copy:${path}`,
+                        type: "row",
+                        gap: 6,
+                        children: [
+                            {
+                                type: "button",
+                                id: `inspect:${path}`,
+                                label: "Inspect",
+                                icon: "icons/MagnifyingGlass.svg",
+                                variant: "secondary",
+                                size: "small",
+                                action: `inspect:${path}`,
+                            },
+                            {
+                                type: "button",
+                                id: path,
+                                label: "Copy path",
+                                icon: "icons/Copy.svg",
+                                variant: "secondary",
+                                size: "small",
+                                action: `copy:${path}`,
+                            },
+                        ],
                     },
                 ],
             }));
@@ -51,7 +103,29 @@ const settings = definePluginSettings({
                 type: "stack",
                 gap: 8,
                 children: [
-                    { type: "input", id: "icon-search", value: query, placeholder: "Search icons...", action: "search" },
+                    { type: "input", id: "icon-search", value: query, placeholder: `Search ${iconPaths.length} icons...`, action: "search" },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            {
+                                type: "select",
+                                id: "icon-color",
+                                value: previewColor,
+                                grow: true,
+                                options: COLOR_OPTIONS,
+                                action: "color",
+                            },
+                            {
+                                type: "select",
+                                id: "icon-size",
+                                value: previewSize,
+                                grow: true,
+                                options: SIZE_OPTIONS,
+                                action: "size",
+                            },
+                        ],
+                    },
                     ...(previews.length
                         ? [{ type: "card" as const, gap: 6, padding: 10, bordered: true, children: previews }]
                         : [{ type: "text" as const, text: "No matching icons.", color: "muted" as const }]),
@@ -74,6 +148,16 @@ const settings = definePluginSettings({
                     query = value ?? "";
                     page = 0;
                     break;
+                case "color":
+                    if (value && COLOR_OPTIONS.some(o => o.value === value)) {
+                        previewColor = value as PreviewColor;
+                    }
+                    break;
+                case "size":
+                    if (value && SIZE_OPTIONS.some(o => o.value === value)) {
+                        previewSize = value;
+                    }
+                    break;
                 case "prev":
                     page = Math.max(0, page - 1);
                     break;
@@ -81,9 +165,26 @@ const settings = definePluginSettings({
                     if ((page + 1) * pageSize < search(query).length) page += 1;
                     break;
                 default: {
-                    const path = action.slice(5);
-                    if (action.startsWith("copy:") && iconPaths.includes(path) && native.copyToClipboard?.(path)) {
-                        native.showToast?.(`Copied ${path}`, "success");
+                    if (action.startsWith("copy:")) {
+                        const path = action.slice(5);
+                        if (iconPaths.includes(path) && native.copyToClipboard?.(path)) {
+                            native.showToast?.(`Copied ${path}`, "success");
+                        }
+                    } else if (action.startsWith("inspect:")) {
+                        const path = action.slice(8);
+                        if (!iconPaths.includes(path)) return;
+                        const name = iconDisplayName(path);
+                        const snippet = `{ type: "icon", icon: "${path}", size: ${Number(previewSize) || 20}, color: "${previewColor}" }`;
+                        ui.modals.confirm({
+                            title: name,
+                            body: `Asset path: ${path}\nColor tint: ${previewColor}\nPreview size: ${previewSize}px\n\nUsage:\n${snippet}`,
+                            confirmText: "Copy Usage",
+                            onConfirm() {
+                                if (native.copyToClipboard?.(snippet)) {
+                                    native.showToast?.(`Copied usage snippet for ${name}`, "success");
+                                }
+                            },
+                        });
                     }
                 }
             }
@@ -101,6 +202,8 @@ definePlugin({
     stop() {
         query = "";
         page = 0;
+        previewColor = "default";
+        previewSize = "20";
     },
 
     commands: [{

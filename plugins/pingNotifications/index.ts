@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, native, stores } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, notifications, stores } = equicord;
 
 const settings = definePluginSettings({
     friends: {
@@ -39,6 +39,7 @@ interface ChannelInfo {
 
 let selfId: string | null = null;
 let selfStatus = "online";
+let activeChannelId: string | null = null;
 const friends = new Set<string>();
 const blocked = new Set<string>();
 const channels = new Map<string, ChannelInfo>();
@@ -141,6 +142,7 @@ definePlugin({
     start() {
         selfId = null;
         selfStatus = "online";
+        activeChannelId = null;
         friends.clear();
         blocked.clear();
         channels.clear();
@@ -152,11 +154,23 @@ definePlugin({
     stop() {
         selfId = null;
         selfStatus = "online";
+        activeChannelId = null;
         friends.clear();
         blocked.clear();
         channels.clear();
         mutedGuilds.clear();
         mutedChannels.clear();
+    },
+
+    onBeforeMessageSend(channelId) {
+        if (channelId) activeChannelId = channelId;
+    },
+
+    onBeforeRestRequest(req) {
+        if (req.method === "GET" || req.method === "POST") {
+            const match = req.url.match(/\/channels\/([^/?#]+)\/messages(?:\/[^/?#]+\/ack)?(?:\?|$)/);
+            if (match?.[1]) activeChannelId = match[1];
+        }
     },
 
     gateway: {
@@ -202,6 +216,14 @@ definePlugin({
             }
         },
         RELATIONSHIP_ADD(rel: { id?: string; type?: number; user?: { id?: string } }) {
+            const id = rel?.id ?? rel?.user?.id;
+            if (typeof id !== "string") return;
+            friends.delete(id);
+            blocked.delete(id);
+            if (rel.type === 1) friends.add(id);
+            else if (rel.type === 2) blocked.add(id);
+        },
+        RELATIONSHIP_UPDATE(rel: { id?: string; type?: number; user?: { id?: string } }) {
             const id = rel?.id ?? rel?.user?.id;
             if (typeof id !== "string") return;
             friends.delete(id);
@@ -262,6 +284,7 @@ definePlugin({
 
             if (isMuted(ch, guildId, msg.channel_id)) return;
             if (settings.store.ignoreMuted && blocked.has(msg.author?.id)) return;
+            if (!settings.store.showInActive && activeChannelId && msg.channel_id === activeChannelId) return;
 
             const directMention =
                 Array.isArray(msg.mentions) && msg.mentions.some((u: any) => u?.id === currentUserId);
@@ -280,6 +303,16 @@ definePlugin({
             const authorName = msg.author?.global_name || msg.author?.username || "Unknown";
             const channelName = ch?.name || (isDM ? (ch?.type === 3 ? "Group" : "DM") : "channel");
             const body = formatContent(msg);
+            const authorId = msg.author?.id ? String(msg.author.id) : "";
+            const avatarHash = msg.author?.avatar ?? (authorId ? stores.user(authorId)?.avatar : undefined);
+            const icon = authorId && avatarHash
+                ? `https://cdn.discordapp.com/avatars/${authorId}/${avatarHash}.png?size=128`
+                : undefined;
+            notifications.show({
+                title: `${authorName} in ${channelName}`,
+                body,
+                icon,
+            });
             native.showToast?.(`${authorName} in ${channelName}: ${body}`);
         },
     },

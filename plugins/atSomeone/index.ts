@@ -135,8 +135,26 @@ definePlugin({
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
         },
+        GUILD_DELETE(g: { id?: string; }) {
+            if (typeof g?.id === "string") {
+                guildMembers.delete(g.id);
+            }
+        },
         CHANNEL_CREATE(ch: Record<string, any>) {
             recordChannel(ch);
+        },
+        CHANNEL_UPDATE(ch: Record<string, any>) {
+            if (ch && typeof ch.id === "string" && (Array.isArray(ch.recipients) || Array.isArray(ch.recipient_ids))) {
+                dmRecipients.delete(ch.id);
+            }
+            recordChannel(ch);
+        },
+        CHANNEL_DELETE(ch: { id?: string; }) {
+            if (typeof ch?.id === "string") {
+                channelGuild.delete(ch.id);
+                dmRecipients.delete(ch.id);
+                channelSpeakers.delete(ch.id);
+            }
         },
         GUILD_MEMBER_ADD(data: { guild_id?: string; user?: { id?: string; }; }) {
             if (typeof data?.guild_id === "string" && typeof data?.user?.id === "string") {

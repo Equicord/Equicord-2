@@ -3,9 +3,26 @@ const { OptionType, definePlugin, definePluginSettings, dataStore, storage, ui, 
 const API_BASE = "https://manti.vendicated.dev/api/reviewdb";
 const BLOCKED_KEY = "ReviewDB_blockedUsers";
 const TOKEN_KEY = "reviewdbToken";
+const TOKENS_BY_USER_KEY = "reviewdbTokensByUser";
 const WEBSITE = "https://reviewdb.mantikafasi.dev";
 const AUTH_CALLBACK = `${API_BASE}/auth`;
 const WARNING_FLAG = 0b00000010;
+const REVIEWS_PER_PAGE = 50;
+
+const enum ReviewType {
+    User = 0,
+    Server = 1,
+    Support = 2,
+    System = 3,
+}
+
+interface ReviewBadge {
+    name?: string;
+    description?: string;
+    icon?: string;
+    redirectURL?: string;
+    type?: number;
+}
 
 interface Review {
     id: number;
@@ -14,7 +31,8 @@ interface Review {
     score?: number;
     star?: number;
     type?: number;
-    sender?: { username?: string; discordID?: string; };
+    userVote?: boolean | null;
+    sender?: { username?: string; discordID?: string; badges?: ReviewBadge[]; };
 }
 
 interface UserReviewsResponse {
@@ -38,8 +56,55 @@ interface CurrentUserResponse {
     notification?: ReviewNotification | null;
 }
 
+let running = false;
+
+function currentUserId(): string {
+    return stores.me()?.id ? String(stores.me()!.id) : "";
+}
+
 function getToken(): string {
+    const uid = currentUserId();
+    if (uid) {
+        const byUser = storage.get<Record<string, string>>(TOKENS_BY_USER_KEY, {});
+        if (byUser && typeof byUser[uid] === "string" && byUser[uid]) {
+            return byUser[uid];
+        }
+    }
     return storage.get<string>(TOKEN_KEY, "");
+}
+
+function saveToken(token: string): void {
+    const uid = currentUserId();
+    if (uid) {
+        const prev = storage.get<Record<string, string>>(TOKENS_BY_USER_KEY, {});
+        const next: Record<string, string> = prev && typeof prev === "object" ? { ...prev } : {};
+        next[uid] = token;
+        storage.set(TOKENS_BY_USER_KEY, next);
+    }
+    storage.set(TOKEN_KEY, token);
+}
+
+function clearToken(): void {
+    const uid = currentUserId();
+    if (uid) {
+        const prev = storage.get<Record<string, string>>(TOKENS_BY_USER_KEY, {});
+        if (prev && typeof prev === "object" && uid in prev) {
+            const next = { ...prev };
+            delete next[uid];
+            storage.set(TOKENS_BY_USER_KEY, next);
+        }
+    }
+    storage.delete(TOKEN_KEY);
+}
+
+function formatReviewDate(tsSec: number): string {
+    const d = new Date(tsSec * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    try {
+        return d.toLocaleDateString();
+    } catch {
+        return d.toISOString().slice(0, 10);
+    }
 }
 
 function authorize() {
@@ -64,7 +129,7 @@ async function updateAuthorization(value: string) {
         if (!response.ok || !result?.token) {
             throw new Error(result?.message || "Authorization failed");
         }
-        storage.set(TOKEN_KEY, result.token);
+        saveToken(result.token);
         native.showToast?.("Successfully logged in to ReviewDB!", "success");
         void checkNewReviews();
     } catch (err) {
@@ -98,10 +163,11 @@ async function reviewRequest<T>(
 }
 
 async function checkNewReviews() {
+    if (!running) return;
     const token = getToken();
     if (!token) return;
     const profile = await reviewRequest<CurrentUserResponse>("/users", "POST").catch(() => undefined);
-    if (!profile) return;
+    if (!running || !profile) return;
 
     if (Array.isArray(profile.blockedUsers)) {
         await dataStore.set(BLOCKED_KEY, profile.blockedUsers).catch(() => {});
@@ -172,7 +238,7 @@ const settings = definePluginSettings({
             if (action === "auth") authorize();
             if (action === "finalize") void updateAuthorization(native.readClipboard?.() ?? "");
             if (action === "sign-out") {
-                storage.delete(TOKEN_KEY);
+                clearToken();
                 storage.delete("lastReviewId");
                 native.showToast?.("Signed out of ReviewDB.", "info");
             }
@@ -233,9 +299,31 @@ const settings = definePluginSettings({
 const cleanups: (() => void)[] = [];
 let startupTimer: number | null = null;
 
-async function fetchReviews(userId: string): Promise<{ reviews: Review[]; reviewCount: number; hasOptedOut: boolean; }> {
+async function fetchReviewVotes(userId: string): Promise<Map<number, boolean>> {
+    const map = new Map<number, boolean>();
+    if (!getToken()) return map;
+    const data = await reviewRequest<{ votes?: Array<{ reviewID: number; isUpvote: boolean; }>; }>(
+        `/users/${encodeURIComponent(userId)}/reviews/votes`,
+        "GET",
+    ).catch(() => undefined);
+    for (const v of data?.votes ?? []) {
+        if (typeof v?.reviewID === "number" && typeof v?.isUpvote === "boolean") {
+            map.set(v.reviewID, v.isUpvote);
+        }
+    }
+    return map;
+}
+
+async function fetchReviews(
+    userId: string,
+    opts: { offset?: number; limit?: number; fetchVotes?: boolean; } = {},
+): Promise<{ reviews: Review[]; reviewCount: number; hasOptedOut: boolean; hasNextPage: boolean; }> {
     const url = new URL(`${API_BASE}/users/${encodeURIComponent(userId)}/reviews`);
     if (!settings.store.showWarning) url.searchParams.set("flags", String(WARNING_FLAG));
+    if (opts.offset && opts.offset > 0) url.searchParams.set("offset", String(opts.offset));
+    if (opts.limit && opts.limit > 0) url.searchParams.set("limit", String(opts.limit));
+
+    const votesPromise = opts.fetchVotes ? fetchReviewVotes(userId) : Promise.resolve(new Map<number, boolean>());
     const res = await fetch(url);
     if (!res.ok) {
         const msg = res.status === 429
@@ -251,10 +339,20 @@ async function fetchReviews(userId: string): Promise<{ reviews: Review[]; review
         for (const id of localBlocked) blocked.add(String(id));
         list = list.filter(r => !blocked.has(String(r?.sender?.discordID ?? "")));
     }
+    if (opts.fetchVotes && list.length > 0) {
+        const voteMap = await votesPromise;
+        if (voteMap.size > 0) {
+            list = list.map(r => ({ ...r, userVote: voteMap.has(r.id) ? voteMap.get(r.id)! : null }));
+        }
+    }
+    const systemReviews = list.filter(r => r.type === ReviewType.System);
+    const normalReviews = list.filter(r => r.type !== ReviewType.System);
+    list = [...systemReviews, ...normalReviews];
     return {
         reviews: list,
         reviewCount: typeof data?.reviewCount === "number" ? data.reviewCount : list.length,
         hasOptedOut: Boolean(data?.hasOptedOut),
+        hasNextPage: Boolean(data?.hasNextPage),
     };
 }
 
@@ -275,19 +373,25 @@ function openUserReviews(event: Equicord.UiClickEvent) {
 }
 
 function openReviews(targetId: string, displayName: string) {
-    void fetchReviews(targetId)
+    void fetchReviews(targetId, { limit: REVIEWS_PER_PAGE, fetchVotes: true })
         .then(({ reviews, reviewCount, hasOptedOut }) => {
+            if (!running) return;
             if (hasOptedOut) {
                 ui.modals.alert(`ReviewDB — ${displayName}`, "This user has opted out of ReviewDB.");
                 return;
             }
             const lines = reviews.map(review => {
                 const name = review.sender?.username || "Anonymous";
-                const stamp = settings.store.hideTimestamps || !review.timestamp
+                const sysTag = review.type === ReviewType.System ? " [System]" : "";
+                const badges = Array.isArray(review.sender?.badges) && review.sender!.badges.length
+                    ? ` [${review.sender!.badges.map(b => b.name).filter(Boolean).join(", ")}]`
+                    : "";
+                const stamp = settings.store.hideTimestamps || !review.timestamp || review.type === ReviewType.System
                     ? ""
-                    : ` (${new Date(review.timestamp * 1000).toLocaleDateString()})`;
-                const score = typeof review.score === "number" ? ` [${review.score >= 0 ? "+" : ""}${review.score}]` : "";
-                return `${name}${stamp}${review.id ? ` [#${review.id}]` : ""}${score}: ${review.comment}`;
+                    : ` (${formatReviewDate(review.timestamp)})`;
+                const voteMark = review.userVote === true ? " ▲" : review.userVote === false ? " ▼" : "";
+                const score = typeof review.score === "number" ? ` [${review.score >= 0 ? "+" : ""}${review.score}${voteMark}]` : "";
+                return `${name}${sysTag}${badges}${stamp}${review.id ? ` [#${review.id}]` : ""}${score}: ${review.comment}`;
             });
             const instructions = [
                 `Post: /postreview ${targetId} <comment>`,
@@ -303,6 +407,7 @@ function openReviews(targetId: string, displayName: string) {
             });
         })
         .catch(err => {
+            if (!running) return;
             ui.modals.alert(
                 "ReviewDB",
                 err instanceof Error ? err.message : `Could not load reviews for ${displayName}.`,
@@ -343,24 +448,29 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         cleanups.push(ui.profileSections.add("reviewdb-section", {
             icon: "icons/LinkExternalSmall.svg",
             label: "User Reviews",
             tooltip: "View ReviewDB user reviews",
             onClick: openUserReviews,
         }));
-        cleanups.push(ui.contextMenus.add("user-context", {
-            icon: "icons/LinkExternalSmall.svg",
-            id: "vc-rdb-user-reviews",
-            label: "View Reviews",
-            onClick: openUserReviews,
-        }));
-        cleanups.push(ui.contextMenus.add("guild-context", {
-            icon: "icons/LinkExternalSmall.svg",
-            id: "vc-rdb-server-reviews",
-            label: "View Reviews",
-            onClick: openServerReviews,
-        }));
+        for (const navId of ["user-context", "user-profile-actions", "user-profile-overflow-menu"] as const) {
+            cleanups.push(ui.contextMenus.add(navId, {
+                icon: "icons/LinkExternalSmall.svg",
+                id: "vc-rdb-user-reviews",
+                label: "View Reviews",
+                onClick: openUserReviews,
+            }));
+        }
+        for (const navId of ["guild-context", "guild-header-popout"] as const) {
+            cleanups.push(ui.contextMenus.add(navId, {
+                icon: "icons/LinkExternalSmall.svg",
+                id: "vc-rdb-server-reviews",
+                label: "View Reviews",
+                onClick: openServerReviews,
+            }));
+        }
         startupTimer = setTimeout(() => {
             startupTimer = null;
             void checkNewReviews();
@@ -372,6 +482,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         if (startupTimer !== null) {
             clearTimeout(startupTimer);
             startupTimer = null;
@@ -390,6 +501,11 @@ definePlugin({
                 const comment = ctx.rawArgs.trim().slice(target.length).trim();
                 if (!/^\d+$/.test(targetId) || !comment) {
                     return { reply: "Usage: /postreview <userId|guildId> <comment>" };
+                }
+                if (!getToken()) {
+                    native.showToast?.("Please authorize to add a review.", "danger");
+                    authorize();
+                    return { cancel: true };
                 }
                 confirmReview("Post Review", `Post this review to ${targetId}?\n\n${comment}`, () =>
                     reviewRequest(`/users/${targetId}/reviews`, "PUT", { userid: targetId, comment }),
@@ -419,6 +535,11 @@ definePlugin({
                 const dir = (ctx.args[1] || "").toLowerCase();
                 if (!Number.isSafeInteger(id) || id <= 0 || !["up", "down", "clear"].includes(dir)) {
                     return { reply: "Usage: /votereview <reviewId> <up|down|clear>" };
+                }
+                if (!getToken()) {
+                    native.showToast?.("Please authorize to vote on reviews.", "danger");
+                    authorize();
+                    return { cancel: true };
                 }
                 const req = dir === "clear"
                     ? reviewRequest<{ message?: string; }>(`/reviews/${id}/vote`, "DELETE")
@@ -479,28 +600,34 @@ definePlugin({
         {
             name: "reviews",
             description: "Fetch ReviewDB reviews for a user",
-            usage: "/reviews [userId]",
+            usage: "/reviews [userId] [page]",
             execute(ctx) {
                 const userId = ctx.args[0]?.replace(/\D/g, "") || stores.me()?.id || "";
+                const page = Math.max(1, Number.parseInt(ctx.args[1] || "1", 10) || 1);
+                const pageSize = 5;
                 if (!userId) {
-                    messages.sendBotMessage(ctx.channelId, "Usage: /reviews <userId>");
+                    messages.sendBotMessage(ctx.channelId, "Usage: /reviews <userId> [page]");
                     return { cancel: true };
                 }
-                void fetchReviews(userId)
-                    .then(({ reviews, hasOptedOut }) => {
+                void fetchReviews(userId, { offset: (page - 1) * pageSize, limit: pageSize, fetchVotes: true })
+                    .then(({ reviews, hasOptedOut, hasNextPage }) => {
                         if (hasOptedOut) {
                             messages.sendBotMessage(ctx.channelId, `User ${userId} has opted out of ReviewDB.`);
                             return;
                         }
                         if (!reviews.length) {
-                            messages.sendBotMessage(ctx.channelId, `No ReviewDB reviews found for ${userId}.`);
+                            messages.sendBotMessage(ctx.channelId, `No ReviewDB reviews found for ${userId} (page ${page}).`);
                             return;
                         }
-                        const lines = reviews.slice(0, 5).map(r => {
+                        const lines = reviews.slice(0, pageSize).map(r => {
                             const who = r?.sender?.username || "Anonymous";
+                            const sysTag = r?.type === ReviewType.System ? " [System]" : "";
                             const idTag = r?.id ? ` [#${r.id}]` : "";
-                            return `• ${who}${idTag}: ${r?.comment || ""}`;
+                            const voteMark = r?.userVote === true ? " ▲" : r?.userVote === false ? " ▼" : "";
+                            const scoreTag = typeof r?.score === "number" ? ` [${r.score >= 0 ? "+" : ""}${r.score}${voteMark}]` : "";
+                            return `• ${who}${sysTag}${idTag}${scoreTag}: ${r?.comment || ""}`;
                         });
+                        if (hasNextPage) lines.push(`(Page ${page} — use /reviews ${userId} ${page + 1} for more)`);
                         messages.sendBotMessage(ctx.channelId, lines.join("\n"));
                     })
                     .catch(err => {

@@ -104,7 +104,21 @@ function cleanMessage(msg: Record<string, any>): Record<string, any> {
     return copy;
 }
 
-function handleViewRaw(kind: "message" | "guild" | "channel" | "user" | "profile", fromPopover = false) {
+function findRoleInGuild(guildId?: string, roleId?: string): any {
+    const guild = guildId ? stores.guild(guildId) : undefined;
+    if (!guild) return undefined;
+    const roles: any[] = Array.isArray(guild.roles)
+        ? guild.roles
+        : guild.roles && typeof guild.roles === "object"
+            ? Object.values(guild.roles)
+            : [];
+    if (roleId) {
+        return roles.find(r => String(r?.id) === roleId);
+    }
+    return roles.length ? roles : undefined;
+}
+
+function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" | "profile", fromPopover = false) {
     return async (event: Equicord.UiClickEvent) => {
         let data: any;
         if (kind === "message") {
@@ -113,6 +127,10 @@ function handleViewRaw(kind: "message" | "guild" | "channel" | "user" | "profile
             data = event.guildId ? stores.guild(event.guildId) : undefined;
         } else if (kind === "channel") {
             data = event.channelId ? stores.channel(event.channelId) : undefined;
+        } else if (kind === "role") {
+            const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
+            const roleId = typeof event.value === "string" && /^\d+$/.test(event.value) ? event.value : undefined;
+            data = findRoleInGuild(guildId, roleId);
         } else if (kind === "profile") {
             if (event.userId) {
                 try {
@@ -191,6 +209,8 @@ definePlugin({
                 onClick: handleViewRaw("message", true),
             }),
             ui.contextMenus.add("guild-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-guild-raw", label: "View Raw", onClick: handleViewRaw("guild") }),
+            ui.contextMenus.add("guild-settings-role-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-role-raw", label: "View Raw", onClick: handleViewRaw("role") }),
+            ui.contextMenus.add("dev-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-role-raw", label: "View Raw", onClick: handleViewRaw("role") }),
             ui.contextMenus.add("channel-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-channel-raw", label: "View Raw", onClick: handleViewRaw("channel") }),
             ui.contextMenus.add("thread-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-thread-raw", label: "View Raw", onClick: handleViewRaw("channel") }),
             ui.contextMenus.add("gdm-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-gdm-raw", label: "View Raw", onClick: handleViewRaw("channel") }),
@@ -210,8 +230,8 @@ definePlugin({
     commands: [
         {
             name: "viewraw",
-            description: "Copy raw JSON for a message, channel, guild, or user to clipboard",
-            usage: "/viewraw <message|channel|guild|user> [id]",
+            description: "Copy raw JSON for a message, channel, guild, role, or user to clipboard",
+            usage: "/viewraw <message|channel|guild|role|user> [id]",
             execute(ctx) {
                 const kind = (ctx.args[0] || "channel").toLowerCase();
                 const id = ctx.args[1]?.replace(/\D/g, "") || "";
@@ -223,6 +243,9 @@ definePlugin({
                 } else if (kind === "guild" || kind === "server") {
                     const gid = id || stores.channel(ctx.channelId)?.guild_id;
                     data = gid ? stores.guild(gid) : undefined;
+                } else if (kind === "role") {
+                    const gid = stores.channel(ctx.channelId)?.guild_id;
+                    data = findRoleInGuild(gid, id || undefined);
                 } else if (kind === "user") {
                     data = id ? stores.user(id) : stores.me();
                 }

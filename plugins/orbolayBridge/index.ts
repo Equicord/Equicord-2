@@ -1,5 +1,15 @@
 const { OptionType, definePlugin, definePluginSettings, native, localSocket, stores, gateway } = equicord;
 
+interface SoundboardSoundPayload {
+    sound_id: string;
+    name: string;
+    volume: number;
+    emoji_id: string | null;
+    emoji_name: string | null;
+    guild_id: string | null;
+    available: boolean;
+}
+
 let ws: ReturnType<typeof localSocket.connectWs> | null = null;
 let wsOpen = false;
 let stopped = false;
@@ -10,6 +20,58 @@ let currentChannelId: string | null = null;
 let selfMute = false;
 let selfDeaf = false;
 const userChannels = new Map<string, string | null>();
+const guildSounds = new Map<string, Map<string, SoundboardSoundPayload>>();
+
+function toSoundboardPayload(sound: Record<string, any>, fallbackGuild?: string | null): SoundboardSoundPayload | null {
+    const soundId = sound?.sound_id ?? sound?.soundId;
+    if (!soundId) return null;
+    const rawGuild = sound?.guild_id ?? sound?.guildId ?? fallbackGuild;
+    const guildId = !rawGuild || String(rawGuild) === "0" ? null : String(rawGuild);
+    return {
+        sound_id: String(soundId),
+        name: String(sound?.name ?? ""),
+        volume: Number(sound?.volume ?? 1),
+        emoji_id: sound?.emoji_id ?? sound?.emojiId ?? null,
+        emoji_name: sound?.emoji_name ?? sound?.emojiName ?? null,
+        guild_id: guildId,
+        available: sound?.available !== false,
+    };
+}
+
+function recordGuildSounds(guildKey: string, sounds: unknown): void {
+    if (!Array.isArray(sounds)) return;
+    const map = new Map<string, SoundboardSoundPayload>();
+    for (const s of sounds) {
+        if (!s || typeof s !== "object") continue;
+        const payload = toSoundboardPayload(s as Record<string, any>, guildKey === "0" ? null : guildKey);
+        if (payload) map.set(payload.sound_id, payload);
+    }
+    guildSounds.set(guildKey, map);
+}
+
+function getAllSoundboardSounds(): SoundboardSoundPayload[] {
+    const out: SoundboardSoundPayload[] = [];
+    for (const map of guildSounds.values()) {
+        for (const sound of map.values()) out.push(sound);
+    }
+    return out;
+}
+
+function sendSoundboardUpdate(): void {
+    if (!ws || !wsOpen) return;
+    const sounds = getAllSoundboardSounds();
+    if (!sounds.length) return;
+    sendOrbolay({ cmd: "SOUNDBOARD_UPDATE", sounds });
+}
+
+function hydrateChannelMembers(channelId: string | null, states?: Record<string, any>[]): void {
+    if (!channelId) return;
+    const list = states ?? stores.voiceChannelUsers(channelId);
+    for (const s of list) {
+        const uid = s?.user_id ?? s?.userId;
+        if (uid) userChannels.set(String(uid), channelId);
+    }
+}
 
 function sendOrbolay(payload: Record<string, any>) {
     if (!ws || !wsOpen) return;
@@ -92,6 +154,8 @@ function hydrateSelfVoice() {
     currentChannelId = vs.channel_id ? String(vs.channel_id) : null;
     selfMute = Boolean(vs.self_mute);
     selfDeaf = Boolean(vs.self_deaf);
+    userChannels.set(String(me), currentChannelId);
+    if (currentChannelId) hydrateChannelMembers(currentChannelId);
 }
 
 function scheduleReconnect() {
@@ -141,28 +205,36 @@ function handleIncoming(msg: Record<string, any>) {
 function connectWebsocket() {
     voiceChatEnabled = false;
     if (ws) {
-        ws.close();
+        const prev = ws;
         ws = null;
+        wsOpen = false;
+        prev.close();
     }
     const port = Math.max(1, Math.min(65535, Number(settings.store.port) || 6888));
     try {
-        ws = localSocket.connectWs(`ws://127.0.0.1:${port}/`, {
+        let socket: ReturnType<typeof localSocket.connectWs> | null = null;
+        socket = localSocket.connectWs(`ws://127.0.0.1:${port}/`, {
             onOpen() {
+                if (stopped || ws !== socket) return;
                 wsOpen = true;
                 const userId = stores.me()?.id;
                 if (userId) sendOrbolay({ cmd: "REGISTER_CONFIG", userId: String(userId) });
+                sendOrbolay({ cmd: "STREAMER_MODE", enabled: false });
                 native.showToast?.("Connected to Orbolay server", "success");
 
                 hydrateSelfVoice();
                 if (currentChannelId) {
                     const states = stores.voiceChannelUsers(currentChannelId);
+                    hydrateChannelMembers(currentChannelId, states);
                     sendOrbolay({
                         cmd: "CHANNEL_JOINED",
                         states: states.map(s => stateToPayload(currentGuildId, s)),
                     });
+                    sendSoundboardUpdate();
                 }
             },
             onMessage(raw) {
+                if (stopped || ws !== socket) return;
                 try {
                     const parsed = JSON.parse(raw);
                     if (parsed && typeof parsed === "object") handleIncoming(parsed);
@@ -171,17 +243,20 @@ function connectWebsocket() {
                 }
             },
             onClose() {
+                if (ws !== socket) return;
                 wsOpen = false;
                 ws = null;
                 scheduleReconnect();
             },
             onError() {
+                if (ws !== socket) return;
                 wsOpen = false;
-                ws?.close();
                 ws = null;
+                socket?.close();
                 scheduleReconnect();
             },
         });
+        ws = socket;
     } catch {
         ws = null;
         scheduleReconnect();
@@ -212,21 +287,93 @@ definePlugin({
             retryTimer = null;
         }
         wsOpen = false;
-        ws?.close();
+        const prev = ws;
         ws = null;
+        prev?.close();
         voiceChatEnabled = false;
         currentGuildId = null;
         currentChannelId = null;
         selfMute = false;
         selfDeaf = false;
         userChannels.clear();
+        guildSounds.clear();
     },
 
     gateway: {
-        READY() {
+        READY(data: Record<string, any>) {
+            userChannels.clear();
+            guildSounds.clear();
+            if (Array.isArray(data?.guilds)) {
+                for (const g of data.guilds) {
+                    if (typeof g?.id === "string" && Array.isArray(g.soundboard_sounds)) {
+                        recordGuildSounds(g.id, g.soundboard_sounds);
+                    }
+                    if (Array.isArray(g?.voice_states)) {
+                        for (const vs of g.voice_states) {
+                            if (vs?.user_id) {
+                                userChannels.set(String(vs.user_id), vs.channel_id ? String(vs.channel_id) : null);
+                            }
+                        }
+                    }
+                }
+            }
             hydrateSelfVoice();
             const userId = stores.me()?.id;
             if (userId) sendOrbolay({ cmd: "REGISTER_CONFIG", userId: String(userId) });
+        },
+        GUILD_CREATE(g: Record<string, any>) {
+            if (typeof g?.id === "string" && Array.isArray(g.soundboard_sounds)) {
+                recordGuildSounds(g.id, g.soundboard_sounds);
+            }
+            if (Array.isArray(g?.voice_states)) {
+                for (const vs of g.voice_states) {
+                    if (vs?.user_id) {
+                        userChannels.set(String(vs.user_id), vs.channel_id ? String(vs.channel_id) : null);
+                    }
+                }
+            }
+        },
+        GUILD_DELETE(g: { id?: string }) {
+            if (typeof g?.id === "string") guildSounds.delete(g.id);
+        },
+        SOUNDBOARD_SOUNDS(data: { guild_id?: string; soundboard_sounds?: unknown[] }) {
+            const key = data?.guild_id ? String(data.guild_id) : "0";
+            recordGuildSounds(key, data?.soundboard_sounds);
+        },
+        GUILD_SOUNDBOARD_SOUNDS_UPDATE(data: { guild_id?: string; soundboard_sounds?: unknown[] }) {
+            const key = data?.guild_id ? String(data.guild_id) : "0";
+            recordGuildSounds(key, data?.soundboard_sounds);
+            if (currentChannelId) sendSoundboardUpdate();
+        },
+        GUILD_SOUNDBOARD_SOUND_CREATE(sound: Record<string, any>) {
+            const payload = toSoundboardPayload(sound);
+            if (!payload) return;
+            const key = payload.guild_id ?? "0";
+            let map = guildSounds.get(key);
+            if (!map) {
+                map = new Map();
+                guildSounds.set(key, map);
+            }
+            map.set(payload.sound_id, payload);
+            if (currentChannelId) sendSoundboardUpdate();
+        },
+        GUILD_SOUNDBOARD_SOUND_UPDATE(sound: Record<string, any>) {
+            const payload = toSoundboardPayload(sound);
+            if (!payload) return;
+            const key = payload.guild_id ?? "0";
+            let map = guildSounds.get(key);
+            if (!map) {
+                map = new Map();
+                guildSounds.set(key, map);
+            }
+            map.set(payload.sound_id, payload);
+            if (currentChannelId) sendSoundboardUpdate();
+        },
+        GUILD_SOUNDBOARD_SOUND_DELETE(data: { guild_id?: string; sound_id?: string }) {
+            if (!data?.sound_id) return;
+            const key = data.guild_id ? String(data.guild_id) : "0";
+            guildSounds.get(key)?.delete(String(data.sound_id));
+            if (currentChannelId) sendSoundboardUpdate();
         },
         VOICE_STATE_UPDATE(data: Record<string, any>) {
             const me = stores.me()?.id ? String(stores.me()!.id) : null;
@@ -249,10 +396,12 @@ definePlugin({
                     const states = stores.voiceChannelUsers(channelId);
                     const hasSelf = states.some(s => String(s?.user_id ?? "") === uid);
                     const allStates = hasSelf ? states : [...states, data];
+                    hydrateChannelMembers(channelId, allStates);
                     sendOrbolay({
                         cmd: "CHANNEL_JOINED",
                         states: allStates.map(s => stateToPayload(guildId, s)),
                     });
+                    sendSoundboardUpdate();
                     return;
                 }
                 if (!channelId && prevChannel) {

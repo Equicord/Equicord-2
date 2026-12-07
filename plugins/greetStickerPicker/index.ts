@@ -1,4 +1,6 @@
-const { OptionType, RestAPI, definePlugin, definePluginSettings, native, stores, ui } = equicord;
+const { OptionType, RestAPI, definePlugin, definePluginSettings, messages, native, stores, ui } = equicord;
+
+const DEFAULT_WELCOME_STICKER_ID = "749054660769218631";
 
 const settings = definePluginSettings({
     greetMode: {
@@ -10,27 +12,44 @@ const settings = definePluginSettings({
         description: "Choose the greet mode",
     },
     multiGreetChoices: {
-        type: OptionType.STRING,
-        description: "Sticker IDs to use when sending from a message's context menu. Separate multiple IDs with commas.",
-        default: "749054660769218631",
+        type: OptionType.CUSTOM,
+        description: "Selected welcome sticker IDs for multi-greet",
+        default: [] as string[],
+        hidden: true,
     },
     unholyMultiGreetEnabled: {
         type: OptionType.BOOLEAN,
-        description: "Allow up to three stickers in normal message mode",
+        description: "Allow up to three greet stickers in normal message mode",
         default: false,
+        hidden: true,
     },
 });
 
-let removeMenu: (() => void) | undefined;
+const cleanups: (() => void)[] = [];
 let active = false;
 
-function sendStickers(channelId: string, rawIds: string, replyId?: string) {
-    const ids = [...new Set(rawIds.split(/[\s,]+/).filter(Boolean))];
-    const normalMessage = settings.store.greetMode === "Message"
-        || (settings.store.unholyMultiGreetEnabled && ids.length > 1);
-    const limit = settings.store.unholyMultiGreetEnabled && normalMessage ? 3 : 1;
+function readConfiguredChoices(): string[] {
+    const raw = settings.store.multiGreetChoices as unknown;
+    const list = Array.isArray(raw)
+        ? raw.map(v => String(v).trim()).filter(Boolean)
+        : typeof raw === "string"
+            ? raw.split(/[\s,]+/).map(v => v.trim()).filter(Boolean)
+            : [];
+    const deduped = [...new Set(list)];
+    return deduped.length ? deduped : [DEFAULT_WELCOME_STICKER_ID];
+}
+
+function sendStickers(channelId: string, stickerIds: string[], replyId?: string) {
+    const ids = [...new Set(stickerIds.map(id => id.trim()).filter(Boolean))];
+    const normalMessage = settings.store.greetMode === "Message" || ids.length > 1;
+    const limit = settings.store.unholyMultiGreetEnabled ? 3 : 1;
     if (!ids.length || ids.length > limit || ids.some(id => !/^\d{17,20}$/.test(id))) {
-        native.showToast?.(`Choose ${limit === 1 ? "one valid sticker ID" : "up to three valid sticker IDs"}.`, "warning");
+        native.showToast?.(
+            limit === 1
+                ? "Choose one valid sticker ID (or enable unholyMultiGreetEnabled for up to 3)."
+                : "Choose 1 to 3 valid sticker IDs.",
+            "warning",
+        );
         return;
     }
     const guildId = stores.channel(channelId)?.guild_id;
@@ -64,36 +83,62 @@ definePlugin({
 
     start() {
         active = true;
-        removeMenu = ui.contextMenus.add("message", {
-            id: "greet-with-sticker",
-            label: "Reply with greet sticker",
-            icon: "icons/Sticker.svg",
-            onClick(event) {
-                const { channelId, messageId } = event;
-                if (!channelId || !messageId) return;
-                const choices = settings.store.multiGreetChoices;
-                ui.modals.confirm({
-                    title: "Reply with greet sticker",
-                    body: `Send your configured sticker reply?\n${choices}`,
-                    confirmText: "Send sticker",
-                    onConfirm() { if (active) sendStickers(channelId, choices, messageId); },
-                });
-            },
-        });
+        cleanups.push(
+            ui.contextMenus.add("message", {
+                id: "greet-with-sticker",
+                label: "Reply with greet sticker",
+                icon: "icons/Sticker.svg",
+                onClick(event) {
+                    const { channelId, messageId } = event;
+                    if (!channelId || !messageId) return;
+                    const choices = readConfiguredChoices();
+                    const toSend = settings.store.unholyMultiGreetEnabled ? choices.slice(0, 3) : [choices[0]];
+                    ui.modals.confirm({
+                        title: "Reply with greet sticker",
+                        body: `Send greet sticker${toSend.length > 1 ? "s" : ""} (${settings.store.greetMode} mode)?\n${toSend.join(", ")}`,
+                        confirmText: "Send sticker",
+                        onConfirm() { if (active) sendStickers(channelId, toSend, messageId); },
+                    });
+                },
+            }),
+        );
     },
 
     stop() {
         active = false;
-        removeMenu?.();
-        removeMenu = undefined;
+        while (cleanups.length) cleanups.pop()?.();
     },
 
     commands: [{
         name: "greetsticker",
-        usage: "/greetsticker <sticker ID> [sticker IDs]",
+        usage: "/greetsticker [stickerId...|mode <Greet|Message>|set <stickerIds...>]",
         description: "Greet this channel with a selected Discord sticker",
         execute(ctx) {
-            sendStickers(ctx.channelId, ctx.rawArgs.trim() || settings.store.multiGreetChoices);
+            const first = (ctx.args[0] || "").trim().toLowerCase();
+            if (first === "mode") {
+                const next = ctx.args[1]?.trim();
+                if (next === "Greet" || next === "Message") {
+                    settings.store.greetMode = next;
+                    messages.sendBotMessage(ctx.channelId, `GreetStickerPicker mode set to ${next}.`);
+                } else {
+                    messages.sendBotMessage(ctx.channelId, `Current greet mode: ${settings.store.greetMode}. Usage: /greetsticker mode <Greet|Message>`);
+                }
+                return { cancel: true };
+            }
+            if (first === "set") {
+                const ids = ctx.rawArgs.slice(ctx.args[0].length).trim().split(/[\s,]+/).filter(id => /^\d{17,20}$/.test(id));
+                if (!ids.length || ids.length > 3) {
+                    messages.sendBotMessage(ctx.channelId, "Usage: /greetsticker set <1-3 valid sticker IDs>");
+                    return { cancel: true };
+                }
+                settings.store.multiGreetChoices = [...new Set(ids)];
+                messages.sendBotMessage(ctx.channelId, `Saved greet sticker choice(s): ${settings.store.multiGreetChoices.join(", ")}`);
+                return { cancel: true };
+            }
+            const rawIds = ctx.rawArgs.trim()
+                ? ctx.rawArgs.trim().split(/[\s,]+/).filter(Boolean)
+                : readConfiguredChoices().slice(0, settings.store.unholyMultiGreetEnabled ? 3 : 1);
+            sendStickers(ctx.channelId, rawIds);
             return { cancel: true };
         },
     }],

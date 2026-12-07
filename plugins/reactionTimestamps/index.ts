@@ -16,6 +16,7 @@ const STYLE_CSS = `.vc-reaction-timestamps-name {
 }`;
 
 const timestamps = new Map<string, number>();
+let running = false;
 let removeStyle: (() => void) | undefined;
 let removeMenu: (() => void) | undefined;
 
@@ -56,16 +57,18 @@ function remember(channelId: string, messageId: string, userId: string, emoji: a
 
 function formatMessageReactionTimes(channelId: string, messageId: string): string[] {
     const prefix = `${channelId}:${messageId}:`;
-    const lines: string[] = [];
+    const entries: Array<{ ts: number; line: string }> = [];
     for (const [key, ts] of timestamps.entries()) {
         if (!key.startsWith(prefix)) continue;
         const rest = key.slice(prefix.length);
-        const [userId, emojiName] = rest.split(":");
+        const [userId, emojiName, emojiId] = rest.split(":");
         const user = stores.user(userId);
         const who = user?.global_name || user?.username || userId;
-        lines.push(`${emojiName || "?"} by ${who} at ${formatTs(ts)}`);
+        const emojiDisplay = emojiId ? `:${emojiName || "emoji"}:` : (emojiName || "?");
+        entries.push({ ts, line: `${emojiDisplay} by ${who} at ${formatTs(ts)}` });
     }
-    return lines;
+    entries.sort((a, b) => a.ts - b.ts);
+    return entries.map(e => e.line);
 }
 
 definePlugin({
@@ -75,6 +78,7 @@ definePlugin({
     tags: ["Reactions", "Chat"],
 
     async start() {
+        running = true;
         removeStyle = styles.register(STYLE_ID, STYLE_CSS);
         removeMenu = ui.contextMenus.add("message", {
             id: "vc-reaction-timestamps",
@@ -93,14 +97,23 @@ definePlugin({
             },
         });
         const saved = await dataStore.get<Record<string, number>>(STORE_KEY);
+        if (!running) return;
         if (saved && typeof saved === "object") {
             for (const [k, v] of Object.entries(saved)) {
-                if (typeof v === "number") timestamps.set(k, v);
+                if (typeof v === "number" && !timestamps.has(k)) {
+                    timestamps.set(k, v);
+                }
+            }
+            while (timestamps.size > MAX_TIMESTAMPS) {
+                const oldest = timestamps.keys().next().value;
+                if (!oldest) break;
+                timestamps.delete(oldest);
             }
         }
     },
 
     stop() {
+        running = false;
         removeStyle?.();
         removeStyle = undefined;
         removeMenu?.();

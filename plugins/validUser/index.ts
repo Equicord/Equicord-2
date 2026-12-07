@@ -4,8 +4,11 @@ const MENTION_RE = /<@!?(\d{17,20})>/g;
 const userCache = new Map<string, Record<string, any>>();
 const missingUsers = new Set<string>();
 const inFlight = new Set<string>();
+const retryPending = new Set<string>();
+const retryCounts = new Map<string, number>();
 const waiters = new Map<string, Array<{ channelId: string; messageId: string }>>();
 const retryTimers = new Set<number>();
+const MAX_RETRIES = 3;
 let running = false;
 
 function cacheUser(user: Record<string, any>): void {
@@ -47,11 +50,12 @@ function addWaiter(userId: string, channelId?: string, messageId?: string): void
 function fetchUser(id: string, channelId?: string, messageId?: string): void {
     if (userCache.has(id) || missingUsers.has(id)) return;
     addWaiter(id, channelId, messageId);
-    if (inFlight.has(id)) return;
+    if (inFlight.has(id) || retryPending.has(id)) return;
     inFlight.add(id);
     RestAPI.get<Record<string, any>>({ url: `/users/${id}` })
         .then(res => {
             if (!running) return;
+            retryCounts.delete(id);
             if (res.body && typeof res.body.id === "string") {
                 cacheUser(res.body);
                 const pending = waiters.get(id);
@@ -71,13 +75,19 @@ function fetchUser(id: string, channelId?: string, messageId?: string): void {
         .catch((err: any) => {
             if (!running) return;
             if (err?.status === 429) {
-                const delayMs = Math.max(300, Math.round(Number(err?.body?.retry_after ?? 1) * 1000));
-                const timer = setTimeout(() => {
-                    retryTimers.delete(timer);
-                    if (running) fetchUser(id);
-                }, delayMs);
-                retryTimers.add(timer);
-                return;
+                const attempts = (retryCounts.get(id) ?? 0) + 1;
+                if (attempts <= MAX_RETRIES) {
+                    retryCounts.set(id, attempts);
+                    retryPending.add(id);
+                    const delayMs = Math.max(300, Math.round(Number(err?.body?.retry_after ?? 1) * 1000));
+                    const timer = setTimeout(() => {
+                        retryTimers.delete(timer);
+                        retryPending.delete(id);
+                        if (running) fetchUser(id);
+                    }, delayMs);
+                    retryTimers.add(timer);
+                    return;
+                }
             }
             if (err?.status === 404) {
                 if (missingUsers.size >= 500) {
@@ -86,6 +96,7 @@ function fetchUser(id: string, channelId?: string, messageId?: string): void {
                 }
                 missingUsers.add(id);
             }
+            retryCounts.delete(id);
             waiters.delete(id);
         })
         .finally(() => inFlight.delete(id));
@@ -141,7 +152,15 @@ definePlugin({
         userCache.clear();
         missingUsers.clear();
         inFlight.clear();
+        retryPending.clear();
+        retryCounts.clear();
         waiters.clear();
+    },
+
+    gateway: {
+        USER_UPDATE(u: Record<string, any>) {
+            if (u && typeof u.id === "string") cacheUser(u);
+        },
     },
 
     gatewayBefore: {

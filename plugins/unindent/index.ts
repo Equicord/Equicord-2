@@ -6,8 +6,10 @@ function unindentContent(content: string): string {
         const lines = block.split("\n");
         if (lines.length < 2) return block;
         const suffix = lines[lines.length - 1] === "```" ? lines.pop()! : "";
-        const code = lines.slice(1).join("\n").replace(/\t/g, "    ");
+        const rawCode = lines.slice(1).join("\n");
+        const code = rawCode.replace(/\t/g, "    ");
         const indent = code.match(/^ *(?=\S)/gm)?.reduce((min, spaces) => Math.min(min, spaces.length), Infinity) ?? 0;
+        if (!indent && !rawCode.includes("\t")) return block;
         return `${lines[0]}\n${indent ? code.replace(new RegExp(`^ {${indent}}`, "gm"), "") : code}\n${suffix}`;
     });
 }

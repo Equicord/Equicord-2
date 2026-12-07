@@ -35,18 +35,55 @@ function expandAliases(content: string): string {
     });
 }
 
+function extractEmojiFromSource(source: string): { target: string; suggestedAlias: string; } | null {
+    const trimmed = source.trim();
+    const customMatch = trimmed.match(/<(a?):([a-zA-Z0-9_]+):(\d{17,20})>/);
+    if (customMatch) {
+        const candidate = normalizeAlias(customMatch[2]);
+        return {
+            target: customMatch[0],
+            suggestedAlias: ALIAS_NAME_RE.test(candidate) ? candidate : `emoji_${customMatch[3].slice(-4)}`,
+        };
+    }
+    const urlMatch = trimmed.match(/\/emojis\/(\d{17,20})\.(png|gif|webp|jpe?g)/i);
+    if (urlMatch) {
+        const id = urlMatch[1];
+        const isAnimated = urlMatch[2].toLowerCase() === "gif" || trimmed.includes("animated=true");
+        let name = URL.parse(trimmed)?.searchParams.get("name") || "";
+        if (!name) {
+            for (const g of stores.guilds()) {
+                const found = Array.isArray(g?.emojis) ? g.emojis.find((e: any) => String(e?.id) === id) : undefined;
+                if (found?.name) { name = String(found.name); break; }
+            }
+        }
+        const safeName = name.replace(/[^a-zA-Z0-9_]/g, "") || `emoji_${id.slice(-4)}`;
+        const candidate = normalizeAlias(safeName);
+        return {
+            target: `<${isAnimated ? "a" : ""}:${safeName}:${id}>`,
+            suggestedAlias: ALIAS_NAME_RE.test(candidate) ? candidate : `emoji_${id.slice(-4)}`,
+        };
+    }
+    const unicodeMatch = trimmed.match(/\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*/u);
+    if (unicodeMatch) {
+        const code = unicodeMatch[0].codePointAt(0)?.toString(16) ?? "uni";
+        return {
+            target: unicodeMatch[0],
+            suggestedAlias: `u_${code}`,
+        };
+    }
+    return null;
+}
+
 function handleSetAliasClick(event: Equicord.UiClickEvent): void {
     const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
-    const source = event.value ?? msg?.content ?? "";
-    const match = String(source).trim().match(/<(a?):([a-zA-Z0-9_]+):(\d{17,20})>/);
-    if (match) {
-        const candidate = normalizeAlias(match[2]);
-        const validAlias = ALIAS_NAME_RE.test(candidate) ? candidate : `emoji_${match[3].slice(-4)}`;
-        const existingAlias = Object.entries(aliasMap).find(([, val]) => val === match[0])?.[0];
+    const source = String(event.value ?? msg?.content ?? "");
+    const extracted = extractEmojiFromSource(source);
+    if (extracted) {
+        const existingAlias = Object.entries(aliasMap).find(([, val]) => val === extracted.target)?.[0];
         if (existingAlias) {
             ui.modals.confirm({
                 title: "Edit Emoji Alias",
-                body: `Current alias for ${match[0]} is :${existingAlias}:.\nUse /emojialias <newAlias> ${match[0]} to rename, or confirm to remove.`,
+                body: `Current alias for ${extracted.target} is :${existingAlias}:.\nUse /emojialias <newAlias> ${extracted.target} to rename, or confirm to remove.`,
                 confirmText: "Remove Alias",
                 onConfirm() {
                     delete aliasMap[existingAlias];
@@ -56,9 +93,9 @@ function handleSetAliasClick(event: Equicord.UiClickEvent): void {
             });
             return;
         }
-        aliasMap[validAlias] = match[0];
+        aliasMap[extracted.suggestedAlias] = extracted.target;
         persistAliases();
-        native.showToast?.(`Alias set: :${validAlias}: -> ${match[0]}`, "success");
+        native.showToast?.(`Alias set: :${extracted.suggestedAlias}: -> ${extracted.target}`, "success");
         return;
     }
 
@@ -258,11 +295,14 @@ definePlugin({
         cleanups.push(
             ui.contextMenus.add("expression-picker", menuItem),
             ui.contextMenus.add("message", menuItem),
+            ui.contextMenus.add("message-actions", menuItem),
+            ui.contextMenus.add("textarea-context", menuItem),
         );
     },
 
     stop() {
         while (cleanups.length) cleanups.pop()?.();
+        aliasMap = {};
         draftAlias = "";
         draftEmoji = "";
     },

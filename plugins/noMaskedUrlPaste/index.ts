@@ -1,8 +1,8 @@
 const { definePlugin } = equicord;
 
-// Matches fenced code blocks, inline code spans, or markdown masked links `[label](url)` / `[label](<url>)`
-// (supporting one level of balanced parentheses in URLs such as Wikipedia articles).
-const TOKEN_RE = /```[\s\S]*?```|`[^`\n]+`|\[([^\]]+)\]\((<?)(https?:\/\/(?:[^)\s>(]|\([^)\s>]*\))+)(>?)\)/g;
+// Matches fenced code blocks, single/double-backtick inline code spans, or markdown masked links
+// `[label](url)` / `[label](<url>)` (supporting one level of balanced parentheses in URLs such as Wikipedia articles).
+const TOKEN_RE = /```[\s\S]*?```|``[^`\n]+``|`[^`\n]+`|\[([^\]]+)\]\((<?)(https?:\/\/(?:[^)\s>(]|\([^)\s>]*\))+)(>?)\)/g;
 
 function unmaskRedundantLinks(content: string): string {
     return content.replace(
@@ -10,7 +10,7 @@ function unmaskRedundantLinks(content: string): string {
         (full, label: string | undefined, openAngle: string | undefined, url: string | undefined, closeAngle: string | undefined) => {
             if (label === undefined || url === undefined) return full;
             const trimmed = label.trim().replace(/^<|>$/g, "");
-            if (trimmed === url || /^https?:\/\//i.test(trimmed)) {
+            if (trimmed === url || /^(?:https?:\/\/|www\.)/i.test(trimmed)) {
                 return openAngle === "<" && closeAngle === ">" ? `<${url}>` : url;
             }
             return full;

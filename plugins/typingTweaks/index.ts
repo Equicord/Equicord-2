@@ -3,7 +3,12 @@ const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = e
 const SLOT_ID = "typing-tweaks";
 const TYPING_TTL_MS = 10_000;
 
-const activeTypers = new Map<string, Map<string, number>>();
+interface TypingEntry {
+    expiresAt: number;
+    nick?: string;
+}
+
+const activeTypers = new Map<string, Map<string, TypingEntry>>();
 let removeSlot: (() => void) | null = null;
 let pruneTimer: number | undefined;
 
@@ -49,16 +54,34 @@ function getCurrentTypers(channelId: string): string[] {
     if (!channelMap) return [];
     const now = Date.now();
     const names: string[] = [];
-    for (const [uid, expiresAt] of channelMap.entries()) {
-        if (expiresAt <= now) {
+    for (const [uid, entry] of channelMap.entries()) {
+        if (entry.expiresAt <= now) {
             channelMap.delete(uid);
             continue;
         }
         if (!shouldIncludeUser(uid)) continue;
-        const user = stores.user(uid);
-        names.push(user?.global_name || user?.username || uid);
+        if (entry.nick) {
+            names.push(entry.nick);
+        } else {
+            const user = stores.user(uid);
+            names.push(user?.global_name || user?.username || uid);
+        }
     }
     if (channelMap.size === 0) activeTypers.delete(channelId);
+    return names;
+}
+
+function getAllActiveTypers(): string[] {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const cid of activeTypers.keys()) {
+        for (const name of getCurrentTypers(cid)) {
+            if (!seen.has(name)) {
+                seen.add(name);
+                names.push(name);
+            }
+        }
+    }
     return names;
 }
 
@@ -76,8 +99,8 @@ function formatTypingLine(names: string[]): string {
 function pruneAllExpired(): void {
     const now = Date.now();
     for (const [cid, channelMap] of activeTypers.entries()) {
-        for (const [uid, expiresAt] of channelMap.entries()) {
-            if (expiresAt <= now) channelMap.delete(uid);
+        for (const [uid, entry] of channelMap.entries()) {
+            if (entry.expiresAt <= now) channelMap.delete(uid);
         }
         if (channelMap.size === 0) activeTypers.delete(cid);
     }
@@ -85,11 +108,12 @@ function pruneAllExpired(): void {
 
 function slotMeta(): Omit<Equicord.UiSlotMeta, "onClick"> {
     pruneAllExpired();
-    const hasTypers = activeTypers.size > 0;
+    const activeNames = getAllActiveTypers();
+    const hasTypers = activeNames.length > 0;
     return {
         icon: "icons/Keyboard.svg",
         label: "Typing Tweaks",
-        tooltip: hasTypers ? "Typing Tweaks (users typing)" : "Typing Tweaks",
+        tooltip: hasTypers ? formatTypingLine(activeNames) : "Typing Tweaks",
         active: hasTypers,
         color: hasTypers ? "brand" : "default",
         showAvatars: settings.store.showAvatars,
@@ -155,17 +179,38 @@ definePlugin({
         activeTypers.clear();
     },
 
+    onBeforeRestRequest(request) {
+        if (request.method !== "POST") return;
+        const m = request.url.match(/^\/channels\/(\d+)\/typing(?:\?|$)/);
+        if (!m) return;
+        const myId = stores.me()?.id;
+        if (!myId) return;
+        const channelId = m[1];
+        let channelMap = activeTypers.get(channelId);
+        if (!channelMap) {
+            channelMap = new Map<string, TypingEntry>();
+            activeTypers.set(channelId, channelMap);
+        }
+        channelMap.set(myId, { expiresAt: Date.now() + TYPING_TTL_MS });
+        updateSlotMeta();
+    },
+
     gateway: {
         TYPING_START(data: Record<string, any>) {
             const channelId = data?.channel_id ? String(data.channel_id) : "";
             const userId = data?.user_id ? String(data.user_id) : "";
-            if (!channelId || !userId || !shouldIncludeUser(userId)) return;
+            if (!channelId || !userId) return;
+            const nick = typeof data?.member?.nick === "string" && data.member.nick
+                ? data.member.nick
+                : (typeof data?.member?.user?.global_name === "string" && data.member.user.global_name
+                    ? data.member.user.global_name
+                    : undefined);
             let channelMap = activeTypers.get(channelId);
             if (!channelMap) {
-                channelMap = new Map<string, number>();
+                channelMap = new Map<string, TypingEntry>();
                 activeTypers.set(channelId, channelMap);
             }
-            channelMap.set(userId, Date.now() + TYPING_TTL_MS);
+            channelMap.set(userId, { expiresAt: Date.now() + TYPING_TTL_MS, nick });
             updateSlotMeta();
         },
         MESSAGE_CREATE(data: Record<string, any>) {

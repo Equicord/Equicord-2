@@ -13,11 +13,19 @@ interface SavedEmbedState {
 }
 
 const cache = new Map<string, Branding>();
-const inFlight = new Set<string>();
+const inFlight = new Map<string, Promise<Branding | null>>();
 const pendingMessages = new Map<string, Array<{ channelId: string; messageId: string }>>();
 const toggledState = new Map<string, SavedEmbedState>();
 let active = false;
 let removePopover: (() => void) | null = null;
+
+function rememberToggleState(msgKey: string, state: SavedEmbedState): void {
+    if (!toggledState.has(msgKey) && toggledState.size >= 500) {
+        const oldest = toggledState.keys().next().value;
+        if (oldest !== undefined) toggledState.delete(oldest);
+    }
+    toggledState.set(msgKey, state);
+}
 
 function syncPopoverButton(): void {
     removePopover?.();
@@ -88,7 +96,7 @@ function applyBrandingToEmbeds(embeds: Record<string, any>[], msgKey?: string): 
                 };
             }
             st.enabled = true;
-            toggledState.set(msgKey, st);
+            rememberToggleState(msgKey, st);
         }
 
         if (branding.title && settings.store.replaceElements !== 2 && embed.title !== branding.title) {
@@ -125,34 +133,40 @@ function applyPendingForVideo(videoId: string): void {
 
 async function fetchBranding(videoId: string): Promise<Branding | null> {
     if (cache.has(videoId)) return cache.get(videoId)!;
-    if (inFlight.has(videoId)) return null;
-    inFlight.add(videoId);
-    try {
-        const res = await fetch(`https://sponsor.ajay.app/api/branding?videoID=${videoId}`);
-        if (!res.ok || !active) return null;
-        const data = await res.json<any>();
-        if (!data || !active) return null;
-        const entry: Branding = {};
-        const titleObj = data.titles?.[0];
-        if (titleObj && titleObj.votes >= 0 && !titleObj.original && typeof titleObj.title === "string") {
-            entry.title = titleObj.title.replace(/(^|\s)>(\S)/g, "$1$2");
+    const existing = inFlight.get(videoId);
+    if (existing) return existing;
+
+    const promise = (async (): Promise<Branding | null> => {
+        try {
+            const res = await fetch(`https://sponsor.ajay.app/api/branding?videoID=${videoId}`);
+            if (!res.ok || !active) return null;
+            const data = await res.json<any>();
+            if (!data || !active) return null;
+            const entry: Branding = {};
+            const titleObj = data.titles?.[0];
+            if (titleObj && titleObj.votes >= 0 && !titleObj.original && typeof titleObj.title === "string") {
+                entry.title = titleObj.title.replace(/(^|\s)>(\S)/g, "$1$2");
+            }
+            const thumbObj = data.thumbnails?.[0];
+            if (thumbObj && thumbObj.votes >= 0 && !thumbObj.original && typeof thumbObj.timestamp === "number") {
+                entry.thumb = `https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=${videoId}&time=${thumbObj.timestamp}`;
+            }
+            if (cache.size >= 500) {
+                const oldest = cache.keys().next().value;
+                if (oldest !== undefined) cache.delete(oldest);
+            }
+            cache.set(videoId, entry);
+            applyPendingForVideo(videoId);
+            return entry;
+        } catch {
+            return null;
+        } finally {
+            inFlight.delete(videoId);
         }
-        const thumbObj = data.thumbnails?.[0];
-        if (thumbObj && thumbObj.votes >= 0 && !thumbObj.original && typeof thumbObj.timestamp === "number") {
-            entry.thumb = `https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=${videoId}&time=${thumbObj.timestamp}`;
-        }
-        if (cache.size >= 500) {
-            const oldest = cache.keys().next().value;
-            if (oldest !== undefined) cache.delete(oldest);
-        }
-        cache.set(videoId, entry);
-        applyPendingForVideo(videoId);
-        return entry;
-    } catch {
-        return null;
-    } finally {
-        inFlight.delete(videoId);
-    }
+    })();
+
+    inFlight.set(videoId, promise);
+    return promise;
 }
 
 function prefetchBranding(videoId: string, channelId?: string, messageId?: string): void {
@@ -246,7 +260,7 @@ function applyDearrow(msg: Record<string, any>): boolean {
                 };
             }
             st.enabled = true;
-            toggledState.set(msgKey, st);
+            rememberToggleState(msgKey, st);
         }
         if (branding.title && settings.store.replaceElements !== 2 && embed.title !== branding.title) {
             embed.title = branding.title;

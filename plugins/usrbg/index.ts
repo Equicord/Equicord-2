@@ -18,12 +18,18 @@ const settings = definePluginSettings({
             { label: "Nitro banner", value: true, default: true },
             { label: "USRBG banner", value: false },
         ],
+        onChange(value) {
+            if (running) ui.profileSections.update("usrbg-banner", { nitroFirst: value });
+        },
     },
     voiceBackground: {
         description: "Use USRBG banners as voice chat backgrounds",
         type: OptionType.BOOLEAN,
         default: true,
         restartNeeded: true,
+        onChange(value) {
+            if (running) ui.profileSections.update("usrbg-banner", { voiceBackground: value });
+        },
     },
 });
 
@@ -39,13 +45,16 @@ function getBannerUrl(userId: string): string | null {
 
 async function loadDatabase(): Promise<void> {
     const cached = await dataStore.get<UsrbgData>(CACHE_KEY);
+    if (!running) return;
     if (cached && typeof cached === "object" && cached.users) {
         db = cached;
     }
     try {
         const res = await fetch(API_URL);
+        if (!running) return;
         if (res.ok) {
             const parsed = await res.json<UsrbgData>();
+            if (!running) return;
             if (parsed && parsed.users) {
                 db = parsed;
                 await dataStore.set(CACHE_KEY, parsed);

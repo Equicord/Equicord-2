@@ -1,6 +1,6 @@
 const { definePlugin, RestAPI, stores, messages, ui, styles, native } = equicord;
 
-const INVITE_RE = /https?:\/\/(?:discord\.gg|discord(?:app)?\.com\/invite)\/([a-zA-Z0-9-]{2,32})/gi;
+const INVITE_RE = /https?:\/\/(?:(?:www\.)?discord\.gg|(?:(?:www|ptb|canary)\.)?discord(?:app)?\.com\/invite)\/([a-zA-Z0-9-]{2,32})/gi;
 const MAX_CACHE = 500;
 
 const STYLE_CSS = `
@@ -160,6 +160,36 @@ function extractCodes(content: string): string[] {
     return codes;
 }
 
+function enrichInviteMessage(msg: Record<string, any>): Record<string, any> | undefined {
+    if (typeof msg?.content !== "string") return;
+    const codes = extractCodes(msg.content);
+    if (!codes.length) return;
+
+    let changed = false;
+    const embeds = Array.isArray(msg.embeds) ? msg.embeds : [];
+
+    for (const code of codes) {
+        const info = inviteCache.get(code);
+        if (!info) {
+            if (typeof msg.channel_id === "string" && typeof msg.id === "string") {
+                const list = pendingMessages.get(code) ?? [];
+                list.push({ channelId: msg.channel_id, messageId: msg.id });
+                pendingMessages.set(code, list);
+            }
+            void fetchInvite(code);
+            continue;
+        }
+        if (hasInviteEmbed(embeds, info.code)) continue;
+        embeds.push(buildInviteEmbed(info));
+        changed = true;
+    }
+
+    if (changed) {
+        msg.embeds = embeds;
+        return msg;
+    }
+}
+
 definePlugin({
     name: "BetterInvites",
     description: "See invites expiration date, view inviter profile and preview servers before joining by clicking the name",
@@ -241,33 +271,10 @@ definePlugin({
 
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
-            if (typeof msg?.content !== "string") return;
-            const codes = extractCodes(msg.content);
-            if (!codes.length) return;
-
-            let changed = false;
-            const embeds = Array.isArray(msg.embeds) ? msg.embeds : [];
-
-            for (const code of codes) {
-                const info = inviteCache.get(code);
-                if (!info) {
-                    if (typeof msg.channel_id === "string" && typeof msg.id === "string") {
-                        const list = pendingMessages.get(code) ?? [];
-                        list.push({ channelId: msg.channel_id, messageId: msg.id });
-                        pendingMessages.set(code, list);
-                    }
-                    void fetchInvite(code);
-                    continue;
-                }
-                if (hasInviteEmbed(embeds, info.code)) continue;
-                embeds.push(buildInviteEmbed(info));
-                changed = true;
-            }
-
-            if (changed) {
-                msg.embeds = embeds;
-                return msg;
-            }
+            return enrichInviteMessage(msg);
+        },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            return enrichInviteMessage(msg);
         },
     },
 });

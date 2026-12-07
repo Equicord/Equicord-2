@@ -1,6 +1,6 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { definePlugin, RestAPI, native, stores, ui } = equicord;
+const { definePlugin, RestAPI, native, stores, ui, messages } = equicord;
 
 const EMBED_SUPPRESSED = 1 << 2;
 const lastMessageInChannel = new Map<string, { id: string; flags: number }>();
@@ -24,6 +24,7 @@ async function patchEmbedSuppression(channelId: string, messageId: string, unsup
         if (lastMessageInChannel.get(channelId)?.id === messageId) {
             lastMessageInChannel.set(channelId, { id: messageId, flags: nextFlags });
         }
+        messages.updateMessage(channelId, messageId, { flags: nextFlags });
         native.showToast?.(unsuppress ? "Unsuppressed embeds." : "Suppressed embeds.", "success");
     } catch {
         native.showToast?.("Failed to update message embeds.", "danger");
@@ -57,7 +58,7 @@ definePlugin({
                 const hasEmbeds = Array.isArray(msg?.embeds) && msg.embeds.length > 0;
                 const hasSnapshotEmbeds = Array.isArray(msg?.message_snapshots)
                     && msg.message_snapshots.some((s: any) => Array.isArray(s?.message?.embeds) && s.message.embeds.length > 0);
-                if (!isSuppressed && !hasEmbeds && !hasSnapshotEmbeds) {
+                if (msg && !isSuppressed && !hasEmbeds && !hasSnapshotEmbeds) {
                     native.showToast?.("Message has no embeds to suppress.", "info");
                     return;
                 }

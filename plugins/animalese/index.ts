@@ -106,7 +106,7 @@ definePlugin({
             if (!processOwn && me && String(data?.author?.id ?? "") === String(me)) return;
 
             const rawVolume = Number(settings.store.volume);
-            const volume = Number.isFinite(rawVolume) ? rawVolume : 0.5;
+            const volume = Number.isFinite(rawVolume) ? Math.min(1, Math.max(0, rawVolume)) : 0.5;
             if (volume <= 0) return;
 
             const sounds = parseAnimaleseSounds(content);
@@ -115,17 +115,23 @@ definePlugin({
             const quality = settings.store.soundQuality || "high";
             const rawSpeed = Number(settings.store.speed);
             const speed = Number.isFinite(rawSpeed) && rawSpeed > 0 ? rawSpeed : 1;
-            const stepMs = Math.max(30, Math.round(90 / speed));
+            const rawPitch = Number(settings.store.pitch);
+            const pitch = Number.isFinite(rawPitch) && rawPitch > 0 ? rawPitch : 1;
+            const baseStepMs = Math.max(30, Math.round(90 / (speed * (0.85 + 0.15 * pitch))));
+            const isQuestion = content.trim().endsWith("?");
 
             clearPendingPlayback();
             native.playAudio?.(`${BASE_URL}/${quality}/${sounds[0]}.wav`, volume);
 
+            let elapsedMs = 0;
             for (let i = 1; i < sounds.length; i++) {
                 const sound = sounds[i];
+                const step = isQuestion && i >= sounds.length * 0.8 ? Math.max(25, Math.round(baseStepMs * 0.9)) : baseStepMs;
+                elapsedMs += step;
                 const timer = setTimeout(() => {
                     pendingTimers.delete(timer);
                     native.playAudio?.(`${BASE_URL}/${quality}/${sound}.wav`, volume);
-                }, i * stepMs);
+                }, elapsedMs);
                 pendingTimers.add(timer);
             }
         },

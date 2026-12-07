@@ -39,10 +39,11 @@ function getIgnoredChannelIds(): Set<string> {
 
 function shouldBlur(channel?: Record<string, any>): boolean {
     if (!channel) return false;
-    if (!channel.nsfw && !settings.store.blurAllChannels) return false;
-    const ignored = getIgnoredChannelIds();
     const id = typeof channel.id === "string" ? channel.id : "";
     const parentId = typeof channel.parent_id === "string" ? channel.parent_id : "";
+    const isNsfw = Boolean(channel.nsfw || (parentId && stores.channel(parentId)?.nsfw));
+    if (!isNsfw && !settings.store.blurAllChannels) return false;
+    const ignored = getIgnoredChannelIds();
     return (!id || !ignored.has(id)) && (!parentId || !ignored.has(parentId));
 }
 

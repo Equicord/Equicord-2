@@ -1,11 +1,13 @@
-const { OptionType, definePlugin, definePluginSettings, styles, messages, ui, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, styles, storage, messages, ui, native } = equicord;
 
 const ACTIVE_STYLE_ID = "quick-theme-switcher-active";
+const ONLINE_LINKS_KEY = "onlineThemeLinks";
+const RECENT_ORDER_KEY = "recentThemeOrder";
 
 interface ThemeItem {
     name: string;
     id: string;
-    type: "local";
+    type: "local" | "online";
 }
 
 let themeList: ThemeItem[] = [];
@@ -15,6 +17,23 @@ let removeActiveStyle: (() => void) | undefined;
 let removeHeaderBtn: (() => void) | undefined;
 let fileWatcher: number | null = null;
 let lastThemeCount = 0;
+let running = false;
+let applySeq = 0;
+
+function getOnlineLinks(): string[] {
+    const raw = storage.get<unknown>(ONLINE_LINKS_KEY, []);
+    return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0) : [];
+}
+
+function getRecentOrder(): Record<string, number> {
+    const raw = storage.get<unknown>(RECENT_ORDER_KEY, {});
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, number>) : {};
+}
+
+function recordThemeRecent(id: string): void {
+    const recent = { ...getRecentOrder(), [id]: Date.now() };
+    storage.set(RECENT_ORDER_KEY, recent);
+}
 
 function getAllThemes(): ThemeItem[] {
     const themes: ThemeItem[] = [];
@@ -30,21 +49,39 @@ function getAllThemes(): ThemeItem[] {
         }
     }
 
+    if (settings.store.includeOnline) {
+        for (const link of getOnlineLinks()) {
+            const cleanLink = link.replace(/^@(?:light|dark)\s+/, "");
+            const name = cleanLink.split("/").pop()?.replace(/\.css$/, "") || cleanLink;
+            themes.push({
+                name,
+                id: link,
+                type: "online",
+            });
+        }
+    }
+
     const { sortOrder } = settings.store;
     if (sortOrder === "alphabetical") {
         themes.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
     } else if (sortOrder === "reverse") {
         themes.sort((a, b) => b.name.localeCompare(a.name, undefined, { sensitivity: "base" }));
+    } else if (sortOrder === "recent") {
+        const recent = getRecentOrder();
+        themes.sort((a, b) => (recent[b.id] ?? 0) - (recent[a.id] ?? 0));
     }
 
     return themes;
 }
 
 function updateHeaderButton(): void {
+    if (!running) return;
     const active = Boolean(activeThemeId);
+    const activeItem = themeList.find(t => t.id === activeThemeId);
+    const activeName = activeItem?.name ?? activeThemeId?.replace(/\.css$/, "") ?? "";
     const meta = {
         icon: "icons/PaintPalette.svg",
-        tooltip: active ? `Quick Theme: ${activeThemeId!.replace(/\.css$/, "")} (click for next)` : "Quick Theme Switcher (click to cycle)",
+        tooltip: active ? `Quick Theme: ${activeName} (click for next)` : "Quick Theme Switcher (click to cycle)",
         active,
         color: (active ? "brand" : "default") as "brand" | "default",
     };
@@ -56,29 +93,69 @@ function updateHeaderButton(): void {
             onClick: () => {
                 const switched = switchTheme("next");
                 if (!switched) {
-                    native.showToast?.("QuickThemeSwitcher: no local themes found.", "info");
+                    native.showToast?.("QuickThemeSwitcher: no themes found.", "info");
                 }
             },
         });
     }
 }
 
-function applyTheme(theme: ThemeItem | null): void {
+function clearActiveStyle(): void {
     removeActiveStyle?.();
     removeActiveStyle = undefined;
+    activeThemeId = null;
+}
+
+function applyTheme(theme: ThemeItem | null): void {
+    const seq = ++applySeq;
+    clearActiveStyle();
     if (!theme) {
-        activeThemeId = null;
         updateHeaderButton();
         return;
     }
-    const css = styles.readTheme(theme.id);
-    if (css) {
-        removeActiveStyle = styles.register(ACTIVE_STYLE_ID, css);
-        activeThemeId = theme.id;
-    } else {
-        activeThemeId = null;
+
+    if (theme.type === "local") {
+        const css = styles.readTheme(theme.id);
+        if (css) {
+            removeActiveStyle = styles.register(ACTIVE_STYLE_ID, css);
+            activeThemeId = theme.id;
+            recordThemeRecent(theme.id);
+        }
+        updateHeaderButton();
+        return;
     }
+
+    const cleanUrl = theme.id.replace(/^@(?:light|dark)\s+/, "");
+    if (!cleanUrl.startsWith("https://")) {
+        native.showToast?.(`QuickThemeSwitcher: online theme must use https://`, "warning");
+        updateHeaderButton();
+        return;
+    }
+
+    activeThemeId = theme.id;
+    recordThemeRecent(theme.id);
     updateHeaderButton();
+    void fetch(cleanUrl)
+        .then(res => (res.ok ? res.text() : ""))
+        .then(css => {
+            if (!running || seq !== applySeq) return;
+            if (!css) {
+                clearActiveStyle();
+                updateHeaderButton();
+                native.showToast?.(`QuickThemeSwitcher: failed to load "${theme.name}".`, "danger");
+                return;
+            }
+            removeActiveStyle?.();
+            removeActiveStyle = styles.register(ACTIVE_STYLE_ID, css);
+            activeThemeId = theme.id;
+            updateHeaderButton();
+        })
+        .catch(() => {
+            if (!running || seq !== applySeq) return;
+            clearActiveStyle();
+            updateHeaderButton();
+            native.showToast?.(`QuickThemeSwitcher: failed to load "${theme.name}".`, "danger");
+        });
 }
 
 function refreshThemeList(silent = false): void {
@@ -98,7 +175,7 @@ function refreshThemeList(silent = false): void {
         const count = Math.abs(diff);
         native.showToast?.(`${action} ${count} theme${count > 1 ? "s" : ""}`, "success");
     }
-    lastThemeCount = themeList.length;
+    lastThemeCount = themeList.filter(t => t.type === "local").length;
 }
 
 function switchTheme(direction: "next" | "prev"): ThemeItem | null {
@@ -124,6 +201,7 @@ function restartWatcher(): void {
         clearInterval(fileWatcher);
         fileWatcher = null;
     }
+    if (!running) return;
     if (settings.store.autoRefresh && settings.store.includeLocal) {
         fileWatcher = setInterval(() => {
             const currentCount = styles
@@ -143,6 +221,7 @@ const settings = definePluginSettings({
         description: "Include local themes",
         default: true,
         onChange: () => {
+            if (!running) return;
             refreshThemeList(true);
             restartWatcher();
         },
@@ -151,7 +230,10 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Include online themes",
         default: true,
-        onChange: () => refreshThemeList(true),
+        onChange: () => {
+            if (!running) return;
+            refreshThemeList(true);
+        },
     },
     sortOrder: {
         type: OptionType.SELECT,
@@ -161,7 +243,10 @@ const settings = definePluginSettings({
             { label: "Z-A", value: "reverse" },
             { label: "Recent", value: "recent" },
         ],
-        onChange: () => refreshThemeList(true),
+        onChange: () => {
+            if (!running) return;
+            refreshThemeList(true);
+        },
     },
     autoRefresh: {
         type: OptionType.BOOLEAN,
@@ -184,19 +269,22 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         refreshThemeList(true);
         updateHeaderButton();
         restartWatcher();
     },
 
     stop() {
+        running = false;
+        applySeq++;
         if (fileWatcher !== null) {
             clearInterval(fileWatcher);
             fileWatcher = null;
         }
         removeHeaderBtn?.();
         removeHeaderBtn = undefined;
-        applyTheme(null);
+        clearActiveStyle();
         themeList = [];
         currentIndex = -1;
         lastThemeCount = 0;
@@ -205,8 +293,8 @@ definePlugin({
     commands: [
         {
             name: "themeswitch",
-            description: "List, cycle, enable, disable, or reload local themes",
-            usage: "/themeswitch [next|prev|on|off|reload|<themeName>]",
+            description: "List, cycle, enable, disable, reload, or manage local and online themes",
+            usage: "/themeswitch [next|prev|on|off|reload|add <url>|remove <url>|<themeName>]",
             execute(ctx) {
                 const arg = (ctx.args[0] || "").trim().toLowerCase();
                 if (!arg || arg === "list") {
@@ -214,14 +302,14 @@ definePlugin({
                     messages.sendBotMessage(
                         ctx.channelId,
                         themeList.length
-                            ? `Available local themes (${themeList.length}): ${themeList.map(t => (t.id === activeThemeId ? `${t.name} [active]` : t.name)).join(", ")}`
-                            : "No local themes found.",
+                            ? `Available themes (${themeList.length}): ${themeList.map(t => `${t.name}${t.type === "online" ? " (online)" : ""}${t.id === activeThemeId ? " [active]" : ""}`).join(", ")}`
+                            : "No themes found.",
                     );
                 } else if (arg === "next" || arg === "prev") {
                     const switched = switchTheme(arg);
                     messages.sendBotMessage(
                         ctx.channelId,
-                        switched ? `Applied theme "${switched.name}".` : "No local themes found.",
+                        switched ? `Applied theme "${switched.name}".` : "No themes found.",
                     );
                 } else if (arg === "off" || arg === "disable") {
                     applyTheme(null);
@@ -233,11 +321,32 @@ definePlugin({
                         applyTheme(target);
                         messages.sendBotMessage(ctx.channelId, `Enabled theme "${target.name}".`);
                     } else {
-                        messages.sendBotMessage(ctx.channelId, "No local themes found.");
+                        messages.sendBotMessage(ctx.channelId, "No themes found.");
                     }
                 } else if (arg === "reload") {
                     refreshThemeList(true);
+                    native.showToast?.(`Reloaded ${themeList.length} themes`, "success");
                     messages.sendBotMessage(ctx.channelId, `Reloaded ${themeList.length} themes.`);
+                } else if (arg === "add" && ctx.args[1]) {
+                    const url = ctx.args.slice(1).join(" ").trim();
+                    const clean = url.replace(/^@(?:light|dark)\s+/, "");
+                    if (!clean.startsWith("https://")) {
+                        messages.sendBotMessage(ctx.channelId, "Online theme URL must start with https://");
+                        return { cancel: true };
+                    }
+                    const links = getOnlineLinks();
+                    if (!links.includes(url)) {
+                        storage.set(ONLINE_LINKS_KEY, [...links, url]);
+                    }
+                    refreshThemeList(false);
+                    messages.sendBotMessage(ctx.channelId, `Added online theme link (${getOnlineLinks().length} total).`);
+                } else if (arg === "remove" && ctx.args[1]) {
+                    const url = ctx.args.slice(1).join(" ").trim();
+                    const links = getOnlineLinks().filter(l => l !== url);
+                    storage.set(ONLINE_LINKS_KEY, links);
+                    if (activeThemeId === url) applyTheme(null);
+                    refreshThemeList(false);
+                    messages.sendBotMessage(ctx.channelId, `Removed online theme link (${links.length} remaining).`);
                 } else {
                     refreshThemeList(true);
                     const query = ctx.rawArgs.trim().toLowerCase();

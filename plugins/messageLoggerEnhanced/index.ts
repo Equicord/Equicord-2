@@ -12,8 +12,15 @@ const BLOCKED_EXTS = new Set([
     "vhd", "vhdx", "application", "lock", "lck", "sln", "cs", "csproj", "resx", "config",
     "resources", "pdb", "manifest", "doc", "dot", "wbk", "xls", "xlt", "xlm", "xla",
     "ppt", "pot", "pps", "ade", "adp", "mdb", "cdb", "mda", "mdn", "mdt", "mdf", "mde",
-    "ldb", "wps", "xlsb", "xlam", "xll", "xlw", "accda", "accdb",
+    "ldb", "wps", "xlsb", "xlam", "xll", "xlw", "ppam",
 ]);
+
+type LoggedAttachment = {
+    filename: string;
+    url?: string;
+    contentType?: string;
+    size?: number;
+};
 
 type LoggedEntry = {
     id: string;
@@ -24,6 +31,8 @@ type LoggedEntry = {
     content: string;
     kind: "deleted" | "edited";
     ghostPing?: boolean;
+    attachments?: LoggedAttachment[];
+    hasEmbeds?: boolean;
     at: number;
 };
 
@@ -37,11 +46,14 @@ interface CachedMsg {
     flags: number;
     content: string;
     mentionsMe: boolean;
+    attachments: LoggedAttachment[];
+    hasEmbeds: boolean;
 }
 
 const recentCache = new Map<string, CachedMsg>();
 const cleanups: (() => void)[] = [];
 let didClearOnStartup = false;
+let currentChannelId: string | null = null;
 
 function parseIdSet(raw: string): Set<string> {
     const out = new Set<string>();
@@ -86,13 +98,66 @@ function saveLogs(logs: LoggedEntry[]): void {
     const cleanupMins = Number(settings.store.timeBasedCleanupMinutes) || 0;
     if (cleanupMins > 0) {
         const cutoff = Date.now() - cleanupMins * 60_000;
-        next = next.filter(e => !e.guildId || e.at >= cutoff);
+        next = next.filter(e =>
+            !e.guildId
+            || (settings.store.preserveCurrentChannel && currentChannelId && e.channelId === currentChannelId)
+            || e.at >= cutoff,
+        );
     }
 
     if (limit > 0 && next.length > limit) {
         next = next.slice(-limit);
     }
-    storage.set(LOGS_KEY, next as Equicord.Json);
+    storage.set(LOGS_KEY, next as unknown as Equicord.Json);
+}
+
+function filterAllowedAttachments(attachments: LoggedAttachment[]): LoggedAttachment[] {
+    if (!settings.store.saveImages || !attachments.length) return [];
+    const maxBytes = Math.max(0, Number(settings.store.attachmentSizeLimitInMegabytes) || 0) * 1024 * 1024;
+    const allowedExts = new Set(
+        String(settings.store.attachmentFileExtensions || "")
+            .split(",")
+            .map(s => s.trim().toLowerCase())
+            .filter(ext => ext && !BLOCKED_EXTS.has(ext)),
+    );
+    return attachments.filter(att => {
+        if (maxBytes > 0 && typeof att.size === "number" && att.size > maxBytes) return false;
+        const dot = att.filename.lastIndexOf(".");
+        const ext = dot >= 0 ? att.filename.slice(dot + 1).toLowerCase() : "";
+        return ext !== "" && allowedExts.has(ext);
+    });
+}
+
+function extractCachedFromRaw(data: Record<string, any>): CachedMsg {
+    const rawAttachments: Record<string, any>[] = Array.isArray(data.attachments) ? data.attachments : [];
+    const attachments: LoggedAttachment[] = rawAttachments.map(a => ({
+        filename: String(a?.filename ?? ""),
+        url: typeof a?.url === "string" ? a.url : undefined,
+        contentType: typeof a?.content_type === "string" ? a.content_type : undefined,
+        size: typeof a?.size === "number" ? a.size : undefined,
+    }));
+    return {
+        channelId: String(data.channel_id ?? ""),
+        guildId: typeof data.guild_id === "string" ? data.guild_id : undefined,
+        authorId: typeof data.author?.id === "string" ? data.author.id : undefined,
+        author: String(data.author?.username ?? data.author?.id ?? "unknown"),
+        bot: Boolean(data.author?.bot),
+        webhookId: typeof data.webhook_id === "string" ? data.webhook_id : undefined,
+        flags: Number(data.flags) || 0,
+        content: String(data.content ?? ""),
+        mentionsMe: doesMentionMe(data),
+        attachments,
+        hasEmbeds: Array.isArray(data.embeds) && data.embeds.length > 0,
+    };
+}
+
+function removePermanentLog(messageId: string): number {
+    const logs = getLogs();
+    const next = logs.filter(e => e.id !== messageId);
+    const removed = logs.length - next.length;
+    if (removed > 0) saveLogs(next);
+    recentCache.delete(messageId);
+    return removed;
 }
 
 function appendLog(entry: LoggedEntry): void {
@@ -145,6 +210,9 @@ function shouldIgnore(msg: CachedMsg, isGhostPing: boolean): boolean {
     if (isAuthorB) return true;
     if (isChannelW) return false;
     if (isChannelB) return true;
+    if (settings.store.alwaysLogCurrentChannel && currentChannelId && msg.channelId === currentChannelId) {
+        return false;
+    }
     if (isGuildW) return false;
     if (isGuildB) return true;
 
@@ -153,6 +221,100 @@ function shouldIgnore(msg: CachedMsg, isGhostPing: boolean): boolean {
     }
 
     return false;
+}
+
+const VALID_QUERY_KEYS = new Set([
+    "server", "guild", "channel", "in", "user", "from", "message", "has",
+    "before", "after", "around", "near", "during", "status",
+]);
+const LINK_RE = /[-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_+.~#?&//=]*)/;
+
+function matchesQueryToken(key: string, value: string, entry: LoggedEntry): boolean {
+    const lowerVal = value.toLowerCase();
+    switch (key) {
+        case "in":
+        case "channel": {
+            const ch = entry.channelId ? stores.channel(entry.channelId) : undefined;
+            return entry.channelId === value || Boolean(ch?.name?.toLowerCase().includes(lowerVal));
+        }
+        case "message":
+            return entry.id === value;
+        case "from":
+        case "user":
+            return entry.authorId === value || entry.author.toLowerCase().includes(lowerVal);
+        case "guild":
+        case "server": {
+            const guildId = entry.guildId ?? (entry.channelId ? stores.channel(entry.channelId)?.guild_id : undefined);
+            if (!guildId) return false;
+            const guild = stores.guild(guildId);
+            return guildId === value || Boolean(guild?.name?.toLowerCase().includes(lowerVal));
+        }
+        case "status":
+            if (lowerVal === "ghost" || lowerVal === "ghostping") return Boolean(entry.ghostPing);
+            return entry.kind === lowerVal;
+        case "before": {
+            const ts = Date.parse(value);
+            return Number.isFinite(ts) && entry.at < ts;
+        }
+        case "after": {
+            const ts = Date.parse(value);
+            return Number.isFinite(ts) && entry.at > ts;
+        }
+        case "around":
+        case "near":
+        case "during": {
+            const ts = Date.parse(value);
+            return Number.isFinite(ts) && Math.abs(entry.at - ts) < 86_400_000;
+        }
+        case "has": {
+            const atts = entry.attachments ?? [];
+            switch (lowerVal) {
+                case "attachment": return atts.length > 0;
+                case "image": return atts.some(a => a.contentType?.startsWith("image"));
+                case "video": return atts.some(a => a.contentType?.startsWith("video"));
+                case "embed": return Boolean(entry.hasEmbeds);
+                case "link": return LINK_RE.test(entry.content);
+                default: return false;
+            }
+        }
+        default:
+            return false;
+    }
+}
+
+function filterLogsByQuery(logs: LoggedEntry[], rawQuery: string): LoggedEntry[] {
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return logs;
+    const queries: { key: string; value: string; negate: boolean }[] = [];
+    const freeTerms: string[] = [];
+
+    for (const part of trimmed.split(/\s+/)) {
+        if (!part) continue;
+        const negate = part.startsWith("!");
+        const clean = negate ? part.slice(1) : part;
+        const colon = clean.indexOf(":");
+        if (colon > 0 && colon < clean.length - 1) {
+            const key = clean.slice(0, colon).toLowerCase();
+            const value = clean.slice(colon + 1);
+            if (VALID_QUERY_KEYS.has(key)) {
+                queries.push({ key, value, negate });
+                continue;
+            }
+        }
+        freeTerms.push(part.toLowerCase());
+    }
+
+    const freeText = freeTerms.join(" ");
+    return logs.filter(entry => {
+        for (const q of queries) {
+            const matched = matchesQueryToken(q.key, q.value, entry);
+            if (q.negate ? matched : !matched) return false;
+        }
+        if (freeText && !entry.content.toLowerCase().includes(freeText) && !entry.author.toLowerCase().includes(freeText)) {
+            return false;
+        }
+        return true;
+    });
 }
 
 function openLogsModal(filter?: { channelId?: string; userId?: string; guildId?: string }): void {
@@ -485,11 +647,16 @@ const settings = definePluginSettings({
     },
 });
 
-function handleDeleteId(id: string): void {
-    const prev = recentCache.get(id);
+function handleDeleteId(id: string, channelId?: string): void {
+    let prev = recentCache.get(id);
+    if (!prev && channelId) {
+        const fromStore = stores.message(channelId, id);
+        if (fromStore) prev = extractCachedFromRaw(fromStore);
+    }
     if (!prev) return;
     if (shouldIgnore(prev, prev.mentionsMe)) return;
 
+    const savedAttachments = filterAllowedAttachments(prev.attachments);
     appendLog({
         id,
         channelId: prev.channelId,
@@ -499,6 +666,8 @@ function handleDeleteId(id: string): void {
         content: prev.content,
         kind: "deleted",
         ...(prev.mentionsMe ? { ghostPing: true } : {}),
+        ...(savedAttachments.length ? { attachments: savedAttachments } : {}),
+        ...(prev.hasEmbeds ? { hasEmbeds: true } : {}),
         at: Date.now(),
     });
 
@@ -560,12 +729,32 @@ definePlugin({
                     native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
                 },
             }),
+            ui.contextMenus.add("channel-context", {
+                id: "mle-whitelist-channel",
+                icon: "icons/ListView.svg",
+                label: "Toggle Channel Whitelist (MessageLogger)",
+                onClick(event) {
+                    if (!event.channelId) return;
+                    const res = toggleListId("whitelistedIds", event.channelId);
+                    native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
+                },
+            }),
             ui.contextMenus.add("user-context", {
                 id: "mle-open-user-logs",
                 icon: "icons/PaperClock.svg",
                 label: "Open Logs For User",
                 onClick(event) {
                     if (event.userId) openLogsModal({ userId: event.userId });
+                },
+            }),
+            ui.contextMenus.add("user-context", {
+                id: "mle-blacklist-user",
+                icon: "icons/Filter.svg",
+                label: "Toggle User Blacklist (MessageLogger)",
+                onClick(event) {
+                    if (!event.userId) return;
+                    const res = toggleListId("blacklistedIds", event.userId);
+                    native.showToast?.(`User ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
                 },
             }),
             ui.contextMenus.add("user-context", {
@@ -586,12 +775,66 @@ definePlugin({
                     if (event.guildId) openLogsModal({ guildId: event.guildId });
                 },
             }),
+            ui.contextMenus.add("guild-context", {
+                id: "mle-blacklist-guild",
+                icon: "icons/Filter.svg",
+                label: "Toggle Server Blacklist (MessageLogger)",
+                onClick(event) {
+                    if (!event.guildId) return;
+                    const res = toggleListId("blacklistedIds", event.guildId);
+                    native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
+                },
+            }),
+            ui.contextMenus.add("guild-context", {
+                id: "mle-whitelist-guild",
+                icon: "icons/ListView.svg",
+                label: "Toggle Server Whitelist (MessageLogger)",
+                onClick(event) {
+                    if (!event.guildId) return;
+                    const res = toggleListId("whitelistedIds", event.guildId);
+                    native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
+                },
+            }),
             ui.contextMenus.add("gdm-context", {
                 id: "mle-open-gdm-logs",
                 icon: "icons/PaperClock.svg",
                 label: "Open Logs For Channel",
                 onClick(event) {
                     if (event.channelId) openLogsModal({ channelId: event.channelId });
+                },
+            }),
+            ui.contextMenus.add("gdm-context", {
+                id: "mle-blacklist-gdm",
+                icon: "icons/Filter.svg",
+                label: "Toggle Channel Blacklist (MessageLogger)",
+                onClick(event) {
+                    if (!event.channelId) return;
+                    const res = toggleListId("blacklistedIds", event.channelId);
+                    native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
+                },
+            }),
+            ui.contextMenus.add("gdm-context", {
+                id: "mle-whitelist-gdm",
+                icon: "icons/ListView.svg",
+                label: "Toggle Channel Whitelist (MessageLogger)",
+                onClick(event) {
+                    if (!event.channelId) return;
+                    const res = toggleListId("whitelistedIds", event.channelId);
+                    native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
+                },
+            }),
+            ui.contextMenus.add("message", {
+                id: "mle-remove-message",
+                icon: "icons/Trash.svg",
+                label: "Remove Message Log (Permanent)",
+                danger: true,
+                onClick(event) {
+                    if (!event.messageId) return;
+                    const removed = removePermanentLog(event.messageId);
+                    native.showToast?.(
+                        removed > 0 ? `Permanently removed ${removed} log entry(ies).` : "No saved log entry found for this message.",
+                        removed > 0 ? "success" : "info",
+                    );
                 },
             }),
             ui.contextMenus.add("message", {
@@ -605,6 +848,12 @@ definePlugin({
                         return;
                     }
                     if (!event.channelId || !event.messageId) return;
+                    const myId = stores.me()?.id;
+                    const existing = stores.message(event.channelId, event.messageId);
+                    if (myId && existing?.author?.id && existing.author.id !== myId) {
+                        native.showToast?.("You can only hide your own messages from message loggers.", "warning");
+                        return;
+                    }
                     try {
                         await RestAPI.del({ url: `/channels/${event.channelId}/messages/${event.messageId}` });
                         await RestAPI.post({
@@ -627,6 +876,13 @@ definePlugin({
     stop() {
         while (cleanups.length) cleanups.pop()?.();
         recentCache.clear();
+        currentChannelId = null;
+    },
+
+    onBeforeRestRequest(req) {
+        if (req.method !== "GET") return;
+        const m = req.url.match(/^\/channels\/(\d+)\/messages(?:\?|$)/);
+        if (m) currentChannelId = m[1];
     },
 
     gateway: {
@@ -637,29 +893,21 @@ definePlugin({
             const guildId = typeof data.guild_id === "string" ? data.guild_id : undefined;
             const channelId = String(data.channel_id ?? "");
             const authorId = typeof data.author?.id === "string" ? data.author.id : undefined;
+            const whitelisted = parseIdSet(settings.store.whitelistedIds);
+            const isAuthorWhitelisted = Boolean(authorId && whitelisted.has(authorId));
 
             if (!settings.store.cacheMessagesFromServers && guildId != null) {
-                const whitelisted = parseIdSet(settings.store.whitelistedIds);
                 const isWhitelisted = whitelisted.has(channelId)
-                    || (authorId ? whitelisted.has(authorId) : false)
+                    || isAuthorWhitelisted
                     || whitelisted.has(guildId);
-                if (!isWhitelisted && !doesMentionMe(data)) return;
+                const isCurrent = settings.store.alwaysLogCurrentChannel && currentChannelId === channelId;
+                if (!isWhitelisted && !isCurrent && !doesMentionMe(data)) return;
             }
 
-            if (settings.store.ignoreBots && data?.author?.bot) return;
-            if (settings.store.ignoreWebhooks && data?.webhook_id) return;
+            if (settings.store.ignoreBots && data?.author?.bot && !isAuthorWhitelisted) return;
+            if (settings.store.ignoreWebhooks && data?.webhook_id && !isAuthorWhitelisted) return;
 
-            recentCache.set(id, {
-                channelId,
-                guildId,
-                authorId,
-                author: String(data.author?.username ?? data.author?.id ?? "unknown"),
-                bot: Boolean(data.author?.bot),
-                webhookId: typeof data.webhook_id === "string" ? data.webhook_id : undefined,
-                flags: Number(data.flags) || 0,
-                content: String(data.content ?? ""),
-                mentionsMe: doesMentionMe(data),
-            });
+            recentCache.set(id, extractCachedFromRaw(data));
 
             const maxCache = Number(settings.store.cacheLimit) || 0;
             if (maxCache > 0 && recentCache.size > maxCache) {
@@ -669,7 +917,14 @@ definePlugin({
         },
         MESSAGE_UPDATE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";
-            const prev = id ? recentCache.get(id) : undefined;
+            let prev = id ? recentCache.get(id) : undefined;
+            if (!prev && id && typeof data?.channel_id === "string") {
+                const fromStore = stores.message(data.channel_id, id);
+                if (fromStore) {
+                    prev = extractCachedFromRaw(fromStore);
+                    recentCache.set(id, prev);
+                }
+            }
             if (!prev || typeof data?.content !== "string" || data.content === prev.content) return;
             if (shouldIgnore(prev, prev.mentionsMe)) return;
 
@@ -681,18 +936,20 @@ definePlugin({
                 author: prev.author,
                 content: `${prev.content} -> ${data.content}`,
                 kind: "edited",
+                ...(prev.hasEmbeds ? { hasEmbeds: true } : {}),
                 at: Date.now(),
             });
             prev.content = data.content;
         },
         MESSAGE_DELETE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";
-            if (id) handleDeleteId(id);
+            const channelId = typeof data?.channel_id === "string" ? data.channel_id : undefined;
+            if (id) handleDeleteId(id, channelId);
         },
-        MESSAGE_DELETE_BULK(data: { ids?: string[] }) {
+        MESSAGE_DELETE_BULK(data: { ids?: string[]; channel_id?: string }) {
             if (!Array.isArray(data?.ids)) return;
             for (const id of data.ids) {
-                if (typeof id === "string") handleDeleteId(id);
+                if (typeof id === "string") handleDeleteId(id, data.channel_id);
             }
         },
     },
@@ -700,17 +957,27 @@ definePlugin({
     commands: [
         {
             name: "mlelogs",
-            description: "Show recent deleted and edited messages captured by MessageLoggerEnhanced",
+            description: "Show or search deleted and edited messages captured by MessageLoggerEnhanced",
+            usage: "/mlelogs [from:user in:channel server:guild has:image status:deleted|edited|ghost text]",
             execute(ctx) {
-                const logs = getLogs();
-                const ordered = settings.store.sortNewest ? [...logs].reverse() : logs;
+                const allLogs = getLogs();
+                const filtered = filterLogsByQuery(allLogs, ctx.rawArgs);
+                const ordered = settings.store.sortNewest ? [...filtered].reverse() : filtered;
                 const slice = ordered.slice(0, 10);
                 if (!slice.length) {
-                    messages.sendBotMessage(ctx.channelId, "No deleted or edited messages logged yet.");
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        ctx.rawArgs.trim()
+                            ? `No logged messages matching "${ctx.rawArgs.trim()}".`
+                            : "No deleted or edited messages logged yet.",
+                    );
                     return { cancel: true };
                 }
                 const lines = slice.map(e => `[${e.ghostPing ? "ghost-ping" : e.kind}] **${e.author}**: ${e.content}`);
-                messages.sendBotMessage(ctx.channelId, `MessageLoggerEnhanced (${logs.length} total):\n${lines.join("\n")}`);
+                const header = ctx.rawArgs.trim()
+                    ? `MessageLoggerEnhanced (${filtered.length} matching / ${allLogs.length} total):`
+                    : `MessageLoggerEnhanced (${allLogs.length} total):`;
+                messages.sendBotMessage(ctx.channelId, `${header}\n${lines.join("\n")}`);
                 return { cancel: true };
             },
         },

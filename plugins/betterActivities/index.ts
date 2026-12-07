@@ -1,6 +1,82 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native, styles } = equicord;
 
 const SLOT_ID = "better-activities";
+const STYLE_ID = "better-activities-style";
+const BETTER_ACTIVITIES_CSS = `.vc-bactivities-row {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    margin-left: 5px;
+    text-align: center;
+    gap: 3px;
+}
+
+.vc-bactivities-icon {
+    height: var(--icon-size);
+    width: var(--icon-size);
+}
+
+.vc-bactivities-icon img {
+    width: var(--icon-size);
+    height: var(--icon-size);
+    object-fit: cover;
+    border-radius: 50%;
+}
+
+.vc-bactivities-activity-tooltip {
+    padding: 1px;
+}
+
+.vc-bactivities-caret-left,
+.vc-bactivities-caret-right {
+    color: #ddd;
+}
+
+.vc-bactivities-caret-left {
+    transform: rotate(90deg);
+}
+
+.vc-bactivities-caret-right {
+    transform: rotate(-90deg);
+}
+
+.vc-bactivities-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px;
+    background: var(--background-base-lower-alt);
+    border-radius: 3px;
+    flex: 1 0;
+    margin-top: 10px;
+    background-color: var(--user-profile-overlay-background);
+}
+
+.vc-bactivities-controls .vc-bactivities-controls-carousel {
+    display: flex;
+    align-items: center;
+}
+
+.vc-bactivities-controls .vc-bactivities-controls-carousel .vc-bactivities-controls-dot {
+    margin: 0 4px;
+    width: 10px;
+    cursor: pointer;
+    height: 10px;
+    border-radius: 100px;
+    background: var(--interactive-muted);
+    transition: background 0.3s;
+    opacity: 0.6;
+}
+
+.vc-bactivities-controls .vc-bactivities-controls-carousel .vc-bactivities-controls-dot.vc-bactivities-controls-selected {
+    opacity: 1;
+    background: var(--dot-color, var(--brand-500));
+}
+
+.vc-bactivities-controls-tooltip {
+    --background-floating: var(--background-secondary-alt);
+}`;
+
 const ACTIVITY_TYPE_LABELS: Record<number, string> = {
     0: "Playing",
     1: "Streaming",
@@ -12,6 +88,30 @@ const ACTIVITY_TYPE_LABELS: Record<number, string> = {
 let running = false;
 let removeMemberSlot: (() => void) | null = null;
 let removeProfileSlot: (() => void) | null = null;
+let removeStyle: (() => void) | null = null;
+
+function resolveActivityAssetUrl(activity: Record<string, any>): string | null {
+    const assets = activity?.assets;
+    const raw = typeof assets?.large_image === "string" && assets.large_image
+        ? assets.large_image
+        : typeof assets?.small_image === "string" && assets.small_image
+            ? assets.small_image
+            : "";
+    if (!raw) return null;
+    if (raw.startsWith("mp:")) {
+        const url = `https://media.discordapp.net/${raw.replace(/^mp:/, "")}`;
+        if (!settings.store.renderGifs && /\.gif(\?|$)/i.test(url)) return null;
+        return url;
+    }
+    if (raw.startsWith("spotify:")) {
+        const hash = raw.split(":")[1];
+        return hash ? `https://i.scdn.co/image/${hash}` : null;
+    }
+    if (activity?.application_id) {
+        return `https://cdn.discordapp.com/app-assets/${activity.application_id}/${raw}.png`;
+    }
+    return null;
+}
 
 function getFormattedActivities(userId: string, skipBots = false): string[] {
     if (skipBots && userId && stores.user(userId)?.bot) return [];
@@ -33,10 +133,13 @@ function getFormattedActivities(userId: string, skipBots = false): string[] {
         };
         acts.sort((a, b) => Number(isSpecial(b)) - Number(isSpecial(a)));
     }
+    const seen = new Set<string>();
     return acts.map(a => {
         const prefix = ACTIVITY_TYPE_LABELS[Number(a?.type)] ?? "";
         const title = prefix ? `${prefix} ${a.name}` : String(a.name ?? "Activity");
-        return `• ${title}${a.details ? ` — ${a.details}` : ""}${a.state ? ` (${a.state})` : ""}`;
+        const assetUrl = resolveActivityAssetUrl(a);
+        const assetTag = assetUrl && !seen.has(assetUrl) ? (seen.add(assetUrl), ` [${assetUrl}]`) : "";
+        return `• ${title}${a.details ? ` — ${a.details}` : ""}${a.state ? ` (${a.state})` : ""}${assetTag}`;
     });
 }
 
@@ -56,6 +159,10 @@ function syncSlots(): void {
             active: true,
             color: "default",
             iconSize: settings.store.iconSize,
+            specialFirst: settings.store.specialFirst,
+            renderGifs: settings.store.renderGifs,
+            removeGameActivityStatus: settings.store.removeGameActivityStatus,
+            hideTooltip: settings.store.hideTooltip,
             onClick(event) {
                 const userId = event.userId || stores.me()?.id || "";
                 const user = userId ? stores.user(userId) : undefined;
@@ -128,18 +235,27 @@ const settings = definePluginSettings({
         description: "Show special activities first (Currently Spotify and Twitch)",
         default: true,
         restartNeeded: false,
+        onChange(val) {
+            ui.memberList.update(SLOT_ID, { specialFirst: val });
+        },
     },
     renderGifs: {
         type: OptionType.BOOLEAN,
         description: "Allow rendering GIFs",
         default: true,
         restartNeeded: false,
+        onChange(val) {
+            ui.memberList.update(SLOT_ID, { renderGifs: val });
+        },
     },
     removeGameActivityStatus: {
         type: OptionType.BOOLEAN,
         description: "Remove game activity icon and status",
         default: false,
         restartNeeded: true,
+        onChange(val) {
+            ui.memberList.update(SLOT_ID, { removeGameActivityStatus: val });
+        },
     },
     divider: {
         type: OptionType.COMPONENT,
@@ -159,6 +275,9 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Hides activities in various places",
         default: true,
+        onChange(val) {
+            ui.memberList.update(SLOT_ID, { hideTooltip: val });
+        },
     },
     allActivitiesStyle: {
         type: OptionType.SELECT,
@@ -190,11 +309,14 @@ definePlugin({
 
     start() {
         running = true;
+        removeStyle = styles.register(STYLE_ID, BETTER_ACTIVITIES_CSS);
         syncSlots();
     },
 
     stop() {
         running = false;
+        removeStyle?.();
+        removeStyle = null;
         syncSlots();
     },
 

@@ -9,36 +9,44 @@ function stripSuffix(text: string): string {
 
 function enrichPoll(msg: Record<string, any>): boolean {
     const poll = msg?.poll;
-    if (!poll || !Array.isArray(poll.answers)) return false;
+    let changed = false;
+    if (poll && Array.isArray(poll.answers)) {
+        const answerCounts = Array.isArray(poll.results?.answer_counts) ? poll.results.answer_counts : [];
+        const counts = new Map<number, number>();
+        let total = 0;
+        for (const c of answerCounts) {
+            if (typeof c?.id === "number" && typeof c?.count === "number") {
+                counts.set(c.id, c.count);
+                total += c.count;
+            }
+        }
 
-    const answerCounts = Array.isArray(poll.results?.answer_counts) ? poll.results.answer_counts : [];
-    const counts = new Map<number, number>();
-    let total = 0;
-    for (const c of answerCounts) {
-        if (typeof c?.id === "number" && typeof c?.count === "number") {
-            counts.set(c.id, c.count);
-            total += c.count;
+        for (const ans of poll.answers) {
+            const rawText = ans?.poll_media?.text;
+            if (typeof ans?.answer_id !== "number" || typeof rawText !== "string") continue;
+            const base = stripSuffix(rawText);
+            const n = counts.get(ans.answer_id) ?? 0;
+            const nextText = total > 0
+                ? `${base} (${n} ${n === 1 ? "vote" : "votes"}, ${Math.round((n / total) * 100)}%)`
+                : base;
+            if (nextText !== rawText) {
+                ans.poll_media.text = nextText;
+                changed = true;
+            }
         }
     }
 
-    let changed = false;
-    for (const ans of poll.answers) {
-        const rawText = ans?.poll_media?.text;
-        if (typeof ans?.answer_id !== "number" || typeof rawText !== "string") continue;
-        const base = stripSuffix(rawText);
-        const n = counts.get(ans.answer_id) ?? 0;
-        const nextText = total > 0
-            ? `${base} (${n} ${n === 1 ? "vote" : "votes"}, ${Math.round((n / total) * 100)}%)`
-            : base;
-        if (nextText !== rawText) {
-            ans.poll_media.text = nextText;
-            changed = true;
+    if (Array.isArray(msg?.message_snapshots)) {
+        for (const snap of msg.message_snapshots) {
+            if (snap?.message && enrichPoll(snap.message)) {
+                changed = true;
+            }
         }
     }
     return changed;
 }
 
-function handlePollVoteDelta(data: { channel_id?: string; message_id?: string; answer_id?: number; }, delta: 1 | -1): void {
+function handlePollVoteDelta(data: { channel_id?: string; message_id?: string; answer_id?: number; user_id?: string; }, delta: 1 | -1): void {
     if (typeof data?.channel_id !== "string" || typeof data?.message_id !== "string" || typeof data?.answer_id !== "number") return;
     const msg = stores.message(data.channel_id, data.message_id);
     if (!msg?.poll || !Array.isArray(msg.poll.answers)) return;
@@ -47,11 +55,13 @@ function handlePollVoteDelta(data: { channel_id?: string; message_id?: string; a
     if (!poll.results) poll.results = { is_finalized: false, answer_counts: [] };
     if (!Array.isArray(poll.results.answer_counts)) poll.results.answer_counts = [];
 
+    const isMe = typeof data.user_id === "string" && String(stores.me()?.id ?? "") === data.user_id;
     const existing = poll.results.answer_counts.find((c: any) => c?.id === data.answer_id);
     if (existing) {
         existing.count = Math.max(0, Number(existing.count ?? 0) + delta);
+        if (isMe) existing.me_voted = delta > 0;
     } else if (delta > 0) {
-        poll.results.answer_counts.push({ id: data.answer_id, count: 1, me_voted: false });
+        poll.results.answer_counts.push({ id: data.answer_id, count: 1, me_voted: isMe });
     }
 
     if (enrichPoll({ poll })) {

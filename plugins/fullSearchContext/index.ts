@@ -84,6 +84,35 @@ definePlugin({
                     native.showToast?.(`Copied Author ID: ${authorId}`, "success");
                 },
             }),
+            ui.contextMenus.add("message-actions", {
+                icon: "icons/Copy.svg",
+                id: "vc-full-search-copy-message-id",
+                label: "Copy Message ID",
+                onClick(event) {
+                    if (!event.messageId) {
+                        native.showToast?.("FullSearchContext: no message ID available", "warning");
+                        return;
+                    }
+                    native.copyToClipboard?.(String(event.messageId));
+                    native.showToast?.(`Copied Message ID: ${event.messageId}`, "success");
+                },
+            }),
+            ui.contextMenus.add("message-actions", {
+                icon: "icons/Link.svg",
+                id: "vc-full-search-copy-link",
+                label: "Copy Message Link",
+                onClick(event) {
+                    if (!event.channelId || !event.messageId) {
+                        native.showToast?.("FullSearchContext: no message link available", "warning");
+                        return;
+                    }
+                    const ch = stores.channel(event.channelId);
+                    const guildId = event.guildId || ch?.guild_id || "@me";
+                    const jumpUrl = `https://discord.com/channels/${guildId}/${event.channelId}/${event.messageId}`;
+                    native.copyToClipboard?.(jumpUrl);
+                    native.showToast?.("Copied Message Link", "success");
+                },
+            }),
         );
     },
 

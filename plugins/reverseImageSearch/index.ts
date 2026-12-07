@@ -1,6 +1,6 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { definePlugin, ui, messages, native } = equicord;
+const { definePlugin, ui, stores, messages, native } = equicord;
 
 const Engines: Record<string, string> = {
     Google: "https://lens.google.com/uploadbyurl?url=",
@@ -27,11 +27,12 @@ function extractImageUrl(msg: Record<string, any> | undefined): string | null {
             a?.content_type?.startsWith?.("image/")
             || /\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(a?.filename ?? ""),
         );
-        if (typeof att?.url === "string" && /^https?:\/\//i.test(att.url)) return att.url;
+        const attUrl = att?.url ?? att?.proxy_url;
+        if (typeof attUrl === "string" && /^https?:\/\//i.test(attUrl)) return attUrl;
     }
     if (Array.isArray(msg.embeds)) {
         for (const embed of msg.embeds) {
-            const url = embed?.image?.url ?? embed?.thumbnail?.url;
+            const url = embed?.image?.url ?? embed?.image?.proxy_url ?? embed?.thumbnail?.url ?? embed?.thumbnail?.proxy_url;
             if (typeof url === "string" && /^https?:\/\//i.test(url)) return url;
         }
     }
@@ -184,6 +185,16 @@ definePlugin({
                 }
 
                 imgUrl ??= lastImageByChannel.get(ctx.channelId);
+                if (!imgUrl) {
+                    const recent = stores.messages(ctx.channelId, 30);
+                    for (let i = recent.length - 1; i >= 0; i--) {
+                        const found = extractImageUrl(recent[i]);
+                        if (found) {
+                            imgUrl = found;
+                            break;
+                        }
+                    }
+                }
                 if (!imgUrl) {
                     messages.sendBotMessage(
                         ctx.channelId,

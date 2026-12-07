@@ -19,6 +19,7 @@ const settings = definePluginSettings({
 });
 
 const timeouts = new Map<string, number>(); // guildId:userId -> epoch ms
+let running = false;
 let removeDeco: (() => void) | null = null;
 
 function recordMember(guildId: string, m: Record<string, any>): void {
@@ -91,6 +92,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         hydrateFromStores();
         removeDeco = ui.messageDecorations.add("show-timeout-duration", {
             icon: "icons/ClockWarning.svg",
@@ -98,11 +100,15 @@ definePlugin({
             tooltip: "Check user's remaining timeout duration",
             async onClick(event) {
                 const msg = await getContextMessage(event);
+                if (!running) return;
                 const userId = msg?.author?.id || event.userId;
                 const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
                 if (!userId || !guildId) {
                     native.showToast?.("ShowTimeoutDuration: no server member context.", "info");
                     return;
+                }
+                if (msg?.member && typeof msg.member === "object" && "communication_disabled_until" in msg.member) {
+                    recordMember(String(guildId), { ...msg.member, user: msg.author ?? { id: userId } });
                 }
                 const until = timeouts.get(`${guildId}:${userId}`);
                 if (!until || until <= Date.now()) {
@@ -119,6 +125,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         removeDeco?.();
         removeDeco = null;
         timeouts.clear();
@@ -143,6 +150,19 @@ definePlugin({
         },
         GUILD_MEMBER_UPDATE(m: Record<string, any>) {
             if (typeof m?.guild_id === "string") recordMember(m.guild_id, m);
+        },
+        GUILD_MEMBER_REMOVE(m: Record<string, any>) {
+            const guildId = typeof m?.guild_id === "string" ? m.guild_id : "";
+            const uid = m?.user?.id ?? m?.user_id;
+            if (guildId && typeof uid === "string") timeouts.delete(`${guildId}:${uid}`);
+        },
+        GUILD_DELETE(g: Record<string, any>) {
+            const guildId = typeof g?.id === "string" ? g.id : "";
+            if (!guildId) return;
+            const prefix = `${guildId}:`;
+            for (const key of timeouts.keys()) {
+                if (key.startsWith(prefix)) timeouts.delete(key);
+            }
         },
         GUILD_MEMBERS_CHUNK(data: Record<string, any>) {
             if (typeof data?.guild_id === "string" && Array.isArray(data.members)) {

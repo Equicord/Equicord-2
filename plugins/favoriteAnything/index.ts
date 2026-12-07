@@ -1,8 +1,55 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, RestAPI, native } = equicord;
 
 const STORE_KEY = "FavoriteAnything_items";
+const EXPIRY_THRESHOLD_MS = 60 * 60 * 1000;
+const DISCORD_CDN_HOSTS = new Set([
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "images-ext-1.discordapp.net",
+    "images-ext-2.discordapp.net",
+]);
+
+function isExpiringDiscordUrl(rawUrl: string): boolean {
+    const parsed = URL.parse(rawUrl);
+    if (!parsed || !DISCORD_CDN_HOSTS.has(parsed.hostname)) return false;
+    const ex = parsed.searchParams.get("ex");
+    if (!ex) return true;
+    const expiryMs = parseInt(ex, 16) * 1000;
+    return Number.isNaN(expiryMs) || expiryMs - EXPIRY_THRESHOLD_MS < Date.now();
+}
+
+async function refreshDiscordUrls(urls: string[]): Promise<Map<string, string>> {
+    const map = new Map<string, string>();
+    const toRefresh = urls.filter(isExpiringDiscordUrl);
+    if (!toRefresh.length) return map;
+    try {
+        const res = await RestAPI.post<{ refreshed_urls?: { original: string; refreshed?: string | null; }[]; }>({
+            url: "/attachments/refresh-urls",
+            body: { attachment_urls: toRefresh.slice(0, 50) },
+        });
+        const list = res.body?.refreshed_urls;
+        if (Array.isArray(list)) {
+            let updated = false;
+            for (const entry of list) {
+                if (entry?.original && entry?.refreshed) {
+                    map.set(entry.original, entry.refreshed);
+                    for (const fav of favorites) {
+                        if (fav.url === entry.original) {
+                            fav.url = entry.refreshed;
+                            updated = true;
+                        }
+                    }
+                }
+            }
+            if (updated) persistFavorites();
+        }
+    } catch {
+        // Keep original URLs if refresh fails
+    }
+    return map;
+}
 
 interface FavoriteEntry {
     url: string;
@@ -192,13 +239,14 @@ definePlugin({
 
     stop() {
         while (cleanups.length) cleanups.pop()?.();
+        favorites = [];
     },
 
     commands: [
         {
             name: "fav",
-            description: "Add, search, list, or remove favorited attachment URLs",
-            usage: "/fav <add|remove|search|list> [urlOrQuery]",
+            description: "Add, search, send, list, or remove favorited attachment URLs",
+            usage: "/fav <add|remove|search|send|list> [urlOrQuery]",
             execute(ctx) {
                 const sub = (ctx.args[0] || "list").toLowerCase();
                 const rest = ctx.args.slice(1).join(" ").trim();
@@ -218,6 +266,32 @@ definePlugin({
                             ? `Removed favorite (${favorites.length} remaining).`
                             : `No favorite matching "${rest}" found.`,
                     );
+                } else if (sub === "send" && rest) {
+                    const idx = Number(rest);
+                    let target: FavoriteEntry | undefined;
+                    if (Number.isInteger(idx) && idx >= 1 && idx <= favorites.length) {
+                        target = favorites[idx - 1];
+                    } else {
+                        const q = normalizeSearch(rest);
+                        target = favorites
+                            .map(item => ({ item, score: fuzzyScore(q, normalizeSearch(`${item.filename} ${item.url}`)) }))
+                            .filter((r): r is { item: FavoriteEntry; score: number; } => r.score !== null)
+                            .sort((a, b) => b.score - a.score)[0]?.item;
+                    }
+                    if (!target) {
+                        messages.sendBotMessage(ctx.channelId, `No favorite matching "${rest}".`);
+                        return { cancel: true };
+                    }
+                    void refreshDiscordUrls([target.url]).then(refreshed => {
+                        const url = refreshed.get(target!.url) ?? target!.url;
+                        return RestAPI.post({
+                            url: `/channels/${ctx.channelId}/messages`,
+                            body: { content: url },
+                        });
+                    }).catch(() => {
+                        native.showToast?.(`Failed to send ${target!.filename}`, "critical");
+                    });
+                    return { cancel: true };
                 } else if (sub === "search" && rest) {
                     const q = normalizeSearch(rest);
                     const matches = favorites

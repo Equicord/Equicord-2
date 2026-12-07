@@ -1,8 +1,26 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, stores, users, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, users, native, styles } = equicord;
+
+const STYLE_ID = "mention-avatars";
+const STYLE_CSS = `
+.vc-mentionAvatars-icon {
+    vertical-align: middle;
+    width: 1em !important;
+    height: 1em;
+    margin: 0 4px 0.2rem 2px;
+    box-sizing: border-box;
+}
+.vc-mentionAvatars-role-icon {
+    margin: 0 2px 0.2rem 4px;
+}
+.vc-gp-owner .vc-mentionAvatars-icon {
+    display: none;
+}
+`;
 
 let removeDeco: (() => void) | null = null;
+let removeStyle: (() => void) | null = null;
 
 const settings = definePluginSettings({
     showAtSymbol: {
@@ -26,11 +44,29 @@ function defaultAvatarIndex(userId: string): number {
     }
 }
 
-function avatarUrlFor(userId: string): { name: string; url: string } {
+function avatarUrlFor(userId: string, mentionObj?: Record<string, any>, guildId?: string): { name: string; url: string } {
     const cached = stores.user(userId);
     const nativeUser = users.get(userId);
-    const name = String(cached?.global_name || cached?.username || nativeUser?.globalName || nativeUser?.username || userId);
-    const hash = cached?.avatar ? String(cached.avatar) : (nativeUser?.avatar ?? null);
+    const name = String(
+        mentionObj?.member?.nick
+        || mentionObj?.global_name
+        || mentionObj?.username
+        || cached?.global_name
+        || cached?.username
+        || nativeUser?.globalName
+        || nativeUser?.username
+        || userId,
+    );
+    const guildAvatar = guildId && mentionObj?.member?.avatar ? String(mentionObj.member.avatar) : null;
+    if (guildAvatar && guildId) {
+        return {
+            name,
+            url: `https://cdn.discordapp.com/guilds/${guildId}/users/${userId}/avatars/${guildAvatar}.${guildAvatar.startsWith("a_") ? "gif" : "png"}?size=256`,
+        };
+    }
+    const hash = mentionObj?.avatar
+        ? String(mentionObj.avatar)
+        : (cached?.avatar ? String(cached.avatar) : (nativeUser?.avatar ?? null));
     const url = hash
         ? `https://cdn.discordapp.com/avatars/${userId}/${hash}.${hash.startsWith("a_") ? "gif" : "png"}?size=256`
         : `https://cdn.discordapp.com/embed/avatars/${defaultAvatarIndex(userId)}.png`;
@@ -59,6 +95,7 @@ definePlugin({
     settings,
 
     start() {
+        removeStyle = styles.register(STYLE_ID, STYLE_CSS);
         removeDeco = ui.messageDecorations.add("mention-avatars", {
             icon: "icons/UserCircle.svg",
             label: "Mention Avatars",
@@ -66,6 +103,7 @@ definePlugin({
             showAtSymbol: settings.store.showAtSymbol,
             async onClick(event) {
                 const mentionedUserIds = new Set<string>();
+                const mentionObjs = new Map<string, Record<string, any>>();
                 const mentionedRoleIds = new Set<string>();
                 let guildId = event.guildId;
 
@@ -81,7 +119,11 @@ definePlugin({
                     }
                     if (Array.isArray(msg?.mentions)) {
                         for (const m of msg.mentions) {
-                            if (m?.id) mentionedUserIds.add(String(m.id));
+                            if (m?.id) {
+                                const id = String(m.id);
+                                mentionedUserIds.add(id);
+                                mentionObjs.set(id, m);
+                            }
                         }
                     }
                     if (Array.isArray(msg?.mention_roles)) {
@@ -94,7 +136,7 @@ definePlugin({
                 const prefix = settings.store.showAtSymbol ? "@" : "";
                 const entries: string[] = [];
                 for (const id of mentionedUserIds) {
-                    const info = avatarUrlFor(id);
+                    const info = avatarUrlFor(id, mentionObjs.get(id), guildId);
                     entries.push(`${prefix}${info.name}: ${info.url}`);
                 }
                 for (const roleId of mentionedRoleIds) {
@@ -118,5 +160,7 @@ definePlugin({
     stop() {
         removeDeco?.();
         removeDeco = null;
+        removeStyle?.();
+        removeStyle = null;
     },
 });

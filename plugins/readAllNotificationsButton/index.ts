@@ -17,6 +17,7 @@ const STYLE_CSS = `.vc-ranb-button {
 let removeBtn: (() => void) | undefined;
 let removeStyle: (() => void) | undefined;
 let pending = false;
+let running = false;
 
 function buildButtonMeta(compact: boolean): Omit<Equicord.UiSlotMeta, "onClick"> {
     return {
@@ -96,8 +97,10 @@ async function readAll(): Promise<void> {
     pending = true;
     try {
         for (let i = 0; i < unread.length; i += 100) {
+            if (!running) return;
             const chunk = unread.slice(i, i + 100);
             await RestAPI.post({ url: "/read-states/ack-bulk", body: { read_states: chunk } });
+            if (!running) return;
             for (const item of chunk) rememberAck(item.channel_id, item.message_id);
         }
         native.showToast?.(`Marked ${unread.length} channel(s) as read.`, "success");
@@ -127,6 +130,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         removeStyle = styles.register(STYLE_ID, STYLE_CSS);
         removeBtn = ui.serverList.add("read-all", {
             ...buildButtonMeta(Boolean(settings.store.compact)),
@@ -135,6 +139,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         removeStyle?.();
         removeStyle = undefined;
         removeBtn?.();

@@ -3,6 +3,9 @@ const { OptionType, definePlugin, definePluginSettings, storage, ui, native } = 
 const FMT_KEY = "format";
 const DEFAULT_FMT = "{equicordIcon} Equicord {equicordVersion} ({equicordHash})";
 
+let formatError: string | null = null;
+let removeSlot: (() => void) | null = null;
+
 function formatBanner(template: string): string {
     const info = native.getDebugInfo?.();
     const shortHash = info?.gitHash ? info.gitHash.slice(0, 9) : "unknown";
@@ -32,6 +35,7 @@ function formatBanner(template: string): string {
 }
 
 function updateBannerSlot(): void {
+    if (!removeSlot) return;
     const rendered = formatBanner(storage.get<string>(FMT_KEY, DEFAULT_FMT));
     ui.headerBar.update("discord-dev-banner", {
         label: rendered.replace(/\n+/g, " | "),
@@ -67,9 +71,17 @@ const settings = definePluginSettings({
                         placeholder: DEFAULT_FMT,
                         action: "set-format",
                     },
+                    ...(formatError
+                        ? [{
+                            type: "notice" as const,
+                            icon: "icons/CircleError.svg",
+                            color: "danger" as const,
+                            text: formatError,
+                        }]
+                        : []),
                     {
                         type: "text",
-                        text: "Variables: {equicordIcon} {equicordVersion} {equicordHash} {equicordPlatform} {buildChannel} {buildNumber} {buildHash} {clientName} {os} {arch} {newline}",
+                        text: "Variables: {discordIcon} {devbannerIcon} {buildChannel} {buildNumber} {buildHash} {equicordIcon} {equicordName} {equicordVersion} {equicordHash} {equicordPlatform} {equibopHash} {equibopPlatform} {clientIcon} {clientName} {clientVersion} {electronIcon} {electronVersion} {chromiumIcon} {chromiumVersion} {os} {arch} {newline}",
                         color: "muted",
                     },
                     {
@@ -84,6 +96,7 @@ const settings = definePluginSettings({
         },
         onAction(action: string, value?: string) {
             if (action === "reset-format") {
+                formatError = null;
                 storage.set(FMT_KEY, DEFAULT_FMT);
                 updateBannerSlot();
                 native.showToast?.("DiscordDevBanner: reset format to default", "info");
@@ -92,17 +105,17 @@ const settings = definePluginSettings({
             if (action === "set-format" && typeof value === "string") {
                 const next = value.trim();
                 if (!next) {
+                    formatError = "Format cannot be empty.";
                     native.showToast?.("Format cannot be empty.", "warning");
                     return;
                 }
+                formatError = null;
                 storage.set(FMT_KEY, next);
                 updateBannerSlot();
             }
         },
     },
 });
-
-let removeSlot: (() => void) | null = null;
 
 definePlugin({
     name: "DiscordDevBanner",
@@ -145,5 +158,6 @@ definePlugin({
     stop() {
         removeSlot?.();
         removeSlot = null;
+        formatError = null;
     },
 });

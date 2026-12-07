@@ -21,6 +21,7 @@ interface RuleSet {
 }
 
 let rules: RuleSet[] = [];
+let runId = 0;
 
 function compile(pattern: string) {
     try {
@@ -97,6 +98,7 @@ definePlugin({
     ],
     tags: ["Privacy", "Utility"],
     async start() {
+        const myRun = ++runId;
         const cached = storage.get<string | undefined>("rules");
         if (cached) {
             try {
@@ -109,6 +111,7 @@ definePlugin({
             const res = await fetch(CLEAR_URLS_JSON_URL);
             if (!res.ok) throw new Error(`status ${res.status}`);
             const text = await res.text();
+            if (myRun !== runId) return;
             createRules(JSON.parse(text));
             storage.set("rules", text);
         } catch (e) {
@@ -116,6 +119,7 @@ definePlugin({
         }
     },
     stop() {
+        runId++;
         rules = [];
     },
     onBeforeMessageSend(_, msg) {

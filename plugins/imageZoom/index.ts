@@ -1,7 +1,84 @@
-const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, ui, native, styles } = equicord;
+
+const ZOOM_MARKERS = [1, 5, 10, 20, 30, 40, 50] as const;
+const SIZE_MARKERS = [50, 100, 250, 500, 750, 1000] as const;
+const SPEED_MARKERS = [0.1, 0.5, 1, 2, 3, 4, 5] as const;
 
 const cleanups: Array<() => void> = [];
+let unregisterStyle: (() => void) | null = null;
 let running = false;
+
+function nextMarker(current: number, markers: readonly number[]): number {
+    for (const m of markers) {
+        if (m > current + 1e-6) return m;
+    }
+    return markers[0];
+}
+
+function normalizeZoomImageUrl(src: string): string {
+    try {
+        const imageUrl = new URL(src);
+        if (imageUrl.protocol !== "http:" && imageUrl.protocol !== "https:") return src;
+        if (imageUrl.pathname.startsWith("/attachments/")) {
+            imageUrl.hostname = "cdn.discordapp.com";
+        }
+        imageUrl.searchParams.set("animated", "true");
+        return imageUrl.toString();
+    } catch {
+        return src;
+    }
+}
+
+function buildLensCss(): string {
+    const size = Math.max(50, Math.min(1000, Number(settings.store.size) || 100));
+    const zoom = Math.max(1, Math.min(50, Number(settings.store.zoom) || 2));
+    return `:root {
+    --vc-imgzoom-size: ${size}px;
+    --vc-imgzoom-zoom: ${zoom};
+}
+.vc-imgzoom-lens {
+    position: absolute;
+    inset: 0;
+    z-index: 9999;
+    border: 2px solid grey;
+    margin: -2px;
+    border-radius: ${settings.store.square ? "0" : "50%"};
+    overflow: hidden;
+    cursor: none;
+    box-shadow: inset 0 0 10px 2px grey;
+    filter: drop-shadow(0 0 2px grey);
+    pointer-events: none;
+}
+.vc-imgzoom-square {
+    border-radius: 0;
+}
+.vc-imgzoom-nearest-neighbor > .vc-imgzoom-image {
+    image-rendering: pixelated;
+}
+.vc-image-metadata {
+    position: absolute;
+    top: 0;
+    right: 0;
+    background: rgb(0 0 0 / 60%);
+    color: white;
+    padding: 4px 8px;
+    font-size: 12px;
+    z-index: 10;
+    pointer-events: none;
+}
+.vc-image-wrapper {
+    position: relative;
+    display: inline-block;
+}`;
+}
+
+function refreshStyle() {
+    if (!running) return;
+    unregisterStyle?.();
+    unregisterStyle = styles.register("vc-image-zoom", buildLensCss());
+}
 
 function refreshMenuLabels() {
     if (!running) return;
@@ -11,11 +88,29 @@ function refreshMenuLabels() {
     ui.contextMenus.update("image-context", "vc-nearest-neighbour", {
         label: `Nearest Neighbour (${settings.store.nearestNeighbour ? "On" : "Off"})`,
     });
+    ui.contextMenus.update("image-context", "vc-zoom", {
+        label: `Zoom (${Number(settings.store.zoom).toFixed(1)}x)`,
+    });
+    ui.contextMenus.update("image-context", "vc-size", {
+        label: `Lens Size (${Math.round(Number(settings.store.size))}px)`,
+    });
+    ui.contextMenus.update("image-context", "vc-zoom-speed", {
+        label: `Zoom Speed (${Number(settings.store.zoomSpeed).toFixed(1)}x)`,
+    });
+    refreshStyle();
 }
 
 const settings = definePluginSettings({
-    saveZoomValues: { type: OptionType.BOOLEAN, description: "Whether to save zoom and lens size values", default: true },
-    invertScroll: { type: OptionType.BOOLEAN, description: "Invert scroll", default: true },
+    saveZoomValues: {
+        type: OptionType.BOOLEAN,
+        description: "Whether to save zoom and lens size values",
+        default: true,
+    },
+    invertScroll: {
+        type: OptionType.BOOLEAN,
+        description: "Invert scroll",
+        default: true,
+    },
     nearestNeighbour: {
         type: OptionType.BOOLEAN,
         description: "Use Nearest Neighbour Interpolation when scaling images",
@@ -28,10 +123,48 @@ const settings = definePluginSettings({
         default: false,
         onChange: refreshMenuLabels,
     },
-    zoom: { description: "Zoom of the lens", type: OptionType.SLIDER, markers: [1, 5, 10, 20, 30, 40, 50], default: 2 },
-    size: { description: "Radius / Size of the lens", type: OptionType.SLIDER, markers: [50, 100, 250, 500, 750, 1000], default: 100 },
-    zoomSpeed: { description: "How fast the zoom / lens size changes", type: OptionType.SLIDER, markers: [0.1, 0.5, 1, 2, 3, 4, 5], default: 0.5 },
+    zoom: {
+        description: "Zoom of the lens",
+        type: OptionType.SLIDER,
+        markers: ZOOM_MARKERS,
+        default: 2,
+        onChange: refreshMenuLabels,
+    },
+    size: {
+        description: "Radius / Size of the lens",
+        type: OptionType.SLIDER,
+        markers: SIZE_MARKERS,
+        default: 100,
+        onChange: refreshMenuLabels,
+    },
+    zoomSpeed: {
+        description: "How fast the zoom / lens size changes",
+        type: OptionType.SLIDER,
+        markers: SPEED_MARKERS,
+        default: 0.5,
+        onChange: refreshMenuLabels,
+    },
 });
+
+async function extractFirstImageUrl(event: Equicord.UiClickEvent): Promise<string | null> {
+    if (typeof event.value === "string" && /^https?:\/\//i.test(event.value)) {
+        return normalizeZoomImageUrl(event.value);
+    }
+    const msg = await getContextMessage(event);
+    if (Array.isArray(msg?.attachments)) {
+        for (const a of msg.attachments) {
+            const url = a?.url || a?.proxy_url;
+            if (typeof url === "string" && url) return normalizeZoomImageUrl(url);
+        }
+    }
+    if (Array.isArray(msg?.embeds)) {
+        for (const e of msg.embeds) {
+            const url = e?.image?.url || e?.thumbnail?.url || e?.video?.url || e?.url;
+            if (typeof url === "string" && /^https?:\/\//i.test(url)) return normalizeZoomImageUrl(url);
+        }
+    }
+    return null;
+}
 
 definePlugin({
     name: "ImageZoom",
@@ -42,6 +175,7 @@ definePlugin({
 
     start() {
         running = true;
+        refreshStyle();
         cleanups.push(
             ui.contextMenus.add("image-context", {
                 icon: "icons/GridSquare.svg",
@@ -65,6 +199,52 @@ definePlugin({
             }),
             ui.contextMenus.add("image-context", {
                 icon: "icons/MagnifyingGlassPlus.svg",
+                id: "vc-zoom",
+                label: `Zoom (${Number(settings.store.zoom).toFixed(1)}x)`,
+                onClick() {
+                    const next = nextMarker(Number(settings.store.zoom) || 2, ZOOM_MARKERS);
+                    if (settings.store.saveZoomValues) settings.store.zoom = next;
+                    refreshMenuLabels();
+                    native.showToast?.(`ImageZoom: Zoom set to ${next}x`, "info");
+                },
+            }),
+            ui.contextMenus.add("image-context", {
+                icon: "icons/Maximize.svg",
+                id: "vc-size",
+                label: `Lens Size (${Math.round(Number(settings.store.size))}px)`,
+                onClick() {
+                    const next = nextMarker(Number(settings.store.size) || 100, SIZE_MARKERS);
+                    if (settings.store.saveZoomValues) settings.store.size = next;
+                    refreshMenuLabels();
+                    native.showToast?.(`ImageZoom: Lens Size set to ${next}px`, "info");
+                },
+            }),
+            ui.contextMenus.add("image-context", {
+                icon: "icons/Speedometer.svg",
+                id: "vc-zoom-speed",
+                label: `Zoom Speed (${Number(settings.store.zoomSpeed).toFixed(1)}x)`,
+                onClick() {
+                    const next = nextMarker(Number(settings.store.zoomSpeed) || 0.5, SPEED_MARKERS);
+                    settings.store.zoomSpeed = next;
+                    refreshMenuLabels();
+                    native.showToast?.(`ImageZoom: Zoom Speed set to ${next}x`, "info");
+                },
+            }),
+            ui.contextMenus.add("image-context", {
+                icon: "icons/LinkExternalSmall.svg",
+                id: "vc-zoom-open",
+                label: "Open Full-Resolution Image",
+                async onClick(event) {
+                    const url = await extractFirstImageUrl(event);
+                    if (!url) {
+                        native.showToast?.("ImageZoom: no image URL found.", "info");
+                        return;
+                    }
+                    native.openExternal?.(url);
+                },
+            }),
+            ui.contextMenus.add("image-context", {
+                icon: "icons/Settings.svg",
                 id: "vc-image-zoom-settings",
                 label: "ImageZoom Settings",
                 onClick() {
@@ -95,6 +275,8 @@ definePlugin({
 
     stop() {
         running = false;
+        unregisterStyle?.();
+        unregisterStyle = null;
         for (const off of cleanups.splice(0)) off();
     },
 });

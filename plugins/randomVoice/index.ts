@@ -79,6 +79,7 @@ const settings = definePluginSettings({
 
 let removeBtn: (() => void) | null = null;
 let lastKnownSelfChannelId: string | null = null;
+const userChannelMap = new Map<string, string>();
 
 function parseAllowedServers(raw: string): Set<string> | null {
     const trimmed = String(raw || "").trim();
@@ -204,14 +205,37 @@ definePlugin({
         removeBtn?.();
         removeBtn = null;
         lastKnownSelfChannelId = null;
+        userChannelMap.clear();
     },
 
     gateway: {
+        READY(data: Record<string, any>) {
+            userChannelMap.clear();
+            const meId = String(data?.user?.id ?? stores.me()?.id ?? "");
+            if (Array.isArray(data?.guilds)) {
+                for (const g of data.guilds) {
+                    if (!Array.isArray(g?.voice_states)) continue;
+                    for (const vs of g.voice_states) {
+                        const uid = String(vs?.user_id ?? "");
+                        const cid = vs?.channel_id ? String(vs.channel_id) : "";
+                        if (uid && cid) {
+                            userChannelMap.set(uid, cid);
+                            if (uid === meId) lastKnownSelfChannelId = cid;
+                        }
+                    }
+                }
+            }
+        },
         VOICE_STATE_UPDATE(vs: Record<string, any>) {
             const meId = String(stores.me()?.id ?? "");
-            if (!meId) return;
             const userId = String(vs?.user_id ?? "");
             const newChannelId = vs?.channel_id ? String(vs.channel_id) : null;
+            const prevChannelId = userId ? (userChannelMap.get(userId) ?? null) : null;
+            if (userId) {
+                if (newChannelId) userChannelMap.set(userId, newChannelId);
+                else userChannelMap.delete(userId);
+            }
+            if (!meId) return;
 
             if (userId === meId) {
                 lastKnownSelfChannelId = newChannelId;
@@ -219,7 +243,9 @@ definePlugin({
             }
             if (!settings.store.leaveEmpty) return;
             const myChannelId = String(stores.voiceState(meId)?.channel_id ?? lastKnownSelfChannelId ?? "");
-            if (!myChannelId || newChannelId === myChannelId) return;
+            if (!myChannelId) return;
+            // Only react when a user actually left our current voice channel
+            if (prevChannelId !== myChannelId || newChannelId === myChannelId) return;
 
             const others = stores.voiceChannelUsers(myChannelId).filter(u => String(u?.user_id ?? u?.id ?? "") !== meId);
             if (others.length === 0) {

@@ -34,6 +34,9 @@ const settings = definePluginSettings({
             { label: "Left", value: "left", default: true },
             { label: "Right", value: "right" },
         ],
+        onChange(value) {
+            if (removeSlot) ui.memberList.update("voice-buttons", { buttonPosition: value });
+        },
     },
 });
 
@@ -65,6 +68,7 @@ definePlugin({
             icon: "icons/Microphone.svg",
             label: "Voice Actions",
             tooltip: "Quickly DM, mute, or deafen voice participants",
+            buttonPosition: settings.store.buttonPosition,
             node: { type: "row", gap: 4, wrap: true, children: buttons },
             async onClick(event) {
                 const me = stores.me();
@@ -109,7 +113,9 @@ definePlugin({
                 }
 
                 const deafen = event.action === "deafen";
-                if (self && (!settings.store.useServer || !settings.store.serverSelf)) {
+                const guildId = state.guild_id || stores.channel(state.channel_id)?.guild_id;
+                const canUseServer = Boolean(guildId && settings.store.useServer && (!self || settings.store.serverSelf));
+                if (self && !canUseServer) {
                     const nextDeaf = deafen
                         ? !state.self_deaf
                         : (state.self_mute ? false : Boolean(state.self_deaf));
@@ -125,8 +131,7 @@ definePlugin({
                     return;
                 }
 
-                const guildId = state.guild_id || stores.channel(state.channel_id)?.guild_id;
-                if (!guildId || !settings.store.useServer) {
+                if (!canUseServer || !guildId) {
                     native.showToast?.("Local participant audio controls are available in Discord's voice menu.", "info");
                     return;
                 }
@@ -155,12 +160,30 @@ definePlugin({
     commands: [
         {
             name: "vcmute",
-            description: "Toggle self-mute/deafen or server-mute a user in voice chat",
-            usage: "/vcmute [self|deaf|userId]",
+            description: "Toggle self-mute/deafen or server-mute/deafen a user in voice chat",
+            usage: "/vcmute [self|deaf|userId] [userId]",
             execute(ctx) {
-                const target = (ctx.args[0] || "self").replace(/\D/g, "") || ctx.args[0] || "self";
+                const rawFirst = ctx.args[0] || "self";
+                const firstLower = rawFirst.toLowerCase();
+                const secondId = ctx.args[1]?.replace(/\D/g, "") || "";
+                const target = firstLower === "self" || firstLower === "deaf"
+                    ? firstLower
+                    : (rawFirst.replace(/\D/g, "") || rawFirst);
                 const me = stores.me();
                 const myVs = me?.id ? stores.voiceState(me.id) : undefined;
+                if (target === "deaf" && secondId) {
+                    const targetVs = stores.voiceState(secondId);
+                    const gid = targetVs?.guild_id || myVs?.guild_id || stores.channel(ctx.channelId)?.guild_id;
+                    if (gid && settings.store.useServer) {
+                        const nextDeaf = !Boolean(targetVs?.deaf);
+                        void RestAPI.patch({ url: `/guilds/${gid}/members/${secondId}`, body: { deaf: nextDeaf } })
+                            .then(() => native.showToast?.(`Server ${nextDeaf ? "deafened" : "undeafened"} ${secondId}.`, "success"))
+                            .catch(() => native.showToast?.(`Could not update server deafen for ${secondId}.`, "danger"));
+                    } else {
+                        messages.sendBotMessage(ctx.channelId, "VoiceButtons: enable 'useServer' in a server channel to server-deafen another user.");
+                    }
+                    return { cancel: true };
+                }
                 if (target === "self" || target === "deaf") {
                     if (!myVs?.channel_id) {
                         messages.sendBotMessage(ctx.channelId, "VoiceButtons: you are not currently in a voice channel.");

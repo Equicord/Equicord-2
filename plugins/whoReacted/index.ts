@@ -13,8 +13,20 @@ const settings = definePluginSettings({
 
 const MAX_CACHE = 500;
 const reactionUsers = new Map<string, Set<string>>();
+let running = false;
 let unregMenu: (() => void) | null = null;
 let unregPopover: (() => void) | null = null;
+const activeTimers = new Set<number>();
+
+function sleepCancellable(ms: number): Promise<void> {
+    return new Promise(resolve => {
+        const id = setTimeout(() => {
+            activeTimers.delete(id);
+            resolve();
+        }, ms);
+        activeTimers.add(id);
+    });
+}
 
 function emojiKey(emoji: any): string {
     if (!emoji) return "";
@@ -79,11 +91,12 @@ function getTrackedReactionLines(channelId: string, messageId: string, filterEmo
     return lines;
 }
 
-async function fetchEmojiReactors(channelId: string, messageId: string, emoji: string): Promise<string[]> {
+async function fetchEmojiReactors(channelId: string, messageId: string, emoji: string, type = 0): Promise<string[]> {
     const res = await RestAPI.get<any[]>({
         url: `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}`,
-        query: { limit: 100 },
+        query: { limit: 100, type },
     });
+    if (!running) return [];
     const list = Array.isArray(res.body) ? res.body : [];
     const names: string[] = [];
     for (const u of list) {
@@ -96,6 +109,7 @@ async function fetchEmojiReactors(channelId: string, messageId: string, emoji: s
 
 async function openWhoReactedModal(event: Equicord.UiClickEvent): Promise<void> {
     const msg = await getContextMessage(event);
+    if (!running) return;
     const channelId = event.channelId ?? msg?.channel_id;
     const messageId = event.messageId ?? msg?.id;
     if (!channelId || !messageId) {
@@ -103,19 +117,58 @@ async function openWhoReactedModal(event: Equicord.UiClickEvent): Promise<void> 
         return;
     }
     let lines = getTrackedReactionLines(channelId, messageId);
-    if (lines.length === 0 && Array.isArray(msg?.reactions) && msg.reactions.length > 0) {
+    const reactions = Array.isArray(msg?.reactions) ? msg.reactions : [];
+    const needsFetch = reactions.length > 0 && (
+        lines.length === 0 ||
+        reactions.some((r: any) => {
+            const key = emojiKey(r?.emoji);
+            if (!key) return false;
+            const tracked = reactionUsers.get(cacheKey(channelId, messageId, key))?.size ?? 0;
+            const total = Number(r?.count ?? 0);
+            return total > tracked;
+        })
+    );
+    if (needsFetch) {
         const fetched: string[] = [];
-        for (const r of msg.reactions.slice(0, 10)) {
+        const slice = reactions.slice(0, 10);
+        for (let i = 0; i < slice.length; i++) {
+            if (!running) return;
+            const r = slice[i];
             const key = emojiKey(r?.emoji);
             if (!key) continue;
+            const seen = new Set<string>();
+            const names: string[] = [];
             try {
-                const names = await fetchEmojiReactors(channelId, messageId, key);
+                const normalCount = Number(r?.count_details?.normal ?? r?.count ?? 1);
+                const burstCount = Number(r?.count_details?.burst ?? 0);
+                if (normalCount > 0) {
+                    for (const n of await fetchEmojiReactors(channelId, messageId, key, 0)) {
+                        if (!seen.has(n)) {
+                            seen.add(n);
+                            names.push(n);
+                        }
+                    }
+                }
+                if (running && burstCount > 0) {
+                    await sleepCancellable(250);
+                    if (!running) return;
+                    for (const n of await fetchEmojiReactors(channelId, messageId, key, 1)) {
+                        if (!seen.has(n)) {
+                            seen.add(n);
+                            names.push(n);
+                        }
+                    }
+                }
                 if (names.length > 0) fetched.push(`${key}: ${names.join(", ")}`);
             } catch {
                 // ignore individual reaction fetch failures
             }
+            if (i + 1 < slice.length && running) {
+                await sleepCancellable(250);
+            }
         }
-        lines = fetched;
+        if (!running) return;
+        if (fetched.length > 0) lines = fetched;
     }
     if (lines.length === 0) {
         ui.modals.alert("Who Reacted", "No reactions found for this message.");
@@ -147,6 +200,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         unregPopover = ui.messagePopover.add("who-reacted", {
             icon: "icons/ViewReaction.svg",
             tooltip: "View Reactors",
@@ -167,6 +221,9 @@ definePlugin({
     },
 
     stop() {
+        running = false;
+        for (const id of activeTimers) clearTimeout(id);
+        activeTimers.clear();
         unregPopover?.();
         unregPopover = null;
         unregMenu?.();

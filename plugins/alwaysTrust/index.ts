@@ -1,6 +1,8 @@
+import { getContextMessage } from "../viewRaw/messageContext";
+
 const { OptionType, definePlugin, definePluginSettings, ui, stores, RestAPI, native } = equicord;
 
-const URL_RE = /https?:\/\/[^\s<>()]+/i;
+const URL_RE = /https?:\/\/[^\s<>()[\]"']+/i;
 
 let running = false;
 let removeOpenMenu: (() => void) | null = null;
@@ -32,10 +34,8 @@ function syncMenus(): void {
             id: "vc-always-trust-open",
             icon: "icons/LinkExternalSmall.svg",
             label: "Open Link / Attachment Directly",
-            onClick(event) {
-                const { channelId, messageId } = event;
-                if (!channelId || !messageId) return;
-                const msg = stores.message(channelId, messageId);
+            async onClick(event) {
+                const msg = await getContextMessage(event);
                 if (!msg) return;
 
                 let targetUrl: string | undefined;
@@ -45,7 +45,11 @@ function syncMenus(): void {
                 }
                 if (!targetUrl && settings.store.domain && typeof msg.content === "string") {
                     const match = msg.content.match(URL_RE);
-                    if (match) targetUrl = match[0];
+                    if (match) targetUrl = match[0].replace(/[.,;!?]+$/, "");
+                }
+                if (!targetUrl && settings.store.domain && Array.isArray(msg.embeds)) {
+                    const firstEmbed = msg.embeds.find((e: any) => typeof e?.url === "string" && /^https?:\/\//i.test(e.url));
+                    if (firstEmbed) targetUrl = firstEmbed.url;
                 }
                 if (!targetUrl) {
                     native.showToast?.("No link or attachment found in this message.", "info");

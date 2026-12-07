@@ -9,6 +9,7 @@ const SortingOptions = {
 } as const;
 
 const VIDEO_EXTENSIONS = new Set(["mp4", "ogg", "webm", "avi", "wmv", "flv", "mov", "mkv", "m4v"]);
+const AUDIO_EXTENSIONS = new Set(["mp3", "wav", "ogg", "aac", "m4a", "wma", "flac"]);
 
 interface GifEntry {
     id: string;
@@ -34,7 +35,23 @@ interface GifCollection {
 
 let collections: GifCollection[] = [];
 const menuCleanups: (() => void)[] = [];
+let removeChatBtn: (() => void) | null = null;
 let started = false;
+
+function getUrlExtension(url: string): string {
+    try {
+        const pathname = new URL(url).pathname;
+        const dot = pathname.lastIndexOf(".");
+        return dot !== -1 ? pathname.slice(dot + 1).toLowerCase() : "";
+    } catch {
+        return "";
+    }
+}
+
+function isAudioUrl(url: string): boolean {
+    const ext = getUrlExtension(url);
+    return Boolean(ext && AUDIO_EXTENSIONS.has(ext));
+}
 
 function makeId(prefix: string): string {
     const rand = Math.random().toString(16).slice(2, 10);
@@ -199,15 +216,22 @@ async function refreshExpiredUrls(): Promise<number> {
     return updated;
 }
 
-function extractGifFromEvent(event: Equicord.UiClickEvent): GifEntry | null {
-    const msg = event.channelId && event.messageId ? stores.message(event.channelId, event.messageId) : undefined;
+async function extractGifFromEvent(event: Equicord.UiClickEvent): Promise<GifEntry | null> {
+    const msg = event.channelId && event.messageId
+        ? (stores.message(event.channelId, event.messageId) ?? await RestAPI.get<Record<string, any>[]>({
+            url: `/channels/${event.channelId}/messages`,
+            query: { around: event.messageId, limit: 1 },
+        }).then(res => res.body?.find(m => m.id === event.messageId)).catch(() => undefined))
+        : undefined;
     if (Array.isArray(msg?.embeds)) {
         for (const e of msg.embeds) {
             if (e?.image?.url || e?.image?.proxy_url) {
+                const url = e.image.url || e.image.proxy_url;
+                if (isAudioUrl(url)) continue;
                 return {
                     id: makeId(settings.store.itemPrefix || "gc-item:"),
                     src: e.image.proxy_url || e.image.url,
-                    url: e.image.url || e.image.proxy_url,
+                    url,
                     width: e.image.width || 256,
                     height: e.image.height || 256,
                     addedAt: Date.now(),
@@ -216,6 +240,7 @@ function extractGifFromEvent(event: Equicord.UiClickEvent): GifEntry | null {
             if (e?.video?.proxy_url || e?.video?.url) {
                 const provider = String(e?.provider?.name || "").toLowerCase();
                 const url = (provider === "tenor" || provider === "klipy") && e.url ? e.url : (e.video.url || e.video.proxy_url);
+                if (isAudioUrl(url)) continue;
                 return {
                     id: makeId(settings.store.itemPrefix || "gc-item:"),
                     src: e.video.proxy_url || e.video.url,
@@ -226,10 +251,12 @@ function extractGifFromEvent(event: Equicord.UiClickEvent): GifEntry | null {
                 };
             }
             if (e?.thumbnail?.proxy_url || e?.thumbnail?.url) {
+                const url = e.thumbnail.url || e.thumbnail.proxy_url;
+                if (isAudioUrl(url)) continue;
                 return {
                     id: makeId(settings.store.itemPrefix || "gc-item:"),
                     src: e.thumbnail.proxy_url || e.thumbnail.url,
-                    url: e.thumbnail.url || e.thumbnail.proxy_url,
+                    url,
                     width: e.thumbnail.width || 256,
                     height: e.thumbnail.height || 256,
                     addedAt: Date.now(),
@@ -240,8 +267,8 @@ function extractGifFromEvent(event: Equicord.UiClickEvent): GifEntry | null {
     if (Array.isArray(msg?.attachments)) {
         for (const a of msg.attachments) {
             const ct = String(a?.content_type || "");
-            if (ct.startsWith("audio/")) continue;
             const url = a?.url || a?.proxy_url;
+            if (ct.startsWith("audio/") || (typeof url === "string" && isAudioUrl(url))) continue;
             if (typeof url === "string" && url) {
                 return {
                     id: makeId(settings.store.itemPrefix || "gc-item:"),
@@ -257,7 +284,7 @@ function extractGifFromEvent(event: Equicord.UiClickEvent): GifEntry | null {
             }
         }
     }
-    if (event.value && /^https?:\/\/\S+$/i.test(event.value)) {
+    if (event.value && /^https?:\/\/\S+$/i.test(event.value) && !isAudioUrl(event.value)) {
         return {
             id: makeId(settings.store.itemPrefix || "gc-item:"),
             src: event.value,
@@ -268,6 +295,27 @@ function extractGifFromEvent(event: Equicord.UiClickEvent): GifEntry | null {
         };
     }
     return null;
+}
+
+function addGifToTargetCollection(target: GifCollection, gif: GifEntry): boolean {
+    if (settings.store.preventDuplicates && target.gifs.some(g => g.url === gif.url)) {
+        native.showToast?.("This GIF is already in the collection", "danger");
+        return false;
+    }
+    target.gifs.push(gif);
+    target.src = gif.src;
+    target.format = getFormat(gif.src);
+    target.lastUpdated = Date.now();
+    saveCollections();
+    native.showToast?.(`Added GIF to "${stripPrefix(target.name)}"`, "success");
+    return true;
+}
+
+function updateCollectionMeta(col: GifCollection): void {
+    const latest = col.gifs.length ? col.gifs[col.gifs.length - 1].src : settings.store.defaultEmptyCollectionImage;
+    col.src = latest;
+    col.format = getFormat(latest);
+    col.lastUpdated = Date.now();
 }
 
 function doImportCollections(): void {
@@ -282,6 +330,7 @@ function doImportCollections(): void {
             }
             collections = normalizeCollections(list);
             saveCollections();
+            syncContextMenus();
             native.showToast?.("Collections imported successfully.", "success");
         } catch (err) {
             native.showToast?.(`Failed to import collections: ${String(err)}`, "danger");
@@ -293,14 +342,16 @@ function syncContextMenus(): void {
     while (menuCleanups.length) menuCleanups.pop()?.();
     if (!started) return;
 
-    const addGifHandler = (event: Equicord.UiClickEvent) => {
-        const gif = extractGifFromEvent(event);
+    const addDefaultHandler = async (event: Equicord.UiClickEvent) => {
+        const gif = await extractGifFromEvent(event);
         if (!gif) {
             native.showToast?.("GifCollections: no GIF or image found on this message", "info");
             return;
         }
         const sorted = sortedCollections();
+        let createdNew = false;
         const target = sorted[0] ?? (() => {
+            createdNew = true;
             const created: GifCollection = {
                 type: "Category",
                 name: withPrefix("Favorites"),
@@ -313,16 +364,18 @@ function syncContextMenus(): void {
             collections.push(created);
             return created;
         })();
-        if (settings.store.preventDuplicates && target.gifs.some(g => g.url === gif.url)) {
-            native.showToast?.("This GIF is already in the collection", "danger");
+        addGifToTargetCollection(target, gif);
+        if (createdNew) syncContextMenus();
+    };
+
+    const copyLinkHandler = async (event: Equicord.UiClickEvent) => {
+        const gif = await extractGifFromEvent(event);
+        if (!gif) {
+            native.showToast?.("GifCollections: no image link on this message", "info");
             return;
         }
-        target.gifs.push(gif);
-        target.src = gif.src;
-        target.format = getFormat(gif.src);
-        target.lastUpdated = Date.now();
-        saveCollections();
-        native.showToast?.(`Added GIF to "${stripPrefix(target.name)}"`, "success");
+        native.copyToClipboard?.(gif.url);
+        native.showToast?.("Image link copied to clipboard", "success");
     };
 
     if (settings.store.showCopyImageLink) {
@@ -332,13 +385,15 @@ function syncContextMenus(): void {
                 id: "copy-image-link",
                 label: "Copy Image Link",
                 onClick(event) {
-                    const gif = extractGifFromEvent(event);
-                    if (!gif) {
-                        native.showToast?.("GifCollections: no image link on this message", "info");
-                        return;
-                    }
-                    native.copyToClipboard?.(gif.url);
-                    native.showToast?.("Image link copied to clipboard", "success");
+                    void copyLinkHandler(event);
+                },
+            }),
+            ui.contextMenus.add("gif-picker", {
+                icon: "icons/Link.svg",
+                id: "copy-image-link",
+                label: "Copy Image Link",
+                onClick(event) {
+                    void copyLinkHandler(event);
                 },
             }),
         );
@@ -349,15 +404,52 @@ function syncContextMenus(): void {
             icon: "icons/FolderPlus.svg",
             id: "add-to-collection",
             label: "Add To Collection",
-            onClick: addGifHandler,
+            onClick(event) {
+                void addDefaultHandler(event);
+            },
         }),
         ui.contextMenus.add("gif-picker", {
             icon: "icons/FolderPlus.svg",
             id: "add-to-collection",
             label: "Add To Collection",
-            onClick: addGifHandler,
+            onClick(event) {
+                void addDefaultHandler(event);
+            },
         }),
     );
+
+    for (const col of sortedCollections().slice(0, 12)) {
+        const displayName = stripPrefix(col.name);
+        const colName = col.name;
+        const addSpecificHandler = async (event: Equicord.UiClickEvent) => {
+            const gif = await extractGifFromEvent(event);
+            if (!gif) {
+                native.showToast?.("GifCollections: no GIF or image found", "info");
+                return;
+            }
+            const target = collections.find(c => c.name === colName);
+            if (!target) return;
+            addGifToTargetCollection(target, gif);
+        };
+        menuCleanups.push(
+            ui.contextMenus.add("message", {
+                icon: "icons/Folder.svg",
+                id: `add-to-col-${displayName}`,
+                label: `Add to ${displayName}`,
+                onClick(event) {
+                    void addSpecificHandler(event);
+                },
+            }),
+            ui.contextMenus.add("gif-picker", {
+                icon: "icons/Folder.svg",
+                id: `add-to-col-${displayName}`,
+                label: `Add to ${displayName}`,
+                onClick(event) {
+                    void addSpecificHandler(event);
+                },
+            }),
+        );
+    }
 }
 
 const settings = definePluginSettings({
@@ -528,20 +620,16 @@ const settings = definePluginSettings({
         },
         onAction(action: string) {
             if (action !== "reset") return;
-            const doReset = () => {
-                collections = [];
-                saveCollections();
-                native.showToast?.("GifCollections: reset all collections", "success");
-            };
-            if (settings.store.stopWarnings) {
-                doReset();
-                return;
-            }
             ui.modals.confirm({
                 title: "Are you sure?",
                 body: "Resetting collections will remove all your collections.",
                 confirmText: "Reset",
-                onConfirm: doReset,
+                onConfirm() {
+                    collections = [];
+                    saveCollections();
+                    syncContextMenus();
+                    native.showToast?.("GifCollections: reset all collections", "success");
+                },
             });
         },
     },
@@ -557,27 +645,85 @@ definePlugin({
     async start() {
         started = true;
         const saved = await dataStore.get<unknown>(DATA_COLLECTION_NAME);
+        if (!started) return;
         collections = normalizeCollections(saved);
         syncContextMenus();
+        removeChatBtn = ui.chatButtons.add("gif-collections-picker", {
+            icon: "icons/Collection.svg",
+            tooltip: "GIF Collections",
+            onClick() {
+                void refreshExpiredUrls();
+                const sorted = sortedCollections();
+                if (!sorted.length) {
+                    ui.modals.alert("GIF Collections", "No GIF collections yet.\nRight-click any GIF or use /gifcol add <name> <url>.");
+                    return;
+                }
+                const lines = sorted.map(c => {
+                    const latest = c.gifs[c.gifs.length - 1]?.url;
+                    return `• ${stripPrefix(c.name)} (${c.gifs.length} GIFs)${latest ? ` — ${latest}` : ""}`;
+                });
+                const firstGif = sorted.flatMap(c => [...c.gifs].reverse())[0];
+                if (firstGif) {
+                    ui.modals.confirm({
+                        title: `GIF Collections (${sorted.length})`,
+                        body: `${lines.join("\n")}\n\nUse /gifcol show <name> to list all URLs in a collection.`,
+                        confirmText: "Copy Latest GIF URL",
+                        onConfirm() {
+                            native.copyToClipboard?.(firstGif.url);
+                            native.showToast?.("Copied latest GIF URL to clipboard", "success");
+                        },
+                    });
+                } else {
+                    ui.modals.alert(`GIF Collections (${sorted.length})`, lines.join("\n"));
+                }
+            },
+        });
     },
 
     stop() {
         started = false;
+        removeChatBtn?.();
+        removeChatBtn = null;
         while (menuCleanups.length) menuCleanups.pop()?.();
     },
 
     commands: [
         {
             name: "gifcol",
-            description: "Manage GIF collections (add, list, show, rename, remove, refresh)",
-            usage: "/gifcol <add|list|show|rename|remove|refresh> [name] [url|newName]",
+            description: "Manage GIF collections (create, add, list, show, info, rename, move, removeitem, remove, refresh)",
+            usage: "/gifcol <create|add|list|show|info|rename|move|removeitem|remove|refresh> [args...]",
             execute(ctx) {
                 const sub = (ctx.args[0] || "list").toLowerCase();
                 const name = (ctx.args[1] || "").trim();
                 const arg2 = (ctx.args[2] || "").trim();
-                if (sub === "add" && name && arg2) {
+                const arg3 = (ctx.args[3] || "").trim();
+                if (sub === "create" && name) {
+                    if (name.length >= 25) {
+                        messages.sendBotMessage(ctx.channelId, "Name can't be longer than 24 characters.");
+                        return { cancel: true };
+                    }
+                    if (findCollectionByName(name)) {
+                        messages.sendBotMessage(ctx.channelId, `Collection "${name}" already exists.`);
+                        return { cancel: true };
+                    }
+                    const fallbackImg = settings.store.defaultEmptyCollectionImage;
+                    collections.push({
+                        type: "Category",
+                        name: withPrefix(name),
+                        src: fallbackImg,
+                        format: getFormat(fallbackImg),
+                        gifs: [],
+                        createdAt: Date.now(),
+                        lastUpdated: Date.now(),
+                    });
+                    saveCollections();
+                    syncContextMenus();
+                    messages.sendBotMessage(ctx.channelId, `Created empty GIF collection "${name}".`);
+                } else if (sub === "add" && name && arg2) {
                     let col = findCollectionByName(name);
+                    let createdNew = false;
                     if (!col) {
+                        createdNew = true;
                         col = {
                             type: "Category",
                             name: withPrefix(name),
@@ -605,6 +751,7 @@ definePlugin({
                     col.format = getFormat(arg2);
                     col.lastUpdated = Date.now();
                     saveCollections();
+                    if (createdNew) syncContextMenus();
                     messages.sendBotMessage(ctx.channelId, `Added GIF to collection "${stripPrefix(col.name)}" (${col.gifs.length} total).`);
                 } else if (sub === "remove" && name) {
                     const target = findCollectionByName(name);
@@ -613,17 +760,68 @@ definePlugin({
                     } else {
                         collections = collections.filter(c => c !== target);
                         saveCollections();
+                        syncContextMenus();
                         messages.sendBotMessage(ctx.channelId, `Removed GIF collection "${stripPrefix(target.name)}".`);
+                    }
+                } else if (sub === "removeitem" && name && arg2) {
+                    const target = findCollectionByName(name);
+                    if (!target) {
+                        messages.sendBotMessage(ctx.channelId, `Collection "${name}" not found.`);
+                    } else {
+                        const idx = /^\d+$/.test(arg2) ? Number(arg2) - 1 : target.gifs.findIndex(g => g.url === arg2 || g.id === arg2);
+                        if (idx < 0 || idx >= target.gifs.length) {
+                            messages.sendBotMessage(ctx.channelId, `Item "${arg2}" not found in "${stripPrefix(target.name)}".`);
+                        } else {
+                            target.gifs.splice(idx, 1);
+                            updateCollectionMeta(target);
+                            saveCollections();
+                            messages.sendBotMessage(ctx.channelId, `Removed GIF from "${stripPrefix(target.name)}" (${target.gifs.length} left).`);
+                        }
+                    }
+                } else if (sub === "move" && name && arg2 && arg3) {
+                    const from = findCollectionByName(name);
+                    const to = findCollectionByName(arg3);
+                    if (!from || !to) {
+                        messages.sendBotMessage(ctx.channelId, "Source or target collection not found.");
+                    } else {
+                        const idx = /^\d+$/.test(arg2) ? Number(arg2) - 1 : from.gifs.findIndex(g => g.url === arg2 || g.id === arg2);
+                        if (idx < 0 || idx >= from.gifs.length) {
+                            messages.sendBotMessage(ctx.channelId, `Item "${arg2}" not found in "${stripPrefix(from.name)}".`);
+                        } else {
+                            const [moved] = from.gifs.splice(idx, 1);
+                            to.gifs.push({ ...moved, addedAt: Date.now() });
+                            updateCollectionMeta(from);
+                            updateCollectionMeta(to);
+                            saveCollections();
+                            messages.sendBotMessage(ctx.channelId, `Moved GIF from "${stripPrefix(from.name)}" to "${stripPrefix(to.name)}".`);
+                        }
                     }
                 } else if (sub === "rename" && name && arg2) {
                     const target = findCollectionByName(name);
                     if (!target) {
                         messages.sendBotMessage(ctx.channelId, `Collection "${name}" not found.`);
+                    } else if (arg2.length >= 25) {
+                        messages.sendBotMessage(ctx.channelId, "Name can't be longer than 24 characters.");
+                    } else if (findCollectionByName(arg2)) {
+                        messages.sendBotMessage(ctx.channelId, `Collection "${arg2}" already exists.`);
                     } else {
                         target.name = withPrefix(arg2);
                         target.lastUpdated = Date.now();
                         saveCollections();
+                        syncContextMenus();
                         messages.sendBotMessage(ctx.channelId, `Renamed collection to "${stripPrefix(target.name)}".`);
+                    }
+                } else if (sub === "info" && name) {
+                    const target = findCollectionByName(name);
+                    if (!target) {
+                        messages.sendBotMessage(ctx.channelId, `Collection "${name}" not found.`);
+                    } else {
+                        const created = target.createdAt ? new Date(target.createdAt).toLocaleString() : "Unknown";
+                        const updated = target.lastUpdated ? new Date(target.lastUpdated).toLocaleString() : "Unknown";
+                        messages.sendBotMessage(
+                            ctx.channelId,
+                            `Collection: ${stripPrefix(target.name)}\nGIFs: ${target.gifs.length}\nCreated At: ${created}\nLast Updated: ${updated}`,
+                        );
                     }
                 } else if (sub === "show" && name) {
                     const target = findCollectionByName(name);

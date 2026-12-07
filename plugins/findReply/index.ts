@@ -1,6 +1,6 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
 
 const settings = definePluginSettings({
     includePings: {
@@ -31,9 +31,8 @@ function compareSnowflakes(a: string, b: string): number {
     return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function findReplies(channelId: string, targetId: string, target = stores.message(channelId, targetId)): Record<string, any>[] {
-    const all = stores
-        .messages(channelId, 200)
+function findRepliesInList(allInput: Record<string, any>[], targetId: string, target?: Record<string, any>): Record<string, any>[] {
+    const all = allInput
         .filter(m => m && !m.deleted && typeof m.id === "string")
         .sort((a, b) => {
             if (typeof a.timestamp === "string" && typeof b.timestamp === "string" && a.timestamp !== b.timestamp) {
@@ -77,6 +76,10 @@ function findReplies(channelId: string, targetId: string, target = stores.messag
     return found;
 }
 
+function findReplies(channelId: string, targetId: string, target = stores.message(channelId, targetId)): Record<string, any>[] {
+    return findRepliesInList(stores.messages(channelId, 200), targetId, target);
+}
+
 let removePopover: (() => void) | null = null;
 
 definePlugin({
@@ -98,27 +101,50 @@ definePlugin({
                     return;
                 }
                 const target = await getContextMessage(event);
-                const replies = findReplies(event.channelId, event.messageId, target);
+                let replies = findReplies(event.channelId, event.messageId, target);
+                if (!replies.length) {
+                    try {
+                        const res = await RestAPI.get<Record<string, any>[]>({
+                            url: `/channels/${event.channelId}/messages`,
+                            query: { after: event.messageId, limit: 100 },
+                        });
+                        if (Array.isArray(res.body) && res.body.length > 0) {
+                            replies = findRepliesInList(res.body, event.messageId, target);
+                        }
+                    } catch {
+                        // Fall through to "Couldn't find a reply."
+                    }
+                }
                 if (!replies.length) {
                     native.showToast?.("Couldn't find a reply.", "critical");
                     return;
                 }
                 const guildId = event.guildId || stores.channel(event.channelId)?.guild_id || "@me";
-                const first = replies[0];
-                const firstUrl = `https://discord.com/channels/${first.guild_id || guildId}/${first.channel_id || event.channelId}/${first.id}`;
-                native.copyToClipboard?.(firstUrl);
+                const urls = replies.map(r => `https://discord.com/channels/${r.guild_id || guildId}/${r.channel_id || event.channelId}/${r.id}`);
+                native.copyToClipboard?.(urls[0]);
 
                 const bodyLines = replies.slice(0, 8).map((reply, idx) => {
                     const author = reply.author?.global_name || reply.author?.username || "User";
                     const snippet = (reply.content || "(attachment)").slice(0, 120);
-                    const url = `https://discord.com/channels/${reply.guild_id || guildId}/${reply.channel_id || event.channelId}/${reply.id}`;
-                    return `${idx + 1}. ${author}: ${snippet}\n   ${url}`;
+                    return `${idx + 1}. ${author}: ${snippet}\n   ${urls[idx]}`;
                 });
 
-                ui.modals.alert(
-                    replies.length === 1 ? "Earliest Reply" : `Replies Found (${replies.length})`,
-                    `${bodyLines.join("\n\n")}\n\nEarliest reply link copied to clipboard.`,
-                );
+                if (replies.length > 1) {
+                    ui.modals.confirm({
+                        title: `Replies Found (${replies.length})`,
+                        body: `${bodyLines.join("\n\n")}\n\nEarliest reply link copied to clipboard.`,
+                        confirmText: "Copy All Links",
+                        onConfirm() {
+                            native.copyToClipboard?.(urls.join("\n"));
+                            native.showToast?.(`Copied ${urls.length} reply links to clipboard.`, "success");
+                        },
+                    });
+                } else {
+                    ui.modals.alert(
+                        "Earliest Reply",
+                        `${bodyLines[0]}\n\nEarliest reply link copied to clipboard.`,
+                    );
+                }
             },
         });
     },

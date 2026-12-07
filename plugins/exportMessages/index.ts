@@ -263,6 +263,23 @@ definePlugin({
             });
             if (list.length > MAX_PER_CHANNEL) list.shift();
         },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            if (typeof msg?.channel_id !== "string" || typeof msg?.id !== "string") return;
+            const list = channelHistory.get(msg.channel_id);
+            if (!list) return;
+            const existing = list.find(m => m.id === msg.id);
+            if (!existing) return;
+            if (typeof msg.content === "string") existing.content = msg.content;
+            if (Array.isArray(msg.attachments)) existing.attachments = msg.attachments;
+            if (Array.isArray(msg.embeds)) existing.embeds = msg.embeds;
+        },
+        MESSAGE_DELETE(msg: Record<string, any>) {
+            if (typeof msg?.channel_id !== "string" || typeof msg?.id !== "string") return;
+            const list = channelHistory.get(msg.channel_id);
+            if (!list) return;
+            const idx = list.findIndex(m => m.id === msg.id);
+            if (idx >= 0) list.splice(idx, 1);
+        },
     },
 
     commands: [
@@ -272,7 +289,18 @@ definePlugin({
             usage: "/export [limit]",
             execute(ctx) {
                 const limit = Math.max(1, Math.min(MAX_PER_CHANNEL, Number(ctx.args[0]) || 50));
-                const list = (channelHistory.get(ctx.channelId) ?? stores.messages(ctx.channelId, limit)).slice(-limit);
+                const byId = new Map<string, Record<string, any>>();
+                for (const m of stores.messages(ctx.channelId, limit)) {
+                    if (typeof m?.id === "string") byId.set(m.id, m);
+                }
+                for (const m of channelHistory.get(ctx.channelId) ?? []) {
+                    byId.set(m.id, m);
+                }
+                const list = [...byId.values()].slice(-limit);
+                if (!list.length) {
+                    messages.sendBotMessage(ctx.channelId, "ExportMessages: no cached messages in this channel.");
+                    return { cancel: true };
+                }
                 const payload = list.map(formatMessage).join("\n\n");
                 void files
                     .saveJson(`channel-${ctx.channelId}-messages.txt`, payload)

@@ -1,4 +1,4 @@
-const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
+const { definePlugin, ui, stores, messages, RestAPI, native, log } = equicord;
 
 const cleanups: (() => void)[] = [];
 
@@ -58,7 +58,8 @@ async function findLastActive(
         } else {
             native.openExternal?.(url.replace("https://discord.com", "discord://-"));
         }
-    } catch {
+    } catch (error) {
+        log.error("Error finding last message:", error);
         if (replyToChannel) messages.sendBotMessage(replyToChannel, `Failed to find messages for ${userId}.`);
         else native.showToast?.("Failed to find messages. Check console for details.", "critical");
     }

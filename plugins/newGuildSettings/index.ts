@@ -61,6 +61,7 @@ const guildFlags = new Map<string, number>();
 const cleanups: (() => void)[] = [];
 let readyReceived = false;
 let selfId: string | null = null;
+let running = false;
 
 function isOptInGuild(guildId: string, providedFeatures?: unknown[]): boolean {
     const guild = stores.guild(guildId);
@@ -95,13 +96,13 @@ function applyDefaultSettings(guildId: string | null | undefined, notify = false
 
     void RestAPI.patch({ url: `/users/@me/guilds/${guildId}/settings`, body })
         .then(() => {
-            if (notify) {
+            if (notify && running) {
                 const name = stores.guild(guildId)?.name || guildId;
                 native.showToast?.(`Applied NewGuildSettings to ${name}.`, "success");
             }
         })
         .catch(() => {
-            if (notify) {
+            if (notify && running) {
                 native.showToast?.("Failed to apply NewGuildSettings.", "danger");
             }
         });
@@ -127,6 +128,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         knownGuilds.clear();
         guildFlags.clear();
         const me = stores.me();
@@ -167,6 +169,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         while (cleanups.length) cleanups.pop()?.();
         knownGuilds.clear();
         guildFlags.clear();

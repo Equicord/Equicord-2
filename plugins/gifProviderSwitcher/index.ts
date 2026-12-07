@@ -1,4 +1,4 @@
-const { OptionType, RestAPI, definePlugin, definePluginSettings, native, storage, userSettings, ui } = equicord;
+const { OptionType, RestAPI, definePlugin, definePluginSettings, native, storage, userSettings, ui, messages } = equicord;
 
 const providerOptions = [
     { label: "Tenor", value: "tenor" },
@@ -16,12 +16,22 @@ interface GifItem {
     gifSrc?: string;
 }
 
+interface TrendingCategory {
+    name: string;
+    src: string;
+}
+
 // Public client keys matching upstream Equicord's tenor.ts & giphy.ts
 const TENOR_KEY = "3Z0688EVWYKH";
 const GIPHY_KEY = "Gc7131jiJuvI7IdN0HZ1D7nh0ow5BU6g";
+const MAX_PAGE_SIZE = 50;
 
 function getLocale(): string {
     return String(userSettings.get("locale", "en-US") || "en-US");
+}
+
+function getTenorLocale(): string {
+    return getLocale().replace("-", "_").toLowerCase();
 }
 
 function getGiphyLang(): string {
@@ -35,13 +45,25 @@ function getGiphyLang(): string {
 function selectedProviders(): Provider[] {
     const saved = storage.get<Provider | Provider[]>("provider", ["tenor"]);
     const configured = Array.isArray(saved) ? saved : [saved];
-    const available = providerOptions.map(o => o.value).filter(p => configured.includes(p));
-    return available.length ? available : ["tenor"];
+    const valid = new Set<string>(providerOptions.map(o => o.value));
+    const ordered: Provider[] = [];
+    for (const p of configured) {
+        if (typeof p === "string" && valid.has(p) && !ordered.includes(p as Provider)) {
+            ordered.push(p as Provider);
+        }
+    }
+    return ordered.length ? ordered : ["tenor"];
+}
+
+function primaryProvider(): Provider {
+    return selectedProviders().find(p => p !== "klipy") ?? "klipy";
 }
 
 let active = false;
 let searchId = 0;
 let results: GifItem[] = [];
+let cachedCategories: TrendingCategory[] | null = null;
+let suggestions: string[] = [];
 let selected = "0";
 let query = "";
 
@@ -52,6 +74,94 @@ function normalizeGif(provider: Provider, id: unknown, title: unknown, url: unkn
     const safeId = typeof id === "string" || typeof id === "number" ? String(id) : url;
     const safeGifSrc = typeof gifSrc === "string" && /^https:\/\/[^\s<>]+$/.test(gifSrc) ? gifSrc : undefined;
     return [{ id: `${provider}:${safeId}`, provider, title: `${name} · ${source}`, url, gifSrc: safeGifSrc }];
+}
+
+async function fetchTenorPaginated(path: string, limit: number, extra: Record<string, string> = {}): Promise<GifItem[]> {
+    const pageSize = Math.min(limit, MAX_PAGE_SIZE);
+    const items: GifItem[] = [];
+    const seen = new Set<string>();
+    let pos = "";
+
+    while (items.length < limit) {
+        const params = new URLSearchParams({
+            key: TENOR_KEY,
+            locale: getTenorLocale(),
+            limit: String(Math.min(limit - items.length, pageSize)),
+            ...extra,
+            ...(pos ? { pos } : {}),
+        });
+        const res = await fetch(`https://api.tenor.com/v1${path}?${params}`);
+        if (!res.ok) throw new Error(`Tenor request failed (${res.status})`);
+        const data = await res.json<{
+            next?: string;
+            results?: {
+                id?: string;
+                title?: string;
+                h1_title?: string;
+                itemurl?: string;
+                media?: Array<Record<string, { url?: string; }>>;
+            }[];
+        }>();
+        const page = Array.isArray(data.results) ? data.results : [];
+        if (!page.length) break;
+
+        const prevLen = items.length;
+        for (const item of page) {
+            const idKey = String(item.id ?? item.itemurl ?? "");
+            if (!idKey || seen.has(idKey)) continue;
+            seen.add(idKey);
+            items.push(
+                ...normalizeGif(
+                    "tenor",
+                    item.id,
+                    item.title || item.h1_title,
+                    item.itemurl,
+                    item.media?.[0]?.gif?.url,
+                ),
+            );
+            if (items.length >= limit) break;
+        }
+        if (items.length === prevLen) break;
+        if (!data.next || data.next === pos) break;
+        pos = data.next;
+    }
+
+    return items;
+}
+
+async function fetchGiphyPaginated(path: string, limit: number, extra: Record<string, string> = {}): Promise<GifItem[]> {
+    const pageCount = Math.ceil(limit / MAX_PAGE_SIZE);
+    const pages = await Promise.all(
+        Array.from({ length: pageCount }, async (_, i) => {
+            const offset = i * MAX_PAGE_SIZE;
+            const params = new URLSearchParams({
+                api_key: GIPHY_KEY,
+                lang: getGiphyLang(),
+                limit: String(Math.min(MAX_PAGE_SIZE, limit - offset)),
+                offset: String(offset),
+                ...extra,
+            });
+            const res = await fetch(`https://api.giphy.com/v1${path}?${params}`);
+            if (!res.ok) throw new Error(`Giphy request failed (${res.status})`);
+            const data = await res.json<{
+                data?: {
+                    id?: string;
+                    title?: string;
+                    url?: string;
+                    images?: { original?: { url?: string; }; };
+                }[];
+            }>();
+            return Array.isArray(data.data) ? data.data : [];
+        }),
+    );
+
+    const unique = new Map<string, GifItem>();
+    for (const item of pages.flat()) {
+        for (const normalized of normalizeGif("giphy", item.id, item.title, item.url, item.images?.original?.url)) {
+            if (!unique.has(normalized.id)) unique.set(normalized.id, normalized);
+        }
+    }
+    return [...unique.values()].slice(0, limit);
 }
 
 async function searchProvider(provider: Provider, term: string, limit = 20): Promise<GifItem[]> {
@@ -71,53 +181,61 @@ async function searchProvider(provider: Provider, term: string, limit = 20): Pro
     }
 
     if (provider === "tenor") {
-        const params = new URLSearchParams({
-            key: TENOR_KEY,
-            locale: getLocale().replace("-", "_").toLowerCase(),
-            limit: String(Math.min(limit, 50)),
-            ...(term ? { q: term } : {}),
-        });
-        const res = await fetch(`https://api.tenor.com/v1/${term ? "search" : "trending"}?${params}`);
-        if (!res.ok) throw new Error(`Tenor request failed (${res.status})`);
-        const data = await res.json<{
-            results?: {
-                id?: string;
-                title?: string;
-                h1_title?: string;
-                itemurl?: string;
-                media?: Array<Record<string, { url?: string; }>>;
-            }[];
-        }>();
-        return (data.results ?? []).flatMap(item =>
-            normalizeGif(
-                provider,
-                item.id,
-                item.title || item.h1_title,
-                item.itemurl,
-                item.media?.[0]?.gif?.url,
-            )
-        );
+        return fetchTenorPaginated(term ? "/search" : "/trending", limit, term ? { q: term } : {});
     }
 
-    const params = new URLSearchParams({
-        api_key: GIPHY_KEY,
-        lang: getGiphyLang(),
-        limit: String(Math.min(limit, 50)),
-        ...(term ? { q: term } : {}),
-    });
-    const res = await fetch(`https://api.giphy.com/v1/gifs/${term ? "search" : "trending"}?${params}`);
-    if (!res.ok) throw new Error(`Giphy request failed (${res.status})`);
-    const data = await res.json<{
-        data?: {
-            id?: string;
-            title?: string;
-            url?: string;
-            images?: { original?: { url?: string; }; };
-        }[];
-    }>();
-    return (data.data ?? []).flatMap(item =>
-        normalizeGif(provider, item.id, item.title, item.url, item.images?.original?.url)
-    );
+    return fetchGiphyPaginated(term ? "/gifs/search" : "/gifs/trending", limit, term ? { q: term } : {});
+}
+
+async function fetchCategories(provider: Provider = primaryProvider()): Promise<TrendingCategory[]> {
+    try {
+        if (provider === "tenor") {
+            const params = new URLSearchParams({ key: TENOR_KEY, locale: getTenorLocale(), type: "featured" });
+            const res = await fetch(`https://api.tenor.com/v1/categories?${params}`);
+            if (!res.ok) return [];
+            const data = await res.json<{ tags?: { searchterm?: string; image?: string; }[]; }>();
+            return (data.tags ?? [])
+                .filter((t): t is { searchterm: string; image: string; } => Boolean(t?.searchterm && t?.image))
+                .map(t => ({ name: t.searchterm, src: t.image }));
+        }
+        if (provider === "giphy") {
+            const params = new URLSearchParams({ api_key: GIPHY_KEY, lang: getGiphyLang() });
+            const res = await fetch(`https://api.giphy.com/v1/gifs/categories?${params}`);
+            if (!res.ok) return [];
+            const data = await res.json<{ data?: { name?: string; gif?: { images?: { fixed_height?: { url?: string; }; }; }; }[]; }>();
+            return (data.data ?? [])
+                .map(c => ({ name: c.name ?? "", src: c.gif?.images?.fixed_height?.url ?? "" }))
+                .filter(c => Boolean(c.name && c.src));
+        }
+        const { body } = await RestAPI.get<{ categories?: { name?: string; src?: string; }[]; }>({
+            url: "/gifs/trending",
+            query: { locale: getLocale(), media_format: "gif" },
+        });
+        return (body?.categories ?? [])
+            .filter((c): c is { name: string; src: string; } => Boolean(c?.name && c?.src));
+    } catch {
+        return [];
+    }
+}
+
+async function fetchSuggestions(term: string, provider: Provider = primaryProvider()): Promise<string[]> {
+    if (!term || provider === "klipy") return [];
+    try {
+        if (provider === "tenor") {
+            const params = new URLSearchParams({ key: TENOR_KEY, locale: getTenorLocale(), q: term, limit: "5" });
+            const res = await fetch(`https://api.tenor.com/v1/search_suggestions?${params}`);
+            if (!res.ok) return [];
+            const data = await res.json<{ results?: string[]; }>();
+            return Array.isArray(data.results) ? data.results.filter(s => typeof s === "string") : [];
+        }
+        const params = new URLSearchParams({ api_key: GIPHY_KEY, lang: getGiphyLang(), q: term, limit: "5" });
+        const res = await fetch(`https://api.giphy.com/v1/gifs/search/tags?${params}`);
+        if (!res.ok) return [];
+        const data = await res.json<{ data?: { name?: string; }[]; }>();
+        return (data.data ?? []).map(t => t.name ?? "").filter(Boolean);
+    } catch {
+        return [];
+    }
 }
 
 function registerShare(item: GifItem, term: string) {
@@ -127,7 +245,7 @@ function registerShare(item: GifItem, term: string) {
     if (provider === "tenor") {
         const params = new URLSearchParams({
             key: TENOR_KEY,
-            locale: getLocale().replace("-", "_").toLowerCase(),
+            locale: getTenorLocale(),
             id: originalId,
             q: term,
         });
@@ -137,14 +255,21 @@ function registerShare(item: GifItem, term: string) {
     }
 }
 
-async function runSearch(term: string, forcedProviders?: Provider[]) {
+async function runSearch(term: string, opts?: { forcedProviders?: Provider[]; showModal?: boolean; limit?: number; }) {
     const request = ++searchId;
-    const chosen = forcedProviders?.length ? forcedProviders : selectedProviders();
+    const chosen = opts?.forcedProviders?.length ? opts.forcedProviders : selectedProviders();
+    const limit = opts?.limit ?? 20;
     results = [];
+    suggestions = [];
     selected = "0";
 
-    const settled = await Promise.allSettled(chosen.map(provider => searchProvider(provider, term)));
+    const [settled, fetchedSuggestions] = await Promise.all([
+        Promise.allSettled(chosen.map(provider => searchProvider(provider, term, limit))),
+        term ? fetchSuggestions(term, chosen.find(p => p !== "klipy") ?? "klipy") : Promise.resolve([]),
+    ]);
     if (!active || searchId !== request) return;
+
+    suggestions = fetchedSuggestions;
 
     const pages = settled.flatMap(page => page.status === "fulfilled" ? [page.value] : []);
     const seen = new Set<string>();
@@ -168,10 +293,17 @@ async function runSearch(term: string, forcedProviders?: Provider[]) {
         return;
     }
 
+    if (opts?.showModal === false) {
+        native.showToast?.(`Found ${results.length} GIF(s).`, "success");
+        return;
+    }
+
     const first = results[0];
+    const providerLabels = chosen.map(p => providerOptions.find(o => o.value === p)?.label ?? p).join(", ");
+    const suggestionLine = suggestions.length ? `\nSuggestions: ${suggestions.join(", ")}` : "";
     ui.modals.confirm({
         title: term ? `GIF Search · ${term}` : "Trending GIFs",
-        body: `${results.length} results from ${chosen.map(p => providerOptions.find(o => o.value === p)?.label ?? p).join(", ")}.\nTop result: ${first.title}\n${first.url}`,
+        body: `${results.length} results from ${providerLabels}.${suggestionLine}\nTop result: ${first.title}\n${first.url}`,
         confirmText: "Copy GIF Link",
         onConfirm() {
             if (!active || searchId !== request) return;
@@ -208,8 +340,39 @@ const settings = definePluginSettings({
                         children: [
                             { type: "input", id: "gif-query", value: query, placeholder: "Search GIFs (blank for trending)", action: "query" },
                             { type: "button", id: "gif-search", label: "Search", icon: "icons/MagnifyingGlass.svg", variant: "primary", action: "search", disabled: !active },
+                            { type: "button", id: "gif-categories", label: "Categories", icon: "icons/Gif.svg", variant: "secondary", action: "categories", disabled: !active },
                         ],
                     },
+                    ...(suggestions.length ? [
+                        {
+                            type: "row" as const,
+                            gap: 6,
+                            wrap: true,
+                            children: suggestions.slice(0, 5).map((term, idx) => ({
+                                type: "button" as const,
+                                id: `gif-suggest-${idx}`,
+                                label: term,
+                                variant: "secondary" as const,
+                                size: "small" as const,
+                                action: `suggest:${term}`,
+                            })),
+                        },
+                    ] : []),
+                    ...(cachedCategories?.length ? [
+                        {
+                            type: "row" as const,
+                            gap: 6,
+                            wrap: true,
+                            children: cachedCategories.slice(0, 8).map((cat, idx) => ({
+                                type: "button" as const,
+                                id: `gif-cat-${idx}`,
+                                label: cat.name,
+                                variant: "secondary" as const,
+                                size: "small" as const,
+                                action: `suggest:${cat.name}`,
+                            })),
+                        },
+                    ] : []),
                     ...(results.length ? [
                         {
                             type: "select" as const,
@@ -234,10 +397,17 @@ const settings = definePluginSettings({
         onAction(action: string, value?: string) {
             const option = providerOptions.find(p => p.value === action);
             if (option) {
-                const next = new Set(selectedProviders());
-                if (value === "true") next.add(option.value);
-                else next.delete(option.value);
-                if (next.size) storage.set("provider", [...next]);
+                const next = selectedProviders().filter(p => p !== option.value);
+                if (value === "true") next.push(option.value);
+                if (next.length) {
+                    storage.set("provider", next);
+                    cachedCategories = null;
+                    if (active) {
+                        void fetchCategories().then(cats => {
+                            if (active && cats.length) cachedCategories = cats;
+                        });
+                    }
+                }
                 return;
             }
             if (!active) return;
@@ -246,7 +416,23 @@ const settings = definePluginSettings({
                 return;
             }
             if (action === "search") {
-                void runSearch(query.trim());
+                void runSearch(query.trim(), { showModal: false });
+                return;
+            }
+            if (action === "categories") {
+                void fetchCategories().then(cats => {
+                    if (!active) return;
+                    cachedCategories = cats;
+                    native.showToast?.(
+                        cats.length ? `Loaded ${cats.length} trending categories.` : "No trending categories available.",
+                        cats.length ? "success" : "info",
+                    );
+                });
+                return;
+            }
+            if (action.startsWith("suggest:")) {
+                query = action.slice("suggest:".length);
+                void runSearch(query, { showModal: false });
                 return;
             }
             if (action === "select" && value != null && results[Number(value)]) {
@@ -279,12 +465,19 @@ definePlugin({
 
     start() {
         active = true;
+        if (primaryProvider() !== "klipy") {
+            void fetchCategories().then(cats => {
+                if (active && cats.length) cachedCategories = cats;
+            });
+        }
     },
 
     stop() {
         active = false;
         searchId++;
         results = [];
+        cachedCategories = null;
+        suggestions = [];
         selected = "0";
         query = "";
     },
@@ -296,7 +489,7 @@ definePlugin({
             description: "Search selected GIF providers, or browse trending GIFs",
             execute(ctx) {
                 query = ctx.rawArgs.trim();
-                void runSearch(query);
+                void runSearch(query, { showModal: true });
                 return { cancel: true };
             },
         },
@@ -306,7 +499,37 @@ definePlugin({
             description: "Search Tenor for GIFs",
             execute(ctx) {
                 query = ctx.rawArgs.trim();
-                void runSearch(query, ["tenor"]);
+                void runSearch(query, { forcedProviders: ["tenor"], showModal: true });
+                return { cancel: true };
+            },
+        },
+        {
+            name: "giphy",
+            usage: "/giphy <search term>",
+            description: "Search Giphy for GIFs",
+            execute(ctx) {
+                query = ctx.rawArgs.trim();
+                void runSearch(query, { forcedProviders: ["giphy"], showModal: true });
+                return { cancel: true };
+            },
+        },
+        {
+            name: "gifcategories",
+            usage: "/gifcategories",
+            description: "List trending GIF categories from your active provider",
+            execute(ctx) {
+                void fetchCategories().then(cats => {
+                    if (!active) return;
+                    cachedCategories = cats;
+                    if (!cats.length) {
+                        messages.sendBotMessage(ctx.channelId, "No trending GIF categories found.");
+                        return;
+                    }
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        `Trending GIF categories (${primaryProvider()}):\n${cats.slice(0, 15).map(c => `• ${c.name}`).join("\n")}`,
+                    );
+                });
                 return { cancel: true };
             },
         },

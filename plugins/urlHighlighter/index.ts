@@ -53,12 +53,14 @@ function highlightText(text: string, rules: { re: RegExp; label: string }[]): st
     return parts.map((part, idx) => (idx % 2 === 1 ? part : highlightSegment(part, rules))).join("");
 }
 
+const HTTP_RE = /https?:\/\//i;
+
 function processMessage(msg: Record<string, any>): Record<string, any> | void {
     const entries = loadPatterns();
     if (entries.length === 0) return;
     const rules = entries.map(e => ({ re: globToRegex(e.pattern), label: e.label ?? "" }));
     let changed = false;
-    if (typeof msg?.content === "string" && msg.content.includes("http")) {
+    if (typeof msg?.content === "string" && HTTP_RE.test(msg.content)) {
         const next = highlightText(msg.content, rules);
         if (next !== msg.content) {
             msg.content = next;
@@ -67,7 +69,7 @@ function processMessage(msg: Record<string, any>): Record<string, any> | void {
     }
     if (settings.store.highlightEmbeds && Array.isArray(msg?.embeds)) {
         for (const embed of msg.embeds) {
-            if (typeof embed?.description === "string" && embed.description.includes("http")) {
+            if (typeof embed?.description === "string" && HTTP_RE.test(embed.description)) {
                 const next = highlightText(embed.description, rules);
                 if (next !== embed.description) {
                     embed.description = next;
@@ -76,7 +78,7 @@ function processMessage(msg: Record<string, any>): Record<string, any> | void {
             }
             if (Array.isArray(embed?.fields)) {
                 for (const field of embed.fields) {
-                    if (typeof field?.value === "string" && field.value.includes("http")) {
+                    if (typeof field?.value === "string" && HTTP_RE.test(field.value)) {
                         const next = highlightText(field.value, rules);
                         if (next !== field.value) {
                             field.value = next;

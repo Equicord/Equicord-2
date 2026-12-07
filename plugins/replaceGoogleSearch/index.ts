@@ -45,7 +45,11 @@ function menuLabel(): string {
     return "Search Text";
 }
 
+let removeMenu: (() => void) | null = null;
+let running = false;
+
 function updateMenuLabel() {
+    if (!running) return;
     ui.contextMenus.update("message", "vc-search-text", {
         label: menuLabel(),
     });
@@ -83,8 +87,6 @@ const settings = definePluginSettings({
     },
 });
 
-let removeMenu: (() => void) | null = null;
-
 definePlugin({
     name: "ReplaceGoogleSearch",
     description: "Replaces the Google search with different Engine(s)",
@@ -96,6 +98,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         removeMenu = ui.contextMenus.add("message", {
             id: "vc-search-text",
             label: menuLabel(),
@@ -116,6 +119,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         removeMenu?.();
         removeMenu = null;
     },

@@ -3,7 +3,7 @@ const { OptionType, definePlugin, definePluginSettings, ui, stores, gateway, nat
 const settings = definePluginSettings({
     title1: {
         type: OptionType.COMPONENT,
-        description: "Appearance section",
+        description: "",
         render(): Equicord.UiNode {
             return { type: "heading", title: "Appearance" };
         },
@@ -15,7 +15,7 @@ const settings = definePluginSettings({
     },
     title2: {
         type: OptionType.COMPONENT,
-        description: "Settings to show section",
+        description: "",
         render(): Equicord.UiNode {
             return { type: "heading", title: "Settings to show" };
         },
@@ -47,7 +47,7 @@ const settings = definePluginSettings({
     },
     title3: {
         type: OptionType.COMPONENT,
-        description: "Headers to show section",
+        description: "",
         render(): Equicord.UiNode {
             return { type: "heading", title: "Headers to show" };
         },
@@ -136,7 +136,7 @@ definePlugin({
                                 guild_id: vs.guild_id ?? null,
                                 channel_id: vs.channel_id,
                                 self_mute: !muted,
-                                self_deaf: deafened,
+                                self_deaf: muted ? false : deafened,
                             });
                             native.showToast?.(`VCPanelSettings: ${muted ? "unmuted" : "muted"} microphone.`, "success");
                         },

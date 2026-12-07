@@ -137,5 +137,8 @@ definePlugin({
         THREAD_UPDATE(data: any) {
             if (cleanChannel(data, getIgnored())) return data;
         },
+        THREAD_LIST_SYNC(data: any) {
+            if (cleanChannelList(data?.threads, getIgnored())) return data;
+        },
     },
 });

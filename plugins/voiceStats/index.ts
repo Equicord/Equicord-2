@@ -153,6 +153,13 @@ definePlugin({
                 }
             }
         }
+        for (const ch of stores.channels()) {
+            if (typeof ch?.id === "string" && (ch.type === 2 || ch.type === 13)) {
+                for (const vs of stores.voiceChannelUsers(ch.id)) {
+                    if (typeof vs?.user_id === "string") updateOccupant(vs.user_id, ch.id);
+                }
+            }
+        }
         if (selfId) {
             const myCh = userChannel.get(selfId) ?? stores.voiceState(selfId)?.channel_id;
             if (typeof myCh === "string") startTracking(myCh);
@@ -193,6 +200,7 @@ definePlugin({
         unregUserContext?.();
         unregUserContext = null;
         stopTracking();
+        totals.clear();
         channelOccupants.clear();
         userChannel.clear();
         selfId = null;
@@ -229,7 +237,9 @@ definePlugin({
             const newCh = typeof vs.channel_id === "string" ? vs.channel_id : null;
             updateOccupant(uid, newCh);
 
-            if (uid === selfId) {
+            const meId = selfId ?? stores.me()?.id ?? null;
+            if (meId && uid === meId) {
+                selfId = meId;
                 if (!oldCh && newCh) startTracking(newCh);
                 else if (oldCh && !newCh) stopTracking();
                 else if (newCh && newCh !== oldCh) {
@@ -244,9 +254,12 @@ definePlugin({
             } else if (trackedChannelId && oldCh === trackedChannelId && newCh !== trackedChannelId) {
                 const started = sessionStarts.get(uid);
                 if (started !== undefined) {
-                    totals.set(uid, (totals.get(uid) ?? 0) + Math.floor((Date.now() - started) / 1000));
+                    const accrued = Math.floor((Date.now() - started) / 1000);
                     sessionStarts.delete(uid);
-                    persistTotals();
+                    if (accrued > 0) {
+                        totals.set(uid, (totals.get(uid) ?? 0) + accrued);
+                        persistTotals();
+                    }
                 }
             }
         },

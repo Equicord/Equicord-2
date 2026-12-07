@@ -1,6 +1,6 @@
 const { OptionType, definePlugin, definePluginSettings, audio } = equicord;
 
-const REGULAR_RINGTONE_RE = /(\/)call_ringing(\.[a-z0-9]+(?:[?#].*)?)$/i;
+const REGULAR_RINGTONE_RE = /(^|\/)call_ringing(\.[a-z0-9]+(?:[?#].*)?)?$/i;
 
 let unregisterProcessor: (() => void) | null = null;
 
@@ -12,7 +12,7 @@ function pickSecretRingtone(): string {
 function rewriteRingtone(input: { url: string; volume: number; speed: number; }) {
     if (!REGULAR_RINGTONE_RE.test(input.url)) return;
     const replacement = pickSecretRingtone();
-    return { url: input.url.replace(REGULAR_RINGTONE_RE, `$1${replacement}$2`) };
+    return { url: input.url.replace(REGULAR_RINGTONE_RE, (_m, prefix: string, ext?: string) => `${prefix}${replacement}${ext ?? ""}`) };
 }
 
 const settings = definePluginSettings({

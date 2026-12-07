@@ -3,6 +3,7 @@ import { getContextMessage } from "../viewRaw/messageContext";
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
 const POPOVER_ID = "decode-base64";
+const MENU_ID = "vc-decode-base64-alt";
 
 function getTooltip(): string {
     return settings.store.clickMethod === "Right"
@@ -10,10 +11,19 @@ function getTooltip(): string {
         : "Decode Base64 (Left Click) / Copy Decoded (Right Click)";
 }
 
-function syncPopover(): void {
+function getContextMenuLabel(): string {
+    return settings.store.clickMethod === "Right"
+        ? "Decode Base64 (Modal)"
+        : "Copy Decoded Base64";
+}
+
+function syncUi(): void {
     ui.messagePopover.update(POPOVER_ID, {
         tooltip: getTooltip(),
         clickMethod: settings.store.clickMethod,
+    });
+    ui.contextMenus.update("message", MENU_ID, {
+        label: getContextMenuLabel(),
     });
 }
 
@@ -25,7 +35,7 @@ const settings = definePluginSettings({
             { label: "Left Click to decode the base64 content.", value: "Left", default: true },
             { label: "Right click to decode the base64 content.", value: "Right" },
         ],
-        onChange: syncPopover,
+        onChange: syncUi,
     },
 });
 
@@ -49,6 +59,33 @@ function decodeBase64Matches(text: string): string[] {
 }
 
 let removePopover: (() => void) | null = null;
+let removeMenu: (() => void) | null = null;
+
+async function runDecodeAction(event: Equicord.UiClickEvent, mode: "modal" | "copy"): Promise<void> {
+    const msg = await getContextMessage(event);
+    const content = msg?.message_snapshots?.[0]?.message?.content ?? msg?.content;
+    const decoded = typeof content === "string" ? decodeBase64Matches(content) : [];
+    if (decoded.length === 0) {
+        native.showToast?.("DecodeBase64: no base64 text found in message", "info");
+        return;
+    }
+    const joined = decoded.join("\n");
+    if (mode === "copy") {
+        native.copyToClipboard?.(joined);
+        native.showToast?.("Decoded content copied to clipboard!", "success");
+        return;
+    }
+    ui.modals.confirm({
+        title: "Decoded Base64 Content",
+        body: joined,
+        confirmText: "Copy Decoded Content",
+        onConfirm: () => {
+            if (native.copyToClipboard?.(joined)) {
+                native.showToast?.("Decoded content copied to clipboard!", "success");
+            }
+        },
+    });
+}
 
 definePlugin({
     name: "DecodeBase64",
@@ -64,30 +101,16 @@ definePlugin({
             label: "Decode B64",
             color: "default",
             clickMethod: settings.store.clickMethod,
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                const content = msg?.message_snapshots?.[0]?.message?.content ?? msg?.content;
-                const decoded = typeof content === "string" ? decodeBase64Matches(content) : [];
-                if (decoded.length === 0) {
-                    native.showToast?.("DecodeBase64: no base64 text found in message", "info");
-                    return;
-                }
-                const joined = decoded.join("\n");
-                if (settings.store.clickMethod === "Right") {
-                    native.copyToClipboard?.(joined);
-                    native.showToast?.("Decoded content copied to clipboard!", "success");
-                    return;
-                }
-                ui.modals.confirm({
-                    title: "Decoded Base64 Content",
-                    body: joined,
-                    confirmText: "Copy Decoded Content",
-                    onConfirm: () => {
-                        if (native.copyToClipboard?.(joined)) {
-                            native.showToast?.("Decoded content copied to clipboard!", "success");
-                        }
-                    },
-                });
+            onClick(event) {
+                void runDecodeAction(event, settings.store.clickMethod === "Right" ? "copy" : "modal");
+            },
+        });
+        removeMenu = ui.contextMenus.add("message", {
+            id: MENU_ID,
+            icon: "icons/AngleBrackets.svg",
+            label: getContextMenuLabel(),
+            onClick(event) {
+                void runDecodeAction(event, settings.store.clickMethod === "Right" ? "modal" : "copy");
             },
         });
     },
@@ -95,6 +118,8 @@ definePlugin({
     stop() {
         removePopover?.();
         removePopover = null;
+        removeMenu?.();
+        removeMenu = null;
     },
 
     commands: [

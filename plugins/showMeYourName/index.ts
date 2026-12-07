@@ -1,8 +1,42 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, stores, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, stores, ui, messages, native, userSettings } = equicord;
 
 const CUSTOM_NICKNAMES_KEY = "SMYNCustomNicknames";
+const DEFAULT_TEMPLATE = "{custom, friend, nick} [{display}] (@{user})";
+const ROLE_COLOR_PATTERN = /^role((?:\+|-)\d{0,4})?$/iu;
+const SYMBOL_PATTERN = /^[^\w\s]{1,3}$/u;
+let running = false;
 let customNicknames: Record<string, string> = {};
 let removeUserMenu: (() => void) | null = null;
+
+function isValidColor(color: string): boolean {
+    const trimmed = color.trim();
+    if (!color) return true;
+    if (trimmed.length !== color.length) return false;
+    if (trimmed.toLowerCase() === "role") return true;
+    if (color.toLowerCase().includes("role")) {
+        const m = ROLE_COLOR_PATTERN.exec(color);
+        const pct = parseInt(m?.[1] || "", 10);
+        return !isNaN(pct) && pct <= 100 && pct >= -100;
+    }
+    return /^(#[0-9a-f]{3,8}|(?:rgb|hsl)a?\([^)]+\)|var\(--[^)]+\)|[a-z]{3,20})$/i.test(trimmed);
+}
+
+function isValidTemplate(value: string): boolean {
+    const items = splitTemplate(value);
+    if (!items.length || items.length > 4) return false;
+    return !items.some(item => {
+        const { prefix, suffix, keys } = parseTemplateItem(item);
+        return (
+            prefix.length > 3
+            || suffix.length > 3
+            || (Boolean(prefix) && !SYMBOL_PATTERN.test(prefix))
+            || (Boolean(suffix) && !SYMBOL_PATTERN.test(suffix))
+            || !keys.length
+            || keys.length > 5
+            || keys.some(k => !["custom", "friend", "nick", "display", "user"].includes(k))
+        );
+    });
+}
 
 const settings = definePluginSettings({
     messages: {
@@ -134,31 +168,51 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "The order to display usernames, display names, nicknames, friend names, and custom names. Use the following placeholders: {user}, {display}, {nick}, {friend}, {custom}. You can provide multiple name options to use as fallbacks if one is unavailable by separating them with commas as such: {custom, friend, nick}. You can have up to three prefixes and three suffixes per name.",
         default: "{custom, friend, nick} [{display}] (@{user})",
+        onChange(value: string) {
+            if (!isValidTemplate(value)) {
+                native.showToast?.("ShowMeYourName: invalid name template; falling back to default until fixed.", "warning");
+            }
+        },
     },
     customNameColor: {
         type: OptionType.STRING,
         description: 'The color to use for the custom name you assigned a user if it\'s not the first displayed. Accepts any valid CSS input. Use "Role" to follow the user\'s top role colors, nitro effect colors, or IRCColors color if enabled. Use "Role+-#" to adjust the brightness by that percentage (ex: "Role+15")',
         default: "Role-25",
+        onChange(value: string) {
+            if (!isValidColor(value)) native.showToast?.("ShowMeYourName: invalid customNameColor value.", "warning");
+        },
     },
     friendNameColor: {
         type: OptionType.STRING,
         description: 'The color to use for a friend\'s nickname if it\'s not the first displayed. Accepts any valid CSS input. Use "Role" to follow the user\'s top role colors, nitro effect colors, or IRCColors color if enabled. Use "Role+-#" to adjust the brightness by that percentage (ex: "Role+15")',
         default: "Role-25",
+        onChange(value: string) {
+            if (!isValidColor(value)) native.showToast?.("ShowMeYourName: invalid friendNameColor value.", "warning");
+        },
     },
     nicknameColor: {
         type: OptionType.STRING,
         description: 'The color to use for the nickname if it\'s not the first displayed. Accepts any valid CSS input. Use "Role" to follow the user\'s top role colors, nitro effect colors, or IRCColors color if enabled. Use "Role+-#" to adjust the brightness by that percentage (ex: "Role+15")',
         default: "Role-25",
+        onChange(value: string) {
+            if (!isValidColor(value)) native.showToast?.("ShowMeYourName: invalid nicknameColor value.", "warning");
+        },
     },
     displayNameColor: {
         type: OptionType.STRING,
         description: 'The color to use for the display name if it\'s not the first displayed. Accepts any valid CSS input. Use "Role" to follow the user\'s top role colors, nitro effect colors, or IRCColors color if enabled. Use "Role+-#" to adjust the brightness by that percentage (ex: "Role+15")',
         default: "Role-25",
+        onChange(value: string) {
+            if (!isValidColor(value)) native.showToast?.("ShowMeYourName: invalid displayNameColor value.", "warning");
+        },
     },
     usernameColor: {
         type: OptionType.STRING,
         description: 'The color to use for the username if it\'s not the first displayed. Accepts any valid CSS input. Use "Role" to follow the user\'s top role colors, nitro effect colors, or IRCColors color if enabled. Use "Role+-#" to adjust the brightness by that percentage (ex: "Role+15")',
         default: "Role-25",
+        onChange(value: string) {
+            if (!isValidColor(value)) native.showToast?.("ShowMeYourName: invalid usernameColor value.", "warning");
+        },
     },
     triggerNameRerender: {
         type: OptionType.BOOLEAN,
@@ -192,23 +246,47 @@ function parseTemplateItem(entry: string) {
     };
 }
 
-function formatAuthorName(author: Record<string, any>, nick: string | null, inGuild: boolean): string | null {
+function maybeTruncate(name: string | null, rawUsername: string, streamerMode: boolean): string | null {
+    if (!name) return null;
+    if (streamerMode && (settings.store.truncateAllNamesWithStreamerMode || name.toLowerCase() === rawUsername.toLowerCase())) {
+        return name[0] + "...";
+    }
+    return name;
+}
+
+function resolveAuthorNameParts(
+    author: Record<string, any>,
+    nick: string | null,
+    inGuild: boolean,
+    isWebhook = false,
+): RenderedPart[] | null {
     if (!author || typeof author.username !== "string") return null;
+    const streamerMode = Boolean(userSettings.get("streamer_mode", false));
     const userId = String(author.id ?? "");
     const isBot = Boolean(author.bot);
     const hasBotDisc = isBot && author.discriminator && !isNaN(Number(author.discriminator)) && Number(author.discriminator) !== 0;
-    const userVal = settings.store.discriminators && hasBotDisc ? `${author.username}#${author.discriminator}` : author.username;
-    const displayVal = settings.store.discriminators && hasBotDisc
+
+    const rawUser = settings.store.discriminators && hasBotDisc ? `${author.username}#${author.discriminator}` : author.username;
+    const userVal = streamerMode ? author.username[0] + "..." : rawUser;
+
+    const rawDisplay = settings.store.discriminators && hasBotDisc
         ? author.username
         : (typeof author.global_name === "string" && author.global_name ? author.global_name : null);
-    const nickVal = typeof nick === "string" && nick ? nick : null;
+    const displayVal = maybeTruncate(rawDisplay, author.username, streamerMode);
 
-    const rel = userId ? stores.relationship(userId) : undefined;
+    const rawNick = !isWebhook && typeof nick === "string" && nick ? nick : null;
+    const nickVal = maybeTruncate(rawNick, author.username, streamerMode);
+
+    const rel = !isWebhook && userId ? stores.relationship(userId) : undefined;
     const rawFriend = typeof rel?.nickname === "string" && rel.nickname ? rel.nickname : null;
-    const friendVal = (inGuild && settings.store.friendNameOnlyInDirectMessages) ? null : rawFriend;
+    const friendVal = (inGuild && settings.store.friendNameOnlyInDirectMessages)
+        ? null
+        : maybeTruncate(rawFriend, author.username, streamerMode);
 
-    const rawCustom = userId && customNicknames[userId] ? customNicknames[userId] : null;
-    const customVal = (inGuild && settings.store.customNameOnlyInDirectMessages) ? null : rawCustom;
+    const rawCustom = !isWebhook && userId && customNicknames[userId] ? customNicknames[userId] : null;
+    const customVal = (inGuild && settings.store.customNameOnlyInDirectMessages)
+        ? null
+        : maybeTruncate(rawCustom, author.username, streamerMode);
 
     const values: Record<string, string | null> = {
         custom: customVal,
@@ -218,7 +296,8 @@ function formatAuthorName(author: Record<string, any>, nick: string | null, inGu
         user: userVal,
     };
 
-    const template = settings.store.includedNames || "{custom, friend, nick} [{display}] (@{user})";
+    const rawTemplate = settings.store.includedNames || DEFAULT_TEMPLATE;
+    const template = isValidTemplate(rawTemplate) ? rawTemplate : DEFAULT_TEMPLATE;
     const items = splitTemplate(template);
     const outputs: (RenderedPart | null)[] = [];
 
@@ -239,7 +318,9 @@ function formatAuthorName(author: Record<string, any>, nick: string | null, inGu
         }
     }
 
-    if (!outputs.length) return null;
+    if (!outputs.length) {
+        outputs.push({ prefix: "", name: userVal || "Unknown", type: "user", suffix: "" });
+    }
 
     if (settings.store.removeDuplicates) {
         const uniqueCount = new Set(outputs.filter(Boolean).map(p => p!.name.toLowerCase())).size;
@@ -263,21 +344,46 @@ function formatAuthorName(author: Record<string, any>, nick: string | null, inGu
     }
 
     const remaining = outputs.filter((p): p is RenderedPart => p !== null);
-    if (!remaining.length) return null;
+    return remaining.length ? remaining : null;
+}
 
+function formatAuthorName(author: Record<string, any>, nick: string | null, inGuild: boolean, isWebhook = false): string | null {
+    const remaining = resolveAuthorNameParts(author, nick, inGuild, isWebhook);
+    if (!remaining) return null;
     const sep = settings.store.nameSeparator ?? " ";
     const [first, ...rest] = remaining;
     return [first.name, ...rest.map(p => `${p.prefix}${p.name}${p.suffix}`)].join(sep);
 }
 
+function formatPrimaryName(author: Record<string, any>, nick: string | null, inGuild: boolean): string | null {
+    const remaining = resolveAuthorNameParts(author, nick, inGuild, false);
+    return remaining?.[0]?.name ?? null;
+}
+
+function rewriteMemberPrimaryName(member: Record<string, any> | undefined, inGuild: boolean): boolean {
+    if (!member || typeof member !== "object") return false;
+    const user = member.user && typeof member.user === "object"
+        ? member.user
+        : (member.user_id ? stores.user(String(member.user_id)) : undefined);
+    if (!user) return false;
+    const nick = typeof member.nick === "string" ? member.nick : null;
+    const primary = formatPrimaryName(user, nick, inGuild);
+    if (primary && member.nick !== primary) {
+        member.nick = primary;
+        return true;
+    }
+    return false;
+}
+
 function rewriteMessageNames(msg: Record<string, any>): boolean {
     if (!msg || typeof msg !== "object") return false;
-    const inGuild = Boolean(msg.guild_id);
+    const inGuild = Boolean(msg.guild_id || msg.member);
+    const isWebhook = Boolean(msg.webhook_id && !msg.interaction);
     let changed = false;
 
     if (settings.store.messages && msg.author) {
         const nick = typeof msg.member?.nick === "string" ? msg.member.nick : null;
-        const formatted = formatAuthorName(msg.author, nick, inGuild);
+        const formatted = formatAuthorName(msg.author, nick, inGuild, isWebhook);
         if (formatted) {
             if (msg.member && typeof msg.member === "object") {
                 if (msg.member.nick !== formatted) {
@@ -293,8 +399,9 @@ function rewriteMessageNames(msg: Record<string, any>): boolean {
 
     if (settings.store.replies && msg.referenced_message?.author) {
         const refMsg = msg.referenced_message;
+        const refWebhook = Boolean(refMsg.webhook_id && !refMsg.interaction);
         const refNick = typeof refMsg.member?.nick === "string" ? refMsg.member.nick : null;
-        const formatted = formatAuthorName(refMsg.author, refNick, Boolean(refMsg.guild_id ?? msg.guild_id));
+        const formatted = formatAuthorName(refMsg.author, refNick, Boolean(refMsg.guild_id ?? msg.guild_id ?? refMsg.member), refWebhook);
         if (formatted) {
             if (refMsg.member && typeof refMsg.member === "object") {
                 if (refMsg.member.nick !== formatted) {
@@ -303,6 +410,24 @@ function rewriteMessageNames(msg: Record<string, any>): boolean {
                 }
             } else if (refMsg.author.global_name !== formatted) {
                 refMsg.author.global_name = formatted;
+                changed = true;
+            }
+        }
+    }
+
+    if (settings.store.mentions && Array.isArray(msg.mentions)) {
+        for (const m of msg.mentions) {
+            if (!m || typeof m !== "object" || typeof m.username !== "string") continue;
+            const mNick = typeof m.member?.nick === "string" ? m.member.nick : null;
+            const formatted = formatAuthorName(m, mNick, inGuild, false);
+            if (!formatted) continue;
+            if (m.member && typeof m.member === "object") {
+                if (m.member.nick !== formatted) {
+                    m.member.nick = formatted;
+                    changed = true;
+                }
+            } else if (m.global_name !== formatted) {
+                m.global_name = formatted;
                 changed = true;
             }
         }
@@ -334,7 +459,9 @@ definePlugin({
     settings,
 
     async start() {
+        running = true;
         const saved = await dataStore.get<Record<string, string>>(CUSTOM_NICKNAMES_KEY);
+        if (!running) return;
         customNicknames = saved && typeof saved === "object" ? { ...saved } : {};
         removeUserMenu = ui.contextMenus.add("user-context", {
             id: "smyn-custom-nickname",
@@ -372,9 +499,16 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         removeUserMenu?.();
         removeUserMenu = null;
         customNicknames = {};
+    },
+
+    gateway: {
+        RELATIONSHIP_UPDATE() {
+            settings.store.triggerNameRerender = !settings.store.triggerNameRerender;
+        },
     },
 
     gatewayBefore: {
@@ -384,18 +518,56 @@ definePlugin({
         MESSAGE_UPDATE(msg: Record<string, any>) {
             if (rewriteMessageNames(msg)) return msg;
         },
+        GUILD_MEMBER_ADD(member: Record<string, any>) {
+            if (settings.store.memberList && rewriteMemberPrimaryName(member, true)) return member;
+        },
+        GUILD_MEMBER_UPDATE(member: Record<string, any>) {
+            if (settings.store.memberList && rewriteMemberPrimaryName(member, true)) return member;
+        },
+        GUILD_MEMBERS_CHUNK(chunk: Record<string, any>) {
+            if (!settings.store.memberList || !Array.isArray(chunk?.members)) return;
+            let changed = false;
+            for (const m of chunk.members) {
+                if (rewriteMemberPrimaryName(m, true)) changed = true;
+            }
+            if (changed) return chunk;
+        },
+        VOICE_STATE_UPDATE(vs: Record<string, any>) {
+            if (settings.store.voiceChannels && rewriteMemberPrimaryName(vs?.member, Boolean(vs?.guild_id))) return vs;
+        },
+        TYPING_START(ev: Record<string, any>) {
+            if (settings.store.typingIndicator && rewriteMemberPrimaryName(ev?.member, Boolean(ev?.guild_id))) return ev;
+        },
+        MESSAGE_REACTION_ADD(ev: Record<string, any>) {
+            if (settings.store.reactions && rewriteMemberPrimaryName(ev?.member, Boolean(ev?.guild_id))) return ev;
+        },
     },
 
     commands: [
         {
             name: "smyn",
-            description: "Set, inspect, or reset a custom ShowMeYourName nickname for a user",
-            usage: "/smyn <userId> [nickname | reset]",
+            description: "Set, inspect, list, or reset a custom ShowMeYourName nickname for a user",
+            usage: "/smyn <list | userId> [nickname | reset]",
             execute(ctx) {
-                const userId = ctx.args[0]?.replace(/\D/g, "") ?? "";
+                const firstArg = ctx.args[0]?.trim() ?? "";
+                if (firstArg.toLowerCase() === "list") {
+                    const entries = Object.entries(customNicknames);
+                    if (!entries.length) {
+                        messages.sendBotMessage(ctx.channelId, "No custom SMYN nicknames saved.");
+                        return { cancel: true };
+                    }
+                    const lines = entries.slice(0, 30).map(([id, nick]) => {
+                        const u = stores.user(id);
+                        const label = u?.username ? `${u.username} (${id})` : id;
+                        return `• ${label}: ${nick}`;
+                    });
+                    messages.sendBotMessage(ctx.channelId, `Custom SMYN nicknames (${entries.length}):\n${lines.join("\n")}`);
+                    return { cancel: true };
+                }
+                const userId = firstArg.replace(/\D/g, "");
                 if (!userId) {
                     const count = Object.keys(customNicknames).length;
-                    messages.sendBotMessage(ctx.channelId, `Usage: /smyn <userId> [nickname | reset] (${count} custom nickname(s) saved)`);
+                    messages.sendBotMessage(ctx.channelId, `Usage: /smyn <list | userId> [nickname | reset] (${count} custom nickname(s) saved)`);
                     return { cancel: true };
                 }
                 const rest = ctx.args.slice(1).join(" ").trim();

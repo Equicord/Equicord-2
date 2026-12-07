@@ -105,6 +105,13 @@ definePlugin({
                 lastOwnByChannel.delete(data.channel_id);
             }
         },
+        MESSAGE_DELETE_BULK(data: { channel_id?: string; ids?: string[]; }) {
+            if (typeof data?.channel_id !== "string" || !Array.isArray(data?.ids)) return;
+            const cached = lastOwnByChannel.get(data.channel_id);
+            if (cached && data.ids.includes(cached.id)) {
+                lastOwnByChannel.delete(data.channel_id);
+            }
+        },
     },
 
     onBeforeMessageSend(channelId, message) {

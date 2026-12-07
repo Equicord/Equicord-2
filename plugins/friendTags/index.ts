@@ -4,12 +4,15 @@ const STORE_KEY = "FriendTags_tags";
 let tagsMap: Record<string, string[]> = {};
 let draftTag = "";
 const draftUsersByTag: Record<string, string> = {};
+const draftRenameByTag: Record<string, string> = {};
 const menuCleanups: (() => void)[] = [];
 let started = false;
 
 function normalizeTag(raw: string): string {
-    const tag = raw.trim().replace(/^&/, "").toLowerCase();
-    return /^[a-z0-9_-]{1,32}$/.test(tag) && !Object.hasOwn(Object.prototype, tag) ? tag : "";
+    const tag = raw.trim().replace(/^&/, "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (!tag || tag.length > 32 || tag.includes("&") || tag.includes(":")) return "";
+    if (Object.hasOwn(Object.prototype, tag) || tag === "__proto__" || tag === "constructor" || tag === "prototype") return "";
+    return tag;
 }
 
 function parseUsertags(text: string): string[] {
@@ -135,6 +138,28 @@ const settings = definePluginSettings({
                                 },
                             ],
                         },
+                        {
+                            type: "row",
+                            gap: 6,
+                            children: [
+                                {
+                                    type: "input",
+                                    id: `rename-input-${tag}`,
+                                    value: draftRenameByTag[tag] ?? tag,
+                                    placeholder: "Tag name",
+                                    action: `draft-rename:${tag}`,
+                                },
+                                {
+                                    type: "button",
+                                    id: `rename-btn-${tag}`,
+                                    label: "Rename",
+                                    icon: "icons/Pencil.svg",
+                                    variant: "secondary",
+                                    size: "small",
+                                    action: `rename:${tag}`,
+                                },
+                            ],
+                        },
                         ...(userButtons.length
                             ? [{ type: "row" as const, gap: 6, wrap: true, children: userButtons }]
                             : [{ type: "text" as const, text: "No users tagged yet.", color: "muted" as const }]),
@@ -190,6 +215,22 @@ const settings = definePluginSettings({
                 draftTag = "";
                 void dataStore.set(STORE_KEY, tagsMap);
                 syncContextMenus();
+            } else if (action.startsWith("draft-rename:")) {
+                const tag = action.slice("draft-rename:".length);
+                draftRenameByTag[tag] = value ?? "";
+            } else if (action.startsWith("rename:")) {
+                const oldTag = action.slice("rename:".length);
+                const newTag = normalizeTag(draftRenameByTag[oldTag] ?? "");
+                if (!Object.hasOwn(tagsMap, oldTag) || !newTag || newTag === oldTag || Object.hasOwn(tagsMap, newTag)) return;
+                tagsMap[newTag] = tagsMap[oldTag];
+                delete tagsMap[oldTag];
+                delete draftRenameByTag[oldTag];
+                if (Object.hasOwn(draftUsersByTag, oldTag)) {
+                    draftUsersByTag[newTag] = draftUsersByTag[oldTag];
+                    delete draftUsersByTag[oldTag];
+                }
+                void dataStore.set(STORE_KEY, tagsMap);
+                syncContextMenus();
             } else if (action.startsWith("draft-users:")) {
                 const tag = action.slice("draft-users:".length);
                 draftUsersByTag[tag] = value ?? "";
@@ -223,6 +264,7 @@ const settings = definePluginSettings({
                     onConfirm() {
                         delete tagsMap[tag];
                         delete draftUsersByTag[tag];
+                        delete draftRenameByTag[tag];
                         void dataStore.set(STORE_KEY, tagsMap);
                         syncContextMenus();
                     },
@@ -242,6 +284,7 @@ definePlugin({
     async start() {
         started = true;
         const saved = await dataStore.get<Record<string, string[]>>(STORE_KEY);
+        if (!started) return;
         if (saved && typeof saved === "object") tagsMap = { ...saved };
         syncContextMenus();
     },
@@ -250,18 +293,20 @@ definePlugin({
         started = false;
         draftTag = "";
         for (const k of Object.keys(draftUsersByTag)) delete draftUsersByTag[k];
+        for (const k of Object.keys(draftRenameByTag)) delete draftRenameByTag[k];
         while (menuCleanups.length) menuCleanups.pop()?.();
     },
 
     commands: [
         {
             name: "friendtag",
-            description: "Add, remove, or search friends by custom tag",
-            usage: "/friendtag <add|remove|find|list> [tag] [userId]",
+            description: "Add, remove, rename, delete, or search friends by custom tag",
+            usage: "/friendtag <add|remove|rename|delete|find|list> [tag] [userId|newTag]",
             execute(ctx) {
                 const sub = (ctx.args[0] || "list").toLowerCase();
                 const tag = normalizeTag(ctx.args[1] ?? "");
-                const userId = ctx.args[2]?.replace(/\D/g, "") || "";
+                const arg2 = ctx.args[2] ?? "";
+                const userId = arg2.replace(/\D/g, "") || "";
                 if (sub === "add" && tag && userId) {
                     const isNew = !Object.hasOwn(tagsMap, tag);
                     const list = tagsMap[tag] ?? [];
@@ -274,6 +319,30 @@ definePlugin({
                     tagsMap[tag] = (tagsMap[tag] ?? []).filter(id => id !== userId);
                     void dataStore.set(STORE_KEY, tagsMap);
                     messages.sendBotMessage(ctx.channelId, `Removed &${tag} from user ${userId}.`);
+                } else if (sub === "rename" && tag && arg2) {
+                    const nextTag = normalizeTag(arg2);
+                    if (!Object.hasOwn(tagsMap, tag)) {
+                        messages.sendBotMessage(ctx.channelId, `Tag &${tag} does not exist.`);
+                    } else if (!nextTag || Object.hasOwn(tagsMap, nextTag)) {
+                        messages.sendBotMessage(ctx.channelId, `Invalid or existing target tag "${arg2}".`);
+                    } else {
+                        tagsMap[nextTag] = tagsMap[tag];
+                        delete tagsMap[tag];
+                        void dataStore.set(STORE_KEY, tagsMap);
+                        syncContextMenus();
+                        messages.sendBotMessage(ctx.channelId, `Renamed tag &${tag} to &${nextTag}.`);
+                    }
+                } else if (sub === "delete" && tag) {
+                    if (!Object.hasOwn(tagsMap, tag)) {
+                        messages.sendBotMessage(ctx.channelId, `Tag &${tag} does not exist.`);
+                    } else {
+                        delete tagsMap[tag];
+                        delete draftUsersByTag[tag];
+                        delete draftRenameByTag[tag];
+                        void dataStore.set(STORE_KEY, tagsMap);
+                        syncContextMenus();
+                        messages.sendBotMessage(ctx.channelId, `Deleted tag &${tag}.`);
+                    }
                 } else if (sub === "find") {
                     const queryText = ctx.args.slice(1).join(" ");
                     const queryTags = parseUsertags(queryText);

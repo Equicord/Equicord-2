@@ -7,6 +7,7 @@ const DEFAULT_STICKER_SIZE = 160;
 const CUSTOM_EMOJI_RE = /(?<!\\)<(a?):([a-zA-Z0-9_]+):(\d+)>/g;
 const FAKE_NITRO_EMOJI_RE = /\/emojis\/(\d+?)\.(png|webp|gif)/;
 const FAKE_NITRO_STICKER_RE = /\/stickers\/(\d+?)\./;
+const FAKE_NITRO_GIF_STICKER_RE = /\/attachments\/\d+?\/\d+?\/(\d+?)\.gif/;
 const HYPERLINK_RE = /\[.+?\]\((https?:\/\/.+?)\)/;
 const HYPERLINK_ONLY_RE = new RegExp(`^${HYPERLINK_RE.source}$`);
 const TOKEN_OR_LINK_RE = /\[[^\]]+\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/\S+)/g;
@@ -159,61 +160,103 @@ function rewriteEmojis(channelId: string, content: string): string {
 }
 
 function transformIncomingMessage(msg: Record<string, any>): boolean {
-    if (!msg || typeof msg.content !== "string" || !msg.content) return false;
+    if (!msg || typeof msg !== "object") return false;
     if (!settings.store.transformEmojis && !settings.store.transformStickers) return false;
-
-    const content = msg.content;
-    const contentItems = content.trim().split(/\s+/);
-    const isSingleItem = contentItems.length === 1 || HYPERLINK_ONLY_RE.test(content.trim());
-    if (!settings.store.transformCompoundSentence && !isSingleItem) return false;
 
     let changed = false;
     const strippedEmbedUrls = new Set<string>();
     const fakeStickers: { id: string; name: string; format_type: number; }[] = [];
 
-    const nextContent = content.replace(TOKEN_OR_LINK_RE, (full, mdUrl: string | undefined, rawUrl: string | undefined, offset: number) => {
-        const target = mdUrl ?? rawUrl ?? "";
-        if (!target) return full;
-        // Suppressed links wrapped in <...> stay untouched
-        if (offset > 0 && content[offset - 1] === "<") return full;
-
-        if (settings.store.transformStickers) {
-            const stickerMatch = target.match(FAKE_NITRO_STICKER_RE);
-            if (stickerMatch) {
-                const id = stickerMatch[1];
-                const info = stickerInfo.get(id);
-                const parsedName = info?.name ?? URL.parse(target)?.searchParams.get("name") ?? "FakeNitroSticker";
+    // Upstream: GIF attachments uploaded as animated FakeNitro stickers (/attachments/.../<stickerId>.gif)
+    if (settings.store.transformStickers && Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+        const keptAttachments: any[] = [];
+        for (const att of msg.attachments) {
+            const url = typeof att?.url === "string" ? att.url : "";
+            const isGif = att?.content_type === "image/gif" || url.includes(".gif");
+            const gifMatch = isGif ? url.match(FAKE_NITRO_GIF_STICKER_RE) : null;
+            const knownSticker = gifMatch ? stickerInfo.get(gifMatch[1]) : undefined;
+            if (knownSticker && gifMatch) {
                 fakeStickers.push({
-                    id,
-                    name: parsedName,
-                    format_type: info?.format_type ?? (target.includes(".gif") ? 4 : 1),
+                    id: gifMatch[1],
+                    name: knownSticker.name,
+                    format_type: 2,
                 });
-                strippedEmbedUrls.add(target);
                 changed = true;
-                return "";
+            } else {
+                keptAttachments.push(att);
             }
         }
-
-        if (settings.store.transformEmojis) {
-            const emojiMatch = target.match(FAKE_NITRO_EMOJI_RE);
-            if (emojiMatch) {
-                const [, id, ext] = emojiMatch;
-                const params = URL.parse(target)?.searchParams;
-                const cached = emojiById.get(id);
-                const name = cached?.name ?? params?.get("name") ?? "FakeNitroEmoji";
-                const isAnimated = ext === "gif" || params?.get("animated") === "true" || Boolean(cached?.animated);
-                strippedEmbedUrls.add(target);
-                changed = true;
-                return `<${isAnimated ? "a" : ""}:${name}:${id}>`;
-            }
+        if (keptAttachments.length !== msg.attachments.length) {
+            msg.attachments = keptAttachments;
         }
+    }
 
-        return full;
-    });
+    const content = typeof msg.content === "string" ? msg.content : "";
+    const contentItems = content ? content.trim().split(/\s+/) : [];
+    const isSingleItem = contentItems.length === 1 || HYPERLINK_ONLY_RE.test(content.trim());
+    const allowContentTransform = Boolean(content) && (settings.store.transformCompoundSentence || isSingleItem);
+
+    const nextContent = allowContentTransform
+        ? content.replace(TOKEN_OR_LINK_RE, (full, mdUrl: string | undefined, rawUrl: string | undefined, offset: number) => {
+            const target = mdUrl ?? rawUrl ?? "";
+            if (!target) return full;
+            // Suppressed links wrapped in <...> stay untouched
+            if (offset > 0 && content[offset - 1] === "<") return full;
+
+            if (settings.store.transformStickers) {
+                const stickerMatch = target.match(FAKE_NITRO_STICKER_RE);
+                if (stickerMatch) {
+                    const id = stickerMatch[1];
+                    const info = stickerInfo.get(id);
+                    const parsedName = info?.name ?? URL.parse(target)?.searchParams.get("name") ?? "FakeNitroSticker";
+                    fakeStickers.push({
+                        id,
+                        name: parsedName,
+                        format_type: info?.format_type ?? (target.includes(".gif") ? 4 : 1),
+                    });
+                    strippedEmbedUrls.add(target);
+                    changed = true;
+                    return "";
+                }
+                const gifStickerMatch = target.match(FAKE_NITRO_GIF_STICKER_RE);
+                if (gifStickerMatch) {
+                    const info = stickerInfo.get(gifStickerMatch[1]);
+                    if (info) {
+                        fakeStickers.push({
+                            id: gifStickerMatch[1],
+                            name: info.name,
+                            format_type: 2,
+                        });
+                        strippedEmbedUrls.add(target);
+                        changed = true;
+                        return "";
+                    }
+                }
+            }
+
+            if (settings.store.transformEmojis) {
+                const emojiMatch = target.match(FAKE_NITRO_EMOJI_RE);
+                if (emojiMatch) {
+                    const [, id, ext] = emojiMatch;
+                    const params = URL.parse(target)?.searchParams;
+                    const cached = emojiById.get(id);
+                    const name = cached?.name ?? params?.get("name") ?? "FakeNitroEmoji";
+                    const isAnimated = ext === "gif" || params?.get("animated") === "true" || Boolean(cached?.animated);
+                    strippedEmbedUrls.add(target);
+                    changed = true;
+                    return `<${isAnimated ? "a" : ""}:${name}:${id}>`;
+                }
+            }
+
+            return full;
+        })
+        : content;
 
     if (!changed) return false;
 
-    msg.content = nextContent.trim();
+    if (allowContentTransform) {
+        msg.content = nextContent.trim();
+    }
 
     if (fakeStickers.length > 0) {
         const existing = Array.isArray(msg.sticker_items) ? msg.sticker_items : [];
@@ -355,6 +398,12 @@ definePlugin({
                 for (const id of prev.keys()) emojiById.delete(id);
                 guildEmojis.delete(g.id);
             }
+            for (const [sid, info] of stickerInfo) {
+                if (info.guild_id === g.id) stickerInfo.delete(sid);
+            }
+            for (const [cid, gid] of channelToGuild) {
+                if (gid === g.id) channelToGuild.delete(cid);
+            }
         },
         GUILD_EMOJIS_UPDATE(data: { guild_id?: string; emojis?: any[]; }) {
             if (typeof data?.guild_id === "string" && Array.isArray(data.emojis)) {
@@ -384,6 +433,19 @@ definePlugin({
             if (settings.store.enableStreamQualityBypass && data?.user && !data.user.premium_type) {
                 data.user.premium_type = 2;
                 return data;
+            }
+        },
+        USER_UPDATE(data: Record<string, any>) {
+            if (!data || typeof data !== "object") return;
+            const me = stores.me();
+            if (me?.id && data.id && data.id !== me.id) return;
+            if (typeof data.premium_type === "number") {
+                realPremiumType = data.premium_type;
+                capturedRealPremium = true;
+                if (settings.store.enableStreamQualityBypass && !data.premium_type) {
+                    data.premium_type = 2;
+                    return data;
+                }
             }
         },
         MESSAGE_CREATE(data: Record<string, any>) {

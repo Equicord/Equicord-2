@@ -12,6 +12,16 @@ const settings = definePluginSettings({
         description: "When you come back to Discord, remain idle until you confirm you want to go online",
         type: OptionType.BOOLEAN,
         default: true,
+        onChange(enabled) {
+            if (!enabled) {
+                idleSince = null;
+                manualOnlineConfirmed = true;
+                if (remainNoticeId) {
+                    notices.dismiss(remainNoticeId);
+                    remainNoticeId = null;
+                }
+            }
+        },
     },
 });
 
@@ -92,13 +102,20 @@ definePlugin({
             if (idleSince !== null && d.status === "online") {
                 if (!settings.store.remainInIdle) {
                     idleSince = null;
+                    if (remainNoticeId) {
+                        notices.dismiss(remainNoticeId);
+                        remainNoticeId = null;
+                    }
                     return;
                 }
                 if (!manualOnlineConfirmed) {
                     d.status = "idle";
                     d.afk = true;
                     d.since = idleSince;
-                    if (!remainNoticeId) {
+                    const alreadyQueued =
+                        notices.current()?.message === BACK_ONLINE_MESSAGE ||
+                        notices.list().some(n => n.message === BACK_ONLINE_MESSAGE);
+                    if (!remainNoticeId && !alreadyQueued) {
                         remainNoticeId = notices.show({
                             type: "GENERIC",
                             message: BACK_ONLINE_MESSAGE,

@@ -110,11 +110,12 @@ function parseTimeExpr(expr: string, nowMs = Date.now()): { unix: number; style:
     return parseZonedTime(trimmed, nowMs);
 }
 
-const ZONE_TOKEN = String.raw`(?:(?:utc|gmt)\s*(?:[+-](?:1[0-4]|0?\d)(?::?[0-5]\d)?(?!\d))?|[a-z_]+(?:\/[a-z0-9_+-]+)+|[A-Z]{2,5})`;
+const EXPLICIT_ZONE_TOKEN = String.raw`(?:(?:utc|gmt)\s*(?:[+-](?:1[0-4]|0?\d)(?::?[0-5]\d)?(?!\d))?|[a-z_]+(?:\/[a-z0-9_+-]+)+)`;
+const ABBR_ZONE_TOKEN = String.raw`[A-Z]{2,5}`;
 const TIME_TOKEN = String.raw`\d{1,2}(?::\d{2}|\d{2})?(?:\s*(?:am|pm)\b)?`;
 const DUR_PART = String.raw`\d+(?:\.\d+)?\s*(?:${UNIT})(?![a-z])`;
 const MENTION_RE = new RegExp(
-    String.raw`(?<![a-zA-Z0-9_])@time\s+((?:[+-]?\s*${DUR_PART}(?:\s*${DUR_PART})*)|(?:${ZONE_TOKEN}\s+${TIME_TOKEN})|(?:${TIME_TOKEN}\s+${ZONE_TOKEN}))`,
+    String.raw`(?<![a-zA-Z0-9_])@time\s+((?:[+-]?\s*${DUR_PART}(?:\s*${DUR_PART})*)|(?:${EXPLICIT_ZONE_TOKEN}\s*${TIME_TOKEN})|(?:${TIME_TOKEN}\s*${EXPLICIT_ZONE_TOKEN})|(?:${ABBR_ZONE_TOKEN}\s+${TIME_TOKEN})|(?:${TIME_TOKEN}\s+${ABBR_ZONE_TOKEN}))`,
     "gi",
 );
 

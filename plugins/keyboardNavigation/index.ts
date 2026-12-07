@@ -1,8 +1,30 @@
-const { OptionType, definePlugin, definePluginSettings, storage, stores, ui, native, messages, cloud } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, ui, native, messages, cloud, styles, commands } = equicord;
 
 const HOTKEY_KEY = "hotkey";
 const DEFAULT_HOTKEY = ["Control", "Shift", "P"];
+const PALETTE_CSS = `.vc-command-palette-root {
+    border-radius: 10px;
+    overflow: hidden;
+    background-color: var(--background-base-low);
+}
+.vc-command-palette-option {
+    padding: 5px 5px 5px 0.8rem;
+    background-color: var(--background-base-low);
+    color: var(--white-500);
+    text-align: left;
+}
+.vc-command-palette-key-hover {
+    padding: 5px 5px 5px 0.8rem;
+    background-color: var(--background-mod-strong);
+    border-radius: 3px;
+}
+.vc-command-palette-option-container {
+    display: grid;
+    gap: 2px;
+    margin: 0 0.8rem;
+}`;
 let removeHeaderBtn: (() => void) | null = null;
+let removePaletteStyle: (() => void) | null = null;
 
 function getHotkey(): string[] {
     const keys = storage.get<string[]>(HOTKEY_KEY, DEFAULT_HOTKEY);
@@ -80,6 +102,33 @@ function runPaletteAction(action: string, arg = ""): string {
                 });
             return `Fetching ${url}...`;
         }
+        case "cloud": {
+            const st = cloud.status();
+            return `Cloud Sync: ${st.authenticated ? "Authenticated" : "Signed out"} | Sync: ${st.settingsSync ? "On" : "Off"} | Direction: ${st.direction} | URL: ${st.url}`;
+        }
+        case "quickcss": {
+            const css = styles.getQuickCss();
+            if (!css.trim()) return "QuickCSS is currently empty.";
+            native.copyToClipboard?.(css);
+            native.showToast?.("Copied QuickCSS to clipboard!", "success");
+            return `QuickCSS (${css.length} chars) copied to clipboard.`;
+        }
+        case "themes": {
+            const list = styles.listThemes();
+            return list.length ? `Local themes (${list.length}): ${list.join(", ")}` : "No local themes installed.";
+        }
+        case "plugins": {
+            const info = native.getDebugInfo?.();
+            if (!info) return "Plugin debug info unavailable.";
+            const preview = info.enabledPlugins.slice(0, 25).join(", ");
+            const more = info.enabledPlugins.length > 25 ? ` (+${info.enabledPlugins.length - 25} more)` : "";
+            return `Enabled plugins (${info.enabledCount}/${info.totalPlugins}): ${preview}${more}`;
+        }
+        case "commands": {
+            const list = commands.list();
+            if (!list.length) return "No slash commands registered.";
+            return `Registered commands (${list.length}):\n` + list.slice(0, 20).map(c => `• /${c.name} (${c.plugin})`).join("\n");
+        }
         case "server": {
             const query = arg.trim().toLowerCase();
             if (!query) return "Usage: /palette server <name or ID>";
@@ -99,7 +148,8 @@ function runPaletteAction(action: string, arg = ""): string {
                 "• /palette open <url> — Open URL in browser",
                 "• /palette fetch <https-url> — Quick GET & copy response",
                 "• /palette server <name|id> — Navigate to a server",
-                "• /palette cloud-push | cloud-pull — Sync cloud settings",
+                "• /palette quickcss | themes | plugins | commands — Inspect Equicord state",
+                "• /palette cloud | cloud-push | cloud-pull — View or sync cloud settings",
                 "• /palette devtools — Toggle DevTools",
             ].join("\n");
     }
@@ -129,6 +179,7 @@ const settings = definePluginSettings({
                                 type: "button",
                                 id: "kb-nav-reset",
                                 label: "Reset",
+                                icon: "icons/Retry.svg",
                                 variant: "secondary",
                                 size: "small",
                                 action: "reset-hotkey",
@@ -144,6 +195,7 @@ const settings = definePluginSettings({
                                 type: "button",
                                 id: "kb-nav-git",
                                 label: "Copy Git Info",
+                                icon: "icons/Copy.svg",
                                 variant: "secondary",
                                 size: "small",
                                 action: "run:git",
@@ -152,6 +204,7 @@ const settings = definePluginSettings({
                                 type: "button",
                                 id: "kb-nav-github",
                                 label: "Open GitHub",
+                                icon: "icons/LinkExternalSmall.svg",
                                 variant: "secondary",
                                 size: "small",
                                 action: "run:github",
@@ -160,6 +213,7 @@ const settings = definePluginSettings({
                                 type: "button",
                                 id: "kb-nav-devtools",
                                 label: "Toggle DevTools",
+                                icon: "icons/Wrench.svg",
                                 variant: "secondary",
                                 size: "small",
                                 action: "run:devtools",
@@ -205,6 +259,7 @@ definePlugin({
     settings,
 
     start() {
+        removePaletteStyle = styles.register("vc-command-palette", PALETTE_CSS);
         removeHeaderBtn = ui.headerBar.add("keyboard-navigation-palette", {
             icon: "icons/Keyboard.svg",
             tooltip: `Command Palette (${formatHotkey()})`,
@@ -215,6 +270,8 @@ definePlugin({
     },
 
     stop() {
+        removePaletteStyle?.();
+        removePaletteStyle = null;
         removeHeaderBtn?.();
         removeHeaderBtn = null;
     },

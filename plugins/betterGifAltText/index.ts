@@ -41,8 +41,10 @@ function improveGifAlt(msg: Record<string, any>): boolean {
     }
     if (Array.isArray(msg?.embeds)) {
         for (const emb of msg.embeds) {
-            if (emb?.type === "gifv" && (!emb.title || emb.title === "GIF")) {
-                const alt = altFromUrl(emb.url || emb.video?.url || emb.thumbnail?.url);
+            const isGifEmbed = emb?.type === "gifv"
+                || (emb?.type === "image" && /\.gif(?:$|\?)/i.test(String(emb.url ?? emb.image?.url ?? "")));
+            if (isGifEmbed && (!emb.title || emb.title === "GIF")) {
+                const alt = altFromUrl(emb.url || emb.video?.url || emb.image?.url || emb.thumbnail?.url);
                 if (alt) {
                     emb.title = alt;
                     changed = true;

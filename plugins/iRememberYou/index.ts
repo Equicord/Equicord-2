@@ -96,6 +96,15 @@ function filteredUsers(query: string): RememberedUser[] {
     );
 }
 
+function formatSeen(ts: number): string {
+    if (!ts) return "";
+    try {
+        return new Date(ts).toISOString().slice(0, 10);
+    } catch {
+        return "";
+    }
+}
+
 const settings = definePluginSettings({
     rememberedUsers: {
         type: OptionType.COMPONENT,
@@ -105,15 +114,9 @@ const settings = definePluginSettings({
             const shown = list.slice(0, 25);
             const rows: Equicord.UiNode[] = shown.length === 0
                 ? [{ type: "text", text: usersMap.size === 0 ? "It's empty right now." : "No matching remembered users.", color: "muted" }]
-                : shown.map(u => ({
-                    type: "row" as const,
-                    justify: "between" as const,
-                    gap: 8,
-                    children: [
-                        {
-                            type: "text" as const,
-                            text: `${u.globalName ? `${u.globalName} (@${u.username})` : u.username}${u.isOwner ? " (owner)" : ""} — ${u.guildName || "DM"} (${u.id})`,
-                        },
+                : shown.map(u => {
+                    const seen = formatSeen(u.lastSeen);
+                    const rowButtons: Equicord.UiNode[] = [
                         {
                             type: "button" as const,
                             id: `copy-${u.id}`,
@@ -123,8 +126,35 @@ const settings = definePluginSettings({
                             size: "small" as const,
                             action: `copy:${u.id}`,
                         },
-                    ],
-                }));
+                    ];
+                    if (u.guildId) {
+                        rowButtons.push({
+                            type: "button" as const,
+                            id: `copy-guild-${u.id}`,
+                            label: "Server ID",
+                            icon: "icons/Server.svg",
+                            variant: "secondary" as const,
+                            size: "small" as const,
+                            action: `copyGuild:${u.guildId}`,
+                        });
+                    }
+                    return {
+                        type: "row" as const,
+                        justify: "between" as const,
+                        gap: 8,
+                        children: [
+                            {
+                                type: "text" as const,
+                                text: `${u.globalName ? `${u.globalName} (@${u.username})` : u.username}${u.isOwner ? " (owner)" : ""} — ${u.guildName || "DM"} (${u.id})${seen ? ` · ${seen}` : ""}`,
+                            },
+                            {
+                                type: "row" as const,
+                                gap: 4,
+                                children: rowButtons,
+                            },
+                        ],
+                    };
+                });
 
             return {
                 type: "stack",
@@ -187,6 +217,10 @@ const settings = definePluginSettings({
                 const id = action.slice(5);
                 native.copyToClipboard?.(id);
                 native.showToast?.("User ID copied to clipboard", "success");
+            } else if (action.startsWith("copyGuild:")) {
+                const id = action.slice(10);
+                native.copyToClipboard?.(id);
+                native.showToast?.("Server ID copied to clipboard", "success");
             } else if (action === "export") {
                 flush();
                 const obj: Record<string, RememberedUser> = {};
@@ -241,10 +275,26 @@ definePlugin({
         }
     },
 
+    onBeforeRestRequest(req) {
+        if (req.method !== "POST" || !/^\/channels\/(\d+)\/messages(?:\?|$)/.test(req.url)) return;
+        const ref = req.body?.message_reference;
+        if (ref?.channel_id && ref?.message_id) {
+            const replied = stores.message(String(ref.channel_id), String(ref.message_id));
+            if (replied?.author) {
+                const guildId = stores.channel(String(ref.channel_id))?.guild_id;
+                remember(replied.author, guildId);
+            }
+        }
+    },
+
     gateway: {
         READY(data: Record<string, any>) {
+            const readyUsers = new Map<string, any>();
             if (Array.isArray(data?.users)) {
-                for (const u of data.users) remember(u);
+                for (const u of data.users) {
+                    if (typeof u?.id === "string") readyUsers.set(u.id, u);
+                    remember(u);
+                }
             }
             if (Array.isArray(data?.private_channels)) {
                 for (const ch of data.private_channels) {
@@ -256,6 +306,10 @@ definePlugin({
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {
                     if (typeof g?.id === "string" && typeof g?.name === "string") guildNames.set(g.id, g.name);
+                    if (typeof g?.owner_id === "string") {
+                        const owner = readyUsers.get(g.owner_id) ?? stores.user(g.owner_id);
+                        if (owner) remember(owner, g.id, true);
+                    }
                     if (Array.isArray(g?.members)) {
                         for (const m of g.members) remember(m?.user, g.id, m?.user?.id === g.owner_id);
                     }
@@ -265,12 +319,20 @@ definePlugin({
         },
         GUILD_CREATE(g: Record<string, any>) {
             if (typeof g?.id === "string" && typeof g?.name === "string") guildNames.set(g.id, g.name);
+            if (typeof g?.owner_id === "string") {
+                const owner = stores.user(g.owner_id);
+                if (owner) remember(owner, g.id, true);
+            }
             if (Array.isArray(g?.members)) {
                 for (const m of g.members) remember(m?.user, g.id, m?.user?.id === g.owner_id);
             }
         },
-        MESSAGE_CREATE(msg: { author?: any; guild_id?: string; }) {
+        MESSAGE_CREATE(msg: { author?: any; guild_id?: string; referenced_message?: { author?: any; }; mentions?: any[]; }) {
             if (msg?.author) remember(msg.author, msg.guild_id);
+            if (msg?.referenced_message?.author) remember(msg.referenced_message.author, msg.guild_id);
+            if (Array.isArray(msg?.mentions)) {
+                for (const u of msg.mentions) remember(u, msg.guild_id);
+            }
         },
     },
 

@@ -38,6 +38,7 @@ interface GatewayMessage {
 }
 
 const MAX_OWN_MESSAGES = 500;
+let running = false;
 let selfUser: GatewayUser | null = null;
 const ownMessages = new Set<string>();
 
@@ -76,16 +77,18 @@ definePlugin({
     settings,
 
     async start() {
+        running = true;
         if (getSelfUser()) return;
         try {
             const res = await RestAPI.get<GatewayUser>("/users/@me");
-            if (res.body?.id) selfUser = res.body;
+            if (running && res.body?.id) selfUser = res.body;
         } catch (err) {
             log.warn(`could not fetch current user: ${err instanceof Error ? err.message : String(err)}`);
         }
     },
 
     stop() {
+        running = false;
         selfUser = null;
         ownMessages.clear();
     },

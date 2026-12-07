@@ -5,6 +5,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show a button to toggle the Ingtoninator plugin",
+        restartNeeded: true,
         onChange: syncButton,
     },
     isEnabled: {

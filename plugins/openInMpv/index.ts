@@ -72,7 +72,8 @@ function launchInMpv(url: string): boolean {
 
 async function openMediaInMpv(event: Equicord.UiClickEvent) {
     const message = await getContextMessage(event);
-    const url = discordMediaUrl(event.value) ?? extractMediaFromMessage(message);
+    const direct = isMediaUrl(event.value) ? discordMediaUrl(event.value) : undefined;
+    const url = direct ?? extractMediaFromMessage(message);
     if (!url) {
         native.showToast?.("Select a Discord video or audio attachment.", "warning");
         return;

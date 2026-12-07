@@ -1,6 +1,7 @@
 const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
 
 const cleanups: (() => void)[] = [];
+let running = false;
 
 const YOUTUBE_RE = /(https?:\/\/)?(?:m\.|www\.)?(youtu\.be|youtube\.com)\/(embed\/|v\/|watch\?v=|watch\?.+&v=|shorts\/)?((\w|-){11})(?:\S+)?/;
 const START_PARAM_RE = /^(?:(\d+h)?(\d+m)?(\d+s)?(\d+)?)?$/;
@@ -31,7 +32,8 @@ function normalizeUrl(value: string): string {
         }
 
         const out = new URL(url);
-        if (out.hostname === "x.com" || out.hostname === "www.x.com") out.hostname = "twitter.com";
+        if (out.hostname === "x.com") out.hostname = "twitter.com";
+        else if (out.hostname === "www.x.com") out.hostname = "www.twitter.com";
         if ((out.hostname === "tiktok.com" || out.hostname === "www.tiktok.com") && !out.searchParams.has("enable_tiktok_webview")) {
             out.searchParams.append("enable_tiktok_webview", "true");
         }
@@ -87,8 +89,13 @@ function isUrlInMessage(message: Record<string, any>, normalizedTarget: string):
     for (const embed of embeds) {
         if (normalizeUrl(embed?.url ?? "") === normalizedTarget) continue;
         const desc = String(embed?.rawDescription ?? embed?.description ?? "");
-        if (desc.includes(normalizedTarget)) return true;
-        if (Array.isArray(embed?.fields) && embed.fields.some((f: any) => String(f?.value ?? "").includes(normalizedTarget))) {
+        if (desc.includes(normalizedTarget) || (desc.match(URL_RE) ?? []).some(u => normalizeUrl(u) === normalizedTarget)) {
+            return true;
+        }
+        if (Array.isArray(embed?.fields) && embed.fields.some((f: any) => {
+            const val = String(f?.value ?? "");
+            return val.includes(normalizedTarget) || (val.match(URL_RE) ?? []).some(u => normalizeUrl(u) === normalizedTarget);
+        })) {
             return true;
         }
     }
@@ -121,10 +128,13 @@ async function updateEmbeds(channelId: string, messageId: string, mode: "show" |
         }) ? "Removed the local embed." : "The message is unavailable in the local cache.";
     }
 
+    if (existingUrls.has(url)) return "Embed is already shown.";
+
     const { body } = await RestAPI.post<{ embeds?: Record<string, any>[]; }>({
         url: "/unfurler/embed-urls",
         body: { urls: [url] },
     });
+    if (!running) return "Plugin stopped.";
     const added = body?.embeds?.filter(embed => !existingUrls.has(normalizeUrl(embed?.url ?? ""))) ?? [];
     if (!added.length) return "No embeds found";
 
@@ -165,6 +175,7 @@ definePlugin({
     authors: [{ name: "Suffocate", id: "772601756776923187" }],
 
     start() {
+        running = true;
         for (const nav of ["message", "attachment-link-context"]) {
             cleanups.push(
                 ui.contextMenus.add(nav, {
@@ -184,6 +195,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         while (cleanups.length) cleanups.pop()?.();
     },
 

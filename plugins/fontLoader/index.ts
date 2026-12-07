@@ -11,6 +11,8 @@ interface GoogleFontResult {
 let searchQuery = "";
 let searchResults: GoogleFontResult[] = [];
 let searching = false;
+let active = false;
+let searchSeq = 0;
 
 function sanitizeFamily(family: string): string {
     return family.replace(/["'\\;{}<>]/g, "").trim();
@@ -59,7 +61,7 @@ async function searchGoogleFonts(query: string): Promise<GoogleFontResult[]> {
                 };
             })
             .filter((item: GoogleFontResult | null): item is GoogleFontResult => item !== null)
-            .slice(0, 10);
+            .slice(0, 16);
     } catch {
         return [];
     }
@@ -71,6 +73,9 @@ const settings = definePluginSettings({
         description: "Currently selected font",
         default: "",
         hidden: true,
+        onChange(value: string) {
+            if (active) applyFont(value);
+        },
     },
     fontSearch: {
         type: OptionType.COMPONENT,
@@ -138,14 +143,39 @@ const settings = definePluginSettings({
             if (searchResults.length > 0) {
                 children.push({ type: "divider" });
                 for (const font of searchResults) {
-                    const authorSuffix = font.authors.length ? ` — by ${font.authors.join(", ")}` : "";
+                    const cardChildren: Equicord.UiNode[] = [
+                        {
+                            type: "row",
+                            gap: 8,
+                            justify: "between",
+                            children: [
+                                { type: "text", text: font.displayName, weight: 600 },
+                                {
+                                    type: "button",
+                                    id: `font-result-${font.family}`,
+                                    label: current === font.family ? "Applied" : "Apply",
+                                    icon: "icons/Letters.svg",
+                                    variant: current === font.family ? "primary" : "secondary",
+                                    size: "small",
+                                    action: `select-font:${font.family}`,
+                                },
+                            ],
+                        },
+                        { type: "text", text: "The quick brown fox jumps over the lazy dog", color: "muted" },
+                    ];
+                    if (font.authors.length > 0) {
+                        cardChildren.push({
+                            type: "text",
+                            text: `by ${font.authors.join(", ")}`,
+                            size: 12,
+                            color: "muted",
+                        });
+                    }
                     children.push({
-                        type: "button",
-                        id: `font-result-${font.family}`,
-                        label: `${font.displayName}${authorSuffix}`,
-                        variant: current === font.family ? "primary" : "secondary",
-                        size: "small",
-                        action: `select-font:${font.family}`,
+                        type: "card",
+                        gap: 4,
+                        bordered: true,
+                        children: cardChildren,
                     });
                 }
             }
@@ -165,7 +195,9 @@ const settings = definePluginSettings({
                     return;
                 }
                 searching = true;
+                const seq = ++searchSeq;
                 void searchGoogleFonts(q).then(results => {
+                    if (!active || seq !== searchSeq) return;
                     searchResults = results;
                     searching = false;
                     if (!results.length) native.showToast?.(`FontLoader: no Google Fonts found for "${q}"`, "info");
@@ -190,7 +222,7 @@ const settings = definePluginSettings({
         description: "Apply the font to code blocks",
         default: false,
         onChange() {
-            applyFont(settings.store.selectedFont);
+            if (active) applyFont(settings.store.selectedFont);
         },
     },
 });
@@ -203,10 +235,13 @@ definePlugin({
     settings,
 
     start() {
+        active = true;
         applyFont(settings.store.selectedFont);
     },
 
     stop() {
+        active = false;
+        searchSeq++;
         styles.unregister(STYLE_ID);
         searchQuery = "";
         searchResults = [];

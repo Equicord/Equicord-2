@@ -94,7 +94,7 @@ function openDraftNavigator(): void {
         return;
     }
     const lines = entries.slice(0, 15).map(d => {
-        const preview = d.content.length > 200 ? `${d.content.slice(0, 200)}…` : d.content;
+        const preview = d.content.length > 500 ? `${d.content.slice(0, 500)}…` : d.content;
         return `${d.name} (${d.location})\n${preview}`;
     });
     ui.modals.confirm({
@@ -150,7 +150,7 @@ definePlugin({
         {
             name: "draft",
             description: "Save, search, copy, or clear unsent channel drafts",
-            usage: "/draft <save|list|clear> [text|query]",
+            usage: "/draft <save <text> | list [query] | copy [channelId] | clear [all|channelId]>",
             execute(ctx) {
                 const sub = (ctx.args[0] || "list").toLowerCase();
                 const rest = ctx.args.slice(1).join(" ").trim();
@@ -158,10 +158,26 @@ definePlugin({
                     drafts[ctx.channelId] = { content: rest, timestamp: Date.now() };
                     void dataStore.set(STORE_KEY, drafts);
                     messages.sendBotMessage(ctx.channelId, `Saved draft for <#${ctx.channelId}> (${rest.length} chars).`);
+                } else if (sub === "copy") {
+                    const targetChannel = rest.replace(/\D/g, "") || ctx.channelId;
+                    const entry = drafts[targetChannel];
+                    if (!entry) {
+                        messages.sendBotMessage(ctx.channelId, `No saved draft for <#${targetChannel}>.`);
+                    } else {
+                        native.copyToClipboard?.(entry.content);
+                        messages.sendBotMessage(ctx.channelId, `Copied draft from <#${targetChannel}> (${entry.content.length} chars).`);
+                    }
                 } else if (sub === "clear") {
-                    delete drafts[ctx.channelId];
-                    void dataStore.set(STORE_KEY, drafts);
-                    messages.sendBotMessage(ctx.channelId, `Cleared draft for <#${ctx.channelId}>.`);
+                    if (rest.toLowerCase() === "all") {
+                        drafts = {};
+                        void dataStore.set(STORE_KEY, drafts);
+                        messages.sendBotMessage(ctx.channelId, "Cleared all saved drafts.");
+                    } else {
+                        const targetChannel = rest.replace(/\D/g, "") || ctx.channelId;
+                        delete drafts[targetChannel];
+                        void dataStore.set(STORE_KEY, drafts);
+                        messages.sendBotMessage(ctx.channelId, `Cleared draft for <#${targetChannel}>.`);
+                    }
                 } else {
                     const q = sub === "list" ? rest : ctx.rawArgs.trim();
                     const entries = listDraftEntries(q);

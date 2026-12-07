@@ -7,7 +7,9 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Color it red on open",
         default: false,
-        onChange: refreshButton,
+        onChange() {
+            if (active) refreshButton();
+        },
     },
     open: {
         type: OptionType.BOOLEAN,
@@ -15,11 +17,12 @@ const settings = definePluginSettings({
         default: false,
         onChange(value) {
             buttonsVisible = value;
-            applyVisibility();
+            if (active) applyVisibility();
         },
     },
 });
 
+let active = false;
 let removeBtn: (() => void) | undefined;
 let buttonsVisible = false;
 let syncTimer: number | undefined;
@@ -67,6 +70,7 @@ definePlugin({
     settings,
 
     start() {
+        active = true;
         buttonsVisible = settings.store.open;
         removeBtn = ui.chatButtons.add(BUTTON_ID, {
             ...buttonState(),
@@ -77,11 +81,12 @@ definePlugin({
         });
         applyVisibility();
         syncTimer = setInterval(() => {
-            if (!buttonsVisible) applyVisibility();
+            if (active && !buttonsVisible) applyVisibility();
         }, 2000);
     },
 
     stop() {
+        active = false;
         clearInterval(syncTimer);
         syncTimer = undefined;
         restoreButtons();

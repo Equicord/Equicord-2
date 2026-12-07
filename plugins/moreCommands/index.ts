@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, messages, stores, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, messages, stores, RestAPI, native, storage } = equicord;
 
 const settings = definePluginSettings({
     addFreakyEnding: {
@@ -81,8 +81,13 @@ const kaomoji: Record<string, string> = {
     shrug: "¯\\_(ツ)_/¯",
 };
 
+const RESTRICTED_GUILD_IDS = new Set(["1173279886065029291", "1015060230222131221"]);
+const FAVORITE_GIFS_KEY = "MoreCommands_seenGifs";
+const GIF_URL_RE = /https?:\/\/[^\s<>"]+(?:\.gif(?:\?[^\s<>"]*)?|tenor\.com\/view\/[^\s<>"]+|giphy\.com\/gifs\/[^\s<>"]+|media\.tenor\.com\/[^\s<>"]+)/gi;
+
 let selfId: string | null = null;
 let startedAt = Date.now();
+let running = false;
 const activeTimers = new Set<number>();
 
 function schedule(fn: () => void, ms: number): void {
@@ -138,8 +143,9 @@ function uwuify(message: string): string {
         let next = w;
         for (const [from, to] of uwuReplacements) {
             const re = new RegExp(`\\b${from}\\b`, "gi");
-            if (re.test(next)) {
-                next = next.replace(re, to);
+            const updated = next.replace(re, to);
+            if (updated !== next) {
+                next = updated;
                 replaced = true;
             }
         }
@@ -148,7 +154,46 @@ function uwuify(message: string): string {
     return `${answer} ${endings[Math.floor(Math.random() * endings.length)]}`;
 }
 
+function calculateAffinityScore(affinity: Record<string, any>): number {
+    const weights = {
+        friend: 0.15,
+        dm: 0.30,
+        vc: 0.25,
+        serverMsg: 0.20,
+        communication: 0.10,
+    };
+    let score = 0;
+    if (affinity.is_friend ?? affinity.isFriend) score += weights.friend * 100;
+    score += Number(affinity.dm_probability ?? affinity.dmProbability ?? 0) * weights.dm * 100;
+    score += Number(affinity.vc_probability ?? affinity.vcProbability ?? 0) * weights.vc * 100;
+    score += Number(affinity.server_message_probability ?? affinity.serverMessageProbability ?? 0) * weights.serverMsg * 100;
+    score += Number(affinity.communication_probability ?? affinity.communicationProbability ?? 0) * weights.communication * 100;
+    return Math.round(Math.min(100, Math.max(0, score)) * 100) / 100;
+}
+
+function extractUrlsFromProto(base64: string): string[] {
+    try {
+        const raw = atob(base64);
+        const matches = raw.match(/https:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+/g) ?? [];
+        const gifs = matches.filter(u =>
+            /\.gif(?:$|\?)|tenor\.com|giphy\.com|klipy\.com|media\.discordapp\.net/i.test(u)
+        );
+        return [...new Set(gifs)];
+    } catch {
+        return [];
+    }
+}
+
+function recordSeenGifs(text: string): void {
+    const found = text.match(GIF_URL_RE);
+    if (!found?.length) return;
+    const saved = storage.get<string[]>(FAVORITE_GIFS_KEY, []);
+    const merged = [...new Set([...found, ...(Array.isArray(saved) ? saved : [])])].slice(0, 100);
+    storage.set(FAVORITE_GIFS_KEY, merged);
+}
+
 async function sendChannelText(channelId: string, content: string): Promise<void> {
+    if (!running) return;
     await RestAPI.post({
         url: `/channels/${channelId}/messages`,
         body: { content },
@@ -249,6 +294,7 @@ const coreCommands: Equicord.SlashCommand[] = [
             if (!url) return { reply: "Usage: /randomanimal <cat|dog>" };
             void fetch(url)
                 .then(async res => {
+                    if (!running) return;
                     if (!res.ok) throw new Error(`HTTP ${res.status}`);
                     const data = await res.json<Array<{ url?: string }>>();
                     const img = data?.[0]?.url;
@@ -256,7 +302,7 @@ const coreCommands: Equicord.SlashCommand[] = [
                     await sendChannelText(ctx.channelId, img);
                 })
                 .catch(() => {
-                    messages.sendBotMessage(ctx.channelId, `Sorry, couldn't fetch a ${animal} picture right now 😿`);
+                    if (running) messages.sendBotMessage(ctx.channelId, `Sorry, couldn't fetch a ${animal} picture right now 😿`);
                 });
             return { cancel: true };
         },
@@ -352,6 +398,7 @@ const coreCommands: Equicord.SlashCommand[] = [
         execute(ctx) {
             void fetch("https://nekos.best/api/v2/neko")
                 .then(async res => {
+                    if (!running) return;
                     if (!res.ok) throw new Error(`HTTP ${res.status}`);
                     const data = await res.json<{ results?: Array<{ url?: string }> }>();
                     const url = data?.results?.[0]?.url;
@@ -359,7 +406,7 @@ const coreCommands: Equicord.SlashCommand[] = [
                     await sendChannelText(ctx.channelId, url);
                 })
                 .catch(() => {
-                    messages.sendBotMessage(ctx.channelId, "Failed to fetch a neko image.");
+                    if (running) messages.sendBotMessage(ctx.channelId, "Failed to fetch a neko image.");
                 });
             return { cancel: true };
         },
@@ -373,6 +420,7 @@ const coreCommands: Equicord.SlashCommand[] = [
             const sub = cat ? "animecatboys" : "cuteanimeboys";
             void fetch(`https://www.reddit.com/r/${sub}/top.json?limit=100&t=all`)
                 .then(async res => {
+                    if (!running) return;
                     if (!res.ok) throw new Error(`HTTP ${res.status}`);
                     const data = await res.json<{ data?: { children?: Array<{ data?: { url?: string } }> } }>();
                     const children = data?.data?.children ?? [];
@@ -382,7 +430,7 @@ const coreCommands: Equicord.SlashCommand[] = [
                     await sendChannelText(ctx.channelId, chosen);
                 })
                 .catch(() => {
-                    messages.sendBotMessage(ctx.channelId, "Failed to fetch image from Reddit.");
+                    if (running) messages.sendBotMessage(ctx.channelId, "Failed to fetch image from Reddit.");
                 });
             return { cancel: true };
         },
@@ -452,6 +500,108 @@ const coreCommands: Equicord.SlashCommand[] = [
             return { content: uwuify(arg) };
         },
     },
+    {
+        name: "gifroulette",
+        description: "Tempt fate and send a gif",
+        execute(ctx) {
+            const guildId = String(stores.channel(ctx.channelId)?.guild_id ?? "");
+            if (RESTRICTED_GUILD_IDS.has(guildId)) {
+                return { reply: "This command is restricted in this server." };
+            }
+            void RestAPI.get<{ settings?: string }>("/users/@me/settings-proto/2")
+                .then(async res => {
+                    if (!running) return;
+                    let gifs = typeof res?.body?.settings === "string" ? extractUrlsFromProto(res.body.settings) : [];
+                    if (!gifs.length) {
+                        const saved = storage.get<string[]>(FAVORITE_GIFS_KEY, []);
+                        if (Array.isArray(saved)) gifs = saved;
+                    }
+                    if (!gifs.length) {
+                        messages.sendBotMessage(ctx.channelId, "No favorite GIFs found.");
+                        return;
+                    }
+                    const chosen = gifs[Math.floor(Math.random() * gifs.length)];
+                    await sendChannelText(ctx.channelId, chosen);
+                })
+                .catch(() => {
+                    if (!running) return;
+                    const saved = storage.get<string[]>(FAVORITE_GIFS_KEY, []);
+                    if (Array.isArray(saved) && saved.length) {
+                        const chosen = saved[Math.floor(Math.random() * saved.length)];
+                        void sendChannelText(ctx.channelId, chosen);
+                    } else {
+                        messages.sendBotMessage(ctx.channelId, "No favorite GIFs found.");
+                    }
+                });
+            return { cancel: true };
+        },
+    },
+    {
+        name: "friendcloud",
+        description: "Display user you most interact with in a cloud",
+        usage: "/friendcloud [count]",
+        execute(ctx) {
+            const count = ctx.args[0] !== undefined ? parseInt(ctx.args[0], 10) : 25;
+            if (!Number.isFinite(count) || count < 1) {
+                return { reply: "The count must be 1 or higher!" };
+            }
+            void RestAPI.get<{ user_affinities?: any[]; affinities?: any[] }>("/users/@me/affinities/users")
+                .then(res => {
+                    if (!running) return;
+                    const affinities = Array.isArray(res?.body?.user_affinities)
+                        ? res.body.user_affinities
+                        : Array.isArray(res?.body?.affinities)
+                            ? res.body.affinities
+                            : Array.isArray(res?.body)
+                                ? res.body
+                                : [];
+                    if (!affinities.length) {
+                        messages.sendBotMessage(
+                            ctx.channelId,
+                            "No affinities found. Check your privacy settings (https://support.discord.com/hc/en-us/articles/21864805694999-Data-Used-to-Improve-Discord).",
+                        );
+                        return;
+                    }
+                    const ranked = affinities
+                        .map((e: any) => {
+                            const uid = String(e.user_id ?? e.otherUserId ?? "");
+                            const u = uid ? stores.user(uid) : undefined;
+                            const label = u?.global_name || u?.globalName || u?.username || (uid ? `<@${uid}>` : "");
+                            return {
+                                uid,
+                                label,
+                                affinity: typeof e.affinity === "number" ? Math.round(e.affinity * 100) / 100 : calculateAffinityScore(e),
+                            };
+                        })
+                        .filter(x => x.uid)
+                        .sort((a, b) => b.affinity - a.affinity)
+                        .slice(0, count);
+                    if (!ranked.length) {
+                        messages.sendBotMessage(
+                            ctx.channelId,
+                            "No valid users found in affinities. Check your privacy settings.",
+                        );
+                        return;
+                    }
+                    const lines = ranked.map((u, idx) => `${idx + 1}. ${u.label} (${u.affinity})`);
+                    messages.sendBotMessage(ctx.channelId, `Top ${ranked.length} interacted users:\n${lines.join("\n")}`);
+                })
+                .catch(() => {
+                    if (running) messages.sendBotMessage(ctx.channelId, "Failed to fetch user affinities.");
+                });
+            return { cancel: true };
+        },
+    },
+    {
+        name: "imgtogif",
+        description: "Allows you to turn an image to a gif",
+        usage: "/imgtogif <image_url> [width] [height]",
+        execute(ctx) {
+            const url = ctx.args[0]?.trim();
+            if (!url) return { reply: "No Image specified! Usage: /imgtogif <image_url> [width] [height]" };
+            return { reply: "Image-to-GIF canvas encoding is not available in Phoenix native runtime." };
+        },
+    },
 ];
 
 definePlugin({
@@ -476,12 +626,14 @@ definePlugin({
     commands: [...coreCommands, ...kaomojiCommands],
 
     start() {
+        running = true;
         startedAt = Date.now();
         const me = stores.me();
         selfId = typeof me?.id === "string" ? me.id : null;
     },
 
     stop() {
+        running = false;
         clearTimers();
         selfId = null;
     },
@@ -489,6 +641,11 @@ definePlugin({
     gateway: {
         READY(data: { user?: { id?: string } }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
+        },
+        MESSAGE_CREATE(data: { author?: { id?: string }; content?: string }) {
+            if (typeof data?.content === "string" && selfId && data.author?.id === selfId) {
+                recordSeenGifs(data.content);
+            }
         },
     },
 

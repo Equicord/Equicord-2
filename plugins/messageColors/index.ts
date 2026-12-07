@@ -1,6 +1,30 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native, styles } = equicord;
+
+const STYLE_ID = "message-colors";
+const STYLE_CSS = `
+.vc-color-block {
+    aspect-ratio: 1/1;
+    background: var(--color);
+    height: 1rem;
+    vertical-align: middle;
+    margin-bottom: 0.2rem;
+    border-radius: 4px;
+    display: inline-block;
+    user-select: none;
+    box-sizing: border-box;
+}
+.vc-color-bg {
+    background: var(--color);
+}
+.theme-dark .vc-color-bg.vc-color-bg-invert,
+.theme-light .vc-color-bg:not(.vc-color-bg-invert) {
+    color: var(--background-secondary-alt);
+}
+`;
+
+let removeStyle: (() => void) | null = null;
 
 const RenderType = {
     BLOCK: 0,
@@ -185,6 +209,7 @@ definePlugin({
     settings,
 
     start() {
+        removeStyle = styles.register(STYLE_ID, STYLE_CSS);
         removeDeco = ui.messageDecorations.add("message-colors", {
             icon: "icons/PaintPalette.svg",
             label: "Message Colors",
@@ -214,6 +239,8 @@ definePlugin({
     stop() {
         removeDeco?.();
         removeDeco = null;
+        removeStyle?.();
+        removeStyle = null;
     },
 
     commands: [

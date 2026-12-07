@@ -10,6 +10,7 @@ interface UserIdentity {
 }
 
 let selfId: string | null = null;
+let sessionId: string | null = null;
 const userChannels = new Map<string, string>();
 const userMute = new Map<string, boolean>();
 const userDeaf = new Map<string, boolean>();
@@ -242,6 +243,7 @@ definePlugin({
 
     stop() {
         selfId = null;
+        sessionId = null;
         userChannels.clear();
         userMute.clear();
         userDeaf.clear();
@@ -252,6 +254,9 @@ definePlugin({
 
     gateway: {
         READY(data: Record<string, any>) {
+            if (typeof data?.session_id === "string") {
+                sessionId = data.session_id;
+            }
             if (typeof data?.user?.id === "string") {
                 const uid: string = data.user.id;
                 selfId = uid;
@@ -264,6 +269,11 @@ definePlugin({
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
         },
+        GUILD_MEMBER_UPDATE(m: Record<string, any>) {
+            if (typeof m?.user?.id === "string") {
+                recordUser(m.user.id, m.user.username, m.user.global_name, m.nick);
+            }
+        },
         CHANNEL_CREATE(ch: Record<string, any>) {
             recordChannel(ch);
         },
@@ -273,6 +283,9 @@ definePlugin({
         VOICE_STATE_UPDATE(vs: Record<string, any>) {
             const uid = vs?.user_id;
             if (typeof uid !== "string") return;
+            const currentSelfId = selfId ?? stores.me()?.id ?? null;
+            const isSelf = uid === currentSelfId;
+            if (isSelf && sessionId && typeof vs.session_id === "string" && vs.session_id !== sessionId) return;
             if (vs.member?.user) {
                 recordUser(uid, vs.member.user.username, vs.member.user.global_name, vs.member.nick);
             }
@@ -288,11 +301,9 @@ definePlugin({
             userMute.set(uid, nextMute);
             userDeaf.set(uid, nextDeaf);
 
-            const currentSelfId = selfId ?? stores.me()?.id ?? null;
             const myCh = currentSelfId ? (userChannels.get(currentSelfId) ?? null) : null;
             if (isStageChannel(myCh)) return;
 
-            const isSelf = uid === currentSelfId;
             const storedUser = stores.user(uid);
             const ident = userIdentities.get(uid) ?? {
                 username: storedUser?.username || "Someone",

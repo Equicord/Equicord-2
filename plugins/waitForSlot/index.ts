@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, gateway, stores, ui, notices, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, gateway, stores, ui, notices, native, audio } = equicord;
 
 const NOTIFICATION_AUDIO_URL = "https://raw.githubusercontent.com/Equicord/Equibored/main/sounds/waitForSlot/notification.mp3";
 
@@ -23,6 +23,85 @@ function setWaitingChannel(channelId: string | null) {
         label: channelId ? "Leave Queue" : "Join Queue",
         icon: "icons/Hourglass.svg",
     });
+}
+
+function checkWaitingChannel(): void {
+    if (!waitingChannelId) return;
+    const me = stores.me();
+    if (me?.id && stores.voiceState(me.id)?.channel_id === waitingChannelId) {
+        setWaitingChannel(null);
+        return;
+    }
+    const ch = stores.channel(waitingChannelId);
+    if (!ch) {
+        setWaitingChannel(null);
+        return;
+    }
+    const limit = Number(ch.user_limit ?? 0);
+    const occupants = stores.voiceChannelUsers(waitingChannelId);
+    if (limit > 0 && occupants.length >= limit) return;
+
+    const targetId = waitingChannelId;
+    setWaitingChannel(null);
+    if (settings.store.notificationSound) {
+        try {
+            const player = audio.createPlayer(NOTIFICATION_AUDIO_URL, { volume: 1.0 });
+            player.play();
+        } catch {
+            native.playAudio?.(NOTIFICATION_AUDIO_URL);
+        }
+    }
+    if (settings.store.autoJoin) {
+        joinVoice(ch);
+        native.showToast?.(`WaitForSlot: slot opened in #${ch.name || targetId}, joining!`, "success");
+    } else {
+        if (activeNoticeId) {
+            notices.dismiss(activeNoticeId);
+            activeNoticeId = null;
+        }
+        const noticeId = notices.show({
+            type: "INFO",
+            message: `Hey, someone just left #${ch.name || targetId} and there's a spot for you now!`,
+            buttonText: "Join",
+            onOkClick() {
+                notices.dismiss(noticeId);
+                if (activeNoticeId === noticeId) activeNoticeId = null;
+                joinVoice(ch);
+                native.showToast?.(`WaitForSlot: joining #${ch.name || targetId}!`, "success");
+            },
+        });
+        activeNoticeId = noticeId;
+        native.showToast?.(`WaitForSlot: a slot opened in #${ch.name || targetId}!`, "info");
+    }
+}
+
+function promptIfFull(channelId: string): void {
+    if (!channelId || waitingChannelId === channelId) return;
+    const ch = stores.channel(channelId);
+    if (!ch || Number(ch.type) !== 2 || !ch.guild_id) return;
+    const limit = Number(ch.user_limit ?? 0);
+    if (!limit) return;
+    const me = stores.me();
+    const occupants = stores.voiceChannelUsers(channelId);
+    if (me?.id && occupants.some(o => o?.user_id === me.id)) return;
+    if (occupants.length < limit) return;
+
+    if (activeNoticeId) {
+        notices.dismiss(activeNoticeId);
+        activeNoticeId = null;
+    }
+    const noticeId = notices.show({
+        type: "INFO",
+        message: `Voice channel ${ch.name || channelId} is full. Wait for a slot?`,
+        buttonText: "Wait",
+        onOkClick() {
+            notices.dismiss(noticeId);
+            if (activeNoticeId === noticeId) activeNoticeId = null;
+            setWaitingChannel(channelId);
+            native.showToast?.(`WaitForSlot: queued for #${ch.name || channelId}.`, "success");
+        },
+    });
+    activeNoticeId = noticeId;
 }
 
 const settings = definePluginSettings({
@@ -97,48 +176,20 @@ definePlugin({
                 setWaitingChannel(null);
             }
         },
+        CHANNEL_UPDATE(ch: { id?: string }) {
+            if (waitingChannelId && ch?.id === waitingChannelId) {
+                checkWaitingChannel();
+            }
+        },
         VOICE_STATE_UPDATE() {
-            if (!waitingChannelId) return;
-            const me = stores.me();
-            if (me?.id && stores.voiceState(me.id)?.channel_id === waitingChannelId) {
-                setWaitingChannel(null);
-                return;
-            }
-            const ch = stores.channel(waitingChannelId);
-            const limit = Number(ch?.user_limit ?? 0);
-            if (!ch || !limit) {
-                setWaitingChannel(null);
-                return;
-            }
-            const occupants = stores.voiceChannelUsers(waitingChannelId);
-            if (occupants.length >= limit) return;
+            checkWaitingChannel();
+        },
+    },
 
-            const targetId = waitingChannelId;
-            setWaitingChannel(null);
-            if (settings.store.notificationSound) {
-                native.playAudio?.(NOTIFICATION_AUDIO_URL);
-            }
-            if (settings.store.autoJoin) {
-                joinVoice(ch);
-                native.showToast?.(`WaitForSlot: slot opened in #${ch.name || targetId}, joining!`, "success");
-            } else {
-                if (activeNoticeId) {
-                    notices.dismiss(activeNoticeId);
-                    activeNoticeId = null;
-                }
-                const noticeId = notices.show({
-                    type: "INFO",
-                    message: `Hey, someone just left #${ch.name || targetId} and there's a spot for you now!`,
-                    buttonText: "Join",
-                    onOkClick() {
-                        notices.dismiss(noticeId);
-                        if (activeNoticeId === noticeId) activeNoticeId = null;
-                        joinVoice(ch);
-                        native.showToast?.(`WaitForSlot: joining #${ch.name || targetId}!`, "success");
-                    },
-                });
-                activeNoticeId = noticeId;
-                native.showToast?.(`WaitForSlot: a slot opened in #${ch.name || targetId}!`, "info");
+    gatewaySend: {
+        VOICE_STATE_UPDATE(data: { channel_id?: string | null }) {
+            if (typeof data?.channel_id === "string") {
+                promptIfFull(data.channel_id);
             }
         },
     },

@@ -89,18 +89,21 @@ function isValidThemeUrl(value: string): boolean {
     }
 }
 
-function resolveThemeUrl(): string {
-    const custom = settings.store.customTheme?.trim() ?? "";
+function resolveThemeUrl(override?: { theme?: string; customTheme?: string; }): string {
+    const custom = (override?.customTheme ?? settings.store.customTheme ?? "").trim();
     if (custom && isValidThemeUrl(custom)) return custom;
-    const selected = settings.store.theme?.trim() ?? "";
+    const selected = (override?.theme ?? settings.store.theme ?? "").trim();
     if (selected.startsWith("https://")) return selected;
     if (selected) return shikiRepoTheme(selected);
     return themes.DarkPlus;
 }
 
 function hexToRgba(hex: string, opacityPercent: number): string {
-    const clean = hex.trim().replace(/^#/, "");
+    let clean = hex.trim().replace(/^#/, "");
     const alpha = Math.max(0, Math.min(100, opacityPercent)) / 100;
+    if (clean.length === 3 || clean.length === 4) {
+        clean = clean.slice(0, 3).split("").map(c => c + c).join("");
+    }
     if (clean.length === 6 || clean.length === 8) {
         const r = parseInt(clean.slice(0, 2), 16);
         const g = parseInt(clean.slice(2, 4), 16);
@@ -113,14 +116,26 @@ function hexToRgba(hex: string, opacityPercent: number): string {
 }
 
 const THEME_STYLE_ID = "shiki-codeblocks-theme";
+const DEVICON_STYLE_ID = "shiki-codeblocks-devicon";
+const DEVICON_CSS = `@import url("https://cdn.jsdelivr.net/gh/devicons/devicon@v2.17.0/devicon.min.css");`;
 const THEME_CACHE_KEY = "shiki-theme-cache";
 const themeCache = new Map<string, { bg: string; fg: string; accent: string; }>();
 let running = false;
 let loadSeq = 0;
 
-function applyThemeStyle(palette: { bg: string; fg: string; accent: string; }): void {
+function syncDeviconStyle(mode?: string): void {
     if (!running) return;
-    const opacity = Number(settings.store.bgOpacity ?? 100);
+    const val = mode ?? settings.store.useDevIcon ?? "GREYSCALE";
+    if (val === "DISABLED") {
+        styles.unregister(DEVICON_STYLE_ID);
+    } else {
+        styles.register(DEVICON_STYLE_ID, DEVICON_CSS);
+    }
+}
+
+function applyThemeStyle(palette: { bg: string; fg: string; accent: string; }, bgOpacityOverride?: number): void {
+    if (!running) return;
+    const opacity = Number(bgOpacityOverride ?? settings.store.bgOpacity ?? 100);
     const bg = hexToRgba(palette.bg, opacity);
     const css = [
         `:root {`,
@@ -128,18 +143,19 @@ function applyThemeStyle(palette: { bg: string; fg: string; accent: string; }): 
         `  --shiki-fg: ${palette.fg};`,
         `  --shiki-accent: ${palette.accent};`,
         `}`,
-        `.shiki-root, pre code { background-color: ${bg}; color: ${palette.fg}; }`,
+        `.vc-shiki-root, .shiki-root, pre code { background-color: ${bg}; color: ${palette.fg}; }`,
+        `.vc-shiki-devicon { margin-right: 8px; user-select: none; }`,
     ].join("\n");
     styles.register(THEME_STYLE_ID, css);
 }
 
-async function loadAndApplyTheme(): Promise<void> {
+async function loadAndApplyTheme(override?: { theme?: string; customTheme?: string; bgOpacity?: number; }): Promise<void> {
     if (!running) return;
     const seq = ++loadSeq;
-    const url = resolveThemeUrl();
+    const url = resolveThemeUrl(override);
     const cached = themeCache.get(url);
     if (cached) {
-        applyThemeStyle(cached);
+        applyThemeStyle(cached, override?.bgOpacity);
         return;
     }
 
@@ -147,7 +163,7 @@ async function loadAndApplyTheme(): Promise<void> {
     if (seq !== loadSeq || !running) return;
     if (persisted?.[url]) {
         themeCache.set(url, persisted[url]);
-        applyThemeStyle(persisted[url]);
+        applyThemeStyle(persisted[url], override?.bgOpacity);
         return;
     }
 
@@ -165,7 +181,7 @@ async function loadAndApplyTheme(): Promise<void> {
         themeCache.set(url, palette);
         const nextCache = { ...(persisted ?? {}), [url]: palette };
         void dataStore.set(THEME_CACHE_KEY, nextCache);
-        applyThemeStyle(palette);
+        applyThemeStyle(palette, override?.bgOpacity);
     } catch {
         // Offline or unreachable theme URL; fall back cleanly.
     }
@@ -176,8 +192,8 @@ const settings = definePluginSettings({
         type: OptionType.SELECT,
         description: "Default themes",
         options: themeOptions,
-        onChange() {
-            void loadAndApplyTheme();
+        onChange(value: string) {
+            void loadAndApplyTheme({ theme: value });
         },
     },
     customTheme: {
@@ -190,7 +206,7 @@ const settings = definePluginSettings({
                 native.showToast?.("ShikiCodeblocks: custom theme must be a valid https:// URL ending in .json", "warning");
                 return;
             }
-            void loadAndApplyTheme();
+            void loadAndApplyTheme({ customTheme: trimmed });
         },
     },
     tryDiscordHighlighter: {
@@ -216,14 +232,17 @@ const settings = definePluginSettings({
             { label: "Colorless", value: "GREYSCALE", default: true },
             { label: "Colored", value: "COLOR" },
         ],
+        onChange(value: string) {
+            syncDeviconStyle(value);
+        },
     },
     bgOpacity: {
         type: OptionType.SLIDER,
         description: "Background opacity",
         markers: [0, 20, 40, 60, 80, 100],
         default: 100,
-        onChange() {
-            void loadAndApplyTheme();
+        onChange(value: number) {
+            void loadAndApplyTheme({ bgOpacity: value });
         },
     },
 });
@@ -237,6 +256,7 @@ definePlugin({
 
     start() {
         running = true;
+        syncDeviconStyle();
         void loadAndApplyTheme();
     },
 
@@ -244,5 +264,6 @@ definePlugin({
         running = false;
         loadSeq++;
         styles.unregister(THEME_STYLE_ID);
+        styles.unregister(DEVICON_STYLE_ID);
     },
 });

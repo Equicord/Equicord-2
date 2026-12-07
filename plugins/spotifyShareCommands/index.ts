@@ -5,6 +5,8 @@ interface SpotifyTrackInfo {
     details?: string;
     state?: string;
     album?: string;
+    albumId?: string;
+    artistId?: string;
 }
 
 let selfId: string | null = null;
@@ -14,11 +16,19 @@ function extractSpotify(activities: unknown): SpotifyTrackInfo | null {
     if (!Array.isArray(activities)) return null;
     for (const act of activities) {
         if (act && act.type === 2 && (act.name === "Spotify" || act.id === "spotify:1")) {
+            const albumId = typeof act.metadata?.album_id === "string" && act.metadata.album_id
+                ? act.metadata.album_id
+                : undefined;
+            const artistId = Array.isArray(act.metadata?.artist_ids) && typeof act.metadata.artist_ids[0] === "string"
+                ? act.metadata.artist_ids[0]
+                : undefined;
             return {
                 syncId: typeof act.sync_id === "string" && act.sync_id ? act.sync_id : null,
                 details: typeof act.details === "string" ? act.details : undefined,
                 state: typeof act.state === "string" ? act.state : undefined,
                 album: typeof act.assets?.large_text === "string" ? act.assets.large_text : undefined,
+                albumId,
+                artistId,
             };
         }
     }
@@ -109,13 +119,24 @@ definePlugin({
         },
     },
 
+    gatewaySend: {
+        PRESENCE_UPDATE(d: { activities?: unknown }) {
+            if (Array.isArray(d?.activities)) {
+                currentTrack = extractSpotify(d.activities);
+            }
+        },
+    },
+
     commands: [
         makeCommand("track", track => `https://open.spotify.com/track/${track.syncId}`),
         makeCommand("album", track =>
-            track.album
-                ? `https://open.spotify.com/search/${encodeURIComponent(track.album)}`
-                : `https://open.spotify.com/track/${track.syncId}`),
+            track.albumId
+                ? `https://open.spotify.com/album/${track.albumId}`
+                : track.album
+                    ? `https://open.spotify.com/search/${encodeURIComponent(track.album)}`
+                    : `https://open.spotify.com/track/${track.syncId}`),
         makeCommand("artist", track => {
+            if (track.artistId) return `https://open.spotify.com/artist/${track.artistId}`;
             const artist = track.state?.split(";")[0]?.trim();
             return artist
                 ? `https://open.spotify.com/search/${encodeURIComponent(artist)}`

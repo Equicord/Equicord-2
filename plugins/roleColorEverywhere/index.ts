@@ -2,7 +2,10 @@ import { getContextMessage } from "../viewRaw/messageContext";
 
 const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
+let running = false;
+
 function syncSlotMeta() {
+    if (!running) return;
     ui.messageDecorations.update("role-color-everywhere", {
         chatMentions: settings.store.chatMentions,
         colorChatMessages: settings.store.colorChatMessages,
@@ -98,10 +101,15 @@ function getTopColoredRole(
 
     const roles: any[] = Array.isArray(guild.roles) ? guild.roles : [];
     const colored = roles
-        .filter(r => roleIds.has(String(r?.id)) && Number(r?.color) > 0)
+        .filter(r => roleIds.has(String(r?.id)) && (Number(r?.color) > 0 || Number(r?.colors?.primary_color) > 0))
         .sort((a, b) => Number(b?.position ?? 0) - Number(a?.position ?? 0));
     if (!colored.length) return null;
-    return { name: String(colored[0].name || colored[0].id), hex: toHexColor(Number(colored[0].color)) };
+    const primaryNum = Number(colored[0].colors?.primary_color || colored[0].color);
+    const secondaryNum = Number(colored[0].colors?.secondary_color || 0);
+    const hex = secondaryNum > 0
+        ? `${toHexColor(primaryNum)} -> ${toHexColor(secondaryNum)}`
+        : toHexColor(primaryNum);
+    return { name: String(colored[0].name || colored[0].id), hex };
 }
 
 definePlugin({
@@ -118,6 +126,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         cleanups.push(
             ui.messageDecorations.add("role-color-everywhere", {
                 icon: "icons/PaintPalette.svg",
@@ -179,6 +188,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         while (cleanups.length) cleanups.pop()?.();
     },
 });

@@ -59,6 +59,16 @@ const settings = definePluginSettings({
                                 children: [
                                     {
                                         type: "button",
+                                        id: `profile-${id}`,
+                                        label: "Show Profile",
+                                        tooltip: `Show profile for ${name}`,
+                                        icon: "icons/Eye.svg",
+                                        variant: "secondary",
+                                        size: "small",
+                                        action: `profile:${id}`,
+                                    },
+                                    {
+                                        type: "button",
                                         id: `copy-${id}`,
                                         label: "Copy ID",
                                         tooltip: `Copy ID (${id})`,
@@ -126,6 +136,32 @@ const settings = definePluginSettings({
                 if ((page + 1) * pageSize < findBlocked(query).length) page++;
             } else if (action === "prev") {
                 page = Math.max(0, page - 1);
+            } else if (action.startsWith("profile:")) {
+                const id = action.slice(8);
+                const match = findBlocked(query).find(user => user.id === id);
+                if (!match) return;
+                void RestAPI.get<Record<string, any>>({ url: `/users/${id}/profile` })
+                    .then(res => {
+                        const u = res.body?.user ?? stores.user(id);
+                        const profile = res.body?.user_profile;
+                        const lines = [
+                            `User: ${match.name}`,
+                            `ID: ${id}`,
+                            u?.username ? `Username: @${u.username}` : null,
+                            profile?.pronouns ? `Pronouns: ${profile.pronouns}` : null,
+                            profile?.bio ? `Bio:\n${profile.bio}` : null,
+                        ].filter(Boolean);
+                        ui.modals.alert(`User Profile — ${match.name}`, lines.join("\n"));
+                    })
+                    .catch(() => {
+                        const u = stores.user(id);
+                        const lines = [
+                            `User: ${match.name}`,
+                            `ID: ${id}`,
+                            u?.username ? `Username: @${u.username}` : null,
+                        ].filter(Boolean);
+                        ui.modals.alert(`User Profile — ${match.name}`, lines.join("\n"));
+                    });
             } else if (action.startsWith("copy:")) {
                 const id = action.slice(5);
                 if (findBlocked(query).some(user => user.id === id)) {

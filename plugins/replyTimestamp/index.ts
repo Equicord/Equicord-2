@@ -1,6 +1,6 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { definePlugin, ui, stores, messages, native } = equicord;
+const { definePlugin, ui, stores, styles, messages, native } = equicord;
 
 const DISCORD_EPOCH = 1420070400000n;
 
@@ -16,14 +16,35 @@ function isSameDay(a: Date, b: Date): boolean {
         && a.getDate() === b.getDate();
 }
 
+function pad2(n: number): string {
+    return String(n).padStart(2, "0");
+}
+
+function safeFormatTime(date: Date): string {
+    try {
+        return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    } catch {
+        return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+    }
+}
+
+function safeFormatDateTime(date: Date): string {
+    try {
+        return date.toLocaleString();
+    } catch {
+        return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+    }
+}
+
 function formatReplyTimestamp(refDate: Date, baseDate: Date | null): string {
     if (baseDate && isSameDay(refDate, baseDate)) {
-        return refDate.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        return safeFormatTime(refDate);
     }
-    return refDate.toLocaleString();
+    return safeFormatDateTime(refDate);
 }
 
 let removeDeco: (() => void) | null = null;
+let removeStyle: (() => void) | null = null;
 
 definePlugin({
     name: "ReplyTimestamp",
@@ -32,18 +53,26 @@ definePlugin({
     authors: [{ name: "Kyuuhachi", id: "236588665420251137" }],
 
     start() {
+        removeStyle = styles.register(
+            "vc-reply-timestamp",
+            ".vc-reply-timestamp { margin-inline-end: 0.5rem; width: unset !important; }",
+        );
         removeDeco = ui.messageDecorations.add("reply-timestamp", {
             icon: "icons/Clock.svg",
             label: "Reply Timestamp",
             tooltip: "Show timestamp of replied message",
             async onClick(event) {
                 const msg = await getContextMessage(event);
-                const refMsg = msg?.referenced_message;
-                const refId = refMsg?.id
-                    ? String(refMsg.id)
+                const refChannelId = msg?.message_reference?.channel_id
+                    ? String(msg.message_reference.channel_id)
+                    : event.channelId || "";
+                const refId = msg?.referenced_message?.id
+                    ? String(msg.referenced_message.id)
                     : msg?.message_reference?.message_id
                         ? String(msg.message_reference.message_id)
                         : "";
+                const refMsg = msg?.referenced_message
+                    ?? (refChannelId && refId ? stores.message(refChannelId, refId) : undefined);
                 const refDate = refMsg?.timestamp
                     ? new Date(refMsg.timestamp)
                     : refId
@@ -67,7 +96,7 @@ definePlugin({
                     [
                         refId ? `Message ID: ${refId}` : "",
                         `Reply Preview: [${display}]`,
-                        `Local: ${refDate.toLocaleString()}`,
+                        `Local: ${safeFormatDateTime(refDate)}`,
                         `UTC: ${refDate.toISOString()}`,
                         `Discord tag (copied): ${discordTag}`,
                     ].filter(Boolean).join("\n"),
@@ -79,6 +108,8 @@ definePlugin({
     stop() {
         removeDeco?.();
         removeDeco = null;
+        removeStyle?.();
+        removeStyle = null;
     },
 
     commands: [

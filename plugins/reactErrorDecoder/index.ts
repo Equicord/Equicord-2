@@ -1,27 +1,42 @@
-const { definePlugin, messages } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { definePlugin, messages, ui, native } = equicord;
 
 const CODES_URL = "https://raw.githubusercontent.com/facebook/react/v18.3.1/scripts/error-codes/codes.json";
 let errorCodes: Record<string, string> | null = null;
+let fetchPromise: Promise<Record<string, string> | null> | null = null;
+let running = false;
+let removeMenu: (() => void) | undefined;
 
 async function ensureCodes(): Promise<Record<string, string> | null> {
     if (errorCodes) return errorCodes;
-    try {
-        const res = await fetch(CODES_URL);
-        if (res.ok) {
-            errorCodes = await res.json();
-        }
-    } catch {
-        // offline or unreachable
+    if (!fetchPromise) {
+        fetchPromise = fetch(CODES_URL)
+            .then(async res => {
+                if (!res.ok) return null;
+                const data = await res.json();
+                if (running && data && typeof data === "object") {
+                    errorCodes = data as Record<string, string>;
+                    return errorCodes;
+                }
+                return null;
+            })
+            .catch(() => null)
+            .finally(() => {
+                fetchPromise = null;
+            });
     }
-    return errorCodes;
+    return fetchPromise;
 }
 
 function parseErrorInput(rawArgs: string, args: readonly string[]): { code: string; extraArgs: string[]; } | null {
-    const first = args[0]?.trim();
-    if (!first) return null;
-    if (/^https?:\/\//i.test(first)) {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return null;
+
+    const urlMatch = trimmed.match(/https?:\/\/\S+/i);
+    if (urlMatch) {
         try {
-            const url = new URL(first);
+            const url = new URL(urlMatch[0]);
             const fromQuery = url.searchParams.get("invariant");
             const pathCode = url.pathname.match(/\/errors\/(\d+)/)?.[1];
             const code = fromQuery || pathCode;
@@ -33,8 +48,25 @@ function parseErrorInput(rawArgs: string, args: readonly string[]): { code: stri
             // fall through
         }
     }
+
+    const hashMatch = trimmed.match(/#(\d+)/);
+    if (hashMatch) {
+        return { code: hashMatch[1], extraArgs: args.slice(1) };
+    }
+
+    const first = args[0]?.trim();
+    if (!first) return null;
     const cleanCode = first.replace(/^#/, "");
+    if (!/^\d+$/.test(cleanCode)) return null;
     return { code: cleanCode, extraArgs: args.slice(1) };
+}
+
+function formatError(codes: Record<string, string> | null, code: string, extraArgs: readonly string[]): string {
+    const tpl = codes?.[code];
+    if (!tpl) return `Unknown React error code #${code}.`;
+    let idx = 0;
+    const decoded = tpl.replace(/%s/g, () => extraArgs[idx++] ?? "%s");
+    return `React Error #${code}: ${decoded}`;
 }
 
 definePlugin({
@@ -46,8 +78,34 @@ definePlugin({
         { name: "maisy", id: "257109471589957632" },
     ],
 
+    start() {
+        running = true;
+        void ensureCodes();
+        removeMenu = ui.contextMenus.add("message", {
+            id: "vc-decode-react-error",
+            label: "Decode React Error",
+            icon: "icons/Bug.svg",
+            async onClick(event) {
+                const msg = await getContextMessage(event);
+                const content = String(msg?.content ?? "");
+                const parsed = parseErrorInput(content, content.split(/\s+/));
+                if (!parsed) {
+                    native.showToast?.("No React error code or URL found in this message.", "info");
+                    return;
+                }
+                const codes = await ensureCodes();
+                const text = formatError(codes, parsed.code, parsed.extraArgs);
+                ui.modals.alert("React Error Decoder", text);
+            },
+        });
+    },
+
     stop() {
+        running = false;
+        removeMenu?.();
+        removeMenu = undefined;
         errorCodes = null;
+        fetchPromise = null;
     },
 
     commands: [
@@ -63,14 +121,7 @@ definePlugin({
                 }
                 const { code, extraArgs } = parsed;
                 void ensureCodes().then(codes => {
-                    const tpl = codes?.[code];
-                    if (!tpl) {
-                        messages.sendBotMessage(ctx.channelId, `Unknown React error code #${code}.`);
-                        return;
-                    }
-                    let idx = 0;
-                    const decoded = tpl.replace(/%s/g, () => extraArgs[idx++] ?? "%s");
-                    messages.sendBotMessage(ctx.channelId, `React Error #${code}: ${decoded}`);
+                    messages.sendBotMessage(ctx.channelId, formatError(codes, code, extraArgs));
                 });
                 return { cancel: true };
             },

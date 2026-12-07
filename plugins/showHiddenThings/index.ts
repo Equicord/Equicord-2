@@ -73,6 +73,9 @@ definePlugin({
         GUILD_CREATE(g: Record<string, any>) {
             if (grantReadOnlyModBits(g)) return g;
         },
+        GUILD_UPDATE(g: Record<string, any>) {
+            if (grantReadOnlyModBits(g)) return g;
+        },
         GUILD_ROLE_CREATE(data: Record<string, any>) {
             if (patchRole(data?.role, extraBits())) return data;
         },

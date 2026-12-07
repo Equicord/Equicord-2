@@ -100,8 +100,8 @@ definePlugin({
     commands: [
         {
             name: "toolbox",
-            description: "Inspect active Equicord UI extension slots, notifications, themes, and plugins",
-            usage: "/toolbox [notifications|themes|plugins]",
+            description: "Inspect active Equicord UI extension slots, notifications, themes, cloud sync, and plugins",
+            usage: "/toolbox [notifications|clearnotifs|themes|cloud|plugins]",
             execute(ctx) {
                 const sub = (ctx.args[0] || "").toLowerCase();
                 if (sub === "notifications" || sub === "notifs") {
@@ -114,6 +114,11 @@ definePlugin({
                     );
                     return { cancel: true };
                 }
+                if (sub === "clearnotifs") {
+                    notifications.clear();
+                    messages.sendBotMessage(ctx.channelId, "Equicord Toolbox: cleared notification log.");
+                    return { cancel: true };
+                }
                 if (sub === "themes") {
                     const themes = styles.listThemes();
                     messages.sendBotMessage(
@@ -122,7 +127,19 @@ definePlugin({
                     );
                     return { cancel: true };
                 }
+                if (sub === "cloud") {
+                    const st = cloud.status();
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        `Cloud Sync: ${st.authenticated ? (st.settingsSync ? `enabled (${st.direction})` : "authenticated, sync disabled") : "not authenticated"}${st.busy ? " (syncing...)" : ""}`,
+                    );
+                    return { cancel: true };
+                }
                 if (sub === "plugins") {
+                    if (!settings.store.showPluginMenu) {
+                        messages.sendBotMessage(ctx.channelId, "Plugins menu is hidden in EquicordToolbox settings.");
+                        return { cancel: true };
+                    }
                     const debug = native.getDebugInfo?.();
                     messages.sendBotMessage(
                         ctx.channelId,

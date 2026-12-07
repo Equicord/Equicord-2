@@ -9,17 +9,35 @@ interface CachedRename {
     at: number;
 }
 
-const recentRenames = new Map<string, CachedRename>();
-const recentAnonymised = new Map<string, number>();
+const recentRenames = new Map<string, CachedRename[]>();
+const recentAnonymised = new Map<string, number[]>();
 let removeBtn: (() => void) | null = null;
 
 function pruneCaches(now: number): void {
-    for (const [k, v] of recentRenames) {
-        if (now - v.at > CACHE_TTL_MS) recentRenames.delete(k);
+    for (const [k, list] of recentRenames) {
+        const kept = list.filter(v => now - v.at <= CACHE_TTL_MS);
+        if (kept.length) recentRenames.set(k, kept);
+        else recentRenames.delete(k);
     }
-    for (const [k, at] of recentAnonymised) {
-        if (now - at > CACHE_TTL_MS) recentAnonymised.delete(k);
+    for (const [k, list] of recentAnonymised) {
+        const kept = list.filter(at => now - at <= CACHE_TTL_MS);
+        if (kept.length) recentAnonymised.set(k, kept);
+        else recentAnonymised.delete(k);
     }
+}
+
+function pushMapQueue<T>(map: Map<string, T[]>, key: string, item: T): void {
+    const existing = map.get(key);
+    if (existing) existing.push(item);
+    else map.set(key, [item]);
+}
+
+function shiftMapQueue<T>(map: Map<string, T[]>, key: string): T | undefined {
+    const existing = map.get(key);
+    if (!existing || existing.length === 0) return undefined;
+    const item = existing.shift();
+    if (existing.length === 0) map.delete(key);
+    return item;
 }
 
 function syncButton(): void {
@@ -98,7 +116,10 @@ function anonymiseName(originalFileName: string): string {
             return addSpoiler(Date.now().toString() + ext);
         case 3: {
             const now = new Date();
-            const fmt = (settings.store.dateFormat || "YYYY-MM-DD_HH-mm-ss-SSS")
+            const rawFmt = typeof settings.store.dateFormat === "string"
+                ? settings.store.dateFormat
+                : "YYYY-MM-DD_HH-mm-ss-SSS";
+            const fmt = rawFmt
                 .replace(/YYYY/g, now.getFullYear().toString())
                 .replace(/MM/g, (now.getMonth() + 1).toString().padStart(2, "0"))
                 .replace(/DD/g, now.getDate().toString().padStart(2, "0"))
@@ -172,38 +193,41 @@ definePlugin({
         const now = Date.now();
         pruneCaches(now);
 
-        const attachMatch = req.url.match(/^\/channels\/(\d+)\/attachments$/);
+        const attachMatch = req.url.match(/^\/channels\/(\d+)\/attachments(?:\?|$)/);
         if (req.method === "POST" && attachMatch && Array.isArray(req.body.files)) {
             const channelId = attachMatch[1];
             for (const f of req.body.files) {
                 if (f && typeof f.filename === "string") {
                     const orig = f.filename;
                     const renamed = anonymiseName(orig);
-                    f.filename = renamed;
-                    recentRenames.set(`${channelId}:${orig}`, { anonymised: renamed, at: now });
-                    recentAnonymised.set(`${channelId}:${renamed}`, now);
+                    if (renamed !== orig) {
+                        f.filename = renamed;
+                        pushMapQueue(recentRenames, `${channelId}:${orig}`, { anonymised: renamed, at: now });
+                        pushMapQueue(recentAnonymised, `${channelId}:${renamed}`, now);
+                    }
                 }
             }
             return;
         }
 
-        const msgMatch = req.url.match(/^\/channels\/(\d+)\/messages(?:\/\d+)?$/);
+        const msgMatch = req.url.match(/^\/channels\/(\d+)\/messages(?:\/\d+)?(?:\?|$)/);
         if (msgMatch && Array.isArray(req.body.attachments)) {
             const channelId = msgMatch[1];
             for (const att of req.body.attachments) {
                 if (att && typeof att.filename === "string") {
                     const alreadyKey = `${channelId}:${att.filename}`;
-                    if (recentAnonymised.has(alreadyKey)) {
-                        recentAnonymised.delete(alreadyKey);
+                    if (shiftMapQueue(recentAnonymised, alreadyKey) !== undefined) {
                         continue;
                     }
-                    const cached = recentRenames.get(alreadyKey);
+                    const cached = shiftMapQueue(recentRenames, alreadyKey);
                     if (cached) {
                         att.filename = cached.anonymised;
-                        recentRenames.delete(alreadyKey);
                         continue;
                     }
-                    att.filename = anonymiseName(att.filename);
+                    const renamed = anonymiseName(att.filename);
+                    if (renamed !== att.filename) {
+                        att.filename = renamed;
+                    }
                 }
             }
         }

@@ -216,14 +216,14 @@ definePlugin({
             applyGuildSettingsEntry(data);
         },
         MESSAGE_CREATE(data: Record<string, any>) {
-            if (!data?.channel_id) return;
+            if (!data?.channel_id || data.guild_id) return;
             const cid = String(data.channel_id);
             const ch = stores.channel(cid);
             if (ch && !isPrivateChannel(ch)) return;
             recordMessage(cid, data);
         },
         MESSAGE_UPDATE(data: Record<string, any>) {
-            if (!data?.channel_id || !data?.id) return;
+            if (!data?.channel_id || !data?.id || data.guild_id) return;
             const cid = String(data.channel_id);
             const existing = latestByChannel.get(cid);
             if (existing && existing.messageId === String(data.id)) {
@@ -234,9 +234,12 @@ definePlugin({
         MESSAGE_DELETE(data: Record<string, any>) {
             if (!data?.channel_id || !data?.id) return;
             const cid = String(data.channel_id);
+            const deletedId = String(data.id);
             const existing = latestByChannel.get(cid);
-            if (existing && existing.messageId === String(data.id)) {
+            if (existing && existing.messageId === deletedId) {
                 latestByChannel.delete(cid);
+                const fallback = stores.messages(cid, 5).find(m => m?.id && String(m.id) !== deletedId);
+                if (fallback) recordMessage(cid, fallback);
             }
         },
     },
@@ -256,9 +259,26 @@ definePlugin({
                     .sort((a, b) => b[1].at - a[1].at)
                     .slice(0, 10);
 
-                const lines = entries.map(([, info]) =>
-                    `• [${formatRelativeTime(info.at)}] ${info.author}: ${info.content.slice(0, 60)}`
-                );
+                const lines = entries.map(([cid, info]) => {
+                    const ch = stores.channel(cid);
+                    if (ch?.type === 1 && ch.recipients?.[0]?.system) {
+                        return `• [${formatRelativeTime(info.at)}] Official Discord Message`;
+                    }
+                    return `• [${formatRelativeTime(info.at)}] ${info.author}: ${info.content.slice(0, 60)}`;
+                });
+                if (!lines.length) {
+                    const fallbackDms = stores.channels()
+                        .filter(c => c?.id && !c.guild_id && (c.type === 1 || c.type === 3))
+                        .filter(c => !(settings.store.hideMuted && mutedDmChannels.has(String(c.id))))
+                        .slice(0, 10);
+                    for (const ch of fallbackDms) {
+                        if (ch.type === 1 && ch.recipients?.[0]?.system) {
+                            lines.push("• Official Discord Message");
+                        } else if (ch.type === 3 && Array.isArray(ch.recipients)) {
+                            lines.push(`• ${ch.name || "Group DM"}: ${ch.recipients.length + 1} Members`);
+                        }
+                    }
+                }
                 messages.sendBotMessage(
                     ctx.channelId,
                     lines.length ? `Recent DM previews:\n${lines.join("\n")}` : "No DM messages previewed yet.",

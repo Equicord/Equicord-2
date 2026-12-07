@@ -1,6 +1,22 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { definePlugin, native, stores, ui } = equicord;
+const { definePlugin, native, stores, ui, styles } = equicord;
+
+const INROLE_CSS = `.vc-inrole-member-list {
+    max-height: 400px;
+    margin-top: 10px;
+    margin-bottom: 13px;
+    overflow-x: hidden;
+}
+.vc-inrole-modal-member {
+    margin: 11px 0;
+}
+.vc-inrole-header {
+    padding-top: 15px;
+}
+.vc-inrole-close {
+    margin-left: auto;
+}`;
 
 const channelToGuild = new Map<string, string>();
 const guildRoles = new Map<string, Map<string, string>>(); // guildId -> (roleId -> roleName)
@@ -119,6 +135,7 @@ definePlugin({
     start() {
         hydrateFromStores();
         cleanups.push(
+            styles.register("vc-inrole", INROLE_CSS),
             ui.contextMenus.add("dev-context", {
                 id: "vc-view-inrole",
                 label: "View Members in Role",
@@ -145,12 +162,14 @@ definePlugin({
                     }
                     const msg = await getContextMessage(event);
                     const content = typeof msg?.content === "string" ? msg.content : "";
-                    const roleMatch = content.match(/<@&(\d+)>/);
-                    if (!roleMatch) {
+                    const roleMatches = Array.from(content.matchAll(/<@&(\d+)>/g));
+                    if (!roleMatches.length) {
                         native.showToast?.("InRole: this message does not mention a role.", "info");
                         return;
                     }
-                    showRoleMembers(guildId, roleMatch[1], true);
+                    const roles = getRolesMap(guildId);
+                    const matchedRoleId = roleMatches.map(m => m[1]).find(id => roles.has(id)) ?? roleMatches[0][1];
+                    showRoleMembers(guildId, matchedRoleId, true);
                 },
             }),
         );
@@ -219,6 +238,22 @@ definePlugin({
                 for (const m of chunk.members) recordMember(chunk.guild_id, m);
             }
         },
+        GUILD_MEMBER_LIST_UPDATE(data: { guild_id?: string; ops?: Array<{ item?: { member?: Record<string, any>; }; items?: Array<{ member?: Record<string, any>; }>; }>; }) {
+            if (typeof data?.guild_id !== "string" || !Array.isArray(data.ops)) return;
+            for (const op of data.ops) {
+                if (op?.item?.member) recordMember(data.guild_id, op.item.member);
+                if (Array.isArray(op?.items)) {
+                    for (const entry of op.items) {
+                        if (entry?.member) recordMember(data.guild_id, entry.member);
+                    }
+                }
+            }
+        },
+        MESSAGE_CREATE(msg: Record<string, any>) {
+            if (typeof msg?.guild_id === "string" && msg?.author && msg?.member) {
+                recordMember(msg.guild_id, { ...msg.member, user: msg.author });
+            }
+        },
     },
 
     commands: [
@@ -235,7 +270,7 @@ definePlugin({
                 const query = raw.replace(/^<@&(\d+)>$/, "$1");
                 const guildId = resolveGuildId(ctx.channelId);
                 if (!guildId) {
-                    native.showToast?.("InRole: /inrole only works inside a server channel.");
+                    native.showToast?.("Make sure that you are in a server.");
                     return { cancel: true };
                 }
 

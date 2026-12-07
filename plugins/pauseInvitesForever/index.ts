@@ -111,12 +111,19 @@ definePlugin({
             recordGuild(g);
         },
         GUILD_DELETE(g: { id?: string }) {
-            if (typeof g?.id === "string") guildFeatures.delete(g.id);
+            if (typeof g?.id !== "string") return;
+            guildFeatures.delete(g.id);
+            for (const [cid, gid] of channelToGuild) {
+                if (gid === g.id) channelToGuild.delete(cid);
+            }
         },
         CHANNEL_CREATE(ch: { id?: string; guild_id?: string }) {
             if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
                 channelToGuild.set(ch.id, ch.guild_id);
             }
+        },
+        CHANNEL_DELETE(ch: { id?: string }) {
+            if (typeof ch?.id === "string") channelToGuild.delete(ch.id);
         },
     },
 

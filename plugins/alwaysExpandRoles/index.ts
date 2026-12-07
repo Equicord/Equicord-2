@@ -51,8 +51,11 @@ definePlugin({
                     let member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === String(userId));
                     if (!member) {
                         try {
-                            const res = await RestAPI.get<Record<string, any>>(`/guilds/${guild.id}/members/${userId}`);
-                            if (res.ok && res.body) member = res.body;
+                            const res = await RestAPI.get<Record<string, any>>({
+                                url: `/users/${userId}/profile`,
+                                query: { guild_id: String(guild.id) },
+                            });
+                            if (res.ok && res.body?.guild_member) member = res.body.guild_member;
                         } catch {
                             // Role details may be unavailable when offline.
                         }

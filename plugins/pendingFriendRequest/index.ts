@@ -2,7 +2,8 @@ const { definePlugin, RestAPI, native, stores, ui } = equicord;
 
 const OUTGOING_REQUEST = 4;
 const outgoing = new Map<string, string>(); // userId -> username
-let removeMenu: (() => void) | null = null;
+const inFlight = new Set<string>();
+const cleanups: (() => void)[] = [];
 
 function isOutgoingFriendRequest(userId: string): boolean {
     return outgoing.has(userId) || stores.relationship(userId)?.type === OUTGOING_REQUEST;
@@ -13,13 +14,25 @@ function cancelOutgoingFriendRequest(userId: string): void {
         native.showToast?.("No outgoing friend request found for this user.", "info");
         return;
     }
+    if (inFlight.has(userId)) return;
+    inFlight.add(userId);
     const label = outgoing.get(userId) ?? stores.user(userId)?.username ?? userId;
     RestAPI.del({ url: `/users/@me/relationships/${userId}` })
         .then(() => {
             outgoing.delete(userId);
             native.showToast?.(`Cancelled friend request to ${label}.`, "success");
         })
-        .catch(() => native.showToast?.("Failed to cancel friend request.", "danger"));
+        .catch(() => native.showToast?.("Failed to cancel friend request.", "danger"))
+        .finally(() => inFlight.delete(userId));
+}
+
+function updateRelationship(r: { id?: string; type?: number; user?: { username?: string } }): void {
+    if (typeof r?.id !== "string") return;
+    if (r.type === OUTGOING_REQUEST) {
+        outgoing.set(r.id, r.user?.username ?? stores.user(r.id)?.username ?? r.id);
+    } else {
+        outgoing.delete(r.id);
+    }
 }
 
 definePlugin({
@@ -29,22 +42,39 @@ definePlugin({
     tags: ["Utility"],
 
     start() {
-        removeMenu = ui.contextMenus.add("user-context", {
-            id: "vc-cancel-outgoing-friend-request",
-            label: "Cancel Outgoing Friend Request",
-            icon: "icons/UserMinus.svg",
-            danger: true,
-            onClick(event) {
-                if (!event.userId) return;
-                cancelOutgoingFriendRequest(event.userId);
-            },
-        });
+        cleanups.splice(0).forEach(fn => fn());
+        for (const navId of ["user-profile-overflow-menu", "user-context"] as const) {
+            cleanups.push(
+                ui.contextMenus.add(navId, {
+                    id: "vc-cancel-outgoing-friend-request",
+                    label: "Cancel Outgoing Friend Request",
+                    icon: "icons/UserMinus.svg",
+                    danger: true,
+                    onClick(event) {
+                        if (!event.userId) return;
+                        cancelOutgoingFriendRequest(event.userId);
+                    },
+                }),
+            );
+        }
+        cleanups.push(
+            ui.profileSections.add("vc-cancel-outgoing-friend-request-profile", {
+                label: "Cancel Outgoing Friend Request",
+                tooltip: "Cancel Outgoing Friend Request",
+                icon: "icons/UserMinus.svg",
+                color: "danger",
+                onClick(event) {
+                    if (!event.userId) return;
+                    cancelOutgoingFriendRequest(event.userId);
+                },
+            }),
+        );
     },
 
     stop() {
-        removeMenu?.();
-        removeMenu = null;
+        cleanups.splice(0).forEach(fn => fn());
         outgoing.clear();
+        inFlight.clear();
     },
 
     gateway: {
@@ -65,12 +95,10 @@ definePlugin({
             }
         },
         RELATIONSHIP_ADD(r: { id?: string; type?: number; user?: { username?: string } }) {
-            if (typeof r?.id !== "string") return;
-            if (r.type === OUTGOING_REQUEST) {
-                outgoing.set(r.id, r.user?.username ?? stores.user(r.id)?.username ?? r.id);
-            } else {
-                outgoing.delete(r.id);
-            }
+            updateRelationship(r);
+        },
+        RELATIONSHIP_UPDATE(r: { id?: string; type?: number; user?: { username?: string } }) {
+            updateRelationship(r);
         },
         RELATIONSHIP_REMOVE(r: { id?: string }) {
             if (typeof r?.id === "string") outgoing.delete(r.id);

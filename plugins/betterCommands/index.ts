@@ -72,7 +72,13 @@ definePlugin({
                         }
 
                         if (userId) {
-                            const target = stores.user(userId);
+                            let target = stores.user(userId);
+                            if (!target) {
+                                try {
+                                    const userRes = await RestAPI.get<Record<string, any>>({ url: `/users/${userId}` });
+                                    if (userRes.ok && userRes.body) target = userRes.body;
+                                } catch { }
+                            }
                             const url = target?.bot
                                 ? `/applications/${userId}/commands`
                                 : "/users/@me/application-command-index";

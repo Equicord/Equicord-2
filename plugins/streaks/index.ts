@@ -1,4 +1,19 @@
-const { OptionType, definePlugin, definePluginSettings, storage, stores, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, styles, ui } = equicord;
+
+const STREAKS_CSS = `
+.vc-streaks-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: 4px;
+    vertical-align: middle;
+}
+.vc-streaks-count {
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1;
+}
+`;
 
 interface StreakRecord {
     count: number;
@@ -23,19 +38,32 @@ const STREAK_THRESHOLDS = {
 } as const;
 
 let selfId: string | null = null;
+let disposeStyle: (() => void) | null = null;
 const dmRecipients = new Map<string, string>(); // channelId -> other userId
 const userNames = new Map<string, string>();
 const memberDecorators = new Map<string, () => void>();
-const messageDecorators: (() => void)[] = [];
+const messageDecorators = new Map<string, { targetUserId: string; dispose: () => void }>();
 
 function dayKey(ts = Date.now()): string {
-    return new Date(ts).toISOString().slice(0, 10);
+    const d = new Date(ts);
+    try {
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, "0");
+        const day = String(d.getDate()).padStart(2, "0");
+        if (Number.isFinite(y)) return `${y}-${m}-${day}`;
+    } catch {}
+    return d.toISOString().slice(0, 10);
 }
 
 function prevDayKey(day: string): string {
     const d = new Date(`${day}T00:00:00Z`);
     d.setUTCDate(d.getUTCDate() - 1);
     return d.toISOString().slice(0, 10);
+}
+
+function isStreakValid(rec?: StreakRecord, today = dayKey()): boolean {
+    if (!rec || rec.count < 1 || !rec.lastDay) return false;
+    return rec.lastDay === today || rec.lastDay === prevDayKey(today);
 }
 
 function loadStreaks(): Record<string, StreakRecord> {
@@ -63,7 +91,7 @@ function isStreakActiveToday(rec: StreakRecord, today = dayKey()): boolean {
 
 function syncMemberBadge(userId: string, rec?: StreakRecord) {
     const existing = memberDecorators.get(userId);
-    if (!rec || rec.count < 1) {
+    if (!isStreakValid(rec) || !rec) {
         if (existing) {
             existing();
             memberDecorators.delete(userId);
@@ -86,36 +114,65 @@ function syncMemberBadge(userId: string, rec?: StreakRecord) {
     }
 }
 
+function syncMessageDecorationsFor(userId?: string) {
+    const map = loadStreaks();
+    for (const [messageId, entry] of messageDecorators.entries()) {
+        if (userId && entry.targetUserId !== userId) continue;
+        const rec = map[entry.targetUserId];
+        if (!isStreakValid(rec) || !rec) {
+            entry.dispose();
+            messageDecorators.delete(messageId);
+            continue;
+        }
+        const active = isStreakActiveToday(rec);
+        ui.messageDecorations.update(`streak-${messageId}`, {
+            icon: "icons/Fire.svg",
+            label: String(rec.count),
+            tooltip: `${rec.count} day streak`,
+            color: active ? colorFor(rec.count) : "muted",
+        }, messageId);
+    }
+}
+
 function syncAllMemberBadges() {
     const map = loadStreaks();
     for (const [uid, rec] of Object.entries(map)) {
         syncMemberBadge(uid, rec);
     }
+    syncMessageDecorationsFor();
 }
 
 function clearAllDecorations() {
     for (const dispose of memberDecorators.values()) dispose();
     memberDecorators.clear();
-    while (messageDecorators.length) messageDecorators.pop()?.();
+    for (const entry of messageDecorators.values()) entry.dispose();
+    messageDecorators.clear();
 }
 
 function attachMessageDecoration(messageId: string, targetUserId: string) {
     const rec = loadStreaks()[targetUserId];
-    if (!rec || rec.count < 1) return;
+    if (!isStreakValid(rec) || !rec) return;
 
-    while (messageDecorators.length >= MAX_DECORATIONS) {
-        messageDecorators.shift()?.();
+    const prev = messageDecorators.get(messageId);
+    if (prev) {
+        prev.dispose();
+        messageDecorators.delete(messageId);
+    }
+    while (messageDecorators.size >= MAX_DECORATIONS) {
+        const oldest = messageDecorators.keys().next().value;
+        if (!oldest) break;
+        messageDecorators.get(oldest)?.dispose();
+        messageDecorators.delete(oldest);
     }
 
     const active = isStreakActiveToday(rec);
-    messageDecorators.push(
-        ui.messageDecorations.add(`streak-${messageId}`, {
-            icon: "icons/Fire.svg",
-            label: String(rec.count),
-            tooltip: `${rec.count} day streak`,
-            color: active ? colorFor(rec.count) : "muted",
-        }, messageId),
-    );
+    const dispose = ui.messageDecorations.add(`streak-${messageId}`, {
+        icon: "icons/Fire.svg",
+        label: String(rec.count),
+        tooltip: `${rec.count} day streak`,
+        color: active ? colorFor(rec.count) : "muted",
+    }, messageId);
+    messageDecorators.set(messageId, { targetUserId, dispose });
 }
 
 function hydrateDmChannel(ch: any) {
@@ -172,6 +229,7 @@ function recordDmExchange(otherId: string, fromSelf: boolean, now = Date.now()):
     map[otherId] = rec;
     saveStreaks(map);
     syncMemberBadge(otherId, rec);
+    syncMessageDecorationsFor(otherId);
 }
 
 const settings = definePluginSettings({
@@ -180,7 +238,7 @@ const settings = definePluginSettings({
         description: "Log in or out of the Streaks API.",
         render: (): Equicord.UiNode => {
             const active = storage.get<boolean>(AUTH_KEY, true);
-            const entries = Object.entries(loadStreaks()).filter(([, r]) => r.count > 0);
+            const entries = Object.entries(loadStreaks()).filter(([, r]) => isStreakValid(r));
             const children: Equicord.UiNode[] = [
                 {
                     type: "row",
@@ -290,12 +348,15 @@ definePlugin({
     settings,
 
     start() {
+        disposeStyle = styles.register("streaks", STREAKS_CSS);
         selfId = stores.me()?.id ?? null;
         for (const ch of stores.channels()) hydrateDmChannel(ch);
         syncAllMemberBadges();
     },
 
     stop() {
+        disposeStyle?.();
+        disposeStyle = null;
         clearAllDecorations();
         selfId = null;
         dmRecipients.clear();

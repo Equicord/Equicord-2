@@ -59,12 +59,14 @@ function stripQuotes(s: string): string {
 }
 
 function renderTag(tag: Tag, rawArgs: string): { content: string; ephemeral: boolean; } {
+    const knownArgs = new Set(parseTagArguments(tag.message).map(a => a.name));
     const provided = new Map<string, string>();
     const positional: string[] = [];
     let ephemeral = false;
 
     for (const token of tokenizeArgs(rawArgs.trim())) {
         const eq = token.indexOf("=");
+        const colon = token.indexOf(":");
         if (eq > 0 && !token.startsWith("\"") && !token.startsWith("'")) {
             const key = token.slice(0, eq).toLowerCase();
             const val = stripQuotes(token.slice(eq + 1));
@@ -73,6 +75,18 @@ function renderTag(tag: Tag, rawArgs: string): { content: string; ephemeral: boo
             } else {
                 provided.set(key, val);
             }
+        } else if (colon > 0 && !token.startsWith("\"") && !token.startsWith("'")) {
+            const key = token.slice(0, colon).toLowerCase();
+            if (key === "ephemeral" || knownArgs.has(key)) {
+                const val = stripQuotes(token.slice(colon + 1));
+                if (key === "ephemeral") {
+                    ephemeral = val.toLowerCase() === "true" || val === "1";
+                } else {
+                    provided.set(key, val);
+                }
+                continue;
+            }
+            positional.push(stripQuotes(token));
         } else {
             positional.push(stripQuotes(token));
         }
@@ -86,7 +100,11 @@ function renderTag(tag: Tag, rawArgs: string): { content: string; ephemeral: boo
             const defaultValue = eqIdx === -1 ? undefined : expr.slice(eqIdx + 1).trim();
             const key = rawKey.toLowerCase();
             if (provided.has(key)) return provided.get(key)!;
-            if (posIdx < positional.length) return positional[posIdx++];
+            if (posIdx < positional.length) {
+                const val = positional[posIdx++];
+                provided.set(key, val);
+                return val;
+            }
             return defaultValue ?? fullMatch;
         })
         .replace(/\\n/g, "\n");
@@ -374,7 +392,7 @@ definePlugin({
         {
             name: "tags",
             description: "Manage all custom commands",
-            usage: "/tags <create <name> <message>|list|delete <name>>",
+            usage: "/tags <create <name> <message>|list|delete <name>|preview <name> [args]>",
             execute(ctx) {
                 const sub = (ctx.args[0] || "list").toLowerCase();
 
@@ -421,7 +439,26 @@ definePlugin({
                     return { cancel: true };
                 }
 
-                messages.sendBotMessage(ctx.channelId, "Usage: /tags <create <name> <message>|list|delete <name>>");
+                if (sub === "preview") {
+                    const rest = ctx.rawArgs.trim().replace(/^preview\s*/i, "");
+                    const spaceIdx = rest.search(/\s/);
+                    const rawName = (spaceIdx === -1 ? rest : rest.slice(0, spaceIdx)).toLowerCase().replace(/^\/+/, "");
+                    const tagArgs = spaceIdx === -1 ? "" : rest.slice(spaceIdx + 1).trim();
+                    if (!rawName) {
+                        messages.sendBotMessage(ctx.channelId, "Usage: /tags preview <tag-name> [args]");
+                        return { cancel: true };
+                    }
+                    const tag = getTagsMap()[rawName];
+                    if (!tag) {
+                        messages.sendBotMessage(ctx.channelId, `A Tag with the name **${rawName}** does not exist!`);
+                        return { cancel: true };
+                    }
+                    const { content } = renderTag(tag, tagArgs);
+                    messages.sendBotMessage(ctx.channelId, content);
+                    return { cancel: true };
+                }
+
+                messages.sendBotMessage(ctx.channelId, "Usage: /tags <create <name> <message>|list|delete <name>|preview <name> [args]>");
                 return { cancel: true };
             },
         },

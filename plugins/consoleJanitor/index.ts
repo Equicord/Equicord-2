@@ -50,8 +50,22 @@ const NOISY_PATTERNS = [
     "Slow dispatch on",
 ];
 
-type ConsoleMethod = "log" | "info" | "warn" | "error" | "debug";
+type ConsoleMethod = keyof AllowLevels;
 let origConsole: Partial<Record<ConsoleMethod, (...args: unknown[]) => void>> | null = null;
+
+function formatArgsForFilter(args: unknown[]): string {
+    return args
+        .map(a => {
+            if (typeof a === "string") return a;
+            if (a instanceof Error) return a.message || String(a);
+            if (a && typeof a === "object" && "message" in a && typeof (a as { message?: unknown; }).message === "string") {
+                return (a as { message: string; }).message;
+            }
+            return "";
+        })
+        .filter(Boolean)
+        .join(" ");
+}
 
 const settings = definePluginSettings({
     disableLoggers: {
@@ -94,12 +108,12 @@ const settings = definePluginSettings({
                 ],
             };
         },
-        onAction(action: string) {
+        onAction(action: string, value?: string) {
             if (action.startsWith("toggle:")) {
                 const lvl = action.slice(7) as keyof AllowLevels;
                 if (!LEVEL_KEYS.includes(lvl)) return;
                 const levels = loadAllowLevels();
-                levels[lvl] = !levels[lvl];
+                levels[lvl] = value === "true" ? true : value === "false" ? false : !levels[lvl];
                 storage.set(LEVELS_KEY, levels as unknown as Equicord.Json);
             }
         },
@@ -119,22 +133,24 @@ definePlugin({
     start() {
         rebuildWhitelist(settings.store.whitelistedLoggers);
         try {
-            const methods: ConsoleMethod[] = ["log", "info", "warn", "error", "debug"];
+            const c = console as Record<string, unknown>;
+            const methods: ConsoleMethod[] = ["log", "info", "warn", "error", "debug", "trace"];
             const saved: Partial<Record<ConsoleMethod, (...args: unknown[]) => void>> = {};
             for (const method of methods) {
-                const fn = console[method];
+                const fn = c[method];
                 if (typeof fn !== "function") continue;
-                saved[method] = fn;
-                console[method] = (...args: unknown[]) => {
-                    const text = args.map(a => (typeof a === "string" ? a : "")).join(" ");
+                saved[method] = fn as (...args: unknown[]) => void;
+                c[method] = (...args: unknown[]) => {
+                    const text = formatArgsForFilter(args);
                     if (NOISY_PATTERNS.some(pattern => text.includes(pattern))) return;
+                    if (text.includes("EADDRINUSE") && text.includes("RPCServer:WSS")) return;
                     if (settings.store.disableSpotifyLogger && /\bSpotify\b/.test(text)) return;
                     if (settings.store.disableLoggers) {
                         const tagMatch = /^\[([^\]]+)\]/.exec(text.trim());
                         const loggerName = tagMatch?.[1] ?? "";
                         if (!shouldLog(loggerName, method)) return;
                     }
-                    fn.apply(console, args);
+                    (fn as (...a: unknown[]) => void).apply(console, args);
                 };
             }
             origConsole = saved;
@@ -146,8 +162,9 @@ definePlugin({
     stop() {
         if (origConsole) {
             try {
+                const c = console as Record<string, unknown>;
                 for (const [method, fn] of Object.entries(origConsole) as [ConsoleMethod, (...args: unknown[]) => void][]) {
-                    if (fn) console[method] = fn;
+                    if (fn) c[method] = fn;
                 }
             } catch {
                 // ignore read-only console

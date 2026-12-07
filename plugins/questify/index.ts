@@ -1,15 +1,60 @@
-const { OptionType, definePlugin, definePluginSettings, ui, messages, RestAPI, native, notifications } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, RestAPI, native, notifications, audio } = equicord;
 
 const DEFAULT_QUEST_TILE_UNCLAIMED_COLOR = 2842239;
 const DEFAULT_QUEST_TILE_CLAIMED_COLOR = 6105983;
 const DEFAULT_QUEST_TILE_IGNORED_COLOR = 8334124;
 const DEFAULT_QUEST_TILE_EXPIRED_COLOR = 2368553;
 
+const VIDEO_QUEST_LEEWAY = 24;
+const VIDEO_TASKS = new Set(["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"]);
+const PLAY_TASKS = new Set(["PLAY_ON_DESKTOP", "PLAY_ON_XBOX", "PLAY_ON_PLAYSTATION", "PLAY_ACTIVITY"]);
+
+type QuestStatusGroup = "UNCLAIMED" | "CLAIMED" | "IGNORED" | "EXPIRED";
+type QuestTermField = "all" | "questName" | "gameTitle" | "gamePublisher";
+
+interface ActiveAutoComplete {
+    questId: string;
+    questName: string;
+    taskType: string;
+    kind: "watch" | "play";
+    target: number;
+    progress: number;
+    cancelled: boolean;
+    timer: number | null;
+}
+
+const TERM_PREFIX_FIELDS: Record<string, Exclude<QuestTermField, "all">> = {
+    name: "questName",
+    quest: "questName",
+    game: "gameTitle",
+    title: "gameTitle",
+    pub: "gamePublisher",
+    publisher: "gamePublisher",
+};
+
+const VALID_REWARD_TYPES = new Set([1, 2, 3, 4, 5]);
+const VALID_TASK_TYPES = new Set([
+    "WATCH_VIDEO",
+    "WATCH_VIDEO_ON_MOBILE",
+    "ACHIEVEMENT_IN_ACTIVITY",
+    "ACHIEVEMENT_IN_GAME",
+    "PLAY_ACTIVITY",
+    "PLAY_ON_DESKTOP",
+    "PLAY_ON_DESKTOP_V2",
+    "STREAM_ON_DESKTOP",
+    "PLAY_ON_PLAYSTATION",
+    "PLAY_ON_XBOX",
+]);
+
+let running = false;
 let searchQuery = "";
 let removeBtn: (() => void) | null = null;
+const cleanups: (() => void)[] = [];
 let fetchTimer: number | null = null;
 const knownQuestIds = new Set<string>();
 const notifiedCompletedQuests = new Set<string>();
+const questCache = new Map<string, any>();
+const activeAutoCompletes = new Map<string, ActiveAutoComplete>();
 let initialFetchDone = false;
 
 function getIgnoredSet(): Set<string> {
@@ -27,28 +72,199 @@ function addIgnoredId(questId: string): void {
     settings.store.ignoredQuestIDs = { questIDs: Array.from(set) };
 }
 
-function parseTerms(raw: string): string[] {
-    return (raw || "")
-        .split(",")
-        .map(s => s.trim().toLowerCase())
-        .filter(Boolean);
+function removeIgnoredId(questId: string): void {
+    const set = getIgnoredSet();
+    if (set.delete(questId)) {
+        settings.store.ignoredQuestIDs = { questIDs: Array.from(set) };
+    }
 }
 
-function matchesTerms(quest: any, terms: string[]): boolean {
+function normalizeQuestName(quest: any): string {
+    const raw = String(quest?.config?.messages?.quest_name ?? quest?.config?.messages?.questName ?? quest?.id ?? "Unknown").trim();
+    return raw.toUpperCase().endsWith("QUEST") ? raw.slice(0, -5).trim() : raw;
+}
+
+function parseTerms(raw: string): Array<{ field: QuestTermField; value: string }> {
+    const parsed: Array<{ field: QuestTermField; value: string }> = [];
+    for (const entry of String(raw || "").split(",")) {
+        const trimmed = entry.trim().toLowerCase();
+        if (!trimmed) continue;
+        const colonIdx = trimmed.indexOf(":");
+        if (colonIdx > 0) {
+            const prefix = trimmed.slice(0, colonIdx);
+            const field = Object.prototype.hasOwnProperty.call(TERM_PREFIX_FIELDS, prefix)
+                ? TERM_PREFIX_FIELDS[prefix]
+                : null;
+            if (field) {
+                const value = trimmed.slice(colonIdx + 1).trim();
+                if (value) parsed.push({ field, value });
+                continue;
+            }
+        }
+        parsed.push({ field: "all", value: trimmed });
+    }
+    return parsed;
+}
+
+function matchesTerms(quest: any, rawTerms: string): boolean {
+    const terms = parseTerms(rawTerms);
     if (!terms.length) return false;
-    const haystack = [
-        quest?.config?.messages?.quest_name,
-        quest?.config?.messages?.game_title,
-        quest?.config?.application?.name,
-        quest?.id,
-    ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-    return terms.some(term => haystack.includes(term));
+    const msgs = quest?.config?.messages ?? {};
+    const fields = {
+        questName: String(msgs.quest_name ?? msgs.questName ?? "").toLowerCase(),
+        gameTitle: String(msgs.game_title ?? msgs.gameTitle ?? quest?.config?.application?.name ?? "").toLowerCase(),
+        gamePublisher: String(msgs.game_publisher ?? msgs.gamePublisher ?? "").toLowerCase(),
+    };
+    return terms.some(({ field, value }) =>
+        field === "all"
+            ? fields.questName.includes(value) || fields.gameTitle.includes(value) || fields.gamePublisher.includes(value)
+            : fields[field].includes(value),
+    );
+}
+
+function canonicalCombinationSet(combos: unknown): Set<string> {
+    const out = new Set<string>();
+    if (!Array.isArray(combos)) return out;
+    for (const raw of combos) {
+        if (typeof raw !== "string") continue;
+        const idx = raw.indexOf(":");
+        if (idx === -1) continue;
+        const a = raw.slice(0, idx);
+        const b = raw.slice(idx + 1);
+        const aNum = Number(a);
+        const bNum = Number(b);
+        if (VALID_REWARD_TYPES.has(aNum) && VALID_TASK_TYPES.has(b)) {
+            out.add(`${aNum}:${b}`);
+        } else if (VALID_TASK_TYPES.has(a) && VALID_REWARD_TYPES.has(bNum)) {
+            out.add(`${bNum}:${a}`);
+        }
+    }
+    return out;
+}
+
+function getQuestTasks(quest: any): Array<{ type: string; target: number; applications?: Array<{ id?: string }> }> {
+    const taskCfg = quest?.config?.task_config_v2 ?? quest?.config?.taskConfigV2 ?? quest?.config?.task_config;
+    const tasksObj = taskCfg?.tasks;
+    if (!tasksObj || typeof tasksObj !== "object") return [];
+    return Object.entries(tasksObj).map(([k, v]: [string, any]) => ({
+        type: String(v?.type ?? k),
+        target: Number(v?.target ?? 0),
+        applications: Array.isArray(v?.applications) ? v.applications : undefined,
+    }));
+}
+
+function getQuestRewardTypes(quest: any): number[] {
+    const rewards = quest?.config?.rewards_config?.rewards ?? quest?.config?.rewardsConfig?.rewards ?? [];
+    if (!Array.isArray(rewards)) return [];
+    return rewards.map((r: any) => Number(r?.type)).filter(n => Number.isFinite(n));
+}
+
+function matchesCombinations(quest: any, combos: unknown): boolean {
+    const set = canonicalCombinationSet(combos);
+    if (!set.size) return false;
+    const rewards = getQuestRewardTypes(quest);
+    const tasks = getQuestTasks(quest).map(t => t.type);
+    if (!rewards.length || !tasks.length) return false;
+    const joinOp = String(quest?.config?.task_config_v2?.join_operator ?? quest?.config?.taskConfigV2?.joinOperator ?? "or").toLowerCase();
+    const requiresAll = joinOp === "and";
+    return rewards.every(rt =>
+        requiresAll
+            ? tasks.some(tt => set.has(`${rt}:${tt}`))
+            : tasks.every(tt => set.has(`${rt}:${tt}`)),
+    );
+}
+
+function hasUserProgress(quest: any): boolean {
+    const st = quest?.user_status ?? quest?.userStatus;
+    if (!st) return false;
+    if (st.completed_at || st.completedAt || st.claimed_at || st.claimedAt || Number(st.stream_progress_seconds ?? st.streamProgressSeconds ?? 0) > 0) {
+        return true;
+    }
+    const prog = st.progress;
+    if (prog && typeof prog === "object") {
+        for (const v of Object.values(prog) as any[]) {
+            if ((typeof v?.value === "number" && v.value > 0) || Boolean(v?.completed_at || v?.completedAt)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function getQuestStatusGroup(quest: any, ignored: Set<string>): QuestStatusGroup {
+    const st = quest?.user_status ?? quest?.userStatus;
+    if (st?.claimed_at || st?.claimedAt) return "CLAIMED";
+    const expiresAt = Date.parse(String(quest?.config?.expires_at ?? quest?.config?.expiresAt ?? ""));
+    const expired = Number.isFinite(expiresAt) && expiresAt <= Date.now() && !(st?.completed_at || st?.completedAt);
+    if (expired) return "EXPIRED";
+    if (ignored.has(String(quest?.id ?? ""))) return "IGNORED";
+    return "UNCLAIMED";
+}
+
+function sortBySubsort(quests: any[], subsort: string): any[] {
+    const copy = [...quests];
+    const ts = (v: unknown) => {
+        const n = Date.parse(String(v ?? ""));
+        return Number.isFinite(n) ? n : 0;
+    };
+    copy.sort((a, b) => {
+        switch (subsort) {
+            case "Recent ASC":
+                return ts(a?.config?.starts_at ?? a?.config?.startsAt) - ts(b?.config?.starts_at ?? b?.config?.startsAt);
+            case "Recent DESC":
+                return ts(b?.config?.starts_at ?? b?.config?.startsAt) - ts(a?.config?.starts_at ?? a?.config?.startsAt);
+            case "Expiring DESC":
+                return ts(b?.config?.expires_at ?? b?.config?.expiresAt) - ts(a?.config?.expires_at ?? a?.config?.expiresAt);
+            case "Claimed ASC":
+                return ts(a?.user_status?.claimed_at ?? a?.userStatus?.claimedAt) - ts(b?.user_status?.claimed_at ?? b?.userStatus?.claimedAt);
+            case "Claimed DESC":
+                return ts(b?.user_status?.claimed_at ?? b?.userStatus?.claimedAt) - ts(a?.user_status?.claimed_at ?? a?.userStatus?.claimedAt);
+            case "Expiring ASC":
+            default:
+                return ts(a?.config?.expires_at ?? a?.config?.expiresAt) - ts(b?.config?.expires_at ?? b?.config?.expiresAt);
+        }
+    });
+    return copy;
+}
+
+function sortAndGroupQuests(quests: any[], ignored: Set<string>): any[] {
+    const hiddenStatuses = new Set<string>(Array.isArray(settings.store.hiddenQuestStatuses) ? settings.store.hiddenQuestStatuses : []);
+    const groups: Record<QuestStatusGroup, any[]> = { UNCLAIMED: [], CLAIMED: [], IGNORED: [], EXPIRED: [] };
+    for (const q of quests) {
+        const st = getQuestStatusGroup(q, ignored);
+        if (hiddenStatuses.has(st)) continue;
+        groups[st].push(q);
+    }
+    const order: QuestStatusGroup[] = Array.isArray(settings.store.questOrder) && settings.store.questOrder.length
+        ? (settings.store.questOrder as QuestStatusGroup[])
+        : ["UNCLAIMED", "CLAIMED", "IGNORED", "EXPIRED"];
+    const subsorts: Record<QuestStatusGroup, string> = {
+        UNCLAIMED: settings.store.unclaimedSubsort || "Expiring ASC",
+        CLAIMED: settings.store.claimedSubsort || "Claimed DESC",
+        IGNORED: settings.store.ignoredSubsort || "Recent DESC",
+        EXPIRED: settings.store.expiredSubsort || "Expiring DESC",
+    };
+    const out: any[] = [];
+    for (const group of order) {
+        if (groups[group]) out.push(...sortBySubsort(groups[group], subsorts[group]));
+    }
+    return out;
+}
+
+function playAlertSound(soundName: unknown, volumeRaw: unknown): void {
+    if (typeof soundName !== "string" || !soundName.trim()) return;
+    const vol = Math.max(0, Math.min(1, (Number(volumeRaw) || 100) / 100));
+    if (soundName.startsWith("https://")) {
+        try {
+            audio.createPlayer(soundName, { volume: vol }).play();
+        } catch {
+            native.playAudio?.(soundName, vol);
+        }
+    }
 }
 
 function syncQuestButton(unclaimedCount?: number): void {
+    if (!running) return;
     const count = unclaimedCount ?? (Number(settings.store.questButtonBadgeCount) || 0);
     const display = String(settings.store.questButtonDisplay || "always");
     const shouldShow =
@@ -90,11 +306,125 @@ function restartPollTimer(): void {
         clearInterval(fetchTimer);
         fetchTimer = null;
     }
-    if (settings.store.disableQuestsEverything) return;
+    if (!running || settings.store.disableQuestsEverything) return;
     const intervalSec = Math.max(60, Number(settings.store.questFetchInterval) || 2700);
     fetchTimer = setInterval(() => {
         void pollQuests();
     }, intervalSec * 1000);
+}
+
+async function enrollInQuest(questId: string): Promise<boolean> {
+    try {
+        await RestAPI.post({
+            url: `/quests/${questId}/enroll`,
+            body: { location: 11, is_targeted: false, metadata_raw: null },
+        });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function stopAutoComplete(questId: string, sendTerminal = true): boolean {
+    const entry = activeAutoCompletes.get(questId);
+    if (!entry) return false;
+    entry.cancelled = true;
+    if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+    }
+    activeAutoCompletes.delete(questId);
+    if (sendTerminal && entry.kind === "play") {
+        void RestAPI.post({
+            url: `/quests/${questId}/heartbeat`,
+            body: { stream_key: `call:0:1`, terminal: true },
+        }).catch(() => {});
+    }
+    return true;
+}
+
+function stopAllAutoCompletes(sendTerminal = true): void {
+    for (const id of Array.from(activeAutoCompletes.keys())) {
+        stopAutoComplete(id, sendTerminal);
+    }
+}
+
+async function startAutoComplete(quest: any): Promise<string> {
+    const questId = String(quest?.id ?? "");
+    if (!questId) return "Invalid quest ID.";
+    if (activeAutoCompletes.has(questId)) return `Already auto-completing ${normalizeQuestName(quest)}.`;
+
+    const tasks = getQuestTasks(quest);
+    const task = tasks.find(t => VIDEO_TASKS.has(t.type) || PLAY_TASKS.has(t.type));
+    if (!task) return `Quest ${normalizeQuestName(quest)} has no supported auto-complete task.`;
+
+    const enrolled = Boolean(quest?.user_status?.enrolled_at ?? quest?.userStatus?.enrolledAt);
+    if (!enrolled) {
+        const ok = await enrollInQuest(questId);
+        if (!ok) return `Failed to enroll in ${normalizeQuestName(quest)}.`;
+    }
+
+    const kind: "watch" | "play" = VIDEO_TASKS.has(task.type) ? "watch" : "play";
+    const rawTarget = Math.max(1, task.target || 60);
+    const target = kind === "watch" && settings.store.completeVideoQuestsQuicker
+        ? Math.max(1, rawTarget - VIDEO_QUEST_LEEWAY)
+        : rawTarget;
+    const storedProg = Number(quest?.user_status?.progress?.[task.type]?.value ?? 0);
+
+    const entry: ActiveAutoComplete = {
+        questId,
+        questName: normalizeQuestName(quest),
+        taskType: task.type,
+        kind,
+        target,
+        progress: storedProg,
+        cancelled: false,
+        timer: null,
+    };
+    activeAutoCompletes.set(questId, entry);
+
+    const step = async () => {
+        if (!running || entry.cancelled || activeAutoCompletes.get(questId) !== entry) return;
+        try {
+            if (entry.kind === "watch") {
+                const nextTs = Math.min(rawTarget, entry.progress + 7);
+                await RestAPI.post({
+                    url: `/quests/${questId}/video-progress`,
+                    body: { timestamp: nextTs },
+                });
+                entry.progress = nextTs;
+                if (entry.progress >= target) {
+                    stopAutoComplete(questId, false);
+                    native.showToast?.(`Questify: completed ${entry.questName}!`, "success");
+                    return;
+                }
+                entry.timer = setTimeout(() => void step(), 7000);
+            } else {
+                const appId = task.applications?.[0]?.id ?? quest?.config?.application?.id;
+                const res = await RestAPI.post<any>({
+                    url: `/quests/${questId}/heartbeat`,
+                    body: {
+                        application_id: appId,
+                        terminal: false,
+                    },
+                });
+                const updatedProg = Number(res.body?.progress?.[task.type]?.value ?? (entry.progress + 20));
+                entry.progress = updatedProg;
+                if (res.body?.completed_at || entry.progress >= target) {
+                    stopAutoComplete(questId, true);
+                    native.showToast?.(`Questify: completed ${entry.questName}!`, "success");
+                    return;
+                }
+                entry.timer = setTimeout(() => void step(), 20000);
+            }
+        } catch {
+            stopAutoComplete(questId, false);
+            native.showToast?.(`Questify: auto-complete failed for ${entry.questName}.`, "danger");
+        }
+    };
+
+    void step();
+    return `Started ${kind} auto-complete for ${entry.questName} (${Math.round(entry.progress)}/${target}s).`;
 }
 
 const settings = definePluginSettings({
@@ -119,7 +449,7 @@ const settings = definePluginSettings({
                         type: "text",
                         text: searchQuery
                             ? `Filtering sections matching "${searchQuery}".`
-                            : "Questify manages Discord Quests visibility, notifications, sorting, and server-list button.",
+                            : `Questify manages Discord Quests visibility, notifications, sorting, and auto-completion (${activeAutoCompletes.size} active).`,
                         color: "muted",
                     },
                 ],
@@ -144,12 +474,15 @@ const settings = definePluginSettings({
                     { type: "switch", id: "q-badges", label: "Disable Quest & Orbs profile badges", value: Boolean(settings.store.disableOrbsAndQuestsBadges), action: "toggle-badges" },
                     { type: "switch", id: "q-friends", label: "Disable Friends List Quest promo", value: Boolean(settings.store.disableFriendsListPromo), action: "toggle-friends" },
                     { type: "switch", id: "q-members", label: "Disable Members List Quest promo", value: Boolean(settings.store.disableMembersListPromo), action: "toggle-members" },
+                    { type: "switch", id: "q-auto-enroll", label: "Auto-enroll in eligible Quests", value: Boolean(settings.store.autoEnrollQuests), action: "toggle-auto-enroll" },
+                    { type: "switch", id: "q-auto-complete", label: "Auto-complete eligible Quests", value: Boolean(settings.store.autoCompleteQuests), action: "toggle-auto-complete" },
                 ],
             };
         },
         onAction(action: string) {
             if (action === "toggle-all") {
                 settings.store.disableQuestsEverything = !settings.store.disableQuestsEverything;
+                if (settings.store.disableQuestsEverything) stopAllAutoCompletes(true);
                 syncQuestButton();
                 restartPollTimer();
             } else if (action === "toggle-banner") settings.store.disableSponsoredBanner = !settings.store.disableSponsoredBanner;
@@ -158,6 +491,8 @@ const settings = definePluginSettings({
             else if (action === "toggle-badges") settings.store.disableOrbsAndQuestsBadges = !settings.store.disableOrbsAndQuestsBadges;
             else if (action === "toggle-friends") settings.store.disableFriendsListPromo = !settings.store.disableFriendsListPromo;
             else if (action === "toggle-members") settings.store.disableMembersListPromo = !settings.store.disableMembersListPromo;
+            else if (action === "toggle-auto-enroll") settings.store.autoEnrollQuests = !settings.store.autoEnrollQuests;
+            else if (action === "toggle-auto-complete") settings.store.autoCompleteQuests = !settings.store.autoCompleteQuests;
         },
     },
     disableQuestsEverything: { type: OptionType.BOOLEAN, description: "Disable all Quest features.", default: false, restartNeeded: true, hidden: true },
@@ -186,7 +521,7 @@ const settings = definePluginSettings({
                 type: "stack",
                 gap: 6,
                 children: [
-                    { type: "heading", title: "Quest Relevancy Filters", description: "Comma-separated terms to mute or hide matching Quests." },
+                    { type: "heading", title: "Quest Relevancy Filters", description: "Comma-separated terms (optional prefixes: name:, game:, pub:) to mute or hide matching Quests." },
                     { type: "input", id: "q-mute-terms", value: settings.store.preventNotificationTerms || "", placeholder: "Mute notification terms (comma-separated)", action: "set-mute-terms" },
                     { type: "input", id: "q-hide-terms", value: settings.store.hiddenQuestTerms || "", placeholder: "Hidden quest terms (comma-separated)", action: "set-hide-terms" },
                 ],
@@ -367,60 +702,100 @@ const settings = definePluginSettings({
     resumeQuestIDs: { type: OptionType.CUSTOM, description: "An array of Quest IDs that are being or are queued to be auto-completed in the background.", default: {}, hidden: true },
 });
 
+function isHiddenByRelevancy(quest: any): boolean {
+    if (hasUserProgress(quest) || activeAutoCompletes.has(String(quest?.id ?? ""))) return false;
+    return matchesCombinations(quest, settings.store.hiddenQuestCombinations) || matchesTerms(quest, settings.store.hiddenQuestTerms);
+}
+
+function isNotificationPrevented(quest: any): boolean {
+    if (hasUserProgress(quest) || activeAutoCompletes.has(String(quest?.id ?? ""))) return false;
+    return matchesCombinations(quest, settings.store.preventNotificationCombinations) || matchesTerms(quest, settings.store.preventNotificationTerms);
+}
+
 function formatQuestsList(rawQuests: any[], checkNew: boolean = false): { count: number; lines: string[]; } {
     const ignored = getIgnoredSet();
-    const hiddenTerms = parseTerms(settings.store.hiddenQuestTerms);
-    const muteTerms = parseTerms(settings.store.preventNotificationTerms);
+    for (const q of rawQuests) {
+        if (q?.id) questCache.set(String(q.id), q);
+    }
 
-    const list = rawQuests.filter(q => !ignored.has(String(q?.id ?? "")) && !matchesTerms(q, hiddenTerms));
+    const visible = rawQuests.filter(q => !ignored.has(String(q?.id ?? "")) && !isHiddenByRelevancy(q));
     const newlyDetected: any[] = [];
-    for (const q of list) {
+    for (const q of visible) {
         const id = String(q?.id ?? "");
         if (!id) continue;
-        if (checkNew && initialFetchDone && !knownQuestIds.has(id) && !matchesTerms(q, muteTerms)) {
+        if (checkNew && initialFetchDone && !knownQuestIds.has(id) && !isNotificationPrevented(q)) {
             newlyDetected.push(q);
         }
         knownQuestIds.add(id);
     }
     initialFetchDone = true;
 
-    if (newlyDetected.length > 0 && settings.store.notifyOnNewQuests) {
-        const firstName = newlyDetected[0]?.config?.messages?.quest_name || newlyDetected[0]?.id || "Unknown";
-        notifications.show({
-            title: newlyDetected.length === 1 ? "New Quest Detected!" : "New Quests Detected!",
-            body: newlyDetected.length === 1
-                ? `The ${firstName} Quest is now available.`
-                : `${newlyDetected.length} new Quests are now available.`,
-        });
+    if (newlyDetected.length > 0) {
+        if (settings.store.notifyOnNewQuests) {
+            const firstName = normalizeQuestName(newlyDetected[0]);
+            notifications.show({
+                title: newlyDetected.length === 1 ? "New Quest Detected!" : "New Quests Detected!",
+                body: newlyDetected.length === 1
+                    ? `The ${firstName} Quest is now available.`
+                    : `${newlyDetected.length} new Quests are now available.`,
+            });
+        }
+        playAlertSound(settings.store.newQuestAlertSound, settings.store.newQuestAlertVolume);
     }
 
-    const unclaimed = list.filter(quest => {
-        if (matchesTerms(quest, muteTerms)) return false;
-        const status = quest?.user_status;
-        const expiry = Date.parse(quest?.config?.expires_at || "");
-        return !status?.claimed_at && (status?.completed_at || !Number.isFinite(expiry) || expiry > Date.now());
-    }).length;
-    settings.store.questButtonBadgeCount = unclaimed;
-    syncQuestButton(unclaimed);
-
-    const lines = list.slice(0, 12).map(q => {
-        const name = q?.config?.messages?.quest_name || q?.id || "Unknown Quest";
-        const status = q?.user_status?.claimed_at
-            ? "Claimed"
-            : q?.user_status?.completed_at
-                ? "Completed"
-                : q?.user_status?.enrolled_at
-                    ? "Enrolled"
-                    : "Available";
-        return `• ${name} [${status}]`;
+    const unclaimedQuests = visible.filter(quest => {
+        if (isNotificationPrevented(quest)) return false;
+        return getQuestStatusGroup(quest, ignored) === "UNCLAIMED";
     });
-    return { count: list.length, lines };
+    settings.store.questButtonBadgeCount = unclaimedQuests.length;
+    syncQuestButton(unclaimedQuests.length);
+
+    if (checkNew && (settings.store.autoEnrollQuests || settings.store.autoCompleteQuests)) {
+        for (const q of unclaimedQuests) {
+            const id = String(q?.id ?? "");
+            const enrolled = Boolean(q?.user_status?.enrolled_at ?? q?.userStatus?.enrolledAt);
+            const completed = Boolean(q?.user_status?.completed_at ?? q?.userStatus?.completedAt);
+            if (!id || completed) continue;
+            if (settings.store.autoCompleteQuests && !activeAutoCompletes.has(id)) {
+                void startAutoComplete(q);
+                if (!settings.store.autoCompleteQuestsSimultaneously) break;
+            } else if (settings.store.autoEnrollQuests && !enrolled) {
+                void enrollInQuest(id);
+            }
+        }
+    }
+
+    const sorted = sortAndGroupQuests(visible, ignored);
+    const lines = sorted.slice(0, 15).map(q => {
+        const id = String(q?.id ?? "");
+        const name = normalizeQuestName(q);
+        const st = q?.user_status ?? q?.userStatus;
+        const auto = activeAutoCompletes.get(id);
+        let status = st?.claimed_at
+            ? "Claimed"
+            : st?.completed_at
+                ? "Completed"
+                : auto
+                    ? `Auto-Completing (${Math.round(auto.progress)}/${auto.target}s)`
+                    : st?.enrolled_at
+                        ? "Enrolled"
+                        : "Available";
+        const claimBy = st?.completed_at && !st?.claimed_at
+            ? (q?.config?.rewards_config?.rewards_expire_at ?? q?.config?.rewardsConfig?.rewardsExpireAt)
+            : null;
+        if (claimBy) {
+            status += ` · claim by ${String(claimBy).slice(0, 10)}`;
+        }
+        return `• ${name} (${id}) [${status}]`;
+    });
+    return { count: sorted.length, lines };
 }
 
 async function pollQuests(): Promise<void> {
-    if (settings.store.disableQuestsEverything) return;
+    if (!running || settings.store.disableQuestsEverything) return;
     try {
         const res = await RestAPI.get<{ quests?: any[] }>("/quests/@me");
+        if (!running) return;
         if (Array.isArray(res.body?.quests)) {
             formatQuestsList(res.body.quests, true);
         }
@@ -452,8 +827,44 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         syncQuestButton();
         restartPollTimer();
+        cleanups.push(
+            ui.contextMenus.add("quests-entry", {
+                id: "questify-enroll-in-quest",
+                label: "Enroll in Quest",
+                icon: "icons/Quests.svg",
+                async onClick(event) {
+                    const qid = event.target || event.id;
+                    if (!qid) return;
+                    const ok = await enrollInQuest(qid);
+                    native.showToast?.(ok ? `Enrolled in Quest ${qid}.` : `Failed to enroll in Quest ${qid}.`, ok ? "success" : "danger");
+                },
+            }),
+            ui.contextMenus.add("quests-entry", {
+                id: "questify-ignore-quest",
+                label: "Mark as Ignored",
+                icon: "icons/EyeSlash.svg",
+                onClick(event) {
+                    const qid = event.target || event.id;
+                    if (!qid) return;
+                    addIgnoredId(qid);
+                    native.showToast?.(`Ignored Quest ${qid}.`, "info");
+                },
+            }),
+            ui.contextMenus.add("quests-entry", {
+                id: "questify-copy-quest-id",
+                label: "Copy Quest ID",
+                icon: "icons/Copy.svg",
+                onClick(event) {
+                    const qid = event.target || event.id;
+                    if (qid && native.copyToClipboard?.(qid)) {
+                        native.showToast?.(`Copied Quest ID ${qid}`, "success");
+                    }
+                },
+            }),
+        );
     },
 
     onBeforeRestRequest(request) {
@@ -464,7 +875,7 @@ definePlugin({
 
     gateway: {
         QUESTS_USER_STATUS_UPDATE(data: any) {
-            if (settings.store.disableQuestsEverything) return;
+            if (!running || settings.store.disableQuestsEverything) return;
             const userStatus = data?.user_status ?? data?.userStatus;
             const questId = String(userStatus?.quest_id ?? userStatus?.questId ?? "");
             const claimedAt = Boolean(userStatus?.claimed_at ?? userStatus?.claimedAt);
@@ -475,12 +886,15 @@ definePlugin({
 
             if (questId && completedRecently && !claimedAt && !notifiedCompletedQuests.has(questId)) {
                 notifiedCompletedQuests.add(questId);
+                const cached = questCache.get(questId);
+                const label = cached ? normalizeQuestName(cached) : questId;
                 if (settings.store.notifyOnQuestComplete) {
                     notifications.show({
                         title: "Quest Completed!",
-                        body: `Quest ${questId} has been completed and is ready to claim.`,
+                        body: `Quest ${label} has been completed and is ready to claim.`,
                     });
                 }
+                playAlertSound(settings.store.questCompletedAlertSound, settings.store.questCompletedAlertVolume);
             }
 
             void pollQuests();
@@ -488,6 +902,9 @@ definePlugin({
     },
 
     stop() {
+        running = false;
+        stopAllAutoCompletes(true);
+        while (cleanups.length) cleanups.pop()?.();
         removeBtn?.();
         removeBtn = null;
         if (fetchTimer !== null) {
@@ -496,19 +913,72 @@ definePlugin({
         }
         knownQuestIds.clear();
         notifiedCompletedQuests.clear();
+        questCache.clear();
         initialFetchDone = false;
     },
 
     commands: [
         {
             name: "quests",
-            description: "Fetch your current Discord Quests or ignore a Quest ID",
-            usage: "/quests [ignore <questId>]",
+            description: "Fetch, enroll, auto-complete, ignore/unignore, or check Discord Quests",
+            usage: "/quests [enroll <id>|complete <id>|stop [id]|ignore <id>|unignore <id>|status]",
             execute(ctx) {
                 const sub = (ctx.args[0] || "").toLowerCase();
-                if (sub === "ignore" && ctx.args[1]) {
-                    addIgnoredId(ctx.args[1]);
-                    messages.sendBotMessage(ctx.channelId, `Questify: ignored quest ${ctx.args[1]}.`);
+                const targetId = (ctx.args[1] || "").trim();
+                if (sub === "ignore" && targetId) {
+                    addIgnoredId(targetId);
+                    messages.sendBotMessage(ctx.channelId, `Questify: ignored quest ${targetId}.`);
+                    return { cancel: true };
+                }
+                if (sub === "unignore" && targetId) {
+                    removeIgnoredId(targetId);
+                    messages.sendBotMessage(ctx.channelId, `Questify: unignored quest ${targetId}.`);
+                    return { cancel: true };
+                }
+                if (sub === "enroll" && targetId) {
+                    void enrollInQuest(targetId).then(ok => {
+                        messages.sendBotMessage(ctx.channelId, ok ? `Questify: enrolled in quest ${targetId}.` : `Questify: failed to enroll in quest ${targetId}.`);
+                    });
+                    return { cancel: true };
+                }
+                if (sub === "complete" && targetId) {
+                    const cached = questCache.get(targetId);
+                    const run = async () => {
+                        let quest = cached;
+                        if (!quest) {
+                            const res = await RestAPI.get<any>("/quests/@me").catch(() => null);
+                            const all: any[] = Array.isArray(res?.body?.quests) ? res.body.quests : [];
+                            for (const q of all) if (q?.id) questCache.set(String(q.id), q);
+                            quest = questCache.get(targetId);
+                        }
+                        if (!quest) {
+                            messages.sendBotMessage(ctx.channelId, `Questify: quest ${targetId} not found.`);
+                            return;
+                        }
+                        const status = await startAutoComplete(quest);
+                        messages.sendBotMessage(ctx.channelId, `Questify: ${status}`);
+                    };
+                    void run();
+                    return { cancel: true };
+                }
+                if (sub === "stop") {
+                    if (targetId) {
+                        const stopped = stopAutoComplete(targetId, true);
+                        messages.sendBotMessage(ctx.channelId, stopped ? `Questify: stopped auto-complete for ${targetId}.` : `Questify: quest ${targetId} is not auto-completing.`);
+                    } else {
+                        const count = activeAutoCompletes.size;
+                        stopAllAutoCompletes(true);
+                        messages.sendBotMessage(ctx.channelId, `Questify: stopped ${count} active auto-complete(s).`);
+                    }
+                    return { cancel: true };
+                }
+                if (sub === "status") {
+                    const active = Array.from(activeAutoCompletes.values()).map(e => `• ${e.questName} (${e.questId}): ${Math.round(e.progress)}/${e.target}s`);
+                    const ignored = Array.from(getIgnoredSet());
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        `Active auto-completes (${active.length}):\n${active.length ? active.join("\n") : "None"}\nIgnored quests (${ignored.length}): ${ignored.length ? ignored.join(", ") : "None"}`,
+                    );
                     return { cancel: true };
                 }
                 void RestAPI.get<any>("/quests/@me")

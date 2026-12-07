@@ -15,7 +15,11 @@ const settings = definePluginSettings({
         description: "Restore open popout chats after Discord restarts.",
         default: true,
         onChange(value: boolean) {
-            if (!value) settings.store.persistedPopoutWindowIds = [];
+            if (!value) {
+                settings.store.persistedPopoutWindowIds = [];
+                return;
+            }
+            syncPersistedPopoutWindows(true);
         },
     },
     persistedPopoutWindowIds: {
@@ -38,10 +42,59 @@ const settings = definePluginSettings({
 
 const BUTTON_ID = "sidebar-chat";
 const cleanups: (() => void)[] = [];
+const openPopoutChannelIds = new Set<string>();
+let running = false;
 let activeChannelId = "";
 let previousChannelId = "";
 let sidebarMessages: Record<string, any>[] = [];
 let request = 0;
+
+function canOpenChannel(channelId: string): boolean {
+    const ch = stores.channel(channelId);
+    if (!ch) return true;
+    return ch.type !== 4 && ch.type !== 14;
+}
+
+function syncPersistedPopoutWindows(persistOverride?: boolean): void {
+    const persist = persistOverride ?? settings.store.persistPopoutWindows;
+    settings.store.persistedPopoutWindowIds = persist ? [...openPopoutChannelIds] : [];
+}
+
+function togglePopoutChannel(channelId: string): void {
+    if (!channelId || !canOpenChannel(channelId)) return;
+    if (openPopoutChannelIds.has(channelId)) {
+        openPopoutChannelIds.delete(channelId);
+        syncPersistedPopoutWindows();
+        native.showToast?.(`Closed popout chat for ${getChannelTitle(channelId)}.`, "info");
+        renderPanel();
+        return;
+    }
+    openPopoutChannelIds.add(channelId);
+    syncPersistedPopoutWindows();
+    const guild = stores.channel(channelId)?.guild_id ?? "@me";
+    native.openExternal?.(`discord://-/channels/${guild}/${channelId}`);
+    native.showToast?.(`Opened popout chat for ${getChannelTitle(channelId)}.`, "info");
+    renderPanel();
+}
+
+async function resolveDmChannelId(userId: string): Promise<string | null> {
+    const existing = stores.channels().find(ch => {
+        if (ch?.type !== 1) return false;
+        const recipients: any[] = Array.isArray(ch.recipients) ? ch.recipients : [];
+        const recipientIds: string[] = Array.isArray(ch.recipient_ids) ? ch.recipient_ids.map(String) : [];
+        return recipientIds.includes(userId) || recipients.some(r => String(r?.id) === userId);
+    });
+    if (existing?.id) return String(existing.id);
+    try {
+        const res = await RestAPI.post<{ id?: string; }>({
+            url: "/users/@me/channels",
+            body: { recipient_id: userId },
+        });
+        return res.body?.id ? String(res.body.id) : null;
+    } catch {
+        return null;
+    }
+}
 
 function getChannelTitle(channelId: string): string {
     const channel = stores.channel(channelId);
@@ -63,14 +116,23 @@ function getChannelTitle(channelId: string): string {
 function panel(): Equicord.UiNode | undefined {
     if (!activeChannelId) return undefined;
     const name = getChannelTitle(activeChannelId);
+    const isPopout = openPopoutChannelIds.has(activeChannelId);
     const controls: Equicord.UiNode[] = [
-        { type: "button", id: "open-sidebar-channel", label: "Open Channel", icon: "icons/WindowLaunch.svg", variant: "secondary", size: "small", action: "open" },
+        {
+            type: "button",
+            id: "open-sidebar-channel",
+            label: isPopout ? "Close Popout" : "Popout Chat",
+            icon: isPopout ? "icons/XSmall.svg" : "icons/WindowLaunch.svg",
+            variant: "secondary",
+            size: "small",
+            action: "popout",
+        },
     ];
     if (previousChannelId && previousChannelId !== activeChannelId) {
         controls.push({
             type: "button",
             id: "previous-sidebar-channel",
-            label: "Previous",
+            label: "Switch Channels",
             icon: "icons/ArrowsLeftRight.svg",
             variant: "secondary",
             size: "small",
@@ -115,6 +177,7 @@ function renderPanel() {
 }
 
 async function openSidebar(channelId: string) {
+    if (!running || !canOpenChannel(channelId)) return;
     const id = ++request;
     if (activeChannelId && activeChannelId !== channelId) {
         previousChannelId = activeChannelId;
@@ -125,34 +188,32 @@ async function openSidebar(channelId: string) {
     renderPanel();
     try {
         const response = await RestAPI.get<Record<string, any>[]>({ url: `/channels/${channelId}/messages`, query: { limit: 8 } });
-        if (id !== request) return;
+        if (!running || id !== request) return;
         sidebarMessages = Array.isArray(response.body) ? response.body.slice().reverse() : [];
         renderPanel();
     } catch (error) {
-        if (id === request && !sidebarMessages.length) native.showToast?.(`Could not load sidebar chat: ${String(error)}`, "warning");
+        if (running && id === request && !sidebarMessages.length) native.showToast?.(`Could not load sidebar chat: ${String(error)}`, "warning");
     }
 }
 
 async function openSidebarForUser(userId: string) {
-    const existing = stores.channels().find(ch => {
-        if (ch?.type !== 1) return false;
-        const recipients: any[] = Array.isArray(ch.recipients) ? ch.recipients : [];
-        const recipientIds: string[] = Array.isArray(ch.recipient_ids) ? ch.recipient_ids.map(String) : [];
-        return recipientIds.includes(userId) || recipients.some(r => String(r?.id) === userId);
-    });
-    if (existing?.id) {
-        await openSidebar(String(existing.id));
+    const channelId = await resolveDmChannelId(userId);
+    if (!running) return;
+    if (channelId) {
+        await openSidebar(channelId);
         return;
     }
-    try {
-        const res = await RestAPI.post<{ id?: string; }>({
-            url: "/users/@me/channels",
-            body: { recipient_id: userId },
-        });
-        if (res.body?.id) await openSidebar(String(res.body.id));
-    } catch {
-        native.showToast?.("SidebarChat: could not open DM channel for user.", "warning");
+    native.showToast?.("SidebarChat: could not open DM channel for user.", "warning");
+}
+
+async function togglePopoutForUser(userId: string) {
+    const channelId = await resolveDmChannelId(userId);
+    if (!running) return;
+    if (channelId) {
+        togglePopoutChannel(channelId);
+        return;
     }
+    native.showToast?.("SidebarChat: could not open DM channel for popout.", "warning");
 }
 
 function closeSidebar() {
@@ -175,6 +236,12 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
+        if (settings.store.persistPopoutWindows && Array.isArray(settings.store.persistedPopoutWindowIds)) {
+            for (const id of settings.store.persistedPopoutWindowIds) {
+                if (typeof id === "string" && id) openPopoutChannelIds.add(id);
+            }
+        }
         cleanups.push(
             ui.headerBar.add(BUTTON_ID, {
                 icon: "icons/PanelOpen.svg",
@@ -185,9 +252,8 @@ definePlugin({
                     if (action === "close") closeSidebar();
                     else if (action === "previous" && previousChannelId) {
                         void openSidebar(previousChannelId);
-                    } else if (action === "open" && activeChannelId) {
-                        const guild = stores.channel(activeChannelId)?.guild_id ?? "@me";
-                        native.openExternal?.(`discord://-/channels/${guild}/${activeChannelId}`);
+                    } else if ((action === "popout" || action === "open") && activeChannelId) {
+                        togglePopoutChannel(activeChannelId);
                     } else if (channelId) {
                         if (activeChannelId === channelId) closeSidebar();
                         else void openSidebar(channelId);
@@ -205,7 +271,16 @@ definePlugin({
                     if (userId && userId !== meId) void openSidebarForUser(userId);
                 },
             }),
-            ...(["channel-context", "thread-context", "gdm-context"] as const).map(navId =>
+            ui.contextMenus.add("user-context", {
+                id: `${BUTTON_ID}-popout-user`,
+                icon: "icons/WindowLaunch.svg",
+                label: "Popout chat",
+                onClick({ userId }) {
+                    const meId = stores.me()?.id;
+                    if (userId && userId !== meId) void togglePopoutForUser(userId);
+                },
+            }),
+            ...(["channel-context", "thread-context", "gdm-context"] as const).flatMap(navId => [
                 ui.contextMenus.add(navId, {
                     id: `${BUTTON_ID}-${navId}`,
                     icon: "icons/PanelOpen.svg",
@@ -214,13 +289,24 @@ definePlugin({
                         if (channelId) void openSidebar(channelId);
                     },
                 }),
-            ),
+                ui.contextMenus.add(navId, {
+                    id: `${BUTTON_ID}-popout-${navId}`,
+                    icon: "icons/WindowLaunch.svg",
+                    label: "Popout chat",
+                    onClick({ channelId }) {
+                        if (channelId) togglePopoutChannel(channelId);
+                    },
+                }),
+            ]),
         );
         if (settings.store.persistSidebar && settings.store.sidebarChannelId) void openSidebar(settings.store.sidebarChannelId);
     },
 
     stop() {
+        running = false;
         request++;
+        syncPersistedPopoutWindows();
+        openPopoutChannelIds.clear();
         activeChannelId = "";
         previousChannelId = "";
         sidebarMessages = [];
@@ -228,6 +314,13 @@ definePlugin({
     },
 
     gateway: {
+        CHANNEL_DELETE(channel) {
+            const id = String(channel?.id ?? "");
+            if (!id) return;
+            if (openPopoutChannelIds.delete(id)) syncPersistedPopoutWindows();
+            if (id === activeChannelId) closeSidebar();
+            if (id === previousChannelId) previousChannelId = "";
+        },
         MESSAGE_CREATE(message) {
             if (message.channel_id !== activeChannelId) return;
             sidebarMessages = [...sidebarMessages, message].slice(-8);

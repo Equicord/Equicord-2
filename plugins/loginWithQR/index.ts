@@ -9,13 +9,16 @@ let pending = false;
 let generation = 0;
 let handshake: string | undefined;
 let expiry: number | undefined;
+let verifyState: "idle" | "verifying" | "logged_in" | "not_found" = "idle";
 
-function cancelSession() {
+function cancelSession(nextState: "idle" | "not_found" = "idle") {
     generation++;
     pending = false;
     clearTimeout(expiry);
+    expiry = undefined;
     const token = handshake;
     handshake = undefined;
+    verifyState = nextState;
     if (token) cancelHandshake(token);
 }
 
@@ -50,9 +53,11 @@ async function beginSession(input: string) {
             return;
         }
         handshake = token;
-        expiry = setTimeout(cancelSession, 30_000);
+        verifyState = "verifying";
+        expiry = setTimeout(() => cancelSession("not_found"), 30_000);
     } catch {
         if (active && generation === request) {
+            verifyState = "not_found";
             native.showToast?.("Could not start Discord QR login. Generate a fresh QR code and try again.", "warning");
         }
     } finally {
@@ -65,6 +70,7 @@ async function approveSession() {
     const token = handshake;
     handshake = undefined;
     clearTimeout(expiry);
+    expiry = undefined;
     pending = true;
     const request = generation;
     try {
@@ -72,10 +78,16 @@ async function approveSession() {
             url: `${remoteAuth}/finish`,
             body: { handshake_token: token },
         });
-        if (active && generation === request) native.showToast?.("Discord QR login approved.", "success");
+        if (active && generation === request) {
+            verifyState = "logged_in";
+            native.showToast?.("Discord QR login approved.", "success");
+        }
     } catch {
         cancelHandshake(token);
-        if (active && generation === request) native.showToast?.("Discord QR login failed or expired.", "warning");
+        if (active && generation === request) {
+            verifyState = "not_found";
+            native.showToast?.("Discord QR login failed or expired.", "warning");
+        }
     } finally {
         if (generation === request) pending = false;
     }
@@ -131,6 +143,30 @@ const settings = definePluginSettings({
                     ],
                 };
             }
+            if (verifyState === "logged_in" || verifyState === "not_found") {
+                return {
+                    type: "stack",
+                    gap: 8,
+                    children: [
+                        {
+                            type: "notice",
+                            icon: verifyState === "logged_in" ? "icons/CheckmarkSmall.svg" : "icons/QrCode.svg",
+                            color: verifyState === "logged_in" ? "info" : "warn",
+                            text: verifyState === "logged_in"
+                                ? "Discord QR login approved! Your other device is now logged in."
+                                : "QR code not found or expired. Generate a fresh QR code and try again.",
+                        },
+                        {
+                            type: "button",
+                            id: "qr-reset",
+                            label: verifyState === "logged_in" ? "Done" : "Try Again",
+                            icon: "icons/QrCode.svg",
+                            action: "reset",
+                            variant: "secondary",
+                        },
+                    ],
+                };
+            }
             return {
                 type: "stack",
                 gap: 8,
@@ -176,7 +212,7 @@ const settings = definePluginSettings({
                 void beginSession(clip);
             }
             if (action === "approve") void approveSession();
-            if (action === "cancel") cancelSession();
+            if (action === "cancel" || action === "reset") cancelSession("idle");
         },
     },
 });

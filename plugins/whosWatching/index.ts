@@ -17,6 +17,12 @@ function formatStreamLabel(streamKey: string): string {
         const ch = stores.channel(parts[2]);
         const owner = getDisplayName(parts[3]);
         if (ch?.name) return `#${ch.name} (${owner})`;
+        return `${owner}'s stream`;
+    }
+    if (parts[0] === "call" && parts.length >= 3) {
+        const ch = stores.channel(parts[1]);
+        const owner = getDisplayName(parts[2]);
+        return ch?.name ? `${ch.name} (${owner})` : `DM Call (${owner})`;
     }
     return streamKey;
 }
@@ -141,16 +147,25 @@ definePlugin({
         },
         VOICE_STATE_UPDATE(vs: { user_id?: string; self_stream?: boolean; channel_id?: string | null }) {
             if (typeof vs?.user_id !== "string") return;
+            let changed = false;
             if (!vs.channel_id || vs.self_stream === false) {
-                let changed = false;
                 for (const key of Array.from(streamViewers.keys())) {
                     if (key.endsWith(`:${vs.user_id}`)) {
                         streamViewers.delete(key);
                         changed = true;
                     }
                 }
-                if (changed) updateUserAreaSlot();
             }
+            if (!vs.channel_id) {
+                for (const [key, viewers] of streamViewers.entries()) {
+                    const filtered = viewers.filter(id => id !== vs.user_id);
+                    if (filtered.length !== viewers.length) {
+                        streamViewers.set(key, filtered);
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) updateUserAreaSlot();
         },
     },
 

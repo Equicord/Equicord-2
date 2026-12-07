@@ -134,6 +134,7 @@ let selfId: string | null = null;
 const cache = new Map<string, CachedMessage>();
 const nonces = new Map<string, string>();
 const channels = new Map<string, ChannelMeta>();
+const disabledDiffMessages = new Set<string>();
 
 function hasId(list: string, id: string | undefined): boolean {
     if (!list || !id) return false;
@@ -193,26 +194,97 @@ function shouldIgnore(msg: { authorId?: string; authorBot?: boolean; channelId: 
     return false;
 }
 
-function formatDiffLine(oldText: string, newText: string): string {
-    if (!settings.store.showEditDiffs) return `-# ~~${oldText}~~ (edited)`;
+interface DiffOp {
+    type: "unchanged" | "removed" | "added";
+    text: string;
+}
 
-    const oldWords = oldText.split(/(\s+)/);
-    const newWords = newText.split(/(\s+)/);
-    const oldSet = new Set(oldWords.filter(w => w.trim()));
-    const newSet = new Set(newWords.filter(w => w.trim()));
+function diffWords(oldText: string, newText: string): DiffOp[] {
+    const oldTokens = oldText.split(/(\s+)/).filter(Boolean);
+    const newTokens = newText.split(/(\s+)/).filter(Boolean);
+    const n = oldTokens.length;
+    const m = newTokens.length;
 
-    if (settings.store.separatedDiffs) {
-        const removed = oldWords.map(w => (w.trim() && !newSet.has(w) ? `~~${w}~~` : w)).join("");
-        return `-# [- ] ${removed} (edited)`;
+    if (n * m > 40_000) {
+        const out: DiffOp[] = [];
+        if (oldText) out.push({ type: "removed", text: oldText });
+        if (newText) out.push({ type: "added", text: newText });
+        return out;
     }
 
-    const removedPart = oldWords.filter(w => w.trim() && !newSet.has(w)).join(" ");
-    const addedPart = newWords.filter(w => w.trim() && !oldSet.has(w)).join(" ");
-    if (!removedPart && !addedPart) return `-# ~~${oldText}~~ (edited)`;
-    const pieces: string[] = [];
-    if (removedPart) pieces.push(`~~${removedPart}~~`);
-    if (addedPart) pieces.push(`+${addedPart}`);
-    return `-# ${pieces.join(" -> ")} (edited)`;
+    const cols = m + 1;
+    const dp = new Int32Array((n + 1) * cols);
+    for (let i = 1; i <= n; i++) {
+        for (let j = 1; j <= m; j++) {
+            if (oldTokens[i - 1] === newTokens[j - 1]) {
+                dp[i * cols + j] = dp[(i - 1) * cols + (j - 1)] + 1;
+            } else {
+                const up = dp[(i - 1) * cols + j];
+                const left = dp[i * cols + (j - 1)];
+                dp[i * cols + j] = up >= left ? up : left;
+            }
+        }
+    }
+
+    const rev: DiffOp[] = [];
+    let i = n;
+    let j = m;
+    while (i > 0 || j > 0) {
+        if (i > 0 && j > 0 && oldTokens[i - 1] === newTokens[j - 1]) {
+            rev.push({ type: "unchanged", text: oldTokens[i - 1] });
+            i--;
+            j--;
+        } else if (j > 0 && (i === 0 || dp[i * cols + (j - 1)] >= dp[(i - 1) * cols + j])) {
+            rev.push({ type: "added", text: newTokens[j - 1] });
+            j--;
+        } else {
+            rev.push({ type: "removed", text: oldTokens[i - 1] });
+            i--;
+        }
+    }
+
+    const merged: DiffOp[] = [];
+    for (let k = rev.length - 1; k >= 0; k--) {
+        const op = rev[k];
+        const prev = merged[merged.length - 1];
+        if (prev && prev.type === op.type) prev.text += op.text;
+        else merged.push({ ...op });
+    }
+    return merged;
+}
+
+function formatDiffLine(oldText: string, newText: string, messageId?: string): string {
+    if (!settings.store.showEditDiffs || (messageId && disabledDiffMessages.has(messageId))) {
+        return `-# ~~${oldText}~~ (edited)`;
+    }
+
+    const parts = diffWords(oldText, newText);
+    if (settings.store.separatedDiffs) {
+        const removedView = parts
+            .filter(p => p.type !== "added")
+            .map(p => (p.type === "removed" && p.text.trim() ? `~~${p.text}~~` : p.text))
+            .join("");
+        return `-# [- ] ${removedView} (edited)`;
+    }
+
+    const inline = parts
+        .map(p => {
+            if (!p.text.trim()) return p.text;
+            if (p.type === "removed") return `~~${p.text}~~`;
+            if (p.type === "added") return `+${p.text}`;
+            return p.text;
+        })
+        .join("");
+    return `-# ${inline || `~~${oldText}~~`} (edited)`;
+}
+
+function buildInlineContent(entry: CachedMessage): string {
+    if (!settings.store.inlineEdits || entry.history.length === 0) return entry.content;
+    const historyLines = entry.history.map((h, idx) => {
+        const nextContent = idx === entry.history.length - 1 ? entry.content : entry.history[idx + 1].content;
+        return formatDiffLine(h.content, nextContent, entry.id);
+    });
+    return `${historyLines.join("\n")}\n${entry.content}`;
 }
 
 function doesHaveHistory(entry: CachedMessage | undefined): boolean {
@@ -264,15 +336,18 @@ definePlugin({
         cache.clear();
         nonces.clear();
         channels.clear();
+        disabledDiffMessages.clear();
         const me = stores.me();
         selfId = typeof me?.id === "string" ? me.id : null;
         applyDeleteStyle();
 
         const onClearChannel = (event: Equicord.UiClickEvent) => {
-            if (!event.channelId) return;
+            if (!event.channelId && !event.userId) return;
             let cleared = 0;
             for (const entry of cache.values()) {
-                if (entry.channelId === event.channelId && doesHaveHistory(entry)) {
+                const matchesChannel = Boolean(event.channelId && entry.channelId === event.channelId);
+                const matchesUser = Boolean(!event.channelId && event.userId && entry.authorId === event.userId);
+                if ((matchesChannel || matchesUser) && doesHaveHistory(entry)) {
                     clearMessageHistory(entry);
                     cleared++;
                 }
@@ -306,6 +381,32 @@ definePlugin({
                 },
             }),
             ui.contextMenus.add("message", {
+                id: "ml-toggle-diff",
+                icon: "icons/Eye.svg",
+                label: "Toggle Diff View",
+                onClick(event) {
+                    if (!settings.store.showEditDiffs) {
+                        native.showToast?.("Enable 'showEditDiffs' in MessageLogger settings to use diff view.", "info");
+                        return;
+                    }
+                    const entry = event.messageId ? cache.get(event.messageId) : undefined;
+                    if (!entry || entry.history.length === 0) {
+                        native.showToast?.("This message has no logged edit history.", "info");
+                        return;
+                    }
+                    if (disabledDiffMessages.has(entry.id)) {
+                        disabledDiffMessages.delete(entry.id);
+                        native.showToast?.("Enabled diff view for this message.", "info");
+                    } else {
+                        disabledDiffMessages.add(entry.id);
+                        native.showToast?.("Disabled diff view for this message.", "info");
+                    }
+                    if (settings.store.inlineEdits) {
+                        messages.updateMessage(entry.channelId, entry.id, { content: buildInlineContent(entry) });
+                    }
+                },
+            }),
+            ui.contextMenus.add("message", {
                 id: "ml-remove-history",
                 icon: "icons/PaperClock.svg",
                 label: "Clear Message History",
@@ -334,6 +435,13 @@ definePlugin({
                 danger: true,
                 onClick: onClearChannel,
             }),
+            ui.contextMenus.add("user-context", {
+                id: "vc-ml-clear-user",
+                icon: "icons/Trash.svg",
+                label: "Clear Message Log",
+                danger: true,
+                onClick: onClearChannel,
+            }),
             ui.contextMenus.add("gdm-context", {
                 id: "vc-ml-clear-gdm",
                 icon: "icons/Trash.svg",
@@ -351,6 +459,7 @@ definePlugin({
         cache.clear();
         nonces.clear();
         channels.clear();
+        disabledDiffMessages.clear();
         selfId = null;
     },
 
@@ -445,11 +554,7 @@ definePlugin({
                 prev.history.push({ content: prev.content, timestamp: Number.isFinite(ts) ? ts : Date.now() });
                 prev.content = data.content;
                 if (settings.store.inlineEdits) {
-                    const historyLines = prev.history.map((entry, idx) => {
-                        const nextContent = idx === prev.history.length - 1 ? prev.content : prev.history[idx + 1].content;
-                        return formatDiffLine(entry.content, nextContent);
-                    });
-                    data.content = `${historyLines.join("\n")}\n${prev.content}`;
+                    data.content = buildInlineContent(prev);
                     mutated = true;
                 }
             }
@@ -516,6 +621,9 @@ definePlugin({
                 };
                 if (!shouldIgnore(prev, false)) {
                     prev.deleted = true;
+                    for (const a of prev.attachments) {
+                        if (a?.id) prev.deletedAttachmentIds.add(String(a.id));
+                    }
                     putCached(prev);
                     kept++;
                 } else {

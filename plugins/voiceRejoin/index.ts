@@ -46,6 +46,13 @@ const settings = definePluginSettings({
     },
 });
 
+function isDmChannel(channelId: string, guildId?: string | null): boolean {
+    if (!guildId) return true;
+    if (dmChannels.has(channelId)) return true;
+    const ch = stores.channel(channelId);
+    return ch?.type === 1 || ch?.type === 3;
+}
+
 function recordGuildVoiceStates(g: Record<string, any>): void {
     if (!Array.isArray(g?.voice_states)) return;
     for (const vs of g.voice_states) {
@@ -108,7 +115,7 @@ definePlugin({
         if (selfId) {
             const vs = stores.voiceState(selfId);
             if (typeof vs?.channel_id === "string") {
-                const isDm = !vs.guild_id || dmChannels.has(vs.channel_id);
+                const isDm = isDmChannel(vs.channel_id, vs.guild_id);
                 if (!settings.store.applyOnlyToDms || isDm) {
                     const session: SavedSession = {
                         guildId: typeof vs.guild_id === "string" ? vs.guild_id : null,
@@ -197,6 +204,14 @@ definePlugin({
         GUILD_CREATE(g: Record<string, any>) {
             recordGuildVoiceStates(g);
         },
+        CALL_CREATE(data: { channel_id?: string; voice_states?: Array<{ user_id?: string; channel_id?: string }> }) {
+            if (typeof data?.channel_id === "string") {
+                dmChannels.add(data.channel_id);
+                if (Array.isArray(data.voice_states)) {
+                    recordGuildVoiceStates({ voice_states: data.voice_states });
+                }
+            }
+        },
         VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; guild_id?: string | null; self_mute?: boolean; self_deaf?: boolean }) {
             if (typeof vs?.user_id !== "string") return;
             for (const set of channelOccupants.values()) set.delete(vs.user_id);
@@ -208,9 +223,10 @@ definePlugin({
                 }
                 s.add(vs.user_id);
             }
-            if (selfId && vs.user_id === selfId) {
+            const meId = selfId ?? stores.me()?.id ?? null;
+            if (meId && vs.user_id === meId) {
                 if (typeof vs.channel_id === "string") {
-                    const isDm = !vs.guild_id || dmChannels.has(vs.channel_id);
+                    const isDm = isDmChannel(vs.channel_id, vs.guild_id);
                     if (!settings.store.applyOnlyToDms || isDm) {
                         const session: SavedSession = {
                             guildId: typeof vs.guild_id === "string" ? vs.guild_id : null,

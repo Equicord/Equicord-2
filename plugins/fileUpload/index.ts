@@ -1,6 +1,6 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, files, native } = equicord;
 
 const SERVICE_OPTIONS = [
     { label: "Zipline", value: "zipline", default: true },
@@ -50,6 +50,67 @@ const DEFAULT_FALLBACK_ORDER = [
 
 const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "mkv", "avi", "m4v"]);
 
+interface ShareXConfig {
+    Version?: string;
+    Name?: string;
+    DestinationType?: string;
+    RequestMethod?: string;
+    RequestURL?: string;
+    Headers?: Record<string, string | number | boolean>;
+    Body?: string;
+    FileFormName?: string;
+    Arguments?: Record<string, string | number | boolean>;
+    URL?: string;
+    ErrorMessage?: string;
+}
+
+function getNestedValue(data: unknown, path: string): unknown {
+    const segments = path.replace(/\[(\d+)\]/g, ".$1").split(".").filter(Boolean);
+    let current: unknown = data;
+    for (const seg of segments) {
+        if (!current || typeof current !== "object" || !(seg in current)) return undefined;
+        current = (current as Record<string, unknown>)[seg];
+    }
+    return current;
+}
+
+function parseShareXConfig(raw: string): ShareXConfig {
+    const normalized = raw.replace(/^\uFEFF/, "").trim();
+    if (!normalized) throw new Error("ShareX config is required");
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(normalized);
+    } catch {
+        throw new Error("Invalid ShareX JSON");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("ShareX config must be a JSON object");
+    }
+    const cfg = parsed as ShareXConfig;
+    if (!cfg.RequestURL || typeof cfg.RequestURL !== "string") {
+        throw new Error("ShareX RequestURL is required");
+    }
+    if (cfg.DestinationType) {
+        const dests = cfg.DestinationType.split(",").map(s => s.trim()).filter(Boolean);
+        if (dests.length > 0 && !dests.includes("FileUploader") && !dests.includes("ImageUploader")) {
+            throw new Error("ShareX DestinationType must include FileUploader or ImageUploader");
+        }
+    }
+    return cfg;
+}
+
+function resolveShareXTemplate(template: string | undefined, responseText: string, responseJson: unknown): string | undefined {
+    if (!template) return undefined;
+    let out = template.trim();
+    if (!out) return undefined;
+    out = out.replace(/\$response\$|\{response\}/g, responseText);
+    out = out.replace(/\$json:([^$]+)\$|\{json:([^}]+)\}/g, (_, a: string, b: string) => {
+        const val = getNestedValue(responseJson, a || b);
+        return val == null ? "" : String(val);
+    });
+    return out;
+}
+
 function getServiceLabel(service = String(settings.store.serviceType || "zipline")): string {
     return SERVICE_LABELS[service] ?? service;
 }
@@ -70,6 +131,12 @@ function isAllowedUrlFileType(url: string): boolean {
     if (allowed.size === 0) return true;
     const ext = getUrlExtension(url);
     return ext !== undefined && allowed.has(ext);
+}
+
+function toProxiedUrl(url: string): string {
+    const proxy = (settings.store.corsProxyUrl || "").trim().replace(/\/+$/, "");
+    if (!proxy || proxy === "none" || url.startsWith(`${proxy}?url=`)) return url;
+    return `${proxy}?url=${encodeURIComponent(url)}`;
 }
 
 function finalizeUrl(rawUrl: string): string {
@@ -95,17 +162,37 @@ function finalizeUrl(rawUrl: string): string {
     return settings.store.autoFormat ? `<${url}>` : url;
 }
 
-async function uploadRemoteUrl(sourceUrl: string): Promise<void> {
-    if (!/^https:\/\/\S+$/i.test(sourceUrl)) {
-        native.showToast?.("FileUpload: provide a valid https:// URL to upload.", "warning");
-        return;
-    }
-    if (!isAllowedUrlFileType(sourceUrl)) {
-        native.showToast?.("File type not allowed by current filter", "critical");
-        return;
+async function tryUploadUrlViaService(service: string, sourceUrl: string): Promise<string> {
+    if (service === "sharex") {
+        const cfg = parseShareXConfig(settings.store.sharexConfig || "");
+        const bodyType = (cfg.Body || "").toLowerCase();
+        if (bodyType !== "json") {
+            throw new Error("ShareX URL re-host requires Body: JSON");
+        }
+        const filename = URL.parse(sourceUrl)?.pathname.split("/").pop() || "upload";
+        const resolveVal = (v: string | number | boolean) =>
+            String(v).replace(/\$filename\$|\{filename\}/g, filename).replace(/\$input\$|\{input\}/g, sourceUrl);
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        for (const [k, v] of Object.entries(cfg.Headers || {})) headers[k] = resolveVal(v);
+        const payload: Record<string, string> = {};
+        for (const [k, v] of Object.entries(cfg.Arguments || {})) payload[k] = resolveVal(v);
+        const res = await fetch(toProxiedUrl(cfg.RequestURL!.trim()), {
+            method: (cfg.RequestMethod || "POST").toUpperCase() as Equicord.FetchInit["method"],
+            headers,
+            body: JSON.stringify(payload),
+        });
+        const text = await res.text();
+        let json: unknown = null;
+        try { json = text ? JSON.parse(text) : null; } catch {}
+        if (!res.ok) {
+            throw new Error(resolveShareXTemplate(cfg.ErrorMessage, text, json) || `HTTP ${res.status}`);
+        }
+        const resolved = resolveShareXTemplate(cfg.URL, text, json)?.trim()
+            || (json && typeof json === "object" && "url" in json ? String((json as any).url || "") : text.trim());
+        if (!resolved) throw new Error("No URL returned from ShareX uploader");
+        return resolved;
     }
 
-    const service = String(settings.store.serviceType || "catbox");
     const useLitterbox = service === "litterbox";
     const endpoint = useLitterbox
         ? "https://litterbox.catbox.moe/resources/internals/api.php"
@@ -118,30 +205,64 @@ async function uploadRemoteUrl(sourceUrl: string): Promise<void> {
         params.set("userhash", settings.store.catboxUserhash);
     }
 
-    const proxy = (settings.store.corsProxyUrl || "").trim().replace(/\/+$/, "");
-    const requestUrl = proxy && proxy !== "none" ? `${proxy}?url=${encodeURIComponent(endpoint)}` : endpoint;
-
-    try {
-        const res = await fetch(requestUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: params.toString(),
-        });
-        const cleaned = (await res.text()).trim();
-        if (!res.ok || !cleaned.startsWith("https://")) {
-            native.showToast?.(`FileUpload: upload failed (${cleaned.slice(0, 80) || res.status})`, "critical");
-            return;
-        }
-        const out = finalizeUrl(cleaned);
-        if (settings.store.autoCopy) {
-            native.copyToClipboard?.(out);
-            native.showToast?.("Upload successful, URL copied to clipboard", "success");
-        } else {
-            native.showToast?.(`Upload successful: ${out}`, "success");
-        }
-    } catch {
-        native.showToast?.("FileUpload: network error while uploading URL", "critical");
+    const res = await fetch(toProxiedUrl(endpoint), {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: params.toString(),
+    });
+    const cleaned = (await res.text()).trim();
+    if (!res.ok || !cleaned.startsWith("https://")) {
+        throw new Error(cleaned.slice(0, 80) || `HTTP ${res.status}`);
     }
+    return cleaned;
+}
+
+async function uploadRemoteUrl(sourceUrl: string): Promise<string | null> {
+    if (!/^https:\/\/\S+$/i.test(sourceUrl)) {
+        native.showToast?.("FileUpload: provide a valid https:// URL to upload.", "warning");
+        return null;
+    }
+    if (!isAllowedUrlFileType(sourceUrl)) {
+        native.showToast?.("File type not allowed by current filter", "critical");
+        return null;
+    }
+
+    const selected = String(settings.store.serviceType || "catbox");
+    const candidates: string[] = [];
+    if (selected === "catbox" || selected === "litterbox" || selected === "sharex") {
+        candidates.push(selected);
+    }
+    if (!settings.store.disableFallbacks) {
+        const order = (settings.store.fallbackOrder || DEFAULT_FALLBACK_ORDER)
+            .split(/[\n,]/)
+            .map(s => s.trim())
+            .filter(s => s === "catbox" || s === "litterbox");
+        for (const svc of order.length ? order : ["catbox", "litterbox"]) {
+            if (!candidates.includes(svc)) candidates.push(svc);
+        }
+    } else if (candidates.length === 0) {
+        candidates.push("catbox");
+    }
+
+    let lastError = "unknown error";
+    for (const svc of candidates) {
+        try {
+            const rawResult = await tryUploadUrlViaService(svc, sourceUrl);
+            const out = finalizeUrl(rawResult);
+            if (settings.store.autoCopy) {
+                native.copyToClipboard?.(out);
+                native.showToast?.("Upload successful, URL copied to clipboard", "success");
+            } else {
+                native.showToast?.(`Upload successful: ${out}`, "success");
+            }
+            return out;
+        } catch (err) {
+            lastError = err instanceof Error ? err.message : String(err);
+        }
+    }
+
+    native.showToast?.(`FileUpload: upload failed (${lastError})`, "critical");
+    return null;
 }
 
 function updateUiLabels(): void {
@@ -158,6 +279,7 @@ const settings = definePluginSettings({
     serviceType: {
         type: OptionType.SELECT,
         description: "Selected uploader service",
+        default: "zipline",
         options: SERVICE_OPTIONS,
         hidden: true,
         onChange: updateUiLabels,
@@ -274,6 +396,49 @@ const settings = definePluginSettings({
                 serviceNodes.push(
                     { type: "input", id: "fu-url", value: String(settings.store.serviceUrl || ""), placeholder: "https://your-zipline-instance.com", action: "set-url" },
                     { type: "input", id: "fu-zipline-token", value: String(settings.store.ziplineToken || ""), placeholder: "Zipline API token", action: "set-zipline-token" },
+                    { type: "input", id: "fu-folder-id", value: String(settings.store.folderId || ""), placeholder: "Optional Zipline Folder ID", action: "set-folder-id" },
+                    { type: "switch", id: "fu-zipline-strip", label: "Strip file extension", value: Boolean(settings.store.ziplineStripExtension), action: "toggle-zipline-strip" },
+                    { type: "switch", id: "fu-zipline-orig", label: "Save original file name", value: Boolean(settings.store.ziplineOriginalName), action: "toggle-zipline-orig" },
+                );
+            } else if (svc === "ezhost") {
+                serviceNodes.push(
+                    { type: "input", id: "fu-ezhost-key", value: String(settings.store.ezHostKey || ""), placeholder: "E-Z Host API key", action: "set-ezhost-key" },
+                );
+            } else if (svc === "nest") {
+                serviceNodes.push(
+                    { type: "input", id: "fu-nest-token", value: String(settings.store.nestToken || ""), placeholder: "Nest API token", action: "set-nest-token" },
+                );
+            } else if (svc === "encryptinghost") {
+                serviceNodes.push(
+                    { type: "input", id: "fu-eh-key", value: String(settings.store.encryptingHostKey || ""), placeholder: "Encrypting.host API key", action: "set-eh-key" },
+                    {
+                        type: "select",
+                        id: "fu-eh-style",
+                        value: String(settings.store.encryptingHostUrlStyle || "query"),
+                        options: [
+                            { label: "URL Style: Query", value: "query" },
+                            { label: "URL Style: Param", value: "param" },
+                            { label: "URL Style: Fake Link", value: "fakelink" },
+                            { label: "URL Style: Embed", value: "embed" },
+                        ],
+                        action: "set-eh-style",
+                    },
+                    { type: "input", id: "fu-eh-domains", value: String(settings.store.encryptingHostDomains || '["offensive"]'), placeholder: '["offensive"]', action: "set-eh-domains" },
+                    { type: "input", id: "fu-eh-title", value: String(settings.store.encryptingHostTitle || ""), placeholder: "Optional embed title", action: "set-eh-title" },
+                    { type: "input", id: "fu-eh-color", value: String(settings.store.encryptingHostColor || ""), placeholder: "Optional embed color", action: "set-eh-color" },
+                    { type: "input", id: "fu-eh-fakelink", value: String(settings.store.encryptingHostFakelink || ""), placeholder: "Optional fake link", action: "set-eh-fakelink" },
+                );
+            } else if (svc === "s3") {
+                serviceNodes.push(
+                    { type: "input", id: "fu-s3-endpoint", value: String(settings.store.s3Endpoint || ""), placeholder: "S3 Endpoint URL", action: "set-s3-endpoint" },
+                    { type: "input", id: "fu-s3-bucket", value: String(settings.store.s3Bucket || ""), placeholder: "S3 Bucket", action: "set-s3-bucket" },
+                    { type: "input", id: "fu-s3-region", value: String(settings.store.s3Region || "auto"), placeholder: "Region (auto for R2)", action: "set-s3-region" },
+                    { type: "input", id: "fu-s3-ak", value: String(settings.store.s3AccessKeyId || ""), placeholder: "S3 Access Key ID", action: "set-s3-ak" },
+                    { type: "input", id: "fu-s3-sk", value: String(settings.store.s3SecretAccessKey || ""), placeholder: "S3 Secret Access Key", action: "set-s3-sk" },
+                    { type: "input", id: "fu-s3-st", value: String(settings.store.s3SessionToken || ""), placeholder: "Optional S3 Session Token", action: "set-s3-st" },
+                    { type: "input", id: "fu-s3-pub", value: String(settings.store.s3PublicUrl || ""), placeholder: "Optional Public Base URL", action: "set-s3-pub" },
+                    { type: "input", id: "fu-s3-prefix", value: String(settings.store.s3Prefix || ""), placeholder: "Optional Object Key Prefix", action: "set-s3-prefix" },
+                    { type: "switch", id: "fu-s3-pathstyle", label: "Use Path-Style Endpoint", value: Boolean(settings.store.s3ForcePathStyle), action: "toggle-s3-pathstyle" },
                 );
             } else if (svc === "catbox") {
                 serviceNodes.push(
@@ -292,16 +457,60 @@ const settings = definePluginSettings({
                     ],
                     action: "set-litterbox-expiry",
                 });
-            } else if (svc === "nest") {
-                serviceNodes.push({ type: "input", id: "fu-nest-token", value: String(settings.store.nestToken || ""), placeholder: "Nest API token", action: "set-nest-token" });
-            } else if (svc === "s3") {
+            } else if (svc === "gofile") {
                 serviceNodes.push(
-                    { type: "input", id: "fu-s3-endpoint", value: String(settings.store.s3Endpoint || ""), placeholder: "S3 Endpoint URL", action: "set-s3-endpoint" },
-                    { type: "input", id: "fu-s3-bucket", value: String(settings.store.s3Bucket || ""), placeholder: "S3 Bucket", action: "set-s3-bucket" },
+                    { type: "input", id: "fu-gofile-token", value: String(settings.store.gofileToken || ""), placeholder: "Optional GoFile API token", action: "set-gofile-token" },
+                );
+            } else if (svc === "pixelvault") {
+                serviceNodes.push(
+                    { type: "input", id: "fu-pv-key", value: String(settings.store.pixelVaultKey || ""), placeholder: "PixelVault upload key", action: "set-pv-key" },
+                );
+            } else if (svc === "pixeldrain") {
+                serviceNodes.push(
+                    { type: "input", id: "fu-pd-key", value: String(settings.store.pixelDrainKey || ""), placeholder: "Optional PixelDrain API key", action: "set-pd-key" },
+                );
+            } else if (svc === "sharex") {
+                serviceNodes.push(
+                    { type: "input", id: "fu-sharex-cfg", value: String(settings.store.sharexConfig || ""), placeholder: '{"RequestMethod":"POST","RequestURL":"https://..."}', action: "set-sharex-cfg" },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            { type: "button", id: "fu-sharex-import", label: "Import .sxcu/.json", icon: "icons/Download.svg", variant: "secondary", size: "small", action: "import-sharex" },
+                            { type: "button", id: "fu-sharex-validate", label: "Validate", icon: "icons/CheckmarkSmall.svg", variant: "secondary", size: "small", action: "validate-sharex" },
+                        ],
+                    },
                 );
             } else if (svc === "webdav") {
                 serviceNodes.push(
                     { type: "input", id: "fu-webdav-url", value: String(settings.store.webdavUrl || ""), placeholder: "WebDAV Server URL", action: "set-webdav-url" },
+                    { type: "input", id: "fu-webdav-user", value: String(settings.store.webdavUsername || ""), placeholder: "WebDAV username", action: "set-webdav-user" },
+                    { type: "input", id: "fu-webdav-pass", value: String(settings.store.webdavPassword || ""), placeholder: "WebDAV password or app token", action: "set-webdav-pass" },
+                    { type: "input", id: "fu-webdav-dir", value: String(settings.store.webdavDirectory || ""), placeholder: "Optional upload directory", action: "set-webdav-dir" },
+                    {
+                        type: "select",
+                        id: "fu-webdav-type",
+                        value: String(settings.store.webdavServerType || "nextcloud"),
+                        options: [
+                            { label: "Nextcloud", value: "nextcloud" },
+                            { label: "ownCloud", value: "owncloud" },
+                            { label: "Generic WebDAV", value: "generic" },
+                        ],
+                        action: "set-webdav-type",
+                    },
+                    ...(settings.store.webdavServerType !== "generic"
+                        ? [{
+                            type: "select" as const,
+                            id: "fu-webdav-share",
+                            value: String(settings.store.webdavShareType || "share-page"),
+                            options: [
+                                { label: "Share Page", value: "share-page" },
+                                { label: "Direct Download", value: "direct-download" },
+                                { label: "Markdown Link", value: "markdown" },
+                            ],
+                            action: "set-webdav-share",
+                        }]
+                        : []),
                 );
             }
 
@@ -317,11 +526,55 @@ const settings = definePluginSettings({
                         action: "set-service",
                     },
                     ...serviceNodes,
-                    { type: "switch", id: "fu-auto-copy", label: "Auto Copy URL", value: Boolean(settings.store.autoCopy), action: "toggle-auto-copy" },
-                    { type: "switch", id: "fu-auto-format", label: "Format Inserted URL", value: Boolean(settings.store.autoFormat), action: "toggle-auto-format" },
+                    { type: "divider" },
                     { type: "switch", id: "fu-strip-query", label: "Strip Query Parameters", value: Boolean(settings.store.stripQueryParams), action: "toggle-strip-query" },
                     { type: "switch", id: "fu-embed-proxy", label: "Use Embed Proxy", value: Boolean(settings.store.embedProxyEnabled), action: "toggle-embed-proxy" },
+                    ...(settings.store.embedProxyEnabled
+                        ? [{
+                            type: "select" as const,
+                            id: "fu-embed-proxy-svc",
+                            value: String(settings.store.embedProxyService || "nfp"),
+                            options: [
+                                { label: "CORS Proxy", value: "cors" },
+                                { label: "discord.nfp.is", value: "nfp" },
+                            ],
+                            action: "set-embed-proxy-svc",
+                        }]
+                        : []),
+                    { type: "switch", id: "fu-apng", label: "Convert APNG to GIF", value: Boolean(settings.store.apngToGif), action: "toggle-apng" },
+                    { type: "switch", id: "fu-preserve-name", label: "Preserve Original Filename", value: Boolean(settings.store.preserveOriginalFilename), action: "toggle-preserve-name" },
+                    { type: "switch", id: "fu-auto-copy", label: "Auto Copy URL", value: Boolean(settings.store.autoCopy), action: "toggle-auto-copy" },
+                    { type: "switch", id: "fu-disable-fallbacks", label: "Disable Fallback Uploaders", value: Boolean(settings.store.disableFallbacks), action: "toggle-disable-fallbacks" },
+                    { type: "switch", id: "fu-auto-send", label: "Insert URL into Chat Input", value: Boolean(settings.store.autoSend), action: "toggle-auto-send" },
+                    { type: "switch", id: "fu-auto-format", label: "Format Inserted URL", value: Boolean(settings.store.autoFormat), action: "toggle-auto-format" },
+                    { type: "divider" },
                     { type: "switch", id: "fu-bypass", label: "Bypass Discord Upload Button", value: Boolean(settings.store.bypassDiscordUpload), action: "toggle-bypass" },
+                    { type: "switch", id: "fu-bypass-overlimit", label: "Respect Discord File Size Limit", value: Boolean(settings.store.bypassDiscordUploadOnlyOverLimit), action: "toggle-bypass-overlimit" },
+                    { type: "input", id: "fu-limit-mb", value: settings.store.customDiscordFileSizeLimitMB > 0 ? String(settings.store.customDiscordFileSizeLimitMB) : "", placeholder: "Discord Limit Override (MB, empty = Auto)", action: "set-limit-mb" },
+                    { type: "input", id: "fu-allowed-types", value: String(settings.store.uploadAllowedFileTypes || ""), placeholder: "Allowed File Types (e.g. png,jpg,gif,mp4)", action: "set-allowed-types" },
+                    { type: "divider" },
+                    { type: "input", id: "fu-cors-proxy", value: String(settings.store.corsProxyUrl || ""), placeholder: "Optional CORS Proxy URL", action: "set-cors-proxy" },
+                    {
+                        type: "select",
+                        id: "fu-timeout",
+                        value: String(settings.store.uploadTimeoutMs || 300000),
+                        options: [
+                            { label: "Timeout: 30 seconds", value: "30000" },
+                            { label: "Timeout: 1 minute", value: "60000" },
+                            { label: "Timeout: 2 minutes", value: "120000" },
+                            { label: "Timeout: 5 minutes", value: "300000" },
+                            { label: "Timeout: 10 minutes", value: "600000" },
+                        ],
+                        action: "set-timeout",
+                    },
+                    { type: "input", id: "fu-fallback-order", value: String(settings.store.fallbackOrder || DEFAULT_FALLBACK_ORDER), placeholder: "Fallback uploader order (comma-separated)", action: "set-fallback-order" },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            { type: "button", id: "fu-fallback-reset", label: "Reset Fallback Order", variant: "secondary", size: "small", action: "reset-fallback-order" },
+                        ],
+                    },
                 ],
             };
         },
@@ -331,17 +584,80 @@ const settings = definePluginSettings({
                 updateUiLabels();
             } else if (action === "set-url" && typeof value === "string") settings.store.serviceUrl = value.trim();
             else if (action === "set-zipline-token" && typeof value === "string") settings.store.ziplineToken = value.trim();
-            else if (action === "set-catbox-hash" && typeof value === "string") settings.store.catboxUserhash = value.trim();
-            else if (action === "set-litterbox-expiry" && value) settings.store.litterboxExpiry = value as any;
+            else if (action === "set-folder-id" && typeof value === "string") settings.store.folderId = value.trim();
+            else if (action === "toggle-zipline-strip") settings.store.ziplineStripExtension = !settings.store.ziplineStripExtension;
+            else if (action === "toggle-zipline-orig") settings.store.ziplineOriginalName = !settings.store.ziplineOriginalName;
+            else if (action === "set-ezhost-key" && typeof value === "string") settings.store.ezHostKey = value.trim();
             else if (action === "set-nest-token" && typeof value === "string") settings.store.nestToken = value.trim();
+            else if (action === "set-eh-key" && typeof value === "string") settings.store.encryptingHostKey = value.trim();
+            else if (action === "set-eh-style" && value) settings.store.encryptingHostUrlStyle = value as any;
+            else if (action === "set-eh-domains" && typeof value === "string") settings.store.encryptingHostDomains = value.trim();
+            else if (action === "set-eh-title" && typeof value === "string") settings.store.encryptingHostTitle = value.trim();
+            else if (action === "set-eh-color" && typeof value === "string") settings.store.encryptingHostColor = value.trim();
+            else if (action === "set-eh-fakelink" && typeof value === "string") settings.store.encryptingHostFakelink = value.trim();
             else if (action === "set-s3-endpoint" && typeof value === "string") settings.store.s3Endpoint = value.trim();
             else if (action === "set-s3-bucket" && typeof value === "string") settings.store.s3Bucket = value.trim();
-            else if (action === "set-webdav-url" && typeof value === "string") settings.store.webdavUrl = value.trim();
-            else if (action === "toggle-auto-copy") settings.store.autoCopy = !settings.store.autoCopy;
-            else if (action === "toggle-auto-format") settings.store.autoFormat = !settings.store.autoFormat;
+            else if (action === "set-s3-region" && typeof value === "string") settings.store.s3Region = value.trim() || "auto";
+            else if (action === "set-s3-ak" && typeof value === "string") settings.store.s3AccessKeyId = value.trim();
+            else if (action === "set-s3-sk" && typeof value === "string") settings.store.s3SecretAccessKey = value.trim();
+            else if (action === "set-s3-st" && typeof value === "string") settings.store.s3SessionToken = value.trim();
+            else if (action === "set-s3-pub" && typeof value === "string") settings.store.s3PublicUrl = value.trim();
+            else if (action === "set-s3-prefix" && typeof value === "string") settings.store.s3Prefix = value.trim();
+            else if (action === "toggle-s3-pathstyle") settings.store.s3ForcePathStyle = !settings.store.s3ForcePathStyle;
+            else if (action === "set-catbox-hash" && typeof value === "string") settings.store.catboxUserhash = value.trim();
+            else if (action === "set-litterbox-expiry" && value) settings.store.litterboxExpiry = value as any;
+            else if (action === "set-gofile-token" && typeof value === "string") settings.store.gofileToken = value.trim();
+            else if (action === "set-pv-key" && typeof value === "string") settings.store.pixelVaultKey = value.trim();
+            else if (action === "set-pd-key" && typeof value === "string") settings.store.pixelDrainKey = value.trim();
+            else if (action === "set-sharex-cfg" && typeof value === "string") settings.store.sharexConfig = value;
+            else if (action === "validate-sharex") {
+                try {
+                    parseShareXConfig(settings.store.sharexConfig || "");
+                    native.showToast?.("ShareX config is valid", "success");
+                } catch (err) {
+                    native.showToast?.(err instanceof Error ? err.message : "Invalid ShareX config", "critical");
+                }
+            } else if (action === "import-sharex") {
+                void files.pickJson().then(raw => {
+                    if (!raw) return;
+                    try {
+                        const parsed = parseShareXConfig(raw);
+                        settings.store.sharexConfig = JSON.stringify(parsed, null, 2);
+                        native.showToast?.("Imported ShareX config", "success");
+                    } catch (err) {
+                        native.showToast?.(err instanceof Error ? err.message : "Failed to import ShareX config", "critical");
+                    }
+                });
+            } else if (action === "set-webdav-url" && typeof value === "string") settings.store.webdavUrl = value.trim();
+            else if (action === "set-webdav-user" && typeof value === "string") settings.store.webdavUsername = value.trim();
+            else if (action === "set-webdav-pass" && typeof value === "string") settings.store.webdavPassword = value.trim();
+            else if (action === "set-webdav-dir" && typeof value === "string") settings.store.webdavDirectory = value.trim();
+            else if (action === "set-webdav-type" && value) settings.store.webdavServerType = value as any;
+            else if (action === "set-webdav-share" && value) settings.store.webdavShareType = value as any;
             else if (action === "toggle-strip-query") settings.store.stripQueryParams = !settings.store.stripQueryParams;
             else if (action === "toggle-embed-proxy") settings.store.embedProxyEnabled = !settings.store.embedProxyEnabled;
+            else if (action === "set-embed-proxy-svc" && value) settings.store.embedProxyService = value as any;
+            else if (action === "toggle-apng") settings.store.apngToGif = !settings.store.apngToGif;
+            else if (action === "toggle-preserve-name") settings.store.preserveOriginalFilename = !settings.store.preserveOriginalFilename;
+            else if (action === "toggle-auto-copy") settings.store.autoCopy = !settings.store.autoCopy;
+            else if (action === "toggle-disable-fallbacks") settings.store.disableFallbacks = !settings.store.disableFallbacks;
+            else if (action === "toggle-auto-send") settings.store.autoSend = !settings.store.autoSend;
+            else if (action === "toggle-auto-format") settings.store.autoFormat = !settings.store.autoFormat;
             else if (action === "toggle-bypass") settings.store.bypassDiscordUpload = !settings.store.bypassDiscordUpload;
+            else if (action === "toggle-bypass-overlimit") settings.store.bypassDiscordUploadOnlyOverLimit = !settings.store.bypassDiscordUploadOnlyOverLimit;
+            else if (action === "set-limit-mb" && typeof value === "string") {
+                const n = value.trim() === "" ? 0 : Number(value);
+                if (Number.isFinite(n) && n >= 0) settings.store.customDiscordFileSizeLimitMB = n;
+            } else if (action === "set-allowed-types" && typeof value === "string") settings.store.uploadAllowedFileTypes = value.trim();
+            else if (action === "set-cors-proxy" && typeof value === "string") settings.store.corsProxyUrl = value.trim();
+            else if (action === "set-timeout" && value) {
+                const ms = Number(value);
+                if (Number.isFinite(ms) && ms > 0) settings.store.uploadTimeoutMs = ms;
+            } else if (action === "set-fallback-order" && typeof value === "string") settings.store.fallbackOrder = value.trim() || DEFAULT_FALLBACK_ORDER;
+            else if (action === "reset-fallback-order") {
+                settings.store.fallbackOrder = DEFAULT_FALLBACK_ORDER;
+                native.showToast?.("Reset fallback order to default.", "info");
+            }
         },
     },
 });
@@ -371,7 +687,11 @@ function handleChatButtonClick(): void {
     const serviceLabel = getServiceLabel();
 
     if (isUrl) {
-        const hostNote = settings.store.serviceType === "litterbox" ? `Litterbox (${settings.store.litterboxExpiry})` : "Catbox";
+        const hostNote = settings.store.serviceType === "litterbox"
+            ? `Litterbox (${settings.store.litterboxExpiry})`
+            : settings.store.serviceType === "sharex"
+                ? "ShareX Custom Uploader"
+                : "Catbox";
         ui.modals.confirm({
             title: "FileUpload — Re-host Clipboard URL",
             body: `Upload this URL via ${hostNote}?\n\n${clip}\n\nSelected service: ${serviceLabel}${settings.store.serviceUrl ? ` (${settings.store.serviceUrl})` : ""}`,
@@ -463,6 +783,24 @@ definePlugin({
                     ctx.channelId,
                     `FileUpload service: ${settings.store.serviceType} (${getServiceLabel()}) | URL: ${settings.store.serviceUrl || "(default)"} | autoCopy=${settings.store.autoCopy}`,
                 );
+                return { cancel: true };
+            },
+        },
+        {
+            name: "upload",
+            description: "Re-host an https:// media URL via FileUpload",
+            usage: "/upload <https://url>",
+            execute(ctx) {
+                const url = (ctx.args[0] || "").trim();
+                if (!/^https:\/\/\S+$/i.test(url)) {
+                    messages.sendBotMessage(ctx.channelId, "Usage: /upload <https://url>");
+                    return { cancel: true };
+                }
+                void uploadRemoteUrl(url).then(out => {
+                    if (out) {
+                        messages.sendBotMessage(ctx.channelId, `FileUpload: ${out}`);
+                    }
+                });
                 return { cancel: true };
             },
         },

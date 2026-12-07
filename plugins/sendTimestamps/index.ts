@@ -31,6 +31,14 @@ function toDate(time: string): Date {
     const trimmed = time.trim();
     if (!trimmed) return new Date();
     if (/^-?\d+$/.test(trimmed)) return new Date(Number(trimmed) * 1000);
+    if (/^\d{1,2}:\d{2}\s*(?:AM|PM)?$/i.test(trimmed)) {
+        const normalized = trimmed.replace(/(\d)(AM|PM)$/i, "$1 $2");
+        const today = new Date(`${new Date().toDateString()} ${normalized}`);
+        if (!Number.isNaN(today.getTime())) {
+            if (Date.now() > today.getTime()) today.setDate(today.getDate() + 1);
+            return today;
+        }
+    }
     return new Date(trimmed);
 }
 

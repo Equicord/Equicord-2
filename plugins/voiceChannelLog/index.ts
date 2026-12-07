@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, stores, ui, RestAPI, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, ui, RestAPI, messages, native, audio } = equicord;
 
 interface VoiceLogEntry {
     ts: number;
@@ -10,6 +10,8 @@ interface VoiceLogEntry {
     oldChannelId?: string | null;
     newChannelId?: string | null;
     soundId?: string;
+    emojiName?: string;
+    emojiId?: string;
     applicationId?: string;
     activityName?: string;
 }
@@ -32,6 +34,7 @@ const prevStates = new Map<string, PreviousVoiceState>();
 const loggedActivities = new Set<string>();
 const appNameCache = new Map<string, string>();
 
+let active = false;
 let selfId: string | null = null;
 let callStartTime: number | null = null;
 let unregHeaderBar: (() => void) | null = null;
@@ -94,8 +97,8 @@ function formatElapsedTime(startMs: number | null, eventMs: number): string | nu
     const totalMinutes = Math.floor(elapsed / 60000);
     const hours = Math.floor(totalMinutes / 60);
     const minutes = totalMinutes % 60;
-    if (hours > 0) return `${hours}h ${minutes}m into call`;
-    if (minutes > 0) return `${minutes}m into call`;
+    if (hours > 0) return `${hours}h ${minutes}m into the call`;
+    if (minutes > 0) return `${minutes}m into the call`;
     return "start of call";
 }
 
@@ -111,14 +114,25 @@ function openVoiceChannelLogModal(channelId?: string): void {
     const targetChannelId = channelId || (selfState && "channelId" in selfState ? selfState.channelId : (selfState as any)?.channel_id) || undefined;
     const all = getEntries();
     const filtered = targetChannelId ? all.filter(e => e.channelId === targetChannelId) : all;
-    const title = targetChannelId ? `#${resolveChannelName(targetChannelId)} logs` : "Voice Channel Logs";
+    const title = targetChannelId ? `${resolveChannelName(targetChannelId)} logs` : "Voice Channel Logs";
 
     if (filtered.length === 0) {
         ui.modals.alert(title, "No logs to display.");
         return;
     }
 
-    const body = filtered.slice(-30).map(formatEntryLine).join("\n");
+    const recent = filtered.slice(-30);
+    const lines: string[] = [];
+    let lastDate = "";
+    for (const entry of recent) {
+        const day = new Date(entry.ts).toDateString();
+        if (day !== lastDate) {
+            lines.push(`--- ${day} ---`);
+            lastDate = day;
+        }
+        lines.push(formatEntryLine(entry));
+    }
+    const body = lines.join("\n");
     ui.modals.confirm({
         title,
         body,
@@ -245,12 +259,24 @@ definePlugin({
     settings,
 
     start() {
+        active = true;
         const me = stores.me();
         if (typeof me?.id === "string") {
             selfId = me.id;
             const myVs = stores.voiceState(me.id);
             if (myVs?.channel_id) {
                 callStartTime = Date.now();
+                for (const vs of stores.voiceChannelUsers(myVs.channel_id)) {
+                    if (typeof vs?.user_id === "string") {
+                        prevStates.set(vs.user_id, {
+                            channelId: myVs.channel_id,
+                            mute: Boolean(vs.mute),
+                            deaf: Boolean(vs.deaf),
+                            video: Boolean(vs.self_video),
+                            stream: Boolean(vs.self_stream),
+                        });
+                    }
+                }
             }
         }
         for (const rel of stores.blocked()) {
@@ -280,6 +306,7 @@ definePlugin({
     },
 
     stop() {
+        active = false;
         unregHeaderBar?.();
         unregHeaderBar = null;
         unregContextMenu?.();
@@ -372,13 +399,23 @@ definePlugin({
                 } else if (prev.channelId && next.channelId) {
                     appendLog({
                         ts: now,
+                        channelId: prev.channelId,
+                        userId: uid,
+                        username,
+                        kind: "move",
+                        oldChannelId: prev.channelId,
+                        newChannelId: next.channelId,
+                        detail: `moved to #${resolveChannelName(next.channelId)}`,
+                    });
+                    appendLog({
+                        ts: now,
                         channelId: next.channelId,
                         userId: uid,
                         username,
                         kind: "move",
                         oldChannelId: prev.channelId,
                         newChannelId: next.channelId,
-                        detail: `moved from #${resolveChannelName(prev.channelId)} to #${resolveChannelName(next.channelId)}`,
+                        detail: `moved from #${resolveChannelName(prev.channelId)}`,
                     });
                 }
             }
@@ -397,9 +434,10 @@ definePlugin({
                 }
             }
         },
-        VOICE_CHANNEL_EFFECT_SEND(data: { user_id?: string; channel_id?: string; sound_id?: string }) {
+        VOICE_CHANNEL_EFFECT_SEND(data: { user_id?: string; channel_id?: string; sound_id?: string; emoji?: { name?: string; id?: string } }) {
             if (!settings.store.logSoundboard || !data?.sound_id || !data?.channel_id || !data?.user_id) return;
             if (isBlocked(data.user_id)) return;
+            const emojiLabel = data.emoji?.name ? ` (${data.emoji.name})` : "";
             appendLog({
                 ts: Date.now(),
                 channelId: data.channel_id,
@@ -407,7 +445,9 @@ definePlugin({
                 username: resolveUserName(data.user_id),
                 kind: "soundboard",
                 soundId: String(data.sound_id),
-                detail: `played sound ${data.sound_id}`,
+                emojiName: data.emoji?.name,
+                emojiId: data.emoji?.id,
+                detail: `played soundboard sound ${data.sound_id}${emojiLabel}`,
             });
         },
         EMBEDDED_ACTIVITY_UPDATE_V2(data: {
@@ -449,6 +489,7 @@ definePlugin({
 
             const now = Date.now();
             void resolveAppName(appId).then(activityName => {
+                if (!active) return;
                 for (const uid of joined) {
                     appendLog({
                         ts: now,
@@ -470,7 +511,7 @@ definePlugin({
                         kind: "activity_stop",
                         applicationId: appId,
                         activityName,
-                        detail: `left activity ${activityName}`,
+                        detail: `stopped activity ${activityName}`,
                     });
                 }
             });
@@ -495,7 +536,9 @@ definePlugin({
                     if (vol <= 0) {
                         messages.sendBotMessage(ctx.channelId, "Soundboard preview volume is 0 (disabled).");
                     } else {
-                        native.playAudio?.(`https://cdn.discordapp.com/soundboard-sounds/${ctx.args[1]}`, vol);
+                        const url = `https://cdn.discordapp.com/soundboard-sounds/${ctx.args[1]}`;
+                        const player = audio.createPlayer(url, { volume: vol });
+                        player.play();
                         messages.sendBotMessage(ctx.channelId, `Previewing soundboard sound ${ctx.args[1]}.`);
                     }
                     return { cancel: true };

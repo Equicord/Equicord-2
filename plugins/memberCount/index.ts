@@ -185,6 +185,24 @@ definePlugin({
         GUILD_UPDATE(data) {
             if (data?.id === activeGuildId) refreshLabel();
         },
+        GUILD_MEMBER_ADD(data) {
+            const guildId = data?.guild_id;
+            if (!guildId) return;
+            const current = counts.get(guildId);
+            if (typeof current?.total === "number") {
+                counts.set(guildId, { online: current.online, total: current.total + 1 });
+                if (guildId === activeGuildId) refreshLabel();
+            }
+        },
+        GUILD_MEMBER_REMOVE(data) {
+            const guildId = data?.guild_id;
+            if (!guildId) return;
+            const current = counts.get(guildId);
+            if (typeof current?.total === "number") {
+                counts.set(guildId, { online: current.online, total: Math.max(0, current.total - 1) });
+                if (guildId === activeGuildId) refreshLabel();
+            }
+        },
         VOICE_STATE_UPDATE(data) {
             if (data?.guild_id === activeGuildId && settings.store.voiceActivity) refreshLabel();
         },

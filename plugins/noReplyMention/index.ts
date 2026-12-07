@@ -124,6 +124,23 @@ definePlugin({
         GUILD_MEMBERS_CHUNK(chunk: { guild_id?: string; members?: unknown }) {
             recordGuildMembers(chunk?.guild_id, chunk?.members);
         },
+        GUILD_MEMBER_LIST_UPDATE(update: { guild_id?: string; ops?: any[] }) {
+            if (typeof update?.guild_id !== "string" || !Array.isArray(update?.ops)) return;
+            const guildId = update.guild_id;
+            for (const op of update.ops) {
+                if (!op || typeof op !== "object") continue;
+                if (Array.isArray(op.items)) {
+                    for (const entry of op.items) {
+                        const m = entry?.member;
+                        const uid = m?.user?.id ?? m?.user_id;
+                        if (typeof uid === "string") recordMember(guildId, uid, m?.roles);
+                    }
+                }
+                const m = op.item?.member;
+                const uid = m?.user?.id ?? m?.user_id;
+                if (typeof uid === "string") recordMember(guildId, uid, m?.roles);
+            }
+        },
         GUILD_MEMBER_ADD(m: { guild_id?: string; user?: { id?: string }; roles?: unknown }) {
             if (typeof m?.guild_id === "string" && typeof m?.user?.id === "string") {
                 recordMember(m.guild_id, m.user.id, m.roles);
@@ -139,17 +156,23 @@ definePlugin({
             if (typeof msg?.guild_id === "string" && typeof msg?.author?.id === "string" && msg?.member?.roles) {
                 recordMember(msg.guild_id, msg.author.id, msg.member.roles);
             }
+            if (msg?.referenced_message?.id && msg?.referenced_message?.author?.id) {
+                cacheMessage(msg.referenced_message.id, msg.referenced_message.author.id, msg?.guild_id);
+            }
         },
         MESSAGE_UPDATE(msg: Record<string, any>) {
             if (msg?.id && msg?.author?.id) {
                 cacheMessage(msg.id, msg.author.id, msg.guild_id);
+            }
+            if (msg?.referenced_message?.id && msg?.referenced_message?.author?.id) {
+                cacheMessage(msg.referenced_message.id, msg.referenced_message.author.id, msg?.guild_id);
             }
         },
     },
 
     onBeforeRestRequest(req) {
         if (req.method !== "POST" || !req.body || typeof req.body !== "object") return;
-        const urlMatch = /^\/channels\/(\d+)\/messages$/.exec(req.url);
+        const urlMatch = /^\/channels\/(\d+)\/messages(?:\?|$)/.exec(req.url);
         if (!urlMatch) return;
         const ref = req.body.message_reference;
         if (!ref || typeof ref !== "object") return;
@@ -159,20 +182,22 @@ definePlugin({
         if (typeof refId !== "string" || !refId) return;
 
         const channelId = urlMatch[1];
+        const refChannelId = typeof ref.channel_id === "string" && ref.channel_id ? ref.channel_id : channelId;
+        const refGuildId = typeof ref.guild_id === "string" && ref.guild_id ? ref.guild_id : undefined;
         let target = msgAuthors.get(refId);
         if (!target) {
-            const cached = stores.message(channelId, refId);
+            const cached = stores.message(refChannelId, refId) ?? (refChannelId !== channelId ? stores.message(channelId, refId) : undefined);
             const authorId = cached?.author?.id;
             if (typeof authorId === "string") {
                 const guildId = typeof cached?.guild_id === "string"
                     ? cached.guild_id
-                    : (typeof stores.channel(channelId)?.guild_id === "string"
-                        ? (stores.channel(channelId)!.guild_id as string)
-                        : undefined);
+                    : (refGuildId ?? (typeof stores.channel(refChannelId)?.guild_id === "string"
+                        ? (stores.channel(refChannelId)!.guild_id as string)
+                        : undefined));
                 target = { authorId, guildId };
             }
         } else if (!target.guildId) {
-            const chGuild = stores.channel(channelId)?.guild_id;
+            const chGuild = refGuildId ?? stores.channel(refChannelId)?.guild_id;
             if (typeof chGuild === "string") {
                 target = { authorId: target.authorId, guildId: chGuild };
             }

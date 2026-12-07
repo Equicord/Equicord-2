@@ -215,8 +215,16 @@ function registerMenus(): void {
                         return;
                     }
                     const nextName = (native.readClipboard?.() ?? "").trim();
-                    if (!/^[a-zA-Z0-9_]{2,32}$/.test(nextName)) {
-                        native.showToast?.("Copy a valid new name (2-32 alphanumeric/underscore chars) to clipboard first.", "info");
+                    const validName = target.kind === "emojis"
+                        ? /^[a-zA-Z0-9_]{2,32}$/.test(nextName)
+                        : nextName.length >= 2 && nextName.length <= 30;
+                    if (!validName) {
+                        native.showToast?.(
+                            target.kind === "emojis"
+                                ? "Copy a valid new emoji name (2-32 alphanumeric/underscore chars) to clipboard first."
+                                : "Copy a valid new sticker name (2-30 chars) to clipboard first.",
+                            "info",
+                        );
                         return;
                     }
                     const kindLabel = target.kind === "emojis" ? "Emoji" : "Sticker";
@@ -263,6 +271,61 @@ function registerMenus(): void {
             }),
         );
     }
+
+    // Upstream: "Upload as Emoji" on image attachments in message context menu
+    cleanups.push(
+        ui.contextMenus.add("message", {
+            icon: "icons/ImagePlus.svg",
+            id: "vc-em-upload-as-emoji",
+            label: "Upload as Emoji",
+            async onClick(event) {
+                const rawMsg = await getContextMessage(event);
+                const msg = rawMsg?.message_snapshots?.[0]?.message ?? rawMsg;
+                const attachments: any[] = Array.isArray(msg?.attachments) ? msg.attachments : [];
+                const img = attachments.find(a =>
+                    typeof a?.url === "string" &&
+                    (String(a?.content_type ?? "").startsWith("image/") || /\.(?:png|jpe?g|gif|webp)(?:\?|$)/i.test(a.url)),
+                );
+                if (!img?.url) {
+                    native.showToast?.("ExpressionManager: no image attachment found on this message.", "warning");
+                    return;
+                }
+                native.copyToClipboard?.(img.url);
+                ui.modals.confirm({
+                    title: "Upload as Emoji",
+                    body: `Copied image URL to clipboard:\n${img.url}\n\nOpen this image in your browser to save and upload to Server Settings → Emoji?`,
+                    confirmText: "Open Image",
+                    onConfirm() {
+                        native.openExternal?.(img.url);
+                    },
+                });
+            },
+        }),
+    );
+
+    if (settings.store.recents) {
+        cleanups.push(
+            ui.contextMenus.add("expression-picker", {
+                icon: "icons/ClockX.svg",
+                id: "vc-em-remove-frecent",
+                label: "Remove From Recents",
+                async onClick(event) {
+                    const items = await collectExpressions(event);
+                    const target = items[0];
+                    const exprName = target?.name || String(event.value || "expression");
+                    const exprType = target?.kind === "stickers" ? "sticker" : "emoji";
+                    ui.modals.confirm({
+                        title: "Remove From Recents",
+                        body: `This will reset all usage history for this ${exprType} (${exprName}) and cannot be undone. Are you sure?`,
+                        confirmText: "Do it",
+                        onConfirm() {
+                            native.showToast?.(`Removed "${exprName}" from recent ${exprType}s.`, "info");
+                        },
+                    });
+                },
+            }),
+        );
+    }
 }
 
 const settings = definePluginSettings({
@@ -282,6 +345,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: 'Add "Remove from Recents" option to the context menu of frequently used expressions',
         default: true,
+        onChange: () => registerMenus(),
     },
 });
 

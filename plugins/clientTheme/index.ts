@@ -2,7 +2,8 @@ const { OptionType, definePlugin, definePluginSettings, native, storage, styles,
 
 const COLOR_KEY = "color";
 const DEFAULT_COLOR = "313338";
-const STYLE_ID = "client-theme-color";
+const VARS_STYLE_ID = "client-theme-color";
+const OVERRIDES_STYLE_ID = "vc-clientTheme-overrides";
 
 const COLOR_PRESETS = [
     "#1E1514", "#172019", "#13171B", "#1C1C28", "#402D2D",
@@ -10,6 +11,39 @@ const COLOR_PRESETS = [
     "#3C2E42", "#422938", "#b6908f", "#bfa088", "#d3c77d",
     "#86ac86", "#88aab3", "#8693b5", "#8a89ba", "#ad94bb",
 ] as const;
+
+// Standard Discord visual refresh neutral lightness ramp matching upstream styleUtils.ts
+const NEUTRAL_LIGHTNESS_SCALE: Record<string, number> = {
+    "--neutral-0-hsl": 100,
+    "--neutral-1-hsl": 98.43,
+    "--neutral-2-hsl": 97.65,
+    "--neutral-4-hsl": 95.69,
+    "--neutral-6-hsl": 93.73,
+    "--neutral-8-hsl": 91.76,
+    "--neutral-10-hsl": 89.8,
+    "--neutral-14-hsl": 85.88,
+    "--neutral-18-hsl": 81.96,
+    "--neutral-22-hsl": 77.65,
+    "--neutral-26-hsl": 73.73,
+    "--neutral-30-hsl": 69.8,
+    "--neutral-34-hsl": 65.88,
+    "--neutral-40-hsl": 59.61,
+    "--neutral-46-hsl": 53.73,
+    "--neutral-50-hsl": 49.8,
+    "--neutral-54-hsl": 45.88,
+    "--neutral-58-hsl": 41.96,
+    "--neutral-62-hsl": 36.86,
+    "--neutral-66-hsl": 29.8,
+    "--neutral-69-hsl": 20.59,
+    "--neutral-72-hsl": 17.65,
+    "--neutral-76-hsl": 14.51,
+    "--neutral-80-hsl": 12.16,
+    "--neutral-84-hsl": 10.2,
+    "--neutral-88-hsl": 8.24,
+    "--neutral-92-hsl": 6.27,
+    "--neutral-96-hsl": 4.31,
+    "--neutral-100-hsl": 0,
+};
 
 function sanitizeHex(hex: string): string {
     const clean = hex.replace(/^#/, "").trim();
@@ -64,6 +98,16 @@ function relativeLuminance(hexCode: string): number {
     return r * 0.2126 + g * 0.7152 + b * 0.0722;
 }
 
+function generateNewColorVars(baseLightness: number): string {
+    return Object.entries(NEUTRAL_LIGHTNESS_SCALE)
+        .map(([name, lightness]) => {
+            const offset = lightness - baseLightness;
+            const sign = offset >= 0 ? "+" : "-";
+            return `    ${name}: var(--theme-h) var(--theme-s) calc(var(--theme-l) ${sign} ${Math.abs(offset).toFixed(2)}%);`;
+        })
+        .join("\n");
+}
+
 function getStoredColor(): string {
     return sanitizeHex(storage.get<string>(COLOR_KEY, DEFAULT_COLOR));
 }
@@ -72,8 +116,15 @@ function applyThemeColor(hex: string): void {
     const clean = sanitizeHex(hex);
     const { hue, saturation, lightness } = hexToHSL(clean);
     styles.register(
-        STYLE_ID,
+        VARS_STYLE_ID,
         `:root {\n    --equicord-client-theme: #${clean};\n    --theme-h: ${hue};\n    --theme-s: ${saturation}%;\n    --theme-l: ${lightness}%;\n}`,
+    );
+    styles.register(
+        OVERRIDES_STYLE_ID,
+        [
+            `.theme-light {\n${generateNewColorVars(NEUTRAL_LIGHTNESS_SCALE["--neutral-2-hsl"])}\n}`,
+            `.theme-dark {\n${generateNewColorVars(NEUTRAL_LIGHTNESS_SCALE["--neutral-69-hsl"])}\n}`,
+        ].join("\n\n"),
     );
 }
 
@@ -85,18 +136,25 @@ const settings = definePluginSettings({
             const currentHex = getStoredColor();
             const currentTheme = String(userSettings.get<string>("theme", "dark") || "dark");
             const isLightTheme = currentTheme === "light";
+            const oppositeTheme = isLightTheme ? "Dark" : "Light";
+            const oppositeValue = isLightTheme ? "dark" : "light";
             const lum = relativeLuminance(currentHex);
 
             let contrastWarning = false;
+            let fixableContrast = true;
             if ((isLightTheme && lum < 0.26) || (!isLightTheme && lum > 0.12)) {
                 contrastWarning = true;
             }
+            if (lum < 0.26 && lum > 0.12) {
+                fixableContrast = false;
+            }
             if (isLightTheme && lum > 0.65) {
                 contrastWarning = true;
+                fixableContrast = false;
             }
 
             const children: Equicord.UiNode[] = [
-                { type: "heading", title: "Theme Color", description: "Add a color to your Discord client theme (6-digit hex)." },
+                { type: "heading", title: "Theme Color", description: "Add a color to your Discord client theme" },
                 {
                     type: "input",
                     id: "client-theme-color",
@@ -124,13 +182,37 @@ const settings = definePluginSettings({
                 children.push({
                     type: "notice",
                     color: "warn",
-                    text: `Selected color (#${currentHex}) may not contrast well with ${isLightTheme ? "Light" : "Dark"} mode text.`,
+                    text: `Your theme won't look good! Selected color (#${currentHex}) won't contrast well with ${isLightTheme ? "Light" : "Dark"} mode text.`,
                 });
+                if (fixableContrast) {
+                    children.push({
+                        type: "button",
+                        id: "client-theme-switch-mode",
+                        label: `Switch to ${oppositeTheme} mode`,
+                        icon: "icons/Sparkles.svg",
+                        variant: "danger",
+                        size: "small",
+                        action: `switch-theme:${oppositeValue}`,
+                    });
+                }
             }
 
             return { type: "card", gap: 8, padding: 10, bordered: true, children };
         },
         onAction(action: string, value?: string) {
+            if (action.startsWith("switch-theme:")) {
+                const nextTheme = action.slice(13);
+                if (nextTheme === "dark" || nextTheme === "light") {
+                    void userSettings.update({ theme: nextTheme }).then(() => {
+                        native.showToast?.(`Switched Discord theme to ${nextTheme} mode.`, "success");
+                    }).catch(err => {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        native.showToast?.(`Failed to switch theme: ${msg}`, "danger");
+                    });
+                }
+                return;
+            }
+
             let next: string | undefined;
             if (action === "set-color" && typeof value === "string") {
                 const raw = value.replace(/^#/, "").trim();
@@ -183,6 +265,7 @@ definePlugin({
     },
 
     stop() {
-        styles.unregister(STYLE_ID);
+        styles.unregister(VARS_STYLE_ID);
+        styles.unregister(OVERRIDES_STYLE_ID);
     },
 });

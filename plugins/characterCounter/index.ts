@@ -1,15 +1,36 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, styles, native } = equicord;
+
+const STYLE_ID = "character-counter";
+const BUTTON_ID = "character-counter";
+const CHAR_COUNTER_CSS = `
+.vc-charCounter-counter {
+    font-size: 12px;
+    color: var(--text-muted);
+    position: absolute;
+    bottom: 4px;
+    right: 11px;
+    pointer-events: none;
+    z-index: 2;
+    background: transparent;
+    transition: color 0.3s ease;
+}
+.vc-charCounter-count { transition: color 0.3s ease; }
+.vc-charCounter-selected { color: var(--brand-500); }
+`.trim();
+
+let removeBtn: (() => void) | undefined;
+let lastText = "";
 
 const settings = definePluginSettings({
     colorEffects: {
         type: OptionType.BOOLEAN,
         description: "Enable yellow/red colouring as you get closer to the character limit",
         default: true,
+        onChange() {
+            if (lastText.length > 0) count(lastText);
+        },
     },
 });
-
-const BUTTON_ID = "character-counter";
-let removeBtn: (() => void) | undefined;
 
 function getLimit(): number {
     const me = stores.me();
@@ -24,6 +45,7 @@ function getSemanticColor(percentage: number): "default" | "muted" | "brand" | "
 }
 
 function count(text: string): string {
+    lastText = text;
     const limit = getLimit();
     const chars = text.length;
     const percentage = (chars / limit) * 100;
@@ -54,6 +76,7 @@ definePlugin({
     settings,
 
     start() {
+        styles.register(STYLE_ID, CHAR_COUNTER_CSS);
         removeBtn = ui.chatButtons.add(BUTTON_ID, {
             icon: "icons/Text.svg",
             tooltip: "Count Clipboard Text",
@@ -70,9 +93,17 @@ definePlugin({
     stop() {
         removeBtn?.();
         removeBtn = undefined;
+        styles.unregister(STYLE_ID);
+        lastText = "";
     },
 
     onBeforeMessageSend(_channelId, msg) {
+        if (typeof msg?.content === "string") {
+            count(msg.content);
+        }
+    },
+
+    onBeforeMessageEdit(_channelId, _messageId, msg) {
         if (typeof msg?.content === "string") {
             count(msg.content);
         }

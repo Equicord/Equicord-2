@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, stores, notices } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, notices, messages, native } = equicord;
 
 const CHECK_INTERVAL_MS = 30_000;
 
@@ -6,6 +6,7 @@ let active = false;
 let isIdle = false;
 let lastActivity = 0;
 let notifiedForCurrentIdle = false;
+let activeNoticeId: string | null = null;
 let intervalId: number | null = null;
 
 function isInVoiceChannel(): boolean {
@@ -13,23 +14,35 @@ function isInVoiceChannel(): boolean {
     return Boolean(me?.id && stores.voiceState(String(me.id))?.channel_id);
 }
 
+function dismissActiveNotice(): void {
+    if (activeNoticeId) {
+        notices.dismiss(activeNoticeId);
+        activeNoticeId = null;
+    }
+}
+
 function recordActivity(): void {
     lastActivity = Date.now();
     isIdle = false;
     notifiedForCurrentIdle = false;
+    dismissActiveNotice();
 }
 
 function checkIdle(): void {
-    if (!active || !settings.store.isEnabled || !isIdle || notifiedForCurrentIdle) return;
+    if (!active || !settings.store.isEnabled || notifiedForCurrentIdle) return;
     if (isInVoiceChannel()) return;
 
     const idleMs = Math.max(1, Number(settings.store.idleMinutes) || 30) * 60_000;
     if (Date.now() - lastActivity >= idleMs) {
         notifiedForCurrentIdle = true;
-        notices.show({
+        activeNoticeId = notices.show({
             type: "INFO",
-            message: "IdleAutoRestart: idle threshold reached. Please restart Phoenix when ready.",
+            message: `IdleAutoRestart: idle for ${settings.store.idleMinutes} minute(s). Please restart Phoenix when ready.`,
             buttonText: "Dismiss",
+            onOkClick() {
+                activeNoticeId = null;
+                recordActivity();
+            },
         });
     }
 }
@@ -42,7 +55,8 @@ const settings = definePluginSettings({
         onChange(enabled) {
             if (!enabled) {
                 notifiedForCurrentIdle = false;
-            } else if (isIdle) {
+                dismissActiveNotice();
+            } else if (active) {
                 checkIdle();
             }
         },
@@ -53,7 +67,7 @@ const settings = definePluginSettings({
         markers: [5, 10, 15, 30, 60, 120],
         default: 30,
         onChange() {
-            if (isIdle) checkIdle();
+            if (active) checkIdle();
         },
     },
 });
@@ -76,6 +90,7 @@ definePlugin({
         active = false;
         isIdle = false;
         notifiedForCurrentIdle = false;
+        dismissActiveNotice();
         if (intervalId !== null) {
             clearInterval(intervalId);
             intervalId = null;
@@ -90,11 +105,17 @@ definePlugin({
         recordActivity();
     },
 
+    onBeforeRestRequest(req) {
+        if (req.method !== "GET") {
+            recordActivity();
+        }
+    },
+
     gateway: {
         VOICE_STATE_UPDATE(data: Record<string, any>) {
             const myId = stores.me()?.id ? String(stores.me()?.id) : "";
             if (myId && String(data?.user_id ?? "") === myId && data?.channel_id) {
-                notifiedForCurrentIdle = false;
+                recordActivity();
             }
         },
     },
@@ -113,4 +134,34 @@ definePlugin({
             }
         },
     },
+
+    commands: [
+        {
+            name: "idleautorestart",
+            description: "Toggle or inspect IdleAutoRestart status",
+            usage: "/idleautorestart [toggle|status|reset]",
+            execute(ctx) {
+                const sub = (ctx.args[0] || "status").trim().toLowerCase();
+                if (sub === "toggle") {
+                    settings.store.isEnabled = !settings.store.isEnabled;
+                    const label = settings.store.isEnabled ? "Enabled" : "Disabled";
+                    native.showToast?.(`IdleAutoRestart: ${label}`, "info");
+                    messages.sendBotMessage(ctx.channelId, `IdleAutoRestart is now ${label.toLowerCase()}.`);
+                    return { cancel: true };
+                }
+                if (sub === "reset") {
+                    recordActivity();
+                    messages.sendBotMessage(ctx.channelId, "IdleAutoRestart: idle timer reset.");
+                    return { cancel: true };
+                }
+                const idleSec = Math.max(0, Math.floor((Date.now() - lastActivity) / 1000));
+                const inVc = isInVoiceChannel() ? "yes (restart paused)" : "no";
+                messages.sendBotMessage(
+                    ctx.channelId,
+                    `IdleAutoRestart: ${settings.store.isEnabled ? "enabled" : "disabled"} | threshold: ${settings.store.idleMinutes}m | inactive: ${idleSec}s | in VC: ${inVc}`,
+                );
+                return { cancel: true };
+            },
+        },
+    ],
 });

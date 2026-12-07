@@ -10,6 +10,15 @@ const SteamStatus = {
 
 type SteamStatusValue = (typeof SteamStatus)[keyof typeof SteamStatus];
 
+let lastSynced = "";
+let lastDiscordStatus = "";
+let stopSettingsListener: (() => void) | null = null;
+
+function resyncOnSettingChange(): void {
+    lastSynced = "";
+    if (lastDiscordStatus) syncToSteam(lastDiscordStatus);
+}
+
 const settings = definePluginSettings({
     onlineStatus: {
         type: OptionType.SELECT,
@@ -21,6 +30,7 @@ const settings = definePluginSettings({
             { label: "Offline (Disconnect Steam Chat)", value: SteamStatus.Offline },
             { label: "Disabled", value: SteamStatus.None },
         ],
+        onChange: resyncOnSettingChange,
     },
     idleStatus: {
         type: OptionType.SELECT,
@@ -32,6 +42,7 @@ const settings = definePluginSettings({
             { label: "Offline (Disconnect Steam Chat)", value: SteamStatus.Offline },
             { label: "Disabled", value: SteamStatus.None },
         ],
+        onChange: resyncOnSettingChange,
     },
     dndStatus: {
         type: OptionType.SELECT,
@@ -43,6 +54,7 @@ const settings = definePluginSettings({
             { label: "Offline (Disconnect Steam Chat)", value: SteamStatus.Offline },
             { label: "Disabled", value: SteamStatus.None, default: true },
         ],
+        onChange: resyncOnSettingChange,
     },
     invisibleStatus: {
         type: OptionType.SELECT,
@@ -54,16 +66,15 @@ const settings = definePluginSettings({
             { label: "Offline (Disconnect Steam Chat)", value: SteamStatus.Offline },
             { label: "Disabled", value: SteamStatus.None },
         ],
+        onChange: resyncOnSettingChange,
     },
     goInvisibleIfActivityIsHidden: {
         type: OptionType.BOOLEAN,
         description: "Always go invisible if hiding game activity on Discord",
         default: false,
+        onChange: resyncOnSettingChange,
     },
 });
-
-let lastSynced = "";
-let stopSettingsListener: (() => void) | null = null;
 
 function mapDiscordStatus(discordStatus: string): SteamStatusValue | "" {
     switch (discordStatus) {
@@ -76,6 +87,7 @@ function mapDiscordStatus(discordStatus: string): SteamStatusValue | "" {
 }
 
 function syncToSteam(discordStatus: string, showCurrentGame?: boolean): void {
+    if (discordStatus) lastDiscordStatus = discordStatus;
     const activityHidden = showCurrentGame === false
         || (showCurrentGame === undefined && userSettings.get<boolean>("show_current_game", true) === false);
 
@@ -113,6 +125,15 @@ definePlugin({
         stopSettingsListener?.();
         stopSettingsListener = null;
         lastSynced = "";
+        lastDiscordStatus = "";
+    },
+
+    gateway: {
+        SESSIONS_REPLACE(data: { status?: string }[] | { sessions?: { status?: string }[] }) {
+            const sessions = Array.isArray(data) ? data : data?.sessions;
+            const st = Array.isArray(sessions) && typeof sessions[0]?.status === "string" ? sessions[0].status : "";
+            if (st) syncToSteam(st);
+        },
     },
 
     gatewaySend: {

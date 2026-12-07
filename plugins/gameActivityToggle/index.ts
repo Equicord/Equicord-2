@@ -21,6 +21,7 @@ const settings = definePluginSettings({
     },
 });
 
+let started = false;
 let removeSlot: (() => void) | undefined;
 let showGameActivity = true;
 let lastPresence: Record<string, any> | undefined;
@@ -52,7 +53,7 @@ function buttonState() {
 }
 
 function refreshButton() {
-    if (removeSlot) currentSlot().update(BUTTON_ID, buttonState());
+    if (started && removeSlot) currentSlot().update(BUTTON_ID, buttonState());
 }
 
 function setGameActivity(enabled: boolean) {
@@ -65,6 +66,8 @@ function setGameActivity(enabled: boolean) {
 
 function registerButton() {
     removeSlot?.();
+    removeSlot = undefined;
+    if (!started) return;
     removeSlot = currentSlot().add(BUTTON_ID, {
         ...buttonState(),
         onClick: () => setGameActivity(!showGameActivity),
@@ -80,7 +83,8 @@ interface Connection {
 }
 
 async function toggleSpotify(channelId: string, accountId?: string) {
-    const { body: connections } = await RestAPI.get<Connection[]>("/users/@me/connections");
+    const { body } = await RestAPI.get<Connection[]>("/users/@me/connections");
+    const connections = Array.isArray(body) ? body : [];
     const accounts = connections.filter(connection => connection.type === "spotify" && !connection.revoked && (!accountId || connection.id === accountId));
     if (!accounts.length) throw new Error("No matching Spotify account is connected.");
     if (accounts.length > 1) throw new Error(`Choose a Spotify account ID: ${accounts.map(account => account.name ? `${account.id} (${account.name})` : account.id).join(", ")}.`);
@@ -101,12 +105,14 @@ definePlugin({
     settings,
 
     start() {
+        started = true;
         showGameActivity = storage.get<boolean>(STORAGE_KEY, true);
         registerButton();
         if (!showGameActivity) applyPresence();
     },
 
     stop() {
+        started = false;
         removeSlot?.();
         removeSlot = undefined;
         if (!showGameActivity) {

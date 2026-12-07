@@ -9,12 +9,21 @@ const MAX_COPY_BYTES = 5 * 1024 * 1024;
 
 let removePopover: (() => void) | null = null;
 let resetTimer: number | undefined;
+let active = false;
 
 function isTextAttachment(att: any): boolean {
-    if (!att?.url) return false;
+    if (!att?.url && !att?.proxy_url) return false;
     const contentType = String(att.content_type ?? "");
     const filename = String(att.filename ?? "");
     return TEXT_MIME_RE.test(contentType) || TEXT_EXT_RE.test(filename);
+}
+
+function resolveAttachmentUrl(att: any): string | undefined {
+    const raw = String(att?.url || att?.proxy_url || "").trim();
+    if (!raw) return undefined;
+    if (raw.startsWith("https://")) return raw;
+    if (raw.startsWith("http://")) return `https://${raw.slice(7)}`;
+    return undefined;
 }
 
 function findTextAttachment(msg: Record<string, any> | undefined): any {
@@ -26,6 +35,7 @@ function findTextAttachment(msg: Record<string, any> | undefined): any {
 }
 
 function flashCopiedFeedback(): void {
+    if (!active) return;
     if (resetTimer !== undefined) {
         clearTimeout(resetTimer);
         resetTimer = undefined;
@@ -37,6 +47,7 @@ function flashCopiedFeedback(): void {
     });
     resetTimer = setTimeout(() => {
         resetTimer = undefined;
+        if (!active) return;
         ui.messagePopover.update(POPOVER_ID, {
             icon: "icons/Copy.svg",
             tooltip: "Copy File Contents",
@@ -55,13 +66,16 @@ definePlugin({
     ],
 
     start() {
+        active = true;
         removePopover = ui.messagePopover.add(POPOVER_ID, {
             icon: "icons/Copy.svg",
             tooltip: "Copy File Contents",
             async onClick(event) {
                 const msg = await getContextMessage(event);
+                if (!active) return;
                 const att = findTextAttachment(msg);
-                if (!att?.url) {
+                const url = resolveAttachmentUrl(att);
+                if (!url) {
                     native.showToast?.("CopyFileContents: no text attachment on message", "info");
                     return;
                 }
@@ -69,22 +83,26 @@ definePlugin({
                     native.showToast?.("File too large to copy", "warning");
                     return;
                 }
-                void fetch(String(att.url))
+                void fetch(url)
                     .then(response => {
                         if (!response.ok) throw new Error(`Attachment HTTP ${response.status}`);
                         return response.text();
                     })
                     .then(text => {
+                        if (!active) return;
                         if (!native.copyToClipboard?.(text)) throw new Error("Clipboard unavailable");
                         flashCopiedFeedback();
                         native.showToast?.(`Copied ${text.length} chars from ${att.filename || "file"}`, "success");
                     })
-                    .catch(() => native.showToast?.("CopyFileContents: fetch failed", "danger"));
+                    .catch(() => {
+                        if (active) native.showToast?.("CopyFileContents: fetch failed", "danger");
+                    });
             },
         });
     },
 
     stop() {
+        active = false;
         if (resetTimer !== undefined) {
             clearTimeout(resetTimer);
             resetTimer = undefined;
@@ -105,7 +123,8 @@ definePlugin({
                         ? await getContextMessage({ channelId: ctx.channelId, messageId: msgId })
                         : [...stores.messages(ctx.channelId, 30)].reverse().find(m => Boolean(findTextAttachment(m)));
                     const att = findTextAttachment(msg);
-                    if (!att?.url) {
+                    const url = resolveAttachmentUrl(att);
+                    if (!url) {
                         messages.sendBotMessage(ctx.channelId, "CopyFileContents: no text attachment found.");
                         return;
                     }
@@ -113,7 +132,7 @@ definePlugin({
                         messages.sendBotMessage(ctx.channelId, "CopyFileContents: file too large to copy.");
                         return;
                     }
-                    const response = await fetch(String(att.url));
+                    const response = await fetch(url);
                     if (!response.ok) throw new Error(`Attachment HTTP ${response.status}`);
                     const text = await response.text();
                     if (!native.copyToClipboard?.(text)) throw new Error("Clipboard unavailable");

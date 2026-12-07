@@ -134,6 +134,10 @@ definePlugin({
     },
 
     gateway: {
+        READY() {
+            hydrateVoiceState();
+            refreshButton();
+        },
         VOICE_STATE_UPDATE(data: Record<string, any>) {
             const me = stores.me()?.id;
             if (!me || String(data?.user_id ?? "") !== me) return;

@@ -1,6 +1,6 @@
 const { OptionType, definePlugin, definePluginSettings } = equicord;
 
-const PREMIUM_OFFER_URL_RE = /^\/users\/@me\/billing\/user-(?:trial-)?offers?(?:\/|\?|$)/;
+const PREMIUM_OFFER_URL_RE = /^\/users\/@me\/billing\/(?:user-)?(?:trial-|discount-)?offers?(?:\/|\?|$)/;
 
 const settings = definePluginSettings({
     hideFriendRequestsCount: {
@@ -49,6 +49,14 @@ definePlugin({
             if (settings.store.hideMessageRequestsCount && Array.isArray(data?.private_channels)) {
                 for (const ch of data.private_channels) {
                     if (clearMessageRequestFlag(ch)) changed = true;
+                }
+            }
+            if (settings.store.hidePremiumOffersCount) {
+                for (const key of ["user_trial_offer", "user_discount_offer"]) {
+                    if (data && key in data && data[key] != null) {
+                        delete data[key];
+                        changed = true;
+                    }
                 }
             }
             if (changed) return data;

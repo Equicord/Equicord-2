@@ -1,4 +1,32 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, styles } = equicord;
+
+const SNOWFALL_CSS = `
+#snowfield {
+    pointer-events: none;
+    user-select: none;
+    z-index: 100000;
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+}
+.snowflake {
+    position: absolute;
+    color: #fff;
+    line-height: 1;
+    -webkit-font-smoothing: antialiased;
+}
+.snowflake-solid {
+    border-radius: 50%;
+    background: #ffffff;
+}
+.snowflake-image {
+    filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.5));
+}
+`;
+
+let disposeStyle: (() => void) | null = null;
 
 const settings = definePluginSettings({
     about: {
@@ -8,7 +36,7 @@ const settings = definePluginSettings({
             type: "notice",
             icon: "icons/ExperimentalSnowflake.svg",
             color: "info",
-            text: "Adds a snowfall effect on top of Discord's interface. May cause lag on lower-end systems. Full GPUI particle overlay rendering requires a native overlay hook.",
+            text: "This plugin adds a christmas-y snowfall effect on top of Discord's interface. May cause some lag on lower end systems. Full GPUI particle overlay rendering requires a native overlay hook.",
         }),
     },
     typeOfSnow: {
@@ -49,4 +77,11 @@ definePlugin({
         { name: "square", id: "219363409097916416" },
     ],
     settings,
+    start() {
+        disposeStyle = styles.register("snowfall", SNOWFALL_CSS);
+    },
+    stop() {
+        disposeStyle?.();
+        disposeStyle = null;
+    },
 });

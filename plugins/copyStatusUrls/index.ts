@@ -35,11 +35,19 @@ async function extractStatusUrls(userId: string): Promise<string[]> {
                 if (typeof url === "string" && url) buttonUrls.add(url);
             }
         }
+        if (Array.isArray(activity.buttons)) {
+            for (const btn of activity.buttons) {
+                if (btn && typeof btn === "object" && typeof btn.url === "string" && /^https?:\/\//i.test(btn.url)) {
+                    buttonUrls.add(btn.url);
+                }
+            }
+        }
         if (typeof activity.url === "string" && /^https?:\/\//i.test(activity.url)) {
             urls.add(activity.url);
         }
-        if (Number(activity.type) === 4 && typeof activity.state === "string") {
-            for (const raw of activity.state.match(URL_RE) ?? []) {
+        for (const field of [activity.state, activity.details]) {
+            if (typeof field !== "string" || !field) continue;
+            for (const raw of field.match(URL_RE) ?? []) {
                 const cleaned = cleanExtractedUrl(raw);
                 if (cleaned) urls.add(cleaned);
             }

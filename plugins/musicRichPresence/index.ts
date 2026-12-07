@@ -2,8 +2,10 @@ const { OptionType, definePlugin, definePluginSettings, gateway, stores, message
 
 const DISCORD_APP_ID = "1108588077900898414";
 const LASTFM_PLACEHOLDER_IMAGE_HASH = "2a96cbd8b46e442fc41c2b86b821562f";
+const LASTFM_USERNAME_RE = /^[\w-]{2,15}$/;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const YOUTUBE_RE = /^((?:https?:)?\/\/)?((?:www|m)\.)?((?:youtube(?:-nocookie)?\.com|youtu\.be))(\/(?:[\w-]+\?v=|embed\/|live\/|v\/)?)([\w-]+)(\S+)?$/;
+const MUSICBRAINZ_UA = "EquicordPhoenix/1.0 (https://equicord.org)";
 
 const NameFormat = {
     StatusName: "status-name",
@@ -57,10 +59,17 @@ class TtlCache<T> {
 const coverArtCache = new TtlCache<string>(CACHE_TTL_MS);
 const metadataCache = new TtlCache<Partial<TrackData> | null>(CACHE_TTL_MS);
 const assetCache = new TtlCache<string>(60 * 60 * 1000);
+let appAssetMap: Map<string, string> | null = null;
+let appAssetLoadPromise: Promise<Map<string, string>> | null = null;
 
 function invalidateListenBrainzCache(): void {
     coverArtCache.clear();
     metadataCache.clear();
+    if (running) void updatePresence();
+}
+
+function triggerRefresh(): void {
+    if (running) void updatePresence();
 }
 
 const settings = definePluginSettings({
@@ -72,6 +81,7 @@ const settings = definePluginSettings({
             { label: "ListenBrainz", value: "listenbrainz" },
             { label: "ListenBrainz Compatible (self-hosted)", value: "listenbrainz-compatible" },
         ],
+        onChange: triggerRefresh,
     },
     instanceBaseURL: {
         description: "The base url of your ListenBrainz instance.",
@@ -85,13 +95,21 @@ const settings = definePluginSettings({
         default: "",
         onChange: invalidateListenBrainzCache,
     },
-    apiKey: { description: "Last.fm API key. A Last.fm Pro account is required", type: OptionType.STRING, default: "" },
-    username: { description: "Username", type: OptionType.STRING, default: "" },
-    shareUsername: { description: "Show link to scrobbler profile", type: OptionType.BOOLEAN, default: false },
-    clickableLinks: { description: "Make track, artist and album names clickable links", type: OptionType.BOOLEAN, default: true },
-    hideWithSpotify: { description: "Hide presence if Spotify is running", type: OptionType.BOOLEAN, default: true },
-    hideWithActivity: { description: "Hide presence if you have any other presence", type: OptionType.BOOLEAN, default: false },
-    statusName: { description: "Custom status text. You can use the following variables: {artist} | {album} | {title}", type: OptionType.STRING, default: "some music" },
+    apiKey: {
+        description: "Last.fm API key. A Last.fm Pro account is required",
+        type: OptionType.STRING,
+        default: "",
+        onChange() {
+            unusableUserApiKey = null;
+            triggerRefresh();
+        },
+    },
+    username: { description: "Username", type: OptionType.STRING, default: "", onChange: triggerRefresh },
+    shareUsername: { description: "Show link to scrobbler profile", type: OptionType.BOOLEAN, default: false, onChange: triggerRefresh },
+    clickableLinks: { description: "Make track, artist and album names clickable links", type: OptionType.BOOLEAN, default: true, onChange: triggerRefresh },
+    hideWithSpotify: { description: "Hide presence if Spotify is running", type: OptionType.BOOLEAN, default: true, onChange: triggerRefresh },
+    hideWithActivity: { description: "Hide presence if you have any other presence", type: OptionType.BOOLEAN, default: false, onChange: triggerRefresh },
+    statusName: { description: "Custom status text. You can use the following variables: {artist} | {album} | {title}", type: OptionType.STRING, default: "some music", onChange: triggerRefresh },
     statusDisplayType: {
         description: "Show the track / artist name in the member list",
         type: OptionType.SELECT,
@@ -100,6 +118,7 @@ const settings = definePluginSettings({
             { label: "Show artist name", value: "artist", default: true },
             { label: "Show track name", value: "track" },
         ],
+        onChange: triggerRefresh,
     },
     nameFormat: {
         description: "Show name of song and artist in status name",
@@ -113,8 +132,9 @@ const settings = definePluginSettings({
             { label: "Use song name only", value: NameFormat.SongOnly },
             { label: "Use album name (falls back to custom status text if song has no album)", value: NameFormat.AlbumName },
         ],
+        onChange: triggerRefresh,
     },
-    useListeningStatus: { description: 'Show "Listening to" status instead of "Playing"', type: OptionType.BOOLEAN, default: false },
+    useListeningStatus: { description: 'Show "Listening to" status instead of "Playing"', type: OptionType.BOOLEAN, default: false, onChange: triggerRefresh },
     missingArt: {
         description: "When album or album art is missing",
         type: OptionType.SELECT,
@@ -122,9 +142,10 @@ const settings = definePluginSettings({
             { label: "Use large scrobbler logo", value: "logo", default: true },
             { label: "Use generic placeholder", value: "placeholder" },
         ],
+        onChange: triggerRefresh,
     },
-    showLogo: { description: "Show the scrobbler service logo by the album cover", type: OptionType.BOOLEAN, default: true },
-    showAlbumCover: { description: "Show album cover. Disabling this will display a placeholder. Useful if your music has inappropriate art", type: OptionType.BOOLEAN, default: true },
+    showLogo: { description: "Show the scrobbler service logo by the album cover", type: OptionType.BOOLEAN, default: true, onChange: triggerRefresh },
+    showAlbumCover: { description: "Show album cover. Disabling this will display a placeholder. Useful if your music has inappropriate art", type: OptionType.BOOLEAN, default: true, onChange: triggerRefresh },
 });
 
 let unusableUserApiKey: string | null = null;
@@ -151,7 +172,17 @@ function decodeHtml(text: string): string {
 }
 
 async function fetchLastFmScrape(username: string): Promise<TrackData | null> {
-    const res = await fetch(`https://www.last.fm/user/${encodeURIComponent(username)}`);
+    if (!LASTFM_USERNAME_RE.test(username)) return null;
+    const res = await fetch(`https://www.last.fm/user/${encodeURIComponent(username)}/partial/recenttracks`, {
+        headers: {
+            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8",
+            "accept-language": "en-US,en;q=0.9",
+            "cache-control": "no-cache",
+            "pragma": "no-cache",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "cookie": "lfmjs=1; X-UA-Device-Type=desktop; X-UA-Country-Code=US; lpfrmo=0; lfmanon=0; not_first_visit=1",
+        },
+    });
     if (!res.ok) return null;
     const html = await res.text();
     const rowIdx = html.indexOf("chartlist-row--now-scrobbling");
@@ -270,6 +301,15 @@ async function fetchCoverArt(releaseMbid?: string, releaseGroupMbid?: string, or
     );
 }
 
+async function tryMusicBrainzLookup(query: string): Promise<Record<string, any> | undefined> {
+    const res = await fetch(`https://musicbrainz.org/ws/2/recording/?fmt=json&limit=1&query=${query}`, {
+        headers: { "User-Agent": MUSICBRAINZ_UA },
+    });
+    if (!res.ok) return undefined;
+    const json = await res.json<{ recordings?: Record<string, any>[] }>();
+    return json?.recordings?.[0];
+}
+
 async function fetchListenBrainzTrack(): Promise<TrackData | null> {
     const username = settings.store.username.trim();
     try {
@@ -295,16 +335,44 @@ async function fetchListenBrainzTrack(): Promise<TrackData | null> {
                 artistURL: Array.isArray(artist_mbids) && artist_mbids.length ? lbBaseUrl(`/artist/${artist_mbids[0]}`) : undefined,
             };
         } else {
-            const key = `${artist_name}|${track_name}|${release_name || ""}`;
-            if (metadataCache.has(key)) {
-                extra = metadataCache.get(key) ?? {};
-            } else {
-                const fallback: Partial<TrackData> = additional_info?.origin_url
+            const nameQuery = encodeURIComponent(
+                `artist:"${artist_name || ""}" AND recording:"${track_name || ""}"${release_name ? ` AND release:"${release_name}"` : ""}`,
+            ).replace(/[!()*\-~]/g, "\\$&");
+            const queries = additional_info?.isrc
+                ? [encodeURIComponent(`isrc:${additional_info.isrc}`), nameQuery]
+                : [nameQuery];
+
+            let resolved: Partial<TrackData> | null = null;
+            for (const query of queries) {
+                if (metadataCache.has(query)) {
+                    resolved = metadataCache.get(query) ?? {};
+                    break;
+                }
+                const metadata = await tryMusicBrainzLookup(query).catch(() => undefined);
+                if (!metadata) continue;
+                const mbArtist = metadata["artist-credit"]?.[0]?.artist;
+                const mbRelease = metadata.releases?.find((r: any) => r?.title === release_name) || metadata.releases?.[0];
+                resolved = {
+                    imageURL: await fetchCoverArt(mbRelease?.id, mbRelease?.["release-group"]?.id, additional_info?.origin_url),
+                    trackURL: lbBaseUrl(`/track/${metadata.id}/`),
+                    albumURL: mbRelease?.id
+                        ? lbBaseUrl(`/release/${mbRelease.id}/`)
+                        : mbRelease?.["release-group"]?.id
+                            ? lbBaseUrl(`/release-group/${mbRelease["release-group"].id}/`)
+                            : undefined,
+                    artistURL: mbArtist?.id ? lbBaseUrl(`/artist/${mbArtist.id}/`) : undefined,
+                    album: additional_info?.release_name ?? mbRelease?.title ?? undefined,
+                };
+                metadataCache.set(query, resolved);
+                break;
+            }
+            if (!resolved) {
+                resolved = additional_info?.origin_url
                     ? { imageURL: fallbackYoutubeThumb(additional_info.origin_url) }
                     : {};
-                metadataCache.set(key, fallback);
-                extra = fallback;
+                metadataCache.set(queries[queries.length - 1], resolved);
             }
+            extra = resolved;
         }
 
         return {
@@ -319,8 +387,28 @@ async function fetchListenBrainzTrack(): Promise<TrackData | null> {
     }
 }
 
+async function getAppAssetId(name: string): Promise<string | undefined> {
+    if (!appAssetMap) {
+        appAssetLoadPromise ??= RestAPI.get<Array<{ id?: string; name?: string }>>(`/oauth2/applications/${DISCORD_APP_ID}/assets`)
+            .then(res => {
+                const map = new Map<string, string>();
+                if (Array.isArray(res?.body)) {
+                    for (const item of res.body) {
+                        if (item?.name && item?.id) map.set(String(item.name), String(item.id));
+                    }
+                }
+                appAssetMap = map;
+                return map;
+            })
+            .catch(() => new Map<string, string>());
+        const loaded = await appAssetLoadPromise;
+        return loaded.get(name) ?? name;
+    }
+    return appAssetMap.get(name) ?? name;
+}
+
 async function resolveExternalAsset(url: string): Promise<string | undefined> {
-    if (!url.startsWith("https://")) return url;
+    if (!url.startsWith("https://")) return await getAppAssetId(url);
     const cached = assetCache.get(url);
     if (cached) return cached;
     try {
@@ -389,9 +477,13 @@ async function buildActivity(track: TrackData): Promise<Record<string, any>> {
         ? {
             large_image: largeImageKey,
             large_text: track.album || undefined,
-            ...(settings.store.showLogo ? { small_text: scrobblerId } : {}),
+            ...(settings.store.showLogo ? {
+                small_image: await getAppAssetId(`${scrobblerId}-small`),
+                small_text: scrobblerId,
+            } : {}),
         }
         : {
+            large_image: await getAppAssetId(`${scrobblerId}-large`),
             large_text: track.album || undefined,
         };
 
@@ -465,7 +557,9 @@ async function updatePresence(): Promise<void> {
         ? await fetchLastFmTrack()
         : await fetchListenBrainzTrack();
     if (!running) return;
-    pushPresence(track ? await buildActivity(track) : null);
+    const activity = track ? await buildActivity(track) : null;
+    if (!running) return;
+    pushPresence(activity);
 }
 
 definePlugin({
@@ -505,6 +599,8 @@ definePlugin({
         unusableUserApiKey = null;
         invalidateListenBrainzCache();
         assetCache.clear();
+        appAssetMap = null;
+        appAssetLoadPromise = null;
     },
 
     commands: [

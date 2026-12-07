@@ -40,7 +40,7 @@ function extractImportedEntries(parsed: unknown): string[] | null {
 }
 
 const CUSTOM_EMOJI_RE = /<a?:([a-zA-Z0-9_]+):(\d+)>/g;
-const UNICODE_EMOJI_RE = /\p{Extended_Pictographic}/gu;
+const UNICODE_EMOJI_RE = /\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*/gu;
 
 function filterMessageContent(msg: Record<string, any>): Record<string, any> | undefined {
     const list = loadWhitelist();
@@ -140,7 +140,7 @@ const settings = definePluginSettings({
         onAction: action => {
             if (action === "export") {
                 files
-                    .saveJson("whitelisted-emojis.json", JSON.stringify(loadWhitelist(), null, 2))
+                    .saveJson("whitelisted-emojis.json", JSON.stringify({ emojis: loadWhitelist() }, null, 4))
                     .then(ok => {
                         if (ok) notifyToast("Successfully exported emojis", "success");
                     })
@@ -202,6 +202,26 @@ definePlugin({
 
     start() {
         menuCleanups.push(
+            ui.contextMenus.add("expression-picker", {
+                id: "white-list-emoji",
+                label: "Toggle Emoji Whitelist",
+                icon: "icons/ExperimentalCreateEmoji.svg",
+                onClick(event) {
+                    const key = (event.value || event.target || "").trim();
+                    if (!key) {
+                        notifyToast("Select an emoji or add it in WhitelistedEmojis settings.", "info");
+                        return;
+                    }
+                    const current = loadWhitelist();
+                    if (current.includes(key)) {
+                        saveWhitelist(current.filter(e => e !== key));
+                        notifyToast(`Removed "${key}" from the list`, "success");
+                    } else {
+                        saveWhitelist([...current, key]);
+                        notifyToast(`Added "${key}" to the list`, "success");
+                    }
+                },
+            }),
             ui.contextMenus.add("guild-context", {
                 id: "add-white-list-guild-emojis",
                 label: "Add All Guild Emojis",

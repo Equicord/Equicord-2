@@ -38,7 +38,7 @@ function parseMagnet(uri: string): ParsedMagnet {
 }
 
 function extractMagnets(content: unknown): ParsedMagnet[] {
-    if (typeof content !== "string" || !content.includes("magnet:?")) return [];
+    if (typeof content !== "string" || !/magnet:\?/i.test(content)) return [];
     MAGNET_RE.lastIndex = 0;
     const results: ParsedMagnet[] = [];
     let m: RegExpExecArray | null;

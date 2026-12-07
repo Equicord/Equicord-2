@@ -1,8 +1,13 @@
-const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, native, ui, messages } = equicord;
 
 const FilterMode = {
     Whitelist: 0,
     Blacklist: 1,
+} as const;
+
+const ActivitiesTypes = {
+    Game: 0,
+    Embedded: 1,
 } as const;
 
 interface IgnoredActivity {
@@ -13,6 +18,7 @@ interface IgnoredActivity {
 
 const IDS_KEY = "idsList";
 let active = false;
+let removeMenu: (() => void) | null = null;
 
 function getIdsRaw(): string {
     const stored = storage.get<string>(IDS_KEY, "");
@@ -21,6 +27,39 @@ function getIdsRaw(): string {
 
 function parseIds(): Set<string> {
     return new Set(getIdsRaw().split(",").map(s => s.trim()).filter(Boolean));
+}
+
+function pushIdToList(id: string): boolean {
+    const currentIds = parseIds();
+    const alreadyAdded = currentIds.has(id);
+    if (!alreadyAdded) {
+        currentIds.add(id);
+        storage.set(IDS_KEY, Array.from(currentIds).join(", "));
+        recalculateActivities();
+    }
+    return alreadyAdded;
+}
+
+function getIgnoredActivities(): IgnoredActivity[] {
+    return Array.isArray(settings.store.ignoredActivities)
+        ? (settings.store.ignoredActivities as IgnoredActivity[])
+        : [];
+}
+
+function toggleIgnoredActivity(activity: IgnoredActivity): boolean {
+    const current = [...getIgnoredActivities()];
+    const idx = current.findIndex(a => a?.id === activity.id);
+    let nowIgnored: boolean;
+    if (idx === -1) {
+        current.push(activity);
+        nowIgnored = true;
+    } else {
+        current.splice(idx, 1);
+        nowIgnored = false;
+    }
+    settings.store.ignoredActivities = current;
+    recalculateActivities();
+    return nowIgnored;
 }
 
 function isActivityTypeIgnored(type: number, appId?: string): boolean {
@@ -40,16 +79,19 @@ function isActivityTypeIgnored(type: number, appId?: string): boolean {
 function isActivityIgnored(act: Record<string, any>): boolean {
     const type = typeof act?.type === "number" ? act.type : -1;
     const appId = typeof act?.application_id === "string" ? act.application_id : undefined;
+    const name = typeof act?.name === "string" ? act.name : undefined;
 
     if (isActivityTypeIgnored(type, appId)) return true;
 
-    const ignored = Array.isArray(settings.store.ignoredActivities)
-        ? (settings.store.ignoredActivities as IgnoredActivity[])
-        : [];
+    const ignored = getIgnoredActivities();
     if (appId != null) {
         const isInIgnored = ignored.some(a => a?.id === appId);
         if (isInIgnored) {
             return !(Number(settings.store.listMode) === FilterMode.Whitelist && parseIds().has(appId));
+        }
+    } else if (name) {
+        if (ignored.some(a => a?.id === name || a?.name === name)) {
+            return true;
         }
     }
     return false;
@@ -68,6 +110,20 @@ function recalculateActivities(): void {
     });
 }
 
+function findCustomRpcCandidateId(): string | null {
+    const activities = stores.status()?.activities;
+    if (Array.isArray(activities)) {
+        for (const act of activities) {
+            if (typeof act?.application_id === "string" && /^\d{17,20}$/.test(act.application_id)) {
+                return act.application_id;
+            }
+        }
+    }
+    const clip = (native.readClipboard?.() ?? "").trim();
+    if (/^\d{17,20}$/.test(clip)) return clip;
+    return null;
+}
+
 const settings = definePluginSettings({
     importCustomRPC: {
         type: OptionType.COMPONENT,
@@ -77,11 +133,12 @@ const settings = definePluginSettings({
                 type: "stack",
                 gap: 6,
                 children: [
-                    { type: "text", text: "Import the application id of the CustomRPC plugin to the filter list, or reapply the active presence filter.", color: "muted" },
+                    { type: "text", text: "Import the application id of the CustomRPC plugin to the filter list", color: "muted" },
                     {
                         type: "row",
                         gap: 8,
                         children: [
+                            { type: "button", id: "import-customrpc", label: "Import CustomRPC ID", icon: "icons/GameController.svg", variant: "primary", action: "import" },
                             { type: "button", id: "recalc", label: "Reapply Filter", icon: "icons/Refresh.svg", variant: "secondary", action: "recalc", disabled: !active },
                         ],
                     },
@@ -89,7 +146,19 @@ const settings = definePluginSettings({
             };
         },
         onAction(action: string) {
-            if (action === "recalc" && active) {
+            if (action === "import") {
+                const id = findCustomRpcCandidateId();
+                if (!id) {
+                    native.showToast?.("CustomRPC application ID is not active or copied to clipboard.", "critical");
+                    return;
+                }
+                const isAlreadyAdded = pushIdToList(id);
+                if (isAlreadyAdded) {
+                    native.showToast?.("CustomRPC application ID is already added.", "critical");
+                } else {
+                    native.showToast?.(`Imported activity ID ${id} to filter list.`, "success");
+                }
+            } else if (action === "recalc" && active) {
                 recalculateActivities();
                 native.showToast?.("IgnoreActivities: presence filter reapplied", "success");
             }
@@ -108,29 +177,45 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Comma separated list of activity IDs to filter",
         render(): Equicord.UiNode {
-            return {
-                type: "stack",
-                gap: 6,
-                children: [
-                    {
-                        type: "heading",
-                        title: "Filter List",
-                        description: "Comma separated list of activity IDs to filter (Useful for filtering specific RPC activities and CustomRPC)",
-                    },
-                    {
-                        type: "input",
-                        id: "ids-list",
-                        value: getIdsRaw(),
-                        placeholder: "235834946571337729, 343383572805058560",
-                        action: "set-ids",
-                    },
-                ],
-            };
+            const ignored = getIgnoredActivities();
+            const children: Equicord.UiNode[] = [
+                {
+                    type: "heading",
+                    title: "Filter List",
+                    description: "Comma separated list of activity IDs to filter (Useful for filtering specific RPC activities and CustomRPC)",
+                },
+                {
+                    type: "input",
+                    id: "ids-list",
+                    value: getIdsRaw(),
+                    placeholder: "235834946571337729, 343383572805058560",
+                    action: "set-ids",
+                },
+            ];
+            if (ignored.length > 0) {
+                children.push({ type: "divider" });
+                for (const act of ignored) {
+                    children.push({
+                        type: "row",
+                        gap: 8,
+                        justify: "between",
+                        children: [
+                            { type: "text", text: `${act.name || act.id} (${act.id})`, size: 12 },
+                            { type: "button", id: `unignore-${act.id}`, label: "Enable Activity", icon: "icons/Eye.svg", variant: "secondary", size: "small", action: `unignore:${act.id}` },
+                        ],
+                    });
+                }
+            }
+            return { type: "stack", gap: 6, children };
         },
         onAction(action: string, value?: string) {
             if (action === "set-ids" && typeof value === "string") {
                 const ids = Array.from(new Set(value.split(",").map(id => id.trim()).filter(Boolean)));
                 storage.set(IDS_KEY, ids.join(", "));
+                recalculateActivities();
+            } else if (action.startsWith("unignore:")) {
+                const targetId = action.slice("unignore:".length);
+                settings.store.ignoredActivities = getIgnoredActivities().filter(a => a?.id !== targetId);
                 recalculateActivities();
             }
         },
@@ -185,10 +270,27 @@ definePlugin({
 
     start() {
         active = true;
+        removeMenu = ui.contextMenus.add("registered-game-overflow-menu", {
+            id: "ignore-activities-toggle-activity",
+            label: "Enable / Ignore Activity",
+            icon: "icons/GameController.svg",
+            onClick(event) {
+                const id = (event.value || event.target || "").trim();
+                const name = (event.label || id).trim();
+                if (!id) {
+                    native.showToast?.("No activity ID in context.", "warning");
+                    return;
+                }
+                const ignored = toggleIgnoredActivity({ id, name, type: ActivitiesTypes.Game });
+                native.showToast?.(ignored ? `Ignored activity ${name}.` : `Enabled activity ${name}.`, "info");
+            },
+        });
     },
 
     stop() {
         active = false;
+        removeMenu?.();
+        removeMenu = null;
     },
 
     gatewaySendBefore: {
@@ -201,4 +303,35 @@ definePlugin({
             }
         },
     },
+
+    commands: [
+        {
+            name: "ignoreactivity",
+            description: "Toggle ignoring a specific activity ID or name, or list ignored activities",
+            usage: "/ignoreactivity [id|name|list|clear]",
+            execute(ctx) {
+                const arg = ctx.rawArgs.trim();
+                if (!arg || arg.toLowerCase() === "list") {
+                    const ignored = getIgnoredActivities();
+                    const ids = Array.from(parseIds());
+                    const mode = Number(settings.store.listMode) === FilterMode.Blacklist ? "Blacklist" : "Whitelist";
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        `IgnoreActivities (${mode}): ${ids.length} filter ID(s), ${ignored.length} ignored activity entry(s).`
+                        + (ignored.length ? `\nIgnored: ${ignored.map(a => `${a.name} (${a.id})`).join(", ")}` : ""),
+                    );
+                    return { cancel: true };
+                }
+                if (arg.toLowerCase() === "clear") {
+                    settings.store.ignoredActivities = [];
+                    recalculateActivities();
+                    messages.sendBotMessage(ctx.channelId, "Cleared all ignored activities.");
+                    return { cancel: true };
+                }
+                const nowIgnored = toggleIgnoredActivity({ id: arg, name: arg, type: ActivitiesTypes.Game });
+                messages.sendBotMessage(ctx.channelId, nowIgnored ? `Ignored activity '${arg}'.` : `Re-enabled activity '${arg}'.`);
+                return { cancel: true };
+            },
+        },
+    ],
 });

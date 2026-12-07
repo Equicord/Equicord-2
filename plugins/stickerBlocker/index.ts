@@ -29,8 +29,11 @@ const settings = definePluginSettings({
     },
 });
 
+const MAX_REMOVED_TRACKED = 200;
+
 const disposers: (() => void)[] = [];
-const accessoryDisposers: (() => void)[] = [];
+const accessoryDisposers = new Map<string, () => void>();
+const removedByMessage = new Map<string, { id: string; name?: string }[]>();
 
 function parseBlockedIds(): Set<string> {
     const out = new Set<string>();
@@ -52,8 +55,16 @@ function toggleBlock(id: string): boolean {
 
 function attachUnblockButtons(messageId: string, removed: { id: string; name?: string }[]) {
     if (!settings.store.showButton || !messageId || !removed.length) return;
-    while (accessoryDisposers.length >= MAX_ACCESSORIES) {
-        accessoryDisposers.shift()?.();
+    const prev = accessoryDisposers.get(messageId);
+    if (prev) {
+        prev();
+        accessoryDisposers.delete(messageId);
+    }
+    while (accessoryDisposers.size >= MAX_ACCESSORIES) {
+        const oldest = accessoryDisposers.keys().next().value;
+        if (!oldest) break;
+        accessoryDisposers.get(oldest)?.();
+        accessoryDisposers.delete(oldest);
     }
 
     const buttons: Equicord.UiNode[] = removed.map(s => ({
@@ -82,9 +93,10 @@ function attachUnblockButtons(messageId: string, removed: { id: string; name?: s
             toggleBlock(id);
             native.showToast?.(`Unblocked sticker ${id}.`, "success");
             dispose();
+            accessoryDisposers.delete(messageId);
         },
     }, messageId);
-    accessoryDisposers.push(dispose);
+    accessoryDisposers.set(messageId, dispose);
 }
 
 function scrubStickers(msg: Record<string, any>): boolean {
@@ -93,13 +105,17 @@ function scrubStickers(msg: Record<string, any>): boolean {
     if (blocked.size === 0) return false;
 
     const removed: { id: string; name?: string }[] = [];
+    const seenRemoved = new Set<string>();
     let changed = false;
 
     if (Array.isArray(msg.sticker_items) && msg.sticker_items.length > 0) {
         const kept = [];
         for (const s of msg.sticker_items) {
             if (s && typeof s.id === "string" && blocked.has(s.id)) {
-                removed.push({ id: s.id, name: s.name });
+                if (!seenRemoved.has(s.id)) {
+                    seenRemoved.add(s.id);
+                    removed.push({ id: s.id, name: s.name });
+                }
                 changed = true;
             } else {
                 kept.push(s);
@@ -109,12 +125,32 @@ function scrubStickers(msg: Record<string, any>): boolean {
     }
 
     if (Array.isArray(msg.stickers) && msg.stickers.length > 0) {
-        const before = msg.stickers.length;
-        msg.stickers = msg.stickers.filter((s: any) => !(s && typeof s.id === "string" && blocked.has(s.id)));
-        if (msg.stickers.length !== before) changed = true;
+        const kept = [];
+        let stickersChanged = false;
+        for (const s of msg.stickers) {
+            if (s && typeof s.id === "string" && blocked.has(s.id)) {
+                if (!seenRemoved.has(s.id)) {
+                    seenRemoved.add(s.id);
+                    removed.push({ id: s.id, name: s.name });
+                }
+                stickersChanged = true;
+                changed = true;
+            } else {
+                kept.push(s);
+            }
+        }
+        if (stickersChanged) msg.stickers = kept;
     }
 
     if (changed && removed.length > 0) {
+        if (typeof msg.id === "string") {
+            while (removedByMessage.size >= MAX_REMOVED_TRACKED) {
+                const oldest = removedByMessage.keys().next().value;
+                if (!oldest) break;
+                removedByMessage.delete(oldest);
+            }
+            removedByMessage.set(msg.id, removed);
+        }
         if (settings.store.showMessage) {
             const notices = removed.map(s => `Blocked Sticker. ID: ${s.id}, NAME: ${s.name ?? "Unknown"}`);
             const prefix = typeof msg.content === "string" && msg.content.length > 0 ? `${msg.content}\n` : "";
@@ -153,7 +189,8 @@ definePlugin({
                     if (!ev.channelId || !ev.messageId) return;
                     const msg = stores.message(ev.channelId, ev.messageId);
                     const items: any[] = Array.isArray(msg?.sticker_items) ? msg.sticker_items : [];
-                    const target = items.find(s => s?.id && s.format_type !== 3);
+                    const target = items.find(s => s?.id && s.format_type !== 3)
+                        ?? removedByMessage.get(ev.messageId)?.[0];
                     if (!target) {
                         native.showToast?.("No blockable sticker on this message.", "info");
                         return;
@@ -184,7 +221,9 @@ definePlugin({
 
     stop() {
         while (disposers.length) disposers.pop()?.();
-        while (accessoryDisposers.length) accessoryDisposers.pop()?.();
+        for (const dispose of accessoryDisposers.values()) dispose();
+        accessoryDisposers.clear();
+        removedByMessage.clear();
     },
 
     gatewayBefore: {

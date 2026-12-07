@@ -38,6 +38,12 @@ definePlugin({
                 return g;
             }
         },
+        GUILD_UPDATE(g: Record<string, any>) {
+            if (settings.store.shownEmojis === "onlyUnicode" && Array.isArray(g?.emojis) && g.emojis.length > 0) {
+                g.emojis = [];
+                return g;
+            }
+        },
         GUILD_EMOJIS_UPDATE(data: Record<string, any>) {
             if (settings.store.shownEmojis === "onlyUnicode" && Array.isArray(data?.emojis) && data.emojis.length > 0) {
                 data.emojis = [];

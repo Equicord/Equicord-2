@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, userSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, ui, messages, userSettings, native, styles } = equicord;
 
 interface FolderIconEntry {
     url: string;
@@ -11,6 +11,9 @@ const MIN_SIZE = 25;
 const MAX_SIZE = 200;
 
 let folderIconMap: Record<string, FolderIconEntry> = {};
+let started = false;
+let removeMenu: (() => void) | null = null;
+let removeStyle: (() => void) | null = null;
 
 function clampSize(value: number): number {
     if (!Number.isFinite(value)) return DEFAULT_SIZE;
@@ -30,8 +33,29 @@ function normalizeStore(raw: unknown): Record<string, FolderIconEntry> {
     return result;
 }
 
+function escapeCssUrl(url: string): string {
+    return url.replace(/["\\()\r\n]/g, "");
+}
+
+function syncFolderStyles(): void {
+    if (!started) return;
+    const alpha = settings.store.solidIcon ? 1 : 0.4;
+    const rules: string[] = [`:root { --vc-cfi-bg-alpha: ${alpha}; }`];
+    for (const [folderId, entry] of Object.entries(folderIconMap)) {
+        if (!/^[a-zA-Z0-9_-]+$/.test(folderId) || !entry?.url) continue;
+        const safeUrl = escapeCssUrl(entry.url);
+        const size = clampSize(entry.size);
+        rules.push(
+            `[data-list-item-id="guildsnav___folder-${folderId}"] [class*="folderIconWrapper"] { background-image: url("${safeUrl}"); background-size: ${size}%; background-position: center; background-repeat: no-repeat; }`,
+        );
+    }
+    removeStyle?.();
+    removeStyle = styles.register("custom-folder-icons", rules.join("\n"));
+}
+
 function persistIcons(): void {
     void dataStore.set(STORE_KEY, folderIconMap);
+    syncFolderStyles();
 }
 
 const settings = definePluginSettings({
@@ -39,6 +63,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         default: false,
         description: "Use a solid background on the background of the image",
+        onChange: () => syncFolderStyles(),
     },
     folderIcons: {
         type: OptionType.COMPONENT,
@@ -54,8 +79,6 @@ const settings = definePluginSettings({
     },
 });
 
-let removeMenu: (() => void) | null = null;
-
 function resolveFolderKey(event: Equicord.UiClickEvent): string {
     if (event.guildId) {
         const folders = userSettings.get<any[]>("guild_folders", []);
@@ -67,7 +90,7 @@ function resolveFolderKey(event: Equicord.UiClickEvent): string {
         }
         return "";
     }
-    return event.value && /^\d+$/.test(event.value) ? event.value : "";
+    return event.value && /^[a-zA-Z0-9_-]+$/.test(event.value) ? event.value : "";
 }
 
 definePlugin({
@@ -78,8 +101,7 @@ definePlugin({
     settings,
 
     async start() {
-        const saved = await dataStore.get<unknown>(STORE_KEY);
-        folderIconMap = normalizeStore(saved);
+        started = true;
         removeMenu = ui.contextMenus.add("guild-context", {
             icon: "icons/Folder.svg",
             id: "custom-folder-icons",
@@ -101,6 +123,7 @@ definePlugin({
                         body: `Set custom icon for folder ${folderKey} (size: ${nextSize}%)?\n\nNew URL: ${clip}${existing ? `\nCurrent URL: ${existing.url}` : ""}`,
                         confirmText: "Save",
                         onConfirm() {
+                            if (!started) return;
                             folderIconMap[folderKey] = { url: clip, size: nextSize };
                             persistIcons();
                             native.showToast?.(`Saved custom folder icon for ${folderKey}.`, "success");
@@ -116,6 +139,7 @@ definePlugin({
                         body: `Current icon for folder ${folderKey} (${current.size}%):\n${current.url}\n\nCopy a new https:// image URL to clipboard to replace it, or confirm to unset.`,
                         confirmText: "Unset",
                         onConfirm() {
+                            if (!started) return;
                             delete folderIconMap[folderKey];
                             persistIcons();
                             native.showToast?.(`Cleared custom folder icon for ${folderKey}.`, "info");
@@ -134,11 +158,19 @@ definePlugin({
                 );
             },
         });
+
+        const saved = await dataStore.get<unknown>(STORE_KEY);
+        if (!started) return;
+        folderIconMap = { ...normalizeStore(saved), ...folderIconMap };
+        syncFolderStyles();
     },
 
     stop() {
+        started = false;
         removeMenu?.();
         removeMenu = null;
+        removeStyle?.();
+        removeStyle = null;
         folderIconMap = {};
     },
 
@@ -146,12 +178,24 @@ definePlugin({
         {
             name: "foldericon",
             description: "Set or clear a custom icon URL (and optional size 25-200%) for a server folder ID",
-            usage: "/foldericon <folderId> <url|clear> [size]",
+            usage: "/foldericon <folderId> <url|clear> [size] | /foldericon list",
             execute(ctx) {
                 const folderId = (ctx.args[0] || "").trim();
                 const url = (ctx.args[1] || "").trim();
                 const rawSize = ctx.args[2];
-                if (!/^\d+$/.test(folderId) || !url) {
+
+                if (!folderId || folderId.toLowerCase() === "list") {
+                    const entries = Object.entries(folderIconMap);
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        entries.length
+                            ? `Custom Folder Icons (${entries.length}, solid=${settings.store.solidIcon}):\n${entries.map(([k, v]) => `• ${k} (${v.size}%): ${v.url}`).join("\n")}`
+                            : "No custom folder icons configured. Usage: /foldericon <folderId> <url|clear> [size]",
+                    );
+                    return { cancel: true };
+                }
+
+                if (!/^[a-zA-Z0-9_-]+$/.test(folderId) || !url) {
                     messages.sendBotMessage(ctx.channelId, "Usage: /foldericon <folderId> <url|clear> [size]");
                     return { cancel: true };
                 }

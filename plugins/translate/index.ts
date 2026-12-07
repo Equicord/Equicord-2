@@ -26,6 +26,8 @@ interface TranslationResult {
 
 const MAX_ACCESSORIES = 100;
 const translationAccessories = new Map<string, () => void>();
+let running = false;
+let shownDeeplQuotaToast = false;
 
 async function translateTextWithMeta(text: string, from: string, to: string): Promise<TranslationResult> {
     const service = settings.store.service;
@@ -69,7 +71,10 @@ async function translateTextWithMeta(text: string, from: string, to: string): Pr
         });
         if (res.status === 403) throw new Error("Invalid DeepL API key or version.");
         if (res.status === 456) {
-            native.showToast?.("DeepL API quota exceeded. Falling back to Google Translate.", "warning");
+            if (!shownDeeplQuotaToast) {
+                shownDeeplQuotaToast = true;
+                native.showToast?.("DeepL API quota exceeded. Falling back to Google Translate.", "warning");
+            }
             return googleTranslateWithMeta(text, deeplLanguageToGoogleLanguage(from), deeplLanguageToGoogleLanguage(to));
         }
         if (!res.ok) throw new Error(`DeepL HTTP ${res.status}`);
@@ -145,7 +150,7 @@ const settings = definePluginSettings({
             { label: "Google Translate", value: "google", default: true },
             { label: "DeepL Free - API key required", value: "deepl" },
             { label: "DeepL Pro - API key required", value: "deepl-pro" },
-            { label: "Kagi Translate - session token required", value: "kagi" },
+            { label: "Kagi Translate - API key required", value: "kagi" },
         ],
         onChange: resetLanguageDefaults,
     },
@@ -161,7 +166,7 @@ const settings = definePluginSettings({
     },
     autoTranslate: {
         type: OptionType.BOOLEAN,
-        description: "Automatically translate your messages before sending.",
+        description: "Automatically translate your messages before sending. You can also Shift+click or right-click the translate button to toggle this",
         default: false,
         onChange: refreshButton,
     },
@@ -217,9 +222,22 @@ const settings = definePluginSettings({
                         { type: "select", id: "tr-recv-out", value: settings.store.receivedOutput, options: languageOptions(false), grow: true, action: "receivedOutput" },
                     ],
                 },
+                { type: "divider" },
+                {
+                    type: "switch",
+                    id: "tr-auto",
+                    label: "Auto Translate",
+                    description: "Automatically translate your messages before sending.",
+                    value: settings.store.autoTranslate,
+                    action: "autoTranslate",
+                },
             ],
         }),
         onAction: (action, value) => {
+            if (action === "autoTranslate") {
+                setAutoTranslate(value === undefined ? !settings.store.autoTranslate : value === "true");
+                return;
+            }
             if (value === undefined) return;
             if (action === "sentInput") settings.store.sentInput = value;
             else if (action === "sentOutput") settings.store.sentOutput = value;
@@ -266,6 +284,7 @@ async function translateMessage({ channelId, messageId }: Equicord.UiClickEvent)
             return;
         }
         const result = await translateTextWithMeta(text, settings.store.receivedInput, settings.store.receivedOutput);
+        if (!running) return;
         const existing = translationAccessories.get(messageId);
         if (existing) {
             existing();
@@ -326,6 +345,8 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
+        shownDeeplQuotaToast = false;
         removeSlots.push(
             ui.chatButtons.add(BUTTON_ID, {
                 ...buttonState(),
@@ -347,6 +368,8 @@ definePlugin({
     },
 
     stop() {
+        running = false;
+        shownDeeplQuotaToast = false;
         clearTimeout(tooltipTimer);
         tooltipTimer = undefined;
         removeSlots.splice(0).forEach(remove => remove());
@@ -354,6 +377,29 @@ definePlugin({
             dispose();
         }
         translationAccessories.clear();
+    },
+
+    gateway: {
+        MESSAGE_DELETE(data: Record<string, any>) {
+            const id = typeof data?.id === "string" ? data.id : "";
+            if (!id) return;
+            const dispose = translationAccessories.get(id);
+            if (dispose) {
+                dispose();
+                translationAccessories.delete(id);
+            }
+        },
+        MESSAGE_DELETE_BULK(data: Record<string, any>) {
+            if (!Array.isArray(data?.ids)) return;
+            for (const id of data.ids) {
+                const key = String(id);
+                const dispose = translationAccessories.get(key);
+                if (dispose) {
+                    dispose();
+                    translationAccessories.delete(key);
+                }
+            }
+        },
     },
 
     commands: [{

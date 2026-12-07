@@ -78,9 +78,11 @@ function computeRank(sinceIso?: string): { rank: RankInfo; days: number; } {
 }
 
 const cleanups: (() => void)[] = [];
+let started = false;
 
 function syncFriendBadges(): void {
     while (cleanups.length) cleanups.pop()?.();
+    if (!started) return;
     for (const rel of stores.friends()) {
         if (!rel?.id) continue;
         const { rank, days } = computeRank(rel.since);
@@ -149,10 +151,12 @@ definePlugin({
     settings,
 
     start() {
+        started = true;
         syncFriendBadges();
     },
 
     stop() {
+        started = false;
         while (cleanups.length) cleanups.pop()?.();
     },
 
@@ -161,6 +165,9 @@ definePlugin({
             syncFriendBadges();
         },
         RELATIONSHIP_ADD() {
+            syncFriendBadges();
+        },
+        RELATIONSHIP_UPDATE() {
             syncFriendBadges();
         },
         RELATIONSHIP_REMOVE() {

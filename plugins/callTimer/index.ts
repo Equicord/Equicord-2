@@ -1,4 +1,18 @@
-const { OptionType, definePlugin, definePluginSettings, native, stores, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, gateway, native, stores, styles, ui } = equicord;
+
+const STYLE_ID = "call-timer";
+const USER_AREA_ID = "call-timer";
+const CALL_TIMER_CSS = `
+.vc-callTimer-timer {
+    color: var(--text-voice-connected);
+    font-variant-numeric: tabular-nums;
+    font-size: 1em;
+}
+[class*="panels"] [class*="inner"],
+[class*="rtcConnectionStatus"] {
+    height: fit-content !important;
+}
+`.trim();
 
 const settings = definePluginSettings({
     format: {
@@ -8,6 +22,9 @@ const settings = definePluginSettings({
             { label: "30:23:00:42", value: "stopwatch", default: true },
             { label: "30d 23h 00m 42s", value: "human" },
         ],
+        onChange() {
+            syncUserArea();
+        },
     },
     allCallTimers: {
         type: OptionType.BOOLEAN,
@@ -53,8 +70,6 @@ const settings = definePluginSettings({
     },
 });
 
-const USER_AREA_ID = "call-timer";
-
 interface UserJoinData {
     channelId: string;
     guildId: string | null;
@@ -71,32 +86,45 @@ function getSelfId(): string | null {
     return selfId ?? (typeof stores.me()?.id === "string" ? stores.me()!.id : null);
 }
 
+/** Matches upstream @utils/text formatDurationMs(ms, human, seconds). */
+function formatDurationMs(ms: number, human = false, seconds = true): string {
+    const safeMs = Math.max(0, ms);
+    const format = (n: number) => (human ? String(n) : String(n).padStart(2, "0"));
+    const unit = (s: string) => (human ? s : "");
+    const delim = human ? " " : ":";
+
+    const d = Math.floor(safeMs / 86_400_000);
+    const h = Math.floor((safeMs % 86_400_000) / 3_600_000);
+    const m = Math.floor((safeMs % 3_600_000) / 60_000);
+    const s = Math.floor((safeMs % 60_000) / 1000);
+
+    let res = "";
+    if (d) res += `${d}${unit("d")}${delim}`;
+    if (h || res || !seconds) res += `${format(h)}${unit("h")}${delim}`;
+    if (m || res || !human || !seconds) res += `${format(m)}${unit("m")}`;
+    if (seconds && (m || res || !human)) res += delim;
+    if (seconds) res += `${format(s)}${unit("s")}`;
+
+    return res;
+}
+
 function formatDuration(ms: number, includeSeconds = true): string {
-    const totalSec = Math.max(0, Math.floor(ms / 1000));
-    const days = Math.floor(totalSec / 86400);
-    const hours = Math.floor((totalSec % 86400) / 3600);
-    const mins = Math.floor((totalSec % 3600) / 60);
-    const secs = totalSec % 60;
-    const pad = (n: number) => String(n).padStart(2, "0");
+    return formatDurationMs(ms, settings.store.format === "human", includeSeconds);
+}
 
-    if (settings.store.format === "human") {
-        const parts: string[] = [];
-        if (days > 0) parts.push(`${days}d`);
-        if (hours > 0 || days > 0) parts.push(`${hours}h`);
-        parts.push(`${mins}m`);
-        if (includeSeconds || totalSec < 60) parts.push(`${secs}s`);
-        return parts.join(" ");
+function subscribeToAllGuilds(): void {
+    if (!settings.store.watchLargeGuilds) return;
+    const guilds = stores.guilds();
+    if (!guilds.length) return;
+    const subscriptions: Record<string, { typing: boolean; }> = {};
+    for (const g of guilds) {
+        if (typeof g?.id === "string") {
+            subscriptions[g.id] = { typing: true };
+        }
     }
-
-    if (!includeSeconds && totalSec >= 60) {
-        if (days > 0) return `${days}:${pad(hours)}:${pad(mins)}`;
-        if (hours > 0) return `${pad(hours)}:${pad(mins)}`;
-        return `${mins}m`;
+    if (Object.keys(subscriptions).length > 0) {
+        gateway.send(37, { subscriptions });
     }
-
-    if (days > 0) return `${days}:${pad(hours)}:${pad(mins)}:${pad(secs)}`;
-    if (hours > 0) return `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
-    return `${pad(mins)}:${pad(secs)}`;
 }
 
 function showChannelTimers(): void {
@@ -182,7 +210,11 @@ function seedVoiceStates(guildId: string | null, voiceStates: any[] | undefined)
         if (typeof uid !== "string" || typeof cid !== "string") continue;
         const existing = joinTimes.get(uid);
         if (!existing || existing.channelId !== cid) {
-            joinTimes.set(uid, { channelId: cid, guildId: guildId ?? (typeof vs.guild_id === "string" ? vs.guild_id : null), startedAt: now });
+            joinTimes.set(uid, {
+                channelId: cid,
+                guildId: guildId ?? (typeof vs.guild_id === "string" ? vs.guild_id : null),
+                startedAt: now,
+            });
         }
     }
     syncUserArea();
@@ -200,6 +232,7 @@ definePlugin({
     settings,
 
     start() {
+        styles.register(STYLE_ID, CALL_TIMER_CSS);
         const me = stores.me();
         selfId = typeof me?.id === "string" ? me.id : null;
         if (selfId) {
@@ -222,6 +255,9 @@ definePlugin({
             }
         }
         syncUserArea();
+        if (settings.store.watchLargeGuilds) {
+            subscribeToAllGuilds();
+        }
 
         cleanups.push(
             ui.contextMenus.add("user-context", {
@@ -247,6 +283,7 @@ definePlugin({
 
     stop() {
         while (cleanups.length) cleanups.pop()?.();
+        styles.unregister(STYLE_ID);
         if (tickTimer !== undefined) {
             clearInterval(tickTimer);
             tickTimer = undefined;
@@ -267,6 +304,9 @@ definePlugin({
                     seedVoiceStates(typeof g?.id === "string" ? g.id : null, g?.voice_states);
                 }
             }
+            if (settings.store.watchLargeGuilds) {
+                subscribeToAllGuilds();
+            }
         },
         GUILD_CREATE(g: { id?: string; voice_states?: any[]; }) {
             seedVoiceStates(typeof g?.id === "string" ? g.id : null, g?.voice_states);
@@ -285,6 +325,18 @@ definePlugin({
                 }
             }
             seedVoiceStates(guildId, data.voice_states);
+        },
+        PASSIVE_UPDATE_V2(data: { guild_id?: string; updated_voice_states?: any[]; removed_voice_states?: string[]; }) {
+            if (settings.store.watchLargeGuilds) return;
+            const guildId = typeof data?.guild_id === "string" ? data.guild_id : null;
+            if (Array.isArray(data?.removed_voice_states)) {
+                for (const uid of data.removed_voice_states) {
+                    if (typeof uid === "string") joinTimes.delete(uid);
+                }
+            }
+            if (Array.isArray(data?.updated_voice_states)) {
+                seedVoiceStates(guildId, data.updated_voice_states);
+            }
         },
         VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; guild_id?: string | null; }) {
             const uid = vs?.user_id;

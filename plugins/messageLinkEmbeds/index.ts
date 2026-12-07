@@ -172,6 +172,7 @@ const settings = definePluginSettings({
     automodEmbeds: {
         description: "Use automod embeds instead of rich embeds (smaller but less info)",
         type: OptionType.SELECT,
+        default: "never",
         options: [
             { label: "Always use automod embeds", value: "always" },
             { label: "Prefer automod embeds, but use rich embeds if some content can't be shown", value: "prefer" },
@@ -181,6 +182,7 @@ const settings = definePluginSettings({
     listMode: {
         description: "Whether to use ID list as blacklist or whitelist",
         type: OptionType.SELECT,
+        default: "blacklist",
         options: [
             { label: "Blacklist", value: "blacklist", default: true },
             { label: "Whitelist", value: "whitelist" },
@@ -246,6 +248,13 @@ definePlugin({
         MESSAGE_DELETE(data: { channel_id?: string; id?: string }) {
             if (typeof data?.channel_id === "string" && typeof data?.id === "string") {
                 messageCache.delete(`${data.channel_id}:${data.id}`);
+            }
+        },
+        MESSAGE_DELETE_BULK(data: { channel_id?: string; ids?: string[] }) {
+            if (typeof data?.channel_id === "string" && Array.isArray(data?.ids)) {
+                for (const id of data.ids) {
+                    messageCache.delete(`${data.channel_id}:${id}`);
+                }
             }
         },
     },

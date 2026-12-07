@@ -29,8 +29,8 @@ function findRole(event: Equicord.UiClickEvent) {
     return { guild, guildId: String(guildId), role };
 }
 
-function formatRoleColor(color: unknown): string | null {
-    const num = Number(color ?? 0);
+function formatRoleColor(role: Record<string, any>): string | null {
+    const num = Number(role?.color || role?.colors?.primary_color || 0);
     if (!Number.isFinite(num) || num <= 0) return null;
     return `#${(num & 0xffffff).toString(16).padStart(6, "0")}`;
 }
@@ -66,7 +66,7 @@ definePlugin({
                     const target = findRole(event);
                     if (!target) return;
                     const { role } = target;
-                    const hex = formatRoleColor(role.color);
+                    const hex = formatRoleColor(role);
                     if (!hex) {
                         native.showToast?.("This role has no custom color.", "info");
                         return;
@@ -146,6 +146,18 @@ definePlugin({
                     );
                 },
             }),
+            ui.contextMenus.add("dev-context", {
+                icon: "icons/Copy.svg",
+                id: "vc-better-role-context-copy-role-id",
+                label: "Copy Role ID",
+                onClick(event) {
+                    const target = findRole(event);
+                    if (!target) return;
+                    if (native.copyToClipboard?.(String(target.role.id))) {
+                        native.showToast?.(`Copied role ID ${target.role.id} (${target.role.name}).`, "success");
+                    }
+                },
+            }),
         );
     },
 
@@ -171,12 +183,13 @@ definePlugin({
                     return { cancel: true };
                 }
                 const roles: any[] = Array.isArray(guild.roles) ? guild.roles : [];
-                const role = roles.find(r => String(r?.id) === query || String(r?.name ?? "").toLowerCase() === query);
+                const role = roles.find(r => String(r?.id) === query || String(r?.name ?? "").toLowerCase() === query)
+                    ?? roles.find(r => String(r?.name ?? "").toLowerCase().includes(query));
                 if (!role) {
                     messages.sendBotMessage(ctx.channelId, `Role "${query}" not found in server ${guildId}.`);
                     return { cancel: true };
                 }
-                const hex = formatRoleColor(role.color);
+                const hex = formatRoleColor(role);
                 const iconUrl = role.icon
                     ? `https://cdn.discordapp.com/role-icons/${role.id}/${role.icon}.${settings.store.roleIconFileFormat || "png"}`
                     : "none";

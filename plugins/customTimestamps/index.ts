@@ -1,7 +1,11 @@
-const { OptionType, definePlugin, definePluginSettings, storage, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, messages, native, stores, ui } = equicord;
 
 const FORMATS_KEY = "formats";
 const LEGACY_FORMAT_KEY = "cozyFormat";
+const DISCORD_EPOCH = 1420070400000n;
+
+let previewCompact = false;
+let removeContextMenu: (() => void) | null = null;
 
 interface TimeFormatMeta {
     key: keyof TimestampFormats;
@@ -68,30 +72,59 @@ function pad2(n: number): string {
     return String(n).padStart(2, "0");
 }
 
+function shouldFloorRelative(): boolean {
+    try {
+        return Boolean(native.getDebugInfo?.()?.enabledPlugins?.includes("DontRoundMyTimestamps"));
+    } catch {
+        return false;
+    }
+}
+
 function formatRelative(date: Date, now = new Date()): string {
-    const diffSec = Math.round((now.getTime() - date.getTime()) / 1000);
+    const diffSec = Math.floor((now.getTime() - date.getTime()) / 1000);
     const future = diffSec < 0;
     const abs = Math.abs(diffSec);
+    const roundFn = shouldFloorRelative() ? Math.floor : Math.round;
     let unit: string;
     if (abs < 60) {
         unit = abs === 1 ? "a second" : `${abs} seconds`;
     } else if (abs < 3600) {
-        const m = Math.round(abs / 60);
+        const m = Math.max(1, Math.floor(abs / 60));
         unit = m === 1 ? "a minute" : `${m} minutes`;
     } else if (abs < 86400) {
-        const h = Math.round(abs / 3600);
+        const h = Math.max(1, roundFn(abs / 3600));
         unit = h === 1 ? "an hour" : `${h} hours`;
     } else if (abs < 2_592_000) {
-        const d = Math.round(abs / 86400);
+        const d = Math.max(1, roundFn(abs / 86400));
         unit = d === 1 ? "a day" : `${d} days`;
     } else if (abs < 31_536_000) {
-        const mo = Math.round(abs / 2_592_000);
+        const mo = Math.max(1, roundFn(abs / 2_592_000));
         unit = mo === 1 ? "a month" : `${mo} months`;
     } else {
-        const y = Math.round(abs / 31_536_000);
+        const y = Math.max(1, roundFn(abs / 31_536_000));
         unit = y === 1 ? "a year" : `${y} years`;
     }
     return future ? `in ${unit}` : `${unit} ago`;
+}
+
+function ordinal(n: number): string {
+    const mod100 = n % 100;
+    if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+    switch (n % 10) {
+        case 1: return `${n}st`;
+        case 2: return `${n}nd`;
+        case 3: return `${n}rd`;
+        default: return `${n}th`;
+    }
+}
+
+function formatTzOffset(d: Date, colon: boolean): string {
+    const offsetMin = -d.getTimezoneOffset();
+    const sign = offsetMin >= 0 ? "+" : "-";
+    const abs = Math.abs(offsetMin);
+    const hh = pad2(Math.floor(abs / 60));
+    const mm = pad2(abs % 60);
+    return colon ? `${sign}${hh}:${mm}` : `${sign}${hh}${mm}`;
 }
 
 function formatMomentRaw(d: Date, pattern: string): string {
@@ -103,9 +136,10 @@ function formatMomentRaw(d: Date, pattern: string): string {
     const h12 = h24 % 12 || 12;
     const min = d.getMinutes();
     const sec = d.getSeconds();
+    const ms = d.getMilliseconds();
     const ampm = h24 < 12 ? "AM" : "PM";
 
-    const tokenRe = /\[([^\]]*)\]|YYYY|YY|MMMM|MMM|MM|M|dddd|ddd|dd|DD|D|HH|H|hh|h|mm|m|ss|s|A|a|LLLL|LLL|LL|LTS|LT|L|X|x/g;
+    const tokenRe = /\[([^\]]*)\]|YYYY|YY|MMMM|MMM|MM|M|dddd|ddd|dd|Do|DD|D|HH|H|hh|h|kk|k|mm|m|ss|s|SSS|A|a|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|ZZ|Z|X|x/g;
     return pattern.replace(tokenRe, (tok, escaped: string | undefined) => {
         if (escaped !== undefined) return escaped;
         switch (tok) {
@@ -118,29 +152,58 @@ function formatMomentRaw(d: Date, pattern: string): string {
             case "dddd": return DAYS_FULL[dow];
             case "ddd": return DAYS_SHORT[dow];
             case "dd": return DAYS_SHORT[dow].slice(0, 2);
+            case "Do": return ordinal(day);
             case "DD": return pad2(day);
             case "D": return String(day);
             case "HH": return pad2(h24);
             case "H": return String(h24);
             case "hh": return pad2(h12);
             case "h": return String(h12);
+            case "kk": return pad2(h24 === 0 ? 24 : h24);
+            case "k": return String(h24 === 0 ? 24 : h24);
             case "mm": return pad2(min);
             case "m": return String(min);
             case "ss": return pad2(sec);
             case "s": return String(sec);
+            case "SSS": return String(ms).padStart(3, "0");
             case "A": return ampm;
             case "a": return ampm.toLowerCase();
             case "LT": return `${h12}:${pad2(min)} ${ampm}`;
             case "LTS": return `${h12}:${pad2(min)}:${pad2(sec)} ${ampm}`;
             case "L": return `${pad2(month + 1)}/${pad2(day)}/${year}`;
+            case "l": return `${month + 1}/${day}/${year}`;
             case "LL": return `${MONTHS_FULL[month]} ${day}, ${year}`;
+            case "ll": return `${MONTHS_SHORT[month]} ${day}, ${year}`;
             case "LLL": return `${MONTHS_FULL[month]} ${day}, ${year} ${h12}:${pad2(min)} ${ampm}`;
+            case "lll": return `${MONTHS_SHORT[month]} ${day}, ${year} ${h12}:${pad2(min)} ${ampm}`;
             case "LLLL": return `${DAYS_FULL[dow]}, ${MONTHS_FULL[month]} ${day}, ${year} ${h12}:${pad2(min)} ${ampm}`;
+            case "llll": return `${DAYS_SHORT[dow]}, ${MONTHS_SHORT[month]} ${day}, ${year} ${h12}:${pad2(min)} ${ampm}`;
+            case "Z": return formatTzOffset(d, true);
+            case "ZZ": return formatTzOffset(d, false);
             case "X": return String(Math.floor(d.getTime() / 1000));
             case "x": return String(d.getTime());
             default: return tok;
         }
     });
+}
+
+function resolveMessageDate(channelId?: string, messageId?: string): Date | null {
+    if (channelId && messageId) {
+        const msg = stores.message(channelId, messageId);
+        if (typeof msg?.timestamp === "string") {
+            const parsed = Date.parse(msg.timestamp);
+            if (Number.isFinite(parsed)) return new Date(parsed);
+        }
+    }
+    if (messageId && /^\d{17,20}$/.test(messageId)) {
+        try {
+            const ms = Number((BigInt(messageId) >> 22n) + DISCORD_EPOCH);
+            if (Number.isFinite(ms) && ms > 0) return new Date(ms);
+        } catch {
+            // Invalid snowflake
+        }
+    }
+    return null;
 }
 
 function formatCalendar(date: Date, fmts: TimestampFormats, now = new Date()): string {
@@ -180,6 +243,7 @@ const settings = definePluginSettings({
         render(): Equicord.UiNode {
             const fmts = getFormats();
             const now = Date.now();
+            const mode: "cozy" | "compact" = previewCompact ? "compact" : "cozy";
             const children: Equicord.UiNode[] = [
                 {
                     type: "card",
@@ -187,12 +251,27 @@ const settings = definePluginSettings({
                     padding: 10,
                     bordered: true,
                     children: [
-                        { type: "heading", title: "Live Preview", description: "Supports Moment.js tokens plus [calendar] and [relative]" },
-                        { type: "text", text: `Today (cozy): ${renderTimestamp(new Date(now), "cozy")}`, color: "text" },
-                        { type: "text", text: `Yesterday (cozy): ${renderTimestamp(new Date(now - 86_400_000), "cozy")}`, color: "muted" },
-                        { type: "text", text: `Last week (cozy): ${renderTimestamp(new Date(now - 86_400_000 * 6), "cozy")}`, color: "muted" },
-                        { type: "text", text: `Older (cozy): ${renderTimestamp(new Date(now - 86_400_000 * 31), "cozy")}`, color: "muted" },
-                        { type: "text", text: `Compact: ${renderTimestamp(new Date(now), "compact")} | Tooltip: ${renderTimestamp(new Date(now), "tooltip")}`, color: "muted" },
+                        { type: "heading", title: `Live Preview (${mode} mode)`, description: "Supports Moment.js tokens plus [calendar] and [relative]" },
+                        { type: "text", text: `Today: ${renderTimestamp(new Date(now), mode)}`, color: "text" },
+                        { type: "text", text: `Yesterday: ${renderTimestamp(new Date(now - 86_400_000), mode)}`, color: "muted" },
+                        { type: "text", text: `Last week: ${renderTimestamp(new Date(now - 86_400_000 * 6), mode)}`, color: "muted" },
+                        { type: "text", text: `Older: ${renderTimestamp(new Date(now - 86_400_000 * 31), mode)}`, color: "muted" },
+                        { type: "text", text: `Tooltip: ${renderTimestamp(new Date(now), "tooltip")}`, color: "muted" },
+                        {
+                            type: "row",
+                            gap: 8,
+                            children: [
+                                {
+                                    type: "button",
+                                    id: "ct-toggle-mode",
+                                    label: `Switch to ${previewCompact ? "Cozy" : "Compact"} Mode`,
+                                    icon: "icons/Eye.svg",
+                                    variant: "secondary",
+                                    size: "small",
+                                    action: "toggle-mode",
+                                },
+                            ],
+                        },
                     ],
                 },
             ];
@@ -227,6 +306,10 @@ const settings = definePluginSettings({
             return { type: "stack", gap: 6, children };
         },
         onAction(action: string, value?: string) {
+            if (action === "toggle-mode") {
+                previewCompact = !previewCompact;
+                return;
+            }
             if (action === "reset") {
                 saveFormats({ ...DEFAULT_FORMATS });
                 native.showToast?.("CustomTimestamps: reset to defaults");
@@ -261,6 +344,31 @@ definePlugin({
         { name: "Obsidian", id: "683171006717755446" },
     ],
     settings,
+
+    start() {
+        removeContextMenu = ui.contextMenus.add("message", {
+            id: "custom-timestamps-inspect",
+            label: "Show Custom Timestamp",
+            icon: "icons/Clock.svg",
+            onClick(event) {
+                const d = resolveMessageDate(event.channelId, event.messageId);
+                if (!d) {
+                    native.showToast?.("Could not resolve message timestamp.", "warning");
+                    return;
+                }
+                const cozy = renderTimestamp(d, "cozy");
+                const tooltip = renderTimestamp(d, "tooltip");
+                native.copyToClipboard?.(tooltip);
+                native.showToast?.(`${cozy} (${tooltip})`, "info");
+            },
+        });
+    },
+
+    stop() {
+        removeContextMenu?.();
+        removeContextMenu = null;
+        previewCompact = false;
+    },
 
     commands: [
         {

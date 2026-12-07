@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, stores, messages, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, messages, RestAPI, gateway } = equicord;
 
 const settings = definePluginSettings({
     sortByAffinity: {
@@ -11,7 +11,34 @@ const settings = definePluginSettings({
 
 const localScores = new Map<string, number>();
 const apiAffinities = new Map<string, { affinity: number; communicationRank: number; }>();
+const resolvedUsers = new Map<string, string>();
 let fetchingAffinities = false;
+
+function requestMissingAffinityUsers() {
+    const me = stores.me();
+    const toRequest: string[] = [];
+    for (const uid of apiAffinities.keys()) {
+        if ((me?.id && uid === me.id) || hasExplicitRelationship(uid)) continue;
+        if (!stores.user(uid) && !resolvedUsers.has(uid)) {
+            toRequest.push(uid);
+        }
+    }
+    if (!toRequest.length) return;
+    const guildIds = stores.guilds().map(g => String(g?.id ?? "")).filter(Boolean);
+    if (!guildIds.length) return;
+    const nonce = `ir-${Date.now().toString(36)}`;
+    // OP 8 Request Guild Members allows up to 100 user IDs per request (matches upstream)
+    for (const guildId of guildIds) {
+        for (let i = 0; i < toRequest.length; i += 100) {
+            gateway.send(8, {
+                guild_id: guildId,
+                user_ids: toRequest.slice(i, i + 100),
+                presences: true,
+                nonce,
+            });
+        }
+    }
+}
 
 function hasExplicitRelationship(userId: string): boolean {
     const rel = stores.relationship(userId);
@@ -37,6 +64,7 @@ async function fetchDiscordAffinities() {
                     communicationRank: typeof entry.communication_rank === "number" ? entry.communication_rank : i + 1,
                 });
             }
+            requestMissingAffinityUsers();
         }
     } catch {
         // Offline or REST unavailable; fall back to local gateway activity scores
@@ -56,7 +84,7 @@ function getImplicitUsers(): Array<{ uid: string; name: string; score: number; r
         const u = stores.user(uid);
         results.push({
             uid,
-            name: u?.global_name || u?.username || uid,
+            name: u?.global_name || u?.username || resolvedUsers.get(uid) || uid,
             score: info.affinity,
             rank: info.communicationRank,
             source: "api",
@@ -103,12 +131,22 @@ definePlugin({
     stop() {
         localScores.clear();
         apiAffinities.clear();
+        resolvedUsers.clear();
         fetchingAffinities = false;
     },
 
     gateway: {
         READY() {
             void fetchDiscordAffinities();
+        },
+        GUILD_MEMBERS_CHUNK(data: { members?: Array<{ user?: { id?: string; username?: string; global_name?: string; }; }>; }) {
+            if (!Array.isArray(data?.members)) return;
+            for (const m of data.members) {
+                const u = m?.user;
+                if (typeof u?.id === "string" && (u.global_name || u.username)) {
+                    resolvedUsers.set(u.id, u.global_name || u.username || u.id);
+                }
+            }
         },
         MESSAGE_CREATE(data: Record<string, any>) {
             const uid = data?.author?.id ? String(data.author.id) : "";

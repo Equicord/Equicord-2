@@ -1,6 +1,6 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, storage, ui, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, ui, messages, native } = equicord;
 
 const CACHE_KEY = "whisperCache";
 const IS_VOICE_MESSAGE = 1 << 13;
@@ -19,12 +19,55 @@ const MODEL_SIZES: Record<string, { quantized: string; full: string; gpu: string
     "onnx-community/whisper-large-v3-turbo": { quantized: "~1.1 GB", full: "~3.2 GB", gpu: "~1.6 GB" },
 };
 
+let running = false;
 let unregPopover: (() => void) | null = null;
 let unregMenu: (() => void) | null = null;
+const accessoryCleanups: (() => void)[] = [];
 
 function getCache(): Record<string, string> {
     const raw = storage.get<unknown>(CACHE_KEY, {});
     return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, string>) : {};
+}
+
+function getCacheByteSize(cache: Record<string, string>): number {
+    let bytes = 0;
+    for (const [k, v] of Object.entries(cache)) {
+        bytes += k.length + v.length;
+    }
+    return bytes;
+}
+
+function formatSize(bytes: number): string {
+    if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${bytes} B`;
+}
+
+function saveTranscript(key: string, text: string): void {
+    const cache = getCache();
+    cache[key] = text;
+    storage.set(CACHE_KEY, cache as unknown as Equicord.Json);
+}
+
+function attachEmbeddedAccessory(messageId: string, text: string): void {
+    if (!settings.store.embed || !messageId) return;
+    const preview = text.length > 200 ? `${text.slice(0, 197)}...` : text;
+    const cleanup = ui.messageAccessories.add(
+        `vmt-transcript-${messageId}`,
+        {
+            icon: "icons/Transcript.svg",
+            text: `Transcript: ${preview}`,
+            tooltip: "Click to copy transcription",
+            color: "muted",
+            onClick() {
+                if (native.copyToClipboard?.(text)) {
+                    native.showToast?.("Copied transcription to clipboard.", "success");
+                }
+            },
+        },
+        messageId,
+    );
+    accessoryCleanups.push(cleanup);
 }
 
 function findVoiceAttachment(msg?: Record<string, any>): Record<string, any> | undefined {
@@ -84,7 +127,9 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Delete cached files from storage.",
         render(): Equicord.UiNode {
-            const count = Object.keys(getCache()).length;
+            const cache = getCache();
+            const count = Object.keys(cache).length;
+            const sizeLabel = formatSize(getCacheByteSize(cache));
             return {
                 type: "row",
                 gap: 8,
@@ -92,15 +137,18 @@ const settings = definePluginSettings({
                 children: [
                     {
                         type: "text",
-                        text: count > 0 ? `${count} cached transcription(s) stored locally` : "No cached transcriptions stored locally",
+                        text: count > 0
+                            ? `${count} cached transcription(s) stored locally (${sizeLabel})`
+                            : "No cached transcriptions stored locally",
                         color: "muted",
                     },
                     {
                         type: "button",
                         id: "vmt-clear-cache",
-                        label: "Delete Cached Model Files",
+                        label: `Delete all cached files (${sizeLabel})`,
                         icon: "icons/Trash.svg",
                         variant: "danger",
+                        disabled: count === 0,
                         action: "clear",
                     },
                 ],
@@ -109,6 +157,7 @@ const settings = definePluginSettings({
         onAction(action: string) {
             if (action === "clear") {
                 storage.set(CACHE_KEY, {});
+                while (accessoryCleanups.length) accessoryCleanups.pop()?.();
                 native.showToast?.("Cleared cached Whisper transcription files.", "success");
             }
         },
@@ -117,6 +166,7 @@ const settings = definePluginSettings({
 
 async function handleTranscribeClick(event: Equicord.UiClickEvent): Promise<void> {
     const msg = await getContextMessage(event);
+    if (!running) return;
     const att = findVoiceAttachment(msg);
     if (!att?.url) {
         native.showToast?.("VoiceMessageTranscriber: no voice message attachment on this message.", "info");
@@ -125,6 +175,11 @@ async function handleTranscribeClick(event: Equicord.UiClickEvent): Promise<void
     const cache = getCache();
     const cached = cache[String(att.url)] || (msg?.id ? cache[String(msg.id)] : undefined);
     if (cached) {
+        if (settings.store.embed && msg?.id) {
+            attachEmbeddedAccessory(String(msg.id), cached);
+            native.showToast?.("Displayed embedded voice transcription.", "info");
+            return;
+        }
         ui.modals.confirm({
             title: "Voice Message Transcription",
             body: cached,
@@ -141,7 +196,7 @@ async function handleTranscribeClick(event: Equicord.UiClickEvent): Promise<void
         "Voice Message Transcriber",
         [
             `Configured Whisper model: ${currentModelSummary()}`,
-            `Display mode: ${settings.store.embed ? "Embedded" : "Modal"}`,
+            `Display mode: ${settings.store.embed ? "Embedded" : "Modal"}${settings.store.maintainHorizontal ? " (fixed width)" : ""}`,
             "",
             "On-device Whisper ONNX/WebGPU inference requires a native Rust Whisper/ONNX runtime hook in Phoenix.",
         ].join("\n"),
@@ -159,6 +214,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         const migrated = LEGACY_MODELS[String(settings.store.selectedModel)];
         if (migrated) {
             settings.store.selectedModel = migrated as typeof settings.store.selectedModel;
@@ -184,9 +240,67 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         unregPopover?.();
         unregPopover = null;
         unregMenu?.();
         unregMenu = null;
+        while (accessoryCleanups.length) accessoryCleanups.pop()?.();
     },
+
+    gateway: {
+        MESSAGE_CREATE(msg: Record<string, any>) {
+            if (!settings.store.embed || !msg?.id) return;
+            const att = findVoiceAttachment(msg);
+            if (!att?.url) return;
+            const cache = getCache();
+            const cached = cache[String(att.url)] || cache[String(msg.id)];
+            if (cached) attachEmbeddedAccessory(String(msg.id), cached);
+        },
+    },
+
+    commands: [
+        {
+            name: "transcribe",
+            description: "View, cache, or clear voice message transcriptions",
+            usage: "/transcribe [messageId | save <messageId> <text> | clear]",
+            execute(ctx) {
+                const sub = (ctx.args[0] ?? "").toLowerCase();
+                if (sub === "clear") {
+                    storage.set(CACHE_KEY, {});
+                    while (accessoryCleanups.length) accessoryCleanups.pop()?.();
+                    messages.sendBotMessage(ctx.channelId, "VoiceMessageTranscriber: cleared cached transcriptions.");
+                    return { cancel: true };
+                }
+                if (sub === "save" && ctx.args[1] && ctx.args.length >= 3) {
+                    const msgId = ctx.args[1];
+                    const text = ctx.args.slice(2).join(" ");
+                    saveTranscript(msgId, text);
+                    const msg = stores.message(ctx.channelId, msgId);
+                    const att = findVoiceAttachment(msg);
+                    if (att?.url) saveTranscript(String(att.url), text);
+                    attachEmbeddedAccessory(msgId, text);
+                    messages.sendBotMessage(ctx.channelId, `VoiceMessageTranscriber: cached transcription for message ${msgId}.`);
+                    return { cancel: true };
+                }
+                const msgId = ctx.args[0];
+                const msg = msgId
+                    ? stores.message(ctx.channelId, msgId)
+                    : [...stores.messages(ctx.channelId, 30)].reverse().find(m => Boolean(findVoiceAttachment(m)));
+                const att = findVoiceAttachment(msg);
+                if (!att?.url) {
+                    messages.sendBotMessage(ctx.channelId, `VoiceMessageTranscriber (${currentModelSummary()}): no voice message found in this channel.`);
+                    return { cancel: true };
+                }
+                const cache = getCache();
+                const cached = cache[String(att.url)] || (msg?.id ? cache[String(msg.id)] : undefined);
+                if (cached) {
+                    messages.sendBotMessage(ctx.channelId, `Transcription:\n${cached}`);
+                } else {
+                    messages.sendBotMessage(ctx.channelId, `VoiceMessageTranscriber (${currentModelSummary()}): no cached transcription yet for ${att.url}.`);
+                }
+                return { cancel: true };
+            },
+        },
+    ],
 });

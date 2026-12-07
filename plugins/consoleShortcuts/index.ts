@@ -1,15 +1,24 @@
 const { definePlugin, messages, stores, native } = equicord;
 
 const installedKeys: string[] = [];
+let lastChannelId: string | undefined;
+let lastGuildId: string | undefined;
 
 function buildShortcuts(): Record<string, { value?: any; getter?: () => any; }> {
     return {
         me: { getter: () => stores.me() },
         meId: { getter: () => stores.me()?.id },
+        channelId: { getter: () => lastChannelId },
+        channel: { getter: () => (lastChannelId ? stores.channel(lastChannelId) : undefined) },
+        guildId: { getter: () => lastGuildId },
+        guild: { getter: () => (lastGuildId ? stores.guild(lastGuildId) : undefined) },
+        messages: { getter: () => (lastChannelId ? stores.messages(lastChannelId) : []) },
         guilds: { getter: () => stores.guilds() },
+        channels: { getter: () => stores.channels(lastGuildId) },
         friends: { getter: () => stores.friends() },
         blocked: { getter: () => stores.blocked() },
         status: { getter: () => stores.status() },
+        openModal: { value: equicord.ui.modals.open },
         Stores: { value: stores },
         RestAPI: { value: equicord.RestAPI },
         Api: { value: equicord },
@@ -19,6 +28,14 @@ function buildShortcuts(): Record<string, { value?: any; getter?: () => any; }> 
         Storage: { value: equicord.storage },
         Styles: { value: equicord.styles },
         Commands: { value: equicord.commands },
+        Messages: { value: equicord.messages },
+        Notices: { value: equicord.notices },
+        Notifications: { value: equicord.notifications },
+        Badges: { value: equicord.badges },
+        Cloud: { value: equicord.cloud },
+        Audio: { value: equicord.audio },
+        Users: { value: equicord.users },
+        Files: { value: equicord.files },
         UserSettings: { value: equicord.userSettings },
         Native: { value: native },
         debugInfo: { getter: () => native.getDebugInfo?.() },
@@ -85,6 +102,23 @@ definePlugin({
             } catch {
                 // ignore
             }
+        }
+        lastChannelId = undefined;
+        lastGuildId = undefined;
+    },
+
+    gateway: {
+        MESSAGE_CREATE(data: Record<string, any>) {
+            if (typeof data?.channel_id === "string") lastChannelId = data.channel_id;
+            if (typeof data?.guild_id === "string") lastGuildId = data.guild_id;
+        },
+    },
+
+    onBeforeMessageSend(channelId) {
+        if (channelId) {
+            lastChannelId = channelId;
+            const ch = stores.channel(channelId);
+            if (typeof ch?.guild_id === "string") lastGuildId = ch.guild_id;
         }
     },
 

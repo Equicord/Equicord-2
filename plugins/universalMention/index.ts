@@ -126,11 +126,26 @@ definePlugin({
 
     gateway: {
         READY(data: Record<string, any>) {
+            const readyUsers = new Map<string, Record<string, any>>();
             if (Array.isArray(data?.users)) {
-                for (const u of data.users) indexUser(globalUsers, u?.id, u?.username, u?.global_name);
+                for (const u of data.users) {
+                    if (typeof u?.id === "string") readyUsers.set(u.id, u);
+                    indexUser(globalUsers, u?.id, u?.username, u?.global_name);
+                }
             }
             if (Array.isArray(data?.private_channels)) {
-                for (const ch of data.private_channels) recordDmChannel(ch);
+                for (const ch of data.private_channels) {
+                    recordDmChannel(ch);
+                    if (Array.isArray(ch?.recipient_ids)) {
+                        for (const id of ch.recipient_ids) {
+                            const u = typeof id === "string" ? readyUsers.get(id) : undefined;
+                            if (u) {
+                                indexUser(dmUsers, u.id, u.username, u.global_name);
+                                indexUser(globalUsers, u.id, u.username, u.global_name);
+                            }
+                        }
+                    }
+                }
             }
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) recordGuild(g);
@@ -139,11 +154,14 @@ definePlugin({
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
         },
+        GUILD_DELETE(g: Record<string, any>) {
+            if (typeof g?.id === "string") guildUsers.delete(g.id);
+        },
         CHANNEL_CREATE(ch: Record<string, any>) {
             if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
                 channelToGuild.set(ch.id, ch.guild_id);
             }
-            if (ch?.type === 1 || ch?.type === 3 || Array.isArray(ch?.recipients)) {
+            if (ch?.type === 1 || ch?.type === 3 || Array.isArray(ch?.recipients) || Array.isArray(ch?.recipient_ids)) {
                 recordDmChannel(ch);
             }
         },
@@ -175,6 +193,14 @@ definePlugin({
             }
         },
         MESSAGE_CREATE(msg: Record<string, any>) {
+            if (Array.isArray(msg?.mentions)) {
+                for (const u of msg.mentions) {
+                    indexUser(globalUsers, u?.id, u?.username, u?.global_name);
+                    if (typeof msg.guild_id === "string") {
+                        indexUser(getGuildMap(msg.guild_id), u?.id, u?.username, u?.global_name, u?.member?.nick);
+                    }
+                }
+            }
             if (!msg?.author) return;
             indexUser(globalUsers, msg.author.id, msg.author.username, msg.author.global_name);
             if (typeof msg.guild_id === "string") {

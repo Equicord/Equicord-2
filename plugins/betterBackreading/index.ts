@@ -23,6 +23,10 @@ const SCROLL_MODES = [
     { label: "Discord Default", value: "default" },
 ] as const;
 
+const DISCORD_EPOCH = 1420070400000n;
+const readAckByChannel = new Map<string, string>();
+const latestMessageByChannel = new Map<string, string>();
+
 let running = false;
 let validating = false;
 let removeBtn: (() => void) | undefined;
@@ -31,6 +35,62 @@ let removeStyle: (() => void) | undefined;
 
 function isValidSnowflake(value: unknown): value is string {
     return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n;
+}
+
+function snowflakeTimestamp(id: string): number {
+    if (!isValidSnowflake(id)) return NaN;
+    return Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
+}
+
+function compareSnowflakes(a: string, b: string): number {
+    const ba = BigInt(a);
+    const bb = BigInt(b);
+    return ba === bb ? 0 : ba > bb ? 1 : -1;
+}
+
+function boundedInteger(value: string | number, min: number, max: number, fallback: number): number {
+    const parsed = Number(value);
+    return Math.min(max, Math.max(min, Math.round(Number.isFinite(parsed) ? parsed : fallback)));
+}
+
+function getUnreadPosition(channelId: string): string | undefined {
+    const ackId = readAckByChannel.get(channelId);
+    if (!ackId || !isValidSnowflake(ackId)) return undefined;
+    const latest = latestMessageByChannel.get(channelId) ?? stores.channel(channelId)?.last_message_id;
+    if (isValidSnowflake(latest) && compareSnowflakes(ackId, latest) >= 0) return undefined;
+    const ts = snowflakeTimestamp(ackId);
+    const maxMinutes = boundedInteger(settings.store.maximumLastReadAge, 0, 5256000, 10080);
+    if (!Number.isFinite(ts) || (maxMinutes > 0 && Date.now() - ts > maxMinutes * 60_000)) return undefined;
+    return ackId;
+}
+
+function getLatestMessageId(channelId: string): string | undefined {
+    const tracked = latestMessageByChannel.get(channelId);
+    if (tracked && isValidSnowflake(tracked)) return tracked;
+    const chLast = stores.channel(channelId)?.last_message_id;
+    if (isValidSnowflake(chLast)) return chLast;
+    const cached = stores.messages(channelId, 1);
+    const last = cached.length ? cached[cached.length - 1]?.id : undefined;
+    return isValidSnowflake(last) ? last : undefined;
+}
+
+function resolveOpeningMessageId(channelId: string): string | undefined {
+    const mode = settings.store.channelOpenScrollMode;
+    const saved = readHistory()[channelId]?.messageId;
+    const unread = getUnreadPosition(channelId);
+    const latest = getLatestMessageId(channelId);
+    switch (mode) {
+        case "savedLatest":
+            return saved ?? latest;
+        case "saved":
+            return saved ?? unread ?? latest;
+        case "unread":
+            return unread ?? latest;
+        case "bottom":
+            return latest;
+        default:
+            return saved;
+    }
 }
 
 function historyStorageKey(): string {
@@ -82,12 +142,16 @@ function validateIntegerSetting(
     fallback: string,
 ): void {
     if (validating) return;
-    const parsed = Number(value);
+    const trimmed = String(value ?? "").trim();
+    const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
     if (Number.isInteger(parsed) && parsed >= min && parsed <= max) return;
     native.showToast?.(`Enter a whole number from ${min} to ${max}.`, "warning");
     validating = true;
-    settings.store[key] = fallback;
-    validating = false;
+    try {
+        settings.store[key] = fallback;
+    } finally {
+        validating = false;
+    }
 }
 
 function openingPosition(): string {
@@ -243,14 +307,51 @@ definePlugin({
         removeMenu?.();
         removeStyle?.();
         removeBtn = removeMenu = removeStyle = undefined;
+        readAckByChannel.clear();
+        latestMessageByChannel.clear();
     },
 
     gateway: {
+        READY(data: Record<string, any>) {
+            const readEntries = Array.isArray(data?.read_state)
+                ? data.read_state
+                : Array.isArray(data?.read_state?.entries)
+                    ? data.read_state.entries
+                    : [];
+            for (const rs of readEntries) {
+                if (isValidSnowflake(rs?.id) && isValidSnowflake(rs?.last_message_id)) {
+                    readAckByChannel.set(rs.id, rs.last_message_id);
+                }
+            }
+        },
+        MESSAGE_ACK(data: { channel_id?: string; message_id?: string; }) {
+            if (isValidSnowflake(data?.channel_id) && isValidSnowflake(data?.message_id)) {
+                readAckByChannel.set(data.channel_id, data.message_id);
+            }
+        },
+        MESSAGE_CREATE(data: { channel_id?: string; id?: string; }) {
+            if (isValidSnowflake(data?.channel_id) && isValidSnowflake(data?.id)) {
+                const prev = latestMessageByChannel.get(data.channel_id);
+                if (!prev || compareSnowflakes(data.id, prev) > 0) {
+                    latestMessageByChannel.set(data.channel_id, data.id);
+                }
+            }
+        },
         CHANNEL_DELETE(channel: { id?: string; }) {
-            if (channel?.id) deleteChannelHistory(String(channel.id));
+            if (channel?.id) {
+                const cid = String(channel.id);
+                readAckByChannel.delete(cid);
+                latestMessageByChannel.delete(cid);
+                deleteChannelHistory(cid);
+            }
         },
         THREAD_DELETE(channel: { id?: string; }) {
-            if (channel?.id) deleteChannelHistory(String(channel.id));
+            if (channel?.id) {
+                const cid = String(channel.id);
+                readAckByChannel.delete(cid);
+                latestMessageByChannel.delete(cid);
+                deleteChannelHistory(cid);
+            }
         },
     },
 
@@ -258,11 +359,11 @@ definePlugin({
         name: "backread",
         description: "Jump to the saved reading position in the current channel",
         execute({ channelId }) {
-            const entry = readHistory()[channelId];
-            if (!entry?.messageId) return { reply: "Right-click a message to save a reading position." };
+            const targetId = resolveOpeningMessageId(channelId);
+            if (!targetId) return { reply: "Right-click a message to save a reading position." };
             if (!native.openExternal) return { reply: "Opening Discord links is unavailable on this build." };
             const guildId = stores.channel(channelId)?.guild_id ?? "@me";
-            native.openExternal(`discord://-/channels/${guildId}/${channelId}/${entry.messageId}`);
+            native.openExternal(`discord://-/channels/${guildId}/${channelId}/${targetId}`);
             return { cancel: true };
         },
     }],

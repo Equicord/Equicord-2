@@ -19,24 +19,31 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show an icon for toggling the plugin in the chat bar",
         default: true,
-        onChange: syncSlots,
+        restartNeeded: true,
+        onChange(value: boolean) {
+            syncSlots({ showIcon: value });
+        },
     },
     contextMenu: {
         type: OptionType.BOOLEAN,
         description: "Add option to toggle the functionality in the chat input context menu",
         default: true,
-        onChange: syncSlots,
+        onChange(value: boolean) {
+            syncSlots({ contextMenu: value });
+        },
     },
     isEnabled: {
         type: OptionType.BOOLEAN,
         description: "Toggle functionality",
         default: true,
-        onChange: refreshButton,
+        onChange(value: boolean) {
+            refreshButton(value);
+        },
     },
 });
 
-function buttonState() {
-    const active = settings.store.isEnabled;
+function buttonState(enabledOverride?: boolean) {
+    const active = enabledOverride ?? settings.store.isEnabled;
     return {
         icon: "icons/Pencil.svg",
         active,
@@ -45,30 +52,32 @@ function buttonState() {
     };
 }
 
-function refreshButton() {
+function refreshButton(enabledOverride?: boolean) {
     if (!running) return;
-    const state = buttonState();
+    const state = buttonState(enabledOverride);
     if (removeButton) ui.chatButtons.update("signature", state);
     if (removeMenu) ui.contextMenus.update("textarea-context", "vc-Signature", { label: state.tooltip, active: state.active });
 }
 
 function toggle(enabled = !settings.store.isEnabled) {
     settings.store.isEnabled = enabled;
-    refreshButton();
+    refreshButton(enabled);
 }
 
-function syncSlots() {
+function syncSlots(override?: { showIcon?: boolean; contextMenu?: boolean; }) {
     if (!running) return;
-    if (settings.store.showIcon && !removeButton) {
+    const showIcon = override?.showIcon ?? settings.store.showIcon;
+    const contextMenu = override?.contextMenu ?? settings.store.contextMenu;
+    if (showIcon && !removeButton) {
         removeButton = ui.chatButtons.add("signature", {
             ...buttonState(),
             onClick: () => toggle(),
         });
-    } else if (!settings.store.showIcon && removeButton) {
+    } else if (!showIcon && removeButton) {
         removeButton();
         removeButton = undefined;
     }
-    if (settings.store.contextMenu && !removeMenu) {
+    if (contextMenu && !removeMenu) {
         removeMenu = ui.contextMenus.add("textarea-context", {
             id: "vc-Signature",
             icon: "icons/Pencil.svg",
@@ -76,7 +85,7 @@ function syncSlots() {
             active: settings.store.isEnabled,
             onClick: () => toggle(),
         });
-    } else if (!settings.store.contextMenu && removeMenu) {
+    } else if (!contextMenu && removeMenu) {
         removeMenu();
         removeMenu = undefined;
     }

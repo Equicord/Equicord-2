@@ -1,25 +1,65 @@
 const { definePlugin, ui, stores, messages, RestAPI, native } = equicord;
 
+interface TrackedStream {
+    streamKey: string;
+    guildId?: string;
+    channelId: string;
+    ownerId: string;
+}
+
 const cleanups: (() => void)[] = [];
+const activeStreamsByUser = new Map<string, TrackedStream>();
 
-async function openStreamPreview(userId: string): Promise<void> {
-    const user = userId ? stores.user(userId) : undefined;
-    const displayName = user?.global_name || user?.username || userId || "User";
-    const vs = userId ? stores.voiceState(userId) : undefined;
-
-    if (!vs?.channel_id || !vs.self_stream) {
-        native.showToast?.(`${displayName} is not currently streaming.`, "info");
-        return;
+function parseStreamKey(streamKey: string): TrackedStream | undefined {
+    const parts = streamKey.split(":");
+    if (parts[0] === "guild" && parts.length >= 4) {
+        return { streamKey, guildId: parts[1], channelId: parts[2], ownerId: parts[3] };
     }
+    if (parts[0] === "call" && parts.length >= 3) {
+        return { streamKey, channelId: parts[1], ownerId: parts[2] };
+    }
+    return undefined;
+}
+
+function findStreamForUser(userId: string): TrackedStream | undefined {
+    const tracked = activeStreamsByUser.get(userId);
+    if (tracked) return tracked;
+
+    const vs = userId ? stores.voiceState(userId) : undefined;
+    if (!vs?.channel_id || !vs.self_stream) return undefined;
 
     const guildId = vs.guild_id || stores.channel(vs.channel_id)?.guild_id;
     const streamKey = guildId
         ? `guild:${guildId}:${vs.channel_id}:${userId}`
         : `call:${vs.channel_id}:${userId}`;
+    return { streamKey, guildId, channelId: String(vs.channel_id), ownerId: userId };
+}
+
+function findStreamInChannel(channelId: string): TrackedStream | undefined {
+    for (const stream of activeStreamsByUser.values()) {
+        if (stream.channelId === channelId) return stream;
+    }
+    for (const vs of stores.voiceChannelUsers(channelId)) {
+        if (vs?.self_stream && typeof vs.user_id === "string") {
+            return findStreamForUser(vs.user_id);
+        }
+    }
+    return undefined;
+}
+
+async function openStreamPreview(userId: string): Promise<void> {
+    const user = userId ? stores.user(userId) : undefined;
+    const displayName = user?.global_name || user?.username || userId || "User";
+    const stream = findStreamForUser(userId);
+
+    if (!stream) {
+        native.showToast?.(`${displayName} is not currently streaming.`, "info");
+        return;
+    }
 
     try {
         const res = await RestAPI.get<{ url?: string; }>({
-            url: `/streams/${encodeURIComponent(streamKey)}/preview`,
+            url: `/streams/${encodeURIComponent(stream.streamKey)}/preview`,
             query: { version: Date.now() },
         });
         const previewUrl = res.body?.url;
@@ -28,7 +68,7 @@ async function openStreamPreview(userId: string): Promise<void> {
             native.showToast?.(`Copied stream preview URL for ${displayName}.`, "success");
             ui.modals.confirm({
                 title: `Stream Preview — ${displayName}`,
-                body: `Streaming live in <#${vs.channel_id}>.\nPreview URL copied to clipboard:\n${previewUrl}`,
+                body: `Streaming live in <#${stream.channelId}>.\nPreview URL copied to clipboard:\n${previewUrl}`,
                 confirmText: "Open in Browser",
                 onConfirm() {
                     native.openExternal?.(previewUrl);
@@ -42,12 +82,15 @@ async function openStreamPreview(userId: string): Promise<void> {
 
     ui.modals.alert(
         `Stream Preview — ${displayName}`,
-        `${displayName} is live streaming in <#${vs.channel_id}>.\nStream key: ${streamKey}\nNo preview thumbnail URL was returned.`,
+        `${displayName} is live streaming in <#${stream.channelId}>.\nStream key: ${stream.streamKey}\nNo preview thumbnail URL was returned.`,
     );
 }
 
 function handleContextClick(event: Equicord.UiClickEvent): void {
-    const userId = event.userId;
+    let userId = event.userId;
+    if (!userId && event.channelId) {
+        userId = findStreamInChannel(event.channelId)?.ownerId;
+    }
     if (!userId) {
         native.showToast?.("Select a streaming user to view their preview.", "warning");
         return;
@@ -80,6 +123,37 @@ definePlugin({
 
     stop() {
         while (cleanups.length) cleanups.pop()?.();
+        activeStreamsByUser.clear();
+    },
+
+    gateway: {
+        STREAM_CREATE(data: { stream_key?: string; }) {
+            if (typeof data?.stream_key !== "string") return;
+            const parsed = parseStreamKey(data.stream_key);
+            if (parsed) activeStreamsByUser.set(parsed.ownerId, parsed);
+        },
+        STREAM_DELETE(data: { stream_key?: string; }) {
+            if (typeof data?.stream_key !== "string") return;
+            const parsed = parseStreamKey(data.stream_key);
+            if (parsed) activeStreamsByUser.delete(parsed.ownerId);
+        },
+        VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; guild_id?: string | null; self_stream?: boolean; }) {
+            if (typeof vs?.user_id !== "string") return;
+            if (!vs.channel_id || vs.self_stream === false) {
+                activeStreamsByUser.delete(vs.user_id);
+            } else if (vs.self_stream) {
+                const guildId = typeof vs.guild_id === "string" ? vs.guild_id : stores.channel(vs.channel_id)?.guild_id;
+                const streamKey = guildId
+                    ? `guild:${guildId}:${vs.channel_id}:${vs.user_id}`
+                    : `call:${vs.channel_id}:${vs.user_id}`;
+                activeStreamsByUser.set(vs.user_id, {
+                    streamKey,
+                    guildId,
+                    channelId: vs.channel_id,
+                    ownerId: vs.user_id,
+                });
+            }
+        },
     },
 
     commands: [
@@ -89,11 +163,11 @@ definePlugin({
             usage: "/streampreview <userId>",
             execute(ctx) {
                 const userId = ctx.args[0]?.replace(/\D/g, "") || stores.me()?.id || "";
-                const vs = userId ? stores.voiceState(userId) : undefined;
-                if (!vs?.channel_id || !vs.self_stream) {
+                const stream = userId ? findStreamForUser(userId) : undefined;
+                if (!stream) {
                     messages.sendBotMessage(ctx.channelId, `User ${userId || "?"} is not currently streaming.`);
                 } else {
-                    messages.sendBotMessage(ctx.channelId, `User ${userId} is live streaming in <#${vs.channel_id}>.`);
+                    messages.sendBotMessage(ctx.channelId, `User ${userId} is live streaming in <#${stream.channelId}>.`);
                     void openStreamPreview(userId);
                 }
                 return { cancel: true };

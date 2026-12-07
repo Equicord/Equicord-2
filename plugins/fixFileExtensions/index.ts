@@ -1,6 +1,6 @@
 const { definePlugin } = equicord;
 
-const tarExtMatcher = /\.tar\.\w+$/;
+const tarExtMatcher = /\.tar\.\w+$/i;
 
 const extensionMap: Record<string, string[]> = {
     ogg: [".ogv", ".oga", ".ogx", ".ogm", ".spx", ".aac", ".wma"],
@@ -39,9 +39,16 @@ definePlugin({
             for (const f of req.body.files) {
                 if (f && typeof f.filename === "string") f.filename = fixFilename(f.filename);
             }
-        } else if (/^\/channels\/\d+\/messages(?:\/\d+)?(?:\?|$)/.test(req.url) && Array.isArray(req.body.attachments)) {
-            for (const att of req.body.attachments) {
-                if (att && typeof att.filename === "string") att.filename = fixFilename(att.filename);
+        } else if (/^\/channels\/\d+\/messages(?:\/\d+)?(?:\?|$)/.test(req.url)) {
+            if (Array.isArray(req.body.attachments)) {
+                for (const att of req.body.attachments) {
+                    if (att && typeof att.filename === "string") att.filename = fixFilename(att.filename);
+                }
+            }
+            if (Array.isArray(req.body.files)) {
+                for (const f of req.body.files) {
+                    if (f && typeof f.filename === "string") f.filename = fixFilename(f.filename);
+                }
             }
         } else if (req.method === "POST" && /^\/channels\/\d+\/threads(?:\?|$)/.test(req.url) && Array.isArray(req.body.message?.attachments)) {
             for (const att of req.body.message.attachments) {

@@ -1,6 +1,13 @@
-const { OptionType, definePlugin, definePluginSettings, native, styles } = equicord;
+import { getContextMessage } from "../viewRaw/messageContext";
+
+const { OptionType, definePlugin, definePluginSettings, native, styles, ui, audio } = equicord;
 
 const STYLE_ID = "better-audio-player-style";
+const MENU_ID = "vc-better-audio-player-play";
+const ALLOWED_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+const MAX_FILE_SIZE = 12e6;
+const AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|oga|flac|m4a|aac|opus|webm)$/i;
+
 const VISUALIZER_CSS = `.vc-better-audio-player-canvas {
     position: absolute;
     top: 0;
@@ -14,6 +21,34 @@ const VISUALIZER_CSS = `.vc-better-audio-player-canvas {
 }`;
 
 let normalizing = false;
+let activePlayer: ReturnType<typeof audio.createPlayer> | null = null;
+let activeUrl = "";
+
+function stopActivePlayer(): void {
+    if (activePlayer) {
+        try {
+            activePlayer.stop();
+            activePlayer.delete();
+        } catch {
+            // Ignore audio cleanup errors
+        }
+        activePlayer = null;
+        activeUrl = "";
+    }
+}
+
+function isAllowedAudioAttachment(att: Record<string, any>): boolean {
+    if (!att || typeof att.url !== "string" || !att.url) return false;
+    try {
+        const parsed = new URL(att.url);
+        if (parsed.protocol !== "https:" || !ALLOWED_HOSTS.has(parsed.hostname)) return false;
+    } catch {
+        return false;
+    }
+    const contentType = typeof att.content_type === "string" ? att.content_type.toLowerCase() : "";
+    const filename = typeof att.filename === "string" ? att.filename : "";
+    return contentType.startsWith("audio/") || AUDIO_EXT_RE.test(filename);
+}
 
 function parseHexToRgb(raw: string): [number, number, number] | null {
     const clean = raw.trim().replace(/^#/, "");
@@ -46,15 +81,21 @@ function validateColor(value: string, key: "oscilloscopeColor" | "spectrographCo
     const fromHex = parseHexToRgb(trimmed);
     if (fromHex) {
         normalizing = true;
-        settings.store[key] = `${fromHex[0]}, ${fromHex[1]}, ${fromHex[2]}`;
-        normalizing = false;
+        try {
+            settings.store[key] = `${fromHex[0]}, ${fromHex[1]}, ${fromHex[2]}`;
+        } finally {
+            normalizing = false;
+        }
         return;
     }
 
     native.showToast?.(`Invalid color format for ${key}, use "R, G, B" or "#RRGGBB"`, "critical");
     normalizing = true;
-    settings.store[key] = fallback;
-    normalizing = false;
+    try {
+        settings.store[key] = fallback;
+    } finally {
+        normalizing = false;
+    }
 }
 
 const settings = definePluginSettings({
@@ -93,6 +134,7 @@ const settings = definePluginSettings({
 });
 
 let removeStyle: (() => void) | null = null;
+let removeMenu: (() => void) | null = null;
 
 definePlugin({
     name: "BetterAudioPlayer",
@@ -103,9 +145,57 @@ definePlugin({
 
     start() {
         removeStyle = styles.register(STYLE_ID, VISUALIZER_CSS);
+        removeMenu = ui.contextMenus.add("message", {
+            id: MENU_ID,
+            icon: "icons/Music.svg",
+            label: "Play / Stop Audio Attachment",
+            async onClick(event) {
+                const msg = await getContextMessage(event);
+                const attachments: any[] = Array.isArray(msg?.attachments) ? msg.attachments : [];
+                const audioAtt = attachments.find(isAllowedAudioAttachment);
+                if (!audioAtt) {
+                    if (activePlayer) {
+                        stopActivePlayer();
+                        native.showToast?.("Stopped audio playback.", "info");
+                    } else {
+                        native.showToast?.("No audio attachment found on this message.", "info");
+                    }
+                    return;
+                }
+                if (typeof audioAtt.size === "number" && audioAtt.size > MAX_FILE_SIZE) {
+                    native.showToast?.("Audio attachment exceeds the 12 MB visualizer limit.", "warning");
+                    return;
+                }
+                if (activePlayer && activeUrl === audioAtt.url && activePlayer.isPlaying()) {
+                    stopActivePlayer();
+                    native.showToast?.(`Stopped ${audioAtt.filename || "audio"}.`, "info");
+                    return;
+                }
+                stopActivePlayer();
+                try {
+                    activePlayer = audio.createPlayer(audioAtt.url, { volume: 1 });
+                    activeUrl = audioAtt.url;
+                    activePlayer.play();
+                    const modes = [
+                        settings.store.oscilloscope ? `Oscilloscope (${settings.store.oscilloscopeColor})` : null,
+                        settings.store.spectrograph ? `Spectrograph (${settings.store.spectrographColor})` : null,
+                    ].filter(Boolean);
+                    native.showToast?.(
+                        `Playing ${audioAtt.filename || "audio"}${modes.length ? ` — ${modes.join(", ")}` : ""}`,
+                        "info",
+                    );
+                } catch {
+                    stopActivePlayer();
+                    native.showToast?.("Failed to play audio attachment.", "danger");
+                }
+            },
+        });
     },
 
     stop() {
+        stopActivePlayer();
+        removeMenu?.();
+        removeMenu = null;
         removeStyle?.();
         removeStyle = null;
     },

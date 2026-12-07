@@ -4,7 +4,28 @@ const MAX_HISTORY = 50;
 const recentByChannel = new Map<string, string[]>(); // channelId -> message IDs (oldest -> newest)
 
 const PLUS_CUSTOM_RE = /^(\++)<a?:([a-zA-Z0-9_]+):(\d+)>$/;
+const PLUS_SHORTCODE_RE = /^(\++):([a-zA-Z0-9_~-]+):$/;
 const PLUS_UNICODE_RE = /^(\++)((?:[\p{Regional_Indicator}]{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F|\u200D\p{Extended_Pictographic})*))$/u;
+
+function resolveShortcodeEmoji(channelId: string, name: string): string | null {
+    const needle = name.toLowerCase();
+    const currentGuildId = stores.channel(channelId)?.guild_id ? String(stores.channel(channelId)?.guild_id) : null;
+    const guilds = stores.guilds();
+    const ordered = currentGuildId
+        ? [
+            ...guilds.filter(g => String(g?.id) === currentGuildId),
+            ...guilds.filter(g => String(g?.id) !== currentGuildId),
+        ]
+        : guilds;
+    for (const guild of ordered) {
+        const emojis: any[] = Array.isArray(guild?.emojis) ? guild.emojis : [];
+        const match = emojis.find(e => e?.id && typeof e?.name === "string" && e.name.toLowerCase() === needle);
+        if (match) {
+            return encodeURIComponent(`${match.name}:${match.id}`);
+        }
+    }
+    return null;
+}
 
 function compareSnowflake(a: string, b: string): number {
     if (a.length !== b.length) return a.length - b.length;
@@ -77,10 +98,18 @@ definePlugin({
             count = cm[1].length;
             encodedEmoji = encodeURIComponent(`${cm[2]}:${cm[3]}`);
         } else {
-            const um = raw.match(PLUS_UNICODE_RE);
-            if (!um) return;
-            count = um[1].length;
-            encodedEmoji = encodeURIComponent(um[2]);
+            const sm = raw.match(PLUS_SHORTCODE_RE);
+            if (sm) {
+                const resolved = resolveShortcodeEmoji(channelId, sm[2]);
+                if (!resolved) return;
+                count = sm[1].length;
+                encodedEmoji = resolved;
+            } else {
+                const um = raw.match(PLUS_UNICODE_RE);
+                if (!um) return;
+                count = um[1].length;
+                encodedEmoji = encodeURIComponent(um[2]);
+            }
         }
 
         const list = getOrderedChannelMessageIds(channelId);

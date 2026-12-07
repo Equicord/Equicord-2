@@ -10,6 +10,9 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Override server avatars with custom avatars or the default user avatar if no custom avatar is set.",
         default: true,
+        onChange(value) {
+            if (running) ui.profileSections.update("userpfp-avatar", { overrideServerAvatars: value });
+        },
     },
     preferNitro: {
         description: "Which avatar to use if both default animated (Nitro) pfp and UserPFP avatars are present",
@@ -18,6 +21,9 @@ const settings = definePluginSettings({
             { label: "UserPFP", value: false },
             { label: "Nitro", value: true, default: true },
         ],
+        onChange(value) {
+            if (running) ui.profileSections.update("userpfp-avatar", { preferNitro: value });
+        },
     },
     databaseSource: {
         description: "URL to load database from",
@@ -98,15 +104,21 @@ function openSetAvatarFlow(targetId: string): void {
 
 async function initData(): Promise<void> {
     const savedCustom = await dataStore.get<Record<string, string>>(CUSTOM_KEY);
-    if (savedCustom && typeof savedCustom === "object") customAvatars = { ...savedCustom };
+    if (!running) return;
+    if (savedCustom && typeof savedCustom === "object") {
+        customAvatars = { ...savedCustom, ...customAvatars };
+    }
     const savedRemote = await dataStore.get<Record<string, string>>(CACHE_KEY);
+    if (!running) return;
     if (savedRemote && typeof savedRemote === "object") remoteAvatars = { ...savedRemote };
 
     const url = settings.store.databaseSource?.trim() || DEFAULT_DB_URL;
     try {
         const res = await fetch(url);
+        if (!running) return;
         if (res.ok) {
             const parsed = await res.json<{ avatars?: Record<string, string>; }>();
+            if (!running) return;
             if (parsed?.avatars && typeof parsed.avatars === "object") {
                 remoteAvatars = parsed.avatars;
                 await dataStore.set(CACHE_KEY, remoteAvatars);

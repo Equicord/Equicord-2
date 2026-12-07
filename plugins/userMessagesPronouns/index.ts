@@ -29,15 +29,17 @@ const settings = definePluginSettings({
     },
 });
 
+let running = false;
 let selfId: string | null = null;
-const cache = new Map<string, string>(); // userId -> raw pronouns ("" = none)
+const cache = new Map<string, string>(); // userId -> global raw pronouns ("" = none)
+const guildPronouns = new Map<string, string>(); // `${guildId}:${userId}` -> guild profile pronouns
 const inFlight = new Set<string>();
 
 function formatPronouns(raw: string): string {
     const cleaned = raw.trim().replace(/\n+/g, "");
     if (!cleaned) return "";
     if (settings.store.pronounsFormat === "CAPITALIZED") {
-        return cleaned.replace(/\b[a-z]/g, c => c.toUpperCase());
+        return cleaned.replace(/(^|[\s/\\,-])[a-z]/g, s => s.toUpperCase());
     }
     return cleaned.toLowerCase();
 }
@@ -48,6 +50,7 @@ function prefetchPronouns(userId: string): void {
     fetch(`https://pronoundb.org/api/v2/lookup?platform=discord&ids=${encodeURIComponent(userId)}`)
         .then(res => (res.ok ? res.json() : null))
         .then(data => {
+            if (!running) return;
             const sets: string[] | undefined = data?.[userId]?.sets?.en;
             if (!Array.isArray(sets) || sets.length === 0) {
                 cache.set(userId, "");
@@ -75,13 +78,16 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         const me = stores.me();
         if (typeof me?.id === "string") selfId = me.id;
     },
 
     stop() {
+        running = false;
         selfId = null;
         cache.clear();
+        guildPronouns.clear();
         inFlight.clear();
     },
 
@@ -96,8 +102,16 @@ definePlugin({
             }
         },
         USER_UPDATE(data: { id?: string; pronouns?: string }) {
-            if (typeof data?.id === "string" && typeof data?.pronouns === "string" && data.pronouns.trim()) {
+            if (typeof data?.id === "string" && typeof data?.pronouns === "string") {
                 cache.set(data.id, data.pronouns.trim());
+            }
+        },
+        GUILD_MEMBER_UPDATE(data: { guild_id?: string; user?: { id?: string }; pronouns?: string }) {
+            if (typeof data?.guild_id === "string" && typeof data?.user?.id === "string" && typeof data?.pronouns === "string") {
+                const key = `${data.guild_id}:${data.user.id}`;
+                const trimmed = data.pronouns.trim();
+                if (trimmed) guildPronouns.set(key, trimmed);
+                else guildPronouns.delete(key);
             }
         },
     },
@@ -109,20 +123,25 @@ definePlugin({
             const currentSelfId = selfId ?? stores.me()?.id ?? null;
             if (!settings.store.showSelf && uid === currentSelfId) return;
 
-            const directPronouns = typeof msg.member?.pronouns === "string" && msg.member.pronouns.trim()
-                ? msg.member.pronouns
-                : typeof msg.author?.pronouns === "string" && msg.author.pronouns.trim()
-                    ? msg.author.pronouns
-                    : undefined;
-            if (directPronouns && !cache.has(uid)) {
-                cache.set(uid, directPronouns);
+            const guildId = typeof msg.guild_id === "string" ? msg.guild_id : undefined;
+            const memberPronouns = typeof msg.member?.pronouns === "string" ? msg.member.pronouns.trim() : "";
+            if (guildId && memberPronouns) {
+                guildPronouns.set(`${guildId}:${uid}`, memberPronouns);
+            }
+            const authorPronouns = typeof msg.author?.pronouns === "string" ? msg.author.pronouns.trim() : "";
+            if (authorPronouns) {
+                cache.set(uid, authorPronouns);
             }
 
-            if (!cache.has(uid)) {
-                prefetchPronouns(uid);
-                return;
+            const guildScoped = memberPronouns || (guildId ? guildPronouns.get(`${guildId}:${uid}`) : undefined);
+            let raw = guildScoped;
+            if (!raw) {
+                if (!cache.has(uid)) {
+                    prefetchPronouns(uid);
+                    return;
+                }
+                raw = cache.get(uid);
             }
-            const raw = cache.get(uid);
             if (!raw) return;
             const formatted = formatPronouns(raw);
             if (!formatted) return;

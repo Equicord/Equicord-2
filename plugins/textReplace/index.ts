@@ -452,6 +452,7 @@ function handleAction(action: string, value?: string) {
         if (kind !== "stringRules" && kind !== "regexRules") return;
         searchQueries[kind] = "";
         const rules = readRules(kind);
+        if (rules.length > 0 && isEmptyRule(rules[rules.length - 1])) return;
         const fresh = makeEmptyRule();
         rules.push(fresh);
         expandedIds.add(fresh.id);
@@ -496,6 +497,18 @@ function handleAction(action: string, value?: string) {
         else if (field === "onlyIfIncludes") rule.onlyIfIncludes = nextVal;
         else if (field === "onlyIfNotIncludes") rule.onlyIfNotIncludes = nextVal;
         else if (field === "scope") rule.scope = normalizeScope(nextVal);
+        // Match upstream: if a rule is completely empty after editing and is not the last rule, remove it.
+        if (
+            (rule.name ?? "") === "" &&
+            rule.find === "" &&
+            rule.replace === "" &&
+            rule.onlyIfIncludes === "" &&
+            rule.onlyIfNotIncludes === "" &&
+            index !== rules.length - 1
+        ) {
+            rules.splice(index, 1);
+            expandedIds.delete(rule.id);
+        }
         writeRules(kind, rules);
     }
 }
@@ -518,9 +531,14 @@ const settings = definePluginSettings({
     },
 });
 
-function modifyIncoming(message: { content?: string; author?: { id?: string; }; [key: string]: unknown; }) {
+function modifyIncoming(message: { id?: string; channel_id?: string; content?: string; author?: { id?: string; }; [key: string]: unknown; }) {
     const currentUserId = selfId ?? stores.me()?.id;
-    if (!message.content || !currentUserId || !message.author?.id || message.author.id === currentUserId) return;
+    const authorId = message.author?.id ?? (
+        message.channel_id && message.id
+            ? stores.message(String(message.channel_id), String(message.id))?.author?.id
+            : undefined
+    );
+    if (!message.content || !currentUserId || !authorId || authorId === currentUserId) return;
     const next = applyRules(message.content, "othersMessages");
     if (next !== message.content) return { ...message, content: next };
 }

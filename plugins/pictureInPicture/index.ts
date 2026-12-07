@@ -1,8 +1,18 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, native, styles } = equicord;
 
 const VIDEO_EXTENSION = /\.(?:mp4|webm|mov|mkv|m4v|ogv|avi)(?:$|[?#])/i;
+const STYLE_ID = "picture-in-picture";
+const STYLE_CSS = [
+    ".vc-pip-button {",
+    "    color: var(--interactive-icon-default);",
+    "}",
+    ".vc-pip-button:hover {",
+    "    background-color: var(--background-mod-subtle);",
+    "    color: var(--interactive-icon-hover);",
+    "}",
+].join("\n");
 
 const settings = definePluginSettings({
     loop: {
@@ -12,11 +22,15 @@ const settings = definePluginSettings({
         restartNeeded: false,
         onChange(value) {
             ui.messagePopover.update("picture-in-picture", { loop: value });
+            ui.contextMenus.update("image-context", "vc-picture-in-picture", { loop: value });
         },
     },
 });
 
 async function findVideoUrl(event: Equicord.UiClickEvent): Promise<string> {
+    if (typeof event.value === "string" && event.value.startsWith("https://") && VIDEO_EXTENSION.test(event.value)) {
+        return event.value;
+    }
     const msg = await getContextMessage(event);
     if (!msg) return "";
     if (Array.isArray(msg.attachments)) {
@@ -36,7 +50,21 @@ async function findVideoUrl(event: Equicord.UiClickEvent): Promise<string> {
     return "";
 }
 
-let removeSlot: (() => void) | null = null;
+async function openVideoPiP(event: Equicord.UiClickEvent): Promise<void> {
+    const videoUrl = await findVideoUrl(event);
+    if (videoUrl.startsWith("https://") && native.openExternal) {
+        native.openExternal(videoUrl);
+        native.copyToClipboard?.(videoUrl);
+        native.showToast?.(
+            `Opened video in your browser (loop: ${settings.store.loop ? "on" : "off"}).`,
+            "info",
+        );
+        return;
+    }
+    native.showToast?.("This message has no video.", "info");
+}
+
+const cleanups: (() => void)[] = [];
 
 definePlugin({
     name: "PictureInPicture",
@@ -46,26 +74,27 @@ definePlugin({
     settings,
 
     start() {
-        removeSlot = ui.messagePopover.add("picture-in-picture", {
-            icon: "icons/WindowTop.svg",
-            tooltip: "Toggle Picture in Picture",
-            label: "Picture in Picture",
-            loop: settings.store.loop,
-            async onClick(event) {
-                const videoUrl = await findVideoUrl(event);
-                if (videoUrl.startsWith("https://") && native.openExternal) {
-                    native.openExternal(videoUrl);
-                    native.copyToClipboard?.(videoUrl);
-                    native.showToast?.("Opened video in your browser.", "info");
-                    return;
-                }
-                native.showToast?.("This message has no video.", "info");
-            },
-        });
+        cleanups.splice(0).forEach(fn => fn());
+        cleanups.push(
+            styles.register(STYLE_ID, STYLE_CSS),
+            ui.messagePopover.add("picture-in-picture", {
+                icon: "icons/WindowTop.svg",
+                tooltip: "Toggle Picture in Picture",
+                label: "Picture in Picture",
+                loop: settings.store.loop,
+                onClick: event => void openVideoPiP(event),
+            }),
+            ui.contextMenus.add("image-context", {
+                id: "vc-picture-in-picture",
+                icon: "icons/WindowTop.svg",
+                label: "Toggle Picture in Picture",
+                loop: settings.store.loop,
+                onClick: event => void openVideoPiP(event),
+            }),
+        );
     },
 
     stop() {
-        removeSlot?.();
-        removeSlot = null;
+        cleanups.splice(0).forEach(fn => fn());
     },
 });

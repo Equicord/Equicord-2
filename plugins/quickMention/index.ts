@@ -18,7 +18,7 @@ definePlugin({
             color: "default",
             async onClick(event) {
                 const msg = await getContextMessage(event);
-                const authorId = msg?.author?.id;
+                const authorId = msg?.author?.id ?? event.userId;
                 if (!authorId) {
                     native.showToast?.("QuickMention: could not load the selected message's author", "warning");
                     return;

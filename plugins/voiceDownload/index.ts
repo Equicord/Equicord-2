@@ -18,6 +18,8 @@ function downloadVoiceUrl(url: string): void {
     native.openExternal?.(url);
     if (native.copyToClipboard?.(url)) {
         native.showToast?.("Opened & copied voice message audio URL", "success");
+    } else {
+        native.showToast?.("Opened voice message audio URL", "success");
     }
 }
 
@@ -73,9 +75,21 @@ definePlugin({
                 const msgId = ctx.args[0];
                 const msg = msgId
                     ? stores.message(ctx.channelId, msgId)
-                    : stores.messages(ctx.channelId, 30).reverse().find(m => Boolean(voiceAttachment(m)));
+                    : [...stores.messages(ctx.channelId, 30)].reverse().find(m => Boolean(voiceAttachment(m)));
                 const att = voiceAttachment(msg);
                 if (!att?.url || typeof att.url !== "string") {
+                    if (msgId) {
+                        void getContextMessage({ channelId: ctx.channelId, messageId: msgId }).then(fetched => {
+                            const fetchedAtt = voiceAttachment(fetched);
+                            if (!fetchedAtt?.url || typeof fetchedAtt.url !== "string") {
+                                messages.sendBotMessage(ctx.channelId, "VoiceDownload: no voice message found for that message ID.");
+                                return;
+                            }
+                            downloadVoiceUrl(fetchedAtt.url);
+                            messages.sendBotMessage(ctx.channelId, `Voice message URL copied: ${fetchedAtt.url}`);
+                        });
+                        return { cancel: true };
+                    }
                     messages.sendBotMessage(ctx.channelId, "VoiceDownload: no voice message found in this channel.");
                     return { cancel: true };
                 }

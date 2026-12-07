@@ -1,5 +1,18 @@
 const { OptionType, definePlugin, definePluginSettings, native, RestAPI, stores, ui } = equicord;
 
+const MAX_ACCESSORIES = 100;
+const YOUTUBE_EMBED_RE = /^https:\/\/www\.youtube\.com\/embed\/([\w-]{11})(?:[?#]|$)/i;
+
+const descriptionAccessories = new Map<string, { description: string; expanded: boolean; remove: () => void; }>();
+let removeMenu: (() => void) | undefined;
+
+function clearDescriptionAccessories(): void {
+    for (const entry of descriptionAccessories.values()) {
+        entry.remove();
+    }
+    descriptionAccessories.clear();
+}
+
 const settings = definePluginSettings({
     fixBlockedEmbeds: {
         type: OptionType.BOOLEAN,
@@ -17,10 +30,11 @@ const settings = definePluginSettings({
         description: "Adds descriptions to youtube video embeds",
         default: false,
         restartNeeded: true,
+        onChange(enabled) {
+            if (!enabled) clearDescriptionAccessories();
+        },
     },
 });
-
-let removeMenu: (() => void) | undefined;
 
 function extractVideoInfo(input: unknown): { id: string; watchUrl: string; nocookieUrl: string; } | undefined {
     if (typeof input !== "string") return;
@@ -43,6 +57,94 @@ function extractVideoInfo(input: unknown): { id: string; watchUrl: string; nocoo
         watchUrl: `https://www.youtube.com/watch?v=${id}${suffix}`,
         nocookieUrl: `https://www.youtube-nocookie.com/embed/${id}`,
     };
+}
+
+function toNocookieEmbedUrl(rawUrl: unknown): string | undefined {
+    if (typeof rawUrl !== "string" || !YOUTUBE_EMBED_RE.test(rawUrl)) return;
+    const parsed = URL.parse(rawUrl);
+    if (!parsed || parsed.hostname.toLowerCase() !== "www.youtube.com") return;
+    parsed.hostname = "www.youtube-nocookie.com";
+    return parsed.toString();
+}
+
+function rewriteBlockedEmbeds(msg: Record<string, any>) {
+    if (!settings.store.fixBlockedEmbeds || !msg || !Array.isArray(msg.embeds) || msg.embeds.length === 0) return;
+    let changed = false;
+    const nextEmbeds = msg.embeds.map((embed: Record<string, any>) => {
+        if (!embed || typeof embed !== "object") return embed;
+        let nextEmbed = embed;
+        const videoUrl = toNocookieEmbedUrl(embed.video?.url);
+        if (videoUrl && videoUrl !== embed.video.url) {
+            nextEmbed = { ...nextEmbed, video: { ...nextEmbed.video, url: videoUrl } };
+            changed = true;
+        }
+        const embedUrl = toNocookieEmbedUrl(embed.url);
+        if (embedUrl && embedUrl !== embed.url) {
+            nextEmbed = { ...nextEmbed, url: embedUrl };
+            changed = true;
+        }
+        return nextEmbed;
+    });
+    if (changed) {
+        return { ...msg, embeds: nextEmbeds };
+    }
+}
+
+function formatDescriptionLabel(description: string, expanded: boolean): string {
+    if (description.length <= 20 || expanded) return description;
+    return `${description.substring(0, 20)}...`;
+}
+
+function syncYoutubeDescription(msg: Record<string, any>): void {
+    if (!settings.store.youtubeDescription || !msg || typeof msg.id !== "string" || !Array.isArray(msg.embeds)) return;
+    const videoEmbed = msg.embeds.find((embed: Record<string, any>) =>
+        embed &&
+        (embed.type === "video" || extractVideoInfo(embed.url) || extractVideoInfo(embed.video?.url)) &&
+        typeof (embed.rawDescription ?? embed.description) === "string" &&
+        String(embed.rawDescription ?? embed.description).trim().length > 0,
+    );
+    if (!videoEmbed) return;
+
+    const description = String(videoEmbed.rawDescription ?? videoEmbed.description);
+    const messageId = msg.id;
+    const existing = descriptionAccessories.get(messageId);
+    if (existing) {
+        existing.description = description;
+        ui.messageAccessories.update("better-youtube-description", {
+            label: formatDescriptionLabel(description, existing.expanded),
+            tooltip: description.length > 20 ? "Click to toggle YouTube description" : "YouTube video description",
+        }, messageId);
+        return;
+    }
+
+    if (descriptionAccessories.size >= MAX_ACCESSORIES) {
+        const oldestKey = descriptionAccessories.keys().next().value;
+        if (oldestKey !== undefined) {
+            descriptionAccessories.get(oldestKey)?.remove();
+            descriptionAccessories.delete(oldestKey);
+        }
+    }
+
+    const entry = {
+        description,
+        expanded: false,
+        remove: () => {},
+    };
+    entry.remove = ui.messageAccessories.add("better-youtube-description", {
+        icon: "icons/YoutubeNeutral.svg",
+        label: formatDescriptionLabel(description, false),
+        tooltip: description.length > 20 ? "Click to toggle YouTube description" : "YouTube video description",
+        color: "muted",
+        onClick() {
+            if (entry.description.length <= 20) return;
+            entry.expanded = !entry.expanded;
+            ui.messageAccessories.update("better-youtube-description", {
+                label: formatDescriptionLabel(entry.description, entry.expanded),
+                color: entry.expanded ? "default" : "muted",
+            }, messageId);
+        },
+    }, messageId);
+    descriptionAccessories.set(messageId, entry);
 }
 
 async function resolveMessage(channelId: string, messageId: string): Promise<Record<string, any> | undefined> {
@@ -84,8 +186,8 @@ async function showVideo(event: Equicord.UiClickEvent) {
 
     const title = embed?.title || "YouTube Video";
     const lines: string[] = [];
-    if (settings.store.youtubeDescription && embed?.description) {
-        lines.push(String(embed.description), "");
+    if (settings.store.youtubeDescription && (embed?.rawDescription || embed?.description)) {
+        lines.push(String(embed.rawDescription ?? embed.description), "");
     }
     lines.push(`Watch: ${info.watchUrl}`);
     if (settings.store.fixBlockedEmbeds) {
@@ -128,5 +230,33 @@ definePlugin({
     stop() {
         removeMenu?.();
         removeMenu = undefined;
+        clearDescriptionAccessories();
+    },
+
+    gatewayBefore: {
+        MESSAGE_CREATE(data: Record<string, any>) {
+            return rewriteBlockedEmbeds(data);
+        },
+        MESSAGE_UPDATE(data: Record<string, any>) {
+            return rewriteBlockedEmbeds(data);
+        },
+    },
+
+    gateway: {
+        MESSAGE_CREATE(data: Record<string, any>) {
+            syncYoutubeDescription(data);
+        },
+        MESSAGE_UPDATE(data: Record<string, any>) {
+            syncYoutubeDescription(data);
+        },
+        MESSAGE_DELETE(data: { id?: string; }) {
+            if (typeof data?.id === "string") {
+                const entry = descriptionAccessories.get(data.id);
+                if (entry) {
+                    entry.remove();
+                    descriptionAccessories.delete(data.id);
+                }
+            }
+        },
     },
 });

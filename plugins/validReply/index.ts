@@ -62,6 +62,7 @@ function prefetchReply(channelId: string, messageId: string, parentChannelId?: s
 
 function hydrateReply(msg: Record<string, any>): boolean {
     if (!msg?.message_reference?.message_id || msg.referenced_message) return false;
+    if (msg.message_reference.type === 1) return false;
     const chId = String(msg.message_reference.channel_id ?? msg.channel_id ?? "");
     const refId = String(msg.message_reference.message_id);
     if (!chId || !refId) return false;
@@ -93,12 +94,38 @@ definePlugin({
         waiters.clear();
     },
 
+    gateway: {
+        MESSAGE_DELETE(data: { channel_id?: string; id?: string }) {
+            if (typeof data?.channel_id === "string" && typeof data?.id === "string") {
+                const key = `${data.channel_id}:${data.id}`;
+                msgCache.delete(key);
+                deletedReplies.add(key);
+            }
+        },
+        MESSAGE_DELETE_BULK(data: { channel_id?: string; ids?: string[] }) {
+            if (typeof data?.channel_id === "string" && Array.isArray(data?.ids)) {
+                for (const id of data.ids) {
+                    if (typeof id === "string") {
+                        const key = `${data.channel_id}:${id}`;
+                        msgCache.delete(key);
+                        deletedReplies.add(key);
+                    }
+                }
+            }
+        },
+    },
+
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
             rememberMessage(msg);
             if (hydrateReply(msg)) return msg;
         },
         MESSAGE_UPDATE(msg: Record<string, any>) {
+            if (typeof msg?.channel_id === "string" && typeof msg?.id === "string") {
+                const key = `${msg.channel_id}:${msg.id}`;
+                const prev = msgCache.get(key);
+                if (prev) msgCache.set(key, { ...prev, ...msg });
+            }
             if (hydrateReply(msg)) return msg;
         },
     },

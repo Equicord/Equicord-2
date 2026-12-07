@@ -25,12 +25,26 @@ const FolderIconDisplay = {
     MoreThanOneFolderExpanded: 2,
 } as const;
 
+let running = false;
+
+function getNamedFolders(): any[] {
+    const rawFolders = userSettings.get<any[]>("guild_folders", []);
+    return Array.isArray(rawFolders)
+        ? rawFolders.filter(f => f && (f.id != null || (Array.isArray(f.guild_ids) && f.guild_ids.length > 1)))
+        : [];
+}
+
 function syncServerListButton(sidebarEnabled: boolean): void {
+    if (!running) return;
+    const count = getNamedFolders().length;
+    const countSuffix = count > 0 ? ` · ${count} folder${count === 1 ? "" : "s"}` : "";
     ui.serverList.update("better-folders", {
         sidebar: sidebarEnabled,
         active: sidebarEnabled,
         color: sidebarEnabled ? "brand" : "default",
-        tooltip: sidebarEnabled ? "BetterFolders (Sidebar Enabled)" : "BetterFolders (Sidebar Disabled)",
+        tooltip: sidebarEnabled
+            ? `BetterFolders (Sidebar Enabled${countSuffix})`
+            : `BetterFolders (Sidebar Disabled${countSuffix})`,
     });
 }
 
@@ -84,6 +98,7 @@ const settings = definePluginSettings({
     showFolderIcon: {
         type: OptionType.SELECT,
         description: "Show the folder icon above the folder guilds in the BetterFolders sidebar",
+        default: FolderIconDisplay.Always,
         options: [
             { label: "Never", value: FolderIconDisplay.Never },
             { label: "Always", value: FolderIconDisplay.Always, default: true },
@@ -107,8 +122,10 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         cleanups.push(
             styles.register("better-folders", STYLE_CSS),
+            userSettings.onChange(() => syncServerListButton(settings.store.sidebar)),
             ui.serverList.add("better-folders", {
                 icon: "icons/Folder.svg",
                 label: "Folders",
@@ -117,10 +134,7 @@ definePlugin({
                 color: settings.store.sidebar ? "brand" : "default",
                 sidebar: settings.store.sidebar,
                 onClick() {
-                    const rawFolders = userSettings.get<any[]>("guild_folders", []);
-                    const namedFolders = Array.isArray(rawFolders)
-                        ? rawFolders.filter(f => f && (f.id != null || (Array.isArray(f.guild_ids) && f.guild_ids.length > 1)))
-                        : [];
+                    const namedFolders = getNamedFolders();
                     const guildCount = stores.guilds().length;
                     const folderSummary = namedFolders.length
                         ? namedFolders.slice(0, 12).map((f, i) => {
@@ -155,9 +169,11 @@ definePlugin({
                 },
             }),
         );
+        syncServerListButton(settings.store.sidebar);
     },
 
     stop() {
+        running = false;
         while (cleanups.length) cleanups.pop()?.();
     },
 });

@@ -140,9 +140,12 @@ async function getMutualServerLines(userId: string): Promise<string[]> {
             .sort((a: any, b: any) => Number(b?.position ?? 0) - Number(a?.position ?? 0));
 
         const shown = sortedRoles.slice(0, 2).map((r: any) => String(r.name ?? r.id));
-        const hiddenCount = Math.max(0, sortedRoles.length - shown.length);
+        const hiddenRoles = sortedRoles.slice(2).map((r: any) => String(r.name ?? r.id));
+        const hiddenLabel = hiddenRoles.length > 0
+            ? ` (+${hiddenRoles.length}: ${hiddenRoles.slice(0, 5).join(", ")}${hiddenRoles.length > 5 ? ", ..." : ""})`
+            : "";
         const roleLabel = sortedRoles.length
-            ? `${shown.join(", ")}${hiddenCount > 0 ? ` (+${hiddenCount})` : ""}`
+            ? `${shown.join(", ")}${hiddenLabel}`
             : "No roles";
         const joinedStr = formatJoinDate(cached.joinedAt);
         const meta = joinedStr ? `Joined ${joinedStr} · ${roleLabel}` : roleLabel;
@@ -209,6 +212,14 @@ definePlugin({
         },
         GUILD_MEMBER_UPDATE(data: any) {
             if (data?.guild_id) storeMember(String(data.guild_id), data);
+        },
+        GUILD_MEMBER_REMOVE(data: { guild_id?: string; user?: { id?: string; }; user_id?: string; }) {
+            const guildId = data?.guild_id ? String(data.guild_id) : "";
+            const uid = String(data?.user?.id ?? data?.user_id ?? "");
+            if (!guildId || !uid) return;
+            const key = memberKey(guildId, uid);
+            memberCache.delete(key);
+            requestedMembers.delete(key);
         },
     },
 

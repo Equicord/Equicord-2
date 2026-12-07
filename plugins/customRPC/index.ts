@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, native, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, gateway, stores, storage, native, RestAPI, ui, userSettings } = equicord;
 
 const enum ActivityType {
     PLAYING = 0,
@@ -43,12 +43,21 @@ interface RpcProfile {
     partyMaxSize?: number;
 }
 
+const ACTIVITY_TYPE_LABELS: Record<number, string> = {
+    [ActivityType.PLAYING]: "Playing",
+    [ActivityType.STREAMING]: "Streaming",
+    [ActivityType.LISTENING]: "Listening to",
+    [ActivityType.WATCHING]: "Watching",
+    [ActivityType.COMPETING]: "Competing in",
+};
+
 const resolvedAssetCache = new Map<string, string>();
 let startTimestamp = Date.now();
 let loopInterval: number | undefined;
 let loopAnchor = 0;
 let lastInjectedSignature: { name: string; appId: string; type: number } | null = null;
 let validationError: string | null = null;
+let active = false;
 
 function getProfiles(): RpcProfile[] {
     const list = storage.get<RpcProfile[]>("profiles", []);
@@ -280,12 +289,53 @@ function updateActiveProfile(patch: Partial<RpcProfile>): void {
     pushPresence();
 }
 
+function isSameActivity(a: any, b: Record<string, any>): boolean {
+    if (!a || typeof a !== "object") return false;
+    return (
+        a.name === b.name &&
+        a.type === b.type &&
+        String(a.application_id ?? "0") === String(b.application_id ?? "0") &&
+        (a.details ?? undefined) === (b.details ?? undefined) &&
+        (a.state ?? undefined) === (b.state ?? undefined) &&
+        (a.url ?? undefined) === (b.url ?? undefined) &&
+        JSON.stringify(a.assets ?? null) === JSON.stringify(b.assets ?? null) &&
+        JSON.stringify(a.buttons ?? null) === JSON.stringify(b.buttons ?? null) &&
+        JSON.stringify(a.party ?? null) === JSON.stringify(b.party ?? null) &&
+        JSON.stringify(a.timestamps ?? null) === JSON.stringify(b.timestamps ?? null)
+    );
+}
+
+async function migrateLegacyPresets(): Promise<void> {
+    try {
+        const presets = await dataStore.get<Array<{ name: string; config: Partial<RpcProfile> & { enabled?: boolean; enablePresence?: boolean } }>>("CustomRPC_presets");
+        if (!active || !Array.isArray(presets) || presets.length === 0) return;
+        const existing = getProfiles();
+        const migrated: RpcProfile[] = presets.map(({ name, config }) => {
+            const { enabled: _e, enablePresence: _ep, ...rest } = config ?? {};
+            return {
+                ...rest,
+                id: makeProfileId(),
+                label: name || rest.appName || "Imported profile",
+            };
+        });
+        saveProfiles([...existing, ...migrated]);
+        if (!getSelectedId() && migrated[0]) {
+            storage.set("selectedProfileId", migrated[0].id);
+        }
+        await dataStore.del("CustomRPC_presets");
+    } catch {
+        // Ignore migration errors
+    }
+}
+
 const settings = definePluginSettings({
     enablePresence: {
         type: OptionType.BOOLEAN,
         description: "Whether to show the presence",
         default: true,
         onChange(enabled) {
+            if (enabled) startTimestampLoop();
+            else stopTimestampLoop();
             pushPresence(!enabled);
         },
     },
@@ -298,12 +348,39 @@ const settings = definePluginSettings({
             const children: Equicord.UiNode[] = [];
 
             if (!settings.store.enablePresence) {
-                children.push({
-                    type: "notice",
-                    icon: "icons/Warning.svg",
-                    color: "warn",
-                    text: "Enable Presence is turned off, so your Custom RPC won't be shown.",
-                });
+                children.push(
+                    {
+                        type: "notice",
+                        icon: "icons/Warning.svg",
+                        color: "warn",
+                        text: "The \"Enable Presence\" setting is disabled, so your presence won't show.",
+                    },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            { type: "button", id: "rpc-enable-presence", label: "Enable Presence", icon: "icons/CheckmarkSmall.svg", variant: "primary", size: "small", action: "enable-presence" },
+                        ],
+                    },
+                );
+            }
+
+            if (userSettings.get<boolean>("show_current_game", true) === false) {
+                children.push(
+                    {
+                        type: "notice",
+                        icon: "icons/CircleError.svg",
+                        color: "danger",
+                        text: "Activity Sharing isn't enabled, so people won't be able to see your custom rich presence!",
+                    },
+                    {
+                        type: "row",
+                        gap: 8,
+                        children: [
+                            { type: "button", id: "rpc-enable-sharing", label: "Enable Activity Sharing", icon: "icons/CheckmarkSmall.svg", variant: "primary", size: "small", action: "enable-activity-sharing" },
+                        ],
+                    },
+                );
             }
 
             if (validationError) {
@@ -345,6 +422,23 @@ const settings = definePluginSettings({
             if (prof) {
                 const actType = prof.type ?? ActivityType.PLAYING;
                 const tsMode = prof.timestampMode ?? TimestampMode.NONE;
+                const previewAct = buildActivity(prof);
+                const previewLines: Equicord.UiNode[] = previewAct
+                    ? [
+                        { type: "text", text: `${ACTIVITY_TYPE_LABELS[actType] ?? "Playing"} ${previewAct.name}`, weight: 600 },
+                        ...(previewAct.details ? [{ type: "text" as const, text: String(previewAct.details), color: "muted" as const }] : []),
+                        ...(previewAct.state
+                            ? [{
+                                type: "text" as const,
+                                text: previewAct.party?.size
+                                    ? `${previewAct.state} (${previewAct.party.size[0]} of ${previewAct.party.size[1]})`
+                                    : String(previewAct.state),
+                                color: "muted" as const,
+                            }]
+                            : []),
+                    ]
+                    : [{ type: "text", text: "Enter an Application Name to preview this presence.", color: "muted" }];
+
                 children.push({
                     type: "card",
                     gap: 8,
@@ -352,6 +446,8 @@ const settings = definePluginSettings({
                     bordered: true,
                     children: [
                         { type: "heading", title: prof.label || prof.appName || "Profile Editor" },
+                        ...previewLines,
+                        { type: "divider" },
                         { type: "input", id: "rpc-label", value: prof.label ?? "", placeholder: "Profile name", action: "field:label" },
                         {
                             type: "select",
@@ -427,6 +523,19 @@ const settings = definePluginSettings({
         },
         onAction(action: string, value?: string) {
             validationError = null;
+            if (action === "enable-presence") {
+                settings.store.enablePresence = true;
+                startTimestampLoop();
+                pushPresence(false);
+                native.showToast?.("CustomRPC: presence enabled", "success");
+                return;
+            }
+            if (action === "enable-activity-sharing") {
+                void userSettings.update({ show_current_game: true })
+                    .then(() => native.showToast?.("Activity Sharing enabled.", "success"))
+                    .catch(() => native.showToast?.("Failed to enable Activity Sharing.", "danger"));
+                return;
+            }
             if (action === "push") {
                 pushPresence();
                 native.showToast?.("CustomRPC: presence applied");
@@ -457,11 +566,19 @@ const settings = definePluginSettings({
             if (action === "delete-profile") {
                 const current = getActiveProfile();
                 if (!current) return;
-                const remaining = getProfiles().filter(p => p.id !== current.id);
-                saveProfiles(remaining);
-                storage.set("selectedProfileId", remaining[0]?.id ?? "");
-                startTimestampLoop();
-                pushPresence();
+                ui.modals.confirm({
+                    title: "Delete profile",
+                    body: `Delete "${current.label || current.appName || "Unnamed profile"}"?`,
+                    confirmText: "Delete",
+                    onConfirm() {
+                        const remaining = getProfiles().filter(p => p.id !== current.id);
+                        saveProfiles(remaining);
+                        storage.set("selectedProfileId", remaining[0]?.id ?? "");
+                        startTimestampLoop();
+                        pushPresence();
+                        native.showToast?.(`Deleted profile "${current.label || current.appName || "Unnamed profile"}".`, "info");
+                    },
+                });
                 return;
             }
             if (!action.startsWith("field:")) return;
@@ -513,9 +630,12 @@ definePlugin({
     ],
     settings,
 
-    start() {
+    async start() {
+        active = true;
         startTimestamp = Date.now();
         validationError = null;
+        await migrateLegacyPresets();
+        if (!active) return;
         startTimestampLoop();
         if (settings.store.enablePresence && getActiveProfile()?.appName) {
             pushPresence();
@@ -523,6 +643,7 @@ definePlugin({
     },
 
     stop() {
+        active = false;
         stopTimestampLoop();
         if (lastInjectedSignature) {
             pushPresence(true);
@@ -545,7 +666,7 @@ definePlugin({
             const act = buildActivity(getActiveProfile());
             if (!act) return;
             const list = Array.isArray(d.activities) ? d.activities.filter(a => !isPreviousCustomActivity(a)) : [];
-            const alreadyExact = list.some(a => a?.name === act.name && a?.type === act.type && a?.details === act.details && a?.state === act.state);
+            const alreadyExact = list.some(a => isSameActivity(a, act));
             if (!alreadyExact) {
                 list.push(act);
                 d.activities = list;
@@ -558,11 +679,12 @@ definePlugin({
     commands: [
         {
             name: "rpc",
-            description: "Set or clear your CustomRPC profile (usage: /rpc set Name | Details | State or /rpc clear)",
-            usage: "/rpc set <name> | [details] | [state] | /rpc clear",
+            description: "Set, switch, toggle, or clear your CustomRPC profile",
+            usage: "/rpc <set <name> | [details] | [state] | toggle | list | profile <name> | clear | status>",
             execute(ctx) {
                 const raw = ctx.rawArgs.trim();
-                if (!raw || raw.toLowerCase() === "status") {
+                const lower = raw.toLowerCase();
+                if (!raw || lower === "status") {
                     const prof = getActiveProfile();
                     return {
                         reply: prof?.appName
@@ -570,7 +692,36 @@ definePlugin({
                             : "CustomRPC: no active profile.",
                     };
                 }
-                if (raw.toLowerCase() === "clear") {
+                if (lower === "toggle") {
+                    const next = !settings.store.enablePresence;
+                    settings.store.enablePresence = next;
+                    if (next) startTimestampLoop();
+                    else stopTimestampLoop();
+                    pushPresence(!next);
+                    return { reply: `CustomRPC presence ${next ? "enabled" : "disabled"}.` };
+                }
+                if (lower === "list") {
+                    const list = getProfiles();
+                    const activeId = getActiveProfile()?.id;
+                    if (!list.length) return { reply: "CustomRPC: no profiles saved." };
+                    return {
+                        reply: list.map(p => `${p.id === activeId ? "▶" : "•"} ${p.label || p.appName || "Unnamed"} (${p.appName || "unset"})`).join("\n"),
+                    };
+                }
+                if (lower.startsWith("profile ")) {
+                    const query = raw.slice(8).trim().toLowerCase();
+                    const match = getProfiles().find(p =>
+                        p.id.toLowerCase() === query ||
+                        (p.label && p.label.toLowerCase() === query) ||
+                        (p.appName && p.appName.toLowerCase() === query)
+                    );
+                    if (!match) return { reply: `CustomRPC profile not found: "${raw.slice(8).trim()}".` };
+                    storage.set("selectedProfileId", match.id);
+                    startTimestampLoop();
+                    pushPresence();
+                    return { reply: `Switched CustomRPC profile to "${match.label || match.appName}".` };
+                }
+                if (lower === "clear") {
                     stopTimestampLoop();
                     saveProfiles([]);
                     storage.set("selectedProfileId", "");

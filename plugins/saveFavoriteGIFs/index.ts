@@ -88,15 +88,21 @@ async function saveWorkingGifs(): Promise<void> {
     });
 
     const workingUrls: string[] = [];
-    await Promise.all(gifUrls.map(async url => {
-        if (!url.startsWith("https://")) return;
-        try {
-            const res = await fetch(url, { method: "GET" });
-            if (res.ok) workingUrls.push(url);
-        } catch {
-            // broken or unreachable URL
+    const CONCURRENCY = 8;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(CONCURRENCY, gifUrls.length) }, async () => {
+        while (cursor < gifUrls.length) {
+            const url = gifUrls[cursor++];
+            if (!url.startsWith("https://")) continue;
+            try {
+                const res = await fetch(url, { method: "GET" });
+                if (res.ok) workingUrls.push(url);
+            } catch {
+                // broken or unreachable URL
+            }
         }
-    }));
+    });
+    await Promise.all(workers);
 
     if (workingUrls.length === 0) {
         notifications.show({
@@ -121,13 +127,14 @@ async function saveWorkingGifs(): Promise<void> {
     }
 }
 
+let running = false;
 let removeHeaderBtn: (() => void) | null = null;
 let removeSettingsWatch: (() => void) | null = null;
 
 function syncToolboxButton() {
     removeHeaderBtn?.();
     removeHeaderBtn = null;
-    if (!settings.store.showToolboxButton) return;
+    if (!running || !settings.store.showToolboxButton) return;
     removeHeaderBtn = ui.headerBar.add("save-favorite-gifs-toolbox", {
         icon: "icons/Gif.svg",
         label: "Save Favorite GIFs",
@@ -156,6 +163,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         harvestCurrentUserSettings();
         syncToolboxButton();
         removeSettingsWatch = userSettings.onChange(data => {
@@ -166,6 +174,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         removeHeaderBtn?.();
         removeHeaderBtn = null;
         removeSettingsWatch?.();

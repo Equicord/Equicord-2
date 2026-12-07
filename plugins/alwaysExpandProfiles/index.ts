@@ -30,14 +30,20 @@ async function openFullProfileModal(event: Equicord.UiClickEvent): Promise<void>
     const bio = profile?.user_profile?.bio || user?.bio || "";
     const pronouns = profile?.user_profile?.pronouns || "";
     const guildProfile = profile?.guild_member_profile;
+    const guildMember = profile?.guild_member;
     const connected: any[] = Array.isArray(profile?.connected_accounts) ? profile.connected_accounts : [];
     const mutualGuilds: any[] = Array.isArray(profile?.mutual_guilds) ? profile.mutual_guilds : [];
+    const badges: any[] = Array.isArray(profile?.badges) ? profile.badges : [];
 
     const lines = [
         `Display Name: ${displayName}`,
         user?.username ? `Username: @${user.username}` : null,
         `User ID: ${userId}`,
+        guildMember?.nick ? `Server Nickname: ${guildMember.nick}` : null,
         pronouns ? `Pronouns: ${pronouns}` : null,
+        profile?.premium_since ? `Nitro Since: ${String(profile.premium_since).slice(0, 10)}` : null,
+        guildMember?.premium_since ? `Boosting Since: ${String(guildMember.premium_since).slice(0, 10)}` : null,
+        badges.length ? `Badges: ${badges.map(b => b.description || b.id).filter(Boolean).join(", ")}` : null,
         bio ? `Bio:\n${bio}` : null,
         guildProfile?.bio ? `Server Bio:\n${guildProfile.bio}` : null,
         typeof profile?.mutual_friends_count === "number" ? `Mutual Friends: ${profile.mutual_friends_count}` : null,

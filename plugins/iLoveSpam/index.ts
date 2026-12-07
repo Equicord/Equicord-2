@@ -96,6 +96,25 @@ definePlugin({
         GUILD_CREATE(data: any) {
             if (scrubMembers(data?.members)) return data;
         },
+        GUILD_MEMBER_LIST_UPDATE(data: any) {
+            if (!Array.isArray(data?.ops)) return;
+            let changed = false;
+            for (const op of data.ops) {
+                if (clearSpammerFlag(op?.item?.member?.user)) changed = true;
+                if (Array.isArray(op?.items)) {
+                    for (const entry of op.items) {
+                        if (clearSpammerFlag(entry?.member?.user)) changed = true;
+                    }
+                }
+            }
+            if (changed) return data;
+        },
+        PRESENCE_UPDATE(data: any) {
+            if (clearSpammerFlag(data?.user)) return data;
+        },
+        VOICE_STATE_UPDATE(data: any) {
+            if (clearSpammerFlag(data?.member?.user)) return data;
+        },
         READY(data: any) {
             let changed = scrubUsers(data?.users);
             if (Array.isArray(data?.guilds)) {

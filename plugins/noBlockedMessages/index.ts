@@ -151,6 +151,21 @@ function shouldHideMessage(msg: Record<string, any>, isNewMessage: boolean): boo
     if (!msg) return false;
     if (msg.type === 24 && settings.store.allowAutoModMessages) return false;
 
+    // Thread starter message (type 21): attribute to the actual referenced starter message if available
+    if (msg.type === 21) {
+        const starter = msg.referenced_message
+            ?? (msg.message_reference?.message_id
+                ? stores.message(
+                    String(msg.message_reference.channel_id ?? msg.channel_id ?? ""),
+                    String(msg.message_reference.message_id),
+                )
+                : undefined);
+        if (starter && typeof starter === "object") {
+            const starterEval = evaluateMessage(starter);
+            return starterEval.suppressed && (starterEval.hide || (isNewMessage && settings.store.disableNotifications));
+        }
+    }
+
     const own = evaluateMessage(msg);
     if (own.suppressed) {
         return own.hide || (isNewMessage && settings.store.disableNotifications);
@@ -222,6 +237,9 @@ definePlugin({
                 blockedUsers.delete(id);
                 ignoredUsers.delete(id);
             }
+        },
+        MESSAGE_DELETE(data: { id?: string }) {
+            if (typeof data?.id === "string") messageAuthors.delete(data.id);
         },
     },
 

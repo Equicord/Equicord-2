@@ -10,6 +10,7 @@ const TIDAL_EMBED_PREFIXES = [
     "https://listen.tidal.com/track",
 ];
 const MAX_ACCESSORIES = 200;
+const MAX_CACHE = 500;
 
 interface TidalInfo {
     title: string;
@@ -20,9 +21,18 @@ interface TidalInfo {
     kind: string;
 }
 
+let running = false;
 const cache = new Map<string, TidalInfo>();
 const inFlight = new Map<string, Array<{ channelId: string; messageId: string; }>>();
 const accessoryDisposers = new Map<string, () => void>();
+
+function cacheSet(url: string, info: TidalInfo): void {
+    if (cache.size >= MAX_CACHE) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(url, info);
+}
 
 function isTidalEmbed(embed: Record<string, any> | null | undefined): boolean {
     const url = embed?.url;
@@ -99,16 +109,32 @@ function prefetchTidal(url: string, kind: string, id: string, channelId?: string
     fetch(`https://oembed.tidal.com/oembed?url=${encodeURIComponent(url)}`)
         .then(res => (res.ok ? res.json() : null))
         .then(data => {
-            if (!data || typeof data.title !== "string") return;
+            if (!running) return;
+            const lowerKind = kind.toLowerCase();
+            if (!data || typeof data.title !== "string") {
+                if (lowerKind === "album" || lowerKind === "track") {
+                    const fallback: TidalInfo = {
+                        title: `TIDAL ${lowerKind === "album" ? "Album" : "Track"} ${id}`,
+                        author: "TIDAL",
+                        url,
+                        embedUrl: makeEmbedUrl(kind, id, url),
+                        kind: lowerKind,
+                    };
+                    for (const w of waiters) {
+                        registerAccessory(w.messageId, fallback);
+                    }
+                }
+                return;
+            }
             const info: TidalInfo = {
                 title: data.title,
                 author: typeof data.author_name === "string" ? data.author_name : "TIDAL",
                 thumb: typeof data.thumbnail_url === "string" ? data.thumbnail_url : undefined,
                 url,
                 embedUrl: makeEmbedUrl(kind, id, url),
-                kind: kind.toLowerCase(),
+                kind: lowerKind,
             };
-            cache.set(url, info);
+            cacheSet(url, info);
             for (const w of waiters) {
                 applyEmbedToMessage(w.channelId, w.messageId, info);
             }
@@ -159,13 +185,40 @@ definePlugin({
     authors: [{ name: "vMohammad", id: "840854894881538079" }],
     tags: ["Appearance", "Chat", "Media"],
 
+    start() {
+        running = true;
+    },
+
     stop() {
+        running = false;
         cache.clear();
         inFlight.clear();
         for (const dispose of accessoryDisposers.values()) {
             dispose();
         }
         accessoryDisposers.clear();
+    },
+
+    gateway: {
+        MESSAGE_DELETE(data: any) {
+            const id = typeof data?.id === "string" ? data.id : null;
+            if (!id) return;
+            const dispose = accessoryDisposers.get(id);
+            if (dispose) {
+                dispose();
+                accessoryDisposers.delete(id);
+            }
+        },
+        MESSAGE_DELETE_BULK(data: any) {
+            if (!Array.isArray(data?.ids)) return;
+            for (const id of data.ids) {
+                const dispose = accessoryDisposers.get(String(id));
+                if (dispose) {
+                    dispose();
+                    accessoryDisposers.delete(String(id));
+                }
+            }
+        },
     },
 
     gatewayBefore: {

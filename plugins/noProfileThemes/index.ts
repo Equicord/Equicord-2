@@ -8,6 +8,24 @@ function currentSelfId(): string | null {
     return typeof id === "string" ? id : null;
 }
 
+function stripProfileObject(profile: Record<string, any> | undefined): boolean {
+    if (!profile || typeof profile !== "object") return false;
+    let changed = false;
+    if (profile.theme_colors !== undefined && profile.theme_colors !== null) {
+        delete profile.theme_colors;
+        changed = true;
+    }
+    if (profile.profile_effect !== undefined && profile.profile_effect !== null) {
+        delete profile.profile_effect;
+        changed = true;
+    }
+    if (profile.banner_color !== undefined && profile.banner_color !== null) {
+        delete profile.banner_color;
+        changed = true;
+    }
+    return changed;
+}
+
 function stripUserTheme(u: Record<string, any> | undefined): boolean {
     if (!u || typeof u !== "object") return false;
     const me = currentSelfId();
@@ -25,16 +43,8 @@ function stripUserTheme(u: Record<string, any> | undefined): boolean {
         delete u.banner_color;
         changed = true;
     }
-    if (u.user_profile && typeof u.user_profile === "object") {
-        if (u.user_profile.theme_colors !== undefined && u.user_profile.theme_colors !== null) {
-            delete u.user_profile.theme_colors;
-            changed = true;
-        }
-        if (u.user_profile.profile_effect !== undefined && u.user_profile.profile_effect !== null) {
-            delete u.user_profile.profile_effect;
-            changed = true;
-        }
-    }
+    if (stripProfileObject(u.user_profile)) changed = true;
+    if (stripProfileObject(u.guild_member_profile)) changed = true;
     return changed;
 }
 
@@ -44,15 +54,16 @@ function stripMemberTheme(m: Record<string, any> | undefined): boolean {
     const uid = m.user?.id ?? m.user_id;
     if (me && uid === me) return false;
     let changed = stripUserTheme(m.user);
-    if (m.user_profile && typeof m.user_profile === "object") {
-        if (m.user_profile.theme_colors !== undefined && m.user_profile.theme_colors !== null) {
-            delete m.user_profile.theme_colors;
-            changed = true;
-        }
-        if (m.user_profile.profile_effect !== undefined && m.user_profile.profile_effect !== null) {
-            delete m.user_profile.profile_effect;
-            changed = true;
-        }
+    if (stripProfileObject(m.user_profile)) changed = true;
+    if (stripProfileObject(m.guild_member_profile)) changed = true;
+    return changed;
+}
+
+function stripChannelRecipients(ch: Record<string, any> | undefined): boolean {
+    if (!ch || !Array.isArray(ch.recipients)) return false;
+    let changed = false;
+    for (const r of ch.recipients) {
+        if (stripUserTheme(r)) changed = true;
     }
     return changed;
 }
@@ -61,13 +72,15 @@ function stripMessageThemes(msg: Record<string, any> | undefined): boolean {
     if (!msg || typeof msg !== "object") return false;
     let changed = false;
     if (stripUserTheme(msg.author)) changed = true;
+    if (stripMemberTheme(msg.member)) changed = true;
     if (Array.isArray(msg.mentions)) {
         for (const u of msg.mentions) {
             if (stripUserTheme(u)) changed = true;
         }
     }
-    if (msg.referenced_message && stripUserTheme(msg.referenced_message.author)) {
-        changed = true;
+    if (msg.referenced_message && typeof msg.referenced_message === "object") {
+        if (stripUserTheme(msg.referenced_message.author)) changed = true;
+        if (stripMemberTheme(msg.referenced_message.member)) changed = true;
     }
     return changed;
 }
@@ -98,11 +111,7 @@ definePlugin({
             }
             if (Array.isArray(data?.private_channels)) {
                 for (const ch of data.private_channels) {
-                    if (Array.isArray(ch?.recipients)) {
-                        for (const r of ch.recipients) {
-                            if (stripUserTheme(r)) changed = true;
-                        }
-                    }
+                    if (stripChannelRecipients(ch)) changed = true;
                 }
             }
             if (Array.isArray(data?.guilds)) {
@@ -111,6 +120,14 @@ definePlugin({
                         for (const m of g.members) {
                             if (stripMemberTheme(m)) changed = true;
                         }
+                    }
+                }
+            }
+            if (Array.isArray(data?.merged_members)) {
+                for (const guildMembers of data.merged_members) {
+                    if (!Array.isArray(guildMembers)) continue;
+                    for (const m of guildMembers) {
+                        if (stripMemberTheme(m)) changed = true;
                     }
                 }
             }
@@ -132,6 +149,22 @@ definePlugin({
             }
             if (changed) return chunk;
         },
+        GUILD_MEMBER_LIST_UPDATE(update: Record<string, any>) {
+            if (!Array.isArray(update?.ops)) return;
+            let changed = false;
+            for (const op of update.ops) {
+                if (!op || typeof op !== "object") continue;
+                if (Array.isArray(op.items)) {
+                    for (const entry of op.items) {
+                        if (stripMemberTheme(entry?.member)) changed = true;
+                    }
+                }
+                if (op.item && stripMemberTheme(op.item.member)) {
+                    changed = true;
+                }
+            }
+            if (changed) return update;
+        },
         GUILD_MEMBER_ADD(m: Record<string, any>) {
             if (stripMemberTheme(m)) return m;
         },
@@ -146,6 +179,15 @@ definePlugin({
         },
         RELATIONSHIP_ADD(r: Record<string, any>) {
             if (stripUserTheme(r?.user)) return r;
+        },
+        RELATIONSHIP_UPDATE(r: Record<string, any>) {
+            if (stripUserTheme(r?.user)) return r;
+        },
+        CHANNEL_CREATE(ch: Record<string, any>) {
+            if (stripChannelRecipients(ch)) return ch;
+        },
+        CHANNEL_UPDATE(ch: Record<string, any>) {
+            if (stripChannelRecipients(ch)) return ch;
         },
         MESSAGE_CREATE(msg: Record<string, any>) {
             if (stripMessageThemes(msg)) return msg;

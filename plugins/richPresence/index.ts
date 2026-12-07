@@ -424,6 +424,47 @@ async function pollNavidrome(): Promise<Record<string, any> | null> {
             else assets.large_text = largeText;
         }
     }
+    const albumArtMode = settings.store.nd_albumArtMode ?? "none";
+    if (albumArtMode === "instance" && track.coverArt) {
+        const artSalt = Math.random().toString(36).substring(2, 8);
+        const artToken = md5Hex(password + artSalt);
+        assets.large_image = `${baseUrl}/rest/getCoverArt?id=${encodeURIComponent(String(track.coverArt))}&u=${encodeURIComponent(username)}&t=${artToken}&s=${artSalt}&v=1.12.0&c=equicord-rpc`;
+    } else if (albumArtMode === "lastfm" && track.artist) {
+        const apiKey = settings.store.nd_lastfmApiKey.trim() || "feff915bf5987580c9dc354d523dc6b9";
+        const cacheKey = `${track.id}:${apiKey}`;
+        let coverUrl: string | null = null;
+        if (ndLastFmCache.has(cacheKey)) {
+            coverUrl = ndLastFmCache.get(cacheKey) ?? null;
+        } else {
+            try {
+                const artistEnc = encodeURIComponent(String(track.artist));
+                let image: string | undefined;
+                if (track.album) {
+                    const albumEnc = encodeURIComponent(String(track.album));
+                    const r = await fetch(`https://ws.audioscrobbler.com/2.0/?method=album.getinfo&api_key=${apiKey}&artist=${artistEnc}&album=${albumEnc}&format=json`);
+                    if (r.ok) {
+                        const j = await r.json<any>();
+                        const imgs = j?.album?.image;
+                        image = Array.isArray(imgs) && imgs.length ? imgs[imgs.length - 1]?.["#text"] : undefined;
+                    }
+                }
+                if (!image && track.title) {
+                    const titleEnc = encodeURIComponent(String(track.title));
+                    const r = await fetch(`https://ws.audioscrobbler.com/2.0/?method=track.getinfo&api_key=${apiKey}&artist=${artistEnc}&track=${titleEnc}&format=json`);
+                    if (r.ok) {
+                        const j = await r.json<any>();
+                        const imgs = j?.track?.album?.image;
+                        image = Array.isArray(imgs) && imgs.length ? imgs[imgs.length - 1]?.["#text"] : undefined;
+                    }
+                }
+                coverUrl = image || null;
+            } catch {
+                coverUrl = null;
+            }
+            ndLastFmCache.set(cacheKey, coverUrl);
+        }
+        if (coverUrl) assets.large_image = coverUrl;
+    }
     if (settings.store.nd_showSmallImage) assets.small_text = "Navidrome";
 
     const statusDisplayMap: Record<string, number> = { off: 0, artist: 1, track: 2 };
@@ -445,7 +486,7 @@ async function pollNavidrome(): Promise<Record<string, any> | null> {
 }
 
 // --- Service 6: AudioBookShelf ---
-async function pollAudioBookShelf(): Promise<Record<string, any> | null> {
+async function pollAudioBookShelf(retried = false): Promise<Record<string, any> | null> {
     const baseUrl = normalizeUrl(settings.store.abs_serverUrl);
     const username = settings.store.abs_username.trim();
     const password = settings.store.abs_password;
@@ -468,6 +509,7 @@ async function pollAudioBookShelf(): Promise<Record<string, any> | null> {
     });
     if (res.status === 401) {
         absToken = null;
+        if (!retried) return pollAudioBookShelf(true);
         return null;
     }
     if (!res.ok) return null;
@@ -506,6 +548,7 @@ const TOSU_GAME_STATES: Record<number, string> = {
     4: "Song Select (Edit)",
     5: "Song Select (Play)",
     6: "Select Drawings",
+    9: "Busy",
     10: "Update",
     11: "Lobby",
     12: "Match Setup",
@@ -522,6 +565,13 @@ const TOSU_GAME_STATES: Record<number, string> = {
     23: "Charts",
 };
 
+const TOSU_MODE_ASSETS: Record<number, { small_image: string; small_text: string; }> = {
+    0: { small_image: "373370493127884800", small_text: "osu!" },
+    1: { small_image: "373370519891738624", small_text: "osu!taiko" },
+    2: { small_image: "373370543161999361", small_text: "osu!catch" },
+    3: { small_image: "373370588703621136", small_text: "osu!mania" },
+};
+
 const TOSU_BANCHO_STATES: Record<number, string> = {
     0: "Idle", 1: "AFK", 2: "Playing", 3: "Editing", 4: "Modding",
     5: "Multiplayer", 6: "Watching", 7: "Testing", 8: "Submitting",
@@ -533,10 +583,13 @@ function parseTosuMessage(raw: string): Record<string, any> | null {
         const json = JSON.parse(raw);
         if (json?.error || !json?.state || !json?.beatmap || !json?.profile) return null;
         const { state, session, profile, beatmap, play, resultsScreen } = json;
+        const modeAsset = TOSU_MODE_ASSETS[profile?.mode?.number];
+        const assets: Record<string, any> = modeAsset ? { ...modeAsset } : {};
         const activity: Record<string, any> = {
             application_id: "367827983903490050",
             name: "osu!",
             type: 0,
+            assets,
             timestamps: session?.playTime != null ? { start: Date.now() - session.playTime } : undefined,
             flags: 1,
         };
@@ -647,9 +700,33 @@ function startTosu(): void {
     }
 }
 
+function computePollIntervalMs(): number {
+    const intervals: number[] = [];
+    if (settings.store.gr_enabled) intervals.push(Math.max(1, Number(settings.store.gr_refreshInterval) || 15) * 1000);
+    if (settings.store.nd_enabled) intervals.push(Math.max(1, Number(settings.store.nd_refreshInterval) || 10) * 1000);
+    if (settings.store.abs_enabled || settings.store.jf_enabled || settings.store.px_enabled) intervals.push(10_000);
+    if (settings.store.sfm_enabled) intervals.push(16_000);
+    return intervals.length ? Math.min(...intervals) : 15_000;
+}
+
+function schedulePollTimer(): void {
+    if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+    }
+    if (!running || !settings.store.servicesEnabled) return;
+    pollTimer = setInterval(() => {
+        void pollActiveService(false);
+    }, computePollIntervalMs());
+}
+
 function syncServices(): void {
     if (!running) return;
     if (!settings.store.servicesEnabled) {
+        if (pollTimer !== null) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+        }
         stopTosu();
         if (lastActivitySummary) clearPresence();
         return;
@@ -659,14 +736,15 @@ function syncServices(): void {
     } else {
         stopTosu();
     }
+    schedulePollTimer();
     void pollActiveService(false);
 }
 
 async function pollActiveService(notify: boolean): Promise<void> {
-    if (!settings.store.servicesEnabled) return;
+    if (!running || !settings.store.servicesEnabled) return;
 
     const pollers: Array<{ enabled: boolean; fn: () => Promise<Record<string, any> | null>; }> = [
-        { enabled: settings.store.abs_enabled, fn: pollAudioBookShelf },
+        { enabled: settings.store.abs_enabled, fn: () => pollAudioBookShelf(false) },
         { enabled: settings.store.sfm_enabled, fn: pollStatsFm },
         { enabled: settings.store.jf_enabled, fn: pollJellyfin },
         { enabled: settings.store.px_enabled, fn: pollPlex },
@@ -678,6 +756,7 @@ async function pollActiveService(notify: boolean): Promise<void> {
         if (!poller.enabled) continue;
         try {
             const activity = await poller.fn();
+            if (!running || !settings.store.servicesEnabled) return;
             if (activity) {
                 sendPresenceActivity(activity);
                 if (notify) native.showToast?.(`RPC: ${lastActivitySummary}`, "success");
@@ -694,6 +773,7 @@ async function pollActiveService(notify: boolean): Promise<void> {
         return;
     }
 
+    if (lastActivitySummary) clearPresence();
     if (notify) native.showToast?.("RichPresence: no active track from enabled services", "info");
 }
 
@@ -751,6 +831,10 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
                     { label: "Use song name only", value: NameFormat.SongOnly },
                     { label: "Use album name", value: NameFormat.AlbumName },
                 ]),
+                select("sfm_missingArt", "Missing Art Fallback", [
+                    { label: "Use large Stats.fm logo", value: "StatsFmLogo" },
+                    { label: "Use generic placeholder", value: "placeholder" },
+                ]),
                 toggle("sfm_useListeningStatus", "Show Listening Status"),
                 toggle("sfm_showLogo", "Show Stats.fm Logo"),
                 toggle("sfm_shareUsername", "Show Profile Link"),
@@ -771,6 +855,10 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
                     { label: "Custom", value: "custom" },
                 ]),
                 textInput("jf_customName", "Custom Name Template", "{name} on Jellyfin"),
+                select("jf_coverType", "Cover Type", [
+                    { label: "Series Cover", value: "series" },
+                    { label: "Episode Cover", value: "episode" },
+                ]),
                 select("jf_episodeFormat", "Episode Format", [
                     { label: "S01E01", value: "long" },
                     { label: "1x01", value: "short" },
@@ -807,6 +895,14 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
                 textInput("nd_username", "Username", "Navidrome username"),
                 textInput("nd_password", "Password", "Navidrome password"),
                 textInput("nd_clientId", "Client ID (optional)", "1470554657506984069"),
+                select("nd_albumArtMode", "Album Art Mode", [
+                    { label: "None", value: "none" },
+                    { label: "Navidrome Instance (Exposes Server URL, no auth sent)", value: "instance" },
+                    { label: "Last.fm API (Sends track metadata to Last.fm)", value: "lastfm" },
+                ]),
+                ...(s.nd_albumArtMode === "lastfm"
+                    ? [textInput("nd_lastfmApiKey", "Last.fm API Key (optional)", "feff915bf5987580c9dc354d523dc6b9")]
+                    : []),
                 select("nd_activityType", "Activity Type", [
                     { label: "Listening", value: "2" },
                     { label: "Playing", value: "0" },
@@ -821,6 +917,13 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
                 textInput("nd_detailsString", "Details Format", "{song}"),
                 textInput("nd_stateString", "State Format", "{artist}"),
                 textInput("nd_largeTextString", "Large Text Format", "{album}"),
+                select("nd_refreshInterval", "Refresh Interval (seconds)", [
+                    { label: "1s", value: "1" },
+                    { label: "2s", value: "2" },
+                    { label: "5s", value: "5" },
+                    { label: "10s", value: "10" },
+                    { label: "15s", value: "15" },
+                ]),
                 toggle("nd_showAlbum", "Show Album"),
                 toggle("nd_showSmallImage", "Show Small Image"),
                 toggle("nd_hideOnPause", "Hide On Pause"),
@@ -1103,9 +1206,6 @@ definePlugin({
     start() {
         running = true;
         absToken = null;
-        pollTimer = setInterval(() => {
-            void pollActiveService(false);
-        }, Math.max(5, Number(settings.store.gr_refreshInterval) || 15) * 1000);
         syncServices();
     },
 

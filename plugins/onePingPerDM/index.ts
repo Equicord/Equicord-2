@@ -1,6 +1,7 @@
-const { OptionType, definePlugin, definePluginSettings, stores } = equicord;
+const { OptionType, definePlugin, definePluginSettings, stores, audio, native } = equicord;
 
 const SILENT_FLAG = 1 << 12;
+const NOTIFICATION_AUDIO_URL = "https://raw.githubusercontent.com/Equicord/Equibored/main/sounds/waitForSlot/notification.mp3";
 
 const settings = definePluginSettings({
     channelToAffect: {
@@ -25,11 +26,13 @@ const settings = definePluginSettings({
     ignoreUsers: {
         type: OptionType.STRING,
         description: "User IDs (comma + space) whose pings should NEVER be throttled",
+        restartNeeded: true,
         default: "",
     },
     alwaysPlaySound: {
         type: OptionType.BOOLEAN,
         description: "Play the message notification sound even when its disabled",
+        restartNeeded: true,
         default: false,
     },
 });
@@ -40,11 +43,17 @@ const unreadDms = new Set<string>();
 
 function parseIgnored(): Set<string> {
     const out = new Set<string>();
-    for (const part of settings.store.ignoreUsers.split(",")) {
+    for (const part of String(settings.store.ignoreUsers ?? "").split(",")) {
         const id = part.trim();
         if (id) out.add(id);
     }
     return out;
+}
+
+function playNotificationIfForced(): void {
+    if (!settings.store.alwaysPlaySound) return;
+    const resolved = audio.resolve(NOTIFICATION_AUDIO_URL, { volume: 0.7 });
+    native.playAudio?.(resolved.url, resolved.volume);
 }
 
 function hydrateFromStores(): void {
@@ -120,16 +129,23 @@ definePlugin({
             if (chType !== 1 && chType !== 3) return;
             if (chType === 1 && settings.store.channelToAffect === "group_dm") return;
             if (chType === 3 && settings.store.channelToAffect === "user_dm") return;
-            if (parseIgnored().has(msg.author.id)) return;
+            if (parseIgnored().has(msg.author.id)) {
+                playNotificationIfForced();
+                return;
+            }
             if (
                 settings.store.allowMentions &&
                 currentUserId &&
                 Array.isArray(msg.mentions) &&
                 msg.mentions.some((u: any) => u?.id === currentUserId)
             ) {
+                playNotificationIfForced();
                 return;
             }
-            if (settings.store.allowEveryone && msg.mention_everyone) return;
+            if (settings.store.allowEveryone && msg.mention_everyone) {
+                playNotificationIfForced();
+                return;
+            }
 
             if (unreadDms.has(msg.channel_id)) {
                 // Suppress repeat audio pings on subsequent unread DM messages.
@@ -137,6 +153,7 @@ definePlugin({
                 return msg;
             }
             unreadDms.add(msg.channel_id);
+            playNotificationIfForced();
         },
     },
 

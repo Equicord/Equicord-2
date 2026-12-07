@@ -1,6 +1,6 @@
 import { soundTypes } from "./sounds";
 
-const { OptionType, definePlugin, definePluginSettings, storage, native, audio, files } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, native, audio, files, log } = equicord;
 
 const OVERRIDES_KEY = "soundOverrides";
 const names = new Map(soundTypes.flatMap(sound => [sound.id, ...(sound.seasonal ?? [])].map(name => [name, sound] as const)));
@@ -72,7 +72,7 @@ function normalize(raw: unknown): Overrides {
 function syncRules(): void {
     audio.clearRules();
     for (const [id, override] of Object.entries(overrides)) {
-        if (!override.enabled || !override.url) continue;
+        if (!override.enabled || override.selectedSound !== "custom" || !override.url) continue;
         const sound = names.get(id);
         if (sound) {
             for (const name of [sound.id, ...(sound.seasonal ?? [])]) audio.setUrlRewrite(`/${name}.`, override.url);
@@ -114,24 +114,27 @@ function rewriteSound({ url, volume }: { url: string; volume: number }) {
     if (!match || !sound) return;
     heardUrls.set(sound.id, url);
 
+    let resolvedUrl = url;
+    const pack = settings.store.soundpack;
+    const target = resolveSoundpackTarget(pack, sound, match[1]);
+    if (target !== match[1]) {
+        resolvedUrl = url.replace(`/${match[1]}.`, `/${target}.`);
+    }
+
     const override = overrides[sound.id];
     if (override?.enabled) {
         const nextVolume = (override.volume / 100) * volume;
-        if (override.selectedSound === "custom" && override.url) {
-            return { url: override.url, volume: nextVolume };
+        if (override.selectedSound === "custom") {
+            if (override.url) return { url: override.url, volume: nextVolume };
+            return;
         }
-        if (override.selectedSound !== "default" && override.selectedSound !== "custom") {
+        if (override.selectedSound !== "default") {
             return { url: url.replace(`/${match[1]}.`, `/${override.selectedSound}.`), volume: nextVolume };
         }
-        if (override.url) {
-            return { url: override.url, volume: nextVolume };
-        }
-        return { url, volume: nextVolume };
+        return { url: resolvedUrl, volume: nextVolume };
     }
 
-    const pack = settings.store.soundpack;
-    const target = resolveSoundpackTarget(pack, sound, match[1]);
-    if (target !== match[1]) return { url: url.replace(`/${match[1]}.`, `/${target}.`) };
+    if (resolvedUrl !== url) return { url: resolvedUrl };
 }
 
 async function performAction(action: string, value?: string): Promise<void> {
@@ -164,10 +167,27 @@ async function performAction(action: string, value?: string): Promise<void> {
         }
         case "preview": {
             const override = overrides[activeSound];
-            const url = override?.url || heardUrls.get(activeSound);
+            let url: string | undefined;
+            let volume = 1;
+            if (!override?.enabled) {
+                url = heardUrls.get(activeSound);
+            } else if (override.selectedSound === "custom") {
+                url = override.url || undefined;
+                volume = override.volume / 100;
+            } else if (override.selectedSound !== "default") {
+                const baseUrl = heardUrls.get(activeSound);
+                if (baseUrl) {
+                    const match = /\/([^/?#]+)\.[a-z0-9]+(?:[?#]|$)/i.exec(baseUrl);
+                    url = match ? baseUrl.replace(`/${match[1]}.`, `/${override.selectedSound}.`) : baseUrl;
+                }
+                volume = override.volume / 100;
+            } else {
+                url = heardUrls.get(activeSound);
+                volume = override.volume / 100;
+            }
             if (!url) throw new Error("Set a custom HTTPS URL or let the original sound play first.");
             previewPlayer?.delete();
-            previewPlayer = audio.createPlayer(url, { volume: (override?.volume ?? 100) / 100 });
+            previewPlayer = audio.createPlayer(url, { volume });
             previewPlayer.play();
             break;
         }
@@ -183,13 +203,38 @@ async function performAction(action: string, value?: string): Promise<void> {
             break;
         }
         case "export": {
-            const ok = await files.saveJson("customSounds-settings.json", JSON.stringify(overrides, null, 2));
-            if (ok) native.showToast?.("CustomSounds: overrides exported", "success");
+            const exported = Object.entries(overrides)
+                .filter(([, o]) => o.enabled || o.selectedSound !== "default" || Boolean(o.url))
+                .map(([id, o]) => ({
+                    id,
+                    enabled: o.enabled,
+                    selectedSound: o.selectedSound,
+                    url: o.url || undefined,
+                    volume: o.volume,
+                }));
+            const payload = {
+                overrides: exported,
+                __note: "Local audio files are not included in exports; HTTPS URLs are preserved.",
+            };
+            const ok = await files.saveJson("customSounds-settings.json", JSON.stringify(payload, null, 2));
+            if (ok) native.showToast?.(`Exported ${exported.length} sound override(s)`, "success");
+            break;
+        }
+        case "debug": {
+            const entries = Object.entries(overrides);
+            const enabled = entries.filter(([, o]) => o.enabled);
+            log.info("[CustomSounds] === DEBUG INFO ===");
+            log.info(`[CustomSounds] Soundpack: ${settings.store.soundpack || "Discord Default"}`);
+            log.info(`[CustomSounds] Enabled overrides: ${enabled.length} / ${entries.length} stored (${heardUrls.size} heard URLs)`);
+            for (const [id, o] of enabled) {
+                log.info(`[CustomSounds] ${id}:`, o);
+            }
+            native.showToast?.(`CustomSounds: ${enabled.length} active override(s), pack="${settings.store.soundpack || "default"}"`, "info");
             break;
         }
         case "reset":
             save({});
-            native.showToast?.("All sound overrides reset", "success");
+            native.showToast?.("All overrides reset successfully!", "success");
             break;
     }
 }
@@ -250,6 +295,7 @@ const settings = definePluginSettings({
                             { type: "button", id: "cs-import", label: "Import", icon: "icons/Upload.svg", variant: "primary", action: "import" },
                             { type: "button", id: "cs-export", label: "Export", icon: "icons/Download.svg", variant: "secondary", action: "export" },
                             { type: "button", id: "cs-reset", label: "Reset All", icon: "icons/Trash.svg", variant: "danger", action: "reset" },
+                            { type: "button", id: "cs-debug", label: "Debug", icon: "icons/Bug.svg", variant: "secondary", action: "debug" },
                         ],
                     },
                 ],
@@ -292,10 +338,19 @@ definePlugin({
 
     commands: [{
         name: "customsound",
-        description: "Set or clear a custom sound override",
-        usage: "/customsound <set <sound> <https-url> [volume]|clear [sound]>",
+        description: "Set, list, or clear a custom sound override",
+        usage: "/customsound <set <sound> <https-url> [volume]|list|clear [sound]>",
         execute(ctx) {
             const [action, name, url, level] = ctx.args;
+            if (!action || action === "list") {
+                const activeEntries = Object.entries(overrides).filter(([, o]) => o.enabled);
+                if (!activeEntries.length) return { reply: "No active custom sound overrides." };
+                return {
+                    reply: activeEntries
+                        .map(([id, o]) => `• ${id}: ${o.selectedSound === "custom" ? o.url : o.selectedSound} (${o.volume}%)`)
+                        .join("\n"),
+                };
+            }
             if (action === "clear") {
                 if (!name) save({});
                 else save(Object.fromEntries(Object.entries(overrides).filter(([id]) => id !== name)));

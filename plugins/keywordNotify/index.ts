@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, stores, native, notifications } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, native, notifications, ui } = equicord;
 
 type ListType = "BlackList" | "Whitelist";
 
@@ -33,6 +33,18 @@ let selfId: string | null = null;
 const channelGuilds = new Map<string, string>();
 const expanded = new Set<string>();
 let nextId = 1;
+let removeHeaderBtn: (() => void) | null = null;
+let running = false;
+
+function refreshHeaderButton(): void {
+    if (!running || !removeHeaderBtn) return;
+    const count = loadLog().length;
+    ui.headerBar.update("keyword-notify-inbox", {
+        active: count > 0,
+        color: count > 0 ? "brand" : "default",
+        tooltip: count > 0 ? `Keyword Matches (${count})` : "Keyword Matches (0)",
+    });
+}
 
 function getSelfId(): string | null {
     return selfId ?? (stores.me()?.id ? String(stores.me()!.id) : null);
@@ -59,17 +71,29 @@ function makeId(): string {
 function loadEntries(): KeywordEntry[] {
     const raw = storage.get<unknown>(ENTRIES_KEY, []);
     if (!Array.isArray(raw)) return [];
-    return raw
+    let migrated = false;
+    const entries = raw
         .filter((e): e is Record<string, any> => Boolean(e && typeof e === "object"))
-        .map((e, i) => ({
-            id: typeof e.id === "string" && e.id ? e.id : `kw-${i}`,
-            regex: typeof e.regex === "string" ? e.regex : "",
-            ignoreCase: Boolean(e.ignoreCase),
-            ignoreBots: e.ignoreBots !== undefined ? Boolean(e.ignoreBots) : true,
-            whitelist: Array.isArray(e.whitelist) ? e.whitelist.map(String) : [],
-            blacklist: Array.isArray(e.blacklist) ? e.blacklist.map(String) : [],
-            listPriority: e.listPriority === "Whitelist" ? "Whitelist" : "BlackList",
-        }));
+        .map((e, i) => {
+            let whitelist = Array.isArray(e.whitelist) ? e.whitelist.map(String) : [];
+            let blacklist = Array.isArray(e.blacklist) ? e.blacklist.map(String) : [];
+            if (Array.isArray(e.listIds) && typeof e.listType === "string") {
+                if (e.listType === "Whitelist") whitelist = e.listIds.map(String);
+                else blacklist = e.listIds.map(String);
+                migrated = true;
+            }
+            return {
+                id: typeof e.id === "string" && e.id ? e.id : `kw-${i}`,
+                regex: typeof e.regex === "string" ? e.regex : "",
+                ignoreCase: Boolean(e.ignoreCase),
+                ignoreBots: e.ignoreBots !== undefined ? Boolean(e.ignoreBots) : Boolean(settings.store.ignoreBots),
+                whitelist,
+                blacklist,
+                listPriority: (e.listPriority === "Whitelist" ? "Whitelist" : "BlackList") as ListType,
+            };
+        });
+    if (migrated) saveEntries(entries);
+    return entries;
 }
 
 function saveEntries(entries: KeywordEntry[]): void {
@@ -83,6 +107,7 @@ function loadLog(): LoggedMessage[] {
 
 function saveLog(entries: LoggedMessage[]): void {
     storage.set(LOG_KEY, entries as unknown as Equicord.Json);
+    refreshHeaderButton();
 }
 
 function safeMatchesRegex(str: unknown, regex: string, flags: string): boolean {
@@ -485,6 +510,14 @@ const settings = definePluginSettings({
         type: OptionType.NUMBER,
         description: "Amount of messages to keep in the log",
         default: 50,
+        onChange(value) {
+            const limit = Math.max(1, Number(value) || 50);
+            const logs = loadLog();
+            if (logs.length > limit) {
+                logs.length = limit;
+                saveLog(logs);
+            }
+        },
     },
     keywords: {
         type: OptionType.COMPONENT,
@@ -506,6 +539,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         const me = stores.me();
         if (me?.id) selfId = String(me.id);
         for (const ch of stores.channels()) {
@@ -513,9 +547,36 @@ definePlugin({
                 channelGuilds.set(ch.id, ch.guild_id);
             }
         }
+        const count = loadLog().length;
+        removeHeaderBtn = ui.headerBar.add("keyword-notify-inbox", {
+            icon: "icons/Bell.svg",
+            active: count > 0,
+            color: count > 0 ? "brand" : "default",
+            tooltip: count > 0 ? `Keyword Matches (${count})` : "Keyword Matches (0)",
+            onClick() {
+                const logs = loadLog();
+                if (!logs.length) {
+                    ui.modals.alert("KeywordNotify — Recent Matches", "No keyword matches recorded yet.");
+                    return;
+                }
+                const body = logs.slice(0, 15).map(l => `• ${l.author}: ${l.content.slice(0, 120) || "(embed match)"}`).join("\n");
+                ui.modals.confirm({
+                    title: `KeywordNotify — Recent Matches (${logs.length})`,
+                    body,
+                    confirmText: "Clear All",
+                    onConfirm() {
+                        saveLog([]);
+                        native.showToast?.("KeywordNotify: cleared match log", "info");
+                    },
+                });
+            },
+        });
     },
 
     stop() {
+        running = false;
+        removeHeaderBtn?.();
+        removeHeaderBtn = null;
         selfId = null;
         channelGuilds.clear();
         expanded.clear();

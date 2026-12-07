@@ -71,11 +71,44 @@ definePlugin({
             const guildId = msg.guild_id || stores.channel(msg.channel_id)?.guild_id;
             if (guildId !== GUILD_ID) return;
 
-            const links = extractPluginLinks(msg);
-            if (!links.length) return;
-
             const debug = native.getDebugInfo?.();
             const enabledSet = new Set((debug?.enabledPlugins ?? []).map(p => p.toLowerCase()));
+
+            // Upstream PluginButtons: messages in Equicord guild starting with "enable"/"disable" mentioning `PluginName`
+            const contentLower = typeof msg.content === "string" ? msg.content.toLowerCase() : "";
+            const startsWithEnable = contentLower.startsWith("enable");
+            const startsWithDisable = contentLower.startsWith("disable");
+            if (startsWithEnable || startsWithDisable) {
+                const backtickWords = (msg.content.match(/`\w+`/g) ?? []).map((w: string) => w.slice(1, -1));
+                const knownPlugins = debug?.enabledPlugins ?? [];
+                const matchedName = backtickWords
+                    .slice()
+                    .sort((a: string, b: string) => b.length - a.length)[0];
+                if (matchedName && !matchedName.endsWith("API") && matchedName.toLowerCase() !== "equicordhelper") {
+                    const actualName = knownPlugins.find(p => p.toLowerCase() === matchedName.toLowerCase()) ?? matchedName;
+                    const isEnabled = enabledSet.has(actualName.toLowerCase());
+                    const actionable = (startsWithDisable && isEnabled) || (startsWithEnable && !isEnabled);
+                    const label = actionable
+                        ? `${isEnabled ? "Disable" : "Enable"} ${actualName}`
+                        : `${actualName} is already ${isEnabled ? "enabled" : "disabled"}`;
+                    registerMessageAccessory(msg.id, `vc-plugin-toggle-${actualName.toLowerCase()}`, {
+                        icon: isEnabled ? "icons/PuzzlePieceMinus.svg" : "icons/PuzzlePiecePlus.svg",
+                        label,
+                        disabled: !actionable,
+                        color: !actionable ? "muted" : (isEnabled ? "danger" : "positive"),
+                        onClick() {
+                            if (!actionable) return;
+                            ui.modals.alert(
+                                label,
+                                `Open Equicord Settings → Plugins and toggle "${actualName}" to ${isEnabled ? "disable" : "enable"} it.`,
+                            );
+                        },
+                    });
+                }
+            }
+
+            const links = extractPluginLinks(msg);
+            if (!links.length) return;
 
             for (const plugin of links) {
                 const isEnabled = enabledSet.has(plugin.name.toLowerCase());

@@ -85,6 +85,7 @@ definePlugin({
         };
         cleanups.push(
             ui.contextMenus.add("channel-context", menuItem),
+            ui.contextMenus.add("channel-category-context", menuItem),
             ui.contextMenus.add("thread-context", menuItem),
         );
     },

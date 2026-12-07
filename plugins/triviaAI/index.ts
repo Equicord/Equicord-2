@@ -85,21 +85,26 @@ function buildPrompt(message: Record<string, any>, ownId: string | undefined, se
     const urls = new Set<string>();
     for (const embed of message.embeds ?? []) {
         const fields = Array.isArray(embed.fields)
-            ? embed.fields.map((field: { name?: string; value?: string; }) =>
-                field.name && field.value ? `**${field.name}**: ${field.value}` : null)
+            ? embed.fields.map((field: { name?: string; rawName?: string; value?: string; rawValue?: string; }) => {
+                const name = field.name ?? field.rawName;
+                const value = field.value ?? field.rawValue;
+                return name && value ? `**${name}**: ${value}` : null;
+            })
             : [];
+        const title = embed.title ?? embed.rawTitle;
+        const description = embed.description ?? embed.rawDescription;
         const embedParts = [
             embed.provider?.name ? `> ${embed.provider.name}` : null,
             embed.author?.name ? `**${embed.author.name}**` : null,
-            embed.title ? `## ${embed.title}` : null,
-            typeof embed.description === "string" && embed.description.trim() ? embed.description : null,
+            title ? `## ${title}` : null,
+            typeof description === "string" && description.trim() ? description : null,
             ...fields,
             embed.footer?.text ? `_${embed.footer.text}_` : null,
         ].filter((part): part is string => typeof part === "string" && Boolean(part.trim()));
         if (embedParts.length) text.push(embedParts.join("\n"));
         if (settings.store.supportImages) {
             for (const image of [embed.image, embed.thumbnail, ...(embed.images ?? [])]) {
-                const url = image?.proxy_url || image?.url;
+                const url = image?.proxy_url || image?.proxyURL || image?.url;
                 if (typeof url === "string" && url.startsWith("https://")) urls.add(url);
             }
         }
@@ -179,8 +184,11 @@ async function queryAi(channelId: string, prompt: PromptMessage[], messageId?: s
             message_reference: { channel_id: channelId, message_id: messageId },
         } : { content: answer };
         await RestAPI.post({ url: `/channels/${channelId}/messages`, body });
+    } else if (settings.store.mode === "chatbar") {
+        native.copyToClipboard?.(answer);
+        native.showToast?.("TriviaAI: answer copied to clipboard.", "success");
+        messages.sendBotMessage(channelId, `TriviaAI: ${answer}`);
     } else {
-        if (settings.store.mode === "chatbar") native.copyToClipboard?.(answer);
         messages.sendBotMessage(channelId, `TriviaAI: ${answer}`);
     }
 }
@@ -210,6 +218,7 @@ async function handleTriviaClick(event: Equicord.UiClickEvent): Promise<void> {
             candidate.id.length < msg.id.length
             || (candidate.id.length === msg.id.length && candidate.id < msg.id)
         ))
+        .sort((a, b) => (a.id.length !== b.id.length ? a.id.length - b.id.length : a.id.localeCompare(b.id)))
         .slice(-contextCount)
         .map(candidate => buildPrompt(candidate, ownId, false))
         .filter((entry): entry is PromptMessage => entry !== undefined) : [];

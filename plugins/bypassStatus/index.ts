@@ -221,6 +221,14 @@ definePlugin({
         dmChannels.clear();
     },
 
+    gatewaySend: {
+        PRESENCE_UPDATE(data: { status?: string; }) {
+            if (typeof data?.status === "string") {
+                selfStatus = data.status;
+            }
+        },
+    },
+
     gateway: {
         READY(data: Record<string, any>) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
@@ -281,8 +289,20 @@ definePlugin({
                 ? msg.guild_id
                 : (typeof chStore?.guild_id === "string" ? chStore.guild_id : undefined);
 
+            let roleMentioned = false;
+            if (guildId && Array.isArray(msg.mention_roles) && msg.mention_roles.length > 0) {
+                const guild = stores.guild(guildId);
+                const members = Array.isArray(guild?.members) ? guild.members : [];
+                const myMember = members.find((m: any) => String(m?.user?.id ?? m?.user_id ?? "") === myId);
+                if (Array.isArray(myMember?.roles)) {
+                    const myRoles = new Set(myMember.roles.map(String));
+                    roleMentioned = msg.mention_roles.some((r: any) => myRoles.has(String(r)));
+                }
+            }
+
             const mentioned =
                 Boolean(msg.mention_everyone) ||
+                roleMentioned ||
                 (Array.isArray(msg.mentions) && msg.mentions.some((u: any) => u?.id === myId));
 
             const guilds = parseIds(settings.store.guilds);

@@ -79,7 +79,11 @@ definePlugin({
         VOICE_STATE_UPDATE(vs: { user_id?: string; self_stream?: boolean; channel_id?: string | null }) {
             const me = getSelfId();
             if (!me || vs?.user_id !== me) return;
-            setStreaming(Boolean(vs.channel_id && vs.self_stream));
+            if (!vs.channel_id) {
+                setStreaming(false);
+            } else if (typeof vs.self_stream === "boolean") {
+                setStreaming(vs.self_stream);
+            }
         },
     },
 });

@@ -1,4 +1,18 @@
-const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, RestAPI, native, storage } = equicord;
+
+const RECENT_REACTIONS_KEY = "MoreQuickReactions_recent";
+let running = false;
+
+function syncMenuMeta(): void {
+    if (!removeMenu) return;
+    ui.contextMenus.update("message", "vc-more-quick-reactions", {
+        reactionCount: reactionLimit(),
+        rows: settings.store.rows,
+        columns: settings.store.columns,
+        compactMode: settings.store.compactMode,
+        scroll: settings.store.scroll,
+    });
+}
 
 const settings = definePluginSettings({
     reactionCount: {
@@ -9,7 +23,7 @@ const settings = definePluginSettings({
         onChange(value) {
             const clamped = Math.max(0, Math.min(42, Math.floor(Number(value) || 0)));
             if (clamped !== value) settings.store.reactionCount = clamped;
-            if (removeMenu) ui.contextMenus.update("message", "vc-more-quick-reactions", { reactionCount: clamped });
+            syncMenuMeta();
         },
     },
     frequentEmojis: {
@@ -23,22 +37,26 @@ const settings = definePluginSettings({
         type: OptionType.SLIDER,
         default: 2,
         markers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        onChange: syncMenuMeta,
     },
     columns: {
         description: "Columns of quick reactions to display",
         type: OptionType.SLIDER,
         default: 4,
         markers: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        onChange: syncMenuMeta,
     },
     compactMode: {
         description: "Scales the buttons to 75% of their original scale, whilst increasing the inner emoji to 125% scale. Emojis will be 93.75% of the original size. Recommended to have a minimum of 5 columns",
         type: OptionType.BOOLEAN,
         default: false,
+        onChange: syncMenuMeta,
     },
     scroll: {
         description: "Enable scrolling the list of emojis",
         type: OptionType.BOOLEAN,
         default: true,
+        onChange: syncMenuMeta,
     },
 });
 
@@ -77,7 +95,11 @@ function pickQuickEmojis(channelId: string): string[] {
     const frequent = [...counts.entries()]
         .sort((a, b) => b[1] - a[1])
         .map(([k]) => k);
-    const merged = [...new Set([...frequent, ...DEFAULT_EMOJIS])];
+    const savedRaw = storage.get<string[]>(RECENT_REACTIONS_KEY, []);
+    const personal = Array.isArray(savedRaw) ? savedRaw : [];
+    const merged = settings.store.frequentEmojis
+        ? [...new Set([...frequent, ...personal, ...DEFAULT_EMOJIS])]
+        : [...new Set([...personal, ...DEFAULT_EMOJIS])];
     return merged.slice(0, count);
 }
 
@@ -101,11 +123,16 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         removeMenu = ui.contextMenus.add("message", {
             icon: "icons/ReactionPlus.svg",
             id: "vc-more-quick-reactions",
             label: "Quick Reactions",
             reactionCount: reactionLimit(),
+            rows: settings.store.rows,
+            columns: settings.store.columns,
+            compactMode: settings.store.compactMode,
+            scroll: settings.store.scroll,
             onClick(event) {
                 const channelId = event.channelId;
                 const messageId = event.messageId;
@@ -134,19 +161,31 @@ definePlugin({
                 }
                 void RestAPI.put(`/channels/${channelId}/messages/${messageId}/reactions/${encodeReactionEmoji(chosen)}/@me`)
                     .then(() => {
-                        native.showToast?.(`Reacted with ${chosen}`, "success");
+                        if (running) native.showToast?.(`Reacted with ${chosen}`, "success");
                     })
                     .catch(() => {
-                        native.showToast?.(`Failed to add reaction ${chosen}.`, "danger");
+                        if (running) native.showToast?.(`Failed to add reaction ${chosen}.`, "danger");
                     });
             },
         });
     },
 
     stop() {
+        running = false;
         clearTimers();
         removeMenu?.();
         removeMenu = null;
+    },
+
+    gateway: {
+        MESSAGE_REACTION_ADD(data: { user_id?: string; emoji?: { id?: string | null; name?: string } }) {
+            const meId = stores.me()?.id;
+            if (!meId || String(data?.user_id ?? "") !== String(meId) || !data?.emoji?.name) return;
+            const key = data.emoji.id ? `${data.emoji.name}:${data.emoji.id}` : String(data.emoji.name);
+            const saved = storage.get<string[]>(RECENT_REACTIONS_KEY, []);
+            const next = [key, ...(Array.isArray(saved) ? saved.filter(k => k !== key) : [])].slice(0, 42);
+            storage.set(RECENT_REACTIONS_KEY, next);
+        },
     },
 
     commands: [

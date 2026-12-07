@@ -283,6 +283,10 @@ async function runConfiguredAction(action: string, channelId: string, msg: Recor
             }
             break;
         case "QUOTE": {
+            if (((Number(msg.flags) || 0) & 64) !== 0) {
+                native.showToast?.("Cannot quote this message type", "critical");
+                return;
+            }
             const content = String(msg.content || "");
             if (!content) return;
             const quoted = content.split("\n").map(line => `> ${line}`).join("\n") + "\n";
@@ -301,6 +305,13 @@ async function runConfiguredAction(action: string, channelId: string, msg: Recor
             break;
         case "REACT":
             await reactWithConfiguredEmojis(channelId, msg);
+            break;
+        case "OPEN_THREAD":
+            if (msg.thread?.id) {
+                native.openExternal?.(`discord://-/channels/${guildId}/${msg.thread.id}`);
+            } else {
+                native.showToast?.("This message does not have an open thread yet.", "info");
+            }
             break;
         case "OPEN_TAB":
             native.openExternal?.(link);
@@ -326,6 +337,12 @@ definePlugin({
     settings,
 
     start() {
+        const isDisabledForChannel = (channelId: string): boolean => {
+            const ch = stores.channel(channelId);
+            const isDM = ch?.type === 1;
+            const isSystemDM = Boolean(ch?.recipients?.some((r: any) => r?.system));
+            return (settings.store.disableInDms && isDM) || (settings.store.disableInSystemDms && isSystemDM);
+        };
         cleanups.push(
             ui.contextMenus.add("message", {
                 id: "vc-mca-quick-react",
@@ -333,13 +350,28 @@ definePlugin({
                 label: "Quick React (Configured Emoji)",
                 async onClick(event) {
                     if (!event.channelId || !event.messageId) return;
-                    const ch = stores.channel(event.channelId);
-                    const isDM = ch?.type === 1;
-                    const isSystemDM = Boolean(ch?.recipients?.some((r: any) => r?.system));
-                    if ((settings.store.disableInDms && isDM) || (settings.store.disableInSystemDms && isSystemDM)) return;
+                    if (isDisabledForChannel(event.channelId)) return;
                     const msg = await getContextMessage(event);
                     if (!msg) return;
                     await runConfiguredAction("REACT", event.channelId, msg);
+                },
+            }),
+            ui.contextMenus.add("message", {
+                id: "vc-mca-double-click-action",
+                icon: "icons/Flash.svg",
+                label: "Run Configured Double-Click Action",
+                async onClick(event) {
+                    if (!event.channelId || !event.messageId) return;
+                    if (isDisabledForChannel(event.channelId)) return;
+                    const msg = await getContextMessage(event);
+                    if (!msg) return;
+                    const isMe = Boolean(msg.author?.id && msg.author.id === stores.me()?.id);
+                    const action = isMe ? settings.store.doubleClickAction : settings.store.doubleClickOthersAction;
+                    if (action === "NONE") {
+                        native.showToast?.("Double-click action is set to None.", "info");
+                        return;
+                    }
+                    await runConfiguredAction(action, event.channelId, msg);
                 },
             }),
         );

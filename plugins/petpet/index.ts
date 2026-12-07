@@ -1,5 +1,7 @@
 const { definePlugin, stores, users, messages, native } = equicord;
 
+const IMAGE_EXTENSION = /\.(?:png|jpe?g|gif|webp|avif|bmp)(?:$|[?#])/i;
+
 function defaultAvatarIndex(userId: string, discriminator?: string | null): number {
     if (discriminator && discriminator !== "0" && /^\d+$/.test(discriminator)) {
         return Number(discriminator) % 5;
@@ -10,13 +12,44 @@ function defaultAvatarIndex(userId: string, discriminator?: string | null): numb
     return 0;
 }
 
-function resolveAvatarUrl(userId: string): string {
+function resolveAvatarUrl(userId: string, guildId?: string, noServerPfp = false): string {
+    if (guildId && !noServerPfp) {
+        const guild = stores.guild(guildId);
+        const member = Array.isArray(guild?.members)
+            ? guild.members.find((m: any) => String(m?.user?.id ?? m?.user_id ?? "") === userId)
+            : undefined;
+        if (typeof member?.avatar === "string" && member.avatar) {
+            return `https://cdn.discordapp.com/guilds/${guildId}/users/${userId}/avatars/${member.avatar}.png?size=256`;
+        }
+    }
     const user = stores.user(userId) ?? users.get(userId);
     if (user?.avatar) {
         return `https://cdn.discordapp.com/avatars/${userId}/${user.avatar}.png?size=256`;
     }
     const index = defaultAvatarIndex(userId, (user as Record<string, any> | undefined)?.discriminator);
     return `https://cdn.discordapp.com/embed/avatars/${index}.png`;
+}
+
+function findRecentImageUrl(channelId: string): string | undefined {
+    const recent = stores.messages(channelId, 20).reverse();
+    for (const msg of recent) {
+        if (Array.isArray(msg?.attachments)) {
+            for (const att of msg.attachments) {
+                const url = String(att?.url ?? att?.proxy_url ?? "");
+                if (!url) continue;
+                if (String(att?.content_type ?? "").startsWith("image/") || IMAGE_EXTENSION.test(url)) {
+                    return url;
+                }
+            }
+        }
+        if (Array.isArray(msg?.embeds)) {
+            for (const emb of msg.embeds) {
+                const url = String(emb?.image?.url ?? emb?.thumbnail?.url ?? "");
+                if (url.startsWith("http://") || url.startsWith("https://")) return url;
+            }
+        }
+    }
+    return undefined;
 }
 
 function findUserIdByName(channelId: string, query: string): string | undefined {
@@ -54,20 +87,51 @@ definePlugin({
     commands: [
         {
             name: "petpet",
-            description: "Generate a headpet gif URL for a user or image URL",
-            usage: "/petpet [userId|@mention|username|imageUrl]",
+            description: "Create a petpet gif. You can only specify one of the image options",
+            usage: "/petpet [userId|@mention|username|imageUrl|image] [--no-server-pfp] [delay=20]",
             execute(ctx) {
-                const raw = ctx.rawArgs.trim().replace(/^<(.+)>$/, "$1");
+                let noServerPfp = false;
+                let delay: number | undefined;
+                const positional: string[] = [];
+
+                for (const token of ctx.args) {
+                    const lower = token.toLowerCase();
+                    if (lower === "--no-server-pfp" || lower === "no-server-pfp" || lower === "no-server-pfp=true") {
+                        noServerPfp = true;
+                    } else if (lower.startsWith("delay=")) {
+                        delay = Number(token.slice(6));
+                    } else {
+                        positional.push(token);
+                    }
+                }
+
+                if (delay !== undefined && (Number.isNaN(delay) || delay < 20)) {
+                    messages.sendBotMessage(ctx.channelId, "Delay must be at least 20.");
+                    return { cancel: true };
+                }
+
+                const raw = positional.join(" ").trim().replace(/^<(.+)>$/, "$1");
+                const guildId = stores.channel(ctx.channelId)?.guild_id
+                    ? String(stores.channel(ctx.channelId)!.guild_id)
+                    : undefined;
+
                 let imageUrl = "";
                 if (raw.startsWith("http://") || raw.startsWith("https://")) {
                     imageUrl = raw;
+                } else if (raw.toLowerCase() === "image" || raw.toLowerCase() === "last") {
+                    const found = findRecentImageUrl(ctx.channelId);
+                    if (!found) {
+                        messages.sendBotMessage(ctx.channelId, "No recent image attachment found in this channel.");
+                        return { cancel: true };
+                    }
+                    imageUrl = found;
                 } else if (!raw) {
                     const selfId = stores.me()?.id;
                     if (!selfId) {
                         messages.sendBotMessage(ctx.channelId, "Usage: /petpet <userId|imageUrl>");
                         return { cancel: true };
                     }
-                    imageUrl = resolveAvatarUrl(String(selfId));
+                    imageUrl = resolveAvatarUrl(String(selfId), guildId, noServerPfp);
                 } else {
                     const mentionMatch = raw.match(/^@?!?(\d+)$/) ?? raw.match(/^(\d+)$/);
                     const userId = mentionMatch?.[1] ?? findUserIdByName(ctx.channelId, raw);
@@ -75,7 +139,7 @@ definePlugin({
                         messages.sendBotMessage(ctx.channelId, `Could not resolve user or image URL from "${raw}". Usage: /petpet <userId|imageUrl>`);
                         return { cancel: true };
                     }
-                    imageUrl = resolveAvatarUrl(userId);
+                    imageUrl = resolveAvatarUrl(userId, guildId, noServerPfp);
                 }
                 const petUrl = `https://api.popcat.xyz/pet?image=${encodeURIComponent(imageUrl)}`;
                 native.copyToClipboard?.(petUrl);

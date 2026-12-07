@@ -10,10 +10,9 @@ let removeSlot: (() => void) | null = null;
 function getTitle(src: string, fallbackFilename?: string): string | undefined {
     try {
         const url = new URL(src);
-        const isGifHost = GifHostRegex.test(url.hostname);
-        const isGifExt = /\.gif$/i.test(url.pathname) || (fallbackFilename ? /\.gif$/i.test(fallbackFilename) : false);
-        if (!isGifHost && !ImageExtensionRe.test(url.pathname) && !fallbackFilename) return undefined;
-        if (isGifHost || isGifExt || settings.store.showFullUrl) return src;
+        const isGif = GifHostRegex.test(url.hostname);
+        if (!isGif && !ImageExtensionRe.test(url.pathname) && !fallbackFilename) return undefined;
+        if (isGif || settings.store.showFullUrl) return src;
         return fallbackFilename || url.pathname.split("/").pop() || src;
     } catch {
         return settings.store.showFullUrl ? src : (fallbackFilename || src);
@@ -68,7 +67,7 @@ definePlugin({
                     for (const e of msg.embeds) {
                         const u = e?.type === "gifv"
                             ? (e?.url || e?.video?.url || e?.thumbnail?.url)
-                            : (e?.image?.url || e?.thumbnail?.url);
+                            : (e?.image?.url || e?.thumbnail?.url || (e?.type === "image" ? e?.url : undefined));
                         if (typeof u === "string" && u) {
                             const title = getTitle(u);
                             if (title) items.push(title);

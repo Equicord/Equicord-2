@@ -3,6 +3,7 @@ const { OptionType, definePlugin, definePluginSettings, audio, storage, ui, stor
 const SONGS_KEY = "songs";
 const SONG_LIMIT = 6;
 const API_BASE = "https://dc.songspotlight.nexpid.xyz/";
+const BASE_VOLUME = 0.35;
 
 interface ApiSong {
     service: string;
@@ -10,10 +11,12 @@ interface ApiSong {
     id: string;
 }
 
+let running = false;
 let draftUrl = "";
 let removeSection: (() => void) | null = null;
 let activePlayer: ReturnType<typeof audio.createPlayer> | null = null;
-const remoteCache = new Map<string, { urls: string[]; at: number }>();
+let playingUrl: string | null = null;
+const remoteCache = new Map<string, { urls: string[]; at: number; lastModified?: string }>();
 
 function getSavedSongs(): string[] {
     const raw = storage.get<string[]>(SONGS_KEY, []);
@@ -50,6 +53,63 @@ function apiSongToUrl(song: ApiSong): string | null {
     }
 }
 
+function effectivePreviewVolume(): number {
+    return Math.max(0, Math.min(1, BASE_VOLUME * ((Number(settings.store.previewVolume) || 0) / 100)));
+}
+
+function stopPreview() {
+    if (activePlayer) {
+        activePlayer.stop();
+        activePlayer.delete();
+        activePlayer = null;
+    }
+    playingUrl = null;
+}
+
+async function resolvePreviewAudioUrl(url: string): Promise<string | null> {
+    if (/\.(?:mp3|m4a|ogg|wav)(?:\?|$)/i.test(url)) return url;
+    try {
+        const u = new URL(url);
+        if (u.hostname.endsWith("apple.com")) {
+            const trackId = u.searchParams.get("i") || /\/(\d+)(?:\/|$)/.exec(u.pathname)?.[1];
+            if (trackId) {
+                const res = await fetch(`https://itunes.apple.com/lookup?id=${encodeURIComponent(trackId)}`);
+                if (res.ok) {
+                    const json = await res.json();
+                    const preview = json?.results?.[0]?.previewUrl;
+                    if (typeof preview === "string" && preview.startsWith("https://")) return preview;
+                }
+            }
+        }
+    } catch {}
+    return null;
+}
+
+function togglePreview(url: string) {
+    if (playingUrl === url && activePlayer) {
+        stopPreview();
+        return;
+    }
+    stopPreview();
+    playingUrl = url;
+    resolvePreviewAudioUrl(url)
+        .then(previewUrl => {
+            if (!running || playingUrl !== url) return;
+            if (!previewUrl) {
+                playingUrl = null;
+                native.showToast?.("No direct audio preview available for this link; opening externally.", "info");
+                if (isValidSongUrl(url)) native.openExternal?.(url);
+                return;
+            }
+            activePlayer = audio.createPlayer(previewUrl, { volume: effectivePreviewVolume() });
+            activePlayer.play();
+        })
+        .catch(() => {
+            if (playingUrl === url) playingUrl = null;
+            native.showToast?.("Failed to play song preview!", "critical");
+        });
+}
+
 function labelForUrl(url: string): string {
     try {
         const u = new URL(url);
@@ -65,17 +125,29 @@ async function fetchRemoteSongs(userId: string): Promise<string[]> {
     const cached = remoteCache.get(userId);
     if (cached && Date.now() - cached.at < 60_000) return cached.urls;
     try {
-        const res = await fetch(`${API_BASE}api/data/${encodeURIComponent(userId)}`);
-        if (!res.ok) return [];
+        const headers: Record<string, string> = {};
+        if (cached?.lastModified) headers["If-Modified-Since"] = cached.lastModified;
+        const res = await fetch(`${API_BASE}api/data/${encodeURIComponent(userId)}`, { headers });
+        if (res.status === 304 && cached) {
+            cached.at = Date.now();
+            return cached.urls;
+        }
+        if (!res.ok) return cached?.urls ?? [];
         const data = await res.json();
         if (!Array.isArray(data)) return [];
         const urls = data
             .map((entry: any) => (typeof entry === "string" ? entry : apiSongToUrl(entry)))
             .filter((x): x is string => Boolean(x));
-        remoteCache.set(userId, { urls, at: Date.now() });
+        if (running) {
+            remoteCache.set(userId, {
+                urls,
+                at: Date.now(),
+                lastModified: res.headers.get("Last-Modified") || cached?.lastModified,
+            });
+        }
         return urls;
     } catch {
-        return [];
+        return cached?.urls ?? [];
     }
 }
 
@@ -157,8 +229,8 @@ const settings = definePluginSettings({
         description: "Volume of song previews when played",
         markers: [0, 25, 50, 100],
         default: 100,
-        onChange(val) {
-            activePlayer?.setVolume(Math.max(0, Math.min(1, val / 100)));
+        onChange() {
+            activePlayer?.setVolume(effectivePreviewVolume());
         },
     },
     manager: {
@@ -176,6 +248,35 @@ const settings = definePluginSettings({
                         type: "row",
                         gap: 4,
                         children: [
+                            {
+                                type: "button",
+                                id: `ss-play-${idx}`,
+                                label: playingUrl === url ? "Stop" : "Preview",
+                                icon: playingUrl === url ? "icons/Stop.svg" : "icons/Play.svg",
+                                variant: "secondary",
+                                size: "small",
+                                action: `play:${idx}`,
+                            },
+                            {
+                                type: "button",
+                                id: `ss-up-${idx}`,
+                                label: "Up",
+                                icon: "icons/ChevronSmallUp.svg",
+                                variant: "secondary",
+                                size: "small",
+                                disabled: idx === 0,
+                                action: `up:${idx}`,
+                            },
+                            {
+                                type: "button",
+                                id: `ss-down-${idx}`,
+                                label: "Down",
+                                icon: "icons/ChevronSmallDown.svg",
+                                variant: "secondary",
+                                size: "small",
+                                disabled: idx === songs.length - 1,
+                                action: `down:${idx}`,
+                            },
                             {
                                 type: "button",
                                 id: `ss-open-${idx}`,
@@ -291,6 +392,34 @@ const settings = definePluginSettings({
                 native.showToast?.("Added song to Song Spotlight!", "success");
                 return;
             }
+            if (action.startsWith("play:")) {
+                const idx = Number(action.slice(5));
+                const url = getSavedSongs()[idx];
+                if (url) togglePreview(url);
+                return;
+            }
+            if (action.startsWith("up:")) {
+                const idx = Number(action.slice(3));
+                const list = getSavedSongs();
+                if (idx > 0 && idx < list.length) {
+                    const tmp = list[idx - 1];
+                    list[idx - 1] = list[idx];
+                    list[idx] = tmp;
+                    saveSongs(list);
+                }
+                return;
+            }
+            if (action.startsWith("down:")) {
+                const idx = Number(action.slice(5));
+                const list = getSavedSongs();
+                if (idx >= 0 && idx < list.length - 1) {
+                    const tmp = list[idx + 1];
+                    list[idx + 1] = list[idx];
+                    list[idx] = tmp;
+                    saveSongs(list);
+                }
+                return;
+            }
             if (action.startsWith("open:")) {
                 const idx = Number(action.slice(5));
                 const url = getSavedSongs()[idx];
@@ -301,6 +430,7 @@ const settings = definePluginSettings({
                 const idx = Number(action.slice(7));
                 const list = getSavedSongs();
                 if (idx >= 0 && idx < list.length) {
+                    if (playingUrl === list[idx]) stopPreview();
                     list.splice(idx, 1);
                     saveSongs(list);
                 }
@@ -352,6 +482,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         removeSection = ui.profileSections.add("song-spotlight", {
             icon: "icons/Music.svg",
             label: "Song Spotlight",
@@ -369,19 +500,29 @@ definePlugin({
                     showProfileSongsModal(displayName, true, getSavedSongs(), spotify);
                 } else {
                     fetchRemoteSongs(targetId)
-                        .then(remote => showProfileSongsModal(displayName, false, remote, spotify))
-                        .catch(() => showProfileSongsModal(displayName, false, [], spotify));
+                        .then(remote => {
+                            if (running) showProfileSongsModal(displayName, false, remote, spotify);
+                        })
+                        .catch(() => {
+                            if (running) showProfileSongsModal(displayName, false, [], spotify);
+                        });
                 }
             },
         });
     },
 
     stop() {
+        running = false;
         removeSection?.();
         removeSection = null;
-        activePlayer?.delete();
-        activePlayer = null;
+        stopPreview();
         remoteCache.clear();
         draftUrl = "";
+    },
+
+    gateway: {
+        READY() {
+            remoteCache.clear();
+        },
     },
 });

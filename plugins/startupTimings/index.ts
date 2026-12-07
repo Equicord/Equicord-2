@@ -10,6 +10,7 @@ let readyAt = 0;
 let identifiedAt = 0;
 let supplementalAt = 0;
 let firstGuildAt = 0;
+let traceEndAt = 0;
 let serverTrace = "";
 let logs: TimingLog[] = [];
 
@@ -90,6 +91,18 @@ const settings = definePluginSettings({
                         },
                     ],
                 },
+                ...(traceEndAt
+                    ? [{ type: "text" as const, text: `Trace ended at: ${new Date(traceEndAt).toTimeString()}`, size: 11, color: "muted" as const }]
+                    : []),
+                {
+                    type: "row",
+                    gap: 10,
+                    children: [
+                        { type: "text", text: "Start", size: 11, weight: 600, width: 64, color: "muted" },
+                        { type: "text", text: "Interval", size: 11, weight: 600, width: 64, color: "muted" },
+                        { type: "text", text: "Event", size: 11, weight: 600, color: "muted" },
+                    ],
+                },
                 ...(rows.length
                     ? rows
                     : [{ type: "text" as const, text: "No startup events recorded yet.", size: 12, color: "muted" as const }]),
@@ -139,6 +152,7 @@ definePlugin({
         identifiedAt = 0;
         supplementalAt = 0;
         firstGuildAt = 0;
+        traceEndAt = 0;
         serverTrace = "";
         logs = [];
     },
@@ -155,6 +169,7 @@ definePlugin({
         READY(data) {
             if (!readyAt) {
                 readyAt = Date.now();
+                traceEndAt = readyAt;
                 record("Gateway READY", readyAt);
             }
             const trace = extractTrace(data);
@@ -163,10 +178,19 @@ definePlugin({
         READY_SUPPLEMENTAL(data) {
             if (!supplementalAt) {
                 supplementalAt = Date.now();
+                traceEndAt = supplementalAt;
                 record("Gateway READY_SUPPLEMENTAL", supplementalAt);
             }
             const trace = extractTrace(data);
             if (trace) serverTrace = serverTrace ? `${serverTrace}\n${trace}` : trace;
+        },
+        RESUMED() {
+            record("Gateway RESUMED");
+        },
+        SESSIONS_REPLACE() {
+            if (logs.every(l => l.label !== "First SESSIONS_REPLACE")) {
+                record("First SESSIONS_REPLACE");
+            }
         },
         GUILD_CREATE() {
             if (!firstGuildAt) {

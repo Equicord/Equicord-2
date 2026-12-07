@@ -158,6 +158,19 @@ definePlugin({
             if (typeof id === "string") blocked.add(id);
         }
         for (const g of stores.guilds()) recordGuild(g);
+        for (const ch of stores.channels()) {
+            if (typeof ch?.id === "string") {
+                if (typeof ch.name === "string") channelNames.set(ch.id, ch.name);
+                if (ch.type === 2 || ch.type === 13) {
+                    for (const vs of stores.voiceChannelUsers(ch.id)) {
+                        if (typeof vs?.user_id === "string") {
+                            userVoiceChannel.set(vs.user_id, ch.id);
+                            if (vs.user_id === selfId) selfVoiceChannel = ch.id;
+                        }
+                    }
+                }
+            }
+        }
     },
 
     stop() {
@@ -201,6 +214,11 @@ definePlugin({
         CHANNEL_UPDATE(ch: { id?: string; name?: string }) {
             if (typeof ch?.id === "string" && typeof ch?.name === "string") {
                 channelNames.set(ch.id, ch.name);
+            }
+        },
+        CHANNEL_DELETE(ch: { id?: string }) {
+            if (typeof ch?.id === "string") {
+                channelNames.delete(ch.id);
             }
         },
         RELATIONSHIP_ADD(rel: { id?: string; type?: number; user?: { id?: string; username?: string; global_name?: string } }) {

@@ -10,7 +10,9 @@ const settings = definePluginSettings({
     mode: {
         description: "Mode",
         type: OptionType.SELECT,
-        onChange: refreshIndicatorLabel,
+        onChange(value: number) {
+            refreshIndicatorLabel(value);
+        },
         options: [
             { label: "Only online friend count", value: IndicatorType.FRIEND, default: true },
             { label: "Only server count", value: IndicatorType.SERVER },
@@ -50,10 +52,10 @@ function formatTooltip(mode: number, onlineCount: number, guildCount: number): s
     }
 }
 
-function refreshIndicatorLabel(): void {
+function refreshIndicatorLabel(nextMode?: number): void {
     if (!removeSlot) return;
     const { guildCount, onlineFriends } = getIndicatorStats();
-    const mode = Number(settings.store.mode) || IndicatorType.FRIEND;
+    const mode = Number(nextMode ?? settings.store.mode) || IndicatorType.FRIEND;
     const children: Equicord.UiNode[] = [];
     if (mode & IndicatorType.FRIEND) {
         children.push({

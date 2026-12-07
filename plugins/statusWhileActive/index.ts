@@ -64,6 +64,7 @@ definePlugin({
             applyStatus(savedStatus);
         }
         selfId = null;
+        currentStatus = "online";
         savedStatus = null;
         inVoice = false;
     },

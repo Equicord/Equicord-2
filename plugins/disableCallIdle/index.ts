@@ -1,17 +1,49 @@
 const { definePlugin, stores } = equicord;
 
+let trackedVoiceChannelId: string | null = null;
+
+function isInVoice(): boolean {
+    const me = stores.me();
+    if (me?.id && stores.voiceState(me.id)?.channel_id) return true;
+    return trackedVoiceChannelId !== null;
+}
+
 definePlugin({
     name: "DisableCallIdle",
     description: "Disables automatically getting kicked from a DM voice call after 3 minutes and being moved to an AFK voice channel.",
     tags: ["Voice", "Utility"],
     authors: [{ name: "Nuckyz", id: "235834946571337729" }],
 
+    start() {
+        const me = stores.me();
+        trackedVoiceChannelId = me?.id ? (stores.voiceState(me.id)?.channel_id ?? null) : null;
+    },
+
+    stop() {
+        trackedVoiceChannelId = null;
+    },
+
+    gateway: {
+        VOICE_STATE_UPDATE(data: Record<string, any>) {
+            const me = stores.me();
+            if (me?.id && data?.user_id === me.id) {
+                trackedVoiceChannelId = typeof data.channel_id === "string" ? data.channel_id : null;
+            }
+        },
+    },
+
+    gatewaySend: {
+        VOICE_STATE_UPDATE(data: Record<string, any>) {
+            if (data && typeof data === "object" && "channel_id" in data) {
+                trackedVoiceChannelId = typeof data.channel_id === "string" ? data.channel_id : null;
+            }
+        },
+    },
+
     gatewaySendBefore: {
         PRESENCE_UPDATE(d: Record<string, any>) {
             if (!d || typeof d !== "object") return;
-            const me = stores.me();
-            const inVoice = me?.id ? Boolean(stores.voiceState(me.id)?.channel_id) : false;
-            if (inVoice && (d.afk === true || d.status === "idle")) {
+            if (isInVoice() && (d.afk === true || d.status === "idle")) {
                 d.afk = false;
                 if (d.status === "idle") d.status = "online";
                 d.since = null;

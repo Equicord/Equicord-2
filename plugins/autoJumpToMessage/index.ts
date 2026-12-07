@@ -15,18 +15,28 @@ const mutedGuilds = new Set<string>();
 const mutedChannels = new Set<string>();
 let removeHeaderBtn: (() => void) | null = null;
 
+function isEntryMuted(entry: Record<string, any>): boolean {
+    if (!entry?.muted) return false;
+    const endTime = entry?.mute_config?.end_time;
+    if (typeof endTime === "string" && endTime) {
+        const parsed = Date.parse(endTime);
+        if (Number.isFinite(parsed) && parsed <= Date.now()) return false;
+    }
+    return true;
+}
+
 function ingestGuildSettings(entry: Record<string, any>): void {
     if (!entry || typeof entry !== "object") return;
     const gid = entry.guild_id ? String(entry.guild_id) : null;
     if (gid) {
-        if (entry.muted) mutedGuilds.add(gid);
+        if (isEntryMuted(entry)) mutedGuilds.add(gid);
         else mutedGuilds.delete(gid);
     }
     if (Array.isArray(entry.channel_overrides)) {
         for (const ov of entry.channel_overrides) {
             if (!ov?.channel_id) continue;
             const cid = String(ov.channel_id);
-            if (ov.muted) mutedChannels.add(cid);
+            if (isEntryMuted(ov)) mutedChannels.add(cid);
             else mutedChannels.delete(cid);
         }
     }

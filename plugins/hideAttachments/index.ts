@@ -8,6 +8,7 @@ const MEDIA_FIELDS = ["attachments", "embeds", "sticker_items", "components"] as
 
 const hiddenIds = new Set<string>();
 const snapshots = new Map<string, { channelId: string; media: Record<string, unknown>; }>();
+const accessoryRemovers = new Map<string, () => void>();
 const pending = new Set<string>();
 let active = false;
 let save = Promise.resolve();
@@ -68,6 +69,34 @@ function rememberMedia(channelId: string, messageId: string, patch: Record<strin
     if (Object.keys(media).length) snapshots.set(messageId, { channelId, media });
 }
 
+function attachHiddenAccessory(channelId: string, messageId: string) {
+    if (!active || accessoryRemovers.has(messageId)) return;
+    accessoryRemovers.set(
+        messageId,
+        ui.messageAccessories.add(`hide-media-${messageId}`, {
+            icon: "icons/EyeSlash.svg",
+            label: "Media Hidden",
+            text: "Media Hidden",
+            tooltip: "Click to show hidden media",
+            color: "muted",
+            onClick() {
+                if (!active) return;
+                void toggleMedia(channelId, messageId).then(result => {
+                    if (active) native.showToast?.(result, "info");
+                });
+            },
+        }, messageId),
+    );
+}
+
+function detachHiddenAccessory(messageId: string) {
+    const remove = accessoryRemovers.get(messageId);
+    if (remove) {
+        remove();
+        accessoryRemovers.delete(messageId);
+    }
+}
+
 async function toggleMedia(channelId: string, messageId: string): Promise<string> {
     if (pending.has(messageId)) return "A media update is already in progress for this message.";
     pending.add(messageId);
@@ -84,6 +113,7 @@ async function toggleMedia(channelId: string, messageId: string): Promise<string
             messages.updateMessage(channelId, messageId, mediaFields(original));
             hiddenIds.delete(messageId);
             snapshots.delete(messageId);
+            detachHiddenAccessory(messageId);
             await persist();
             return "Showed message media.";
         }
@@ -95,6 +125,7 @@ async function toggleMedia(channelId: string, messageId: string): Promise<string
         rememberMedia(channelId, messageId, message);
         hiddenIds.add(messageId);
         const cached = messages.updateMessage(channelId, messageId, stripMediaFrom(message));
+        attachHiddenAccessory(channelId, messageId);
         await persist();
         return cached ? "Media Hidden." : "Saved the hide preference for this message.";
     } finally {
@@ -108,7 +139,25 @@ function hideIncomingMedia(data: Record<string, any>): Record<string, any> | und
     const stripped = stripMediaFrom(data);
     if (!Object.keys(stripped).length) return;
     rememberMedia(channelId, id, data);
+    attachHiddenAccessory(channelId, id);
     return { ...data, ...stripped };
+}
+
+function applyHiddenToCachedMessages() {
+    if (hiddenIds.size === 0) return;
+    for (const ch of stores.channels()) {
+        if (!ch?.id) continue;
+        const cid = String(ch.id);
+        for (const msg of stores.messages(cid, 100)) {
+            const mid = typeof msg?.id === "string" ? msg.id : "";
+            if (!mid || !hiddenIds.has(mid)) continue;
+            if (hasAnyMedia(msg)) {
+                rememberMedia(cid, mid, msg);
+                messages.updateMessage(cid, mid, stripMediaFrom(msg));
+            }
+            attachHiddenAccessory(cid, mid);
+        }
+    }
 }
 
 definePlugin({
@@ -145,6 +194,7 @@ definePlugin({
             for (const id of saved) {
                 if (typeof id === "string") hiddenIds.add(id);
             }
+            applyHiddenToCachedMessages();
         }
     },
 
@@ -152,6 +202,8 @@ definePlugin({
         active = false;
         removePopover?.();
         removePopover = null;
+        for (const remove of accessoryRemovers.values()) remove();
+        accessoryRemovers.clear();
         for (const [messageId, { channelId, media }] of snapshots) {
             messages.updateMessage(channelId, messageId, media);
         }
@@ -177,10 +229,12 @@ definePlugin({
                     if (hiddenIds.has(messageId)) {
                         hiddenIds.delete(messageId);
                         snapshots.delete(messageId);
+                        detachHiddenAccessory(messageId);
                         void persist();
                         messages.sendBotMessage(ctx.channelId, "Restored message media.");
                     } else {
                         hiddenIds.add(messageId);
+                        attachHiddenAccessory(ctx.channelId, messageId);
                         void persist();
                         messages.sendBotMessage(ctx.channelId, "Saved the hide preference for this message.");
                     }

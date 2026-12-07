@@ -12,18 +12,36 @@ function revealContent(content: string): string {
     return content.replace(SPOILER_RE, "$1");
 }
 
+function hasSpoilerAttachments(msg: Record<string, any> | undefined): boolean {
+    return Array.isArray(msg?.attachments)
+        && msg.attachments.some((a: any) => typeof a?.filename === "string" && a.filename.startsWith("SPOILER_"));
+}
+
+function unspoilerAttachments(attachments: any[]): any[] {
+    return attachments.map(a =>
+        typeof a?.filename === "string" && a.filename.startsWith("SPOILER_")
+            ? { ...a, filename: a.filename.slice("SPOILER_".length) }
+            : a,
+    );
+}
+
 function revealMessageSpoilers(channelId: string, msg: Record<string, any> | undefined): string | null {
-    if (!msg || !hasSpoilers(msg.content)) return null;
-    const revealed = revealContent(msg.content);
-    messages.updateMessage(channelId, String(msg.id), { content: revealed });
-    return revealed;
+    if (!msg) return null;
+    const textSpoilers = hasSpoilers(msg.content);
+    const attSpoilers = hasSpoilerAttachments(msg);
+    if (!textSpoilers && !attSpoilers) return null;
+    const patch: Record<string, any> = {};
+    const revealed = textSpoilers ? revealContent(msg.content) : String(msg.content ?? "");
+    if (textSpoilers) patch.content = revealed;
+    if (attSpoilers) patch.attachments = unspoilerAttachments(msg.attachments);
+    messages.updateMessage(channelId, String(msg.id), patch);
+    return textSpoilers ? revealed : "(unspoilered attachments)";
 }
 
 function revealChannelSpoilers(channelId: string): number {
     let count = 0;
     for (const msg of stores.messages(channelId, 100)) {
-        if (hasSpoilers(msg?.content)) {
-            messages.updateMessage(channelId, String(msg.id), { content: revealContent(msg.content) });
+        if (revealMessageSpoilers(channelId, msg) !== null) {
             count++;
         }
     }
@@ -112,7 +130,7 @@ definePlugin({
 
                 const msg = arg
                     ? stores.message(ctx.channelId, arg)
-                    : stores.messages(ctx.channelId, 30).reverse().find(m => hasSpoilers(m?.content));
+                    : stores.messages(ctx.channelId, 30).slice().reverse().find(m => hasSpoilers(m?.content) || hasSpoilerAttachments(m));
                 const revealed = revealMessageSpoilers(ctx.channelId, msg);
                 if (revealed === null) {
                     messages.sendBotMessage(ctx.channelId, "RevealAllSpoilers: no message with spoilers found.");

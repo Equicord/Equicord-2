@@ -1,4 +1,4 @@
-const { definePlugin, ui, native, stores } = equicord;
+const { definePlugin, ui, native, stores, messages } = equicord;
 
 let removeBtn: (() => void) | undefined;
 
@@ -12,7 +12,11 @@ function preview(text?: string, channelId?: string) {
     const authorName = me?.global_name || me?.username || "You";
     const ch = channelId ? stores.channel(channelId) : undefined;
     const channelLabel = ch?.name ? ` in #${ch.name}` : "";
-    ui.modals.alert(`Message Preview — ${authorName}${channelLabel}`, content);
+    const title = `Message Preview — ${authorName}${channelLabel}`;
+    if (channelId) {
+        messages.sendBotMessage(channelId, { title, content });
+    }
+    ui.modals.alert(title, `${content}\n\n(${content.length} chars)`);
 }
 
 definePlugin({

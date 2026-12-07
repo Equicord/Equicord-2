@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings } = equicord;
+const { OptionType, definePlugin, definePluginSettings, dataStore, notifications, notices, messages, log } = equicord;
 
 const settings = definePluginSettings({
     attemptToPreventCrashes: {
@@ -13,6 +13,98 @@ const settings = definePluginSettings({
     },
 });
 
+let hasCrashedOnce = false;
+let isRecovering = false;
+let shouldAttemptRecover = true;
+let cooldownTimer: number | undefined;
+let recoverTimer: number | undefined;
+
+function handlePreventCrash(): void {
+    try {
+        notifications.show({
+            color: "#eed202",
+            title: "Discord has crashed!",
+            body: "Attempting to recover...",
+            noPersist: true,
+        });
+    } catch {
+        // ignore notification errors during crash recovery
+    }
+
+    try {
+        while (notices.current()) {
+            notices.pop();
+        }
+    } catch (err) {
+        log.warn("CrashHandler: failed to clear notices", err);
+    }
+
+    if (settings.store.attemptToNavigateToHome) {
+        try {
+            void dataStore.del("KeepCurrentChannel_previousData");
+        } catch (err) {
+            log.warn("CrashHandler: failed to reset saved channel for home navigation", err);
+        }
+    }
+
+    isRecovering = false;
+}
+
+function handleCrash(reason?: unknown): void {
+    void dataStore.del("KeepCurrentChannel_previousData");
+
+    if (reason !== undefined) {
+        log.error("CrashHandler caught error:", reason);
+    }
+
+    if (isRecovering) return;
+    isRecovering = true;
+
+    recoverTimer = setTimeout(() => {
+        recoverTimer = undefined;
+        try {
+            if (!shouldAttemptRecover) {
+                try {
+                    notifications.show({
+                        color: "#eed202",
+                        title: "Discord has crashed!",
+                        body: "Awn :( Discord has crashed two times rapidly, not attempting to recover.",
+                        noPersist: true,
+                    });
+                } catch {
+                    // ignore
+                }
+                isRecovering = false;
+                return;
+            }
+
+            shouldAttemptRecover = false;
+            if (cooldownTimer !== undefined) clearTimeout(cooldownTimer);
+            cooldownTimer = setTimeout(() => {
+                cooldownTimer = undefined;
+                shouldAttemptRecover = true;
+            }, 1000);
+        } catch {
+            // ignore
+        }
+
+        if (!hasCrashedOnce) {
+            hasCrashedOnce = true;
+        }
+
+        try {
+            if (settings.store.attemptToPreventCrashes) {
+                handlePreventCrash();
+            } else {
+                isRecovering = false;
+            }
+        } catch (err) {
+            isRecovering = false;
+            log.error("CrashHandler: failed to handle crash", err);
+        }
+    }, 1);
+}
+
 definePlugin({
     name: "CrashHandler",
     description: "Utility plugin for handling and possibly recovering from crashes without a restart",
@@ -20,4 +112,46 @@ definePlugin({
     authors: [{ name: "Nuckyz", id: "235834946571337729" }],
     enabledByDefault: true,
     settings,
+
+    start() {
+        hasCrashedOnce = false;
+        isRecovering = false;
+        shouldAttemptRecover = true;
+    },
+
+    stop() {
+        if (cooldownTimer !== undefined) {
+            clearTimeout(cooldownTimer);
+            cooldownTimer = undefined;
+        }
+        if (recoverTimer !== undefined) {
+            clearTimeout(recoverTimer);
+            recoverTimer = undefined;
+        }
+        isRecovering = false;
+        shouldAttemptRecover = true;
+    },
+
+    gateway: {
+        APP_CRASH(data: any) {
+            handleCrash(data);
+        },
+    },
+
+    commands: [
+        {
+            name: "crashrecover",
+            description: "Run CrashHandler recovery (clears saved channel state and active notices)",
+            execute(ctx) {
+                handleCrash("manual recovery");
+                messages.sendBotMessage(
+                    ctx.channelId,
+                    settings.store.attemptToPreventCrashes
+                        ? "CrashHandler: recovery triggered."
+                        : "CrashHandler: crash prevention is disabled in settings.",
+                );
+                return { cancel: true };
+            },
+        },
+    ],
 });

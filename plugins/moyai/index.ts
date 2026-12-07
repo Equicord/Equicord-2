@@ -158,6 +158,22 @@ definePlugin({
             const id = r?.id ?? r?.user?.id;
             if (typeof id === "string") blockedUsers.delete(id);
         },
+        GUILD_CREATE(g: { emojis?: { id?: string; name?: string }[] }) {
+            if (!Array.isArray(g?.emojis)) return;
+            for (const e of g.emojis) {
+                if (typeof e?.id === "string" && typeof e?.name === "string" && MOYAI_NAME_RE.test(e.name)) {
+                    customMoyaiIds.add(e.id);
+                }
+            }
+        },
+        GUILD_EMOJIS_UPDATE(data: { emojis?: { id?: string; name?: string }[] }) {
+            if (!Array.isArray(data?.emojis)) return;
+            for (const e of data.emojis) {
+                if (typeof e?.id === "string" && typeof e?.name === "string" && MOYAI_NAME_RE.test(e.name)) {
+                    customMoyaiIds.add(e.id);
+                }
+            }
+        },
         MESSAGE_CREATE(msg: { author?: { id?: string; bot?: boolean }; content?: string }) {
             if (settings.store.ignoreBots && msg?.author?.bot) return;
             if (settings.store.ignoreBlocked && isBlockedUser(msg?.author?.id)) return;

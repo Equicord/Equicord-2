@@ -16,8 +16,10 @@ function keepImageLinkVisible(msg: Record<string, any>, allowCachedContent: bool
     if (typeof content !== "string" || content.endsWith("\u200b")) return;
 
     const trimmed = content.trim();
+    const tokens = trimmed ? trimmed.split(/\s+/) : [];
+    const onlyLinks = tokens.length > 0 && tokens.every(tok => SINGLE_URL_RE.test(tok));
     const hasInlineEmbed = msg.embeds.some((e: any) => SIMPLE_EMBED_TYPES.has(String(e?.type ?? "")));
-    if (!IMAGE_URL_RE.test(trimmed) && !(hasInlineEmbed && SINGLE_URL_RE.test(trimmed))) return;
+    if (!IMAGE_URL_RE.test(trimmed) && !(hasInlineEmbed && onlyLinks)) return;
 
     // Discord hides message text when content equals the sole inline media embed URL;
     // appending a zero-width space keeps the link visibly rendered above the embed.

@@ -1,6 +1,35 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, audio, ui, native, messages } = equicord;
+const { OptionType, definePlugin, definePluginSettings, audio, ui, native, messages, styles } = equicord;
+
+const STYLE_ID = "media-playback-speed";
+const STYLE_CSS = `
+.vc-media-playback-speed-icon {
+    background-color: transparent;
+    height: 100%;
+    z-index: 2;
+    line-height: 0;
+    color: var(--interactive-text-default);
+}
+.vc-media-playback-speed-icon:hover {
+    color: var(--interactive-text-hover);
+}
+`;
+
+let activePlayer: ReturnType<typeof audio.createPlayer> | null = null;
+
+function stopActivePlayer() {
+    if (!activePlayer) return;
+    try {
+        activePlayer.stop();
+        activePlayer.delete();
+    } catch { }
+    activePlayer = null;
+}
+
+function isVideoUrl(url: string): boolean {
+    return /\.(?:mp4|webm|mov|mkv)(?:\?|$)/i.test(url);
+}
 
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.25, 3.5] as const;
 
@@ -49,11 +78,14 @@ definePlugin({
 
     start() {
         cleanups.push(
+            styles.register(STYLE_ID, STYLE_CSS),
             audio.registerProcessor("media-playback-speed", input => {
                 if (input.speed !== 1) return;
                 const target = isVoiceMessageUrl(input.url)
                     ? settings.store.defaultVoiceMessageSpeed
-                    : settings.store.defaultAudioSpeed;
+                    : isVideoUrl(input.url)
+                        ? settings.store.defaultVideoSpeed
+                        : settings.store.defaultAudioSpeed;
                 if (typeof target === "number" && target > 0 && target !== 1) {
                     return { speed: target };
                 }
@@ -78,8 +110,9 @@ definePlugin({
                     const speed = kind === "voice"
                         ? settings.store.defaultVoiceMessageSpeed
                         : settings.store.defaultAudioSpeed;
-                    const player = audio.createPlayer(String(audioAtt.url), { speed });
-                    player.play();
+                    stopActivePlayer();
+                    activePlayer = audio.createPlayer(String(audioAtt.url), { speed });
+                    activePlayer.play();
                     native.showToast?.(`Playing ${kind === "voice" ? "voice message" : "audio"} at ${speed}x speed.`, "info");
                 },
             }),
@@ -87,6 +120,7 @@ definePlugin({
     },
 
     stop() {
+        stopActivePlayer();
         while (cleanups.length) cleanups.pop()?.();
     },
 

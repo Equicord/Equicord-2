@@ -29,12 +29,23 @@ function persistColors(): void {
     void dataStore.set(DATASTORE_KEY, colors);
 }
 
+const DEFAULT_PICKER_HEX = "05afff";
+
 function editColor(id: string, name: string): void {
     const current = getCustomColorString(id, true);
     const raw = (native.readClipboard?.() ?? "").trim();
     const hex = normalizeHex(raw);
     if (!hex && !current) {
-        ui.modals.alert(`Custom Color — ${name}`, "Copy a #RRGGBB color to the clipboard and select Set Color again.");
+        ui.modals.confirm({
+            title: `Custom Color — ${name}`,
+            body: `No #RRGGBB hex color found in clipboard.\nApply default color #${DEFAULT_PICKER_HEX}, or copy a #RRGGBB color first and click Set Color again.`,
+            confirmText: `Save #${DEFAULT_PICKER_HEX}`,
+            onConfirm() {
+                colors[id] = DEFAULT_PICKER_HEX;
+                persistColors();
+                native.showToast?.(`Set custom color for ${name} to #${DEFAULT_PICKER_HEX}`);
+            },
+        });
         return;
     }
     ui.modals.confirm({
@@ -98,6 +109,7 @@ definePlugin({
             }
         }
 
+        while (cleanups.length) cleanups.pop()?.();
         cleanups.push(
             ui.contextMenus.add("user-context", {
                 icon: "icons/EyeDropper.svg",

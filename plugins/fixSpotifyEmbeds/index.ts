@@ -1,6 +1,6 @@
 const { OptionType, definePlugin, definePluginSettings, audio } = equicord;
 
-const SPOTIFY_AUDIO_RE = /^https?:\/\/(?:[^/]+\.)?(?:spotify\.com|scdn\.co)(?:\/|$)/i;
+const SPOTIFY_AUDIO_RE = /^https?:\/\/(?:[^/]+\.)?(?:spotify\.com|scdn\.co|spotifycdn\.com)(?:\/|$)/i;
 let removeProcessor: (() => void) | null = null;
 
 const settings = definePluginSettings({

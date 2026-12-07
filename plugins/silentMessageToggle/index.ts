@@ -2,7 +2,7 @@ const { OptionType, definePlugin, definePluginSettings, ui } = equicord;
 
 const SUPPRESS_NOTIFICATIONS = 1 << 12; // 4096
 const IS_VOICE_MESSAGE = 1 << 13; // 8192
-const SEND_MESSAGE_URL_RE = /^\/channels\/(\d+)\/messages(?:\?|$)/;
+const SEND_MESSAGE_URL_RE = /\/channels\/(\d+)\/messages(?:\?|$)/;
 
 const settings = definePluginSettings({
     silent: {
@@ -10,7 +10,9 @@ const settings = definePluginSettings({
         description: "Send messages as silent messages",
         default: false,
         hidden: true,
-        onChange: refreshButton,
+        onChange(value: boolean) {
+            refreshButton(value);
+        },
     },
     persistState: {
         type: OptionType.SELECT,
@@ -34,8 +36,8 @@ const settings = definePluginSettings({
 let removeBtn: (() => void) | null = null;
 let armedChannel: string | undefined;
 
-function buttonState() {
-    const active = settings.store.silent;
+function buttonState(silentOverride?: boolean) {
+    const active = silentOverride ?? settings.store.silent;
     return {
         icon: active ? "icons/BellSlash.svg" : "icons/Bell.svg",
         active,
@@ -45,12 +47,13 @@ function buttonState() {
 }
 
 function reset() {
+    armedChannel = undefined;
     settings.store.silent = false;
-    refreshButton();
+    refreshButton(false);
 }
 
-function refreshButton() {
-    if (removeBtn) ui.chatButtons.update("silent-message", buttonState());
+function refreshButton(silentOverride?: boolean) {
+    if (removeBtn) ui.chatButtons.update("silent-message", buttonState(silentOverride));
 }
 
 function consumeSilentFlag(channelId: string): number {
@@ -81,8 +84,9 @@ definePlugin({
                 const sameChannel = !armedChannel || armedChannel === channelId;
                 const activeHere = settings.store.silent && (settings.store.persistState !== "none" || sameChannel);
                 armedChannel = channelId;
-                settings.store.silent = !activeHere;
-                refreshButton();
+                const next = !activeHere;
+                settings.store.silent = next;
+                refreshButton(next);
             },
         });
     },

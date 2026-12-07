@@ -8,7 +8,12 @@ const IndicatorMode = {
 const HEADER_ID = "typing-indicator";
 const TYPING_TTL_MS = 10_000;
 
-const typingMap = new Map<string, Map<string, number>>();
+interface TypingEntry {
+    expiresAt: number;
+    nick?: string;
+}
+
+const typingMap = new Map<string, Map<string, TypingEntry>>();
 const mutedChannels = new Set<string>();
 const mutedGuilds = new Set<string>();
 let removeHeaderBtn: (() => void) | null = null;
@@ -81,15 +86,16 @@ function shouldIncludeUser(userId: string): boolean {
     return true;
 }
 
-function getDisplayName(userId: string): string {
+function getDisplayName(userId: string, nick?: string): string {
+    if (nick) return nick;
     const user = stores.user(userId);
     return user?.global_name || user?.username || userId;
 }
 
 function pruneExpired(now = Date.now()): void {
     for (const [cid, users] of typingMap.entries()) {
-        for (const [uid, exp] of users.entries()) {
-            if (exp <= now) users.delete(uid);
+        for (const [uid, entry] of users.entries()) {
+            if (entry.expiresAt <= now) users.delete(uid);
         }
         if (users.size === 0) typingMap.delete(cid);
     }
@@ -101,12 +107,19 @@ function getActiveByChannel(): Array<{ channelId: string; names: string[]; }> {
     for (const [cid, users] of typingMap.entries()) {
         if (!settings.store.includeMutedChannels && isChannelMuted(cid)) continue;
         const names: string[] = [];
-        for (const uid of users.keys()) {
-            if (shouldIncludeUser(uid)) names.push(getDisplayName(uid));
+        for (const [uid, entry] of users.entries()) {
+            if (shouldIncludeUser(uid)) names.push(getDisplayName(uid, entry.nick));
         }
         if (names.length) result.push({ channelId: cid, names });
     }
     return result;
+}
+
+function formatTypers(names: string[]): string {
+    if (names.length === 1) return `${names[0]} is typing`;
+    if (names.length === 2) return `${names[0]} and ${names[1]} are typing`;
+    if (names.length === 3) return `${names[0]}, ${names[1]}, and ${names[2]} are typing`;
+    return `${names[0]}, ${names[1]}, and ${names.length - 2} others are typing`;
 }
 
 function formatSummary(entries: Array<{ channelId: string; names: string[]; }>): string {
@@ -115,7 +128,7 @@ function formatSummary(entries: Array<{ channelId: string; names: string[]; }>):
         .map(({ channelId, names }) => {
             const ch = stores.channel(channelId);
             const chLabel = ch?.name ? `#${ch.name}` : `<#${channelId}>`;
-            return `${chLabel}: ${names.join(", ")}`;
+            return `${chLabel}: ${formatTypers(names)}`;
         })
         .join(" | ");
 }
@@ -188,15 +201,18 @@ definePlugin({
         TYPING_START(data: Record<string, any>) {
             const cid = data?.channel_id ? String(data.channel_id) : "";
             const uid = data?.user_id ? String(data.user_id) : "";
-            if (!cid || !uid) return;
-            if (!shouldIncludeUser(uid)) return;
-            if (!settings.store.includeMutedChannels && isChannelMuted(cid)) return;
+            if (!cid || !uid || uid === stores.me()?.id) return;
+            const nick = typeof data?.member?.nick === "string" && data.member.nick
+                ? data.member.nick
+                : (typeof data?.member?.user?.global_name === "string" && data.member.user.global_name
+                    ? data.member.user.global_name
+                    : undefined);
             let users = typingMap.get(cid);
             if (!users) {
                 users = new Map();
                 typingMap.set(cid, users);
             }
-            users.set(uid, Date.now() + TYPING_TTL_MS);
+            users.set(uid, { expiresAt: Date.now() + TYPING_TTL_MS, nick });
             updateHeaderButton();
         },
         MESSAGE_CREATE(data: Record<string, any>) {
@@ -228,8 +244,8 @@ definePlugin({
                 const users = typingMap.get(cid);
                 const active: string[] = [];
                 if (users) {
-                    for (const uid of users.keys()) {
-                        if (shouldIncludeUser(uid)) active.push(getDisplayName(uid));
+                    for (const [uid, entry] of users.entries()) {
+                        if (shouldIncludeUser(uid)) active.push(getDisplayName(uid, entry.nick));
                     }
                 }
                 messages.sendBotMessage(

@@ -1,4 +1,21 @@
-const { OptionType, definePlugin, definePluginSettings, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, native, styles } = equicord;
+
+const STYLE_ID = "limitless-screenshare";
+const STYLE_CSS = `
+.vc-limitlessScreenshare-settings-card {
+    white-space: nowrap;
+    text-wrap-mode: nowrap;
+}
+.vc-limitlessScreenshare-settings-preset-label {
+    padding-left: 0.5em;
+}
+.vc-limitlessScreenshare-settings-flex-input > div:first-child > div > div > div {
+    --custom-text-input-height: 2em;
+    width: 5em;
+}
+`;
+
+let removeStyle: (() => void) | null = null;
 
 const MIN_FPS = 1;
 const MIN_RESOLUTION = 3;
@@ -164,6 +181,7 @@ const settings = definePluginSettings({
                 return;
             }
             if (settings.store.roundResolution && value % 10 !== 0) {
+                settings.store.maxResolution = Math.max(10, Math.round(value / 10) * 10);
                 native.showToast?.("Max resolution must end with 0 if Round Resolution is on", "warning");
             }
         },
@@ -178,6 +196,12 @@ const settings = definePluginSettings({
         description: "Round resolution to the nearest 10p",
         default: false,
         type: OptionType.BOOLEAN,
+        onChange(enabled: boolean) {
+            if (enabled && settings.store.maxResolution % 10 !== 0) {
+                settings.store.maxResolution = Math.max(10, Math.round(settings.store.maxResolution / 10) * 10);
+                native.showToast?.("Rounded Max Resolution to the nearest 10p", "info");
+            }
+        },
     },
     resolutions: {
         type: OptionType.CUSTOM,
@@ -199,7 +223,12 @@ definePlugin({
     tags: ["Utility", "Voice"],
     authors: [{ name: "KawaiianPizza", id: "501000986735673347" }],
     settings,
+    start() {
+        removeStyle = styles.register(STYLE_ID, STYLE_CSS);
+    },
     stop() {
+        removeStyle?.();
+        removeStyle = null;
         pendingFpsInput = "";
         pendingResInput = "";
     },

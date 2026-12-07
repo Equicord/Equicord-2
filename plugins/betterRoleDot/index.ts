@@ -4,8 +4,13 @@ const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = e
 
 const cleanups: (() => void)[] = [];
 let removeProfileSection: (() => void) | null = null;
+let running = false;
 
-function copyMemberRoleColor(guildId: string | undefined, userId: string | undefined): void {
+function copyMemberRoleColor(
+    guildId: string | undefined,
+    userId: string | undefined,
+    fallbackRoleIds?: unknown,
+): void {
     const guild = guildId ? stores.guild(String(guildId)) : undefined;
     if (!guild || !userId) {
         native.showToast?.("No server role color is available for this user.", "info");
@@ -15,13 +20,19 @@ function copyMemberRoleColor(guildId: string | undefined, userId: string | undef
     const uid = String(userId);
     const members: any[] = Array.isArray(guild.members) ? guild.members : [];
     const member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === uid);
-    const memberRoleIds = new Set<string>(Array.isArray(member?.roles) ? member.roles.map(String) : []);
+    const rawRoleIds = Array.isArray(member?.roles) && member.roles.length > 0
+        ? member.roles
+        : Array.isArray(fallbackRoleIds)
+            ? fallbackRoleIds
+            : [];
+    const memberRoleIds = new Set<string>(rawRoleIds.map(String));
     const coloredRole = (Array.isArray(guild.roles) ? guild.roles : [])
-        .filter((r: any) => r?.id && memberRoleIds.has(String(r.id)) && Number(r?.color ?? 0) > 0)
+        .filter((r: any) => r?.id && memberRoleIds.has(String(r.id)) && Number(r?.color || r?.colors?.primary_color || 0) > 0)
         .sort((a: any, b: any) => Number(b?.position ?? 0) - Number(a?.position ?? 0))[0];
 
     if (coloredRole) {
-        const hex = `#${(Number(coloredRole.color) & 0xffffff).toString(16).padStart(6, "0")}`;
+        const colorNum = Number(coloredRole.color || coloredRole.colors?.primary_color || 0);
+        const hex = `#${(colorNum & 0xffffff).toString(16).padStart(6, "0")}`;
         native.copyToClipboard?.(hex);
         native.showToast?.(`Copied role color ${hex} (${coloredRole.name}).`, "success");
         return;
@@ -32,7 +43,7 @@ function copyMemberRoleColor(guildId: string | undefined, userId: string | undef
 function syncProfileSection(enabled: boolean): void {
     removeProfileSection?.();
     removeProfileSection = null;
-    if (!enabled) return;
+    if (!running || !enabled) return;
 
     removeProfileSection = ui.profileSections.add("better-role-dot-profile", {
         icon: "icons/PaintPalette.svg",
@@ -52,7 +63,7 @@ const settings = definePluginSettings({
         restartNeeded: true,
         default: false,
         onChange(value) {
-            ui.messageDecorations.update("better-role-dot", { bothStyles: value });
+            if (running) ui.messageDecorations.update("better-role-dot", { bothStyles: value });
         },
     },
     copyRoleColorInProfilePopout: {
@@ -77,6 +88,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         cleanups.push(
             ui.messageDecorations.add("better-role-dot", {
                 icon: "icons/PaintPalette.svg",
@@ -87,7 +99,7 @@ definePlugin({
                     const guildId = event.guildId || (event.channelId ? String(stores.channel(event.channelId)?.guild_id ?? "") : undefined);
                     const msg = await getContextMessage(event);
                     const userId = msg?.author?.id ? String(msg.author.id) : event.userId;
-                    copyMemberRoleColor(guildId, userId);
+                    copyMemberRoleColor(guildId, userId, msg?.member?.roles);
                 },
             }),
         );
@@ -95,6 +107,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         while (cleanups.length) cleanups.pop()?.();
         removeProfileSection?.();
         removeProfileSection = null;

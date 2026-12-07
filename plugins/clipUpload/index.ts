@@ -2,6 +2,7 @@ const { definePlugin, ui, RestAPI, native } = equicord;
 
 const DISCORD_EPOCH = 1420070400000n;
 let removeMenu: (() => void) | null = null;
+let active = false;
 
 function createNonce(): string {
     return ((BigInt(Date.now()) - DISCORD_EPOCH) << 22n).toString();
@@ -18,6 +19,18 @@ function getClipTitleFromUrl(rawUrl: string): string {
     }
 }
 
+function getErrorMessage(error: unknown): string {
+    if (error instanceof Error && error.message) return error.message;
+    if (typeof error === "string" && error) return error;
+    if (error && typeof error === "object") {
+        const obj = error as { body?: { message?: unknown; }; text?: unknown; message?: unknown; };
+        if (typeof obj.body?.message === "string" && obj.body.message) return obj.body.message;
+        if (typeof obj.message === "string" && obj.message) return obj.message;
+        if (typeof obj.text === "string" && obj.text) return obj.text;
+    }
+    return "Failed to upload clip.";
+}
+
 definePlugin({
     name: "ClipUpload",
     description: "Adds a button to upload a local video file as a Discord clip.",
@@ -31,6 +44,7 @@ definePlugin({
     ],
 
     start() {
+        active = true;
         removeMenu = ui.contextMenus.add("channel-attach", {
             icon: "icons/CloudUpload.svg",
             id: "vc-upload-clip-file",
@@ -55,18 +69,24 @@ definePlugin({
                     body: `Send clip "${title}" to <#${channelId}>?\n\n${clip}`,
                     confirmText: "Upload",
                     onConfirm() {
+                        if (!active) return;
                         void RestAPI.post({
                             url: `/channels/${channelId}/messages`,
                             body: {
                                 content: clip,
                                 nonce: createNonce(),
+                                channel_id: channelId,
+                                sticker_ids: [],
+                                type: 0,
                             },
                         })
                             .then(() => {
+                                if (!active) return;
                                 native.showToast?.("Clip uploaded.", "success");
                             })
-                            .catch(() => {
-                                native.showToast?.("Failed to upload clip.", "danger");
+                            .catch((err: unknown) => {
+                                if (!active) return;
+                                native.showToast?.(getErrorMessage(err), "danger");
                             });
                     },
                 });
@@ -75,6 +95,7 @@ definePlugin({
     },
 
     stop() {
+        active = false;
         removeMenu?.();
         removeMenu = null;
     },

@@ -5,12 +5,14 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "Comma-separated list of words to block",
         default: "",
+        restartNeeded: true,
         onChange: () => compilePatterns(),
     },
     useRegex: {
         type: OptionType.BOOLEAN,
         description: "Use each value as a regular expression when checking message content (advanced)",
         default: false,
+        restartNeeded: true,
         onChange: () => compilePatterns(),
     },
     regexHelper: {
@@ -25,16 +27,19 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Whether to use a case sensitive search or not",
         default: false,
+        restartNeeded: true,
         onChange: () => compilePatterns(),
     },
     ignoreBlockedMessages: {
         type: OptionType.BOOLEAN,
         description: "Completely ignores (recent) new messages bar",
         default: true,
+        restartNeeded: true,
     },
 });
 
 let blockedKeywords: RegExp[] = [];
+let compiledSignature = "";
 let selfId: string | null = null;
 let testInput = "";
 
@@ -52,13 +57,18 @@ function escapeRegex(word: string): string {
 }
 
 function compilePatterns(): void {
-    const patterns = splitPatterns(settings.store.blockedWords);
-    const flags = settings.store.caseSensitive ? "" : "i";
+    const raw = String(settings.store.blockedWords ?? "");
+    const useRegex = Boolean(settings.store.useRegex);
+    const caseSensitive = Boolean(settings.store.caseSensitive);
+    compiledSignature = `${useRegex ? 1 : 0}:${caseSensitive ? 1 : 0}:${raw}`;
+
+    const patterns = splitPatterns(raw);
+    const flags = caseSensitive ? "" : "i";
     const compiled: RegExp[] = [];
     for (const pattern of patterns) {
         try {
             compiled.push(
-                settings.store.useRegex
+                useRegex
                     ? new RegExp(pattern, flags)
                     : new RegExp(`\\b${escapeRegex(pattern)}\\b`, flags),
             );
@@ -69,7 +79,13 @@ function compilePatterns(): void {
     blockedKeywords = compiled;
 }
 
+function ensureCompiled(): void {
+    const sig = `${settings.store.useRegex ? 1 : 0}:${settings.store.caseSensitive ? 1 : 0}:${String(settings.store.blockedWords ?? "")}`;
+    if (sig !== compiledSignature) compilePatterns();
+}
+
 function containsBlockedKeywords(msg: Record<string, any>): boolean {
+    ensureCompiled();
     if (blockedKeywords.length === 0) return false;
     const testField = (text: unknown) => typeof text === "string" && blockedKeywords.some(re => re.test(text));
     if (testField(msg.content)) return true;
@@ -111,12 +127,12 @@ function renderRegexHelper(): Equicord.UiNode | null {
     ];
 
     if (patterns.length === 0) {
-        children.push({ type: "notice", color: "warn", text: "No patterns configured." });
+        children.push({ type: "notice", color: "warn", text: "No patterns configured" });
     } else {
         for (const pattern of patterns) {
             try {
                 const re = new RegExp(pattern, flags);
-                const matched = testInput.length > 0 && re.test(testInput);
+                const matched = re.test(testInput);
                 children.push({
                     type: "card",
                     gap: 4,
@@ -154,7 +170,9 @@ function renderRegexHelper(): Equicord.UiNode | null {
 }
 
 function handleMessageEvent(data: Record<string, any>) {
-    if (!data || blockedKeywords.length === 0) return;
+    if (!data) return;
+    ensureCompiled();
+    if (blockedKeywords.length === 0) return;
     const myId = selfId ?? stores.me()?.id ?? null;
     if (myId && data.author?.id === myId) return;
     if (!containsBlockedKeywords(data)) return;
@@ -189,6 +207,7 @@ definePlugin({
 
     stop() {
         blockedKeywords = [];
+        compiledSignature = "";
         selfId = null;
         testInput = "";
     },

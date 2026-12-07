@@ -1,7 +1,7 @@
-const { definePlugin, styles } = equicord;
+const { definePlugin, styles, stores } = equicord;
 
 const STYLE_ID = "full-vc-pfp";
-const STYLE_CSS = `
+const BASE_CSS = `
 div[data-selenium-video-tile] div[role="img"] {
     width: 100% !important;
     height: 100% !important;
@@ -14,6 +14,43 @@ div[data-selenium-video-tile] div[role="img"] > * {
 }
 `;
 
+let started = false;
+
+function getUserAvatarUrl(userId: string, guildId?: string): string | null {
+    const user = stores.user(userId);
+    const hash = typeof user?.avatar === "string" && user.avatar ? user.avatar : null;
+    if (guildId && typeof user?.guild_avatar === "string" && user.guild_avatar) {
+        const ext = user.guild_avatar.startsWith("a_") ? "gif" : "webp";
+        return `https://cdn.discordapp.com/guilds/${guildId}/users/${userId}/avatars/${user.guild_avatar}.${ext}?size=1024`;
+    }
+    if (hash) {
+        const ext = hash.startsWith("a_") ? "gif" : "webp";
+        return `https://cdn.discordapp.com/avatars/${userId}/${hash}.${ext}?size=1024`;
+    }
+    const idx = /^\d+$/.test(userId) ? Number((BigInt(userId) >> 22n) % 6n) : 0;
+    return `https://cdn.discordapp.com/embed/avatars/${idx}.png`;
+}
+
+function syncVoiceStyles(): void {
+    if (!started) return;
+    const me = stores.me();
+    const myVoice = me?.id ? stores.voiceState(String(me.id)) : undefined;
+    const channelId = myVoice?.channel_id ? String(myVoice.channel_id) : "";
+    const rules: string[] = [];
+    if (channelId) {
+        const guildId = stores.channel(channelId)?.guild_id ? String(stores.channel(channelId)?.guild_id) : undefined;
+        for (const vs of stores.voiceChannelUsers(channelId)) {
+            const uid = vs?.user_id ? String(vs.user_id) : "";
+            if (!uid) continue;
+            const url = getUserAvatarUrl(uid, guildId);
+            if (url) {
+                rules.push(`div[data-selenium-video-tile][data-user-id="${uid}"] { --full-res-avatar: url("${url}"); }`);
+            }
+        }
+    }
+    styles.register(STYLE_ID, rules.length ? `${BASE_CSS}\n${rules.join("\n")}` : BASE_CSS);
+}
+
 definePlugin({
     name: "FullVCPFP",
     description: "Makes avatars take up the entire vc tile",
@@ -21,10 +58,21 @@ definePlugin({
     authors: [{ name: "mochie", id: "1043599230247374869" }],
 
     start() {
-        styles.register(STYLE_ID, STYLE_CSS);
+        started = true;
+        syncVoiceStyles();
     },
 
     stop() {
+        started = false;
         styles.unregister(STYLE_ID);
+    },
+
+    gateway: {
+        READY() {
+            syncVoiceStyles();
+        },
+        VOICE_STATE_UPDATE() {
+            syncVoiceStyles();
+        },
     },
 });

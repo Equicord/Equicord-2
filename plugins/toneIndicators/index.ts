@@ -3,6 +3,8 @@ import { getContextMessage } from "../viewRaw/messageContext";
 const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
 const DECO_ID = "tone-indicators";
+const MAX_ACCESSORIES = 200;
+const accessoryDisposers = new Map<string, () => void>();
 
 const BUILTIN_INDICATORS: Record<string, string> = {
     j: "Joking",
@@ -149,6 +151,47 @@ function extractTonesFromText(text: string): Array<{ code: string; meaning: stri
 
 let removeDeco: (() => void) | null = null;
 
+function disposeMessageAccessory(messageId: string): void {
+    const dispose = accessoryDisposers.get(messageId);
+    if (dispose) {
+        dispose();
+        accessoryDisposers.delete(messageId);
+    }
+}
+
+function attachToneAccessory(msg: Record<string, any>): void {
+    const messageId = typeof msg?.id === "string" ? msg.id : "";
+    const content = typeof msg?.content === "string" ? msg.content : "";
+    if (!messageId) return;
+    const found = content ? extractTonesFromText(content) : [];
+    if (!found.length) {
+        disposeMessageAccessory(messageId);
+        return;
+    }
+    disposeMessageAccessory(messageId);
+    if (accessoryDisposers.size >= MAX_ACCESSORIES) {
+        const oldest = accessoryDisposers.keys().next().value;
+        if (oldest !== undefined) disposeMessageAccessory(oldest);
+    }
+    const prefix = settings.store.prefix || "/";
+    const summary = found.map(t => `${prefix}${t.code}: ${t.meaning}`).join(" · ");
+    const dispose = ui.messageAccessories.add(
+        `tone-indicator-${messageId}`,
+        {
+            icon: "icons/ChatSmile.svg",
+            label: "Tone",
+            text: summary,
+            tooltip: summary,
+            onClick() {
+                const lines = found.map(t => `• ${prefix}${t.code} — ${t.meaning}`);
+                ui.modals.alert("Tone Indicators in Message", lines.join("\n"));
+            },
+        },
+        messageId,
+    );
+    accessoryDisposers.set(messageId, dispose);
+}
+
 definePlugin({
     name: "ToneIndicators",
     description: "Show tooltips for tone indicators like /srs, /gen, etc. in sent messages.",
@@ -172,8 +215,9 @@ definePlugin({
                     ui.modals.alert("Tone Indicators in Message", lines.join("\n"));
                     return;
                 }
-                const commonKeys = ["j", "hj", "s", "srs", "gen", "genq", "lh", "pos", "neg", "t", "nm", "p", "r", "hyp", "rh", "ot", "nj"];
-                const refLines = commonKeys.map(k => `• ${prefix}${k} — ${BUILTIN_INDICATORS[k]}`);
+                const refLines = Object.entries(BUILTIN_INDICATORS)
+                    .filter(([k]) => !k.startsWith("_"))
+                    .map(([k, v]) => `• ${prefix}${k} — ${v}`);
                 const customRaw = String(settings.store.customIndicators || "").trim();
                 if (customRaw) {
                     refLines.push("", `Custom: ${customRaw}`);
@@ -187,20 +231,47 @@ definePlugin({
     stop() {
         removeDeco?.();
         removeDeco = null;
+        for (const dispose of accessoryDisposers.values()) {
+            dispose();
+        }
+        accessoryDisposers.clear();
+    },
+
+    gateway: {
+        MESSAGE_CREATE(msg: Record<string, any>) {
+            attachToneAccessory(msg);
+        },
+        MESSAGE_UPDATE(msg: Record<string, any>) {
+            if (typeof msg?.content === "string") attachToneAccessory(msg);
+        },
+        MESSAGE_DELETE(data: Record<string, any>) {
+            if (typeof data?.id === "string") disposeMessageAccessory(data.id);
+        },
+        MESSAGE_DELETE_BULK(data: Record<string, any>) {
+            if (!Array.isArray(data?.ids)) return;
+            for (const id of data.ids) disposeMessageAccessory(String(id));
+        },
     },
 
     commands: [
         {
             name: "tone",
             description: "Look up the meaning of a tone indicator (e.g. /tone srs or /tone /genq)",
-            usage: "/tone <indicator>",
+            usage: "/tone <indicator|list>",
             execute(ctx) {
                 const raw = ctx.rawArgs.trim();
+                const prefix = settings.store.prefix || "/";
                 if (!raw) {
-                    messages.sendBotMessage(ctx.channelId, "Usage: /tone <indicator> (e.g. /tone srs, /tone genq, /tone lh)");
+                    messages.sendBotMessage(ctx.channelId, "Usage: /tone <indicator|list> (e.g. /tone srs, /tone genq, /tone lh)");
                     return { cancel: true };
                 }
-                const prefix = settings.store.prefix || "/";
+                if (raw.toLowerCase() === "list") {
+                    const entries = Object.entries(BUILTIN_INDICATORS)
+                        .filter(([k]) => !k.startsWith("_"))
+                        .map(([k, v]) => `${prefix}${k}=${v}`);
+                    messages.sendBotMessage(ctx.channelId, `Tone indicators: ${entries.join(", ")}`);
+                    return { cancel: true };
+                }
                 const code = stripLeadingPrefix(raw, prefix);
                 const meaning = lookupTone(raw);
                 messages.sendBotMessage(

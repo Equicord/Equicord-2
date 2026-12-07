@@ -101,6 +101,34 @@ function getChannelSlowmode(channelId: string): number {
     return typeof ch?.rate_limit_per_user === "number" ? ch.rate_limit_per_user : 0;
 }
 
+const PERM_ADMINISTRATOR = 1n << 3n;
+const PERM_MANAGE_CHANNELS = 1n << 4n;
+const PERM_MANAGE_MESSAGES = 1n << 13n;
+
+function canBypassSlowmode(channelId: string): boolean {
+    const ch = stores.channel(channelId);
+    const guildId = ch?.guild_id;
+    const meId = stores.me()?.id;
+    if (!guildId || !meId) return false;
+    const guild = stores.guild(guildId);
+    if (!guild) return false;
+    if (guild.owner_id && guild.owner_id === meId) return true;
+    const members: any[] = Array.isArray(guild.members) ? guild.members : [];
+    const meMember = members.find(m => m?.user?.id === meId || m?.id === meId);
+    const myRoleIds = new Set<string>([guildId, ...(Array.isArray(meMember?.roles) ? meMember.roles : [])]);
+    const roles: any[] = Array.isArray(guild.roles) ? guild.roles : [];
+    let perms = 0n;
+    for (const r of roles) {
+        if (r?.id && myRoleIds.has(String(r.id)) && r.permissions != null) {
+            try {
+                perms |= BigInt(r.permissions);
+            } catch {}
+        }
+    }
+    if ((perms & PERM_ADMINISTRATOR) !== 0n) return true;
+    return (perms & (PERM_MANAGE_MESSAGES | PERM_MANAGE_CHANNELS)) !== 0n;
+}
+
 function scheduleRemainingChunks(channelId: string, chunks: string[], delayMs: number): void {
     let index = 0;
     const total = chunks.length + 1;
@@ -163,16 +191,25 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { user?: { premium_type?: number }; guilds?: { channels?: unknown[] }[] }) {
+        READY(data: { user?: { premium_type?: number }; guilds?: { channels?: unknown[]; threads?: unknown[] }[] }) {
             if (typeof data?.user?.premium_type === "number") {
                 premiumType = data.user.premium_type;
             }
             if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) recordChannels(g?.channels);
+                for (const g of data.guilds) {
+                    recordChannels(g?.channels);
+                    recordChannels(g?.threads);
+                }
             }
         },
-        GUILD_CREATE(data: { channels?: unknown[] }) {
+        USER_UPDATE(data: { premium_type?: number }) {
+            if (typeof data?.premium_type === "number") {
+                premiumType = data.premium_type;
+            }
+        },
+        GUILD_CREATE(data: { channels?: unknown[]; threads?: unknown[] }) {
             recordChannels(data?.channels);
+            recordChannels(data?.threads);
         },
         CHANNEL_CREATE(data: { id?: string; rate_limit_per_user?: number }) {
             if (typeof data?.id === "string" && typeof data.rate_limit_per_user === "number") {
@@ -184,6 +221,16 @@ definePlugin({
                 channelSlowmodes.set(data.id, data.rate_limit_per_user);
             }
         },
+        THREAD_CREATE(data: { id?: string; rate_limit_per_user?: number }) {
+            if (typeof data?.id === "string" && typeof data.rate_limit_per_user === "number") {
+                channelSlowmodes.set(data.id, data.rate_limit_per_user);
+            }
+        },
+        THREAD_UPDATE(data: { id?: string; rate_limit_per_user?: number }) {
+            if (typeof data?.id === "string" && typeof data.rate_limit_per_user === "number") {
+                channelSlowmodes.set(data.id, data.rate_limit_per_user);
+            }
+        },
     },
 
     onBeforeMessageSend(channelId, message) {
@@ -191,7 +238,8 @@ definePlugin({
         if (!message.content || message.content.length <= limit) return;
 
         const slowmode = getChannelSlowmode(channelId);
-        if (slowmode > 0 && (!settings.store.splitInSlowmode || slowmode > settings.store.slowmodeMax)) {
+        const bypass = canBypassSlowmode(channelId);
+        if (slowmode > 0 && !bypass && (!settings.store.splitInSlowmode || slowmode > settings.store.slowmodeMax)) {
             native.showToast?.("Cannot split this message because of the channel's slowmode.", "critical");
             return { cancel: true };
         }
@@ -200,7 +248,9 @@ definePlugin({
         if (chunks.length <= 1) return;
 
         const configuredDelay = Math.max(0.5, Number(settings.store.sendDelay) || 1) * 1000;
-        const delayMs = slowmode > 0 ? Math.max(configuredDelay, slowmode * 1000 + SLOWMODE_BUFFER_MS) : configuredDelay;
+        const delayMs = slowmode > 0 && !bypass
+            ? Math.max(configuredDelay, slowmode * 1000 + SLOWMODE_BUFFER_MS)
+            : configuredDelay;
 
         scheduleRemainingChunks(channelId, chunks.slice(1), delayMs);
         message.content = chunks[0];

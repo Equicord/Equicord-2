@@ -1,9 +1,33 @@
-const { OptionType, definePlugin, definePluginSettings, storage, RestAPI, messages, native, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, styles, RestAPI, messages, native, ui } = equicord;
+
+const STATUS_PRESETS_CSS = `
+.vc-sp-disabled {
+    opacity: 0.5;
+}
+.vc-sp-icon {
+    transform: rotate(45deg);
+    width: 16px;
+    height: 16px;
+    color: var(--interactive-normal);
+    opacity: 0;
+}
+[data-menu-item="true"]:hover .vc-sp-icon {
+    opacity: 1;
+}
+[data-menu-item="true"]:hover .vc-sp-icon:hover {
+    color: var(--status-danger);
+}
+[data-menu-item="true"][id^="sp-custom-status-submenu"] img.emoji {
+    width: 16px !important;
+    height: 16px !important;
+}
+`;
 
 interface StatusPreset {
     text: string;
     status: string;
     emojiName?: string;
+    emojiId?: string;
     clearAfter?: "NEVER" | "TODAY" | "30M" | "1H" | "4H";
 }
 
@@ -14,6 +38,17 @@ let draftEmoji = "";
 let draftStatus = "online";
 let draftClearAfter: StatusPreset["clearAfter"] = "NEVER";
 let removeUserArea: (() => void) | null = null;
+let disposeStyle: (() => void) | null = null;
+
+function parseEmojiInput(raw: string): { emojiName?: string; emojiId?: string } {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    const custom = /^<a?:([A-Za-z0-9_~]+):(\d+)>$/.exec(trimmed);
+    if (custom) {
+        return { emojiName: custom[1], emojiId: custom[2] };
+    }
+    return { emojiName: trimmed };
+}
 
 function loadPresets(): Record<string, StatusPreset> {
     const raw = storage.get<unknown>(STORAGE_KEY, {});
@@ -41,12 +76,19 @@ function computeExpiresAt(clearAfter?: StatusPreset["clearAfter"]): string | und
 }
 
 function applyPreset(name: string, preset: StatusPreset): void {
+    const premiumType = Number(stores.me()?.premium_type ?? 0);
+    if (preset.emojiId && premiumType === 0) {
+        native.showToast?.(`Preset "${name}" uses a custom emoji that requires Nitro.`, "warning");
+        return;
+    }
+
     const expiresAt = computeExpiresAt(preset.clearAfter);
-    const hasCustom = Boolean(preset.text || preset.emojiName);
+    const hasCustom = Boolean(preset.text || preset.emojiName || preset.emojiId);
     const customStatus: Record<string, Equicord.Json> | null = hasCustom
         ? {
             text: preset.text || "",
             ...(preset.emojiName ? { emoji_name: preset.emojiName } : {}),
+            ...(preset.emojiId ? { emoji_id: preset.emojiId } : {}),
             ...(expiresAt ? { expires_at: expiresAt } : {}),
         }
         : null;
@@ -148,10 +190,12 @@ const settings = definePluginSettings({
             else if (action === "draftClearAfter" && value) draftClearAfter = value as StatusPreset["clearAfter"];
             else if (action === "save" && draftName) {
                 const map = loadPresets();
+                const parsedEmoji = parseEmojiInput(draftEmoji);
                 map[draftName] = {
                     text: draftText.trim(),
                     status: draftStatus,
-                    ...(draftEmoji ? { emojiName: draftEmoji } : {}),
+                    ...(parsedEmoji.emojiName ? { emojiName: parsedEmoji.emojiName } : {}),
+                    ...(parsedEmoji.emojiId ? { emojiId: parsedEmoji.emojiId } : {}),
                     ...(draftClearAfter && draftClearAfter !== "NEVER" ? { clearAfter: draftClearAfter } : {}),
                 };
                 savePresets(map);
@@ -182,6 +226,7 @@ definePlugin({
     settings,
 
     start() {
+        disposeStyle = styles.register("status-presets", STATUS_PRESETS_CSS);
         removeUserArea = ui.userArea.add("status-presets", {
             icon: "icons/UserStatus.svg",
             tooltip: "Status Presets",
@@ -206,6 +251,8 @@ definePlugin({
     },
 
     stop() {
+        disposeStyle?.();
+        disposeStyle = null;
         removeUserArea?.();
         removeUserArea = null;
         draftName = "";
@@ -218,8 +265,8 @@ definePlugin({
     commands: [
         {
             name: "status",
-            description: "Apply a saved status preset, clear custom status, or list presets",
-            usage: "<preset|clear|list>",
+            description: "Apply a saved status preset, save/delete presets, clear custom status, or list presets",
+            usage: "<preset|list|clear|save <name> <text>|delete <name>>",
             execute(ctx) {
                 const name = ctx.rawArgs.trim();
                 const presets = loadPresets();
@@ -237,6 +284,27 @@ definePlugin({
                     RestAPI.patch({ url: "/users/@me/settings", body: { custom_status: null } })
                         .then(() => native.showToast?.("Cleared custom status.", "success"))
                         .catch(() => native.showToast?.("Failed to clear custom status.", "critical"));
+                    return { cancel: true };
+                }
+                const [sub, key, ...rest] = ctx.args;
+                if (sub?.toLowerCase() === "save" && key) {
+                    const text = rest.join(" ").trim();
+                    presets[key] = {
+                        text,
+                        status: stores.status()?.status || "online",
+                    };
+                    savePresets(presets);
+                    native.showToast?.("Successfully Saved Status", "success");
+                    return { cancel: true };
+                }
+                if (sub?.toLowerCase() === "delete" && key) {
+                    if (presets[key]) {
+                        delete presets[key];
+                        savePresets(presets);
+                        native.showToast?.(`Deleted status preset "${key}".`, "success");
+                    } else {
+                        native.showToast?.(`StatusPresets: unknown preset "${key}".`, "warning");
+                    }
                     return { cancel: true };
                 }
                 const preset = presets[name];

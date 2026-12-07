@@ -46,6 +46,15 @@ async function handleVoiceIndicatorClick(event: Equicord.UiClickEvent): Promise<
     const ch = stores.channel(channelId);
     const guild = vs.guild_id ? stores.guild(String(vs.guild_id)) : undefined;
     const occupants = stores.voiceChannelUsers(channelId);
+    const occupantNames = occupants
+        .slice(0, 13)
+        .map(o => {
+            const uid = String(o?.user_id ?? o?.id ?? "");
+            const u = uid ? stores.user(uid) : undefined;
+            return u?.global_name || u?.username || uid;
+        })
+        .filter(Boolean);
+    const overflow = occupants.length > 13 ? ` +${occupants.length - 13} more` : "";
     const flags: string[] = [];
     if (vs.self_mute || vs.mute) flags.push("Muted");
     if (vs.self_deaf || vs.deaf) flags.push("Deafened");
@@ -54,7 +63,7 @@ async function handleVoiceIndicatorClick(event: Equicord.UiClickEvent): Promise<
     const chName = ch?.name || channelId;
     const lines = [
         `Channel: ${chName}${guild?.name ? ` (${guild.name})` : ""}`,
-        `Participants: ${occupants.length}`,
+        `Participants (${occupants.length}): ${occupantNames.length ? `${occupantNames.join(", ")}${overflow}` : occupants.length}`,
         ...(flags.length ? [`Status: ${flags.join(", ")}`] : []),
     ];
     ui.modals.confirm({

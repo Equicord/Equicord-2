@@ -144,16 +144,17 @@ function effectivePermissions(guildId: string, userId: string, roles: Role[], ov
 
 function describeGrantedPermissions(memberRoles: Role[], isOwner: boolean): string {
     const ordered = sortUserRoles(memberRoles);
-    const grants: string[] = [];
-    if (isOwner) grants.push("SERVER_OWNER (Owner)");
+    const grants: { text: string; position: number; }[] = [];
+    if (isOwner) grants.push({ text: "SERVER_OWNER (Owner)", position: Infinity });
     for (const [bitKey, name] of Object.entries(PERMISSION_NAMES)) {
         const bit = 1n << BigInt(bitKey);
         const grantingRole = ordered.find(role => (bits(role.permissions) & bit) === bit);
         if (grantingRole) {
-            grants.push(`${name} (${grantingRole.name})`);
+            grants.push({ text: `${name} (${grantingRole.name})`, position: grantingRole.position });
         }
     }
-    return grants.join(", ") || "None";
+    grants.sort((a, b) => b.position - a.position);
+    return grants.map(g => g.text).join(", ") || "None";
 }
 
 async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "channel" | "user") {
@@ -182,9 +183,16 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
 
     if (scope === "channel") {
         const lines = overwrites.map(item => {
-            const label = item.type === 0
-                ? roles.find(role => role.id === item.id)?.name ?? "Unknown Role"
-                : stores.user(item.id)?.username ?? "Unknown User";
+            let label: string;
+            if (item.type === 0) {
+                label = roles.find(role => role.id === item.id)?.name ?? "Unknown Role";
+            } else {
+                const cachedMember = guild?.members?.find((m: any) => m?.user?.id === item.id || m?.user_id === item.id);
+                label = stores.user(item.id)?.username
+                    ?? cachedMember?.nick
+                    ?? cachedMember?.user?.username
+                    ?? "Unknown User";
+            }
             return `${label} (${item.id})\nAllowed: ${describe(item.allow)}\nDenied: ${describe(item.deny)}`;
         });
         ui.modals.alert(`Permissions — ${channel?.name || event.channelId || guildId}`, lines.join("\n\n") || "No channel permission overwrites.");
@@ -209,6 +217,7 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
         const sortLabel = settings.store.permissionsSortOrder === PermissionsSortOrder.LowestRole ? "Lowest Role" : "Highest Role";
         const grantedSummary = `Granted by (${sortLabel}): ${describeGrantedPermissions(memberRoles, isOwner)}`;
         const sourceRoles = sortUserRoles(memberRoles).map(role => `${role.name}: ${describe(role.permissions)}`);
+        if (isOwner) sourceRoles.unshift(`@owner: ${describe(ALL_PERMISSIONS)}`);
         const heading = permissionChannel?.name ? `Effective permissions in #${permissionChannel.name}` : "Server permissions";
         const summary = `${heading}: ${describe(effective)}`;
         ui.modals.alert(`Permissions — ${title}`, [summary, grantedSummary, ...sourceRoles].join("\n\n"));

@@ -280,6 +280,43 @@ definePlugin({
         }
     },
 
+    gatewayBefore: {
+        READY(data: Record<string, any>) {
+            if (!settings.store.noOnboarding || !Array.isArray(data?.guilds)) return;
+            let changed = false;
+            const meId = data.user?.id;
+            for (const g of data.guilds) {
+                if (g?.properties?.features && Array.isArray(g.properties.features)) {
+                    const idx = g.properties.features.indexOf("ONBOARDING");
+                    if (idx >= 0) {
+                        g.properties.features.splice(idx, 1);
+                        changed = true;
+                    }
+                }
+                if (Array.isArray(g?.members) && meId) {
+                    const self = g.members.find((m: any) => m?.user?.id === meId);
+                    if (self && ((Number(self.flags ?? 0) & 2) === 0)) {
+                        self.flags = Number(self.flags ?? 0) | 2;
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) return data;
+        },
+        GUILD_CREATE(data: Record<string, any>) {
+            if (!settings.store.noOnboarding || !data || typeof data !== "object") return;
+            let changed = false;
+            if (Array.isArray(data.features)) {
+                const idx = data.features.indexOf("ONBOARDING");
+                if (idx >= 0) {
+                    data.features.splice(idx, 1);
+                    changed = true;
+                }
+            }
+            if (changed) return data;
+        },
+    },
+
     commands: [
         {
             name: "refreshcmds",

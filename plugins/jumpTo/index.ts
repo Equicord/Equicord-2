@@ -95,10 +95,10 @@ definePlugin({
             );
         }
         cleanups.push(
-            ui.contextMenus.add("user-context", { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-user-first", label: "Jump To First DM", onClick: event => jumpToDm(event, jumpToFirst) }),
-            ui.contextMenus.add("user-context", { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-user-last", label: "Jump To Last DM", onClick: event => jumpToDm(event, jumpToLast) }),
-            ui.contextMenus.add("message", { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-author-first", label: "Jump To Author's First Message", onClick: event => jumpToMessageAuthor(event, true) }),
-            ui.contextMenus.add("message", { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-author-last", label: "Jump To Author's Last Message", onClick: event => jumpToMessageAuthor(event, false) }),
+            ui.contextMenus.add("user-context", { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-first", label: "Jump To First Message", onClick: event => jumpToDm(event, jumpToFirst) }),
+            ui.contextMenus.add("user-context", { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-last", label: "Jump To Last Message", onClick: event => jumpToDm(event, jumpToLast) }),
+            ui.contextMenus.add("message", { icon: "icons/ArrowLargeUp.svg", id: "vc-jump-to-first-user", label: "Jump To First Message", onClick: event => jumpToMessageAuthor(event, true) }),
+            ui.contextMenus.add("message", { icon: "icons/ArrowLargeDown.svg", id: "vc-jump-to-last-user", label: "Jump To Last Message", onClick: event => jumpToMessageAuthor(event, false) }),
         );
     },
 
@@ -110,11 +110,36 @@ definePlugin({
         {
             name: "jumpto",
             description: "Build or fetch a jump link to the first or last message in this channel",
-            usage: "/jumpto [first|last]",
+            usage: "/jumpto [first|last|user <userId> [first|last]]",
             execute(ctx) {
                 const mode = (ctx.args[0] || "first").toLowerCase();
                 const ch = stores.channel(ctx.channelId);
                 const guildId: string | null = ch?.guild_id ?? null;
+
+                if (mode === "user") {
+                    const userId = ctx.args[1]?.replace(/\D/g, "");
+                    const first = (ctx.args[2] || "first").toLowerCase() !== "last";
+                    if (!userId || !guildId) {
+                        messages.sendBotMessage(ctx.channelId, "Usage: /jumpto user <userId> [first|last] (inside a server channel)");
+                        return { cancel: true };
+                    }
+                    void RestAPI.get<{ messages?: { id: string; author?: { id?: string; }; }[][]; }>({
+                        url: `/guilds/${guildId}/messages/search`,
+                        query: { channel_id: ctx.channelId, author_id: userId, sort_by: "timestamp", sort_order: first ? "asc" : "desc" },
+                    }).then(res => {
+                        const target = res.body?.messages?.flat().find(m => m.author?.id === userId) ?? res.body?.messages?.[0]?.[0];
+                        if (!target?.id) {
+                            messages.sendBotMessage(ctx.channelId, "No messages found from this user in this channel.");
+                            return;
+                        }
+                        const url = buildMessageUrl(guildId, ctx.channelId, String(target.id));
+                        native.copyToClipboard?.(url);
+                        messages.sendBotMessage(ctx.channelId, `User's ${first ? "first" : "last"} message link: ${url}`);
+                    }).catch(() => {
+                        messages.sendBotMessage(ctx.channelId, "Failed to search for messages.");
+                    });
+                    return { cancel: true };
+                }
 
                 if (mode === "first") {
                     const url = buildMessageUrl(guildId, ctx.channelId, "0");

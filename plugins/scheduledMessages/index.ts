@@ -11,9 +11,11 @@ interface ScheduledItem {
 const STORAGE_KEY = "scheduledQueue";
 const DISCORD_EPOCH = 1420070400000n;
 
+let running = false;
 let timerId: number | null = null;
 let isProcessing = false;
 let scheduleMode = false;
+let removeAccessory: (() => void) | null = null;
 const sentTimestamps = new Map<string, number[]>();
 const cleanups: (() => void)[] = [];
 
@@ -36,10 +38,65 @@ function saveQueue(items: ScheduledItem[]): void {
     storage.set(STORAGE_KEY, items as unknown as Equicord.Json);
 }
 
+function safeFormatDateTime(ms: number): string {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return String(ms);
+    try {
+        return d.toLocaleString();
+    } catch {
+        return d.toISOString();
+    }
+}
+
+function safeFormatTime(ms: number): string {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return String(ms);
+    try {
+        return d.toLocaleTimeString();
+    } catch {
+        return d.toISOString().slice(11, 19);
+    }
+}
+
+function formatRemaining(sendAt: number): string {
+    const timeLeft = sendAt - Date.now();
+    if (timeLeft <= 0) return "";
+    const mins = Math.floor(timeLeft / 60_000);
+    const hrs = Math.floor(mins / 60);
+    const days = Math.floor(hrs / 24);
+    if (days > 0) return ` (${days}d ${hrs % 24}h remaining)`;
+    if (hrs > 0) return ` (${hrs}h ${mins % 60}m remaining)`;
+    return ` (${mins}m remaining)`;
+}
+
 function getChannelLabel(channelId: string): string {
     const ch = stores.channel(channelId);
-    if (ch?.name) return `#${ch.name}`;
+    if (!ch) return `#${channelId}`;
+    if (ch.type === 1) {
+        const recip = Array.isArray(ch.recipients) ? ch.recipients[0] : undefined;
+        const user = typeof recip === "string" ? stores.user(recip) : recip;
+        return String(user?.global_name || user?.username || "DM");
+    }
+    if (ch.type === 3) {
+        return String(ch.name || "Group DM");
+    }
+    if (ch.name) return `#${ch.name}`;
     return `#${channelId}`;
+}
+
+function syncPhantomAccessory(): void {
+    removeAccessory?.();
+    removeAccessory = null;
+    if (!running || !settings.store.showPhantomMessages) return;
+    const queue = loadQueue();
+    if (!queue.length) return;
+    const next = queue[0];
+    removeAccessory = ui.messageAccessories.add("scheduled-messages-phantom", {
+        icon: "icons/PaperClock.svg",
+        label: `Scheduled (${queue.length}) · Next: ${safeFormatTime(next.sendAt)}${formatRemaining(next.sendAt)}`,
+        tooltip: "Click to view scheduled messages",
+        onClick: openViewScheduledModal,
+    });
 }
 
 function parseScheduleTime(spec: string): number | null {
@@ -95,7 +152,28 @@ function scheduleMessage(channelId: string, content: string, sendAt: number): { 
     };
     queue.push(item);
     saveQueue(queue);
+    syncPhantomAccessory();
     return { ok: true, item };
+}
+
+function rescheduleMessage(id: string, sendAt: number): { ok: boolean; error?: string; item?: ScheduledItem; } {
+    const queue = loadQueue();
+    const target = queue.find(m => m.id === id);
+    if (!target) return { ok: false, error: `Scheduled message "${id}" not found.` };
+    if (sendAt <= Date.now()) return { ok: false, error: "Please select a future date and time." };
+
+    const maxPerMin = Math.max(1, Number(settings.store.maxMessagesPerMinute) || 3);
+    const minuteStart = Math.floor(sendAt / 60_000) * 60_000;
+    const bucketCount = queue.filter(
+        m => m.id !== id && m.channelId === target.channelId && m.sendAt >= minuteStart && m.sendAt < minuteStart + 60_000,
+    ).length;
+    if (bucketCount >= maxPerMin) {
+        return { ok: false, error: `Maximum of ${maxPerMin} messages per channel per minute reached.` };
+    }
+    target.sendAt = sendAt;
+    saveQueue(queue);
+    syncPhantomAccessory();
+    return { ok: true, item: target };
 }
 
 async function sendItem(item: ScheduledItem): Promise<boolean> {
@@ -120,7 +198,7 @@ async function sendItem(item: ScheduledItem): Promise<boolean> {
 }
 
 async function checkDueMessages(): Promise<void> {
-    if (isProcessing) return;
+    if (!running || isProcessing) return;
     isProcessing = true;
     try {
         const now = Date.now();
@@ -148,7 +226,9 @@ async function checkDueMessages(): Promise<void> {
 
         if (due.length > 0) {
             saveQueue(remaining);
+            syncPhantomAccessory();
             for (const item of due) {
+                if (!running) break;
                 await sendItem(item);
             }
         }
@@ -162,6 +242,7 @@ function restartScheduler(): void {
         clearInterval(timerId);
         timerId = null;
     }
+    if (!running) return;
     const sec = Math.max(5, Number(settings.store.checkIntervalSeconds) || 10);
     timerId = setInterval(() => { void checkDueMessages(); }, sec * 1000);
 }
@@ -176,17 +257,18 @@ function openViewScheduledModal(): void {
         return;
     }
     const lines = queue.map(item =>
-        `• [${item.id}] ${getChannelLabel(item.channelId)} @ ${new Date(item.sendAt).toLocaleString()}\n  ${item.content.slice(0, 120)}`,
+        `• [${item.id}] ${getChannelLabel(item.channelId)} @ ${safeFormatDateTime(item.sendAt)}${formatRemaining(item.sendAt)}\n  ${item.content.slice(0, 120)}`,
     );
     ui.modals.confirm({
         title: `Scheduled Messages (${queue.length})`,
         body: [
             lines.join("\n\n"),
-            "Commands: /schedule sendnow <id> · /schedule cancel <id> · /schedule clear",
+            "Commands: /schedule sendnow <id> · /schedule reschedule <id> <time> · /schedule cancel <id> · /schedule clear",
         ].join("\n\n"),
         confirmText: "Clear All",
         onConfirm() {
             saveQueue([]);
+            syncPhantomAccessory();
             native.showToast?.("Cleared all scheduled messages.", "info");
         },
     });
@@ -225,6 +307,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show scheduled messages as phantom messages in chat.",
         default: true,
+        onChange: () => syncPhantomAccessory(),
     },
 });
 
@@ -239,6 +322,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         cleanups.push(
             ui.chatButtons.add("scheduled-messages-toggle", {
                 icon: "icons/Calendar.svg",
@@ -264,17 +348,21 @@ definePlugin({
                 onClick: openViewScheduledModal,
             }),
         );
+        syncPhantomAccessory();
         void checkDueMessages();
         restartScheduler();
     },
 
     stop() {
+        running = false;
         if (timerId !== null) {
             clearInterval(timerId);
             timerId = null;
         }
         scheduleMode = false;
         sentTimestamps.clear();
+        removeAccessory?.();
+        removeAccessory = null;
         while (cleanups.length) cleanups.pop()?.();
     },
 
@@ -293,7 +381,7 @@ definePlugin({
         }
         if (settings.store.showNotifications) {
             native.showToast?.(
-                `Scheduled message [${res.item!.id}] for ${new Date(sendAt).toLocaleTimeString()} (5m).`,
+                `Scheduled message [${res.item!.id}] for ${safeFormatTime(sendAt)} (5m).`,
                 "success",
             );
         }
@@ -304,7 +392,7 @@ definePlugin({
         {
             name: "schedule",
             description: "Schedule a message or manage scheduled messages",
-            usage: "/schedule <delay|HH:MM> <message> | /schedule list | /schedule sendnow <id> | /schedule cancel <id> | /schedule clear",
+            usage: "/schedule <delay|HH:MM> <message> | /schedule list | /schedule sendnow <id> | /schedule reschedule <id> <delay|HH:MM> | /schedule cancel <id> | /schedule clear",
             execute(ctx) {
                 const sub = (ctx.args[0] || "").trim();
                 const subLower = sub.toLowerCase();
@@ -316,13 +404,14 @@ definePlugin({
                         ctx.channelId,
                         queue.length === 0
                             ? "No scheduled messages pending."
-                            : queue.map(m => `[${m.id}] ${getChannelLabel(m.channelId)} @ ${new Date(m.sendAt).toLocaleTimeString()}: ${m.content}`).join("\n"),
+                            : queue.map(m => `[${m.id}] ${getChannelLabel(m.channelId)} @ ${safeFormatTime(m.sendAt)}${formatRemaining(m.sendAt)}: ${m.content}`).join("\n"),
                     );
                     return { cancel: true };
                 }
 
                 if (subLower === "clear") {
                     saveQueue([]);
+                    syncPhantomAccessory();
                     native.showToast?.("Cleared all scheduled messages.", "info");
                     return { cancel: true };
                 }
@@ -335,7 +424,25 @@ definePlugin({
                         messages.sendBotMessage(ctx.channelId, `Scheduled message "${id}" not found.`);
                     } else {
                         saveQueue(next);
+                        syncPhantomAccessory();
                         native.showToast?.(`Canceled scheduled message ${id}.`, "info");
+                    }
+                    return { cancel: true };
+                }
+
+                if (subLower === "reschedule") {
+                    const id = (ctx.args[1] || "").trim();
+                    const timeSpec = (ctx.args[2] || "").trim();
+                    const newSendAt = timeSpec ? parseScheduleTime(timeSpec) : null;
+                    if (!id || newSendAt === null) {
+                        messages.sendBotMessage(ctx.channelId, "Usage: /schedule reschedule <id> <delay|HH:MM|ISO>");
+                        return { cancel: true };
+                    }
+                    const res = rescheduleMessage(id, newSendAt);
+                    if (!res.ok) {
+                        native.showToast?.(res.error || "Could not reschedule message.", "danger");
+                    } else if (settings.store.showNotifications) {
+                        native.showToast?.(`Rescheduled [${id}] for ${safeFormatDateTime(newSendAt)}.`, "success");
                     }
                     return { cancel: true };
                 }
@@ -349,6 +456,7 @@ definePlugin({
                         return { cancel: true };
                     }
                     saveQueue(queue.filter(m => m.id !== id));
+                    syncPhantomAccessory();
                     void sendItem(target);
                     return { cancel: true };
                 }
@@ -366,7 +474,7 @@ definePlugin({
                     return { cancel: true };
                 }
                 if (settings.store.showNotifications) {
-                    native.showToast?.(`Scheduled message [${res.item!.id}] for ${new Date(sendAt).toLocaleString()}.`, "success");
+                    native.showToast?.(`Scheduled message [${res.item!.id}] for ${safeFormatDateTime(sendAt)}.`, "success");
                 }
                 return { cancel: true };
             },

@@ -21,11 +21,13 @@ const MEMBER_LIST_CSS = `.vc-banners-everywhere-memberlist {
     z-index: 1;
 }`;
 
+let running = false;
 let bannerCache: Record<string, string> = {};
 let removeSlot: (() => void) | null = null;
 let removeStyle: (() => void) | null = null;
 
 function syncSlot(): void {
+    if (!removeSlot) return;
     ui.memberList.update(SLOT_ID, {
         tooltip: settings.store.animate ? "Member List Banners (Animated)" : "Member List Banners",
         active: settings.store.animate,
@@ -35,10 +37,28 @@ function syncSlot(): void {
     });
 }
 
-function cacheBanner(userId: string, url: string): void {
-    if (!userId || !url || bannerCache[userId] === url) return;
-    bannerCache[userId] = url;
+function cacheBanner(cacheKey: string, url: string): void {
+    if (!cacheKey || !url || bannerCache[cacheKey] === url) return;
+    bannerCache[cacheKey] = url;
     void dataStore.set(DATASTORE_KEY, bannerCache);
+}
+
+function cacheUserBanner(user: Record<string, any> | undefined): void {
+    if (typeof user?.id === "string" && typeof user?.banner === "string" && user.banner) {
+        const ext = user.banner.startsWith("a_") ? "gif" : "png";
+        cacheBanner(user.id, `https://cdn.discordapp.com/banners/${user.id}/${user.banner}.${ext}?size=1024`);
+    }
+}
+
+function cacheMemberBanner(member: Record<string, any> | undefined, guildId?: string): void {
+    if (!member) return;
+    cacheUserBanner(member.user);
+    const uid = member.user?.id ?? member.user_id;
+    const gid = guildId ?? member.guild_id;
+    if (typeof uid === "string" && typeof gid === "string" && typeof member.banner === "string" && member.banner) {
+        const ext = member.banner.startsWith("a_") ? "gif" : "png";
+        cacheBanner(`${gid}:${uid}`, `https://cdn.discordapp.com/guilds/${gid}/users/${uid}/banners/${member.banner}.${ext}?size=1024`);
+    }
 }
 
 function formatBannerUrl(url: string): string {
@@ -96,11 +116,14 @@ async function inspectMemberBanner(event: Equicord.UiClickEvent): Promise<void> 
     syncSlot();
 
     let bannerUrl = "";
+    const guildCacheKey = event.guildId ? `${event.guildId}:${userId}` : "";
     if (bannerHash) {
         const rawExt = bannerHash.startsWith("a_") ? "gif" : "png";
         const rawUrl = `https://cdn.discordapp.com${bannerPath}/${bannerHash}.${rawExt}?size=1024`;
-        cacheBanner(userId, rawUrl);
+        cacheBanner(bannerPath.startsWith("/guilds/") && guildCacheKey ? guildCacheKey : userId, rawUrl);
         bannerUrl = formatBannerUrl(rawUrl);
+    } else if (guildCacheKey && bannerCache[guildCacheKey]) {
+        bannerUrl = formatBannerUrl(bannerCache[guildCacheKey]);
     } else if (bannerCache[userId]) {
         bannerUrl = formatBannerUrl(bannerCache[userId]);
     }
@@ -141,9 +164,8 @@ definePlugin({
     ],
     settings,
 
-    async start() {
-        const saved = await dataStore.get<Record<string, string>>(DATASTORE_KEY).catch(() => undefined);
-        bannerCache = saved && typeof saved === "object" ? { ...saved } : {};
+    start() {
+        running = true;
         removeStyle = styles.register(STYLE_ID, MEMBER_LIST_CSS);
         removeSlot = ui.memberList.add(SLOT_ID, {
             icon: "icons/Image.svg",
@@ -157,10 +179,18 @@ definePlugin({
                 void inspectMemberBanner(event);
             },
         });
+        void dataStore.get<Record<string, string>>(DATASTORE_KEY)
+            .then(saved => {
+                if (!running || !saved || typeof saved !== "object") return;
+                bannerCache = { ...saved, ...bannerCache };
+            })
+            .catch(() => {});
     },
 
     stop() {
+        running = false;
         void dataStore.set(DATASTORE_KEY, bannerCache);
+        bannerCache = {};
         removeSlot?.();
         removeSlot = null;
         removeStyle?.();
@@ -168,11 +198,43 @@ definePlugin({
     },
 
     gateway: {
-        USER_UPDATE(user: Record<string, any>) {
-            if (typeof user?.id === "string" && typeof user?.banner === "string" && user.banner) {
-                const ext = user.banner.startsWith("a_") ? "gif" : "png";
-                cacheBanner(user.id, `https://cdn.discordapp.com/banners/${user.id}/${user.banner}.${ext}?size=1024`);
+        READY(data: Record<string, any>) {
+            cacheUserBanner(data?.user);
+            if (Array.isArray(data?.users)) {
+                for (const u of data.users) cacheUserBanner(u);
             }
+            if (Array.isArray(data?.guilds)) {
+                for (const g of data.guilds) {
+                    if (Array.isArray(g?.members)) {
+                        for (const m of g.members) cacheMemberBanner(m, g.id);
+                    }
+                }
+            }
+        },
+        GUILD_CREATE(g: Record<string, any>) {
+            if (Array.isArray(g?.members)) {
+                for (const m of g.members) cacheMemberBanner(m, g.id);
+            }
+        },
+        GUILD_MEMBER_ADD(m: Record<string, any>) {
+            cacheMemberBanner(m);
+        },
+        GUILD_MEMBER_UPDATE(m: Record<string, any>) {
+            cacheMemberBanner(m);
+        },
+        GUILD_MEMBERS_CHUNK(data: Record<string, any>) {
+            if (Array.isArray(data?.members)) {
+                for (const m of data.members) cacheMemberBanner(m, data.guild_id);
+            }
+        },
+        MESSAGE_CREATE(msg: Record<string, any>) {
+            cacheUserBanner(msg?.author);
+            if (msg?.member && msg?.guild_id) {
+                cacheMemberBanner({ ...msg.member, user: msg.author }, msg.guild_id);
+            }
+        },
+        USER_UPDATE(user: Record<string, any>) {
+            cacheUserBanner(user);
         },
     },
 });

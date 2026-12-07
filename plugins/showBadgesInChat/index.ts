@@ -221,9 +221,9 @@ function classifyRegisteredBadge(badge: Equicord.ProfileBadge): BadgeGroupKey | 
     return null;
 }
 
-function collectUserBadges(userId: string): string[] {
+function collectUserBadges(userId: string, fallbackAuthor?: Record<string, any>): string[] {
     const registered = badges.get(userId);
-    const user = stores.user(userId);
+    const user = stores.user(userId) ?? fallbackAuthor;
     const buckets: Record<BadgeGroupKey, string[]> = {
         EquicordDonor: [],
         EquicordContributor: [],
@@ -242,11 +242,11 @@ function collectUserBadges(userId: string): string[] {
     }
 
     if (user) {
-        const flags = Number(user.public_flags ?? user.flags ?? 0);
+        const flags = Number(user.flags ?? fallbackAuthor?.flags ?? 0) | Number(user.public_flags ?? fallbackAuthor?.public_flags ?? 0);
         for (const [bit, label] of PUBLIC_FLAG_LABELS) {
             if ((flags & bit) !== 0) buckets.DiscordProfile.push(label);
         }
-        const premiumType = Number(user.premium_type ?? 0);
+        const premiumType = Number(user.premium_type ?? fallbackAuthor?.premium_type ?? 0);
         if (premiumType > 0) {
             const suffix = premiumType === 3 ? " Basic" : premiumType === 1 ? " Classic" : "";
             buckets.DiscordNitro.push(`Discord Nitro${suffix}`);
@@ -287,8 +287,8 @@ definePlugin({
                     return;
                 }
                 const user = stores.user(userId);
-                const displayName = user?.global_name || user?.username || msg?.author?.username || userId;
-                const list = collectUserBadges(userId);
+                const displayName = user?.global_name || user?.username || msg?.author?.global_name || msg?.author?.username || userId;
+                const list = collectUserBadges(userId, msg?.author);
                 if (!list.length) {
                     native.showToast?.(`No badges found for ${displayName}.`, "info");
                     return;

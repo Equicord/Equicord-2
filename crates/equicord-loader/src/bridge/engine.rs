@@ -38,10 +38,16 @@ struct Shared {
     settings: RefCell<HashMap<String, Value>>,
 }
 
+struct LiveContext {
+    // Declared before `context` so the persistent value drops while its context is still alive.
+    bridge: Persistent<Object<'static>>,
+    context: Context,
+}
+
 struct Loaded {
     plugin: &'static Plugin,
-    context: Context,
-    bridge: Persistent<Object<'static>>,
+    source: Source,
+    live: Option<LiveContext>,
     running: bool,
     strikes: u32,
 }
@@ -860,6 +866,7 @@ impl Engine {
         let runtime = Runtime::new().map_err(|err| err.to_string())?;
         runtime.set_memory_limit(MEMORY_LIMIT);
         runtime.set_max_stack_size(STACK_LIMIT);
+        runtime.set_gc_threshold(4 << 20);
         let shared = Rc::new(Shared::default());
         let state = shared.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
@@ -892,16 +899,39 @@ impl Engine {
         })
     }
 
+    pub fn active_count(&self) -> usize {
+        self.loaded.iter().filter(|l| l.live.is_some()).count()
+    }
+
+    pub fn trim_memory(&self) {
+        self.runtime.run_gc();
+        crate::utils::sys::release_memory_pressure();
+    }
+
     pub fn load(&mut self, source: Source) {
         let name = source.name.clone();
-        if let Err(err) = self.try_load(source) {
+        if let Err(err) = self.try_load(source, None, None) {
             self.release(&name);
             plugins::unregister(&name);
             log(&format!("{name}: failed to load: {err}"));
         }
     }
 
-    fn try_load(&mut self, source: Source) -> Result<(), String> {
+    pub fn load_with_cache(
+        &mut self,
+        source: Source,
+        meta_cache: &mut BTreeMap<String, Value>,
+        cache_dirty: &mut bool,
+    ) {
+        let name = source.name.clone();
+        if let Err(err) = self.try_load(source, Some(meta_cache), Some(cache_dirty)) {
+            self.release(&name);
+            plugins::unregister(&name);
+            log(&format!("{name}: failed to load: {err}"));
+        }
+    }
+
+    fn materialize(&self, source: &Source) -> Result<LiveContext, String> {
         let context = Context::full(&self.runtime).map_err(|err| err.to_string())?;
         let deadline = self.arm(TASK_LIMIT);
         let bridge = context.with(|ctx| {
@@ -911,7 +941,7 @@ impl Engine {
                 let bridge: Object = setup.call((host(&ctx, &self.shared, &source.name)?, manifest))?;
                 let mut options = EvalOptions::default();
                 options.filename = Some(format!("{}.js", source.name));
-                ctx.eval_with_options::<(), _>(source.code.as_str(), options)?;
+                ctx.eval_with_options::<(), _>(source.code.as_ref(), options)?;
                 let ready = bridge.get::<_, Function>("ready")?.call(())?;
                 Ok((ready, Persistent::save(&ctx, bridge)))
             };
@@ -926,13 +956,86 @@ impl Engine {
         if !ready {
             return Err("it never called definePlugin".to_owned());
         }
+        Ok(LiveContext { bridge, context })
+    }
 
-        let defined = self
-            .shared
-            .settings
-            .borrow_mut()
-            .remove(&source.name)
-            .unwrap_or_default();
+    fn ensure_live(&mut self, index: usize) -> bool {
+        if self.loaded[index].live.is_some() {
+            return true;
+        }
+        let name = self.loaded[index].plugin.name;
+        match self.materialize(&self.loaded[index].source) {
+            Ok(live) => {
+                self.shared.settings.borrow_mut().remove(name);
+                self.loaded[index].live = Some(live);
+                true
+            }
+            Err(err) => {
+                self.shared.settings.borrow_mut().remove(name);
+                self.release(name);
+                log(&format!("{name}: failed to start: {err}"));
+                false
+            }
+        }
+    }
+
+    fn try_load(
+        &mut self,
+        source: Source,
+        meta_cache: Option<&mut BTreeMap<String, Value>>,
+        cache_dirty: Option<&mut bool>,
+    ) -> Result<(), String> {
+        let wanted =
+            source.required || settings_model::get_or(&format!("plugins.{}.enabled", source.name), source.enabled);
+
+        let (defined, live) = if !wanted && !source.userplugin {
+            if let Some(cached) = meta_cache.as_ref().and_then(|c| c.get(&source.name)) {
+                (cached.clone(), None)
+            } else {
+                // Probe once in an ephemeral Context to validate + extract settings, then drop immediately.
+                let ephemeral = self.materialize(&source)?;
+                drop(ephemeral);
+                let defined = self
+                    .shared
+                    .settings
+                    .borrow_mut()
+                    .remove(&source.name)
+                    .unwrap_or(Value::Array(Vec::new()));
+                if let (Some(cache), Some(dirty)) = (meta_cache, cache_dirty) {
+                    cache.insert(source.name.clone(), defined.clone());
+                    *dirty = true;
+                }
+                (defined, None)
+            }
+        } else if !wanted {
+            let ephemeral = self.materialize(&source)?;
+            drop(ephemeral);
+            let defined = self
+                .shared
+                .settings
+                .borrow_mut()
+                .remove(&source.name)
+                .unwrap_or(Value::Array(Vec::new()));
+            (defined, None)
+        } else {
+            let live = self.materialize(&source)?;
+            let defined = self
+                .shared
+                .settings
+                .borrow_mut()
+                .remove(&source.name)
+                .unwrap_or(Value::Array(Vec::new()));
+            if !source.userplugin {
+                if let (Some(cache), Some(dirty)) = (meta_cache, cache_dirty) {
+                    if cache.get(&source.name) != Some(&defined) {
+                        cache.insert(source.name.clone(), defined.clone());
+                        *dirty = true;
+                    }
+                }
+            }
+            (defined, Some(live))
+        };
+
         let plugin: &'static Plugin = Box::leak(Box::new(Plugin {
             name: leak(&source.name),
             description: leak(source.manifest["description"].as_str().unwrap_or("")),
@@ -947,8 +1050,8 @@ impl Engine {
         plugins::register(plugin);
         self.loaded.push(Loaded {
             plugin,
-            context,
-            bridge,
+            source,
+            live,
             running: false,
             strikes: 0,
         });
@@ -986,14 +1089,16 @@ impl Engine {
         limit: Duration,
         run: impl for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> rquickjs::Result<T>,
     ) -> Option<T> {
+        let Some(live) = self.loaded[index].live.as_ref() else {
+            return None;
+        };
         let deadline = self.arm(limit);
-        let loaded = &self.loaded[index];
-        let result = loaded.context.with(|ctx| {
-            let run = || run(&ctx, &loaded.bridge.clone().restore(&ctx)?);
+        let result = live.context.with(|ctx| {
+            let run = || run(&ctx, &live.bridge.clone().restore(&ctx)?);
             run().catch(&ctx).map_err(|err| err.to_string())
         });
         let stopped = self.shared.interrupted.get();
-        self.drain(&loaded.context, deadline);
+        self.drain(&live.context, deadline);
         let interrupted = self.shared.interrupted.get();
         self.disarm();
         let loaded = &mut self.loaded[index];
@@ -1033,10 +1138,15 @@ impl Engine {
 
     fn stop(&mut self, index: usize) {
         self.loaded[index].running = false;
-        self.call(index, TASK_LIMIT, |_, bridge| {
-            bridge.get::<_, Function>("stop")?.call::<_, ()>(())
-        });
+        if self.loaded[index].live.is_some() {
+            self.call(index, TASK_LIMIT, |_, bridge| {
+                bridge.get::<_, Function>("stop")?.call::<_, ()>(())
+            });
+        }
         self.release(self.loaded[index].plugin.name);
+        if self.loaded[index].live.take().is_some() {
+            self.trim_memory();
+        }
     }
 
     fn sync(&mut self, index: usize) {
@@ -1048,6 +1158,9 @@ impl Engine {
         }
         if !wanted {
             return self.stop(index);
+        }
+        if !self.ensure_live(index) {
+            return;
         }
         self.loaded[index].running = true;
         let started = self.call(index, TASK_LIMIT, |_, bridge| {
@@ -1210,6 +1323,9 @@ impl Engine {
                     .iter()
                     .position(|loaded| loaded.plugin.name == plugin)
                     .and_then(|index| {
+                        if !self.ensure_live(index) {
+                            return None;
+                        }
                         self.call(index, TASK_LIMIT, |_, bridge| {
                             let value: JsValue = bridge.get::<_, Function>("renderUi")?.call((key.as_str(),))?;
                             Ok(value.as_string().and_then(|s| s.to_string().ok()))
@@ -1226,11 +1342,13 @@ impl Engine {
                 reply,
             } => {
                 if let Some(index) = self.loaded.iter().position(|loaded| loaded.plugin.name == plugin) {
-                    self.call(index, TASK_LIMIT, |_, bridge| {
-                        bridge
-                            .get::<_, Function>("uiAction")?
-                            .call::<_, ()>((key.as_str(), action.as_str(), value.as_deref()))
-                    });
+                    if self.ensure_live(index) {
+                        self.call(index, TASK_LIMIT, |_, bridge| {
+                            bridge
+                                .get::<_, Function>("uiAction")?
+                                .call::<_, ()>((key.as_str(), action.as_str(), value.as_deref()))
+                        });
+                    }
                 }
                 let _ = reply.try_send(());
             }

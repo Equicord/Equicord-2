@@ -708,12 +708,19 @@ unsafe extern "C" fn on_profile_workspace(
 // first use, since it scans all code for those calls.
 fn profile_drop(profile: &Profile) -> Option<usize> {
     let image = Image::loaded(profile.image.0, profile.image.1);
+    let found = profile_drop_in(&image, profile);
+    image.release_tables();
+    crate::utils::sys::release_memory_pressure();
+    found
+}
+
+fn profile_drop_in(image: &Image, profile: &Profile) -> Option<usize> {
     if image.arm64 {
-        let mut drops: Vec<usize> = callers(&image, profile.wrapper)
+        let mut drops: Vec<usize> = callers(image, profile.wrapper)
             .into_iter()
             .filter_map(|at| {
                 let start = image.function_start(at)?;
-                let insns = decode_arm64(&image, start, (at + 0x40).saturating_sub(start)).ok()?;
+                let insns = decode_arm64(image, start, (at + 0x40).saturating_sub(start)).ok()?;
                 let call = insns.iter().position(|&(pc, _)| pc == at)?;
                 let sret = insns[..call].iter().rev().find_map(|&(_, ins)| match ins {
                     Ins::Add {
@@ -748,7 +755,7 @@ fn profile_drop(profile: &Profile) -> Option<usize> {
                 let (pc, Ins::Bl(target)) = after[next] else {
                     return None;
                 };
-                unwrap_arm64_call(&image, pc, target)
+                unwrap_arm64_call(image, pc, target)
             })
             .collect();
         drops.sort_unstable();
@@ -759,7 +766,7 @@ fn profile_drop(profile: &Profile) -> Option<usize> {
         };
         return Some(drop);
     }
-    let (args, _) = abi(&image);
+    let (args, _) = abi(image);
     let code = image.code()?;
     let bytes = code.read(code.base, code.size)?;
     let slots = image.pointer_refs(profile.wrapper);

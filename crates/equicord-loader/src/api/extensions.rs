@@ -7,7 +7,7 @@
 // automatically cleaned up on stop/reload.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use serde_json::{json, Value};
@@ -95,9 +95,39 @@ pub struct ExtensionEntry {
     pub id: String,
     pub owner: String,
     pub meta: Value,
+    pub hidden: bool,
 }
 
 static REGISTRY: RwLock<Vec<ExtensionEntry>> = RwLock::new(Vec::new());
+static ACTIVE_SLOTS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn slot_bit(slot: &str) -> u32 {
+    match slot {
+        "context_menu" => 1 << 0,
+        "message_decoration" => 1 << 1,
+        "message_accessory" => 1 << 2,
+        "message_popover" => 1 << 3,
+        "chat_button" => 1 << 4,
+        "user_area" => 1 << 5,
+        "header_bar" => 1 << 6,
+        "member_list" => 1 << 7,
+        "server_list" => 1 << 8,
+        "nickname_icon" => 1 << 9,
+        "profile_section" => 1 << 10,
+        _ => 0,
+    }
+}
+
+fn recompute_active_slots(reg: &[ExtensionEntry]) {
+    let mut mask = 0u32;
+    for e in reg {
+        if !e.hidden {
+            mask |= slot_bit(&e.slot);
+        }
+    }
+    ACTIVE_SLOTS.store(mask, Ordering::Release);
+}
 
 pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) -> Result<(), String> {
     if !VALID_SLOTS.contains(&slot) {
@@ -107,6 +137,7 @@ pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) ->
     if id.is_empty() {
         return Err("extension id is required".to_owned());
     }
+    let hidden = is_hidden(slot, owner, id);
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     reg.retain(|e| !(e.owner == owner && e.slot == slot && e.target == target && e.id == id));
     reg.push(ExtensionEntry {
@@ -115,7 +146,9 @@ pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) ->
         id: id.to_owned(),
         owner: owner.to_owned(),
         meta,
+        hidden,
     });
+    recompute_active_slots(&reg);
     Ok(())
 }
 
@@ -123,7 +156,11 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let before = reg.len();
     reg.retain(|e| !(e.owner == owner && e.slot == slot && (target.is_empty() || e.target == target) && e.id == id));
-    reg.len() != before
+    let changed = reg.len() != before;
+    if changed {
+        recompute_active_slots(&reg);
+    }
+    changed
 }
 
 /// Merge `patch` fields into an existing registered UI extension's `meta` object.
@@ -148,7 +185,11 @@ pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> 
 
 pub fn clear_owner(owner: &str) {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let before = reg.len();
     reg.retain(|e| e.owner != owner);
+    if reg.len() != before {
+        recompute_active_slots(&reg);
+    }
 }
 
 pub fn hidden_key(slot: &str, owner: &str, id: &str) -> String {
@@ -161,6 +202,13 @@ pub fn is_hidden(slot: &str, owner: &str, id: &str) -> bool {
 
 pub fn set_hidden(slot: &str, owner: &str, id: &str, hidden: bool) {
     crate::api::settings_model::set(&hidden_key(slot, owner, id), hidden);
+    let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    for e in reg.iter_mut() {
+        if e.slot == slot && e.owner == owner && e.id == id {
+            e.hidden = hidden;
+        }
+    }
+    recompute_active_slots(&reg);
 }
 
 pub fn all_entries() -> Vec<ExtensionEntry> {
@@ -171,9 +219,12 @@ pub fn all_entries() -> Vec<ExtensionEntry> {
 }
 
 pub fn visible_for_slot(slot: &str) -> Vec<ExtensionEntry> {
+    if ACTIVE_SLOTS.load(Ordering::Acquire) & slot_bit(slot) == 0 {
+        return Vec::new();
+    }
     let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
     reg.iter()
-        .filter(|e| e.slot == slot && !is_hidden(&e.slot, &e.owner, &e.id))
+        .filter(|e| e.slot == slot && !e.hidden)
         .cloned()
         .collect()
 }

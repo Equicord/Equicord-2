@@ -453,6 +453,20 @@ mod imp {
 
 pub use imp::{alloc_data_near, alloc_exec, alloc_exec_near, host_image, write_code};
 
+/// Ask the platform allocator to return freed/reclaimable magazines to the OS immediately.
+pub fn release_memory_pressure() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: NULL relieves pressure across all malloc zones; goal=0 reclaims empty magazines.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     #[test]

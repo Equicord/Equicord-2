@@ -16,8 +16,8 @@ use crate::utils::image::Image;
 const SAVED_ANSWERS_MAX: u64 = 4 << 20;
 const SAVE_ANSWERS_AFTER: [std::time::Duration; 3] = [
     std::time::Duration::ZERO,
-    std::time::Duration::from_secs(60),
-    std::time::Duration::from_secs(600),
+    std::time::Duration::from_secs(15),
+    std::time::Duration::from_secs(120),
 ];
 
 fn restore_answers(host: &Image) -> Option<(PathBuf, String)> {
@@ -227,12 +227,18 @@ fn on_attach() {
                 log(&format!("settings: GPUI controls unavailable: {err}"));
             }
         }
+        if let Some(host) = &host {
+            host.release_tables();
+            utils::sys::release_memory_pressure();
+        }
         if let (Some(host), Some((path, _))) = (&host, &answers) {
             for wait in SAVE_ANSWERS_AFTER {
                 std::thread::sleep(wait);
                 if let Some(saved) = save_answers(host, path) {
                     log(&saved);
                 }
+                host.release_tables();
+                utils::sys::release_memory_pressure();
             }
         }
     });

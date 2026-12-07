@@ -1,5 +1,6 @@
 mod engine;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
@@ -81,7 +82,7 @@ pub struct Source {
     required: bool,
     userplugin: bool,
     patches: Vec<Value>,
-    code: String,
+    code: Cow<'static, str>,
 }
 
 static TASKS: Mutex<Option<Sender<Task>>> = Mutex::new(None);
@@ -142,7 +143,7 @@ pub fn ui_action(plugin: &str, key: &str, action: &str, value: Option<String>) {
     }
 }
 
-fn parse(code: &str, userplugin: bool) -> Result<Source, String> {
+fn parse_cow(code: Cow<'static, str>, userplugin: bool) -> Result<Source, String> {
     let mut manifest = json!({ "name": "", "description": "", "authors": [] });
     let mut authors = Vec::new();
     let mut enabled = false;
@@ -205,14 +206,79 @@ fn parse(code: &str, userplugin: bool) -> Result<Source, String> {
         required,
         userplugin,
         patches,
-        code: code.to_owned(),
+        code,
     })
+}
+
+#[allow(dead_code)]
+fn parse(code: &str, userplugin: bool) -> Result<Source, String> {
+    parse_cow(Cow::Owned(code.to_owned()), userplugin)
+}
+
+fn parse_static(code: &'static str) -> Result<Source, String> {
+    parse_cow(Cow::Borrowed(code), false)
+}
+
+fn builtin_fingerprint() -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(label, code) in BUILTIN {
+        for &b in label.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= code.len() as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for &b in code.as_bytes().iter().step_by(64) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn meta_cache_path() -> PathBuf {
+    let git = env!("EQUICORD_GIT_HASH");
+    let short_git = &git[..git.len().min(12)];
+    home()
+        .join("cache")
+        .join(format!("plugin-meta-{short_git}-{:016x}.json", builtin_fingerprint()))
+}
+
+fn load_meta_cache(path: &PathBuf) -> BTreeMap<String, Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_meta_cache(path: &PathBuf, cache: &BTreeMap<String, Value>) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let staged = path.with_extension(format!("{}.new", std::process::id()));
+    if std::fs::write(&staged, &bytes).and_then(|()| std::fs::rename(&staged, path)).is_err() {
+        let _ = std::fs::remove_file(&staged);
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("plugin-meta-") && name.ends_with(".json") && entry.path() != *path {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 // A user plugin replaces a built-in one with the same name. Rust plugins are never replaced.
 fn sources() -> Vec<Source> {
-    let mut sources: Vec<Source> = Vec::new();
-    let mut add = |label: &str, code: &str, userplugin: bool| match parse(code, userplugin) {
+    let mut sources: Vec<Source> = Vec::with_capacity(BUILTIN.len());
+    let mut add = |label: &str, parsed: Result<Source, String>| match parsed {
         Ok(source) if plugins::all().iter().any(|plugin| plugin.name == source.name) => {
             log(&format!(
                 "plugins: {label} uses the name of a native plugin, {}",
@@ -225,12 +291,12 @@ fn sources() -> Vec<Source> {
         },
         Err(err) => log(&format!("plugins: {label} could not be read: {err}")),
     };
-    for (label, code) in BUILTIN {
-        add(label, code, false);
+    for &(label, code) in BUILTIN {
+        add(label, parse_static(code));
     }
     for path in plugin_files().into_keys() {
         match std::fs::read_to_string(&path) {
-            Ok(code) => add(&path.display().to_string(), &code, true),
+            Ok(code) => add(&path.display().to_string(), parse_cow(Cow::Owned(code), true)),
             Err(err) => log(&format!("plugins: {} could not be read: {err}", path.display())),
         }
     }
@@ -241,7 +307,8 @@ fn sources() -> Vec<Source> {
 pub fn patch_builtins(image: &Image) -> Vec<String> {
     BUILTIN
         .iter()
-        .filter_map(|(_, code)| parse(code, false).ok())
+        .filter_map(|&(_, code)| parse_static(code).ok())
+        .filter(|source| !source.patches.is_empty())
         .filter_map(|source| {
             let enabled =
                 source.required || settings_model::get_or(&format!("plugins.{}.enabled", source.name), source.enabled);
@@ -326,7 +393,7 @@ fn watch() {
 fn builtin(name: &str) -> Option<Source> {
     BUILTIN
         .iter()
-        .filter_map(|(_, code)| parse(code, false).ok())
+        .filter_map(|&(_, code)| parse_static(code).ok())
         .find(|source| source.name == name)
 }
 
@@ -348,8 +415,13 @@ pub fn start() {
                 Ok(engine) => engine,
                 Err(err) => return log(&format!("plugins: the JS engine could not start: {err}")),
             };
-            let host = Image::host();
-            for source in sources() {
+            let list = sources();
+            let has_userplugins = list.iter().any(|s| s.userplugin && !s.patches.is_empty());
+            let host = has_userplugins.then(Image::host).flatten();
+            let cache_path = meta_cache_path();
+            let mut meta_cache = load_meta_cache(&cache_path);
+            let mut cache_dirty = false;
+            for source in list {
                 if let (true, Some(host)) = (source.userplugin, &host) {
                     let enabled = source.required
                         || settings_model::get_or(&format!("plugins.{}.enabled", source.name), source.enabled);
@@ -357,10 +429,21 @@ pub fn start() {
                         log(&status);
                     }
                 }
-                engine.load(source);
+                engine.load_with_cache(source, &mut meta_cache, &mut cache_dirty);
             }
-            log(&format!("plugins: {} loaded", plugins::all().len()));
-            watch();
+            drop(host);
+            if cache_dirty {
+                save_meta_cache(&cache_path, &meta_cache);
+            }
+            engine.trim_memory();
+            log(&format!(
+                "plugins: {} loaded ({} active)",
+                plugins::all().len(),
+                engine.active_count()
+            ));
+            if cfg!(feature = "dev") {
+                watch();
+            }
             engine.run(&tasks);
         });
     if let Err(err) = spawned {

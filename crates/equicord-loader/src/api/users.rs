@@ -434,7 +434,12 @@ pub fn get(id: u64) -> Option<Value> {
         .get_or_init(|| {
             let store = Image::host()
                 .ok_or("host image not found".to_owned())
-                .and_then(|image| locate(&image).map(|(_, store)| store));
+                .and_then(|image| {
+                    let res = locate(&image).map(|(_, store)| store);
+                    image.release_tables();
+                    crate::utils::sys::release_memory_pressure();
+                    res
+                });
             if let Err(err) = &store {
                 crate::log(&format!("users: store unavailable: {err}"));
             }

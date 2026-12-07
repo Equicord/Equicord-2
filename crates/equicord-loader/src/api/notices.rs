@@ -1,7 +1,7 @@
 // Global top-of-app notice banner queue matching Equicord's @api/Notices.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::RwLock;
 
 use serde_json::{json, Value};
@@ -16,6 +16,7 @@ pub struct Notice {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
 static QUEUE: RwLock<VecDeque<Notice>> = RwLock::new(VecDeque::new());
 
 pub fn show(owner: &str, def: &Value) -> Result<String, String> {
@@ -46,6 +47,7 @@ pub fn show(owner: &str, def: &Value) -> Result<String, String> {
         message,
         button_text,
     });
+    QUEUE_LEN.store(q.len(), Ordering::Release);
     drop(q);
     crate::api::notifications::show_with_kind(Box::leak(live_text.into_boxed_str()), toast_kind);
     Ok(id)
@@ -53,22 +55,31 @@ pub fn show(owner: &str, def: &Value) -> Result<String, String> {
 
 pub fn pop() -> Option<Value> {
     let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
-    q.pop_front().map(to_json)
+    let popped = q.pop_front().map(to_json);
+    QUEUE_LEN.store(q.len(), Ordering::Release);
+    popped
 }
 
 pub fn dismiss(id: &str) -> bool {
     let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
     let before = q.len();
     q.retain(|n| n.id != id);
+    QUEUE_LEN.store(q.len(), Ordering::Release);
     q.len() != before
 }
 
 pub fn current() -> Option<Value> {
+    if QUEUE_LEN.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let q = QUEUE.read().unwrap_or_else(|e| e.into_inner());
     q.front().cloned().map(to_json)
 }
 
 pub fn current_notice() -> Option<Notice> {
+    if QUEUE_LEN.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let q = QUEUE.read().unwrap_or_else(|e| e.into_inner());
     q.front().cloned()
 }
@@ -81,6 +92,7 @@ pub fn trigger_action(id: &str) -> bool {
     let Some(notice) = q.remove(pos) else {
         return false;
     };
+    QUEUE_LEN.store(q.len(), Ordering::Release);
     drop(q);
     crate::bridge::dispatch_event(
         "equicord:notice-action",
@@ -101,6 +113,7 @@ pub fn list() -> Value {
 pub fn clear_owner(owner: &str) {
     let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
     q.retain(|n| n.owner != owner);
+    QUEUE_LEN.store(q.len(), Ordering::Release);
 }
 
 fn to_json(n: Notice) -> Value {

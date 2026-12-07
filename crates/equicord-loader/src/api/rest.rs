@@ -2108,7 +2108,13 @@ mod native {
                 let native = IMAGE
                     .get()
                     .ok_or_else(|| "host image not found".to_owned())
-                    .and_then(|&(base, size)| resolve(&Image::loaded(base, size)));
+                    .and_then(|&(base, size)| {
+                        let image = Image::loaded(base, size);
+                        let res = resolve(&image);
+                        image.release_tables();
+                        crate::utils::sys::release_memory_pressure();
+                        res
+                    });
                 if let Err(err) = &native {
                     log(&format!("rest: {err}"));
                 }
@@ -2231,7 +2237,13 @@ mod native {
             let external = IMAGE
                 .get()
                 .ok_or_else(|| "host image not found".to_owned())
-                .and_then(|&(base, size)| resolve_external(&Image::loaded(base, size), native.box_drop));
+                .and_then(|&(base, size)| {
+                    let image = Image::loaded(base, size);
+                    let res = resolve_external(&image, native.box_drop);
+                    image.release_tables();
+                    crate::utils::sys::release_memory_pressure();
+                    res
+                });
             if let Err(err) = &external {
                 log(&format!("rest: {err}"));
             }

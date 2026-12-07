@@ -52,18 +52,18 @@ trap cleanup EXIT
 
 mkdir -p "$TMPHOME/settings" "$TMPHOME/libdiscord"
 
-# Generate settings/settings.json enabling all bundled plugins in dist/plugins/
+# Generate settings/settings.json enabling all bundled plugins in dist/plugins/ (flat dotted keys)
 EXPECTED_PLUGINS="$(node -e '
 const fs = require("fs"), path = require("path");
 const dir = path.join(process.argv[1], "dist/plugins");
-const settings = { plugins: {} };
+const settings = {};
 let count = 0;
 for (const f of fs.readdirSync(dir).sort()) {
     if (!f.endsWith(".js")) continue;
     const src = fs.readFileSync(path.join(dir, f), "utf8");
     const name = src.match(/^\/\/\s*@name\s+(.+)$/m)?.[1]?.trim();
     if (!name) continue;
-    settings.plugins[name] = { enabled: true };
+    settings[`plugins.${name}.enabled`] = true;
     count++;
 }
 fs.writeFileSync(path.join(process.argv[2], "settings", "settings.json"), JSON.stringify(settings, null, 2));

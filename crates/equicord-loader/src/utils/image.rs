@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use iced_x86::{Code, Decoder, DecoderOptions};
 
@@ -20,9 +20,9 @@ pub struct Image {
 
 #[derive(Default)]
 struct Index {
-    calls: OnceLock<Vec<u64>>,
-    loads: OnceLock<Vec<u64>>,
-    functions: OnceLock<Vec<u32>>,
+    calls: Mutex<Option<Arc<Vec<u64>>>>,
+    loads: Mutex<Option<Arc<Vec<u64>>>>,
+    functions: Mutex<Option<Arc<Vec<u32>>>>,
     answers: Mutex<Answers>,
 }
 
@@ -73,6 +73,42 @@ const SEARCH_RULES: u32 = {
 const ANSWER_HITS_MAX: usize = 1 << 16;
 
 static INDEXES: Mutex<Vec<(usize, usize, Weak<Index>)>> = Mutex::new(Vec::new());
+
+fn arm64_kills_adrp_reg(word: u32, ins: Ins, rd: u8) -> bool {
+    let reads = matches!(
+        ins,
+        Ins::Store { .. }
+            | Ins::StorePair { .. }
+            | Ins::StoreIndexed { .. }
+            | Ins::BCond { .. }
+            | Ins::Cbz { .. }
+            | Ins::Tbz { .. }
+    );
+    (word & 31 == rd as u32 && !reads)
+        || matches!(ins, Ins::LoadPair { rt2, simd: false, .. } if rt2 == rd)
+        || matches!(ins, Ins::B(_) | Ins::Bl(_) | Ins::Br(_) | Ins::Blr(_) | Ins::Ret)
+}
+
+fn arm64_adrp_target(ins: Ins, rd: u8, page: usize) -> Option<usize> {
+    match ins {
+        Ins::Add {
+            rn, imm, flags: false, ..
+        } if rn == rd => Some(page.wrapping_add(imm as usize)),
+        Ins::Load {
+            rn,
+            offset,
+            mode: Addressing::Offset,
+            ..
+        }
+        | Ins::Store {
+            rn,
+            offset,
+            mode: Addressing::Offset,
+            ..
+        } if rn == rd && offset >= 0 => Some(page.wrapping_add(offset as usize)),
+        _ => None,
+    }
+}
 
 impl Image {
     pub fn new(base: usize, size: usize) -> Image {
@@ -269,6 +305,14 @@ impl Image {
         }
     }
 
+    /// Drop cached scan tables (`calls`, `loads`, `functions`) to reclaim megabytes of RAM after startup.
+    /// The compact locate-answer cache remains intact so `snapshot()` can still persist answers.
+    pub fn release_tables(&self) {
+        *self.index.calls.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.index.loads.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.index.functions.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     fn slices<'a>(&'a self, ranges: &'a [(usize, usize)]) -> impl Iterator<Item = (usize, &'a [u8])> {
         // SAFETY: each recorded range of a loaded module is mapped.
         ranges.iter().map(|&(start, end)| {
@@ -460,31 +504,12 @@ impl Image {
                             let Some(w) = word(pc) else {
                                 break;
                             };
-                            match arm64::decode(w, pc) {
-                                Ins::Add {
-                                    rn, imm, flags: false, ..
-                                } if rn == rd && page.wrapping_add(imm as usize) == want => return true,
-                                Ins::Load {
-                                    rn,
-                                    offset,
-                                    mode: Addressing::Offset,
-                                    ..
-                                }
-                                | Ins::Store {
-                                    rn,
-                                    offset,
-                                    mode: Addressing::Offset,
-                                    ..
-                                } if rn == rd && page.wrapping_add(offset as usize) == want => return true,
-                                ins if arm64::writes_gpr(w, rd)
-                                    || matches!(
-                                        ins,
-                                        Ins::Bl(_) | Ins::B(_) | Ins::Br(_) | Ins::Blr(_) | Ins::Ret
-                                    ) =>
-                                {
-                                    break;
-                                }
-                                _ => {}
+                            let ins = arm64::decode(w, pc);
+                            if arm64_adrp_target(ins, rd, page) == Some(want) {
+                                return true;
+                            }
+                            if arm64_kills_adrp_reg(w, ins, rd) {
+                                break;
                             }
                         }
                         false
@@ -676,38 +701,12 @@ impl Image {
                         Ins::Adr { target, .. } if !calls => found(at, target),
                         Ins::Adrp { rd, page } if !calls => {
                             for j in i + 1..(i + 9).min(h.len() / 4) {
-                                let ins = arm64::decode(word(j), base + j * 4);
-                                match ins {
-                                    Ins::Add {
-                                        rn, imm, flags: false, ..
-                                    } if rn == rd => found(at, page.wrapping_add(imm as usize)),
-                                    Ins::Load {
-                                        rn,
-                                        offset,
-                                        mode: Addressing::Offset,
-                                        ..
-                                    }
-                                    | Ins::Store {
-                                        rn,
-                                        offset,
-                                        mode: Addressing::Offset,
-                                        ..
-                                    } if rn == rd && offset >= 0 => found(at, page.wrapping_add(offset as usize)),
-                                    _ => {}
+                                let w = word(j);
+                                let ins = arm64::decode(w, base + j * 4);
+                                if let Some(target) = arm64_adrp_target(ins, rd, page) {
+                                    found(at, target);
                                 }
-                                let reads = matches!(
-                                    ins,
-                                    Ins::Store { .. }
-                                        | Ins::StorePair { .. }
-                                        | Ins::StoreIndexed { .. }
-                                        | Ins::BCond { .. }
-                                        | Ins::Cbz { .. }
-                                        | Ins::Tbz { .. }
-                                );
-                                if (word(j) & 31 == rd as u32 && !reads)
-                                    || matches!(ins, Ins::LoadPair { rt2, simd: false, .. } if rt2 == rd)
-                                    || matches!(ins, Ins::B(_) | Ins::Bl(_) | Ins::Br(_) | Ins::Blr(_) | Ins::Ret)
-                                {
+                                if arm64_kills_adrp_reg(w, ins, rd) {
                                     break;
                                 }
                             }
@@ -758,17 +757,27 @@ impl Image {
         if let Some(hits) = self.recall(&query) {
             return hits;
         }
-        let table = if calls { &self.index.calls } else { &self.index.loads }.get_or_init(|| {
-            let mut table = Vec::new();
-            self.scan(calls, |site, to| {
-                if let Some(to) = to.checked_sub(self.base).filter(|&to| to < self.size) {
-                    table.push((to as u64) << 32 | (site - self.base) as u64);
-                }
-            });
-            table.sort_unstable();
-            table.dedup();
-            table
-        });
+        let slot = if calls { &self.index.calls } else { &self.index.loads };
+        let table = {
+            let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref() {
+                existing.clone()
+            } else {
+                drop(guard);
+                let mut built = Vec::new();
+                self.scan(calls, |site, to| {
+                    if let Some(to) = to.checked_sub(self.base).filter(|&to| to < self.size) {
+                        built.push((to as u64) << 32 | (site - self.base) as u64);
+                    }
+                });
+                built.sort_unstable();
+                built.dedup();
+                built.shrink_to_fit();
+                let arc = Arc::new(built);
+                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.get_or_insert_with(|| arc.clone()).clone()
+            }
+        };
         let from = table.partition_point(|&entry| entry >> 32 < rva as u64);
         out.extend(
             table[from..]
@@ -996,22 +1005,31 @@ impl Image {
     pub fn function_bounds(&self, addr: usize) -> Option<(usize, usize)> {
         let (start, len) = self.unwind?;
         if self.read(self.base, 4) == Some(&0xfeedfacfu32.to_le_bytes()[..]) {
-            let starts = self.index.functions.get_or_init(|| {
-                let (mut out, mut function, mut delta, mut shift) = (Vec::new(), 0, 0, 0);
-                for &byte in self.read(self.base + start, len).unwrap_or_default() {
-                    delta |= (byte as usize & 0x7f) << shift;
-                    shift += 7;
-                    if byte & 0x80 == 0 {
-                        if delta == 0 {
-                            break;
+            let starts = {
+                let guard = self.index.functions.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(existing) = guard.as_ref() {
+                    existing.clone()
+                } else {
+                    drop(guard);
+                    let (mut out, mut function, mut delta, mut shift) = (Vec::new(), 0, 0, 0);
+                    for &byte in self.read(self.base + start, len).unwrap_or_default() {
+                        delta |= (byte as usize & 0x7f) << shift;
+                        shift += 7;
+                        if byte & 0x80 == 0 {
+                            if delta == 0 {
+                                break;
+                            }
+                            function += delta;
+                            out.push(function as u32);
+                            (delta, shift) = (0, 0);
                         }
-                        function += delta;
-                        out.push(function as u32);
-                        (delta, shift) = (0, 0);
                     }
+                    out.shrink_to_fit();
+                    let arc = Arc::new(out);
+                    let mut guard = self.index.functions.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.get_or_insert_with(|| arc.clone()).clone()
                 }
-                out
-            });
+            };
             let i = starts
                 .partition_point(|&function| self.base + function as usize <= addr)
                 .checked_sub(1)?;
@@ -1599,8 +1617,8 @@ mod tests {
                 );
             }
             let (calls, loads) = (
-                image.index.calls.get().unwrap().len(),
-                image.index.loads.get().unwrap().len(),
+                image.index.calls.lock().unwrap().as_ref().unwrap().len(),
+                image.index.loads.lock().unwrap().as_ref().unwrap().len(),
             );
             println!("{variable}: index {calls} calls, {loads} loads");
         }

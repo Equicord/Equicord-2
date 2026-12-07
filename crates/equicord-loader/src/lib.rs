@@ -121,6 +121,21 @@ fn on_attach() {
         || "chat_bar: host image not found".to_owned(),
         components::chat_bar::install,
     ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "header_bar: host image not found".to_owned(),
+        components::header_bar::install,
+    ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "user_area: host image not found".to_owned(),
+        components::user_area::install,
+    ));
+    #[cfg(target_arch = "aarch64")]
+    status.push(host.as_ref().map_or_else(
+        || "message_popover: host image not found".to_owned(),
+        components::message_popover::install,
+    ));
     #[cfg(any(windows, target_os = "macos"))]
     status.push(host.as_ref().map_or_else(
         || "messages: host image not found".to_owned(),

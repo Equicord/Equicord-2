@@ -22,8 +22,19 @@ definePlugin({
 
     start() {
         removeBtn = ui.headerBar.add("equicord-toolbox", {
-            label: "Equicord Toolbox",
+            label: "Toolbox",
+            tooltip: "Equicord Toolbox",
             showPluginMenu: settings.store.showPluginMenu,
+            onClick() {
+                const counts = ui.counts();
+                const summary = Object.entries(counts)
+                    .map(([slot, n]) => `${slot}: ${n}`)
+                    .join("\n");
+                ui.modals.alert(
+                    "Equicord Toolbox",
+                    summary ? `Active UI extension slots:\n${summary}` : "No UI extensions currently registered.",
+                );
+            },
         });
     },
 

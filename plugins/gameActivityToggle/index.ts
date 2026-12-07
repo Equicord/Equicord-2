@@ -43,6 +43,21 @@ function toggleGameActivity(): boolean {
     return showGameActivity;
 }
 
+function registerUserAreaButton(): void {
+    removeSlot?.();
+    removeSlot = ui.userArea.add("game-activity-toggle", {
+        label: showGameActivity ? "Game: ON" : "Game: OFF",
+        tooltip: "Toggle Game Activity",
+        location: settings.store.location,
+        oldIcon: settings.store.oldIcon,
+        enabled: showGameActivity,
+        onClick() {
+            toggleGameActivity();
+            registerUserAreaButton();
+        },
+    });
+}
+
 definePlugin({
     name: "GameActivityToggle",
     description: "Adds a button next to the mic and deafen button to toggle game activity. Right click it to toggle Spotify activity.",
@@ -55,12 +70,7 @@ definePlugin({
 
     start() {
         showGameActivity = storage.get<boolean>(STORAGE_KEY, true);
-        removeSlot = ui.userArea.add("game-activity-toggle", {
-            label: "Toggle Game Activity",
-            location: settings.store.location,
-            oldIcon: settings.store.oldIcon,
-            enabled: showGameActivity,
-        });
+        registerUserAreaButton();
     },
 
     stop() {

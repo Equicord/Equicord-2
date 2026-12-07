@@ -6106,3 +6106,69 @@ equicord.definePlugin({
     settings_model::put("plugins.BannerChatBarTest.noticeAck", json!(""));
     plugins::unregister("BannerChatBarTest");
 }
+
+#[test]
+fn header_user_area_and_popover_onclick_dispatch() {
+    let mut rig = Rig::new();
+    let body = r##"
+const settings = equicord.definePluginSettings({
+    events: { type: equicord.OptionType.STRING, description: "recorded clicks", default: "" },
+});
+equicord.definePlugin({
+    name: "MultiSlotUiTest",
+    description: "Tests headerBar, userArea, and messagePopover onClick callbacks",
+    settings,
+    start() {
+        const record = payload => {
+            const prev = settings.store.events;
+            const item = payload.slot + ":" + payload.id;
+            settings.store.events = prev ? prev + "," + item : item;
+        };
+        this._cleanups = [
+            equicord.ui.headerBar.add("hdr-btn", { label: "Hdr", onClick: record }),
+            equicord.ui.userArea.add("ua-btn", { label: "UA", onClick: record }),
+            equicord.ui.messagePopover.add("pop-btn", { label: "Pop", onClick: record }),
+        ];
+    },
+    stop() {
+        for (const fn of this._cleanups || []) fn();
+    },
+});
+"##;
+    settings_model::put("plugins.MultiSlotUiTest.events", json!(""));
+    rig.load("MultiSlotUiTest", body);
+
+    assert!(crate::api::extensions::visible_for_slot("header_bar")
+        .iter()
+        .any(|e| e.owner == "MultiSlotUiTest" && e.id == "hdr-btn"));
+    assert!(crate::api::extensions::visible_for_slot("user_area")
+        .iter()
+        .any(|e| e.owner == "MultiSlotUiTest" && e.id == "ua-btn"));
+    assert!(crate::api::extensions::visible_for_slot("message_popover")
+        .iter()
+        .any(|e| e.owner == "MultiSlotUiTest" && e.id == "pop-btn"));
+
+    for (slot, id) in [
+        ("header_bar", "hdr-btn"),
+        ("user_area", "ua-btn"),
+        ("message_popover", "pop-btn"),
+    ] {
+        rig.after(
+            "equicord:extension-click",
+            &json!({ "slot": slot, "owner": "MultiSlotUiTest", "id": id }).to_string(),
+        );
+    }
+    assert_eq!(
+        settings_model::value("plugins.MultiSlotUiTest.events"),
+        Some(json!("header_bar:hdr-btn,user_area:ua-btn,message_popover:pop-btn"))
+    );
+
+    rig.disable("MultiSlotUiTest");
+    for slot in ["header_bar", "user_area", "message_popover"] {
+        assert!(crate::api::extensions::visible_for_slot(slot)
+            .iter()
+            .all(|e| e.owner != "MultiSlotUiTest"));
+    }
+    settings_model::put("plugins.MultiSlotUiTest.events", json!(""));
+    plugins::unregister("MultiSlotUiTest");
+}

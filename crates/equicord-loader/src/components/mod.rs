@@ -5,4 +5,7 @@ pub mod chat_bar;
 pub mod commands;
 pub mod context_menu;
 pub mod gpui;
+pub mod header_bar;
+pub mod message_popover;
 pub mod settings;
+pub mod user_area;

@@ -83,7 +83,11 @@ definePlugin({
             native.showToast?.(`ViewRaw: copied ${formatted.length}B ${kind} JSON`, 1);
         };
         cleanups.push(
-            ui.messagePopover.add("view-raw", { label: "View Raw", clickMethod: settings.store.clickMethod }),
+            ui.messagePopover.add("view-raw", {
+                label: "View Raw",
+                clickMethod: settings.store.clickMethod,
+                onClick: copyRaw("message"),
+            }),
             ui.contextMenus.add("guild-context", { id: "vc-view-guild-raw", label: "View Raw", onClick: copyRaw("guild") }),
             ui.contextMenus.add("channel-context", { id: "vc-view-channel-raw", label: "View Raw", onClick: copyRaw("channel") }),
             ui.contextMenus.add("user-context", { id: "vc-view-user-raw", label: "View Raw", onClick: copyRaw("user") }),

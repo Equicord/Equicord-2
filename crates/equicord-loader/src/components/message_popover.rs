@@ -78,6 +78,19 @@ fn on_popover_button_click(arg: &'static str) {
     if ctx.guild_id != 0 {
         payload["guildId"] = json!(ctx.guild_id.to_string());
     }
+    let author_id = if ctx.message_id != 0 && ctx.channel_id != 0 {
+        crate::api::state::query("message", &ctx.channel_id.to_string(), &ctx.message_id.to_string())["author"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    if let Some(uid) = author_id {
+        payload["userId"] = json!(uid);
+    } else if ctx.user_id != 0 {
+        payload["userId"] = json!(ctx.user_id.to_string());
+    }
     crate::bridge::dispatch_event("equicord:extension-click", payload);
 }
 
@@ -120,7 +133,26 @@ extern "C" fn eq_message_popover_post(out: *mut [u64; 4], msg_ctx: *const u8) {
     if orig[0] == 0 {
         return;
     }
-    let entries = crate::api::extensions::visible_for_slot("message_popover");
+    let all_entries = crate::api::extensions::visible_for_slot("message_popover");
+    if all_entries.is_empty() {
+        return;
+    }
+    let ctx = crate::api::extensions::live_context();
+    let msg_str = if ctx.message_id != 0 { ctx.message_id.to_string() } else { String::new() };
+    let ch_str = if ctx.channel_id != 0 { ctx.channel_id.to_string() } else { String::new() };
+    let guild_str = if ctx.guild_id != 0 { ctx.guild_id.to_string() } else { String::new() };
+    let author_str = if ctx.message_id != 0 && ctx.channel_id != 0 {
+        crate::api::state::query("message", &ch_str, &msg_str)["author"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let entries: Vec<_> = all_entries
+        .into_iter()
+        .filter(|e| crate::api::extensions::entry_matches_context(e, &msg_str, &ch_str, &guild_str, &author_str))
+        .collect();
     if entries.is_empty() {
         return;
     }

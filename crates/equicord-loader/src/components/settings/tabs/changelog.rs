@@ -299,7 +299,7 @@ fn check() {
         let checked = state()["lastRepoCheck"] == commits[0]["hash"].as_str().unwrap_or(HASH);
         let mut changes = lock();
         changes.commits = entries(&commits);
-        changes.checked = true;
+        changes.checked = count == 0;
         drop(changes);
         if !checked && count > 0 {
             let plugins = new_plugins(&state());
@@ -368,10 +368,13 @@ fn clear_all() {
         if let Some(state) = state.as_object_mut() {
             state.remove("history");
             state.remove("lastSeen");
+            state.remove("lastRepoCheck");
         }
     });
     let mut changes = lock();
     changes.history.clear();
+    changes.commits.clear();
+    changes.checked = false;
     changes.logs = false;
     drop(changes);
     notifications::show("All logs have been cleared");
@@ -405,7 +408,8 @@ fn clear_log(arg: &'static str) {
     notifications::show("Log has been cleared");
 }
 
-fn expand(id: &'static str) {
+fn expand(token: &'static str) {
+    let id = token.split_once('\x1f').map_or(token, |(_, rest)| rest);
     *ARMED_LOG.lock().unwrap_or_else(|err| err.into_inner()) = None;
     let mut changes = lock();
     if !changes.expanded.remove(id) {
@@ -597,10 +601,12 @@ pub fn render(g: &Gpui) -> Div {
                 let unit = if log.plugins.len() == 1 { "plugin" } else { "plugins" };
                 meta.push_str(&format!(" • {} new {unit}", log.plugins.len()));
             }
+            let title_id = intern(format!("title\x1f{}", log.id));
+            let toggle_id = intern(format!("toggle\x1f{}", log.id));
             let info = g.child(
                 g.child(
                     g.stack(2.0),
-                    g.rich_text(&[(log.title, Some(log.id))], 14.0, TEXT, expand),
+                    g.rich_text(&[(log.title, Some(title_id))], 14.0, TEXT, expand),
                 ),
                 g.text(intern(meta), 12.0, 0.0, MUTED),
             );
@@ -608,7 +614,7 @@ pub fn render(g: &Gpui) -> Div {
                 true => "Hide",
                 false => "Details",
             };
-            let actions = g.button_for(row(0), log.id, toggle_label, SECONDARY, expand);
+            let actions = g.button_for(row(0), toggle_id, toggle_label, SECONDARY, expand);
             let is_armed = armed_log == Some(log.id);
             let actions = g.button_for(
                 actions,
@@ -628,7 +634,7 @@ pub fn render(g: &Gpui) -> Div {
                         .and_then(|plugin| plugin.authors.first())
                         .map_or("Unknown", |dev| dev.name);
                     let description = plugin.map_or("No description available", |plugin| plugin.description);
-                    let entry = g.rich_text(&[(name, None), (author, None)], 14.0, LINK, link);
+                    let entry = g.rich_text(&[(name, None), (" by ", None), (author, None)], 14.0, LINK, link);
                     let entry = g.child(
                         g.child(g.card(4.0, 12.0, SURFACE, true), entry),
                         g.text(description, 14.0, 0.0, MUTED),

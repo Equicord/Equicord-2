@@ -148,14 +148,32 @@ fn set_log_limit(val: &'static str) {
     }
 }
 
-fn toggle_ui_element(key: &'static str, shown: bool) {
-    settings_model::set(key, !shown);
+fn toggle_ui_element(token: &'static str, shown: bool) {
+    let mut parts = token.splitn(3, '\x1f');
+    if let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) {
+        extensions::set_hidden(slot, owner, id, !shown);
+    }
 }
 
-const LOG_LIMIT_CHOICES: [Choice; 5] = [
+fn toggle_quick_css(_: &'static str, enabled: bool) {
+    settings_model::set("useQuickCss", enabled);
+}
+
+fn open_quick_css() {
+    let path = styles::quick_css_file_path();
+    if !path.exists() {
+        let _ = styles::set_quick_css(
+            "/* Equicord QuickCSS — CSS variables like --background-primary and --brand-500 apply live. */\n:root {\n}\n",
+        );
+    }
+    open(path.as_os_str());
+}
+
+const LOG_LIMIT_CHOICES: [Choice; 6] = [
     Choice { label: "Disabled (0)", value: "0", icon: None },
     Choice { label: "25 entries", value: "25", icon: None },
     Choice { label: "50 entries (Default)", value: "50", icon: None },
+    Choice { label: "75 entries", value: "75", icon: None },
     Choice { label: "100 entries", value: "100", icon: None },
     Choice { label: "Unlimited (200)", value: "200", icon: None },
 ];
@@ -225,6 +243,12 @@ pub fn render(g: &Gpui) -> Div {
                 relaunch::request,
             ),
             (
+                "\u{2003}\u{2002}Edit QuickCSS",
+                "icons/Pencil.svg",
+                88.0,
+                open_quick_css,
+            ),
+            (
                 "\u{2003}\u{2002}Open Settings Folder",
                 artwork::FOLDER,
                 129.0,
@@ -248,6 +272,16 @@ pub fn render(g: &Gpui) -> Div {
         set_restartable,
     );
     let mut client = g.child(client, analytics);
+    client = g.child(
+        client,
+        g.switch_row(
+            "useQuickCss",
+            "Enable Custom CSS",
+            "Apply your QuickCSS stylesheet and color variables live.",
+            settings_model::get("useQuickCss"),
+            toggle_quick_css,
+        ),
+    );
     #[cfg(windows)]
     {
         client = g.child(
@@ -416,9 +450,20 @@ pub fn render(g: &Gpui) -> Div {
             };
             notif_card = g.child(notif_card, g.text(intern(line), 13.0, 0.0, MUTED));
         }
+        if entries.len() > 5 {
+            notif_card = g.child(
+                notif_card,
+                g.text(
+                    intern(format!("+ {} more recorded notification(s)", entries.len() - 5)),
+                    12.0,
+                    0.0,
+                    MUTED,
+                ),
+            );
+        }
         notif_card = g.child(
             notif_card,
-            g.button_for(g.div(), "eq-clear-notif-log", "Clear Notification Log", 4, clear_notification_log),
+            g.button_for(g.div(), "eq-clear-notif-log", "Clear Notification Log", 2, clear_notification_log),
         );
     }
     content = g.child(content, notif_card);
@@ -441,15 +486,16 @@ pub fn render(g: &Gpui) -> Div {
         );
     } else {
         for ext in all_exts.iter().take(12) {
-            let key = intern(extensions::hidden_key(&ext.slot, &ext.owner, &ext.id));
+            let token = intern(format!("{}\x1f{}\x1f{}", ext.slot, ext.owner, ext.id));
             let shown = !extensions::is_hidden(&ext.slot, &ext.owner, &ext.id);
             let label = ext.meta["label"]
                 .as_str()
+                .or_else(|| ext.meta["tooltip"].as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&ext.id);
             let title = intern(format!("{} — {}", ext.owner, label));
             let desc = intern(format!("Slot: {}", ext.slot));
-            ui_card = g.child(ui_card, g.switch_row(key, title, desc, shown, toggle_ui_element));
+            ui_card = g.child(ui_card, g.switch_row(token, title, desc, shown, toggle_ui_element));
         }
         if all_exts.len() > 12 {
             ui_card = g.child(

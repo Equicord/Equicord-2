@@ -316,6 +316,18 @@ fn finish_import(imported: Result<(usize, usize), String>) {
     }
 }
 
+fn extra_backup_keys(all: bool) -> Vec<(String, Literal)> {
+    if !all {
+        return Vec::new();
+    }
+    vec![
+        ("enabledThemes".to_owned(), Literal::Custom("[]")),
+        ("themeLinks".to_owned(), Literal::Custom("[]")),
+        ("plugins.favorites".to_owned(), Literal::Custom("[]")),
+        ("notifications.logLimit".to_owned(), Literal::Number(50.0)),
+    ]
+}
+
 fn import_json(json: serde_json::Value, all: bool) -> Result<(usize, usize), String> {
     let mut extra = 0usize;
     if all {
@@ -334,7 +346,7 @@ fn import_json(json: serde_json::Value, all: bool) -> Result<(usize, usize), Str
         .iter()
         .filter(|_| all)
         .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
-    let keys = toggles.chain(plugins::setting_keys());
+    let keys = toggles.chain(extra_backup_keys(all)).chain(plugins::setting_keys());
     let count = settings_model::import(&json, keys).map_err(|err| err.to_string())?;
     Ok((count, extra))
 }
@@ -344,7 +356,7 @@ fn build_export(all: bool) -> String {
         .iter()
         .filter(|_| all)
         .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
-    let keys = toggles.chain(plugins::setting_keys());
+    let keys = toggles.chain(extra_backup_keys(all)).chain(plugins::setting_keys());
     let mut exported = settings_model::export(keys);
     if all {
         let ds = datastore::export_entries();

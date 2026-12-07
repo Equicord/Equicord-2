@@ -63,9 +63,25 @@ pub fn external_raw(request: &Value, body: Vec<u8>, done: impl FnOnce(Result<Res
     fetch(request, Some((body, "application/octet-stream")), Box::new(done));
 }
 
+fn is_allowed_external_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let host_port = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        return host_port.eq_ignore_ascii_case("localhost")
+            || host_port.starts_with("localhost:")
+            || host_port == "127.0.0.1"
+            || host_port.starts_with("127.0.0.1:")
+            || host_port == "[::1]"
+            || host_port.starts_with("[::1]:");
+    }
+    false
+}
+
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
 fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
-    if !request["path"].as_str().unwrap_or_default().starts_with("https://") {
+    if !is_allowed_external_url(request["path"].as_str().unwrap_or_default()) {
         return done(Err("url must start with https://".to_owned()));
     }
     #[cfg(test)]

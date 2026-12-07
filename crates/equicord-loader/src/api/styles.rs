@@ -590,6 +590,10 @@ pub fn active_palette() -> ThemePalette {
     }
 }
 
+pub fn reload_themes() {
+    bump_theme_revision();
+}
+
 pub fn register_style(owner: &str, id: &str, css: &str) -> Result<(), String> {
     let id = id.trim();
     if id.is_empty() {
@@ -606,6 +610,8 @@ pub fn register_style(owner: &str, id: &str, css: &str) -> Result<(), String> {
         css: css.to_owned(),
         enabled: true,
     });
+    drop(list);
+    bump_theme_revision();
     Ok(())
 }
 
@@ -613,6 +619,8 @@ pub fn set_style_enabled(owner: &str, id: &str, enabled: bool) -> bool {
     let mut list = PLUGIN_STYLES.write().unwrap_or_else(|e| e.into_inner());
     if let Some(style) = list.iter_mut().find(|s| s.owner == owner && s.id == id) {
         style.enabled = enabled;
+        drop(list);
+        bump_theme_revision();
         true
     } else {
         false
@@ -623,12 +631,23 @@ pub fn unregister_style(owner: &str, id: &str) -> bool {
     let mut list = PLUGIN_STYLES.write().unwrap_or_else(|e| e.into_inner());
     let before = list.len();
     list.retain(|s| !(s.owner == owner && s.id == id));
-    list.len() != before
+    let changed = list.len() != before;
+    drop(list);
+    if changed {
+        bump_theme_revision();
+    }
+    changed
 }
 
 pub fn clear_owner(owner: &str) {
     let mut list = PLUGIN_STYLES.write().unwrap_or_else(|e| e.into_inner());
+    let before = list.len();
     list.retain(|s| s.owner != owner);
+    let changed = list.len() != before;
+    drop(list);
+    if changed {
+        bump_theme_revision();
+    }
 }
 
 pub fn list_styles() -> Value {

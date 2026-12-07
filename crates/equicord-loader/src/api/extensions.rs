@@ -229,6 +229,58 @@ pub fn visible_for_slot(slot: &str) -> Vec<ExtensionEntry> {
         .collect()
 }
 
+/// Extract a trailing 17..=20-digit Discord snowflake from an extension `id` such as
+/// `"songlink-123456789012345678"` or `"translation:123456789012345678"`.
+pub fn trailing_snowflake(id: &str) -> Option<&str> {
+    let sep = id.rfind(['-', ':', '/'])?;
+    let suffix = &id[sep + 1..];
+    if (17..=20).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        Some(suffix)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when an extension entry applies to the given entity context.
+///
+/// Entries scoped via `entry.target`, `meta.messageId`, `meta.userId`, `meta.channelId`,
+/// `meta.guildId`, or a trailing snowflake in `entry.id` only match rows/views carrying
+/// that entity ID; unscoped global entries match everywhere.
+pub fn entry_matches_context(
+    entry: &ExtensionEntry,
+    msg_id: &str,
+    ch_id: &str,
+    guild_id: &str,
+    user_id: &str,
+) -> bool {
+    let matches_any = |needle: &str| {
+        (!msg_id.is_empty() && needle == msg_id)
+            || (!ch_id.is_empty() && needle == ch_id)
+            || (!guild_id.is_empty() && needle == guild_id)
+            || (!user_id.is_empty() && needle == user_id)
+    };
+    let target = entry.target.trim();
+    if !target.is_empty() {
+        return matches_any(target);
+    }
+    if let Some(mid) = entry.meta["messageId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return !msg_id.is_empty() && mid == msg_id;
+    }
+    if let Some(uid) = entry.meta["userId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return !user_id.is_empty() && uid == user_id;
+    }
+    if let Some(cid) = entry.meta["channelId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return !ch_id.is_empty() && cid == ch_id;
+    }
+    if let Some(gid) = entry.meta["guildId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return !guild_id.is_empty() && gid == guild_id;
+    }
+    if let Some(sf) = trailing_snowflake(&entry.id) {
+        return matches_any(sf);
+    }
+    true
+}
+
 pub fn total_count() -> usize {
     REGISTRY.read().unwrap_or_else(|e| e.into_inner()).len()
 }

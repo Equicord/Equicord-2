@@ -28,8 +28,6 @@ const ASSET: &str = "libequicord.dylib";
 const ASSET: &str = "libequicord.so";
 #[cfg(windows)]
 const MAGIC: &[u8] = b"MZ";
-#[cfg(target_os = "macos")]
-const MAGIC: &[u8] = b"\xcf\xfa\xed\xfe";
 #[cfg(target_os = "linux")]
 const MAGIC: &[u8] = b"\x7fELF";
 const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
@@ -334,10 +332,11 @@ fn check() {
                             message: leak(message.lines().next().unwrap_or_default().to_owned()),
                         }
                     });
-                    match (json["ahead_by"].as_u64(), download) {
-                        (Some(0), _) => State::UpToDate,
-                        (_, None) => State::Failed(leak(format!("The latest release has no {ASSET}."))),
-                        (_, download) => outdated(commits.collect(), download),
+                    let list: Vec<Commit> = commits.collect();
+                    match (json["ahead_by"].as_u64(), list.is_empty(), download) {
+                        (Some(0), _, _) | (None, true, _) => State::UpToDate,
+                        (_, _, None) => State::Failed(leak(format!("The latest release has no {ASSET}."))),
+                        (_, _, download) => outdated(list, download),
                     }
                 }
                 Ok(response) if response.status == 404 => State::Failed("This build's commit is not on GitHub."),
@@ -347,18 +346,20 @@ fn check() {
     });
 }
 
-fn update() {
-    let mut state = STATE.lock().unwrap_or_else(|err| err.into_inner());
-    let State::Outdated(_, _, download) = &*state else {
-        return;
-    };
-    let download = download.clone();
-    *state = State::Updating("Updating...");
-    drop(state);
-    let Some((url, size)) = download else {
-        std::thread::spawn(rebuild);
-        return;
-    };
+fn is_valid_binary(bytes: &[u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        bytes.starts_with(b"\xcf\xfa\xed\xfe")
+            || bytes.starts_with(b"\xca\xfe\xba\xbe")
+            || bytes.starts_with(b"\xbe\xba\xfe\xca")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bytes.starts_with(MAGIC)
+    }
+}
+
+fn download_update(url: String, size: usize, redirects_left: u8) {
     let request = serde_json::json!({
         "method": "GET",
         "path": url,
@@ -366,9 +367,19 @@ fn update() {
     });
     rest::external(&request, move |result| match result {
         Ok(response) if (300..400).contains(&response.status) => {
-            set(State::Failed("Could not download the update (redirect)."))
+            let loc = response
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .map(|(_, v)| v.clone());
+            match loc {
+                Some(next) if redirects_left > 0 && next.starts_with("https://") => {
+                    download_update(next, size, redirects_left - 1);
+                }
+                _ => set(State::Failed("Could not download the update (redirect).")),
+            }
         }
-        Ok(response) if response.status == 200 && response.bytes.len() == size && response.bytes.starts_with(MAGIC) => {
+        Ok(response) if response.status == 200 && response.bytes.len() == size && is_valid_binary(&response.bytes) => {
             std::thread::spawn(move || {
                 let installed = module().and_then(|live| {
                     replace(&live, &response.bytes).map_err(|err| leak(format!("Could not install the update: {err}")))
@@ -384,6 +395,21 @@ fn update() {
         }
         other => set(failure(other)),
     });
+}
+
+fn update() {
+    let mut state = STATE.lock().unwrap_or_else(|err| err.into_inner());
+    let State::Outdated(_, _, download) = &*state else {
+        return;
+    };
+    let download = download.clone();
+    *state = State::Updating("Updating...");
+    drop(state);
+    let Some((url, size)) = download else {
+        std::thread::spawn(rebuild);
+        return;
+    };
+    download_update(url, size, 4);
 }
 
 fn rebuild() {
@@ -526,11 +552,15 @@ pub fn render(g: &Gpui) -> Div {
     );
     static COMMIT: OnceLock<[&'static str; 2]> = OnceLock::new();
     let [hash, commit] = *COMMIT.get_or_init(|| {
-        [
-            format!("({})", &HASH[..HASH.len().min(7)]),
-            format!("https://github.com/{REPO}/commit/{HASH}"),
-        ]
-        .map(intern)
+        if HASH.is_empty() {
+            [format!("(v{})", env!("CARGO_PKG_VERSION")), REPO_URL.to_owned()].map(intern)
+        } else {
+            [
+                format!("({})", &HASH[..HASH.len().min(7)]),
+                format!("https://github.com/{REPO}/commit/{HASH}"),
+            ]
+            .map(intern)
+        }
     });
     let source = match cfg!(feature = "dev") {
         true => (SOURCE, None),

@@ -208,11 +208,26 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::api::extensions::Exten
 }
 
 #[cfg(target_arch = "aarch64")]
+fn visible_profile_sections() -> Vec<crate::api::extensions::ExtensionEntry> {
+    let all = crate::api::extensions::visible_for_slot("profile_section");
+    if all.is_empty() {
+        return all;
+    }
+    let ctx = crate::api::extensions::live_context();
+    let user_str = if ctx.user_id != 0 { ctx.user_id.to_string() } else { String::new() };
+    let guild_str = if ctx.guild_id != 0 { ctx.guild_id.to_string() } else { String::new() };
+    let ch_str = if ctx.channel_id != 0 { ctx.channel_id.to_string() } else { String::new() };
+    all.into_iter()
+        .filter(|e| crate::api::extensions::entry_matches_context(e, "", &ch_str, &guild_str, &user_str))
+        .collect()
+}
+
+#[cfg(target_arch = "aarch64")]
 extern "C" fn eq_profile_popout_post(out: *mut Div) {
     if out.is_null() || !gpui::is_ready() {
         return;
     }
-    let entries = crate::api::extensions::visible_for_slot("profile_section");
+    let entries = visible_profile_sections();
     if entries.is_empty() {
         return;
     }
@@ -235,7 +250,7 @@ extern "C" fn eq_profile_modal_post(out: *mut [u64; 4]) {
     if orig[0] == 0 {
         return;
     }
-    let entries = crate::api::extensions::visible_for_slot("profile_section");
+    let entries = visible_profile_sections();
     if entries.is_empty() {
         return;
     }

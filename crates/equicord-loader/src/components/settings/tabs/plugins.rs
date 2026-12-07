@@ -269,6 +269,9 @@ fn change(key: &str, value: impl FnOnce(&Setting) -> Option<Value>) {
         return;
     };
     if let Some(value) = value(setting).filter(|value| setting.accepts(value)) {
+        if setting.value() == value {
+            return;
+        }
         settings_model::put(key, value);
         if setting.restart_needed {
             RESTART.store(true, Ordering::Relaxed);
@@ -307,6 +310,7 @@ fn reset_all(arg: &'static str) {
             change(setting.key, |setting| Some(setting.default.value()));
         }
     }
+    crate::api::notifications::show_with_kind(intern(format!("Settings for {} have been reset.", plugin.name)), 1);
 }
 
 fn reset(arg: &'static str) {
@@ -316,8 +320,14 @@ fn reset(arg: &'static str) {
 
 fn paste(arg: &'static str) {
     let Some((key, _)) = arg.rsplit_once(' ') else { return };
-    let text = Gpui.clipboard_text();
-    change(key, |_| text.map(|text| Value::from(text.trim())));
+    let text = Gpui.clipboard_text().or_else(|| {
+        crate::plugins::natives::call("readClipboard", &serde_json::json!([]))
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+    });
+    if let Some(text) = text {
+        change(key, |setting| parse_edit(setting.default, text.trim()));
+    }
 }
 
 fn parse_edit(default: Literal, text: &str) -> Option<Value> {
@@ -1054,17 +1064,30 @@ fn management(g: &Gpui, enabled: usize) -> Div {
     g.child(card, disable)
 }
 
+fn maybe_mark_component_restart(plugin: &str, key: &str) {
+    let full = format!("plugins.{plugin}.{key}");
+    if plugins::all()
+        .iter()
+        .flat_map(|p| p.settings)
+        .any(|s| s.key == full && s.restart_needed)
+    {
+        RESTART.store(true, Ordering::Relaxed);
+    }
+}
+
 fn component_button(token: &'static str) {
-    let mut parts = token.splitn(3, '\x1f');
+    let mut parts = token.split('\x1f');
     if let (Some(plugin), Some(key), Some(action)) = (parts.next(), parts.next(), parts.next()) {
         bridge::ui_action(plugin, key, action, None);
+        maybe_mark_component_restart(plugin, key);
     }
 }
 
 fn component_input(token: &'static str, text: &str) {
-    let mut parts = token.splitn(3, '\x1f');
+    let mut parts = token.split('\x1f');
     if let (Some(plugin), Some(key), Some(action)) = (parts.next(), parts.next(), parts.next()) {
         bridge::ui_action(plugin, key, action, Some(text.to_owned()));
+        maybe_mark_component_restart(plugin, key);
     }
 }
 
@@ -1074,13 +1097,15 @@ fn component_select(token: &'static str) {
         (parts.next(), parts.next(), parts.next(), parts.next())
     {
         bridge::ui_action(plugin, key, action, Some(value.to_owned()));
+        maybe_mark_component_restart(plugin, key);
     }
 }
 
 fn component_switch(token: &'static str, checked: bool) {
-    let mut parts = token.splitn(3, '\x1f');
+    let mut parts = token.split('\x1f');
     if let (Some(plugin), Some(key), Some(action)) = (parts.next(), parts.next(), parts.next()) {
         bridge::ui_action(plugin, key, action, Some(if checked { "true" } else { "false" }.to_owned()));
+        maybe_mark_component_restart(plugin, key);
     }
 }
 
@@ -1354,8 +1379,15 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
         "input" => {
             let action = node["action"].as_str().unwrap_or_default();
             let value = node["value"].as_str().unwrap_or_default();
+            let disabled = node["disabled"].as_bool().unwrap_or(false);
             let placeholder = intern(node["placeholder"].as_str().unwrap_or_default().to_owned());
-            let token = intern(format!("{plugin}\x1f{key}\x1f{action}"));
+            let token = match node["id"].as_str().filter(|s| !s.is_empty()) {
+                Some(nid) => intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{nid}")),
+                None => intern(format!("{plugin}\x1f{key}\x1f{action}")),
+            };
+            if disabled {
+                return g.text(intern(value.to_owned()), 13.0, 0.0, MUTED);
+            }
             let holder = g.style(g.div(), |style| {
                 style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
             });
@@ -1368,7 +1400,15 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 node["id"].as_str().unwrap_or("select")
             ));
             let action = node["action"].as_str().unwrap_or_default();
-            let value = node["value"].as_str().unwrap_or_default();
+            let scalar_str = |v: &Value| -> Option<String> {
+                match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                }
+            };
+            let value = scalar_str(&node["value"]).unwrap_or_default();
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             let choices: Vec<Choice> = node["options"]
                 .as_array()
@@ -1376,7 +1416,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 .flatten()
                 .filter_map(|opt| {
                     let label = intern(opt["label"].as_str()?.to_owned());
-                    let val = opt["value"].as_str()?;
+                    let val = scalar_str(&opt["value"])?;
                     Some(Choice {
                         label,
                         value: intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{val}")),
@@ -1397,7 +1437,10 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
         }
         "switch" => {
             let action = node["action"].as_str().unwrap_or_default();
-            let token = intern(format!("{plugin}\x1f{key}\x1f{action}"));
+            let token = match node["id"].as_str().filter(|s| !s.is_empty()) {
+                Some(nid) => intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{nid}")),
+                None => intern(format!("{plugin}\x1f{key}\x1f{action}")),
+            };
             let label = intern(node["label"].as_str().unwrap_or_default().to_owned());
             let desc = intern(node["description"].as_str().unwrap_or_default().to_owned());
             let value = node["value"].as_bool().unwrap_or(false);
@@ -1406,21 +1449,42 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
         }
         "button" => {
             let action = node["action"].as_str().unwrap_or_default();
-            let token = intern(format!("{plugin}\x1f{key}\x1f{action}"));
-            let label = intern(node["label"].as_str().unwrap_or_default().to_owned());
-            let variant = match node["variant"].as_str() {
-                Some("primary") => PRIMARY,
-                Some("danger") => DANGER,
-                Some("danger_secondary") => DANGER_SECONDARY,
-                Some("positive") => POSITIVE,
-                _ => SECONDARY,
+            let token = match node["id"].as_str().filter(|s| !s.is_empty()) {
+                Some(nid) => intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{nid}")),
+                None => intern(format!("{plugin}\x1f{key}\x1f{action}")),
             };
-            let size = match node["size"].as_str() {
-                Some("medium") => MEDIUM,
-                _ => SMALL,
-            };
+            let raw_label = node["label"].as_str().unwrap_or_default().trim();
+            let icon = g.valid_icon(node).map(|s| intern(s.to_owned()));
             let disabled = node["disabled"].as_bool().unwrap_or(false);
-            g.button_for_with(g.div(), token, label, variant, size, disabled, component_button)
+            if let (Some(icon_path), true, false) = (icon, raw_label.is_empty(), disabled) {
+                let tooltip = intern(
+                    node["tooltip"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(action)
+                        .to_owned(),
+                );
+                let (color, hover, bg) = Gpui::slot_icon_colors(node);
+                g.slot_icon_button(token, tooltip, icon_path, 28.0, 16.0, 4.0, color, hover, bg, component_button)
+            } else {
+                let label = intern(raw_label.to_owned());
+                let variant = match node["variant"].as_str() {
+                    Some("primary") => PRIMARY,
+                    Some("danger") => DANGER,
+                    Some("danger_secondary") => DANGER_SECONDARY,
+                    Some("positive") => POSITIVE,
+                    _ => SECONDARY,
+                };
+                let size = match node["size"].as_str() {
+                    Some("medium") => MEDIUM,
+                    _ => SMALL,
+                };
+                if !disabled && icon.is_some() {
+                    g.button_for_icon(g.div(), token, label, variant, size, icon, component_button)
+                } else {
+                    g.button_for_with(g.div(), token, label, variant, size, disabled, component_button)
+                }
+            }
         }
         _ => g.div(),
     }
@@ -1665,18 +1729,31 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
         );
     }
     let mut settings = g.child(g.stack(8.0), g.text("Settings", 16.0, 700.0, TEXT));
+    if RESTART.load(Ordering::Relaxed) {
+        let notice = g.rich_text(
+            &[("Restart required to apply changed settings.", None)],
+            13.0,
+            YELLOW,
+            |_| {},
+        );
+        settings = g.child(settings, g.notice("icons/Warning.svg", YELLOW, notice));
+    }
     let visible: Vec<_> = plugin.settings.iter().filter(|setting| !setting.hidden).collect();
-    let source_url = intern(format!("{REPO_URL}/search?q={}", plugin.name));
-    let footer = g.rich_text(
-        &[
-            ("View Source on GitHub", Some(source_url)),
-            (" • ", None),
-            ("Equicord Repository", Some(REPO_URL)),
-        ],
-        12.0,
-        LINK,
-        open_link,
-    );
+    let footer = if plugin.userplugin {
+        g.div()
+    } else {
+        let source_url = intern(format!("{REPO_URL}/search?q={}", plugin.name));
+        g.rich_text(
+            &[
+                ("View Source on GitHub", Some(source_url)),
+                (" • ", None),
+                ("Equicord Repository", Some(REPO_URL)),
+            ],
+            12.0,
+            LINK,
+            open_link,
+        )
+    };
     if visible.is_empty() {
         let body = g.child(
             body,

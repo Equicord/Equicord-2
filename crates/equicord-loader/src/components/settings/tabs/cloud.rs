@@ -215,10 +215,20 @@ fn escape(text: &str) -> String {
         .collect()
 }
 
+fn extra_sync_keys() -> Vec<(String, Literal)> {
+    vec![
+        ("enabledThemes".to_owned(), Literal::Custom("[]")),
+        ("themeLinks".to_owned(), Literal::Custom("[]")),
+        ("plugins.favorites".to_owned(), Literal::Custom("[]")),
+        ("notifications.logLimit".to_owned(), Literal::Number(50.0)),
+    ]
+}
+
 fn keys() -> impl Iterator<Item = (String, Literal)> {
     TOGGLES
         .iter()
         .map(|t| (t.key.to_owned(), Literal::Bool(t.default)))
+        .chain(extra_sync_keys())
         .chain(plugins::setting_keys())
 }
 
@@ -272,7 +282,9 @@ fn apply_datastore_downloads(response: &Value) -> usize {
             }
         } else if key == "quickCss" {
             if let Some(css) = decode_b64_text(raw) {
-                let _ = styles::set_quick_css(&css);
+                if styles::set_quick_css(&css).is_ok() {
+                    applied += 1;
+                }
             }
         } else if let Some(ds_key) = key.strip_prefix("dataStore/") {
             if let Some(val) = decode_b64_json(raw) {
@@ -459,6 +471,9 @@ fn choose_backend(url: &'static str) {
         return;
     }
     INVALID.store(false, Ordering::Relaxed);
+    if origin(url).as_deref() == Some(base().as_str()) && settings_model::get(AUTHENTICATED) {
+        return;
+    }
     change_url(url);
     if begin() {
         authorize();
@@ -738,18 +753,35 @@ fn delete_settings() {
                 report("Settings deleted from the cloud.".to_owned());
             });
         }
-        call(
-            "GET",
-            format!("{base}/v2/manifest"),
-            auth.clone(),
-            None,
-            move |response| {
+        let base_fallback = base.clone();
+        let auth_fallback = auth.clone();
+        let req = json!({
+            "method": "GET",
+            "path": format!("{base}/v2/manifest"),
+            "headers": { "Authorization": auth.clone() },
+        });
+        rest::external(&req, move |result| match result {
+            Ok(response) if response.status == 404 => {
+                save(|state| state["versions"][&base_fallback] = Value::from("v1"));
+                call(
+                    "DELETE",
+                    format!("{base_fallback}/v1/settings"),
+                    auth_fallback,
+                    None,
+                    |_| {
+                        save(|state| state["written"] = Value::from(0));
+                        report("Settings deleted from the cloud.".to_owned());
+                    },
+                );
+            }
+            result => answer(result, |response| {
+                let body = json(&response);
                 save(|state| state["manifest"] = json!([]));
-                let keys: Vec<&str> = response["entries"]
+                let keys: Vec<String> = body["entries"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|entry| entry["key"].as_str())
+                    .filter_map(|entry| entry["key"].as_str().map(str::to_owned))
                     .collect();
                 if keys.is_empty() {
                     return report("Settings deleted from the cloud.".to_owned());
@@ -759,7 +791,7 @@ fn delete_settings() {
                     let left = left.clone();
                     call(
                         "DELETE",
-                        format!("{base}/v2/data/{}", escape(key)),
+                        format!("{base}/v2/data/{}", escape(&key)),
                         auth.clone(),
                         None,
                         move |_| {
@@ -769,8 +801,8 @@ fn delete_settings() {
                         },
                     );
                 }
-            },
-        );
+            }),
+        });
     });
 }
 

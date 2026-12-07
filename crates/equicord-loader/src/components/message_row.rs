@@ -125,47 +125,15 @@ fn on_message_slot_click(arg: &'static str) {
     crate::bridge::dispatch_event("equicord:extension-click", payload);
 }
 
-/// Extract a trailing 17..=20-digit Discord snowflake from an extension `id` such as
-/// `"songlink-123456789012345678"` or `"translation:123456789012345678"`.
-fn trailing_snowflake(id: &str) -> Option<&str> {
-    let sep = id.rfind(['-', ':', '/'])?;
-    let suffix = &id[sep + 1..];
-    if (17..=20).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_digit()) {
-        Some(suffix)
-    } else {
-        None
-    }
-}
-
 /// Determine whether a `message_decoration`, `message_accessory`, or `nickname_icon` entry
 /// applies to a specific rendered `MessageRow`.
-///
-/// Targeted entries (via `entry.target`, `meta.messageId`, `meta.userId`, or a trailing snowflake
-/// in `entry.id`) render ONLY on matching rows; global entries render on every row.
 fn entry_matches_row(
     entry: &crate::api::extensions::ExtensionEntry,
     row_msg_id: &str,
     row_ch_id: &str,
     row_author_id: &str,
 ) -> bool {
-    let target = entry.target.trim();
-    if !target.is_empty() {
-        return (!row_msg_id.is_empty() && target == row_msg_id)
-            || (!row_ch_id.is_empty() && target == row_ch_id)
-            || (!row_author_id.is_empty() && target == row_author_id);
-    }
-    if let Some(mid) = entry.meta["messageId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        return !row_msg_id.is_empty() && mid == row_msg_id;
-    }
-    if let Some(uid) = entry.meta["userId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        return !row_author_id.is_empty() && uid == row_author_id;
-    }
-    if let Some(sf) = trailing_snowflake(&entry.id) {
-        return (!row_msg_id.is_empty() && sf == row_msg_id)
-            || (!row_ch_id.is_empty() && sf == row_ch_id)
-            || (!row_author_id.is_empty() && sf == row_author_id);
-    }
-    true
+    crate::api::extensions::entry_matches_context(entry, row_msg_id, row_ch_id, "", row_author_id)
 }
 
 fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize) -> String {

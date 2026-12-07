@@ -3,6 +3,7 @@
 // (themeLinks), QuickCSS editor/controls, and Plugin Stylesheets.
 
 use std::ffi::OsStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use super::plugins::{halves, intern};
@@ -25,7 +26,30 @@ const SMALL: u8 = 1;
 
 static NEW_LINK: Mutex<String> = Mutex::new(String::new());
 static QUICK_CSS_DRAFT: Mutex<Option<String>> = Mutex::new(None);
+static QUICK_CSS_REV: AtomicU64 = AtomicU64::new(u64::MAX);
 static ARMED_DELETE: Mutex<Option<String>> = Mutex::new(None);
+static RENDER_CACHE: Mutex<Option<(u64, styles::ThemePalette, Vec<styles::ThemeMeta>)>> = Mutex::new(None);
+
+fn cached_theme_state() -> (styles::ThemePalette, Vec<styles::ThemeMeta>) {
+    let rev = styles::theme_revision();
+    let mut cache = RENDER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_rev, ref palette, ref metas)) = *cache {
+        if cached_rev == rev {
+            return (palette.clone(), metas.clone());
+        }
+    }
+    let palette = styles::active_palette();
+    let metas = styles::list_theme_metas();
+    *cache = Some((rev, palette.clone(), metas.clone()));
+    (palette, metas)
+}
+
+fn reload_themes(_: &'static str) {
+    styles::reload_themes();
+    *RENDER_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    QUICK_CSS_REV.store(u64::MAX, Ordering::Relaxed);
+    notifications::show_with_kind("Reloaded themes & QuickCSS.", 1);
+}
 
 fn open_themes_folder(_: &'static str) {
     let dir = styles::themes_dir_path();
@@ -60,6 +84,7 @@ fn toggle_quick_css(_: &'static str, enabled: bool) {
 fn edit_quick_css(_: &'static str, text: &str) {
     *QUICK_CSS_DRAFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_owned());
     let _ = styles::set_quick_css(text);
+    QUICK_CSS_REV.store(styles::theme_revision(), Ordering::Relaxed);
 }
 
 fn paste_quick_css(_: &'static str) {
@@ -76,6 +101,7 @@ fn paste_quick_css(_: &'static str) {
         Ok(()) => {
             *QUICK_CSS_DRAFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(css);
             settings_model::set("useQuickCss", true);
+            QUICK_CSS_REV.store(styles::theme_revision(), Ordering::Relaxed);
             notifications::show_with_kind("Applied QuickCSS from clipboard!", 1);
         }
         Err(e) => notifications::show_with_kind(intern(format!("QuickCSS error: {e}")), 3),
@@ -85,6 +111,7 @@ fn paste_quick_css(_: &'static str) {
 fn clear_quick_css(_: &'static str) {
     if styles::set_quick_css("").is_ok() {
         *QUICK_CSS_DRAFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(String::new());
+        QUICK_CSS_REV.store(styles::theme_revision(), Ordering::Relaxed);
         notifications::show_with_kind("Cleared QuickCSS.", 1);
     }
 }
@@ -96,20 +123,29 @@ fn install_preset_click(id: &'static str) {
     }
 }
 
-fn toggle_local_theme(file: &'static str, enabled: bool) {
-    styles::set_theme_enabled(file, enabled);
+fn strip_prefix_token(token: &'static str) -> &'static str {
+    token.split_once('\x1f').map_or(token, |(_, rest)| rest)
 }
 
-fn open_theme_file(file: &'static str) {
-    let path = styles::themes_dir_path().join(file);
+fn toggle_local_theme(token: &'static str, enabled: bool) {
+    styles::set_theme_enabled(strip_prefix_token(token), enabled);
+}
+
+fn open_theme_file(token: &'static str) {
+    let path = styles::themes_dir_path().join(strip_prefix_token(token));
     super::equicord::open(path.as_os_str());
 }
 
-fn open_theme_source(url: &'static str) {
+fn open_theme_source(token: &'static str) {
+    let url = token
+        .splitn(3, '\x1f')
+        .nth(2)
+        .unwrap_or_else(|| strip_prefix_token(token));
     super::equicord::open(OsStr::new(url));
 }
 
-fn delete_local_theme(file: &'static str) {
+fn delete_local_theme(token: &'static str) {
+    let file = strip_prefix_token(token);
     let mut armed = ARMED_DELETE.lock().unwrap_or_else(|e| e.into_inner());
     if armed.as_deref() == Some(file) {
         *armed = None;
@@ -186,8 +222,8 @@ fn paste_online_link(_: &'static str) {
     }
 }
 
-fn remove_online_link(url: &'static str) {
-    styles::remove_theme_link(url);
+fn remove_online_link(token: &'static str) {
+    styles::remove_theme_link(strip_prefix_token(token));
     notifications::show_with_kind("Removed online theme link.", 1);
 }
 
@@ -215,7 +251,9 @@ fn swatch_dot(g: &Gpui, color: [f32; 4]) -> Div {
 }
 
 fn local_theme_card(g: &Gpui, meta: &styles::ThemeMeta, surface: [f32; 4], text: [f32; 4], muted: [f32; 4]) -> Div {
-    let file = intern(meta.file.clone());
+    let toggle_id = intern(format!("th-toggle\x1f{}", meta.file));
+    let open_id = intern(format!("th-open\x1f{}", meta.file));
+    let del_id = intern(format!("th-del\x1f{}", meta.file));
     let title = if meta.version.is_empty() {
         intern(meta.name.clone())
     } else {
@@ -228,7 +266,7 @@ fn local_theme_card(g: &Gpui, meta: &styles::ThemeMeta, surface: [f32; 4], text:
     let header = g.child(header, g.text(title, 15.0, 700.0, text));
     let header = g.child(
         header,
-        g.switch_row(file, "", "", meta.enabled, toggle_local_theme),
+        g.switch_row(toggle_id, "", "", meta.enabled, toggle_local_theme),
     );
 
     let armed = ARMED_DELETE.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(meta.file.as_str());
@@ -236,18 +274,18 @@ fn local_theme_card(g: &Gpui, meta: &styles::ThemeMeta, surface: [f32; 4], text:
     let mut actions = row(g, 6.0, START);
     actions = g.child(
         actions,
-        g.button_for_with(g.div(), file, "Open File", SECONDARY, SMALL, false, open_theme_file),
+        g.button_for_with(g.div(), open_id, "Open File", SECONDARY, SMALL, false, open_theme_file),
     );
     if meta.source.starts_with("https://") {
-        let src = intern(meta.source.clone());
+        let src_id = intern(format!("th-src\x1f{}\x1f{}", meta.file, meta.source));
         actions = g.child(
             actions,
-            g.button_for_with(g.div(), src, "Source", SECONDARY, SMALL, false, open_theme_source),
+            g.button_for_with(g.div(), src_id, "Source", SECONDARY, SMALL, false, open_theme_source),
         );
     }
     actions = g.child(
         actions,
-        g.button_for_with(g.div(), file, del_label, DANGER, SMALL, false, delete_local_theme),
+        g.button_for_with(g.div(), del_id, del_label, DANGER, SMALL, false, delete_local_theme),
     );
 
     let card = g.card(6.0, 12.0, surface, true);
@@ -258,18 +296,25 @@ fn local_theme_card(g: &Gpui, meta: &styles::ThemeMeta, surface: [f32; 4], text:
 }
 
 pub fn render(g: &Gpui) -> Div {
-    let palette = styles::active_palette();
-    let surface = palette.surface.unwrap_or(DEFAULT_SURFACE);
-    let text = palette.text.unwrap_or(DEFAULT_TEXT);
-    let muted = palette.muted.unwrap_or(DEFAULT_MUTED);
+    let (palette, local_metas) = cached_theme_state();
+    let surface = DEFAULT_SURFACE;
+    let text = DEFAULT_TEXT;
+    let muted = DEFAULT_MUTED;
 
-    let local_metas = styles::list_theme_metas();
     let enabled_count = local_metas.iter().filter(|m| m.enabled).count();
     let links = styles::theme_links();
     let quick_enabled = settings_model::get("useQuickCss");
+    let cur_rev = styles::theme_revision();
     let quick_css = {
         let mut draft = QUICK_CSS_DRAFT.lock().unwrap_or_else(|e| e.into_inner());
-        draft.get_or_insert_with(styles::get_quick_css).clone()
+        if draft.is_none() || QUICK_CSS_REV.load(Ordering::Relaxed) != cur_rev {
+            let fresh = styles::get_quick_css();
+            *draft = Some(fresh.clone());
+            QUICK_CSS_REV.store(cur_rev, Ordering::Relaxed);
+            fresh
+        } else {
+            draft.clone().unwrap_or_default()
+        }
     };
 
     // 1. Header & Quick Actions
@@ -304,6 +349,10 @@ pub fn render(g: &Gpui) -> Div {
     );
     quick_actions = g.child(
         quick_actions,
+        g.button_for_with(g.div(), "th-reload", "Reload Themes", SECONDARY, SMALL, false, reload_themes),
+    );
+    quick_actions = g.child(
+        quick_actions,
         g.button_for_with(g.div(), "th-paste-local", "Paste Theme", SECONDARY, SMALL, false, paste_local_theme),
     );
     if !links.is_empty() {
@@ -322,8 +371,8 @@ pub fn render(g: &Gpui) -> Div {
     let mut overview_card = g.card(8.0, 14.0, surface, true);
     let mut title_row = row(g, 8.0, START);
     title_row = g.child(title_row, g.text("Active Theme Status", 15.0, 700.0, text));
-    if let Some(accent) = palette.accent {
-        title_row = g.child(title_row, swatch_dot(g, accent));
+    for swatch in [palette.surface, palette.accent, palette.text, palette.muted].into_iter().flatten() {
+        title_row = g.child(title_row, swatch_dot(g, swatch));
     }
     overview_card = g.child(overview_card, title_row);
     overview_card = g.child(overview_card, g.text(summary_line, 13.0, 0.0, muted));
@@ -475,12 +524,12 @@ pub fn render(g: &Gpui) -> Div {
             Some(ref css) => format!("Cached ({} B)", css.len()),
             None => "Pending sync".to_owned(),
         };
-        let url_static = intern(url.clone());
+        let rm_id = intern(format!("th-rm-link\x1f{url}"));
         let mut entry = row(g, 8.0, SPACE_BETWEEN);
         entry = g.child(entry, g.text(intern(format!("{url} — {status}")), 12.0, 0.0, muted));
         entry = g.child(
             entry,
-            g.button_for_with(g.div(), url_static, "Remove", DANGER, SMALL, false, remove_online_link),
+            g.button_for_with(g.div(), rm_id, "Remove", DANGER, SMALL, false, remove_online_link),
         );
         online_card = g.child(online_card, entry);
     }

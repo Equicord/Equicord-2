@@ -496,7 +496,7 @@
     });
 
     const OptionType = Object.freeze({
-        STRING: "string", NUMBER: "number", BOOLEAN: "boolean", SELECT: "select", SLIDER: "slider", CUSTOM: "custom", COMPONENT: "component",
+        STRING: "string", NUMBER: "number", BIGINT: "bigint", BOOLEAN: "boolean", SELECT: "select", SLIDER: "slider", CUSTOM: "custom", COMPONENT: "component",
     });
     const fallback = def => {
         if (def.type === OptionType.SELECT) {
@@ -504,6 +504,7 @@
         }
         if (def.type === OptionType.CUSTOM) return def.default ?? null;
         if (def.type === OptionType.COMPONENT) return null;
+        if (def.type === OptionType.BIGINT) return def.default !== undefined ? String(def.default) : "0";
         return def.default ?? { string: "", number: 0, boolean: false, slider: 0 }[def.type];
     };
 
@@ -544,7 +545,7 @@
             custom: def.type === OptionType.CUSTOM,
             component: def.type === OptionType.COMPONENT,
             restartNeeded: !!def.restartNeeded,
-            hidden: !!def.hidden,
+            hidden: typeof def.hidden === "function" ? !!def.hidden() : !!def.hidden,
         }));
         host.defineSettings(JSON.stringify(settings));
     };

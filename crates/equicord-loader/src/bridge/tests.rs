@@ -648,6 +648,24 @@ fn bundled_plugins_load_and_start() {
             "MESSAGE_CREATE",
             r#"{"id":"3","channel_id":"1","guild_id":"10","author":{"id":"200","username":"other"},"content":"hi","mentions":[]}"#,
         );
+        rig.after(
+            "MESSAGE_CREATE",
+            r#"{"id":"3","channel_id":"1","guild_id":"10","author":{"id":"200","username":"other"},"content":"hi","mentions":[]}"#,
+        );
+        let _ = rig.before(
+            "MESSAGE_UPDATE",
+            r#"{"id":"3","channel_id":"1","guild_id":"10","author":{"id":"200","username":"other"},"content":"hi edited","mentions":[]}"#,
+        );
+        rig.after("MESSAGE_DELETE", r#"{"id":"3","channel_id":"1","guild_id":"10"}"#);
+        let _ = rig.before(
+            "GUILD_CREATE",
+            r#"{"id":"10","name":"Test Guild","channels":[{"id":"1","type":0,"name":"general"}],"roles":[],"emojis":[],"stickers":[]}"#,
+        );
+        rig.after(
+            "GUILD_CREATE",
+            r#"{"id":"10","name":"Test Guild","channels":[{"id":"1","type":0,"name":"general"}],"roles":[],"emojis":[],"stickers":[]}"#,
+        );
+        let _ = rig.before("PRESENCE_UPDATE", r#"{"user":{"id":"200"},"status":"online","activities":[]}"#);
         let _ = rig.before("TYPING_START", r#"{"channel_id":"1","guild_id":"10","user_id":"200"}"#);
         let _ = rig.before("VOICE_STATE_UPDATE", r#"{"guild_id":"10","channel_id":"20","user_id":"200"}"#);
         rig.pump();
@@ -662,15 +680,25 @@ fn bundled_plugins_load_and_start() {
             }
         }
 
-        // Disable cleanly.
+        // Disable cleanly and verify zero leaked UI extensions.
         settings_model::set(&key, false);
         rig.engine.handle(Task::Setting(key));
         rig.pump();
+        let leaked_ui: Vec<_> = crate::api::extensions::all_entries()
+            .into_iter()
+            .filter(|e| e.owner == name)
+            .collect();
+        assert!(leaked_ui.is_empty(), "{name} leaked UI extensions after stop(): {leaked_ui:?}");
         plugins::unregister(&name);
     }
     let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
     assert!(
-        !log.contains("failed to load") && !log.contains("took too long") && !log.contains("stopped until"),
+        !log.contains("failed to load")
+            && !log.contains("took too long")
+            && !log.contains("stopped until")
+            && !log.contains("TypeError")
+            && !log.contains("ReferenceError")
+            && !log.contains("SyntaxError"),
         "unexpected plugin errors in equicord.log:\n{log}"
     );
 }

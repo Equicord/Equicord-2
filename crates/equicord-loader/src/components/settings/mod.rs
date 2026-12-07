@@ -274,36 +274,27 @@ fn render_section(
     let page = unsafe { *view.add(PAGE_AT.load(Ordering::Relaxed)) };
     // SAFETY: the section's context argument starts with the app pointer.
     let app = unsafe { *cx };
-    let content = gpui::render_with_app(app, || match PAGE_LABELS.get(page.wrapping_sub(FIRST_PAGE) as usize) {
-        Some(&(name, "DESKTOP_EQUICORD", _)) => render_when_ready(&g, name, tabs::equicord::render),
-        Some(&(name, "DESKTOP_EQUICORD_PLUGINS", _)) => {
-            gpui::remember_workspace(view, app);
-            gpui::with_window(app, window, || render_when_ready(&g, name, tabs::plugins::render))
-        }
-        Some(&(name, "DESKTOP_EQUICORD_THEMES", _)) => {
-            gpui::remember_workspace(view, app);
-            gpui::with_window(app, window, || render_when_ready(&g, name, tabs::themes::render))
-        }
-        Some(&(name, "DESKTOP_EQUICORD_UPDATER", _)) => render_when_ready(&g, name, tabs::updater::render),
-        Some(&(name, "DESKTOP_EQUICORD_CHANGELOG", _)) => {
-            gpui::remember_workspace(view, app);
-            render_when_ready(&g, name, tabs::changelog::render)
-        }
-        Some(&(name, "DESKTOP_EQUICORD_CLOUD", _)) => {
-            gpui::remember_workspace(view, app);
-            gpui::with_window(app, window, || render_when_ready(&g, name, tabs::cloud::render))
-        }
-        Some(&(name, "DESKTOP_EQUICORD_BACKUP_RESTORE", _)) => {
-            render_when_ready(&g, name, tabs::backup_restore::render)
-        }
-        Some(&(name, "DESKTOP_EQUICORD_STARTUP_TIMINGS", _)) => {
-            render_when_ready(&g, name, tabs::startup_timings::render)
-        }
-        Some(&(name, ..)) => g.text_block(
-            &gpui::SharedString::new(name),
-            &gpui::SharedString::new("Not available yet."),
-        ),
-        _ => g.div(),
+    let content = gpui::render_with_app(app, || {
+        gpui::remember_workspace(view, app);
+        gpui::with_window(app, window, || match PAGE_LABELS.get(page.wrapping_sub(FIRST_PAGE) as usize) {
+            Some(&(name, "DESKTOP_EQUICORD", _)) => render_when_ready(&g, name, tabs::equicord::render),
+            Some(&(name, "DESKTOP_EQUICORD_PLUGINS", _)) => render_when_ready(&g, name, tabs::plugins::render),
+            Some(&(name, "DESKTOP_EQUICORD_THEMES", _)) => render_when_ready(&g, name, tabs::themes::render),
+            Some(&(name, "DESKTOP_EQUICORD_UPDATER", _)) => render_when_ready(&g, name, tabs::updater::render),
+            Some(&(name, "DESKTOP_EQUICORD_CHANGELOG", _)) => render_when_ready(&g, name, tabs::changelog::render),
+            Some(&(name, "DESKTOP_EQUICORD_CLOUD", _)) => render_when_ready(&g, name, tabs::cloud::render),
+            Some(&(name, "DESKTOP_EQUICORD_BACKUP_RESTORE", _)) => {
+                render_when_ready(&g, name, tabs::backup_restore::render)
+            }
+            Some(&(name, "DESKTOP_EQUICORD_STARTUP_TIMINGS", _)) => {
+                render_when_ready(&g, name, tabs::startup_timings::render)
+            }
+            Some(&(name, ..)) => g.text_block(
+                &gpui::SharedString::new(name),
+                &gpui::SharedString::new("Not available yet."),
+            ),
+            _ => g.div(),
+        })
     });
     g.into_any(content, sret);
 }

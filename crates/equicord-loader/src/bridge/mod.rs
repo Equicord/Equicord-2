@@ -409,7 +409,7 @@ pub fn start() {
     });
     let spawned = std::thread::Builder::new()
         .name("equicord-js".to_owned())
-        .stack_size(8 << 20)
+        .stack_size(2 << 20)
         .spawn(move || {
             let mut engine = match engine::Engine::new() {
                 Ok(engine) => engine,

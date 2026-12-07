@@ -18,7 +18,7 @@ use crate::plugins::{self, Plugin};
 use crate::utils::image::Image;
 use crate::{home, log};
 
-const PRELUDE: &str = include_str!("prelude.js");
+const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude.min.js"));
 const TASK_LIMIT: Duration = Duration::from_secs(2);
 // How long past a time limit the jobs still queued keep being run.
 const FLUSH_LIMIT: Duration = Duration::from_millis(50);
@@ -398,7 +398,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     host.set(
         "storeQuery",
         Function::new(ctx.clone(), |op: String, arg1: String, arg2: String| {
-            crate::api::state::query(&op, &arg1, &arg2).to_string()
+            crate::api::state::query_json(&op, &arg1, &arg2)
         })?,
     )?;
     let owner = name.to_owned();

@@ -75,7 +75,10 @@
         host.fetch(id, JSON.stringify({ method: String(method).toUpperCase(), path: url, headers, body: body ?? null }));
     });
 
-    const wellFormed = text => String(text).replace(/[\uD800-\uDFFF]/gu, String.fromCharCode(0xfffd));
+    let urlApis = null;
+    const getUrlApis = () => {
+        if (urlApis) return urlApis;
+        const wellFormed = text => String(text).replace(/[\uD800-\uDFFF]/gu, String.fromCharCode(0xfffd));
     const hex = code => "%" + code.toString(16).toUpperCase().padStart(2, "0");
     const escape = (text, extra) => wellFormed(text)
         .replace(new RegExp(`[^\\x21-\\x7e]|[${extra}]`, "gu"), c => c.length === 1 && c < "\x80" ? hex(c.charCodeAt(0)) : encodeURIComponent(c));
@@ -371,6 +374,14 @@
             return this.href;
         }
     }
+        urlApis = { URL, URLSearchParams };
+        return urlApis;
+    };
+
+    let codecApis = null;
+    const getCodecApis = () => {
+        if (codecApis) return codecApis;
+        const wellFormed = text => String(text).replace(/[\uD800-\uDFFF]/gu, String.fromCharCode(0xfffd));
 
     class TextEncoder {
         get encoding() {
@@ -451,6 +462,9 @@
             }
         }
         return out;
+    };
+        codecApis = { TextEncoder, TextDecoder, atob, btoa };
+        return codecApis;
     };
 
     const schedule = repeat => (fn, delay, ...args) => {
@@ -1291,6 +1305,15 @@
     });
 
     const define = (name, value) => Object.defineProperty(globalThis, name, { value, enumerable: false });
+    const defineLazy = (name, getter) => Object.defineProperty(globalThis, name, {
+        configurable: true,
+        enumerable: false,
+        get() {
+            const value = getter();
+            Object.defineProperty(globalThis, name, { value, enumerable: false });
+            return value;
+        },
+    });
     define("equicord", equicord);
     define("console", Object.freeze({ ...log, log: log.info, debug: log.info }));
     define("setTimeout", schedule(false));
@@ -1298,12 +1321,12 @@
     define("clearTimeout", cancel);
     define("clearInterval", cancel);
     define("fetch", fetch);
-    define("URL", URL);
-    define("URLSearchParams", URLSearchParams);
-    define("TextEncoder", TextEncoder);
-    define("TextDecoder", TextDecoder);
-    define("atob", atob);
-    define("btoa", btoa);
+    defineLazy("URL", () => getUrlApis().URL);
+    defineLazy("URLSearchParams", () => getUrlApis().URLSearchParams);
+    defineLazy("TextEncoder", () => getCodecApis().TextEncoder);
+    defineLazy("TextDecoder", () => getCodecApis().TextDecoder);
+    defineLazy("atob", () => getCodecApis().atob);
+    defineLazy("btoa", () => getCodecApis().btoa);
 
     return {
         ready: () => plugin !== null,

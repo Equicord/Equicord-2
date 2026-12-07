@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::value::RawValue;
@@ -46,6 +46,8 @@ struct Entry {
 }
 
 static ENTRIES: RwLock<Vec<Entry>> = RwLock::new(Vec::new());
+static ENTRIES_COUNT: AtomicUsize = AtomicUsize::new(0);
+static OUTBOUND_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static OUTBOUND_PENDING: AtomicBool = AtomicBool::new(false);
 static OUTBOUND_QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -83,6 +85,9 @@ fn add(owner: Owner, event: &str, handler: Handler) -> u64 {
             event: event.to_owned(),
             handler,
         });
+        ENTRIES_COUNT.store(entries.len(), Ordering::Release);
+        let out = entries.iter().filter(|e| e.event.starts_with("equicord:out:")).count();
+        OUTBOUND_COUNT.store(out, Ordering::Release);
     }
     id
 }
@@ -98,10 +103,16 @@ pub fn after(owner: Owner, event: &str, handler: impl Fn(&str, &str) + Send + Sy
 pub fn remove(id: u64) {
     if let Ok(mut entries) = ENTRIES.write() {
         entries.retain(|entry| entry.id != id);
+        ENTRIES_COUNT.store(entries.len(), Ordering::Release);
+        let out = entries.iter().filter(|e| e.event.starts_with("equicord:out:")).count();
+        OUTBOUND_COUNT.store(out, Ordering::Release);
     }
 }
 
 pub fn has_before(event: &str) -> bool {
+    if ENTRIES_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     ENTRIES.read().is_ok_and(|entries| {
         entries
             .iter()
@@ -163,6 +174,9 @@ impl Dispatch {
 // Runs the before handlers of an event Phoenix raises in process. None means nobody listens.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn local(event: &str, data: String) -> Option<Verdict> {
+    if ENTRIES_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let handlers = handlers(event);
     if handlers.is_empty() {
         return None;
@@ -184,10 +198,117 @@ pub fn local(event: &str, data: String) -> Option<Verdict> {
     Some(if changed { Verdict::Replace(data) } else { Verdict::Pass })
 }
 
+// Zero-allocation top-level JSON field peek for `"t"` (dispatch event name).
+// Returns `Some(Some(name))` when `"t":"EVENT"` is found cleanly, `Some(None)` when `"t":null`
+// (e.g. heartbeats/ACKs), or `None` to fall back to full `serde_json` parsing.
+fn peek_top_level_event(frame: &[u8]) -> Option<Option<&str>> {
+    let mut i = 0;
+    let n = frame.len();
+    while i < n && frame[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= n || frame[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    while i < n {
+        let b = frame[i];
+        if depth == 1 && b == b'"' {
+            // Parse key at top level.
+            let key_start = i + 1;
+            i += 1;
+            let mut escaped = false;
+            while i < n {
+                match frame[i] {
+                    b'\\' => {
+                        escaped = true;
+                        i += 2;
+                    }
+                    b'"' => break,
+                    _ => i += 1,
+                }
+            }
+            if i >= n {
+                return None;
+            }
+            let key = &frame[key_start..i];
+            i += 1;
+            while i < n && frame[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < n && frame[i] == b':' {
+                i += 1;
+                while i < n && frame[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if !escaped && key == b"t" {
+                    if frame[i..].starts_with(b"null") {
+                        return Some(None);
+                    }
+                    if i < n && frame[i] == b'"' {
+                        let val_start = i + 1;
+                        i += 1;
+                        while i < n {
+                            match frame[i] {
+                                b'\\' => return None, // fall back for escaped strings
+                                b'"' => {
+                                    return std::str::from_utf8(&frame[val_start..i]).ok().map(Some);
+                                }
+                                _ => i += 1,
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                i += 1;
+                while i < n {
+                    match frame[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    return Some(None);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 // Runs the before handlers on a JSON frame. None means nobody listens, so the
 // original frame goes through untouched.
 pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
-    let entries_empty = ENTRIES.read().map_or(true, |entries| entries.is_empty());
+    let entries_empty = ENTRIES_COUNT.load(Ordering::Acquire) == 0;
+    if let Some(peeked) = peek_top_level_event(frame) {
+        let ev = peeked?;
+        let ingest_state = crate::api::state::interested(ev);
+        if !ingest_state && entries_empty {
+            return None;
+        }
+        if !ingest_state && handlers(ev).is_empty() {
+            return None;
+        }
+    }
     let mut envelope: BTreeMap<&str, &RawValue> = serde_json::from_slice(frame).ok()?;
     let event: String = serde_json::from_str(envelope.get("t")?.get()).ok()?;
     let ingest_state = crate::api::state::interested(&event);
@@ -274,9 +395,7 @@ pub fn op_name(op: u8) -> &'static str {
 }
 
 pub fn has_outbound_listeners() -> bool {
-    ENTRIES
-        .read()
-        .is_ok_and(|entries| entries.iter().any(|e| e.event.starts_with("equicord:out:")))
+    OUTBOUND_COUNT.load(Ordering::Acquire) != 0
 }
 
 fn outbound_handlers(key: &str) -> Vec<Handler> {

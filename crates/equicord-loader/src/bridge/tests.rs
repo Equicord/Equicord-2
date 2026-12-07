@@ -18,6 +18,7 @@ impl Rig {
         let home = std::env::temp_dir().join(format!("eq-bridge-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::env::set_var("EQUICORD_HOME", &home);
+        STALLED.store(false, Ordering::Relaxed);
         let (sender, tasks) = channel();
         *TASKS.lock().unwrap() = Some(sender);
         Rig {
@@ -226,6 +227,136 @@ fn an_endless_loop_is_interrupted_and_stopped_after_three_strikes() {
     assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Pass)));
     assert!(started.elapsed() < Duration::from_millis(50));
     assert!(matches!(rig.before("OTHER", "{}"), Some(Verdict::Drop)));
+}
+
+#[test]
+fn a_loop_among_many_listeners_is_still_stopped_after_three_strikes() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestCrowdLoop",
+        "equicord.definePlugin({ gatewayBefore: { CROWD: () => { for (;;); } } })",
+    );
+    for name in ["TestCrowdA", "TestCrowdB", "TestCrowdC", "TestCrowdD", "TestCrowdE"] {
+        rig.load(name, "equicord.definePlugin({ gatewayBefore: { CROWD: () => {} } })");
+    }
+    for _ in 0..4 {
+        rig.before("CROWD", "{}");
+    }
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(
+        log.matches("TestCrowdLoop: took too long and was interrupted").count(),
+        3
+    );
+    assert_eq!(log.matches("TestCrowdLoop: stopped until the next restart").count(), 1);
+    assert_eq!(log.matches("not counted against it").count(), 0);
+}
+
+#[test]
+fn a_loop_starved_by_another_plugin_gets_no_strike_and_is_stopped_after_ten_in_a_row() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestGreedy",
+        "equicord.definePlugin({ gatewayBefore: { SHORT: () => { const end = Date.now() + 60; while (Date.now() < end); } } })",
+    );
+    rig.load(
+        "TestStarved",
+        "equicord.definePlugin({ gatewayBefore: { SHORT: () => { for (;;); } } })",
+    );
+    for _ in 0..9 {
+        rig.before("SHORT", "{}");
+    }
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(log.matches("TestStarved: stopped until the next restart").count(), 0);
+    rig.before("SHORT", "{}");
+    let started = Instant::now();
+    rig.before("SHORT", "{}");
+    assert!(started.elapsed() < Duration::from_millis(95));
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(log.matches("TestStarved: took too long and was interrupted").count(), 0);
+    assert_eq!(
+        log.matches("TestStarved: interrupted before it had run for 50 ms")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.matches("TestStarved: stopped until the next restart, it was interrupted 10 times in a row")
+            .count(),
+        1
+    );
+    assert_eq!(log.matches("TestGreedy: stopped").count(), 0);
+}
+
+#[test]
+fn after_events_past_the_queue_bound_are_dropped_and_counted() {
+    let rig = Rig::new();
+    *DROPS_REPORTED.lock().unwrap() = None;
+    AFTER_DROPPED.store(0, Ordering::Relaxed);
+    AFTER_QUEUED.store(AFTER_QUEUE, Ordering::Relaxed);
+    send_after("TEST", "{}");
+    send_after("TEST", "{}");
+    assert!(rig.tasks.try_recv().is_err());
+    assert_eq!(AFTER_DROPPED.load(Ordering::Relaxed), 2);
+
+    after_taken();
+    assert_eq!(AFTER_QUEUED.load(Ordering::Relaxed), AFTER_QUEUE - 1);
+    assert_eq!(AFTER_DROPPED.load(Ordering::Relaxed), 0);
+    send_after("TEST", "{}");
+    assert!(matches!(rig.tasks.try_recv(), Ok(Task::After { .. })));
+    assert_eq!(AFTER_QUEUED.load(Ordering::Relaxed), AFTER_QUEUE);
+
+    send_after("TEST", "{}");
+    after_taken();
+    assert_eq!(AFTER_DROPPED.load(Ordering::Relaxed), 1);
+    AFTER_QUEUED.store(1, Ordering::Relaxed);
+    after_taken();
+    assert_eq!(AFTER_QUEUED.load(Ordering::Relaxed), 0);
+    assert_eq!(AFTER_DROPPED.load(Ordering::Relaxed), 0);
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(
+        log.matches("plugins: 2 events never reached plugins, 4096 were already waiting")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.matches("plugins: 1 events never reached plugins, 4096 were already waiting")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_thread_that_does_not_answer_stops_holding_gateway_data_until_it_runs_again() {
+    let mut rig = Rig::new();
+    let began = Instant::now();
+    assert!(matches!(ask("TEST", "{}"), Verdict::Pass));
+    assert!(began.elapsed() >= BEFORE_LIMIT);
+    assert!(matches!(rig.tasks.try_recv(), Ok(Task::Before { .. })));
+    assert!(matches!(rig.tasks.try_recv(), Ok(Task::Alive)));
+
+    let began = Instant::now();
+    assert!(matches!(ask("TEST", "{}"), Verdict::Pass));
+    assert!(matches!(ask("TEST", "{}"), Verdict::Pass));
+    assert!(began.elapsed() < BEFORE_LIMIT);
+    assert!(rig.tasks.try_recv().is_err());
+
+    send(Task::Alive);
+    *TASKS.lock().unwrap() = None;
+    rig.engine.run(&rig.tasks);
+    assert!(!STALLED.load(Ordering::Relaxed));
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert_eq!(log.matches("gateway: plugins took too long on TEST").count(), 1);
+    assert_eq!(log.matches("plugins: the JS thread answers again").count(), 1);
+}
+
+#[test]
+fn the_engine_gives_a_taken_after_event_its_queue_slot_back() {
+    let mut rig = Rig::new();
+    AFTER_QUEUED.store(0, Ordering::Relaxed);
+    send_after("TEST", "{}");
+    assert_eq!(AFTER_QUEUED.load(Ordering::Relaxed), 1);
+    *TASKS.lock().unwrap() = None;
+    rig.engine.run(&rig.tasks);
+    assert_eq!(AFTER_QUEUED.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -599,6 +730,40 @@ fn silent_typing_follows_its_setting_and_the_plugin_switch() {
         .handle(Task::Setting("plugins.SilentTyping.enabled".to_owned()));
     assert_eq!(*CALLS.lock().unwrap(), [true, false, true, false]);
     plugins::unregister("SilentTyping");
+}
+
+#[test]
+fn a_reply_to_a_request_from_before_a_reload_settles_nothing() {
+    let mut rig = Rig::new();
+    let code = r#"// @name TestStale
+// @enabled true
+equicord.definePlugin({ start() {
+    equicord.RestAPI.get("/users/@me").catch(error => equicord.storage.set("settled", error.message));
+} })"#;
+    rig.engine.load(parse(code, true).unwrap());
+    rig.engine.handle(Task::Reload {
+        name: "TestStale".to_owned(),
+        source: Some(parse(code, true).unwrap()),
+    });
+    let Ok(Task::Settled { id: stale, json, .. }) = rig.tasks.try_recv() else {
+        panic!("the first request did not settle");
+    };
+    let Ok(Task::Settled { id: fresh, .. }) = rig.tasks.try_recv() else {
+        panic!("the second request did not settle");
+    };
+    assert_ne!(stale, fresh);
+    rig.engine.handle(Task::Settled {
+        plugin: "TestStale".to_owned(),
+        id: stale,
+        json: json.clone(),
+    });
+    assert_eq!(rig.storage("TestStale")["settled"], Value::Null);
+    rig.engine.handle(Task::Settled {
+        plugin: "TestStale".to_owned(),
+        id: fresh,
+        json,
+    });
+    assert!(rig.storage("TestStale")["settled"].is_string());
 }
 
 #[test]

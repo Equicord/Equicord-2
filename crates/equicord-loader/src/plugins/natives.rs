@@ -338,6 +338,11 @@ fn get_debug_info(_args: &Value) -> Result<Value, String> {
     }))
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn toggle_devtools(_args: &Value) -> Result<Value, String> {
+    Ok(Value::Bool(crate::plugins::devtools::toggle()))
+}
+
 pub fn register_os() {
     register("playAudio", play_audio);
     register("speak", speak);
@@ -345,4 +350,6 @@ pub fn register_os() {
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);
     register("getDebugInfo", get_debug_info);
+    #[cfg(any(windows, target_os = "macos"))]
+    register("toggleDevTools", toggle_devtools);
 }

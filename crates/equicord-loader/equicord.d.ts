@@ -232,6 +232,7 @@ declare namespace Equicord {
         openExternal?(url: string): void;
         copyToClipboard?(text: string): boolean;
         readClipboard?(): string;
+        toggleDevTools?(): boolean;
         getDebugInfo?(): {
             equicordVersion: string;
             gitHash: string;

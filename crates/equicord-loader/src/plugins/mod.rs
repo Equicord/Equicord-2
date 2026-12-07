@@ -6,7 +6,7 @@ macro_rules! define_plugin {
 }
 
 pub mod build_expiry;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod devtools;
 pub mod natives;
 pub mod notrack;
@@ -96,7 +96,7 @@ pub fn setting_keys() -> Vec<(String, Literal)> {
 pub fn register_native() {
     natives::register_os();
     register(&notrack::PLUGIN);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     register(&devtools::PLUGIN);
     register(&build_expiry::PLUGIN);
 }

@@ -289,16 +289,21 @@ fn paste(arg: &'static str) {
     change(key, |_| text.map(|text| Value::from(text.trim())));
 }
 
-fn edit(key: &'static str, text: &str) {
-    change(key, |setting| match setting.default {
+fn parse_edit(default: Literal, text: &str) -> Option<Value> {
+    match default {
         Literal::Number(_) => text
             .trim()
             .parse::<f64>()
             .ok()
             .filter(|n| n.is_finite())
             .map(Value::from),
+        Literal::Custom(_) => serde_json::from_str::<Value>(text.trim()).ok(),
         _ => Some(Value::from(text)),
-    });
+    }
+}
+
+fn edit(key: &'static str, text: &str) {
+    change(key, |setting| parse_edit(setting.default, text));
 }
 
 fn info(name: &'static str) -> (&'static str, &'static str) {
@@ -781,16 +786,37 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
                 marks = g.child(marks, g.button_for(g.div(), arg, choice.label, variant, choose));
             }
             content = g.child(content, marks);
-            let current = intern(format!("Current: {}", value.as_f64().unwrap_or_default()));
-            return g.child(content, g.text(current, 12.0, 0.0, MUTED));
+            let current_num = value.as_f64().unwrap_or_default();
+            let current_str = current_num.to_string();
+            let mut fine = row(g, 8.0, START);
+            let input_holder = g.style(g.div(), |style| {
+                style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
+            });
+            if let Some(input) = g.text_input(input_holder, setting.key, &current_str, "", edit) {
+                fine = g.child(fine, input);
+            } else {
+                fine = g.child(fine, g.text(intern(format!("Current: {current_str}")), 12.0, 0.0, MUTED));
+            }
+            fine = g.child(
+                fine,
+                g.button_for(
+                    g.div(),
+                    intern(format!("{} reset", setting.key)),
+                    "Reset",
+                    SECONDARY,
+                    reset,
+                ),
+            );
+            return g.child(content, fine);
         }
         _ => {}
     }
     let mut controls = row(g, 8.0, START);
-    let (text, number) = match &value {
-        Value::String(text) if text.is_empty() => ("None".to_owned(), false),
-        Value::String(text) => (text.clone(), false),
-        other => (other.as_f64().unwrap_or_default().to_string(), true),
+    let (text, number) = match (&setting.default, &value) {
+        (Literal::Custom(_), val) => (serde_json::to_string(val).unwrap_or_else(|_| "{}".to_owned()), false),
+        (_, Value::String(text)) if text.is_empty() => ("None".to_owned(), false),
+        (_, Value::String(text)) => (text.clone(), false),
+        (_, other) => (other.as_f64().unwrap_or_default().to_string(), true),
     };
     let button = |label, action: &str, click| {
         g.button_for(
@@ -1066,5 +1092,17 @@ mod tests {
         assert!(!shown(&PLUGIN, true, "", SHOW_ALL, &["Chat"]));
         assert!(!shown(&PLUGIN, true, "", SHOW_ALL, &["Servers", "Chat"]));
         assert!(!shown(&PLUGIN, true, "zzz", SHOW_ALL, &["Servers"]));
+    }
+
+    #[test]
+    fn parse_edit_handles_number_text_and_custom_json() {
+        assert_eq!(parse_edit(Literal::Number(0.0), " 3.5 "), Some(Value::from(3.5)));
+        assert_eq!(parse_edit(Literal::Number(0.0), "NaN"), None);
+        assert_eq!(parse_edit(Literal::Text(""), "hello"), Some(Value::from("hello")));
+        assert_eq!(
+            parse_edit(Literal::Custom("{}"), r#"{"a":[1,true]}"#),
+            Some(serde_json::json!({"a": [1, true]}))
+        );
+        assert_eq!(parse_edit(Literal::Custom("{}"), "{bad json"), None);
     }
 }

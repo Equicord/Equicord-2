@@ -133,6 +133,15 @@ fn copy_debug_info(_: &'static str) {
     notifications::show_with_kind("Copied Equicord debug info to clipboard!", 1);
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn toggle_devtools(_: &'static str) {
+    if plugins::devtools::toggle() {
+        notifications::show_with_kind("Toggled Phoenix DevTools.", 1);
+    } else {
+        notifications::show_with_kind("Enable the DevTools plugin first.", 2);
+    }
+}
+
 fn set_log_limit(val: &'static str) {
     if let Ok(n) = val.parse::<u64>() {
         settings_model::put("notifications.logLimit", serde_json::json!(n));
@@ -285,10 +294,21 @@ pub fn render(g: &Gpui) -> Div {
         ),
         g.text(runtime_line, 12.0, 0.0, MUTED),
     );
-    let build_card = g.child(
-        build_card,
+    let mut build_actions = g.style(g.flex(g.div()), |style| {
+        style.px::<2>(style.layout.gap, 8.0);
+    });
+    build_actions = g.child(
+        build_actions,
         g.button_for(g.div(), "eq-copy-debug", "Copy Debug Info", 1, copy_debug_info),
     );
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        build_actions = g.child(
+            build_actions,
+            g.button_for(g.div(), "eq-toggle-devtools", "Toggle DevTools", 1, toggle_devtools),
+        );
+    }
+    let build_card = g.child(build_card, build_actions);
     let content = g.child(g.stack(16.0), support);
     let content = if flags & recognition::CONTRIBUTOR != 0 {
         let card = g.recognition_card(

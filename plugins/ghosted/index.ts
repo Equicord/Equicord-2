@@ -73,6 +73,11 @@ function formatGhostedLines(entries: [string, { lastMessageAt: number; authorId:
 
 const cleanups: (() => void)[] = [];
 
+function refreshGhostedBadge(): void {
+    const count = getActiveGhostedEntries().length;
+    ui.serverList.update("ghosted-counter", { label: count > 0 ? `👻 ${count}` : "👻 0" });
+}
+
 definePlugin({
     name: "Ghosted",
     description: "A cute ghost will appear if you don't answer their DMs",
@@ -107,12 +112,14 @@ definePlugin({
                             onConfirm() {
                                 ghostedDms = {};
                                 void dataStore.set(STORE_KEY, {});
+                                refreshGhostedBadge();
                                 native.showToast?.("Ghosted: cleared all ghosted DMs", "success");
                             },
                         });
                     },
                 }),
             );
+            refreshGhostedBadge();
         }
     },
 
@@ -124,6 +131,7 @@ definePlugin({
         if (channelId && ghostedDms[channelId]) {
             delete ghostedDms[channelId];
             void dataStore.set(STORE_KEY, ghostedDms);
+            refreshGhostedBadge();
         }
     },
 
@@ -139,6 +147,7 @@ definePlugin({
                 if (ghostedDms[channelId]) {
                     delete ghostedDms[channelId];
                     void dataStore.set(STORE_KEY, ghostedDms);
+                    refreshGhostedBadge();
                 }
                 return;
             }
@@ -150,6 +159,7 @@ definePlugin({
 
             ghostedDms[channelId] = { lastMessageAt: Date.now(), authorId };
             void dataStore.set(STORE_KEY, ghostedDms);
+            refreshGhostedBadge();
         },
     },
 

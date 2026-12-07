@@ -28,6 +28,21 @@ pub fn record_profile_user(user_id: u64) {
     }
 }
 
+pub fn record_active_channel(channel_id: u64) {
+    if is_snowflake(channel_id) {
+        LAST_CHANNEL_ID.store(channel_id, Ordering::Relaxed);
+    }
+}
+
+#[allow(dead_code)]
+pub fn record_active_guild(guild_id: u64) {
+    if is_snowflake(guild_id) {
+        LAST_GUILD_ID.store(guild_id, Ordering::Relaxed);
+    } else if guild_id == 0 || guild_id == u64::MAX {
+        LAST_GUILD_ID.store(0, Ordering::Relaxed);
+    }
+}
+
 pub fn record_hovered_message(message_id: u64, channel_id: u64, guild_id: u64) {
     if is_snowflake(message_id) {
         LAST_MESSAGE_ID.store(message_id, Ordering::Relaxed);
@@ -109,6 +124,26 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
     let before = reg.len();
     reg.retain(|e| !(e.owner == owner && e.slot == slot && (target.is_empty() || e.target == target) && e.id == id));
     reg.len() != before
+}
+
+/// Merge `patch` fields into an existing registered UI extension's `meta` object.
+/// Enables dynamic inline text, labels, badge counters, and `UiNode` updates without
+/// unregistering or losing click handlers.
+pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> bool {
+    let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = reg.iter_mut().find(|e| {
+        e.owner == owner && e.slot == slot && (target.is_empty() || e.target == target) && e.id == id
+    }) else {
+        return false;
+    };
+    if let (Some(dst), Some(src)) = (entry.meta.as_object_mut(), patch.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    } else {
+        entry.meta = patch;
+    }
+    true
 }
 
 pub fn clear_owner(owner: &str) {
@@ -212,6 +247,20 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v["id"] == "silent-btn" && v["hidden"] == false));
+
+        assert!(update(
+            "ExtTestPlugin",
+            "chat_button",
+            "",
+            "silent-btn",
+            json!({ "label": "Silent: ON", "text": "ON" })
+        ));
+        let updated = list(Some("chat_button"), None);
+        assert!(updated.as_array().unwrap().iter().any(|v| {
+            v["id"] == "silent-btn"
+                && v["meta"]["label"] == "Silent: ON"
+                && v["meta"]["icon"] == "icons/BellOff.svg"
+        }));
 
         set_hidden("chat_button", "ExtTestPlugin", "silent-btn", true);
         assert!(is_hidden("chat_button", "ExtTestPlugin", "silent-btn"));

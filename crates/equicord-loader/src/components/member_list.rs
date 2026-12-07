@@ -55,19 +55,28 @@ fn on_member_list_click(arg: &'static str) {
     let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return;
     };
-    crate::bridge::dispatch_event(
-        "equicord:extension-click",
-        json!({
-            "slot": slot,
-            "owner": owner,
-            "id": id,
-        }),
-    );
+    let ctx = crate::api::extensions::live_context();
+    let mut payload = json!({
+        "slot": slot,
+        "owner": owner,
+        "id": id,
+    });
+    if ctx.channel_id != 0 {
+        payload["channelId"] = json!(ctx.channel_id.to_string());
+    }
+    if ctx.guild_id != 0 {
+        payload["guildId"] = json!(ctx.guild_id.to_string());
+    }
+    if ctx.user_id != 0 {
+        payload["userId"] = json!(ctx.user_id.to_string());
+    }
+    crate::bridge::dispatch_event("equicord:extension-click", payload);
 }
 
 fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize) -> String {
     let raw = entry.meta["label"]
         .as_str()
+        .or_else(|| entry.meta["text"].as_str())
         .or_else(|| entry.meta["tooltip"].as_str())
         .or_else(|| entry.meta["title"].as_str())
         .unwrap_or(&entry.id)
@@ -99,7 +108,7 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
     }
 
     let g = Gpui;
-    let outer = g.style(g.flex_col(g.flex(g.div())), |style| {
+    let mut outer = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.width(1.0);
         style.px::<2>(style.layout.gap, 4.0);
     });
@@ -111,17 +120,34 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
         style.px::<2>(style.layout.gap, 4.0);
         style.put(style.layout.align_items, 4u8);
     });
+    let mut has_buttons = false;
     for entry in entries.iter().take(MAX_MEMBER_LIST_ITEMS) {
-        let label = intern(&short_label(entry, 16));
+        if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
+            let owner = intern(&entry.owner);
+            let id = intern(&entry.id);
+            let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                &g,
+                "member_list",
+                owner,
+                id,
+                &entry.meta["node"],
+            );
+            outer = g.child(outer, rendered);
+            continue;
+        }
+        let label = intern(&short_label(entry, 22));
         let arg = intern(&format!("member_list\x1f{}\x1f{}", entry.owner, entry.id));
         let icon = entry.meta["icon"]
             .as_str()
             .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
             .map(intern);
         strip = g.button_for_icon(strip, arg, label, 1, 0, icon, on_member_list_click);
+        has_buttons = true;
     }
 
-    let outer = g.child(outer, strip);
+    if has_buttons {
+        outer = g.child(outer, strip);
+    }
     let outer = g.push_any(outer, orig);
     // SAFETY: `orig` was moved into `outer`; `into_any` replaces `*out` with the wrapped `AnyElement`.
     g.into_any(outer, out.cast());

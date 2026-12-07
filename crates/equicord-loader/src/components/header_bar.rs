@@ -64,19 +64,28 @@ fn on_header_button_click(arg: &'static str) {
     let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return;
     };
-    crate::bridge::dispatch_event(
-        "equicord:extension-click",
-        json!({
-            "slot": slot,
-            "owner": owner,
-            "id": id,
-        }),
-    );
+    let ctx = crate::api::extensions::live_context();
+    let mut payload = json!({
+        "slot": slot,
+        "owner": owner,
+        "id": id,
+    });
+    if ctx.channel_id != 0 {
+        payload["channelId"] = json!(ctx.channel_id.to_string());
+    }
+    if ctx.guild_id != 0 {
+        payload["guildId"] = json!(ctx.guild_id.to_string());
+    }
+    if ctx.user_id != 0 {
+        payload["userId"] = json!(ctx.user_id.to_string());
+    }
+    crate::bridge::dispatch_event("equicord:extension-click", payload);
 }
 
 fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize) -> String {
     let raw = entry.meta["label"]
         .as_str()
+        .or_else(|| entry.meta["text"].as_str())
         .or_else(|| entry.meta["tooltip"].as_str())
         .or_else(|| entry.meta["title"].as_str())
         .unwrap_or(&entry.id)
@@ -93,7 +102,11 @@ fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize)
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_header_bar_post(out: *mut [u64; 4]) {
+extern "C" fn eq_header_bar_post(out: *mut [u64; 4], ch_tag: u64, ch_id: u64) {
+    // Capture the live active channel snowflake (`Option<ChannelId>::Some(ch_id)` -> tag == 1).
+    if ch_tag == 1 {
+        crate::api::extensions::record_active_channel(ch_id);
+    }
     if out.is_null() || !gpui::is_ready() {
         return;
     }
@@ -114,7 +127,20 @@ extern "C" fn eq_header_bar_post(out: *mut [u64; 4]) {
     });
 
     for entry in entries.iter().take(MAX_HEADER_BUTTONS) {
-        let label = intern(&short_label(entry, 16));
+        if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
+            let owner = intern(&entry.owner);
+            let id = intern(&entry.id);
+            let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                &g,
+                "header_bar",
+                owner,
+                id,
+                &entry.meta["node"],
+            );
+            row = g.child(row, rendered);
+            continue;
+        }
+        let label = intern(&short_label(entry, 18));
         let arg = intern(&format!("header_bar\x1f{}\x1f{}", entry.owner, entry.id));
         let icon = entry.meta["icon"]
             .as_str()
@@ -138,17 +164,23 @@ core::arch::global_asm!(
     ".globl _eq_header_bar_entry",
     ".p2align 2",
     "_eq_header_bar_entry:",
-    "    stp x29, x30, [sp, #-32]!",
+    "    stp x29, x30, [sp, #-48]!",
     "    mov x29, sp",
-    "    str x19, [sp, #16]",
+    "    stp x19, x20, [sp, #16]",
+    "    str x21, [sp, #32]",
     "    mov x19, x8",
+    "    mov x20, x1",
+    "    mov x21, x2",
     "    adrp x16, {tramp}@PAGE",
     "    ldr x16, [x16, {tramp}@PAGEOFF]",
     "    blr x16",
     "    mov x0, x19",
+    "    mov x1, x20",
+    "    mov x2, x21",
     "    bl {post}",
-    "    ldr x19, [sp, #16]",
-    "    ldp x29, x30, [sp], #32",
+    "    ldr x21, [sp, #32]",
+    "    ldp x19, x20, [sp, #16]",
+    "    ldp x29, x30, [sp], #48",
     "    ret",
     tramp = sym HEADER_TRAMP,
     post = sym eq_header_bar_post,

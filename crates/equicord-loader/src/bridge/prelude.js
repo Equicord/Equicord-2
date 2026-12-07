@@ -851,6 +851,19 @@
             },
         }),
         ui: (() => {
+            const enrichClick = payload => {
+                if (!payload || typeof payload !== "object") return payload;
+                const ev = { ...payload };
+                if (ev.channelId && !ev.guildId) {
+                    const ch = stores.channel(ev.channelId);
+                    if (ch && ch.guild_id) ev.guildId = ch.guild_id;
+                }
+                if (ev.channelId && ev.messageId && !ev.userId) {
+                    const msg = stores.message(ev.channelId, ev.messageId);
+                    if (msg && msg.author && msg.author.id) ev.userId = msg.author.id;
+                }
+                return ev;
+            };
             const makeSlot = slot => Object.freeze({
                 add(id, meta = {}, target = "") {
                     const itemId = String(id);
@@ -873,7 +886,7 @@
                         const unsub = listen("after")("equicord:extension-click", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
-                            guard(`ui:${slot}:${itemId}`, () => handler(payload));
+                            guard(`ui:${slot}:${itemId}`, () => handler(enrichClick(payload)));
                         });
                         extensionHandlers.set(key, unsub);
                     }
@@ -885,6 +898,17 @@
                         }
                         host.extensionOp("unregister", JSON.stringify({ slot, target: tgt, id: itemId }));
                     };
+                },
+                update(id, patch = {}, target = "") {
+                    const itemId = String(id);
+                    const tgt = String(target ?? "");
+                    const res = JSON.parse(host.extensionOp("update", JSON.stringify({
+                        slot,
+                        target: tgt,
+                        id: itemId,
+                        patch: patch ?? {},
+                    })));
+                    return Boolean(res.ok);
                 },
                 remove(id, target = "") {
                     const itemId = String(id);
@@ -930,7 +954,7 @@
                                 if (!payload) return;
                                 if (payload.owner !== manifest.name || payload.id !== id) return;
                                 if (target && payload.target && payload.target !== target) return;
-                                guard(`contextMenu:${id}`, () => handler(payload));
+                                guard(`contextMenu:${id}`, () => handler(enrichClick(payload)));
                             });
                             contextMenuHandlers.set(key, unsub);
                         }
@@ -942,6 +966,15 @@
                             }
                             host.extensionOp("unregister", JSON.stringify({ slot: "context_menu", target, id }));
                         };
+                    },
+                    update(navId, id, patch = {}) {
+                        const res = JSON.parse(host.extensionOp("update", JSON.stringify({
+                            slot: "context_menu",
+                            target: String(navId),
+                            id: String(id),
+                            patch: patch ?? {},
+                        })));
+                        return Boolean(res.ok);
                     },
                     remove(navId, id) {
                         const target = String(navId);

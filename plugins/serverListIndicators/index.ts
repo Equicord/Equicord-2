@@ -36,6 +36,18 @@ function getIndicatorStats() {
 
 let removeSlot: (() => void) | null = null;
 
+function refreshIndicatorLabel(): void {
+    if (!removeSlot) return;
+    const { guildCount, onlineFriends } = getIndicatorStats();
+    const mode = Number(settings.store.mode) || IndicatorType.FRIEND;
+    const label = mode === IndicatorType.SERVER
+        ? `${guildCount} Srv`
+        : mode === IndicatorType.BOTH
+            ? `${onlineFriends.length}F ${guildCount}S`
+            : `${onlineFriends.length} On`;
+    ui.serverList.update("server-list-indicators", { label });
+}
+
 definePlugin({
     name: "ServerListIndicators",
     description: "Add online friend count or server count in the server list",
@@ -74,16 +86,25 @@ definePlugin({
                     confirmText: `Switch to: ${MODE_LABELS[nextMode]}`,
                     onConfirm() {
                         settings.store.mode = nextMode;
+                        refreshIndicatorLabel();
                         native.showToast?.(`ServerListIndicators mode: ${MODE_LABELS[nextMode]}`, "info");
                     },
                 });
             },
         });
+        refreshIndicatorLabel();
     },
 
     stop() {
         removeSlot?.();
         removeSlot = null;
+    },
+
+    gateway: {
+        READY() { refreshIndicatorLabel(); },
+        GUILD_CREATE() { refreshIndicatorLabel(); },
+        GUILD_DELETE() { refreshIndicatorLabel(); },
+        PRESENCE_UPDATE() { refreshIndicatorLabel(); },
     },
 
     commands: [

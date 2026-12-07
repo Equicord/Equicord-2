@@ -132,6 +132,17 @@ const settings = definePluginSettings({
 
 let removeSlot: (() => void) | null = null;
 
+function refreshMusicLabel(): void {
+    if (!removeSlot) return;
+    const status = stores.status();
+    const activities = Array.isArray(status?.activities) ? status.activities : [];
+    const track = activities.find(
+        a => Number(a?.type) === 2 || /spotify|tidal|music/i.test(String(a?.name ?? "")),
+    );
+    const label = track ? `♪ ${String(track.details || track.name || "Playing")}` : "Music";
+    ui.userArea.update("music-controls", { label });
+}
+
 definePlugin({
     name: "MusicControls",
     description: "Music Controls and Lyrics for multiple services ",
@@ -196,10 +207,16 @@ definePlugin({
                 ui.modals.alert("Music Controls", lines.join("\n"));
             },
         });
+        refreshMusicLabel();
     },
 
     stop() {
         removeSlot?.();
         removeSlot = null;
+    },
+
+    gateway: {
+        READY() { refreshMusicLabel(); },
+        PRESENCE_UPDATE() { refreshMusicLabel(); },
     },
 });

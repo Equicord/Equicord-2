@@ -21,6 +21,28 @@ const settings = definePluginSettings({
 });
 
 let removeSlot: (() => void) | null = null;
+let lastGuildId = "";
+
+function refreshLabel(guildId?: string): void {
+    if (!removeSlot) return;
+    if (guildId) lastGuildId = guildId;
+    const guilds = stores.guilds();
+    const g = (lastGuildId && stores.guild(lastGuildId)) || guilds[0];
+    if (!g) return;
+    const total = g.member_count ?? (Array.isArray(g.members) ? g.members.length : 0);
+    let inVoice = 0;
+    if (settings.store.voiceActivity && g.id) {
+        for (const ch of stores.channels(String(g.id))) {
+            if (ch?.id && (Number(ch.type) === 2 || Number(ch.type) === 13)) {
+                inVoice += stores.voiceChannelUsers(String(ch.id)).length;
+            }
+        }
+    }
+    const label = settings.store.voiceActivity && inVoice > 0
+        ? `${total} • ${inVoice} VC`
+        : `${total} Members`;
+    ui.memberList.update("member-count", { label });
+}
 
 definePlugin({
     name: "MemberCount",
@@ -38,7 +60,8 @@ definePlugin({
             removeSlot = ui.memberList.add("member-count", {
                 label: "Member Count",
                 voiceActivity: settings.store.voiceActivity,
-                onClick() {
+                onClick(event) {
+                    if (event.guildId) refreshLabel(event.guildId);
                     const guilds = stores.guilds();
                     const lines = guilds.slice(0, 15).map((g: any) => {
                         const total = g.member_count ?? (Array.isArray(g.members) ? g.members.length : 0);
@@ -59,12 +82,22 @@ definePlugin({
                     );
                 },
             });
+            refreshLabel();
         }
     },
 
     stop() {
         removeSlot?.();
         removeSlot = null;
+        lastGuildId = "";
+    },
+
+    gateway: {
+        READY() { refreshLabel(); },
+        GUILD_CREATE(d: any) { refreshLabel(d?.id ? String(d.id) : undefined); },
+        GUILD_MEMBER_ADD(d: any) { refreshLabel(d?.guild_id ? String(d.guild_id) : undefined); },
+        GUILD_MEMBER_REMOVE(d: any) { refreshLabel(d?.guild_id ? String(d.guild_id) : undefined); },
+        VOICE_STATE_UPDATE(d: any) { refreshLabel(d?.guild_id ? String(d.guild_id) : undefined); },
     },
 
     commands: [

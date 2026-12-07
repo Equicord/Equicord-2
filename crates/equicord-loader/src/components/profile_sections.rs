@@ -119,6 +119,7 @@ fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize)
     let raw = entry.meta["title"]
         .as_str()
         .or_else(|| entry.meta["label"].as_str())
+        .or_else(|| entry.meta["text"].as_str())
         .or_else(|| entry.meta["tooltip"].as_str())
         .unwrap_or(&entry.id)
         .trim();
@@ -134,7 +135,7 @@ fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize)
 }
 
 fn build_profile_sections_div(g: &Gpui, entries: &[crate::api::extensions::ExtensionEntry], prefix: &str) -> Div {
-    let card = g.style(g.flex_col(g.flex(g.div())), |style| {
+    let mut card = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.width(1.0);
         style.px::<4>(style.layout.padding, 8.0);
         style.px::<4>(style.layout.corner_radii, 8.0);
@@ -143,7 +144,7 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::api::extensions::Exten
         style.background([0.65, 0.08, 0.16, 0.45]);
     });
     let heading = g.text("EQUICORD", 11.0, 700.0, [0.65, 0.12, 0.78, 1.0]);
-    let card = g.child(card, heading);
+    card = g.child(card, heading);
 
     let mut row = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
@@ -151,19 +152,36 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::api::extensions::Exten
         style.px::<2>(style.layout.gap, 6.0);
         style.put(style.layout.align_items, 4u8);
     });
+    let mut has_buttons = false;
     for entry in entries.iter().take(MAX_PROFILE_SECTIONS) {
-        let label = intern(&short_label(entry, 22));
+        if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
+            let owner = intern(&entry.owner);
+            let id = intern(&entry.id);
+            let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                g,
+                "profile_section",
+                owner,
+                id,
+                &entry.meta["node"],
+            );
+            card = g.child(card, rendered);
+            continue;
+        }
+        let label = intern(&short_label(entry, 24));
         let arg = intern(&format!("profile_section\x1f{}\x1f{}", entry.owner, entry.id));
         let elem_id = intern(&format!("{prefix}\x1f{}\x1f{}", entry.owner, entry.id));
         let icon = entry.meta["icon"]
             .as_str()
             .filter(|s| s.starts_with("icons/") && s.ends_with(".svg"))
             .map(intern);
-        // Use distinct element IDs per popout/modal while dispatching the canonical arg on click.
         let _ = elem_id;
         row = g.button_for_icon(row, arg, label, 1, 0, icon, on_profile_section_click);
+        has_buttons = true;
     }
-    g.child(card, row)
+    if has_buttons {
+        card = g.child(card, row);
+    }
+    card
 }
 
 #[cfg(target_arch = "aarch64")]

@@ -113,6 +113,7 @@ function formatQuestsList(rawQuests: any[]): { count: number; lines: string[]; }
     );
     const list = rawQuests.filter(q => !ignored.has(String(q?.id ?? "")));
     settings.store.questButtonBadgeCount = list.length;
+    ui.serverList.update("questify-button", { label: list.length > 0 ? `Quests (${list.length})` : "Quests" });
     const lines = list.slice(0, 12).map(q => {
         const name = q?.config?.messages?.quest_name || q?.id || "Unknown Quest";
         const status = q?.user_status?.completed_at

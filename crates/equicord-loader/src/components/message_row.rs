@@ -9,7 +9,7 @@
 //! below the message row, both dispatching `equicord:extension-click` on click.
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use serde_json::json;
@@ -25,6 +25,20 @@ static ROW_SEQ: AtomicUsize = AtomicUsize::new(0);
 const MAX_DECORATIONS: usize = 6;
 const MAX_ACCESSORIES: usize = 4;
 const ROW_ID_SLOTS: usize = 64;
+
+#[cfg(target_arch = "aarch64")]
+static ROW_MSG_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
+#[cfg(target_arch = "aarch64")]
+static ROW_CH_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
+
+// Offsets verified in Phoenix's `MessageRow::render` (`0x3ff4590` / `0x3ff5204`):
+// `self + 0x7d0` -> `Arc<Message>`, `+ 0x1e8` -> `message_id`, `+ 0x1f0` -> `channel_id`.
+#[cfg(target_arch = "aarch64")]
+const ROW_MSG_ARC_OFFSET: usize = 0x7d0;
+#[cfg(target_arch = "aarch64")]
+const MSG_ID_OFFSET: usize = 0x1e8;
+#[cfg(target_arch = "aarch64")]
+const MSG_CHANNEL_ID_OFFSET: usize = 0x1f0;
 
 static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
 
@@ -69,17 +83,33 @@ fn on_message_slot_click(arg: &'static str) {
     let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return;
     };
+    let row_slot = parts.next().and_then(|s| s.parse::<usize>().ok());
     let ctx = crate::api::extensions::live_context();
+    #[cfg(target_arch = "aarch64")]
+    let (row_msg_id, row_ch_id) = match row_slot {
+        Some(idx) if idx < ROW_ID_SLOTS => (
+            ROW_MSG_IDS[idx].load(Ordering::Relaxed),
+            ROW_CH_IDS[idx].load(Ordering::Relaxed),
+        ),
+        _ => (0, 0),
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let (row_msg_id, row_ch_id) = {
+        let _ = row_slot;
+        (0u64, 0u64)
+    };
+    let msg_id = if row_msg_id != 0 { row_msg_id } else { ctx.message_id };
+    let ch_id = if row_ch_id != 0 { row_ch_id } else { ctx.channel_id };
     let mut payload = json!({
         "slot": slot,
         "owner": owner,
         "id": id,
     });
-    if ctx.message_id != 0 {
-        payload["messageId"] = json!(ctx.message_id.to_string());
+    if msg_id != 0 {
+        payload["messageId"] = json!(msg_id.to_string());
     }
-    if ctx.channel_id != 0 {
-        payload["channelId"] = json!(ctx.channel_id.to_string());
+    if ch_id != 0 {
+        payload["channelId"] = json!(ch_id.to_string());
     }
     if ctx.guild_id != 0 {
         payload["guildId"] = json!(ctx.guild_id.to_string());
@@ -107,7 +137,7 @@ fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize)
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_message_row_post(out: *mut [u64; 4]) {
+extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     if out.is_null() || !gpui::is_ready() {
         return;
     }
@@ -123,6 +153,26 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4]) {
     }
 
     let row_slot = ROW_SEQ.fetch_add(1, Ordering::Relaxed) % ROW_ID_SLOTS;
+    // Extract this row's own message & channel snowflakes from `MessageRow` (`self + 0x7d0`).
+    let mut row_msg_id = 0u64;
+    let mut row_ch_id = 0u64;
+    if !row_self.is_null() && (row_self as usize) > 0x10000 {
+        // SAFETY: `row_self` is the live `&MessageRow` passed to `MessageRow::render`.
+        let msg_arc = unsafe { *(row_self.add(ROW_MSG_ARC_OFFSET).cast::<*const u8>()) };
+        if !msg_arc.is_null() && (msg_arc as usize) > 0x10000 {
+            let cand_msg = unsafe { *(msg_arc.add(MSG_ID_OFFSET).cast::<u64>()) };
+            let cand_ch = unsafe { *(msg_arc.add(MSG_CHANNEL_ID_OFFSET).cast::<u64>()) };
+            if crate::api::extensions::is_snowflake(cand_msg) {
+                row_msg_id = cand_msg;
+            }
+            if crate::api::extensions::is_snowflake(cand_ch) {
+                row_ch_id = cand_ch;
+            }
+        }
+    }
+    ROW_MSG_IDS[row_slot].store(row_msg_id, Ordering::Relaxed);
+    ROW_CH_IDS[row_slot].store(row_ch_id, Ordering::Relaxed);
+
     let g = Gpui;
     let mut outer = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.width(1.0);
@@ -138,6 +188,19 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4]) {
             style.put(style.layout.align_items, 4u8);
         });
         for entry in decorations.iter().take(MAX_DECORATIONS) {
+            if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
+                let owner = intern(&entry.owner);
+                let id = intern(&entry.id);
+                let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                    &g,
+                    "message_decoration",
+                    owner,
+                    id,
+                    &entry.meta["node"],
+                );
+                strip = g.child(strip, rendered);
+                continue;
+            }
             let label = intern(&short_label(entry, 18));
             let arg = intern(&format!("message_decoration\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id));
             let icon = entry.meta["icon"]
@@ -161,6 +224,19 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4]) {
             style.put(style.layout.align_items, 4u8);
         });
         for entry in accessories.iter().take(MAX_ACCESSORIES) {
+            if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
+                let owner = intern(&entry.owner);
+                let id = intern(&entry.id);
+                let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                    &g,
+                    "message_accessory",
+                    owner,
+                    id,
+                    &entry.meta["node"],
+                );
+                strip = g.child(strip, rendered);
+                continue;
+            }
             let label = intern(&short_label(entry, 24));
             let arg = intern(&format!("message_accessory\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id));
             let icon = entry.meta["icon"]
@@ -188,14 +264,16 @@ core::arch::global_asm!(
     "_eq_message_row_entry:",
     "    stp x29, x30, [sp, #-32]!",
     "    mov x29, sp",
-    "    str x19, [sp, #16]",
+    "    stp x19, x20, [sp, #16]",
     "    mov x19, x8",
+    "    mov x20, x0",
     "    adrp x16, {tramp}@PAGE",
     "    ldr x16, [x16, {tramp}@PAGEOFF]",
     "    blr x16",
     "    mov x0, x19",
+    "    mov x1, x20",
     "    bl {post}",
-    "    ldr x19, [sp, #16]",
+    "    ldp x19, x20, [sp, #16]",
     "    ldp x29, x30, [sp], #32",
     "    ret",
     tramp = sym MESSAGE_ROW_TRAMP,

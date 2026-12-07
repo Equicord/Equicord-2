@@ -539,6 +539,13 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                     let id = payload["id"].as_str().unwrap_or_default();
                     json!({ "ok": crate::api::extensions::unregister(&owner, slot, target, id) })
                 }
+                "update" => {
+                    let slot = payload["slot"].as_str().unwrap_or_default();
+                    let target = payload["target"].as_str().unwrap_or_default();
+                    let id = payload["id"].as_str().unwrap_or_default();
+                    let patch = payload["patch"].clone();
+                    json!({ "ok": crate::api::extensions::update(&owner, slot, target, id, patch) })
+                }
                 "list" => crate::api::extensions::list(
                     payload["slot"].as_str().filter(|s| !s.is_empty()),
                     payload["target"].as_str().filter(|s| !s.is_empty()),

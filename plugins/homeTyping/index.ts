@@ -3,6 +3,17 @@ const { definePlugin, ui, stores, native } = equicord;
 let removeSlot: (() => void) | null = null;
 const dmTypers = new Map<string, { channelId: string; expiresAt: number; }>();
 
+function refreshTypingLabel(): void {
+    if (!removeSlot) return;
+    const now = Date.now();
+    for (const [uid, info] of dmTypers.entries()) {
+        if (info.expiresAt <= now) dmTypers.delete(uid);
+    }
+    ui.serverList.update("home-typing", {
+        label: dmTypers.size > 0 ? `Typing (${dmTypers.size})` : "DM Typing",
+    });
+}
+
 definePlugin({
     name: "HomeTyping",
     description: "Changes the home button to a typing indicator if someone in your dms is typing",
@@ -11,17 +22,10 @@ definePlugin({
 
     start() {
         removeSlot = ui.serverList.add("home-typing", {
-            label: "DM Typing Indicator",
+            label: "DM Typing",
             onClick() {
-                const now = Date.now();
-                const active: { userId: string; channelId: string; }[] = [];
-                for (const [uid, info] of dmTypers.entries()) {
-                    if (info.expiresAt <= now) {
-                        dmTypers.delete(uid);
-                    } else {
-                        active.push({ userId: uid, channelId: info.channelId });
-                    }
-                }
+                refreshTypingLabel();
+                const active = Array.from(dmTypers.entries()).map(([userId, info]) => ({ userId, channelId: info.channelId }));
                 if (!active.length) {
                     native.showToast?.("HomeTyping: nobody is currently typing in your DMs", "info");
                     return;
@@ -55,6 +59,8 @@ definePlugin({
             const ch = stores.channel(cid);
             if (ch?.guild_id) return;
             dmTypers.set(uid, { channelId: cid, expiresAt: Date.now() + 10_000 });
+            refreshTypingLabel();
+            setTimeout(() => refreshTypingLabel(), 10_200);
         },
     },
 });

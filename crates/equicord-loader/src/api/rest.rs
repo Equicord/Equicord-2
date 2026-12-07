@@ -1803,12 +1803,15 @@ mod tests {
         }
         pins.pin("store.written_bytes", Count(written.len()));
         let layout = super::native::resolve(&image).unwrap().layout().unwrap();
-        let idempotent_retries = match layout.size {
-            0x290 => 0x28d,
-            0x298 => 0x295,
-            size => panic!("no idempotent retry limit offset known for {size:#x} byte options"),
+        let twos: Vec<usize> = written
+            .iter()
+            .filter(|&(&at, &byte)| at > layout.flags && byte == 2)
+            .map(|(&at, _)| at)
+            .collect();
+        let [idempotent_retries] = twos[..] else {
+            panic!("the idempotent retry limit is not the one 2 past the flags: {twos:x?}");
         };
-        assert_eq!(written.get(&idempotent_retries), Some(&2));
+        pins.pin("store.idempotent_retries_offset", Offset(idempotent_retries));
         let defaults = super::native::defaults(layout);
         let defaults: Vec<u8> = defaults.iter().flat_map(|word| word.to_le_bytes()).collect();
         let differing: Vec<usize> = written

@@ -1077,6 +1077,7 @@ pub(crate) mod testing {
     use iced_x86::{Decoder, DecoderOptions, Instruction};
     use std::io::{Read, Seek, SeekFrom};
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn decoded(ip: u64, bytes: &[u8]) -> Vec<Instruction> {
         Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE)
             .into_iter()

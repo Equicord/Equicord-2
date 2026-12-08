@@ -17,7 +17,7 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use download::{Client, FetchError};
 use manifest::{parse_update, ManifestError, Sha256, Version};
-use path_error::{ignore_missing, PathError};
+use path_error::PathError;
 use target::{Os, Target, DEFAULT_TARGETS};
 use template::{ManifestTemplate, ENV_VAR, LOCAL_FILE};
 use unpack::UnpackError;
@@ -413,7 +413,7 @@ fn cached(tree: &Path, sha256: Sha256, os: Os) -> Result<Cached, ImageError> {
 
 fn remove_tree(tree: &Path) -> Result<(), ImageError> {
     remove_file_if_present(&tree.join(unpack::MARKER))?;
-    Ok(ignore_missing(fs::remove_dir_all(tree)).map_err(PathError::at(tree))?)
+    Ok(PathError::unless_missing(tree, fs::remove_dir_all(tree))?)
 }
 
 fn find_binary(tree: &Path, os: Os) -> Option<PathBuf> {
@@ -428,7 +428,7 @@ fn find_binary(tree: &Path, os: Os) -> Option<PathBuf> {
 }
 
 fn remove_file_if_present(path: &Path) -> Result<(), ImageError> {
-    Ok(ignore_missing(fs::remove_file(path)).map_err(PathError::at(path))?)
+    Ok(PathError::unless_missing(path, fs::remove_file(path))?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -15,12 +15,12 @@ impl PathError {
             err,
         }
     }
-}
 
-pub fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
-    match result {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
+    pub fn unless_missing(what: &Path, result: io::Result<()>) -> Result<(), PathError> {
+        match result {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other.map_err(PathError::at(what)),
+        }
     }
 }
 
@@ -42,8 +42,9 @@ mod tests {
 
     #[test]
     fn only_a_missing_path_is_ignored() {
-        assert!(ignore_missing(Err(io::ErrorKind::NotFound.into())).is_ok());
-        let denied = ignore_missing(Err(io::ErrorKind::PermissionDenied.into())).unwrap_err();
-        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        let path = Path::new("images/2.0.6");
+        assert!(PathError::unless_missing(path, Err(io::ErrorKind::NotFound.into())).is_ok());
+        let denied = PathError::unless_missing(path, Err(io::ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert_eq!(denied.err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

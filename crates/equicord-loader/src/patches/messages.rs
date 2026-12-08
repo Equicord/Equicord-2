@@ -286,9 +286,8 @@ extern "C" fn edit(
             return false;
         }
         let route = std::str::from_utf8(std::slice::from_raw_parts(route, len)).unwrap_or_default();
-        let edited = match (sending, MessageRoute::parse(route)) {
-            (true, Some(MessageRoute::Create(_))) => None,
-            (false, Some(MessageRoute::Edit(channel, message))) => Some((channel, message)),
+        let route = match (sending, MessageRoute::parse(route)) {
+            (true, Some(route @ MessageRoute::Create(_))) | (false, Some(route @ MessageRoute::Edit(..))) => route,
             (true, Some(MessageRoute::Edit(..)) | None) | (false, Some(MessageRoute::Create(_)) | None) => {
                 return false
             }
@@ -302,24 +301,27 @@ extern "C" fn edit(
             return false;
         }
         let mut json: Value = serde_json::from_str(&rest::take_bytes(built.as_mut_ptr().add(2))).unwrap_or_default();
-        let Some((channel, message)) = edited else {
-            let nonce = json["nonce"]
-                .as_str()
-                .and_then(|nonce| nonce.parse().ok())
-                .map(Nonce::new);
-            let flags = FLAGGED.lock().ok().and_then(|mut flagged| {
-                let at = flagged.iter().position(|flagged| Some(flagged.nonce) == nonce)?;
-                flagged.remove(at).map(|flagged| flagged.flags)
-            });
-            if let Some(flags) = flags {
-                json["flags"] = (MessageFlags::from_bits_retain(json["flags"].as_u64().unwrap_or(0)) | flags)
-                    .bits()
-                    .into();
-                let body: &'static [u8] = Vec::leak(json.to_string().into_bytes());
-                let options = std::slice::from_raw_parts_mut(options, layout.size / 8);
-                rest::put_body(options, layout, JSON_TYPE, body, static_bytes);
+        let (channel, message) = match route {
+            MessageRoute::Edit(channel, message) => (channel, message),
+            MessageRoute::Create(_) => {
+                let nonce = json["nonce"]
+                    .as_str()
+                    .and_then(|nonce| nonce.parse().ok())
+                    .map(Nonce::new);
+                let flags = FLAGGED.lock().ok().and_then(|mut flagged| {
+                    let at = flagged.iter().position(|flagged| Some(flagged.nonce) == nonce)?;
+                    flagged.remove(at).map(|flagged| flagged.flags)
+                });
+                if let Some(flags) = flags {
+                    json["flags"] = (MessageFlags::from_bits_retain(json["flags"].as_u64().unwrap_or(0)) | flags)
+                        .bits()
+                        .into();
+                    let body: &'static [u8] = Vec::leak(json.to_string().into_bytes());
+                    let options = std::slice::from_raw_parts_mut(options, layout.size / 8);
+                    rest::put_body(options, layout, JSON_TYPE, body, static_bytes);
+                }
+                return false;
             }
-            return false;
         };
         let Some(content) = json["content"].as_str().map(str::to_owned) else {
             return false;

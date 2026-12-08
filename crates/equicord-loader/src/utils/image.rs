@@ -34,6 +34,12 @@ pub enum Arch {
     Arm64,
 }
 
+#[derive(Clone, Copy)]
+enum Refs {
+    Calls,
+    Loads,
+}
+
 #[derive(Default)]
 struct Index {
     calls: OnceLock<Vec<u64>>,
@@ -618,7 +624,7 @@ impl Image {
         })
     }
 
-    fn scan(&self, calls: bool, mut found: impl FnMut(usize, usize)) {
+    fn scan(&self, refs: Refs, mut found: impl FnMut(usize, usize)) {
         let code = self.code();
         let image = code.as_ref().unwrap_or(self);
         for (base, h) in image.segments() {
@@ -630,10 +636,10 @@ impl Image {
                         if word(i) & 0x7C00_0000 != 0x1400_0000 && word(i) & 0x1F00_0000 != 0x1000_0000 {
                             continue;
                         }
-                        match arm64::decode(word(i), at) {
-                            Ins::Bl(target) | Ins::B(target) if calls => found(at, target),
-                            Ins::Adr { target, .. } if !calls => found(at, target),
-                            Ins::Adrp { rd, page } if !calls => {
+                        match (refs, arm64::decode(word(i), at)) {
+                            (Refs::Calls, Ins::Bl(target) | Ins::B(target)) => found(at, target),
+                            (Refs::Loads, Ins::Adr { target, .. }) => found(at, target),
+                            (Refs::Loads, Ins::Adrp { rd, page }) => {
                                 for j in i + 1..(i + 9).min(h.len() / 4) {
                                     let ins = arm64::decode(word(j), base + j * 4);
                                     match ins {
@@ -664,8 +670,8 @@ impl Image {
                         }
                     }
                 }
-                Arch::X64 => {
-                    if calls {
+                Arch::X64 => match refs {
+                    Refs::Calls => {
                         let Some(opcodes) = h.get(..h.len().saturating_sub(4)) else {
                             continue;
                         };
@@ -673,7 +679,8 @@ impl Image {
                             let rel = i32::from_le_bytes([h[i + 1], h[i + 2], h[i + 3], h[i + 4]]);
                             found(base + i, (base + i).wrapping_add(5).wrapping_add(rel as usize));
                         }
-                    } else {
+                    }
+                    Refs::Loads => {
                         let Some(opcodes) = h.get(1..h.len().saturating_sub(6)) else {
                             continue;
                         };
@@ -684,15 +691,15 @@ impl Image {
                             }
                         }
                     }
-                }
+                },
             }
         }
     }
 
-    fn refs(&self, calls: bool, target: usize) -> Vec<usize> {
+    fn refs(&self, refs: Refs, target: usize) -> Vec<usize> {
         let mut out = Vec::new();
         if self.code.is_none() {
-            self.scan(calls, |site, to| {
+            self.scan(refs, |site, to| {
                 if to == target {
                     out.push(site);
                 }
@@ -702,17 +709,16 @@ impl Image {
         let Some(rva) = target.checked_sub(self.base).filter(|&rva| rva < self.size) else {
             return out;
         };
-        let query = if calls {
-            Query::Call(rva as u32)
-        } else {
-            Query::Lea(rva as u32)
+        let (query, table) = match refs {
+            Refs::Calls => (Query::Call(rva as u32), &self.index.calls),
+            Refs::Loads => (Query::Lea(rva as u32), &self.index.loads),
         };
         if let Some(hits) = self.recall(&query) {
             return hits;
         }
-        let table = if calls { &self.index.calls } else { &self.index.loads }.get_or_init(|| {
+        let table = table.get_or_init(|| {
             let mut table = Vec::new();
-            self.scan(calls, |site, to| {
+            self.scan(refs, |site, to| {
                 if let Some(to) = to.checked_sub(self.base).filter(|&to| to < self.size) {
                     table.push((to as u64) << 32 | (site - self.base) as u64);
                 }
@@ -735,7 +741,7 @@ impl Image {
     // Every `lea reg, [rip + disp]` whose effective address is `target`. On arm64 every `adr`, and
     // every `adrp` (the reported site) followed by an `add`/`ldr`/`str` on its register.
     pub fn lea_refs(&self, target: usize) -> Vec<usize> {
-        self.refs(false, target)
+        self.refs(Refs::Loads, target)
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -745,7 +751,7 @@ impl Image {
 
     #[allow(dead_code)]
     pub fn call_refs(&self, target: usize) -> Vec<usize> {
-        self.refs(true, target)
+        self.refs(Refs::Calls, target)
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]

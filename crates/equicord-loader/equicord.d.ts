@@ -88,7 +88,8 @@ declare namespace Equicord {
         readonly store: { -readonly [K in keyof D]: OptionValue<D[K]>; };
     }
 
-    /** Event name to payload type. Empty here, declarations elsewhere fill it in. An event not listed gets any. */
+    /** Event name to payload type. Empty here, declarations elsewhere fill it in. An event not listed gets any.
+     * A listed payload can hold only the fields plugins read so far. Add the one you read. */
     interface GatewayEvents {}
 
     /** Event data is the raw gateway payload, not Discord's Flux shape. */
@@ -147,7 +148,8 @@ declare namespace Equicord {
 
     type Request = <T = any>(options: RequestOptions | string) => Promise<Response<T>>;
 
-    /** API path to the body a GET of it answers. Empty here, declarations elsewhere fill it in. A path not listed gets any. */
+    /** API path to the body a GET of it answers. Empty here, declarations elsewhere fill it in. A path not listed gets any.
+     * A listed body can hold only the fields plugins read so far. Add the one you read. */
     interface GetRoutes {}
 
     interface Get extends Request {

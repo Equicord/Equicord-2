@@ -1,4 +1,4 @@
-import { ChannelType, RelationshipType, Route, type GatewayGuild, type Guild, type GuildDelete, type User } from "../shared/discord";
+import { ChannelType, RelationshipType, Route, type Channel, type GatewayGuild, type Guild, type GuildDelete, type RecipientChange, type User } from "../shared/discord";
 
 const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
 
@@ -43,13 +43,6 @@ interface Relationship {
     user?: Pick<User, "username">;
 }
 
-interface Group {
-    id: string;
-    type: number;
-    name?: string | null;
-    recipients?: Pick<User, "username">[];
-}
-
 let me: string | undefined;
 let lists: Lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
 let checking = false;
@@ -68,7 +61,7 @@ function gone(old: Record<string, string>, has: (id: string) => boolean, text: (
     }
 }
 
-function groupName(group: Group) {
+function groupName(group: Channel) {
     return group.name || (group.recipients ?? []).map(r => r.username).join(", ");
 }
 
@@ -99,7 +92,7 @@ async function syncAndRunChecks() {
         const old = storage.get<Lists | undefined>(me);
         lists = {
             guilds: Object.fromEntries(guilds.body.map((guild: Guild) => [guild.id, guild.name])),
-            groups: Object.fromEntries(channels.body.filter((channel: Group) => channel.type === ChannelType.GroupDm).map((group: Group) => [group.id, groupName(group)])),
+            groups: Object.fromEntries(channels.body.filter((channel: Channel) => channel.type === ChannelType.GroupDm).map((group: Channel) => [group.id, groupName(group)])),
             friends: {},
             requests: {},
         };
@@ -146,15 +139,15 @@ definePlugin({
             save();
             if (settings.store.servers) notify(`You were removed from the server ${name}.`);
         },
-        CHANNEL_CREATE(channel: Group) {
+        CHANNEL_CREATE(channel: Channel) {
             if (channel.type !== ChannelType.GroupDm) return;
             lists.groups[channel.id] = groupName(channel);
             save();
         },
-        CHANNEL_DELETE({ id, type }: Group) {
+        CHANNEL_DELETE({ id, type }: Channel) {
             if (type === ChannelType.GroupDm) leftGroup(id);
         },
-        CHANNEL_RECIPIENT_REMOVE({ channel_id, user }: { channel_id: string; user: Pick<User, "id">; }) {
+        CHANNEL_RECIPIENT_REMOVE({ channel_id, user }: RecipientChange) {
             if (user.id === me) leftGroup(channel_id);
         },
         RELATIONSHIP_ADD(relationship: Relationship) {

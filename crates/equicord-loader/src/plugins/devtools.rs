@@ -80,7 +80,7 @@ fn locate(image: &Image) -> Result<(usize, usize, Vec<usize>, Option<usize>), St
         let calls = image.calls_in(start, end);
         let mut chain = Vec::new();
         for &(_, render) in &calls {
-            let Some((from, to)) = image.function_bounds(render).filter(|&(from, _)| from == render) else {
+            let Some((from, to)) = image.function_at(render) else {
                 continue;
             };
             for pair in image.calls_in(from, to).windows(2) {

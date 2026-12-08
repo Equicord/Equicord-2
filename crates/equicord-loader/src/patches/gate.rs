@@ -35,7 +35,7 @@ fn access(image: &Image) -> Result<usize, String> {
     let calls = image.calls_in(start, end);
     let mut found = Vec::new();
     for &(_, wrapper) in &calls {
-        let Some((from, to)) = image.function_bounds(wrapper).filter(|&(from, _)| from == wrapper) else {
+        let Some((from, to)) = image.function_at(wrapper) else {
             continue;
         };
         for (site, target) in image.calls_in(from, to) {

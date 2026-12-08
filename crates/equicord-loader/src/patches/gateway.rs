@@ -73,7 +73,7 @@ fn frame(image: &Image) -> Result<usize, String> {
     let found: Vec<usize> = image
         .calls_in(start, end)
         .into_iter()
-        .filter_map(|(_, target)| image.function_bounds(target).filter(|&(from, _)| from == target))
+        .filter_map(|(_, target)| image.function_at(target))
         .filter(|&(from, to)| serializers.iter().any(|site| (from..to).contains(site)))
         .map(|(from, _)| from)
         .collect();

@@ -769,10 +769,7 @@ pub fn check(
 
 pub fn count(image: &Image, target: usize) -> Result<usize, Refusal> {
     let abi = abi(image)?;
-    let (start, end) = image
-        .function_bounds(target)
-        .filter(|&(start, _)| start == target)
-        .ok_or(Refusal::NotAFunctionStart(target))?;
+    let (start, end) = image.function_at(target).ok_or(Refusal::NotAFunctionStart(target))?;
     read(
         image.read(start, end - start).ok_or(Refusal::OutsideImage)?,
         start,

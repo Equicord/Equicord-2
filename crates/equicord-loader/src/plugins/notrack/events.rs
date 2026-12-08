@@ -239,7 +239,7 @@ fn locate(image: &Image) -> Result<(usize, usize, Tracker), String> {
     };
     let candidates = calls(launch)
         .into_iter()
-        .filter(|&target| target != gate && image.function_start(target) == Some(target));
+        .filter(|&target| target != gate && image.function_at(target).is_some());
     let track = choose(candidates, Survivors::Agree, asks_gate).named("notrack: event tracker")?;
     passes_name_to_gate(image, track, gate)?;
     arguments::forwards(image, gate, GATE_ARGUMENTS).map_err(|refusal| refusal.describe("notrack: event gate"))?;

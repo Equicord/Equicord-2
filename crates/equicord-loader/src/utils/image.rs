@@ -831,6 +831,11 @@ impl Image {
         self.function_bounds(addr).map(|(start, _)| start)
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn function_at(&self, start: usize) -> Option<(usize, usize)> {
+        self.function_bounds(start).filter(|&(from, _)| from == start)
+    }
+
     pub fn function_bounds(&self, addr: usize) -> Option<(usize, usize)> {
         let (start, len) = self.unwind?;
         if self.read(self.base, 4) == Some(&0xfeedfacfu32.to_le_bytes()[..]) {

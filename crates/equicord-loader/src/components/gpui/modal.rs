@@ -2070,8 +2070,7 @@ fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
     };
     let body_drop = tail(modals.wrapper, 0x200)?;
     let (_, drop_end) = image
-        .function_bounds(body_drop)
-        .filter(|&(start, _)| start == body_drop)
+        .function_at(body_drop)
         .ok_or("confirm body drop has no unwind info")?;
     let cancel_drop = tail(body_drop, 0x80)?;
     // Linux keeps the landing pads after the tail jump.

@@ -424,8 +424,7 @@ mod native {
     // The boxed future's poll writes Ok(Response) through the pointer it gets in rcx: the u16 status, right after the four word Bytes.
     pub(crate) fn reply_field(image: &Image, poll: usize) -> Result<ReplyField, String> {
         let (start, end) = image
-            .function_bounds(poll)
-            .filter(|&(start, _)| start == poll)
+            .function_at(poll)
             .ok_or_else(|| format!("reply poll {poll:#x} is not a function start"))?;
         let mut out = Holding::new(Register::RCX, Abi::Win64);
         let mut stores = Vec::new();
@@ -461,7 +460,7 @@ mod native {
 
     // ASM: has_token opens with the lock, then `cmp byte ptr [inner+no_token], 0xff` and `setne`.
     fn no_token_check(image: &Image, target: usize) -> Option<usize> {
-        let (start, end) = image.function_bounds(target).filter(|&(start, _)| start == target)?;
+        let (start, end) = image.function_at(target)?;
         image
             .instructions(start, (end - start).min(0x80))
             .unwrap_or_default()
@@ -582,7 +581,7 @@ mod native {
     // ASM: the body builder tests each content type in turn with `cmp qword ptr [options+offset], -1`,
     // options in r8 or in a register copied from it.
     fn content_type_offsets(image: &Image, body: usize) -> Vec<usize> {
-        let Some((start, end)) = image.function_bounds(body).filter(|&(start, _)| start == body) else {
+        let Some((start, end)) = image.function_at(body) else {
             return Vec::new();
         };
         let mut options = Holding::new(Register::R8, Abi::Win64);
@@ -704,7 +703,7 @@ mod native {
         for &route in &routes {
             for send_bytes in callees(image, route) {
                 for boxer in callees(image, send_bytes) {
-                    let Some((start, end)) = image.function_bounds(boxer).filter(|&(start, _)| start == boxer) else {
+                    let Some((start, end)) = image.function_at(boxer) else {
                         continue;
                     };
                     for ins in image.decoder(start, end - start).into_iter().flatten() {
@@ -717,7 +716,7 @@ mod native {
                         let vtable = ins.ip_rel_memory_address() as usize;
                         let polls_column = image
                             .read_usize(vtable + 0x18)
-                            .and_then(|poll| image.function_bounds(poll).filter(|&(from, _)| from == poll))
+                            .and_then(|poll| image.function_at(poll))
                             .is_some_and(|(from, to)| poll_sites.iter().any(|site| (from..to).contains(site)));
                         if polls_column {
                             boxed.push((send_bytes, vtable));
@@ -766,7 +765,7 @@ mod native {
         let errors: Vec<usize> = callees(image, send_poll)
             .into_iter()
             .filter(|&target| {
-                let Some((start, end)) = image.function_bounds(target).filter(|&(start, _)| start == target) else {
+                let Some((start, end)) = image.function_at(target) else {
                     return false;
                 };
                 let mut code = image.decoder(start, (end - start).min(0x40)).into_iter().flatten();

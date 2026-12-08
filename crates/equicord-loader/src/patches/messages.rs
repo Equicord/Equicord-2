@@ -295,7 +295,7 @@ fn create_fn(image: &Image, (start, end): (usize, usize)) -> Result<usize, Strin
     let found: Vec<usize> = image
         .calls_in(start, end)
         .into_iter()
-        .filter_map(|(_, target)| image.function_bounds(target).filter(|&(from, _)| from == target))
+        .filter_map(|(_, target)| image.function_at(target))
         .filter(|&(from, to)| {
             image.decoder(from, to - from).into_iter().flatten().any(|ins| {
                 ins.mnemonic() == Mnemonic::Lea
@@ -399,15 +399,14 @@ fn post_poll(
             )
         })
         .find(|&(lookup, index, _)| {
-            image.function_bounds(lookup).is_some_and(|(from, to)| {
-                from == lookup
-                    && image.decoder(from, to - from).into_iter().flatten().any(|ins| {
-                        ins.code() == Code::Lea_r64_m
-                            && ins.is_ip_rel_memory_operand()
-                            && image
-                                .read_usize(ins.ip_rel_memory_address() as usize + 8 * index as usize)
-                                .is_some_and(|word| names.contains(&word))
-                    })
+            image.function_at(lookup).is_some_and(|(from, to)| {
+                image.decoder(from, to - from).into_iter().flatten().any(|ins| {
+                    ins.code() == Code::Lea_r64_m
+                        && ins.is_ip_rel_memory_operand()
+                        && image
+                            .read_usize(ins.ip_rel_memory_address() as usize + 8 * index as usize)
+                            .is_some_and(|word| names.contains(&word))
+                })
             })
         })
         .ok_or("messages: send_fail_100 lookup not found")?;

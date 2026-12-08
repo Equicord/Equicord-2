@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::LocalKey;
 
+use discord_types::shared::ids::ChannelId;
+use discord_types::shared::message::Nonce;
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use serde_json::{json, Value};
 
@@ -40,12 +42,6 @@ type Poll = extern "C-unwind" fn(usize, usize, usize) -> usize;
 type Create = extern "C-unwind" fn(usize, *const u8, usize, u64) -> usize;
 type Lookup = extern "C-unwind" fn(usize, usize) -> usize;
 type AsmShim = unsafe extern "C" fn();
-
-#[derive(PartialEq)]
-struct ChannelId(u64);
-
-#[derive(Clone, Copy, PartialEq)]
-struct Nonce(u64);
 
 #[derive(PartialEq)]
 struct Cancelled {
@@ -116,7 +112,7 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
         } else {
             std::slice::from_raw_parts(text, len)
         };
-        (channel, std::str::from_utf8(bytes).unwrap_or_default())
+        (ChannelId::new(channel), std::str::from_utf8(bytes).unwrap_or_default())
     };
     let data = json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
     let verdict = catch_unwind(AssertUnwindSafe(|| gateway::local("equicord:send", data.to_string())));
@@ -129,7 +125,7 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
                 remember(
                     &FLAGGED,
                     Flagged {
-                        nonce: Nonce(nonce),
+                        nonce: Nonce::new(nonce),
                         flags,
                     },
                 );
@@ -144,8 +140,8 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
             remember(
                 &CANCELLED,
                 Cancelled {
-                    channel: ChannelId(channel),
-                    nonce: Nonce(nonce),
+                    channel,
+                    nonce: Nonce::new(nonce),
                 },
             );
             log("messages: a plugin cancelled a send");
@@ -177,8 +173,8 @@ extern "C-unwind" fn flag(client: usize, index: usize) -> usize {
     let target = unsafe {
         let read = |FieldOffset(at): FieldOffset| ((future + at) as *const u64).read_unaligned();
         Cancelled {
-            channel: ChannelId(read(outbox.channel)),
-            nonce: Nonce(read(outbox.nonce)),
+            channel: ChannelId::new(read(outbox.channel)),
+            nonce: Nonce::new(read(outbox.nonce)),
         }
     };
     if CANCELLED.lock().is_ok_and(|cancelled| cancelled.contains(&target)) {
@@ -309,7 +305,10 @@ extern "C" fn edit(
         }
         let mut json: Value = serde_json::from_str(&rest::take_bytes(built.as_mut_ptr().add(2))).unwrap_or_default();
         let Some(message) = message else {
-            let nonce = json["nonce"].as_str().and_then(|nonce| nonce.parse().ok()).map(Nonce);
+            let nonce = json["nonce"]
+                .as_str()
+                .and_then(|nonce| nonce.parse().ok())
+                .map(Nonce::new);
             let flags = FLAGGED.lock().ok().and_then(|mut flagged| {
                 let at = flagged.iter().position(|flagged| Some(flagged.nonce) == nonce)?;
                 flagged.remove(at).map(|flagged| flagged.flags)

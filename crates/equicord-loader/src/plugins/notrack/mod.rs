@@ -89,13 +89,13 @@ fn is_analytics_host(host: &str) -> bool {
 /// # Safety
 ///
 /// `result` is null or a valid out pointer.
-unsafe fn refused<'a>(host: impl FnOnce() -> Cow<'a, str>, result: *mut *mut c_void) -> bool {
-    let refused = settings_model::get(ANALYTICS.key) && is_analytics_host(&host());
-    if refused && !result.is_null() {
+unsafe fn block_if_analytics<'a>(host: impl FnOnce() -> Cow<'a, str>, result: *mut *mut c_void) -> bool {
+    let blocked = settings_model::get(ANALYTICS.key) && is_analytics_host(&host());
+    if blocked && !result.is_null() {
         // SAFETY: result is non-null and the caller vouches it is a valid out pointer.
         unsafe { *result = std::ptr::null_mut() };
     }
-    refused
+    blocked
 }
 
 extern "C" fn getaddrinfo_detour(
@@ -110,7 +110,7 @@ extern "C" fn getaddrinfo_detour(
         return orig(node, service, hints, result);
     }
     // SAFETY: getaddrinfo's node name is a NUL-terminated C string when non-null, and its result a valid out pointer.
-    if unsafe { refused(|| CStr::from_ptr(node).to_string_lossy(), result) } {
+    if unsafe { block_if_analytics(|| CStr::from_ptr(node).to_string_lossy(), result) } {
         return HOST_NOT_FOUND;
     }
     orig(node, service, hints, result)
@@ -140,7 +140,7 @@ extern "C" fn getaddrinfow_detour(
         }))
     };
     // SAFETY: node is non-null here, and ppResult is a valid out pointer per the GetAddrInfoW contract.
-    if unsafe { refused(host, result) } {
+    if unsafe { block_if_analytics(host, result) } {
         return HOST_NOT_FOUND;
     }
     orig(node, service, hints, result)

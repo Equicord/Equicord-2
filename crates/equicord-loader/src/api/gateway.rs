@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn frames_nobody_listens_to_are_untouched() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::utils::sync::lock(&LOCK);
         std::env::set_var(
             "EQUICORD_HOME",
             std::env::temp_dir().join(format!("eq-gateway-test-{}", std::process::id())),
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn before_handlers_chain_and_after_sees_the_result() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::utils::sync::lock(&LOCK);
         std::env::set_var(
             "EQUICORD_HOME",
             std::env::temp_dir().join(format!("eq-gateway-test-{}", std::process::id())),
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn dropped_events_keep_their_sequence() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::utils::sync::lock(&LOCK);
         std::env::set_var(
             "EQUICORD_HOME",
             std::env::temp_dir().join(format!("eq-gateway-test-{}", std::process::id())),
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn an_owner_with_a_named_and_a_wildcard_entry_is_asked_once() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::utils::sync::lock(&LOCK);
         std::env::set_var(
             "EQUICORD_HOME",
             std::env::temp_dir().join(format!("eq-gateway-test-{}", std::process::id())),

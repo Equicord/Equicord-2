@@ -14,7 +14,7 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let lock = crate::utils::sync::lock(&LOCK);
         let home = std::env::temp_dir().join(format!("eq-bridge-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::env::set_var("EQUICORD_HOME", &home);

@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use serde_json::Value;
 
 use crate::home;
+use crate::utils::sync::lock;
 
 // The longest text a setting holds. Every save rewrites the whole file and the
 // settings UI copies each value on every render.
@@ -169,11 +170,11 @@ enum Disk {
 }
 
 fn disk() -> Disk {
-    *DISK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    *lock(&DISK)
 }
 
 fn mark(disk: Disk) {
-    *DISK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = disk;
+    *lock(&DISK) = disk;
 }
 
 fn dir() -> PathBuf {
@@ -282,7 +283,7 @@ pub fn set(key: &str, value: bool) {
 // Storing the value a key already has does nothing, so a change handler that
 // writes its own setting back comes to rest.
 pub fn put(key: &str, value: Value) {
-    let writer = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let writer = lock(&WRITER);
     let Ok(mut values) = store().write() else { return };
     if values.get(key) == Some(&value) {
         return;
@@ -319,7 +320,7 @@ pub fn import<K: AsRef<str>>(json: &Value, keys: impl IntoIterator<Item = (K, Li
     let keys: Vec<(K, Literal)> = keys.into_iter().collect();
     let mut changed = Vec::new();
     let mut fitting = 0;
-    let writer = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let writer = lock(&WRITER);
     let mut values = store()
         .read()
         .map_err(|_| std::io::Error::other("the settings store is unusable"))?
@@ -396,7 +397,7 @@ pub(crate) mod tests {
 
     #[test]
     fn import_reads_equicord_paths_and_export_round_trips() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
 
@@ -420,7 +421,7 @@ pub(crate) mod tests {
 
     #[test]
     fn export_leaves_out_a_key_that_collides_with_another() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
         let flag = Literal::Bool(true);
@@ -439,7 +440,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_import_that_cannot_be_saved_changes_nothing() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
         let _ = fs::remove_dir_all(&tmp);
@@ -455,7 +456,7 @@ pub(crate) mod tests {
     #[test]
     fn an_import_announces_only_the_settings_it_changes() {
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
         on_change(|key| {
@@ -487,7 +488,7 @@ pub(crate) mod tests {
 
     #[test]
     fn text_over_the_limit_is_not_a_setting_value() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
         let keys = || [("plugins.Test.note", Literal::Text(""))];
@@ -500,7 +501,7 @@ pub(crate) mod tests {
 
     #[test]
     fn toggle_persists_and_reloads() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
         let _ = fs::remove_dir_all(&tmp);
@@ -516,7 +517,7 @@ pub(crate) mod tests {
 
     #[test]
     fn native_cfg_migrates_once_and_bad_json_is_kept() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
         let _ = fs::remove_dir_all(&tmp);
@@ -548,7 +549,7 @@ pub(crate) mod tests {
     #[test]
     fn a_settings_file_that_cannot_be_read_is_not_replaced() {
         use std::os::windows::fs::OpenOptionsExt;
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
         let _ = fs::remove_dir_all(&tmp);
@@ -585,7 +586,7 @@ pub(crate) mod tests {
     #[test]
     fn storing_the_same_value_again_tells_nobody() {
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
         on_change(|key| {
@@ -603,7 +604,7 @@ pub(crate) mod tests {
 
     #[test]
     fn settings_reject_the_wrong_type() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&LOCK);
         let tmp = std::env::temp_dir().join(format!("eq-settings-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &tmp);
         let setting = Setting {

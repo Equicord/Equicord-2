@@ -22,9 +22,7 @@ mod tests {
 
     #[test]
     fn a_state_file_that_cannot_be_written_keeps_its_old_content() {
-        let _lock = crate::api::settings_model::tests::LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let _lock = crate::utils::sync::lock(&crate::api::settings_model::tests::LOCK);
         let home = std::env::temp_dir().join(format!("eq-state-test-{}", std::process::id()));
         std::env::set_var("EQUICORD_HOME", &home);
         let _ = std::fs::remove_dir_all(&home);

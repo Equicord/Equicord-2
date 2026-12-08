@@ -1,4 +1,5 @@
 export * from "./shared/channel";
+export * from "./shared/guild";
 export * from "./shared/ids";
 export * from "./shared/message";
 export * from "./shared/relationship";

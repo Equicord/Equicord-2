@@ -1,4 +1,4 @@
-import { ChannelType, RelationshipType, Route, type User } from "../shared/discord";
+import { ChannelType, RelationshipType, Route, type GatewayGuild, type Guild, type GuildDelete, type User } from "../shared/discord";
 
 const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
 
@@ -98,7 +98,7 @@ async function syncAndRunChecks() {
         me = user.body.id as string;
         const old = storage.get<Lists | undefined>(me);
         lists = {
-            guilds: Object.fromEntries(guilds.body.map((guild: { id: string; name: string; }) => [guild.id, guild.name])),
+            guilds: Object.fromEntries(guilds.body.map((guild: Guild) => [guild.id, guild.name])),
             groups: Object.fromEntries(channels.body.filter((channel: Group) => channel.type === ChannelType.GroupDm).map((group: Group) => [group.id, groupName(group)])),
             friends: {},
             requests: {},
@@ -133,13 +133,13 @@ definePlugin({
     },
     gateway: {
         READY: syncAndRunChecks,
-        GUILD_CREATE(guild: { id: string; name?: string; properties?: { name: string; }; unavailable?: boolean; }) {
+        GUILD_CREATE(guild: GatewayGuild) {
             const name = guild.properties?.name ?? guild.name;
             if (guild.unavailable || !name) return;
             lists.guilds[guild.id] = name;
             save();
         },
-        GUILD_DELETE({ id, unavailable }: { id: string; unavailable?: boolean; }) {
+        GUILD_DELETE({ id, unavailable }: GuildDelete) {
             const name = lists.guilds[id];
             if (unavailable || name == null) return;
             delete lists.guilds[id];

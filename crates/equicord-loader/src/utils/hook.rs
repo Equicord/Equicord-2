@@ -24,22 +24,20 @@ fn abs_jmp(target: usize) -> [u8; JMP_LEN] {
 
 #[cfg(any(test, target_arch = "aarch64"))]
 mod aarch64 {
+    use crate::utils::arm64::signed;
+
     // ldr x16, #8; br x16; <abs addr>
     pub fn abs_jmp(target: u64) -> [u32; 4] {
         [0x5800_0050, 0xD61F_0200, target as u32, (target >> 32) as u32]
     }
 
-    fn sext(value: u32, bits: u32) -> i64 {
-        (i64::from(value) << (64 - bits)) >> (64 - bits)
-    }
-
     pub fn branch_target(word: u32, pc: u64) -> Option<u64> {
         let offset = if word & 0x7C00_0000 == 0x1400_0000 {
-            sext(word & 0x03FF_FFFF, 26)
+            signed(word & 0x03FF_FFFF, 26)
         } else if word & 0xFF00_0000 == 0x5400_0000 || word & 0x7E00_0000 == 0x3400_0000 {
-            sext((word >> 5) & 0x7FFFF, 19)
+            signed((word >> 5) & 0x7FFFF, 19)
         } else if word & 0x7E00_0000 == 0x3600_0000 {
-            sext((word >> 5) & 0x3FFF, 14)
+            signed((word >> 5) & 0x3FFF, 14)
         } else {
             return None;
         };
@@ -96,7 +94,7 @@ mod aarch64 {
                 });
                 out.extend(abs_jmp(target));
             } else if word & 0x1F00_0000 == 0x1000_0000 {
-                let imm = sext(((word >> 5) & 0x7FFFF) << 2 | (word >> 29) & 3, 21);
+                let imm = signed(((word >> 5) & 0x7FFFF) << 2 | (word >> 29) & 3, 21);
                 let value = if word >> 31 == 0 {
                     pc.wrapping_add(imm as u64)
                 } else {
@@ -109,7 +107,7 @@ mod aarch64 {
                     (value >> 32) as u32,
                 ]);
             } else if word & 0x3B00_0000 == 0x1800_0000 {
-                let addr = pc.wrapping_add((sext((word >> 5) & 0x7FFFF, 19) * 4) as u64);
+                let addr = pc.wrapping_add((signed((word >> 5) & 0x7FFFF, 19) * 4) as u64);
                 if (from..end).contains(&addr) {
                     return Err(format!("literal at {pc:#x} lies in the patched range"));
                 }

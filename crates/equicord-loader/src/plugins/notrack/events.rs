@@ -39,10 +39,11 @@ type TrackThirteen = extern "C-unwind" fn(
 const GATE_ARGUMENTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
 enum Tracker {
-    Nine,
-    WithSource,
-    Thirteen,
+    Nine = 9,
+    WithSource = 11,
+    Thirteen = 13,
 }
 
 impl Tracker {
@@ -56,11 +57,7 @@ impl Tracker {
     }
 
     fn arguments(self) -> usize {
-        match self {
-            Self::Nine => 9,
-            Self::WithSource => 11,
-            Self::Thirteen => 13,
-        }
+        self as usize
     }
 
     fn planned(self, target: usize) -> Planned<'static> {

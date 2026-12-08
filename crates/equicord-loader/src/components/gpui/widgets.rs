@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::modal::RENDER_WINDOW;
 use super::{
-    intern, Align, CallbackVtable, Div, Gpui, StrAction, Style, Variant, BASICS, BUTTON_FOR_CALLBACK, CONTROLS,
-    DISMISS, HOVER, OVERLAY, STYLE_REFINEMENT_SIZE,
+    allocate, intern, Align, CallbackVtable, Div, Gpui, StrAction, Variant, BASICS, BUTTON_FOR_CALLBACK, DISMISS,
+    HOVER, OVERLAY,
 };
 use crate::utils::sync::lock;
 
@@ -305,19 +305,9 @@ impl Gpui {
                 option = self.child(option, self.hover_icon(CHECK, 16.0, TEXT, TEXT));
             }
             if let (Some(hover), Some(overlay)) = (HOVER.get(), OVERLAY.get()) {
-                // SAFETY: the Div boxes its Interactivity, and gpui owns the Box<StyleRefinement> and
-                // frees it with the element.
+                let refinement = self.hover_refinement(hover, |style| style.background(HIGHLIGHT));
+                // SAFETY: the Div boxes its Interactivity, and gpui frees the refinement with the element.
                 unsafe {
-                    let controls = &CONTROLS.get().unwrap().builders;
-                    let allocate: extern "C" fn(usize, usize) -> *mut u8 = transmute(controls.allocate);
-                    let default: extern "C" fn(*mut u8) = transmute(hover.default);
-                    let refinement = allocate(8, STYLE_REFINEMENT_SIZE);
-                    default(refinement);
-                    Style {
-                        ptr: refinement,
-                        layout: &controls.layout,
-                    }
-                    .background(HIGHLIGHT);
                     let boxed = option
                         .0
                         .as_mut_ptr()
@@ -370,11 +360,9 @@ impl Gpui {
                         VIEW.store(views.add(depth - 1).read_unaligned(), Ordering::Relaxed);
                     }
                 }
-                let allocate: extern "C" fn(usize, usize) -> *mut [usize; 3] =
-                    transmute(CONTROLS.get().unwrap().builders.allocate);
-                let listener = allocate(align_of::<usize>(), size_of::<[usize; 3]>());
+                let listener = allocate::<[usize; 3]>(align_of::<usize>(), size_of::<[usize; 3]>());
                 listener.write([0; 3]);
-                let boxed = allocate(align_of::<usize>(), size_of::<[usize; 2]>()).cast::<[usize; 2]>();
+                let boxed = allocate::<[usize; 2]>(align_of::<usize>(), size_of::<[usize; 2]>());
                 boxed.write([listener as usize, &DISMISS_CALLBACK as *const CallbackVtable as usize]);
                 let interactivity = list
                     .0
@@ -400,9 +388,7 @@ impl Gpui {
             let offset = unsafe {
                 let mut rc = SCROLL.load(Ordering::Relaxed) as *mut usize;
                 if rc.is_null() {
-                    let allocate: extern "C" fn(usize, usize) -> *mut usize =
-                        transmute(CONTROLS.get().unwrap().builders.allocate);
-                    rc = allocate(align_of::<usize>(), size_of::<[usize; 4]>());
+                    rc = allocate::<usize>(align_of::<usize>(), size_of::<[usize; 4]>());
                     rc.cast::<[usize; 4]>().write([1, 1, 0, 0]);
                     SCROLL.store(rc as usize, Ordering::Relaxed);
                 }

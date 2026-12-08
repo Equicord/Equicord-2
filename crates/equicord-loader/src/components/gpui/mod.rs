@@ -907,15 +907,20 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
     })
 }
 
+unsafe fn allocate<T>(align: usize, size: usize) -> *mut T {
+    // SAFETY: the located allocator takes an alignment and a size, as Phoenix's own callers pass them.
+    let allocate: extern "C" fn(usize, usize) -> *mut T =
+        unsafe { transmute(CONTROLS.get().unwrap().builders.allocate) };
+    allocate(align, size)
+}
+
 pub struct Gpui;
 
 impl Gpui {
     fn callback(&self, target: *mut u8, action: [usize; 3], vtable: &'static CallbackVtable) {
-        let controls = &CONTROLS.get().unwrap().builders;
         // SAFETY: Phoenix allocates and later drops this Rc using its own allocator.
         unsafe {
-            let allocate: extern "C" fn(usize, usize) -> *mut Callback = transmute(controls.allocate);
-            let rc = allocate(align_of::<Callback>(), size_of::<Callback>());
+            let rc = allocate::<Callback>(align_of::<Callback>(), size_of::<Callback>());
             rc.write(Callback {
                 strong: 1,
                 weak: 1,
@@ -1165,6 +1170,21 @@ impl Gpui {
         })
     }
 
+    fn hover_refinement(&self, hover: &Hover, apply: impl FnOnce(&Style)) -> *mut u8 {
+        // SAFETY: StyleRefinement::default fills a block of its size from Phoenix's allocator. gpui owns
+        // the Box<StyleRefinement> once it is written into an element and frees it with that element.
+        unsafe {
+            let refinement = allocate::<u8>(8, STYLE_REFINEMENT_SIZE);
+            let default: extern "C" fn(*mut u8) = transmute(hover.default);
+            default(refinement);
+            apply(&Style {
+                ptr: refinement,
+                layout: &CONTROLS.get().unwrap().builders.layout,
+            });
+            refinement
+        }
+    }
+
     fn svg_layer(&self, div: Div, asset: &'static str, layout: impl FnOnce(&Style)) -> Div {
         self.hover_svg_layer(div, asset, None, layout)
     }
@@ -1201,26 +1221,11 @@ impl Gpui {
             style.put(style.layout.position, 1u8);
             style.some(style.layout.text_color, [0.0f32, 0.0, 1.0, 1.0]);
             layout(&style);
-            if let (
-                Some(color),
-                Some(&Hover {
-                    default, style: offset, ..
-                }),
-            ) = (hover, HOVER.get())
-            {
-                // gpui owns the Box<StyleRefinement> and frees it with the element.
-                let allocate: extern "C" fn(usize, usize) -> *mut u8 = transmute(controls.allocate);
-                let default: extern "C" fn(*mut u8) = transmute(default);
-                let refinement = allocate(8, STYLE_REFINEMENT_SIZE);
-                default(refinement);
-                let hover = Style {
-                    ptr: refinement,
-                    layout: &controls.layout,
-                };
-                hover.some(hover.layout.text_color, color);
+            if let (Some(color), Some(hover)) = (hover, HOVER.get()) {
+                let refinement = self.hover_refinement(hover, |style| style.some(style.layout.text_color, color));
                 art.0
                     .as_mut_ptr()
-                    .add(offset)
+                    .add(hover.style)
                     .cast::<*mut u8>()
                     .write_unaligned(refinement);
             }

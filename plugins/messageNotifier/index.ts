@@ -1,4 +1,5 @@
 import { MessageType } from "../shared/discord";
+import { ids } from "../shared/text";
 
 const { OptionType, definePlugin, definePluginSettings, native, log } = equicord;
 
@@ -24,7 +25,7 @@ definePlugin({
     },
     gateway: {
         MESSAGE_CREATE(message: { type: MessageType; author: { id: string; username: string; global_name?: string | null; }; }) {
-            if (message.type !== MessageType.Default || !settings.store.users.split(",").map(id => id.trim()).includes(message.author.id)) return;
+            if (message.type !== MessageType.Default || !ids(settings.store.users).includes(message.author.id)) return;
             native.showToast?.(`${message.author.global_name ?? message.author.username} sent a message`);
         },
     },

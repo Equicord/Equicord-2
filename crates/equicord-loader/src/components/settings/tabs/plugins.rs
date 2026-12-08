@@ -78,9 +78,10 @@ impl Status {
 static TAGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 use crate::components::gpui::intern;
+use discord_types::shared::ids::UserId;
 
 // Users whose profile Discord refuses, so Phoenix's profile view would show only the ID.
-static REFUSED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+static REFUSED: Mutex<BTreeSet<UserId>> = Mutex::new(BTreeSet::new());
 
 #[cfg(windows)]
 enum Avatar {
@@ -112,9 +113,9 @@ fn refuses(status: u16) -> bool {
 // runs: the hash from Phoenix's user store, else GET /users/<id>/profile, then the CDN,
 // or Discord's default avatar. The modal redraws once it lands.
 #[cfg(windows)]
-fn avatar(id: u64) -> Option<&'static str> {
-    static AVATARS: Mutex<BTreeMap<u64, Avatar>> = Mutex::new(BTreeMap::new());
-    fn settle(id: u64, avatar: Avatar) {
+fn avatar(id: UserId) -> Option<&'static str> {
+    static AVATARS: Mutex<BTreeMap<UserId, Avatar>> = Mutex::new(BTreeMap::new());
+    fn settle(id: UserId, avatar: Avatar) {
         crate::utils::sync::lock(&AVATARS).insert(id, avatar);
     }
     let mut avatars = crate::utils::sync::lock(&AVATARS);
@@ -126,11 +127,11 @@ fn avatar(id: u64) -> Option<&'static str> {
     }
     avatars.insert(id, Avatar::Loading);
     drop(avatars);
-    fn download(id: u64, hash: Option<String>) {
+    fn download(id: UserId, hash: Option<String>) {
         std::thread::spawn(move || {
             let url = match hash {
                 Some(hash) => format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"),
-                None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (id >> 22) % 6),
+                None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (id.get() >> 22) % 6),
             };
             let Some(bytes) = recognition::download(&url) else {
                 crate::log(&format!("plugins: avatar {id} could not be downloaded"));
@@ -148,7 +149,7 @@ fn avatar(id: u64) -> Option<&'static str> {
             }
         });
     }
-    if let Some(user) = users::get(discord_types::shared::ids::UserId::new(id)) {
+    if let Some(user) = users::get(id) {
         download(id, user["avatar"].as_str().map(str::to_owned));
         return None;
     }
@@ -174,7 +175,7 @@ fn avatar(id: u64) -> Option<&'static str> {
 }
 
 #[cfg(not(windows))]
-fn avatar(_id: u64) -> Option<&'static str> {
+fn avatar(_id: UserId) -> Option<&'static str> {
     None
 }
 
@@ -597,18 +598,19 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
             .authors
             .iter()
             .fold(row(g, 2.0, Align::Start), |avatars, author| {
+                let user = UserId::new(author.id);
                 let image = (author.id != 0)
                     .then(|| {
-                        g.native_avatar(author.id, author.name, 1)
-                            .or_else(|| avatar(author.id).map(|path| g.rounded_image(path, 20.0)))
+                        g.native_avatar(user, author.name, 1)
+                            .or_else(|| avatar(user).map(|path| g.rounded_image(path, 20.0)))
                     })
                     .flatten();
                 match image {
                     Some(image) => {
-                        let id = intern(format!("{name}-author-{}", author.id));
-                        let refused = crate::utils::sync::lock(&REFUSED).contains(&author.id);
+                        let id = intern(format!("{name}-author-{user}"));
+                        let refused = crate::utils::sync::lock(&REFUSED).contains(&user);
                         let image = match (!refused)
-                            .then(|| g.profile_button(|| g.div(), id, author.name, author.id))
+                            .then(|| g.profile_button(|| g.div(), id, author.name, user))
                             .flatten()
                         {
                             Some(button) => overlay(g, button, image),

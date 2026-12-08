@@ -9,12 +9,17 @@ use iced_x86::{
 use crate::utils::image::{choose, unique, Format, Image, Survivors};
 
 pub static BASICS: OnceLock<Basics> = OnceLock::new();
-pub static PREPARED: OnceLock<bool> = OnceLock::new();
+pub static PREPARED: OnceLock<Readiness> = OnceLock::new();
+
+pub enum Readiness {
+    Ready,
+    Unavailable,
+}
 
 pub fn readiness() -> Result<(), &'static str> {
     match PREPARED.get() {
-        Some(true) => Ok(()),
-        Some(false) => Err("Native settings controls are unavailable on this Discord build."),
+        Some(Readiness::Ready) => Ok(()),
+        Some(Readiness::Unavailable) => Err("Native settings controls are unavailable on this Discord build."),
         None => Err("Loading..."),
     }
 }

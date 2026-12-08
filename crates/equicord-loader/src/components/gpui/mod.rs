@@ -750,7 +750,10 @@ fn keep<T>(cell: &OnceLock<T>, found: Result<T, String>, off: &str) {
 
 pub fn prepare(image: &Image, developer_mode: usize) -> Result<(), String> {
     let result = prepare_controls(image, developer_mode);
-    let _ = PREPARED.set(result.is_ok());
+    let _ = PREPARED.set(match result {
+        Ok(()) => locate::Readiness::Ready,
+        Err(_) => locate::Readiness::Unavailable,
+    });
     result
 }
 

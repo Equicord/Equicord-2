@@ -4,7 +4,8 @@
 // `EQUICORD_UPDATE_PINS=1 cargo test -p equicord-loader -- --test-threads=1` with the image
 // variables set, then review the diff. A few values are inputs a test cannot locate itself.
 // Their lines end in `# by hand`, an update keeps them as they are, and a test that needs one
-// fails by name until it is added. Addresses are relative to the image base, the
+// fails by name until it is added. With `EQUICORD_SURVEY_PINS=1` instead, a build that has no file
+// is not checked but printed, and nothing is written. Addresses are relative to the image base, the
 // other hex values are offsets and sizes inside a struct or frame, and a name says which it holds.
 
 use std::collections::BTreeMap;
@@ -23,6 +24,7 @@ use crate::utils::sync::lock;
 const ABSENT: &str = "none";
 const BY_HAND: &str = " # by hand";
 const UPDATE: &str = "EQUICORD_UPDATE_PINS";
+const SURVEY: &str = "EQUICORD_SURVEY_PINS";
 const CI: &str = "CI";
 const UPDATE_COMMAND: &str = "EQUICORD_UPDATE_PINS=1 cargo test -p equicord-loader -- --test-threads=1";
 const FIRST_WRITTEN: &str = "First written at unix time ";
@@ -451,32 +453,45 @@ pub fn identity(image: &Image) -> Result<Identity, IdentityError> {
 enum Run {
     Check,
     Update,
+    Survey,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct UpdateInCi;
+enum RunRefusal {
+    UpdateInCi,
+    UpdateAndSurvey,
+}
 
-impl fmt::Display for UpdateInCi {
+impl fmt::Display for RunRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{UPDATE}=1 rewrites the pin files, so it is refused while {CI} is set."
-        )
+        match self {
+            RunRefusal::UpdateInCi => write!(
+                f,
+                "{UPDATE}=1 rewrites the pin files, so it is refused while {CI} is set. {SURVEY}=1 only prints."
+            ),
+            RunRefusal::UpdateAndSurvey => write!(
+                f,
+                "{UPDATE}=1 writes the pin files and {SURVEY}=1 writes nothing, so the two are refused together. Set one."
+            ),
+        }
     }
 }
 
-fn run_from(update: Option<&OsStr>, ci: Option<&OsStr>) -> Result<Run, UpdateInCi> {
+fn run_from(update: Option<&OsStr>, survey: Option<&OsStr>, ci: Option<&OsStr>) -> Result<Run, RunRefusal> {
+    let on = |value: Option<&OsStr>| value.is_some_and(|value| value == "1");
     let in_ci = ci.is_some_and(|value| !value.is_empty());
-    match update {
-        Some(value) if value == "1" && in_ci => Err(UpdateInCi),
-        Some(value) if value == "1" => Ok(Run::Update),
-        _ => Ok(Run::Check),
+    match (on(update), on(survey)) {
+        (true, true) => Err(RunRefusal::UpdateAndSurvey),
+        (true, false) if in_ci => Err(RunRefusal::UpdateInCi),
+        (true, false) => Ok(Run::Update),
+        (false, true) => Ok(Run::Survey),
+        (false, false) => Ok(Run::Check),
     }
 }
 
 fn run() -> Run {
-    let (update, ci) = (std::env::var_os(UPDATE), std::env::var_os(CI));
-    run_from(update.as_deref(), ci.as_deref()).unwrap_or_else(|refusal| panic!("{refusal}"))
+    let (update, survey, ci) = (std::env::var_os(UPDATE), std::env::var_os(SURVEY), std::env::var_os(CI));
+    run_from(update.as_deref(), survey.as_deref(), ci.as_deref()).unwrap_or_else(|refusal| panic!("{refusal}"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -554,14 +569,7 @@ fn merge(file: &mut Snapshot, scope: &str, found: &Snapshot) -> Vec<Change> {
 enum Mode {
     Check(Snapshot),
     Update(Snapshot),
-}
-
-impl Mode {
-    fn stored(&self) -> &Snapshot {
-        match self {
-            Mode::Check(stored) | Mode::Update(stored) => stored,
-        }
-    }
+    Survey,
 }
 
 struct Target {
@@ -631,9 +639,12 @@ impl Pins {
         let mode = match (Snapshot::load(&target.path), run) {
             (Ok(stored), Run::Check) => Mode::Check(stored),
             (Ok(stored), Run::Update) => Mode::Update(stored),
+            (Ok(stored), Run::Survey) => Mode::Check(stored),
             (Err(PinError::NoFile { .. }), Run::Update) => Mode::Update(Snapshot::default()),
+            (Err(PinError::NoFile { .. }), Run::Survey) => Mode::Survey,
             (Err(PinError::NoFile { path }), Run::Check) => panic!(
-                "There are no pins for {}. Run `{UPDATE_COMMAND}` with {} set, then review the new {}.",
+                "There are no pins for {}. Run `{UPDATE_COMMAND}` with {} set, then review the new {}. \
+                 Set {SURVEY}=1 instead to only print what the locators find.",
                 target.label,
                 target.variable,
                 path.display()
@@ -706,7 +717,13 @@ impl Pins {
 
     pub fn by_hand<T: Pinned>(&mut self, name: &str, how: &str) -> T {
         let full = self.full(name);
-        let stored = self.mode.stored();
+        let stored = match &self.mode {
+            Mode::Check(stored) | Mode::Update(stored) => stored,
+            Mode::Survey => panic!(
+                "{full} is found by hand, so it cannot be surveyed on {}, which has no pin file. {how}",
+                self.target.label
+            ),
+        };
         match (stored.get::<T>(&full), stored.origin(&full)) {
             (Ok(value), Some(Origin::ByHand)) => {
                 self.found.set(&full, &value, Origin::ByHand);
@@ -723,6 +740,14 @@ impl Pins {
             ),
             (Err(error), _) => panic!("{}: {error}", self.target.label),
         }
+    }
+
+    fn surveyed(&self) -> Vec<String> {
+        self.found
+            .values
+            .iter()
+            .map(|(name, entry)| format!("survey {name} = {entry}"))
+            .collect()
     }
 
     fn write(&self) -> Vec<Change> {
@@ -786,6 +811,12 @@ impl Drop for Pins {
                     let _ = writeln!(report, "{}: {change}", self.target.label);
                 }
             }
+            Mode::Survey => {
+                let mut report = std::io::stderr().lock();
+                for line in self.surveyed() {
+                    let _ = writeln!(report, "{}: {line}", self.target.label);
+                }
+            }
             Mode::Check(stored) => {
                 let unchecked: Vec<&String> = stored
                     .names_under(self.scope)
@@ -805,7 +836,7 @@ impl Drop for Pins {
 mod tests {
     use super::{
         identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Index, Offset, Origin, PinError, Pins,
-        Run, Size, Snapshot, Target, UpdateInCi,
+        Run, RunRefusal, Size, Snapshot, Target,
     };
     use crate::utils::image::{Format, Image};
     use std::ffi::OsStr;
@@ -1149,13 +1180,78 @@ b.other = 0x4
     #[test]
     fn update_mode_is_refused_in_ci() {
         let one = Some(OsStr::new("1"));
-        assert_eq!(run_from(one, Some(OsStr::new("true"))), Err(UpdateInCi));
-        assert_eq!(run_from(one, None), Ok(Run::Update));
-        assert_eq!(run_from(one, Some(OsStr::new(""))), Ok(Run::Update));
-        assert_eq!(run_from(None, Some(OsStr::new("true"))), Ok(Run::Check));
-        assert_eq!(run_from(Some(OsStr::new("0")), None), Ok(Run::Check));
+        assert_eq!(
+            run_from(one, None, Some(OsStr::new("true"))),
+            Err(RunRefusal::UpdateInCi)
+        );
+        assert_eq!(run_from(one, None, None), Ok(Run::Update));
+        assert_eq!(run_from(one, None, Some(OsStr::new(""))), Ok(Run::Update));
+        assert_eq!(run_from(None, None, Some(OsStr::new("true"))), Ok(Run::Check));
+        assert_eq!(run_from(Some(OsStr::new("0")), None, None), Ok(Run::Check));
     }
 
+    #[test]
+    fn a_survey_is_accepted_in_ci() {
+        let one = Some(OsStr::new("1"));
+        assert_eq!(run_from(None, one, Some(OsStr::new("true"))), Ok(Run::Survey));
+        assert_eq!(run_from(None, one, None), Ok(Run::Survey));
+        assert_eq!(run_from(None, Some(OsStr::new("0")), None), Ok(Run::Check));
+    }
+
+    #[test]
+    fn an_update_and_a_survey_together_are_refused() {
+        let one = Some(OsStr::new("1"));
+        assert_eq!(run_from(one, one, None), Err(RunRefusal::UpdateAndSurvey));
+        assert_eq!(
+            run_from(one, one, Some(OsStr::new("true"))),
+            Err(RunRefusal::UpdateAndSurvey)
+        );
+        assert_eq!(
+            RunRefusal::UpdateAndSurvey.to_string(),
+            "EQUICORD_UPDATE_PINS=1 writes the pin files and EQUICORD_SURVEY_PINS=1 writes nothing, so the two are refused together. Set one."
+        );
+    }
+
+    #[test]
+    fn a_survey_of_a_build_without_pins_prints_what_it_found_and_writes_nothing() {
+        let mut target = scratch("survey_no_file", "");
+        std::fs::remove_file(&target.path).unwrap();
+        target.path.set_extension("surveyed");
+        let path = target.path.clone();
+        let mut pins = Pins::begin(target, 0x1000, "a", Run::Survey);
+        pins.address("at", 0x1010);
+        pins.pin("field_offset", Offset(0x2340));
+        pins.list("items", [Address(0x30)]);
+        assert_eq!(
+            pins.surveyed(),
+            vec![
+                "survey a.at = 0x10",
+                "survey a.field_offset = 0x2340",
+                "survey a.items.0 = 0x30",
+                "survey a.items.count = 1",
+            ]
+        );
+        drop(pins);
+        assert!(!path.exists(), "{} was written.", path.display());
+    }
+
+    #[test]
+    #[should_panic(expected = "a.at on made-up build 1 is 0x20, pinned 0x10.")]
+    fn a_survey_of_a_build_with_pins_fails_on_a_wrong_value() {
+        let target = scratch("survey_differs", "a.at = 0x10\n");
+        Pins::begin(target, 0x1000, "a", Run::Survey).address("at", 0x1020);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a.store is found by hand, so it cannot be surveyed on made-up build 1, which has no pin file. It is the made-up store."
+    )]
+    fn a_value_found_by_hand_cannot_be_surveyed() {
+        let mut target = scratch("survey_by_hand", "");
+        std::fs::remove_file(&target.path).unwrap();
+        target.path.set_extension("surveyed");
+        Pins::begin(target, 0, "a", Run::Survey).address_by_hand("store", HOW);
+    }
     #[test]
     fn reads_the_gnu_build_id_of_an_elf_image() {
         assert_eq!(

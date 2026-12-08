@@ -378,8 +378,8 @@ pub fn export<K: AsRef<str>>(keys: impl IntoIterator<Item = (K, Literal)>) -> Va
     serde_json::json!({ "settings": settings })
 }
 
-#[allow(dead_code)]
-pub fn toggle(key: &str) -> bool {
+#[cfg(test)]
+fn toggle(key: &str) -> bool {
     let now = !get(key);
     set(key, now);
     now

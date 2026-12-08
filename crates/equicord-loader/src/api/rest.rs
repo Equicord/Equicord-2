@@ -1593,102 +1593,90 @@ mod tests {
     }
 
     #[test]
-    fn fills_the_218_byte_options() {
-        let (options, [text, body, headers]) = filled(&super::native::OPTIONS_218);
-        let mut expected = [0u64; 83];
-        expected[0x10 / 8] = 2;
-        expected[0xc8 / 8] = 8;
-        for at in [0xd8, 0x120, 0x138, 0x188] {
-            expected[at / 8] = u64::MAX;
+    fn fills_each_options_layout() {
+        let layouts = [
+            (
+                &super::native::OPTIONS_218,
+                0x10,
+                &[0xc8][..],
+                &[0xd8, 0x120, 0x138, 0x188][..],
+                [0x150, 0x168, 0x1a0],
+                &[0x1c0, 0x1d0, 0x1e0][..],
+            ),
+            (
+                &super::native::OPTIONS_258,
+                0,
+                &[0xd0, 0xe8],
+                &[0xf8, 0x140, 0x158, 0x1a8],
+                [0x170, 0x188, 0x1c0],
+                &[0x1e0, 0x1f0, 0x200, 0x210],
+            ),
+            (
+                &super::native::OPTIONS_290,
+                0,
+                &[0xf0, 0x108],
+                &[0xc8, 0x118, 0x160, 0x178, 0x1c8, 0x1f8],
+                [0x190, 0x1a8, 0x210],
+                &[0x230, 0x240, 0x250],
+            ),
+            (
+                &super::native::OPTIONS_298,
+                0,
+                &[0xf0, 0x108],
+                &[0xc8, 0x118, 0x160, 0x178, 0x1c8, 0x1f8],
+                [0x190, 0x1a8, 0x210],
+                &[0x230, 0x240, 0x250],
+            ),
+        ];
+        for (layout, tag, lists, none, [content_type, body_at, headers_at], dwords) in layouts {
+            let (options, [text, body, headers]) = filled(layout);
+            let mut expected = [0u64; 83];
+            expected[tag / 8] = 2;
+            for at in lists {
+                expected[at / 8] = 8;
+            }
+            for at in none {
+                expected[at / 8] = u64::MAX;
+            }
+            expected[content_type / 8..content_type / 8 + 3].copy_from_slice(&[0, text, 16]);
+            expected[body_at / 8..body_at / 8 + 4].copy_from_slice(&[0x5150, body, 2, 0]);
+            expected[headers_at / 8..headers_at / 8 + 3].copy_from_slice(&[1, headers, 1]);
+            for at in dwords {
+                expected[at / 8] = LOW_DWORD;
+            }
+            assert_eq!(options, expected, "{:#x} byte options", layout.size);
         }
-        expected[0x150 / 8..0x168 / 8].copy_from_slice(&[0, text, 16]);
-        expected[0x168 / 8..0x188 / 8].copy_from_slice(&[0x5150, body, 2, 0]);
-        expected[0x1a0 / 8..0x1b8 / 8].copy_from_slice(&[1, headers, 1]);
-        for at in [0x1c0, 0x1d0, 0x1e0] {
-            expected[at / 8] = LOW_DWORD;
-        }
-        assert_eq!(options, expected);
-    }
-
-    #[test]
-    fn fills_the_258_byte_options() {
-        let (options, [text, body, headers]) = filled(&super::native::OPTIONS_258);
-        let mut expected = [0u64; 83];
-        expected[0] = 2;
-        expected[0xd0 / 8] = 8;
-        expected[0xe8 / 8] = 8;
-        for at in [0xf8, 0x140, 0x158, 0x1a8] {
-            expected[at / 8] = u64::MAX;
-        }
-        expected[0x170 / 8..0x188 / 8].copy_from_slice(&[0, text, 16]);
-        expected[0x188 / 8..0x1a8 / 8].copy_from_slice(&[0x5150, body, 2, 0]);
-        expected[0x1c0 / 8..0x1d8 / 8].copy_from_slice(&[1, headers, 1]);
-        for at in [0x1e0, 0x1f0, 0x200, 0x210] {
-            expected[at / 8] = LOW_DWORD;
-        }
-        assert_eq!(options, expected);
-    }
-
-    #[test]
-    fn fills_the_290_byte_options() {
-        let (options, [text, body, headers]) = filled(&super::native::OPTIONS_290);
-        let mut expected = [0u64; 83];
-        expected[0] = 2;
-        expected[0xf0 / 8] = 8;
-        expected[0x108 / 8] = 8;
-        for at in [0xc8, 0x118, 0x160, 0x178, 0x1c8, 0x1f8] {
-            expected[at / 8] = u64::MAX;
-        }
-        expected[0x190 / 8..0x1a8 / 8].copy_from_slice(&[0, text, 16]);
-        expected[0x1a8 / 8..0x1c8 / 8].copy_from_slice(&[0x5150, body, 2, 0]);
-        expected[0x210 / 8..0x228 / 8].copy_from_slice(&[1, headers, 1]);
-        for at in [0x230, 0x240, 0x250] {
-            expected[at / 8] = LOW_DWORD;
-        }
-        assert_eq!(options, expected);
-    }
-
-    #[test]
-    fn fills_the_298_byte_options() {
-        let (options, [text, body, headers]) = filled(&super::native::OPTIONS_298);
-        let mut expected = [0u64; 83];
-        expected[0] = 2;
-        expected[0xf0 / 8] = 8;
-        expected[0x108 / 8] = 8;
-        for at in [0xc8, 0x118, 0x160, 0x178, 0x1c8, 0x1f8] {
-            expected[at / 8] = u64::MAX;
-        }
-        expected[0x190 / 8..0x1a8 / 8].copy_from_slice(&[0, text, 16]);
-        expected[0x1a8 / 8..0x1c8 / 8].copy_from_slice(&[0x5150, body, 2, 0]);
-        expected[0x210 / 8..0x228 / 8].copy_from_slice(&[1, headers, 1]);
-        for at in [0x230, 0x240, 0x250] {
-            expected[at / 8] = LOW_DWORD;
-        }
-        assert_eq!(options, expected);
     }
 
     #[test]
     fn leaves_content_type_and_headers_unset_without_them() {
-        let options = super::native::fill(&super::native::OPTIONS_258, "", None, &[]);
-        assert_eq!(
-            [0x170, 0x188, 0x1c0, 0x240].map(|at| options[at / 8]),
-            [u64::MAX, 0, u64::MAX, 0]
-        );
-        let options = super::native::fill(&super::native::OPTIONS_218, "", None, &[]);
-        assert_eq!(
-            [0x150, 0x168, 0x1a0, 0x208].map(|at| options[at / 8]),
-            [u64::MAX, 0, u64::MAX, 0]
-        );
-        let options = super::native::fill(&super::native::OPTIONS_290, "", None, &[]);
-        assert_eq!(
-            [0x190, 0x1a8, 0x1c8, 0x210, 0x280].map(|at| options[at / 8]),
-            [u64::MAX, 0, u64::MAX, u64::MAX, 0]
-        );
-        let options = super::native::fill(&super::native::OPTIONS_298, "", None, &[]);
-        assert_eq!(
-            [0x190, 0x1a8, 0x1c8, 0x210, 0x280, 0x288].map(|at| options[at / 8]),
-            [u64::MAX, 0, u64::MAX, u64::MAX, 0, 0]
-        );
+        let layouts: [(_, &[usize], &[u64]); 4] = [
+            (
+                &super::native::OPTIONS_258,
+                &[0x170, 0x188, 0x1c0, 0x240],
+                &[u64::MAX, 0, u64::MAX, 0],
+            ),
+            (
+                &super::native::OPTIONS_218,
+                &[0x150, 0x168, 0x1a0, 0x208],
+                &[u64::MAX, 0, u64::MAX, 0],
+            ),
+            (
+                &super::native::OPTIONS_290,
+                &[0x190, 0x1a8, 0x1c8, 0x210, 0x280],
+                &[u64::MAX, 0, u64::MAX, u64::MAX, 0],
+            ),
+            (
+                &super::native::OPTIONS_298,
+                &[0x190, 0x1a8, 0x1c8, 0x210, 0x280, 0x288],
+                &[u64::MAX, 0, u64::MAX, u64::MAX, 0, 0],
+            ),
+        ];
+        for (layout, offsets, expected) in layouts {
+            let options = super::native::fill(layout, "", None, &[]);
+            let read: Vec<u64> = offsets.iter().map(|at| options[at / 8]).collect();
+            assert_eq!(read, expected, "{:#x} byte options", layout.size);
+        }
     }
 
     #[test]

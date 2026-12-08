@@ -221,6 +221,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     let (owner, state) = (name.to_owned(), shared.clone());
     set!("subscribe", move |kind: String, event: String| {
         let Some(kind) = Kind::from_js(&kind) else {
+            log(&format!("{owner}: unknown gateway kind {kind}"));
             return;
         };
         let mut subscriptions = state.subscriptions.borrow_mut();

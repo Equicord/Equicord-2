@@ -94,6 +94,12 @@ pub enum Ink {
     Dark,
 }
 
+#[derive(Clone, Copy)]
+pub enum Access {
+    Enabled,
+    Disabled,
+}
+
 #[repr(C)]
 struct StrAction {
     call: usize,
@@ -1447,7 +1453,7 @@ impl Gpui {
         checked: bool,
         change: fn(&'static str, bool),
     ) -> Div {
-        self.switch_with(id, title, description, checked, false, change)
+        self.switch_with(id, title, description, checked, Access::Enabled, change)
     }
 
     // A disabled switch never calls change. Without the native flag it is dimmed instead.
@@ -1457,9 +1463,13 @@ impl Gpui {
         title: &'static str,
         description: &'static str,
         checked: bool,
-        disabled: bool,
+        access: Access,
         change: fn(&'static str, bool),
     ) -> Div {
+        let disabled = match access {
+            Access::Enabled => false,
+            Access::Disabled => true,
+        };
         let change: fn(&'static str, bool) = if disabled { |_, _| {} } else { change };
         let controls = CONTROLS.get().unwrap();
         let mut switch = Switch([0; 0x258]);

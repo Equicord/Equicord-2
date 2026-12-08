@@ -14,7 +14,7 @@ use super::github::{self, short, HASH, REPO, REPO_URL};
 use super::{LINK, MUTED, PRIMARY, TEXT};
 use crate::api::settings_model::{self, AUTO_UPDATE, AUTO_UPDATE_NOTIFICATION};
 use crate::api::{notifications, rest};
-use crate::components::gpui::{intern, Div, Gpui};
+use crate::components::gpui::{intern, Access, Div, Gpui};
 use crate::log;
 use crate::patches::relaunch;
 use crate::utils::sync::lock;
@@ -482,7 +482,7 @@ pub fn render(g: &Gpui) -> Div {
             AUTO_UPDATE_NOTIFICATION.label,
             "Receive a notification when Equicord finishes downloading an update in the background, so you know when to restart Discord.",
             AUTO_UPDATE_NOTIFICATION.get(),
-            !AUTO_UPDATE.get(),
+            if AUTO_UPDATE.get() { Access::Enabled } else { Access::Disabled },
             settings_model::set,
         ),
     );

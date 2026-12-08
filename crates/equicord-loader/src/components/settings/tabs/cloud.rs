@@ -8,7 +8,7 @@ use super::backup_restore::Scope;
 use super::{CENTER, DANGER, DANGER_SECONDARY, LINK, MEDIUM, MUTED, PRIMARY, RED, SECONDARY, YELLOW};
 use crate::api::rest::{self, Response, RestError};
 use crate::api::settings_model::{self, Literal};
-use crate::components::gpui::{intern, Ask, Choice, Div, Gpui};
+use crate::components::gpui::{intern, Access, Ask, Choice, Div, Gpui};
 use crate::utils::sync::lock;
 use crate::{home, log};
 
@@ -853,7 +853,11 @@ pub fn render(g: &Gpui) -> Div {
             "Enable Settings Sync",
             "When enabled, your settings can be synced to and from the cloud. Use the actions below to manually sync.",
             sync_on,
-            !authenticated,
+            if authenticated {
+                Access::Enabled
+            } else {
+                Access::Disabled
+            },
             settings_model::set,
         ),
     );

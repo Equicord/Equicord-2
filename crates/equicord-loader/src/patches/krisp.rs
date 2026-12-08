@@ -78,6 +78,20 @@ fn original_flags() -> Option<(u64, u16)> {
     (cur & APP_DIR != 0).then_some((off, cur & !APP_DIR))
 }
 
+fn upgraded(protect: u32, upgrade: bool) -> u32 {
+    match upgrade {
+        true => protect & !0xFF | PAGE_WRITECOPY,
+        false => protect,
+    }
+}
+
+/// # Safety
+///
+/// `ptr` is null or points to a readable value.
+unsafe fn read_or_zero<T: Copy + Default>(ptr: *const T) -> T {
+    ptr.as_ref().copied().unwrap_or_default()
+}
+
 fn is_discord_exe(handle: *mut c_void) -> bool {
     let mut buf = [0u16; 600];
     // SAFETY: a valid buffer; a failed query returns 0 and we treat as not-Discord.
@@ -102,11 +116,7 @@ extern "system" fn create_section_detour(
     // can only land on a copy-on-write page, never read-only or file-backed shared.
     let upgrade =
         !DONE.load(Ordering::Relaxed) && protect & 0xFF == PAGE_READONLY && !file.is_null() && is_discord_exe(file);
-    let protect = if upgrade {
-        protect & !0xFF | PAGE_WRITECOPY
-    } else {
-        protect
-    };
+    let protect = upgraded(protect, upgrade);
     // SAFETY: set before the entry is patched.
     let orig = unsafe { CS_TRAMP.original() };
     let status = unsafe {
@@ -146,16 +156,8 @@ extern "system" fn map_view_detour(
     // Copy-on-write only the one view that will cover our byte; wintrust maps the
     // file in hundreds of chunks and upgrading them all makes the hash crawl.
     let off = FLAGS_OFFSET.load(Ordering::Relaxed);
-    let start = if section_offset.is_null() {
-        0
-    } else {
-        (unsafe { *section_offset }) as u64
-    };
-    let want = if view_size.is_null() {
-        0
-    } else {
-        (unsafe { *view_size }) as u64
-    };
+    // SAFETY: NtMapViewOfSection's in-out arguments are null or point to their values.
+    let (start, want) = unsafe { (read_or_zero(section_offset) as u64, read_or_zero(view_size) as u64) };
     let covers = !DONE.load(Ordering::Relaxed)
         && protect & 0xFF == PAGE_READONLY
         && start <= off
@@ -165,11 +167,7 @@ extern "system" fn map_view_detour(
             .unwrap()
             .as_ref()
             .is_some_and(|s| s.contains(&(section as usize)));
-    let protect = if covers {
-        protect & !0xFF | PAGE_WRITECOPY
-    } else {
-        protect
-    };
+    let protect = upgraded(protect, covers);
     // SAFETY: set before the entry is patched.
     let orig = unsafe { MV_TRAMP.original() };
     let status = unsafe {
@@ -187,11 +185,8 @@ extern "system" fn map_view_detour(
         )
     };
     if status >= 0 && covers && !base.is_null() {
-        let size = if view_size.is_null() {
-            0
-        } else {
-            (unsafe { *view_size }) as u64
-        };
+        // SAFETY: as above, after the call.
+        let size = unsafe { read_or_zero(view_size) } as u64;
         if off + 2 <= start + size {
             let addr = unsafe { *base } as usize + (off - start) as usize;
             let bytes = (ORIGINAL_FLAGS.load(Ordering::Relaxed) as u16).to_le_bytes();

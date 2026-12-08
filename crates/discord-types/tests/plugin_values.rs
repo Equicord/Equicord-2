@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::iter::Enumerate;
 use std::path::PathBuf;
 use std::str::Lines;
 
@@ -145,9 +146,9 @@ fn screaming_snake(name: &str) -> String {
     out
 }
 
-fn block<'a>(lines: &mut Lines<'a>) -> Result<Vec<&'a str>, String> {
+fn block<'a>(lines: &mut Enumerate<Lines<'a>>) -> Result<Vec<&'a str>, String> {
     let mut body = Vec::new();
-    for line in lines.by_ref() {
+    for (_, line) in lines.by_ref() {
         match line.trim() {
             "}" => return Ok(body),
             "" => {}
@@ -159,14 +160,21 @@ fn block<'a>(lines: &mut Lines<'a>) -> Result<Vec<&'a str>, String> {
 
 fn ts_enums(source: &str) -> Result<Vec<TsEnum>, String> {
     let mut enums = Vec::new();
-    let mut lines = source.lines();
-    while let Some(line) = lines.next() {
-        let Some(name) = line
-            .trim()
+    let mut lines = source.lines().enumerate();
+    while let Some((index, line)) = lines.next() {
+        let line = line.trim();
+        let name = match line
             .strip_prefix("export const enum ")
             .and_then(|rest| rest.strip_suffix(" {"))
-        else {
-            continue;
+        {
+            Some(name) => name,
+            None if line
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .any(|word| word == "enum") =>
+            {
+                return Err(format!("line {}: cannot read the enum head {line:?}", index + 1));
+            }
+            None => continue,
         };
         let members = block(&mut lines)
             .map_err(|err| format!("{name}: {err}"))?
@@ -191,8 +199,11 @@ fn ts_enums(source: &str) -> Result<Vec<TsEnum>, String> {
 }
 
 fn gateway_events(source: &str) -> Result<Vec<String>, String> {
-    let mut lines = source.lines();
-    if !lines.by_ref().any(|line| line.trim() == "interface GatewayEvents {") {
+    let mut lines = source.lines().enumerate();
+    if !lines
+        .by_ref()
+        .any(|(_, line)| line.trim() == "interface GatewayEvents {")
+    {
         return Err("no interface GatewayEvents".to_owned());
     }
     block(&mut lines)?
@@ -457,6 +468,18 @@ fn an_enum_that_is_not_closed_is_refused() {
     assert_eq!(
         ts_enums("export const enum Shape {\n    Round = 1,\n"),
         Err("Shape: a block is not closed".to_owned())
+    );
+}
+
+#[test]
+fn an_enum_head_in_another_form_is_refused_with_its_line() {
+    assert_eq!(
+        ts_enums("export enum S {\n    A = 1,\n}\n"),
+        Err("line 1: cannot read the enum head \"export enum S {\"".to_owned())
+    );
+    assert_eq!(
+        ts_enums("export const enum S {\n    A = 1,\n}\nexport const enum T{\n    B = 2,\n}\n"),
+        Err("line 4: cannot read the enum head \"export const enum T{\"".to_owned())
     );
 }
 

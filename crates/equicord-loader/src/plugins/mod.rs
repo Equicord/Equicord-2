@@ -77,6 +77,10 @@ pub fn all() -> Vec<&'static Plugin> {
     PLUGINS.read().map(|plugins| plugins.clone()).unwrap_or_default()
 }
 
+pub fn named(name: &str) -> Option<&'static Plugin> {
+    PLUGINS.read().ok()?.iter().find(|plugin| plugin.name == name).copied()
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn setting_keys() -> Vec<(String, Literal)> {
     let mut keys = Vec::new();

@@ -129,10 +129,7 @@ fn settings(name: &str, defined: &Value) -> &'static [Setting] {
 // Whether a plugin may read or store this value under this key. A key the
 // plugin has not declared, or not yet, takes any scalar.
 fn fits(owner: &str, key: &str, value: &Value) -> bool {
-    let declared = plugins::all()
-        .into_iter()
-        .find(|plugin| plugin.name == owner)
-        .and_then(|plugin| plugin.settings.iter().find(|setting| setting.key == key));
+    let declared = plugins::named(owner).and_then(|plugin| plugin.settings.iter().find(|setting| setting.key == key));
     match (declared, value) {
         (Some(setting), _) => setting.accepts(value),
         (None, Value::Bool(_) | Value::Number(_)) => true,
@@ -624,8 +621,7 @@ impl Engine {
             }
             Task::Reload { name, source } => {
                 let native = |name: &str| {
-                    plugins::all().iter().any(|plugin| plugin.name == name)
-                        && !self.loaded.iter().any(|loaded| loaded.plugin.name == name)
+                    plugins::named(name).is_some() && !self.loaded.iter().any(|loaded| loaded.plugin.name == name)
                 };
                 if native(&name) {
                     return log(&format!("plugins: {name} is the name of a native plugin"));

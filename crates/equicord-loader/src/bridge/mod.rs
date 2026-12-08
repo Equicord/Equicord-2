@@ -211,7 +211,7 @@ fn parse(code: &str, userplugin: bool) -> Result<Source, String> {
 fn sources() -> Vec<Source> {
     let mut sources: Vec<Source> = Vec::new();
     let mut add = |label: &str, code: &str, userplugin: bool| match parse(code, userplugin) {
-        Ok(source) if plugins::all().iter().any(|plugin| plugin.name == source.name) => {
+        Ok(source) if plugins::named(&source.name).is_some() => {
             log(&format!(
                 "plugins: {label} uses the name of a native plugin, {}",
                 source.name

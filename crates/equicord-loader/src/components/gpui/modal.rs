@@ -2216,7 +2216,7 @@ impl Gpui {
         if app == 0 || id == 0 {
             return Err(AvatarOutcome::OutsideRender);
         }
-        let basics = BASICS.get().unwrap();
+        let mut element = [0u64; 4];
         // SAFETY: the same calls Phoenix's user avatar helper makes, on our buffers. The
         // URL String comes from Phoenix and image_from_string consumes it.
         unsafe {
@@ -2247,14 +2247,12 @@ impl Gpui {
             avatar.0[avatars.size] = size;
             let set_source: extern "C" fn(*mut u8, *mut u8, usize) = transmute(avatars.source);
             set_source(built.0.as_mut_ptr(), avatar.0.as_mut_ptr(), source);
-            let mut element = [0u64; 4];
             let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(avatars.into_any);
             into_any(element.as_mut_ptr(), built.0.as_mut_ptr());
-            let mut div = self.div();
-            let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
-            push(div.0.as_mut_ptr().add(basics.children), element.as_mut_ptr());
-            Ok(div)
         }
+        let mut div = self.div();
+        self.push_element(&mut div, &mut element);
+        Ok(div)
     }
 
     // A Mana text input showing value, or placeholder while empty. edited gets the text
@@ -2278,7 +2276,7 @@ impl Gpui {
         }
         let mut fields = lock(&FIELDS);
         let mut changed = None;
-        let mut out = Div([0; 0x88]);
+        let mut out = Div::EMPTY;
         // SAFETY: the calls Discord's text input story makes, with the value set right
         // after the FieldState is inserted. FieldState::new defers moving the value into
         // its editor, so it still shows. Nothing leases the entity during our render. The
@@ -2574,7 +2572,7 @@ mod tests {
     #[test]
     fn hides_the_settings_button_without_an_entity_read() {
         fn content(_: &Gpui, _: &'static str) -> Div {
-            Div([0; 0x88])
+            Div::EMPTY
         }
         VIEWS.get_or_init(|| Views {
             open: 0,
@@ -2587,7 +2585,7 @@ mod tests {
         });
         modals_without_an_entity_read();
         assert!(Gpui
-            .modal_button(|| Div([0; 0x88]), "settings", "Plugin", content)
+            .modal_button(|| Div::EMPTY, "settings", "Plugin", content)
             .is_none());
     }
 
@@ -2598,7 +2596,7 @@ mod tests {
         }
         CONFIRM.get_or_init(|| Confirm::Records { cancel_drop: 0 });
         modals_without_an_entity_read();
-        assert!(Gpui.info_button(|| Div([0; 0x88]), "info", "Plugin", content).is_none());
+        assert!(Gpui.info_button(|| Div::EMPTY, "info", "Plugin", content).is_none());
     }
 
     fn modals_without_an_entity_read() {

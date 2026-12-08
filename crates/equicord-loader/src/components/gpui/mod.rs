@@ -907,6 +907,21 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
     })
 }
 
+impl Div {
+    const EMPTY: Div = Div([0; 0x88]);
+
+    unsafe fn interactivity(&mut self, overlay: &Overlay) -> *mut u8 {
+        // SAFETY: the caller's Div boxes its Interactivity at the located offset.
+        unsafe {
+            self.0
+                .as_mut_ptr()
+                .add(overlay.interactivity)
+                .cast::<*mut u8>()
+                .read_unaligned()
+        }
+    }
+}
+
 unsafe fn allocate<T>(align: usize, size: usize) -> *mut T {
     // SAFETY: the located allocator takes an alignment and a size, as Phoenix's own callers pass them.
     let allocate: extern "C" fn(usize, usize) -> *mut T =
@@ -1088,7 +1103,7 @@ impl Gpui {
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
         let mut button = Button([0; 0x400]);
-        let mut out = Div([0; 0x88]);
+        let mut out = Div::EMPTY;
         // SAFETY: prepared builders consume native button and div buffers.
         unsafe {
             let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
@@ -1106,7 +1121,7 @@ impl Gpui {
     }
 
     pub fn flex(&self, mut div: Div) -> Div {
-        let mut out = Div([0; 0x88]);
+        let mut out = Div::EMPTY;
         // SAFETY: the native builder moves the div into the return buffer.
         unsafe {
             let flex: extern "C" fn(*mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_flex);
@@ -1170,6 +1185,15 @@ impl Gpui {
         })
     }
 
+    fn push_element(&self, div: &mut Div, element: &mut [u64; 4]) {
+        let basics = BASICS.get().unwrap();
+        // SAFETY: the Div's children Vec takes the AnyElement over.
+        unsafe {
+            let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
+            push(div.0.as_mut_ptr().add(basics.children), element.as_mut_ptr());
+        }
+    }
+
     fn hover_refinement(&self, hover: &Hover, apply: impl FnOnce(&Style)) -> *mut u8 {
         // SAFETY: StyleRefinement::default fills a block of its size from Phoenix's allocator. gpui owns
         // the Box<StyleRefinement> once it is written into an element and frees it with that element.
@@ -1210,7 +1234,6 @@ impl Gpui {
             let new: extern "C" fn(*mut u8, *const u8) = transmute(svg.new);
             let path: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(svg.path);
             let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(svg.into_any);
-            let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
             new(initial.0.as_mut_ptr(), basics.location as *const u8);
             path(art.0.as_mut_ptr(), initial.0.as_mut_ptr(), asset.as_ptr(), asset.len());
             let ptr = art.0.as_ptr().add(svg.style_box).cast::<*mut u8>().read_unaligned();
@@ -1230,8 +1253,8 @@ impl Gpui {
                     .write_unaligned(refinement);
             }
             into_any(element.as_mut_ptr(), art.0.as_mut_ptr());
-            push(div.0.as_mut_ptr().add(basics.children), element.as_mut_ptr());
         }
+        self.push_element(&mut div, &mut element);
         div
     }
 
@@ -1286,7 +1309,7 @@ impl Gpui {
             return layer;
         }
         let mut img = Svg([0; 0x600]);
-        let mut out = Div([0; 0x88]);
+        let mut out = Div::EMPTY;
         // SAFETY: the decoded builders construct and consume the host Img. The last
         // argument is what the balance card passes there: its Location, or the App.
         unsafe {
@@ -1335,7 +1358,7 @@ impl Gpui {
             }
             style.some(style.layout.text_color, color);
         });
-        let mut out = Div([0; 0x88]);
+        let mut out = Div::EMPTY;
         let mut child = SharedString::new(text);
         // SAFETY: the native builder appends the borrowed string element and moves the Div to out.
         unsafe {
@@ -1432,7 +1455,7 @@ impl Gpui {
         let change: fn(&'static str, bool) = if disabled { |_, _| {} } else { change };
         let controls = CONTROLS.get().unwrap();
         let mut switch = Switch([0; 0x258]);
-        let mut out = Div([0; 0x88]);
+        let mut out = Div::EMPTY;
         let ptr = switch.0.as_mut_ptr();
         // SAFETY: the identified optional strings and callback are empty in Switch::new.
         unsafe {
@@ -1465,7 +1488,7 @@ impl Gpui {
 
     pub fn div(&self) -> Div {
         let basics = BASICS.get().unwrap();
-        let mut d = Div([0u8; 0x88]);
+        let mut d = Div::EMPTY;
         // SAFETY: calling Discord's div_new with its native ABI.
         unsafe {
             let f: extern "C" fn(*mut u8, *const u8) -> *mut u8 = transmute(basics.div_new);
@@ -1475,7 +1498,7 @@ impl Gpui {
     }
 
     pub fn flex_col(&self, mut d: Div) -> Div {
-        let mut out = Div([0u8; 0x88]);
+        let mut out = Div::EMPTY;
         // SAFETY: div_flex_col(sret, self); copies the 0x88 handle self->sret.
         unsafe {
             let f: extern "C" fn(*mut u8, *mut u8) -> *mut u8 = transmute(BASICS.get().unwrap().flex_col);
@@ -1489,7 +1512,7 @@ impl Gpui {
         if !cfg!(windows) {
             let mut parent = self.flex_col(self.flex(self.div()));
             for mut text in [title, subtitle] {
-                let mut out = Div([0; 0x88]);
+                let mut out = Div::EMPTY;
                 unsafe {
                     let add: extern "C" fn(*mut u8, *mut u8, *mut SharedString) =
                         transmute(BASICS.get().unwrap().div_child_text);
@@ -1499,7 +1522,7 @@ impl Gpui {
             }
             return parent;
         }
-        let mut out = Div([0u8; 0x88]);
+        let mut out = Div::EMPTY;
         // SAFETY: text_block(sret, *const SharedString, *const SharedString).
         unsafe {
             let f: extern "C" fn(*mut u8, *const SharedString, *const SharedString) -> *mut u8 =
@@ -1510,7 +1533,7 @@ impl Gpui {
     }
 
     pub fn child(&self, mut parent: Div, mut child: Div) -> Div {
-        let mut out = Div([0u8; 0x88]);
+        let mut out = Div::EMPTY;
         // SAFETY: div_child_div(sret, self, child); child is converted and pushed
         // into self's children, then self is copied to sret.
         unsafe {

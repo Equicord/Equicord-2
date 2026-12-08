@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::modal::RENDER_WINDOW;
 use super::{
-    allocate, intern, Align, CallbackVtable, Div, Gpui, StrAction, Variant, BASICS, BUTTON_FOR_CALLBACK, DISMISS,
-    HOVER, OVERLAY,
+    allocate, intern, Align, CallbackVtable, Div, Gpui, StrAction, Variant, BUTTON_FOR_CALLBACK, DISMISS, HOVER,
+    OVERLAY,
 };
 use crate::utils::sync::lock;
 
@@ -308,12 +308,7 @@ impl Gpui {
                 let refinement = self.hover_refinement(hover, |style| style.background(HIGHLIGHT));
                 // SAFETY: the Div boxes its Interactivity, and gpui frees the refinement with the element.
                 unsafe {
-                    let boxed = option
-                        .0
-                        .as_mut_ptr()
-                        .add(overlay.interactivity)
-                        .cast::<*mut u8>()
-                        .read_unaligned();
+                    let boxed = option.interactivity(overlay);
                     boxed.add(hover.style).cast::<*mut u8>().write_unaligned(refinement);
                 }
             }
@@ -330,12 +325,7 @@ impl Gpui {
         let occlude = |mut div: Div| {
             // SAFETY: the Div boxes its Interactivity at this offset, and 1 is HitboxBehavior::BlockMouse.
             unsafe {
-                let interactivity = div
-                    .0
-                    .as_mut_ptr()
-                    .add(overlay.interactivity)
-                    .cast::<*mut u8>()
-                    .read_unaligned();
+                let interactivity = div.interactivity(overlay);
                 interactivity.add(hover.behaviour).write(1);
             }
             div
@@ -364,12 +354,7 @@ impl Gpui {
                 listener.write([0; 3]);
                 let boxed = allocate::<[usize; 2]>(align_of::<usize>(), size_of::<[usize; 2]>());
                 boxed.write([listener as usize, &DISMISS_CALLBACK as *const CallbackVtable as usize]);
-                let interactivity = list
-                    .0
-                    .as_mut_ptr()
-                    .add(overlay.interactivity)
-                    .cast::<*mut u8>()
-                    .read_unaligned();
+                let interactivity = list.interactivity(overlay);
                 interactivity
                     .add(mouse_down)
                     .cast::<[usize; 3]>()
@@ -393,12 +378,7 @@ impl Gpui {
                     SCROLL.store(rc as usize, Ordering::Relaxed);
                 }
                 rc.write(rc.read() + 1);
-                let interactivity = list
-                    .0
-                    .as_mut_ptr()
-                    .add(overlay.interactivity)
-                    .cast::<*mut u8>()
-                    .read_unaligned();
+                let interactivity = list.interactivity(overlay);
                 interactivity.add(field).cast::<*mut usize>().write_unaligned(rc);
                 rc.cast::<u8>().add(0x1c).cast::<f32>().read()
             };
@@ -431,13 +411,9 @@ impl Gpui {
         // an AnyElement that the Div's children own.
         unsafe {
             let into_any: extern "C" fn(*mut u64, *mut u64) = transmute(overlay.into_any);
-            let push: extern "C" fn(*mut u8, *mut u64) = transmute(BASICS.get().unwrap().push);
             into_any(element.as_mut_ptr(), child.as_mut_ptr());
-            push(
-                select.0.as_mut_ptr().add(BASICS.get().unwrap().children),
-                element.as_mut_ptr(),
-            );
         }
+        self.push_element(&mut select, &mut element);
         select
     }
 }

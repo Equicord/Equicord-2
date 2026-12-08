@@ -1,0 +1,418 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::str::Lines;
+
+use discord_types::shared::channel::ChannelType;
+use discord_types::shared::message::{MessageType, TimestampStyle};
+use discord_types::shared::relationship::RelationshipType;
+
+const PLUGIN_FOLDER: &str = "plugins/shared/discord/shared";
+const CRATE_FOLDER: &str = "crates/discord-types/src/shared";
+const GATEWAY_TS: &str = "gateway.ts";
+const GATEWAY_RS: &str = "gateway.rs";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Value {
+    Number(u64),
+    Text(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Member {
+    name: String,
+    value: Value,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TsEnum {
+    name: String,
+    members: Vec<Member>,
+}
+
+#[derive(Clone, Copy)]
+enum Counterpart {
+    Variant(fn(&Value) -> Option<String>),
+    Constant {
+        file: &'static str,
+        newtype: Option<&'static str>,
+    },
+}
+
+const COUNTERPARTS: [(&str, Counterpart); 6] = [
+    ("ChannelType", Counterpart::Variant(numbered::<ChannelType>)),
+    ("MessageType", Counterpart::Variant(numbered::<MessageType>)),
+    ("RelationshipType", Counterpart::Variant(numbered::<RelationshipType>)),
+    ("TimestampStyle", Counterpart::Variant(lettered)),
+    (
+        "MessageFlags",
+        Counterpart::Constant {
+            file: "message.rs",
+            newtype: Some("MessageFlags"),
+        },
+    ),
+    (
+        "Route",
+        Counterpart::Constant {
+            file: "routes.rs",
+            newtype: None,
+        },
+    ),
+];
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Number(number) => write!(f, "{number}"),
+            Value::Text(text) => write!(f, "\"{text}\""),
+        }
+    }
+}
+
+fn numbered<E: TryFrom<u8> + fmt::Debug>(value: &Value) -> Option<String> {
+    let number = match value {
+        Value::Number(number) => *number,
+        Value::Text(_) => return None,
+    };
+    let variant = E::try_from(u8::try_from(number).ok()?).ok()?;
+    Some(format!("{variant:?}"))
+}
+
+fn lettered(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::Number(_) => return None,
+        Value::Text(text) => text,
+    };
+    let style = TimestampStyle::try_from(text.as_str()).ok()?;
+    Some(format!("{style:?}"))
+}
+
+fn parse_value(text: &str) -> Option<Value> {
+    let text = text.trim();
+    if let Some(inner) = text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        return (!inner.contains(['"', '\\'])).then(|| Value::Text(inner.to_owned()));
+    }
+    if let Some((base, shift)) = text.split_once("<<") {
+        let base: u64 = base.trim().parse().ok()?;
+        let bit = 1u64.checked_shl(shift.trim().parse().ok()?)?;
+        return base.checked_mul(bit).map(Value::Number);
+    }
+    text.parse().ok().map(Value::Number)
+}
+
+fn unwrap_newtype<'a>(text: &'a str, newtype: Option<&str>) -> Option<&'a str> {
+    match newtype {
+        Some(name) => text.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')'),
+        None => Some(text),
+    }
+}
+
+fn screaming_snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut after_lower = false;
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && after_lower {
+            out.push('_');
+        }
+        after_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        out.push(c.to_ascii_uppercase());
+    }
+    out
+}
+
+fn block<'a>(lines: &mut Lines<'a>) -> Result<Vec<&'a str>, String> {
+    let mut body = Vec::new();
+    for line in lines.by_ref() {
+        match line.trim() {
+            "}" => return Ok(body),
+            "" => {}
+            line => body.push(line),
+        }
+    }
+    Err("a block is not closed".to_owned())
+}
+
+fn ts_enums(source: &str) -> Result<Vec<TsEnum>, String> {
+    let mut enums = Vec::new();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        let Some(name) = line
+            .trim()
+            .strip_prefix("export const enum ")
+            .and_then(|rest| rest.strip_suffix(" {"))
+        else {
+            continue;
+        };
+        let members = block(&mut lines)
+            .map_err(|err| format!("{name}: {err}"))?
+            .into_iter()
+            .map(|line| {
+                let (member, value) = line.trim_end_matches(',').split_once(" = ")?;
+                Some(Member {
+                    name: member.to_owned(),
+                    value: parse_value(value)?,
+                })
+            })
+            .collect::<Option<Vec<Member>>>()
+            .ok_or_else(|| format!("{name}: a member line cannot be read"))?;
+        enums.push(TsEnum {
+            name: name.to_owned(),
+            members,
+        });
+    }
+    Ok(enums)
+}
+
+fn gateway_events(source: &str) -> Result<Vec<String>, String> {
+    let mut lines = source.lines();
+    if !lines.by_ref().any(|line| line.trim() == "interface GatewayEvents {") {
+        return Err("no interface GatewayEvents".to_owned());
+    }
+    block(&mut lines)?
+        .into_iter()
+        .map(|line| {
+            line.split_once(':')
+                .map(|(key, _)| key.trim().to_owned())
+                .ok_or_else(|| format!("GatewayEvents: cannot read {line:?}"))
+        })
+        .collect()
+}
+
+fn rust_constants(source: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut constants = BTreeMap::new();
+    for line in source.lines() {
+        let Some(rest) = line.trim().strip_prefix("pub const ") else {
+            continue;
+        };
+        if rest.starts_with("fn ") {
+            continue;
+        }
+        let (name, value) = rest
+            .split_once(": ")
+            .and_then(|(name, rest)| Some((name, rest.split_once(" = ")?.1.strip_suffix(';')?)))
+            .ok_or_else(|| format!("cannot read {line:?}"))?;
+        if constants.insert(name.to_owned(), value.to_owned()).is_some() {
+            return Err(format!("{name} is declared twice"));
+        }
+    }
+    Ok(constants)
+}
+
+fn repository() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn read(folder: &str, file: &str) -> Result<String, String> {
+    fs::read_to_string(repository().join(folder).join(file))
+        .map_err(|err| format!("{folder}/{file}: cannot read it ({err})"))
+}
+
+fn ts_files() -> Result<Vec<String>, String> {
+    let entries = fs::read_dir(repository().join(PLUGIN_FOLDER))
+        .map_err(|err| format!("{PLUGIN_FOLDER}: cannot list it ({err})"))?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let name = entry
+            .map_err(|err| format!("{PLUGIN_FOLDER}: cannot list it ({err})"))?
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        if name.ends_with(".ts") {
+            files.push(name);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn check_enum(at: &str, ts_enum: &TsEnum, counterpart: Counterpart, problems: &mut Vec<String>) -> Result<(), String> {
+    let TsEnum {
+        name: enum_name,
+        members,
+    } = ts_enum;
+    match counterpart {
+        Counterpart::Variant(variant_with) => {
+            for Member { name, value } in members {
+                match variant_with(value) {
+                    Some(variant) if variant == *name => {}
+                    Some(variant) => problems.push(format!(
+                        "{at}.{name} = {value}, but that value is {enum_name}::{variant} in the crate"
+                    )),
+                    None => problems.push(format!(
+                        "{at}.{name} = {value}, but the crate's {enum_name} has no variant with that value"
+                    )),
+                }
+            }
+        }
+        Counterpart::Constant { file, newtype } => {
+            let constants =
+                rust_constants(&read(CRATE_FOLDER, file)?).map_err(|err| format!("{CRATE_FOLDER}/{file}: {err}"))?;
+            if constants.is_empty() {
+                problems.push(format!("{CRATE_FOLDER}/{file}: no pub const found"));
+            }
+            for Member { name, value } in members {
+                let constant = screaming_snake(name);
+                let Some(text) = constants.get(&constant) else {
+                    problems.push(format!(
+                        "{at}.{name} has no constant {constant} in {CRATE_FOLDER}/{file}"
+                    ));
+                    continue;
+                };
+                match unwrap_newtype(text, newtype).and_then(parse_value) {
+                    Some(crate_value) if crate_value == *value => {}
+                    Some(crate_value) => problems.push(format!(
+                        "{at}.{name} = {value}, but {CRATE_FOLDER}/{file} has {constant} = {crate_value}"
+                    )),
+                    None => problems.push(format!(
+                        "{CRATE_FOLDER}/{file}: cannot read the value of {constant}: {text}"
+                    )),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compare() -> Result<Vec<String>, String> {
+    let counterparts: BTreeMap<&str, Counterpart> = COUNTERPARTS.into_iter().collect();
+    let mut problems = Vec::new();
+    let mut found = BTreeSet::new();
+    for file in ts_files()? {
+        let source = read(PLUGIN_FOLDER, &file)?;
+        for ts_enum in ts_enums(&source).map_err(|err| format!("{PLUGIN_FOLDER}/{file}: {err}"))? {
+            let at = format!("{PLUGIN_FOLDER}/{file}: {}", ts_enum.name);
+            if !found.insert(ts_enum.name.clone()) {
+                problems.push(format!("{at} is declared a second time"));
+            }
+            if ts_enum.members.is_empty() {
+                problems.push(format!("{at} has no members"));
+            }
+            match counterparts.get(ts_enum.name.as_str()) {
+                Some(counterpart) => check_enum(&at, &ts_enum, *counterpart, &mut problems)?,
+                None => problems.push(format!("{at} has no counterpart in the crate")),
+            }
+        }
+    }
+    for name in counterparts.keys() {
+        if !found.contains(*name) {
+            problems.push(format!("{PLUGIN_FOLDER}: no const enum {name} found"));
+        }
+    }
+
+    let events = gateway_events(&read(PLUGIN_FOLDER, GATEWAY_TS)?)
+        .map_err(|err| format!("{PLUGIN_FOLDER}/{GATEWAY_TS}: {err}"))?;
+    if events.is_empty() {
+        problems.push(format!("{PLUGIN_FOLDER}/{GATEWAY_TS}: GatewayEvents has no members"));
+    }
+    let names: BTreeSet<String> = rust_constants(&read(CRATE_FOLDER, GATEWAY_RS)?)
+        .map_err(|err| format!("{CRATE_FOLDER}/{GATEWAY_RS}: {err}"))?
+        .values()
+        .filter_map(|text| match parse_value(text)? {
+            Value::Number(_) => None,
+            Value::Text(text) => Some(text),
+        })
+        .collect();
+    if names.is_empty() {
+        problems.push(format!("{CRATE_FOLDER}/{GATEWAY_RS}: no text constant found"));
+    }
+    for event in events {
+        if !names.contains(&event) {
+            problems.push(format!(
+                "{PLUGIN_FOLDER}/{GATEWAY_TS}: GatewayEvents.{event} has no constant with that text in {CRATE_FOLDER}/{GATEWAY_RS}"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
+#[test]
+fn every_discord_value_of_the_plugins_has_the_same_value_in_the_crate() {
+    let problems = compare().unwrap_or_else(|err| vec![err]);
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+#[test]
+fn the_reader_takes_enum_members_gateway_keys_and_constants_from_source_lines() {
+    let ts = r#"
+export const enum Shape {
+    Round = 1,
+    Flag = 1 << 12,
+
+    Letter = "t",
+}
+
+declare global {
+    namespace Equicord {
+        interface GatewayEvents {
+            READY: Ready;
+            CALL_CREATE: PrivateCall;
+        }
+    }
+}
+"#;
+    let rust = r#"
+pub const CURRENT_USER: &str = "/users/@me";
+const CHANNELS: &str = "/channels/";
+impl MessageFlags {
+    pub const SUPPRESS_NOTIFICATIONS: MessageFlags = MessageFlags(1 << 12);
+    pub const fn empty() -> MessageFlags {
+"#;
+    let member = |name: &str, value: Value| Member {
+        name: name.to_owned(),
+        value,
+    };
+    assert_eq!(
+        ts_enums(ts),
+        Ok(vec![TsEnum {
+            name: "Shape".to_owned(),
+            members: vec![
+                member("Round", Value::Number(1)),
+                member("Flag", Value::Number(4096)),
+                member("Letter", Value::Text("t".to_owned())),
+            ],
+        }])
+    );
+    assert_eq!(
+        gateway_events(ts),
+        Ok(vec!["READY".to_owned(), "CALL_CREATE".to_owned()])
+    );
+    let constants = rust_constants(rust).expect("the sample has readable constants");
+    assert_eq!(
+        constants,
+        BTreeMap::from([
+            ("CURRENT_USER".to_owned(), "\"/users/@me\"".to_owned()),
+            ("SUPPRESS_NOTIFICATIONS".to_owned(), "MessageFlags(1 << 12)".to_owned()),
+        ])
+    );
+    assert_eq!(
+        unwrap_newtype(&constants["SUPPRESS_NOTIFICATIONS"], Some("MessageFlags")).and_then(parse_value),
+        Some(Value::Number(4096))
+    );
+    assert_eq!(unwrap_newtype(&constants["CURRENT_USER"], Some("MessageFlags")), None);
+    assert_eq!(screaming_snake("CurrentUserGuilds"), "CURRENT_USER_GUILDS");
+    assert_eq!(screaming_snake("SuppressNotifications"), "SUPPRESS_NOTIFICATIONS");
+}
+
+#[test]
+fn the_reader_refuses_what_it_cannot_read_instead_of_skipping_it() {
+    assert_eq!(
+        ts_enums("export const enum Shape {\n    Round,\n}\n"),
+        Err("Shape: a member line cannot be read".to_owned())
+    );
+    assert_eq!(
+        ts_enums("export const enum Shape {\n    Round = 1,\n"),
+        Err("Shape: a block is not closed".to_owned())
+    );
+    assert_eq!(
+        gateway_events("interface Other {\n}\n"),
+        Err("no interface GatewayEvents".to_owned())
+    );
+    assert_eq!(
+        rust_constants("pub const READY: &str = \"READY\";\npub const READY: &str = \"READY\";\n"),
+        Err("READY is declared twice".to_owned())
+    );
+    assert_eq!(parse_value("1 << 64"), None);
+    assert_eq!(parse_value("\"a\\\"b\""), None);
+    assert_eq!(parse_value("Shape.Round"), None);
+}

@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,6 +11,10 @@ use crate::utils::sync::lock;
 
 // How long an unfinished trace is shown before the log is read again.
 const RELOAD: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const NO_PHOENIX_DIR: &str = "LOCALAPPDATA is unavailable";
+#[cfg(target_os = "linux")]
+const NO_PHOENIX_DIR: &str = "The Phoenix log directory is unavailable.";
 
 // What the page shows. Phoenix writes its summary last, so a trace with one is finished.
 #[derive(Clone, Copy)]
@@ -160,21 +163,9 @@ fn latest_launch(file: &mut (impl Read + Seek)) -> io::Result<u64> {
 }
 
 fn load() -> io::Result<Trace> {
-    #[cfg(windows)]
-    let path = {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))?;
-        PathBuf::from(local).join("DiscordPhoenix/logs/discord-desktop.log")
-    };
-    #[cfg(target_os = "linux")]
-    let path = {
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The Phoenix log directory is unavailable."))?;
-        config.join("discord-phoenix/logs/discord-desktop.log")
-    };
+    let path = crate::phoenix_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, NO_PHOENIX_DIR))?
+        .join("logs/discord-desktop.log");
     let trace = read_trace(File::open(path)?, std::process::id())?;
     crate::log(&format!(
         "startup timings: loaded {} events for the current process",

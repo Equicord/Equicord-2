@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use crate::api::notifications;
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::components::gpui::{intern, Div, Gpui, SharedString, Variant};
+use crate::components::gpui::{intern, Div, Gpui, Variant};
 use crate::log;
 use crate::plugins;
 
@@ -268,7 +268,7 @@ fn export_settings(scope: Scope) {
 
 pub fn render(g: &Gpui) -> Div {
     let status = STATUS.lock().ok().and_then(|status| *status);
-    let heading = |title, text| g.text_block(&SharedString::new(title), &SharedString::new(text));
+    let heading = |title, text| g.text_block(title, text);
     let row = || {
         g.style(g.flex(g.div()), |style| {
             style.px::<2>(style.layout.gap, 8.0);

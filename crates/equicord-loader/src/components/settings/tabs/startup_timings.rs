@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::components::gpui::{intern, Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Div, Gpui};
 use crate::utils::sync::lock;
 
 // How long an unfinished trace is shown before the log is read again.
@@ -263,15 +263,12 @@ pub fn render(g: &Gpui) -> Div {
         return g.div();
     };
     drop(shown);
-    let heading = g.text_block(&SharedString::new("Startup Timings"), &SharedString::new(summary));
+    let heading = g.text_block("Startup Timings", summary);
     let Some(values) = columns else { return heading };
 
     let mut table = g.gap(g.flex(g.div()), 18.0);
     for (title, values) in ["Start", "Interval", "Delta", "Event"].into_iter().zip(values) {
-        table = g.child(
-            table,
-            g.text_block(&SharedString::new(title), &SharedString::new(values)),
-        );
+        table = g.child(table, g.text_block(title, values));
     }
     let page = g.gap(g.flex_col(g.flex(g.div())), 12.0);
     g.child(g.child(page, heading), table)

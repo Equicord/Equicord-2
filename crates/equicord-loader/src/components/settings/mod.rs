@@ -196,10 +196,7 @@ extern "C" fn eq_section_render(
         Some(&(name, "DESKTOP_EQUICORD_STARTUP_TIMINGS", _)) => {
             render_when_ready(&g, name, tabs::startup_timings::render)
         }
-        Some(&(name, ..)) => g.text_block(
-            &gpui::SharedString::new(name),
-            &gpui::SharedString::new("Not available yet."),
-        ),
+        Some(&(name, ..)) => g.text_block(name, "Not available yet."),
         _ => g.div(),
     });
     g.into_any(content, sret);
@@ -209,7 +206,7 @@ extern "C" fn eq_section_render(
 fn render_when_ready(g: &gpui::Gpui, title: &'static str, render: fn(&gpui::Gpui) -> gpui::Div) -> gpui::Div {
     match gpui::readiness() {
         Ok(()) => render(g),
-        Err(message) => g.text_block(&gpui::SharedString::new(title), &gpui::SharedString::new(message)),
+        Err(message) => g.text_block(title, message),
     }
 }
 

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::api::{notifications, rest};
-use crate::components::gpui::{intern, Ask, Div, Gpui, SharedString, Size, Variant};
+use crate::components::gpui::{intern, Ask, Div, Gpui, Size, Variant};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
 
@@ -403,7 +403,7 @@ pub fn render(g: &Gpui) -> Div {
         start();
     }
     let changes = lock(&CHANGES);
-    let heading = |title, text| g.text_block(&SharedString::new(title), &SharedString::new(text));
+    let heading = |title, text| g.text_block(title, text);
     let row = |justify: u8| {
         g.style(g.flex(g.div()), |style| {
             style.px::<2>(style.layout.gap, 8.0);

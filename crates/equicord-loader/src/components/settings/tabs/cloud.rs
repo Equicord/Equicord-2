@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::api::rest::{self, Response, RestError};
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::components::gpui::{intern, Ask, Choice, Div, Gpui, SharedString, Size, Variant};
+use crate::components::gpui::{intern, Ask, Choice, Div, Gpui, Size, Variant};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
 
@@ -755,7 +755,7 @@ pub fn render(g: &Gpui) -> Div {
     let sync = authenticated && sync_on;
     let url = url();
     let direction = direction();
-    let heading = |title, text| g.text_block(&SharedString::new(title), &SharedString::new(text));
+    let heading = |title, text| g.text_block(title, text);
     let section = |page: Div, title, text| g.child(g.child(page, g.divider()), heading(title, text));
 
     let mut page = g.child(

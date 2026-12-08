@@ -1454,12 +1454,12 @@ impl Gpui {
         out
     }
 
-    pub fn text_block(&self, title: &SharedString, subtitle: &SharedString) -> Div {
+    pub fn text_block(&self, title: &'static str, subtitle: &'static str) -> Div {
+        let (title, subtitle) = (SharedString::new(title), SharedString::new(subtitle));
         if !cfg!(windows) {
             let mut parent = self.flex_col(self.flex(self.div()));
-            for text in [title, subtitle] {
+            for mut text in [title, subtitle] {
                 let mut out = Div([0; 0x88]);
-                let mut text = *text;
                 unsafe {
                     let add: extern "C" fn(*mut u8, *mut u8, *mut SharedString) =
                         transmute(BASICS.get().unwrap().div_child_text);
@@ -1474,7 +1474,7 @@ impl Gpui {
         unsafe {
             let f: extern "C" fn(*mut u8, *const SharedString, *const SharedString) -> *mut u8 =
                 transmute(BASICS.get().unwrap().text_block);
-            f(out.0.as_mut_ptr(), title, subtitle);
+            f(out.0.as_mut_ptr(), &title, &subtitle);
         }
         out
     }

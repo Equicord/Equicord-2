@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 
 use crate::api::{recognition, settings_model};
 use crate::components::artwork;
-use crate::components::gpui::{Div, Gpui, SharedString};
+use crate::components::gpui::{Div, Gpui};
 use crate::patches::relaunch;
 use crate::{home, log};
 
@@ -75,7 +75,7 @@ fn contributors() {
 }
 
 pub fn render(g: &Gpui) -> Div {
-    let text = |title, description| g.text_block(&SharedString::new(title), &SharedString::new(description));
+    let text = |title, description| g.text_block(title, description);
     let flags = recognition::flags();
     let equicord_donor = flags & recognition::EQUICORD_DONOR != 0;
     let vencord_donor = flags & recognition::VENCORD_DONOR != 0;

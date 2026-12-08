@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::api::settings_model::{self, AUTO_UPDATE, AUTO_UPDATE_NOTIFICATION};
 use crate::api::{notifications, rest};
-use crate::components::gpui::{intern, Div, Gpui, SharedString, Variant};
+use crate::components::gpui::{intern, Div, Gpui, Variant};
 use crate::log;
 use crate::patches::relaunch;
 use crate::utils::sync::lock;
@@ -464,8 +464,8 @@ pub fn render(g: &Gpui) -> Div {
     let page = g.child(
         g.stack(16.0),
         g.text_block(
-            &SharedString::new("Update Preferences"),
-            &SharedString::new("Control how Equicord keeps itself up to date. You can choose to update automatically in the background or be notified when new updates are available."),
+            "Update Preferences",
+            "Control how Equicord keeps itself up to date. You can choose to update automatically in the background or be notified when new updates are available.",
         ),
     );
     let page = g.child(
@@ -509,12 +509,12 @@ pub fn render(g: &Gpui) -> Div {
     let page = g.child(
         page,
         g.text_block(
-            &SharedString::new("Repository"),
-            &SharedString::new(if cfg!(feature = "dev") {
+            "Repository",
+            if cfg!(feature = "dev") {
                 "This is the source checkout Equicord rebuilds from."
             } else {
                 "This is the GitHub repository where Equicord fetches updates from."
-            }),
+            },
         ),
     );
     let page = g.child(
@@ -534,10 +534,7 @@ pub fn render(g: &Gpui) -> Div {
         State::Updated => "Successfully updated. Restart now to apply the changes?",
         State::Failed(message) => message,
     };
-    let page = g.child(
-        page,
-        g.text_block(&SharedString::new("Updates"), &SharedString::new(status)),
-    );
+    let page = g.child(page, g.text_block("Updates", status));
     let page = match &*state {
         State::Idle | State::Checking | State::Updating(_) => page,
         State::Updated => g.child(page, g.button(g.div(), "Restart", Variant::Primary, relaunch::request)),

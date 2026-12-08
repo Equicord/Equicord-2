@@ -11,6 +11,7 @@ use std::thread::LocalKey;
 
 use discord_types::shared::ids::ChannelId;
 use discord_types::shared::message::{MessageFlags, Nonce};
+use discord_types::shared::routes::MessageRoute;
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use serde_json::{json, Value};
 
@@ -280,21 +281,13 @@ extern "C" fn edit(
             return false;
         }
         let route = std::str::from_utf8(std::slice::from_raw_parts(route, len)).unwrap_or_default();
-        let Some((channel, message)) = route.strip_prefix("/channels/").and_then(|ids| match sending {
-            true => Some((ids.strip_suffix("/messages")?, None)),
-            false => ids
-                .split_once("/messages/")
-                .map(|(channel, message)| (channel, Some(message))),
-        }) else {
-            return false;
+        let edited = match (sending, MessageRoute::parse(route)) {
+            (true, Some(MessageRoute::Create(_))) => None,
+            (false, Some(MessageRoute::Edit(channel, message))) => Some((channel, message)),
+            (true, Some(MessageRoute::Edit(..)) | None) | (false, Some(MessageRoute::Create(_)) | None) => {
+                return false
+            }
         };
-        if [Some(channel), message]
-            .into_iter()
-            .flatten()
-            .any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
         let mut built = [0u64; 13];
         let defaults = rest::defaults(layout);
         let build: extern "C-unwind" fn(*mut u64, *const u64, *const u64) =
@@ -304,7 +297,7 @@ extern "C" fn edit(
             return false;
         }
         let mut json: Value = serde_json::from_str(&rest::take_bytes(built.as_mut_ptr().add(2))).unwrap_or_default();
-        let Some(message) = message else {
+        let Some((channel, message)) = edited else {
             let nonce = json["nonce"]
                 .as_str()
                 .and_then(|nonce| nonce.parse().ok())
@@ -326,7 +319,7 @@ extern "C" fn edit(
         let Some(content) = json["content"].as_str().map(str::to_owned) else {
             return false;
         };
-        let data = json!({ "channelId": channel, "messageId": message, "content": content });
+        let data = json!({ "channelId": channel.to_string(), "messageId": message.to_string(), "content": content });
         match gateway::local("equicord:edit", data.to_string()) {
             Some(Verdict::Drop) => {
                 log("messages: a plugin cancelled an edit");

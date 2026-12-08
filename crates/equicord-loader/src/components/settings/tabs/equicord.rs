@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 
 use crate::api::{recognition, settings_model};
 use crate::components::artwork;
-use crate::components::gpui::{Div, Gpui};
+use crate::components::gpui::{Div, Gpui, Ink};
 use crate::patches::relaunch;
 use crate::{home, log};
 
@@ -86,27 +86,25 @@ pub fn render(g: &Gpui) -> Div {
         (artwork::DONOR_EMOJI, [0.63, 0.07, 0.14, 1.0])
     };
     let support = g.recognition_card(artwork::DONATIONS, mascot, 148.0, color);
+    let ink = if vencord_donor { Ink::Dark } else { Ink::Light };
     let support = if donor {
         let description = match (equicord_donor, vencord_donor) {
             (true, true) => "Equicord and Vencord users can see your donor badges. Manage Equicord perks in its server or contact @vending.machine about your Vencord badge.",
             (false, true) => "All Vencord users can see your badge! You can manage your perks by messaging @vending.machine.",
             _ => "All Equicord users can see your badge! You can manage your perks by making a ticket in Equicord's server.",
         };
-        let support = g.child(support, g.card_text("Donations", 13.0, false, vencord_donor));
-        let support = g.child(
-            support,
-            g.card_text("Thank you for donating!", 16.0, true, vencord_donor),
-        );
-        g.child(support, g.card_text(description, 13.0, false, vencord_donor))
+        let support = g.child(support, g.card_text("Donations", 13.0, false, ink));
+        let support = g.child(support, g.card_text("Thank you for donating!", 16.0, true, ink));
+        g.child(support, g.card_text(description, 13.0, false, ink))
     } else {
-        let support = g.child(support, g.card_text("Support the Project", 16.0, true, false));
+        let support = g.child(support, g.card_text("Support the Project", 16.0, true, Ink::Light));
         g.child(
             support,
             g.card_text(
                 "Please consider supporting the development of Equicord by donating!",
                 13.0,
                 false,
-                false,
+                Ink::Light,
             ),
         )
     };
@@ -181,15 +179,15 @@ pub fn render(g: &Gpui) -> Div {
             138.0,
             [0.112, 0.74, 0.73, 1.0],
         );
-        let card = g.child(card, g.card_text("Contributions", 13.0, false, true));
-        let card = g.child(card, g.card_text("Thank you for contributing!", 16.0, true, true));
+        let card = g.child(card, g.card_text("Contributions", 13.0, false, Ink::Dark));
+        let card = g.child(card, g.card_text("Thank you for contributing!", 16.0, true, Ink::Dark));
         let card = g.child(
             card,
             g.card_text(
                 "Since you've contributed to Equicord, you have a contributor badge.",
                 13.0,
                 false,
-                true,
+                Ink::Dark,
             ),
         );
         let card = g.child(

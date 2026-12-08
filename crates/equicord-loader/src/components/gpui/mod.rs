@@ -88,6 +88,12 @@ pub enum Align {
     SpaceEvenly = 7,
 }
 
+#[derive(Clone, Copy)]
+pub enum Ink {
+    Light,
+    Dark,
+}
+
 #[repr(C)]
 struct StrAction {
     call: usize,
@@ -1337,8 +1343,12 @@ impl Gpui {
         })
     }
 
-    pub fn card_text(&self, text: &'static str, size: f32, bold: bool, dark: bool) -> Div {
-        let color = [0.0, 0.0, if dark { 0.10 } else { 1.0 }, 1.0];
+    pub fn card_text(&self, text: &'static str, size: f32, bold: bool, ink: Ink) -> Div {
+        let lightness = match ink {
+            Ink::Light => 1.0,
+            Ink::Dark => 0.10,
+        };
+        let color = [0.0, 0.0, lightness, 1.0];
         let line = self.text(
             text,
             if cfg!(windows) { size } else { size + 3.0 },

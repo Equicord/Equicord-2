@@ -115,7 +115,12 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
         };
         (ChannelId::new(channel), std::str::from_utf8(bytes).unwrap_or_default())
     };
-    let data = json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": MessageFlags::empty().bits() });
+    let data = json!({
+        "channelId": channel.to_string(),
+        "content": content,
+        "nonce": nonce.to_string(),
+        "flags": MessageFlags::empty().bits(),
+    });
     let verdict = catch_unwind(AssertUnwindSafe(|| gateway::local("equicord:send", data.to_string())));
     match verdict {
         Ok(Some(Verdict::Replace(json))) => {

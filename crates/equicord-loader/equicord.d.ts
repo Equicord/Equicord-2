@@ -207,13 +207,14 @@ declare namespace Equicord {
     type Request = <T = any>(options: RequestOptions | string) => Promise<Response<T>>;
 
     interface FetchInit {
-        method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+        method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
         headers?: Record<string, string>;
-        body?: string;
+        body?: string | ArrayBuffer | ArrayBufferView | URLSearchParams;
     }
 
     interface FetchResponse {
         readonly url: string;
+        readonly redirected: boolean;
         readonly status: number;
         readonly ok: boolean;
         readonly headers: {
@@ -222,6 +223,8 @@ declare namespace Equicord {
         };
         text(): Promise<string>;
         json<T = any>(): Promise<T>;
+        bytes(): Promise<Uint8Array>;
+        arrayBuffer(): Promise<ArrayBuffer>;
     }
 
     /** Rust functions registered with plugins::natives. Missing when the patch behind one failed. */
@@ -231,6 +234,9 @@ declare namespace Equicord {
         playAudio?(url: string, volume?: number): void;
         speak?(text: string, rate?: number, volume?: number, voice?: string): void;
         openExternal?(url: string): void;
+        spawnMpv?(url: string): boolean;
+        downloadToDownloads?(url: string, filename?: string): boolean;
+        showItemInFolder?(path: string): boolean;
         copyToClipboard?(text: string): boolean;
         readClipboard?(): string;
         toggleDevTools?(): boolean;

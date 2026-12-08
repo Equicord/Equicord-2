@@ -65,14 +65,71 @@
         host.request(id, JSON.stringify({ method, path, body, headers }));
     });
 
+    const _b64Table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const bytesToBase64 = bytes => {
+        let out = "";
+        for (let i = 0; i < bytes.length; i += 3) {
+            const b0 = bytes[i];
+            const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+            const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+            const n = (b0 << 16) | (b1 << 8) | b2;
+            out += _b64Table[(n >> 18) & 63] + _b64Table[(n >> 12) & 63]
+                + (i + 1 < bytes.length ? _b64Table[(n >> 6) & 63] : "=")
+                + (i + 2 < bytes.length ? _b64Table[n & 63] : "=");
+        }
+        return out;
+    };
+    const base64ToBytes = str => {
+        const clean = String(str).replace(/[^A-Za-z0-9+/=_-]/g, "");
+        const out = [];
+        let buf = 0, bits = 0;
+        for (let i = 0; i < clean.length; i++) {
+            const c = clean[i];
+            if (c === "=") break;
+            const idx = c === "-" ? 62 : c === "_" ? 63 : _b64Table.indexOf(c);
+            if (idx < 0) continue;
+            buf = (buf << 6) | idx;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.push((buf >> bits) & 255);
+            }
+        }
+        return new Uint8Array(out);
+    };
+
+    const isAllowedFetchUrl = url =>
+        /^https:\/\/[^/?#\\]/.test(url)
+        || /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(url);
+
     const fetch = (input, init = {}) => new Promise((resolve, reject) => {
         const url = String(input);
-        if (!/^https:\/\/[^/?#\\]/.test(url)) throw new TypeError("fetch only reaches https:// URLs");
+        if (!isAllowedFetchUrl(url)) throw new TypeError("fetch only reaches https:// or localhost http:// URLs");
         const { method = "GET", headers = {}, body } = init;
-        if (body != null && typeof body !== "string") throw new TypeError("body must be a string");
+        let payloadBody = null;
+        let bodyBase64 = null;
+        if (body != null) {
+            if (typeof body === "string") {
+                payloadBody = body;
+            } else if (body instanceof ArrayBuffer) {
+                bodyBase64 = bytesToBase64(new Uint8Array(body));
+            } else if (ArrayBuffer.isView(body)) {
+                bodyBase64 = bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+            } else if (typeof body.append === "function" && typeof body.entries === "function" && typeof body.toString === "function") {
+                payloadBody = body.toString();
+            } else {
+                throw new TypeError("body must be a string");
+            }
+        }
         const id = nextRequest++;
         requests.set(id, { resolve, reject, url });
-        host.fetch(id, JSON.stringify({ method: String(method).toUpperCase(), path: url, headers, body: body ?? null }));
+        host.fetch(id, JSON.stringify({
+            method: String(method).toUpperCase(),
+            path: url,
+            headers,
+            body: payloadBody,
+            ...(bodyBase64 !== null ? { bodyBase64 } : {}),
+        }));
     });
 
     let urlApis = null;
@@ -585,7 +642,12 @@
 
     const sendBotMessage = (_channelId, opts) => {
         const title = typeof opts === "string" ? "" : (opts?.title ?? "");
-        const body = typeof opts === "string" ? opts : (opts?.content ?? "");
+        let body = typeof opts === "string" ? opts : (opts?.content ?? "");
+        if (!body && opts && Array.isArray(opts.embeds) && opts.embeds.length > 0) {
+            const e = opts.embeds[0];
+            const parts = [e?.title, e?.description].filter(Boolean);
+            body = parts.join(" — ");
+        }
         const text = title && body ? `${title}: ${body}` : (body || title);
         if (text) native.showToast?.(text);
     };
@@ -618,6 +680,19 @@
                 args,
                 message,
             });
+            if (res && typeof res.then === "function") {
+                Promise.resolve(res).then(resolved => {
+                    if (!resolved || typeof resolved !== "object") return;
+                    if (typeof resolved.reply === "string") {
+                        sendBotMessage(message.channelId, { content: resolved.reply });
+                    } else if (typeof resolved.content === "string" && message.channelId) {
+                        void request("POST", `/channels/${encodeURIComponent(message.channelId)}/messages`, {
+                            body: { content: resolved.content },
+                        }).catch(err => log.error(String(err)));
+                    }
+                }).catch(err => log.error(String(err)));
+                return false;
+            }
             if (res && typeof res === "object") {
                 if (typeof res.content === "string") {
                     message.content = res.content;
@@ -1416,13 +1491,24 @@
             if (error !== undefined) return reject(new Error(error));
             if (url !== undefined) {
                 const named = new Map(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
+                const finalUrl = typeof parsed.url === "string" && parsed.url.length > 0 ? parsed.url : url;
+                const b64 = typeof parsed.bytesBase64 === "string" ? parsed.bytesBase64 : null;
+                const toBytes = () => {
+                    if (b64 !== null) return base64ToBytes(b64);
+                    const enc = [];
+                    for (let i = 0; i < text.length; i++) enc.push(text.charCodeAt(i) & 0xff);
+                    return new Uint8Array(enc);
+                };
                 return resolve(Object.freeze({
-                    url,
+                    url: finalUrl,
+                    redirected: finalUrl !== url,
                     status,
                     ok: status >= 200 && status < 300,
                     headers: Object.freeze({ get: name => named.get(String(name).toLowerCase()) ?? null, has: name => named.has(String(name).toLowerCase()) }),
                     text: async () => text,
                     json: async () => JSON.parse(text),
+                    bytes: async () => toBytes(),
+                    arrayBuffer: async () => toBytes().buffer,
                 }));
             }
             let body;

@@ -62,8 +62,13 @@ function extractMediaFromMessage(message: Record<string, any> | undefined): stri
 }
 
 function launchInMpv(url: string): boolean {
+    try {
+        if (native.spawnMpv?.(url)) return true;
+    } catch {
+        // Fall through to mpv-handler:// URL scheme.
+    }
     if (!native.openExternal) {
-        native.showToast?.("Failed to open mpv: external URL launching is unavailable on this build.", "critical");
+        native.showToast?.("Failed to open mpv: neither mpv nor external URL launching is available.", "critical");
         return false;
     }
     native.openExternal(`mpv-handler://play/${base64Url(url)}`);

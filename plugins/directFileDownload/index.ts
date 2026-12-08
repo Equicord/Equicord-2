@@ -14,10 +14,15 @@ function isAllowedAttachmentUrl(rawUrl: string): boolean {
     }
 }
 
-function saveAttachment(downloadURL: string): boolean {
+function saveAttachment(downloadURL: string, filename?: string): boolean {
     if (!isAllowedAttachmentUrl(downloadURL)) {
         native.showToast?.("DirectFileDownload: blocked non-Discord attachment URL.", "warning");
         return false;
+    }
+    try {
+        if (native.downloadToDownloads?.(downloadURL, filename)) return true;
+    } catch {
+        // Fall back to opening externally if direct download is unavailable.
     }
     native.openExternal?.(downloadURL);
     return true;
@@ -52,15 +57,21 @@ definePlugin({
                     }
                 }
                 const attachments = Array.isArray(msg?.attachments) ? msg.attachments : [];
-                const urls = attachments
-                    .map((a: any) => (typeof a?.url === "string" && a.url ? a.url : (typeof a?.proxy_url === "string" ? a.proxy_url : "")))
-                    .filter((u: string) => u && isAllowedAttachmentUrl(u));
-                if (!urls.length) {
+                const items = attachments
+                    .map((a: any) => ({
+                        url: typeof a?.url === "string" && a.url ? a.url : (typeof a?.proxy_url === "string" ? a.proxy_url : ""),
+                        filename: typeof a?.filename === "string" ? a.filename : undefined,
+                    }))
+                    .filter((item: { url: string; filename?: string }) => item.url && isAllowedAttachmentUrl(item.url));
+                if (!items.length) {
                     native.showToast?.("No Discord attachments found on this message.", "info");
                     return;
                 }
-                for (const url of urls) saveAttachment(url);
-                native.showToast?.(`Downloading ${urls.length} attachment${urls.length === 1 ? "" : "s"}...`, "success");
+                for (const item of items) saveAttachment(item.url, item.filename);
+                native.showToast?.(
+                    `Saving ${items.length} attachment${items.length === 1 ? "" : "s"} to Downloads...`,
+                    "success",
+                );
             },
         });
     },

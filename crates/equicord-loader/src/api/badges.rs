@@ -7,9 +7,12 @@ use std::sync::RwLock;
 
 use serde_json::{json, Value};
 
-const CONTRIBUTORS: &[u64] = include!("contributors.rs");
-const CONTRIBUTOR_ICON: &str = "https://equicord.org/assets/favicon.png";
-const CONTRIBUTOR_LINK: &str = "https://github.com/Equicord/Equicord/graphs/contributors";
+const EQUICORD_CONTRIBUTORS: &[u64] = include!("contributors_equicord.rs");
+const VENCORD_CONTRIBUTORS: &[u64] = include!("contributors_vencord.rs");
+const EQUICORD_CONTRIBUTOR_ICON: &str = "https://equicord.org/assets/favicon.png";
+const EQUICORD_CONTRIBUTOR_LINK: &str = "https://github.com/Equicord/Equicord/graphs/contributors";
+const VENCORD_CONTRIBUTOR_ICON: &str = "https://vencord.dev/assets/favicon.png";
+const VENCORD_CONTRIBUTOR_LINK: &str = "https://github.com/Vendicated/Vencord/graphs/contributors";
 
 #[derive(Clone, Debug)]
 pub struct RemoteBadge {
@@ -168,16 +171,21 @@ pub fn native_entries_for_user(user_id: &str) -> Vec<NativeBadge> {
                 });
             }
         }
-        if user_id
-            .parse::<u64>()
-            .ok()
-            .is_some_and(|id| CONTRIBUTORS.binary_search(&id).is_ok())
-        {
-            out.push(NativeBadge {
-                description: "Equicord Contributor".to_owned(),
-                icon_src: CONTRIBUTOR_ICON.to_owned(),
-                position: 0,
-            });
+        if let Ok(id) = user_id.parse::<u64>() {
+            if EQUICORD_CONTRIBUTORS.binary_search(&id).is_ok() {
+                out.push(NativeBadge {
+                    description: "Equicord Contributor".to_owned(),
+                    icon_src: EQUICORD_CONTRIBUTOR_ICON.to_owned(),
+                    position: 0,
+                });
+            }
+            if VENCORD_CONTRIBUTORS.binary_search(&id).is_ok() {
+                out.push(NativeBadge {
+                    description: "Vencord Contributor".to_owned(),
+                    icon_src: VENCORD_CONTRIBUTOR_ICON.to_owned(),
+                    position: 0,
+                });
+            }
         }
         for pos in [0u8, 1u8] {
             for b in &reg.plugin_badges {
@@ -231,19 +239,27 @@ pub fn get_for_user(user_id: &str) -> Value {
                 }));
             }
         }
-        if user_id
-            .parse::<u64>()
-            .ok()
-            .is_some_and(|id| CONTRIBUTORS.binary_search(&id).is_ok())
-        {
-            out.push(json!({
-                "id": "equicord-contributor",
-                "description": "Equicord Contributor",
-                "iconSrc": CONTRIBUTOR_ICON,
-                "link": CONTRIBUTOR_LINK,
-                "source": "contributor",
-                "position": 0,
-            }));
+        if let Ok(id) = user_id.parse::<u64>() {
+            if EQUICORD_CONTRIBUTORS.binary_search(&id).is_ok() {
+                out.push(json!({
+                    "id": "equicord-contributor",
+                    "description": "Equicord Contributor",
+                    "iconSrc": EQUICORD_CONTRIBUTOR_ICON,
+                    "link": EQUICORD_CONTRIBUTOR_LINK,
+                    "source": "contributor",
+                    "position": 0,
+                }));
+            }
+            if VENCORD_CONTRIBUTORS.binary_search(&id).is_ok() {
+                out.push(json!({
+                    "id": "vencord-contributor",
+                    "description": "Vencord Contributor",
+                    "iconSrc": VENCORD_CONTRIBUTOR_ICON,
+                    "link": VENCORD_CONTRIBUTOR_LINK,
+                    "source": "vencord_contributor",
+                    "position": 0,
+                }));
+            }
         }
         let matching = reg.plugin_badges.iter().filter(|b| {
             b.user_ids

@@ -24,9 +24,9 @@ use crate::utils::image::Image;
 const BUILT_IN_STRIDE: usize = 0x58;
 const COMMAND_SIZE: usize = 0x238;
 #[cfg(target_arch = "aarch64")]
-const FIRST_EQUICORD_ID: u8 = 100;
+const FIRST_EQUICORD_ID: u8 = 32;
 #[cfg(target_arch = "aarch64")]
-const MAX_EQUICORD_COMMANDS: usize = 150;
+const MAX_EQUICORD_COMMANDS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Targets {
@@ -194,9 +194,9 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
     let mut combined = Vec::with_capacity(orig_count + eq_cmds.len().min(MAX_EQUICORD_COMMANDS));
     combined.extend_from_slice(orig_slice);
 
-    let mut next_id = FIRST_EQUICORD_ID;
+    let mut added: usize = 0;
     for cmd in eq_cmds {
-        if (next_id as usize) >= (FIRST_EQUICORD_ID as usize) + MAX_EQUICORD_COMMANDS {
+        if added >= MAX_EQUICORD_COMMANDS {
             break;
         }
         if !is_valid_command_name(&cmd.name) || existing_names.contains(&cmd.name) {
@@ -211,6 +211,7 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
         };
         let desc = intern_str(&desc_text);
         let opts = option_for_usage(&cmd.usage);
+        let cmd_id = FIRST_EQUICORD_ID + (added % 220) as u8;
         combined.push(BuiltInCommand {
             gate_lo: 0,
             gate_hi: 0,
@@ -222,9 +223,9 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
             desc_len: desc.len(),
             options_ptr: opts.as_ptr(),
             options_len: opts.len(),
-            flags: 1u64 | (u64::from(next_id) << 8),
+            flags: 1u64 | (u64::from(cmd_id) << 8),
         });
-        next_id = next_id.saturating_add(1);
+        added += 1;
     }
 
     let arc = Arc::new(combined);

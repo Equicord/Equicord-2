@@ -181,6 +181,7 @@ mod macos_http {
     const CURLOPT_FOLLOWLOCATION: c_int = 52;
     const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
     const CURLOPT_NOSIGNAL: c_int = 99;
+    const CURLINFO_EFFECTIVE_URL: c_int = 0x10_0001;
     const CURLINFO_RESPONSE_CODE: c_int = 0x20_0002;
     const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -286,8 +287,18 @@ mod macos_http {
 
             let code = curl_easy_perform(curl);
             let mut status: c_long = 0;
+            let mut eff_url: Option<String> = None;
             if code == 0 {
                 curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &mut status as *mut c_long);
+                let mut eff_ptr: *const c_char = std::ptr::null();
+                if curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &mut eff_ptr as *mut *const c_char) == 0
+                    && !eff_ptr.is_null()
+                {
+                    let s = CStr::from_ptr(eff_ptr).to_string_lossy().into_owned();
+                    if !s.is_empty() {
+                        eff_url = Some(s);
+                    }
+                }
             }
             if !slist.is_null() {
                 curl_slist_free_all(slist);
@@ -297,6 +308,9 @@ mod macos_http {
             if code != 0 {
                 let err = CStr::from_ptr(curl_easy_strerror(code)).to_string_lossy().into_owned();
                 return Err(err);
+            }
+            if let Some(final_url) = eff_url {
+                headers_out.insert("x-equicord-effective-url".to_owned(), final_url);
             }
             let text = String::from_utf8_lossy(&body_out).into_owned();
             Ok(Response {

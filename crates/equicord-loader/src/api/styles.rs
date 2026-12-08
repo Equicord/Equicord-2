@@ -485,6 +485,76 @@ fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
     [h, s, l, a]
 }
 
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+    if s <= 1e-6 {
+        return [l, l, l];
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let hue = |mut t: f32| -> f32 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0)]
+}
+
+fn resolve_css_vars(vars: &BTreeMap<String, String>, raw: &str, depth: u8) -> String {
+    if depth == 0 || !raw.contains("var(") {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find("var(") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 4..];
+        let mut parens = 1usize;
+        let mut end = None;
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '(' => parens += 1,
+                ')' => {
+                    parens -= 1;
+                    if parens == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end_idx) = end else {
+            out.push_str(&rest[idx..]);
+            return out;
+        };
+        let inside = after[..end_idx].trim();
+        let (var_name, fallback) = match inside.split_once(',') {
+            Some((n, fb)) => (n.trim(), Some(fb.trim())),
+            None => (inside, None),
+        };
+        if let Some(target) = vars.get(var_name) {
+            out.push_str(&resolve_css_vars(vars, target, depth - 1));
+        } else if let Some(fb) = fallback {
+            out.push_str(&resolve_css_vars(vars, fb, depth - 1));
+        }
+        rest = &after[end_idx + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Parse `#RGB`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)` into `(HSLA, RGB)`.
 pub fn parse_css_color(raw: &str) -> Option<([f32; 4], [f32; 3])> {
     let s = raw.trim();
@@ -532,7 +602,7 @@ pub fn parse_css_color(raw: &str) -> Option<([f32; 4], [f32; 3])> {
             let sat = parts[1].trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
             let lig = parts[2].trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
             let a = parts.get(3).and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
-            return Some(([h, sat, lig, a], [lig, lig, lig]));
+            return Some(([h, sat, lig, a], hsl_to_rgb(h, sat, lig)));
         }
     }
     None
@@ -547,34 +617,79 @@ pub fn active_palette() -> ThemePalette {
     let pick = |keys: &[&str]| -> Option<([f32; 4], [f32; 3])> {
         for &k in keys {
             if let Some(val) = vars.get(k) {
-                if let Some(parsed) = parse_css_color(val) {
+                let resolved = resolve_css_vars(&vars, val, 8);
+                if let Some(parsed) = parse_css_color(&resolved) {
                     return Some(parsed);
                 }
             }
         }
         None
     };
-    let bg_primary = pick(&["--background-primary", "--bg-base-primary"]);
+    // Support ClientTheme's `--theme-h` / `--theme-s` / `--theme-l` custom variables when
+    // explicit `--background-*` tokens are not provided.
+    let client_theme_hsl = || -> Option<([f32; 4], [f32; 3])> {
+        let h_raw = vars.get("--theme-h")?;
+        let s_raw = vars.get("--theme-s")?;
+        let l_raw = vars.get("--theme-l")?;
+        let h = resolve_css_vars(&vars, h_raw, 4)
+            .trim()
+            .trim_end_matches("deg")
+            .parse::<f32>()
+            .ok()?
+            .rem_euclid(360.0)
+            / 360.0;
+        let s = resolve_css_vars(&vars, s_raw, 4)
+            .trim()
+            .trim_end_matches('%')
+            .parse::<f32>()
+            .ok()?
+            .clamp(0.0, 100.0)
+            / 100.0;
+        let l = resolve_css_vars(&vars, l_raw, 4)
+            .trim()
+            .trim_end_matches('%')
+            .parse::<f32>()
+            .ok()?
+            .clamp(0.0, 100.0)
+            / 100.0;
+        Some(([h, s, l, 1.0], hsl_to_rgb(h, s, l)))
+    };
+    let ct_base = client_theme_hsl();
+    let bg_primary = pick(&["--background-primary", "--bg-base-primary"]).or(ct_base);
     let bg_secondary = pick(&[
         "--background-secondary",
         "--background-tertiary",
         "--bg-base-secondary",
         "--bg-base-tertiary",
-    ]);
+    ])
+    .or_else(|| {
+        ct_base.map(|([h, s, l, a], _)| {
+            let l2 = (l * 0.85).clamp(0.0, 1.0);
+            ([h, s, l2, a], hsl_to_rgb(h, s, l2))
+        })
+    });
     let bg = bg_secondary.or(bg_primary);
     let accent = pick(&[
         "--brand-500",
         "--brand-experiment",
         "--accent-color",
         "--control-brand-foreground",
-    ]);
+    ])
+    .or_else(|| {
+        ct_base.map(|([h, s, _l, a], _)| {
+            let s2 = (s * 1.2).clamp(0.35, 0.95);
+            let l2 = 0.62;
+            ([h, s2, l2, a], hsl_to_rgb(h, s2, l2))
+        })
+    });
     let text = pick(&["--text-normal", "--header-primary"]);
     let muted = pick(&["--text-muted", "--channels-default"]);
     let window_bg = pick(&[
         "--background-tertiary",
         "--background-primary",
         "--bg-base-tertiary",
-    ]);
+    ])
+    .or(bg_secondary);
     ThemePalette {
         surface: bg.map(|(hsla, _)| [hsla[0], hsla[1], hsla[2], hsla[3].min(0.85)]),
         accent: accent.map(|(hsla, _)| hsla),
@@ -761,6 +876,8 @@ mod tests {
 
         assert!(parse_css_color("#fff").is_some());
         assert!(parse_css_color("rgba(88, 101, 242, 0.9)").is_some());
+        let (_, hsl_rgb) = parse_css_color("hsl(240, 100%, 50%)").unwrap();
+        assert!(hsl_rgb[0] < 0.01 && hsl_rgb[1] < 0.01 && hsl_rgb[2] > 0.99);
         assert!(parse_css_color("hsl(235, 86%, 65%)").is_some());
 
         register_style("StyleTest", "main", ".x { display: none; }").unwrap();

@@ -178,10 +178,64 @@ fn add_timer(shared: &Shared, name: &str, id: u32, wait: f64) {
         .insert((Instant::now() + wait, id), name.to_owned());
 }
 
-fn settle(plugin: String, id: u32) -> impl FnOnce(Result<rest::Response, String>) + Send + 'static {
+fn b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((s.len() / 4) * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn settle(plugin: String, id: u32, include_bytes: bool) -> impl FnOnce(Result<rest::Response, String>) + Send + 'static {
     move |result| {
         let json = match result {
-            Ok(response) => json!({ "status": response.status, "headers": response.headers, "text": response.text }),
+            Ok(mut response) => {
+                let effective_url = response.headers.remove("x-equicord-effective-url");
+                let mut payload = json!({
+                    "status": response.status,
+                    "headers": response.headers,
+                    "text": response.text,
+                });
+                if let Some(url) = effective_url {
+                    payload["url"] = Value::String(url);
+                }
+                if include_bytes && response.bytes.len() <= 8 * 1024 * 1024 {
+                    payload["bytesBase64"] = Value::String(b64_encode(&response.bytes));
+                }
+                payload
+            }
             Err(error) => json!({ "error": error }),
         };
         super::send(Task::Settled {
@@ -319,7 +373,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     host.set(
         "request",
         Function::new(ctx.clone(), move |id: u32, json: String| {
-            rest::send(&json, settle(owner.clone(), id));
+            rest::send(&json, settle(owner.clone(), id, false));
         })?,
     )?;
     let owner = name.to_owned();
@@ -327,9 +381,12 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         "fetch",
         Function::new(ctx.clone(), move |id: u32, json: String| {
             let request: Value = serde_json::from_str(&json).unwrap_or_default();
-            match request["body"].as_str() {
-                Some(body) => rest::external_raw(&request, body.as_bytes().to_vec(), settle(owner.clone(), id)),
-                None => rest::external(&request, settle(owner.clone(), id)),
+            if let Some(b64) = request["bodyBase64"].as_str() {
+                rest::external_raw(&request, b64_decode(b64), settle(owner.clone(), id, true));
+            } else if let Some(body) = request["body"].as_str() {
+                rest::external_raw(&request, body.as_bytes().to_vec(), settle(owner.clone(), id, true));
+            } else {
+                rest::external(&request, settle(owner.clone(), id, true));
             }
         })?,
     )?;

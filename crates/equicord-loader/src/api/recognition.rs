@@ -170,20 +170,17 @@ pub fn start() {
         };
         PathBuf::from(home).join("Library/Application Support/libdiscord")
     };
-    let Some(memory) = Db::open(c":memory:", 2 | 4) else {
-        return;
-    };
-    let Some((_id, flags)) = local_flags(root, &memory) else {
-        return;
-    };
-    FLAGS.store(flags, Ordering::Relaxed);
-    // Public registries are downloaded whole. The account ID stays in this process.
+    let local = Db::open(c":memory:", 2 | 4).and_then(|memory| local_flags(root, &memory));
+    let (local_id, flags) = local.map_or((None, 0u8), |(id, f)| (Some(id), f));
+    if flags != 0 {
+        FLAGS.store(flags, Ordering::Relaxed);
+    }
+    // Always download public donor badge registries even when `accounts.json` has 0 or
+    // multiple saved accounts so Equicord/Vencord donor badges show on all profiles.
     #[cfg(any(windows, target_os = "macos"))]
     std::thread::spawn(move || {
-        let Some(memory) = Db::open(c":memory:", 2 | 4) else {
-            return;
-        };
-        let id = _id.to_string();
+        let memory = Db::open(c":memory:", 2 | 4);
+        let id = local_id.map(|v| v.to_string());
         for (url, flag, is_equicord) in [
             ("https://badge.equicord.org/badges.json", EQUICORD_DONOR, true),
             ("https://badges.vencord.dev/badges.json", VENCORD_DONOR, false),
@@ -194,13 +191,15 @@ pub fn start() {
                 } else {
                     crate::api::badges::ingest_vencord_donors(&data);
                 }
-                if flags & flag == 0
-                    && memory.int(
-                        c"SELECT EXISTS(SELECT 1 FROM json_each(?1) WHERE key=?2)",
-                        &[&data, id.as_bytes()],
-                    ) == Some(1)
-                {
-                    FLAGS.fetch_or(flag, Ordering::Relaxed);
+                if let (Some(ref memory), Some(ref id_str)) = (&memory, &id) {
+                    if flags & flag == 0
+                        && memory.int(
+                            c"SELECT EXISTS(SELECT 1 FROM json_each(?1) WHERE key=?2)",
+                            &[&data, id_str.as_bytes()],
+                        ) == Some(1)
+                    {
+                        FLAGS.fetch_or(flag, Ordering::Relaxed);
+                    }
                 }
             }
         }

@@ -338,6 +338,154 @@ fn get_debug_info(_args: &Value) -> Result<Value, String> {
     }))
 }
 
+fn spawn_mpv(args: &Value) -> Result<Value, String> {
+    let url = args[0].as_str().ok_or("spawnMpv expects a URL string")?.trim().to_owned();
+    if !url.starts_with("https://") {
+        return Err("spawnMpv only allows https:// URLs".to_owned());
+    }
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["/opt/homebrew/bin/mpv", "/usr/local/bin/mpv", "mpv"]
+    } else {
+        &["mpv"]
+    };
+    for bin in candidates {
+        if bin.starts_with('/') && !std::path::Path::new(bin).exists() {
+            continue;
+        }
+        let spawned = std::process::Command::new(bin)
+            .arg("--")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if spawned.is_ok() {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
+}
+
+fn sanitize_download_filename(raw: &str) -> String {
+    let base = raw.split(['/', '\\']).next_back().unwrap_or(raw);
+    let clean: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .take(180)
+        .collect();
+    let trimmed = clean.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        "download".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn download_to_downloads(args: &Value) -> Result<Value, String> {
+    let url = args[0]
+        .as_str()
+        .ok_or("downloadToDownloads expects a URL string")?
+        .trim()
+        .to_owned();
+    if !url.starts_with("https://") {
+        return Err("downloadToDownloads only allows https:// URLs".to_owned());
+    }
+    let hint = args[1]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(sanitize_download_filename)
+        .unwrap_or_else(|| {
+            let path_part = url.split(['?', '#']).next().unwrap_or(&url);
+            sanitize_download_filename(path_part.rsplit('/').next().unwrap_or("download"))
+        });
+    let downloads_dir = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+        .ok_or("Could not resolve home directory")?
+        .join("Downloads");
+    std::thread::spawn(move || {
+        let Some(bytes) = crate::api::rest::download_https(&url) else {
+            return;
+        };
+        if bytes.is_empty() || std::fs::create_dir_all(&downloads_dir).is_err() {
+            return;
+        }
+        let mut dest = downloads_dir.join(&hint);
+        if dest.exists() {
+            let stem = dest
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("download")
+                .to_owned();
+            let ext = dest.extension().and_then(|e| e.to_str()).map(str::to_owned);
+            for i in 1..=999 {
+                let candidate = match &ext {
+                    Some(e) => format!("{stem} ({i}).{e}"),
+                    None => format!("{stem} ({i})"),
+                };
+                let p = downloads_dir.join(candidate);
+                if !p.exists() {
+                    dest = p;
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::write(&dest, bytes);
+    });
+    Ok(Value::Bool(true))
+}
+
+fn show_item_in_folder(args: &Value) -> Result<Value, String> {
+    let raw = args[0]
+        .as_str()
+        .ok_or("showItemInFolder expects a path string")?
+        .trim();
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() || !path.exists() {
+        return Ok(Value::Bool(false));
+    }
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from));
+    let allowed = home.as_ref().is_some_and(|h| path.starts_with(h)) || path.starts_with(crate::home());
+    if !allowed {
+        return Err("showItemInFolder only allows paths inside your home directory".to_owned());
+    }
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(&path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", path.display()))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(parent)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    });
+    Ok(Value::Bool(true))
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn toggle_devtools(_args: &Value) -> Result<Value, String> {
     Ok(Value::Bool(crate::plugins::devtools::toggle()))
@@ -347,6 +495,9 @@ pub fn register_os() {
     register("playAudio", play_audio);
     register("speak", speak);
     register("openExternal", open_external);
+    register("spawnMpv", spawn_mpv);
+    register("downloadToDownloads", download_to_downloads);
+    register("showItemInFolder", show_item_in_folder);
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);
     register("getDebugInfo", get_debug_info);

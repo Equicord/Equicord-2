@@ -1,8 +1,58 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { definePlugin, ui, native } = equicord;
+const { definePlugin, ui, stores, native } = equicord;
 
-let removeDeco: (() => void) | null = null;
+const MAX_TRACKED_PINS = 200;
+const pinDecorations = new Map<string, () => void>();
+let active = false;
+
+function removePinDecoration(messageId: string): void {
+    const dispose = pinDecorations.get(messageId);
+    if (dispose) {
+        pinDecorations.delete(messageId);
+        dispose();
+    }
+}
+
+function syncPinDecoration(message: Record<string, any> | undefined): void {
+    if (!active || !message || typeof message.id !== "string" || !message.id) return;
+    const id = message.id;
+    if (message.pinned === true) {
+        if (pinDecorations.has(id)) return;
+        if (pinDecorations.size >= MAX_TRACKED_PINS) {
+            const oldest = pinDecorations.keys().next().value;
+            if (oldest) removePinDecoration(oldest);
+        }
+        const dispose = ui.messageDecorations.add(`pin-icon-${id}`, {
+            target: id,
+            messageId: id,
+            channelId: typeof message.channel_id === "string" ? message.channel_id : undefined,
+            icon: "icons/Pin.svg",
+            iconOnly: true,
+            tooltip: "Pinned message",
+            label: "Pinned",
+            async onClick(event) {
+                const live = await getContextMessage(event);
+                native.showToast?.(
+                    live?.pinned === false ? "This message is no longer pinned." : "This message is pinned.",
+                    "info",
+                );
+            },
+        });
+        pinDecorations.set(id, dispose);
+    } else if (message.pinned === false) {
+        removePinDecoration(id);
+    }
+}
+
+function seedCachedPins(): void {
+    for (const ch of stores.channels()) {
+        if (!ch?.id) continue;
+        for (const msg of stores.messages(String(ch.id), 50)) {
+            if (msg?.pinned === true) syncPinDecoration(msg);
+        }
+    }
+}
 
 definePlugin({
     name: "PinIcon",
@@ -11,24 +61,30 @@ definePlugin({
     authors: [{ name: "i am me", id: "984392761929256980" }],
 
     start() {
-        removeDeco = ui.messageDecorations.add("pin-icon", {
-            icon: "icons/Pin.svg",
-            iconOnly: true,
-            tooltip: "Pinned message",
-            label: "Pin Status",
-            async onClick(event) {
-                const message = await getContextMessage(event);
-                if (!message) {
-                    native.showToast?.("Could not load the selected message.", "warning");
-                    return;
-                }
-                native.showToast?.(message.pinned ? "This message is pinned." : "This message is not pinned.", "info");
-            },
-        });
+        active = true;
+        seedCachedPins();
     },
 
     stop() {
-        removeDeco?.();
-        removeDeco = null;
+        active = false;
+        for (const dispose of pinDecorations.values()) dispose();
+        pinDecorations.clear();
+    },
+
+    gateway: {
+        MESSAGE_CREATE(data: Record<string, any>) {
+            syncPinDecoration(data);
+        },
+        MESSAGE_UPDATE(data: Record<string, any>) {
+            syncPinDecoration(data);
+        },
+        MESSAGE_DELETE(data: { id?: string }) {
+            if (typeof data?.id === "string") removePinDecoration(data.id);
+        },
+        MESSAGE_DELETE_BULK(data: { ids?: string[] }) {
+            if (Array.isArray(data?.ids)) {
+                for (const id of data.ids) removePinDecoration(String(id));
+            }
+        },
     },
 });

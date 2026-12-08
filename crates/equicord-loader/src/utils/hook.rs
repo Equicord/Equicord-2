@@ -138,10 +138,42 @@ mod aarch64 {
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+pub trait HookFn: Copy + sealed::Sealed {}
+
+macro_rules! hook_fn {
+    (@abi $abi:literal $($arg:ident)*) => {
+        impl<R, $($arg),*> sealed::Sealed for extern $abi fn($($arg),*) -> R {}
+        impl<R, $($arg),*> HookFn for extern $abi fn($($arg),*) -> R {}
+        impl<R, $($arg),*> sealed::Sealed for unsafe extern $abi fn($($arg),*) -> R {}
+        impl<R, $($arg),*> HookFn for unsafe extern $abi fn($($arg),*) -> R {}
+    };
+    () => {
+        hook_fn!(@abi "C");
+        hook_fn!(@abi "C-unwind");
+        hook_fn!(@abi "system");
+        #[cfg(target_arch = "x86_64")]
+        hook_fn!(@abi "sysv64");
+    };
+    ($first:ident $($arg:ident)*) => {
+        hook_fn!(@abi "C" $first $($arg)*);
+        hook_fn!(@abi "C-unwind" $first $($arg)*);
+        hook_fn!(@abi "system" $first $($arg)*);
+        #[cfg(target_arch = "x86_64")]
+        hook_fn!(@abi "sysv64" $first $($arg)*);
+        hook_fn!($($arg)*);
+    };
+}
+
+hook_fn!(A B C D E F G H I J K L M N);
+
 #[repr(transparent)]
 pub struct Trampoline<F>(AtomicUsize, PhantomData<F>);
 
-impl<F: Copy> Trampoline<F> {
+impl<F: HookFn> Trampoline<F> {
     const POINTER_SIZED: () = assert!(
         size_of::<F>() == size_of::<usize>(),
         "a trampoline holds one function pointer"
@@ -172,7 +204,7 @@ impl<F: Copy> Trampoline<F> {
     }
 }
 
-fn address_of<F: Copy>(function: F) -> usize {
+fn address_of<F: HookFn>(function: F) -> usize {
     let () = Trampoline::<F>::POINTER_SIZED;
     // SAFETY: F is pointer sized, checked above.
     unsafe { std::mem::transmute_copy(&function) }
@@ -189,7 +221,7 @@ pub struct Planned<'a> {
 
 impl<'a> Planned<'a> {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub fn new<F: Copy>(target: usize, slot: &'a Trampoline<F>, detour: F) -> Planned<'a> {
+    pub fn new<F: HookFn>(target: usize, slot: &'a Trampoline<F>, detour: F) -> Planned<'a> {
         Planned {
             target,
             detour: address_of(detour),
@@ -218,7 +250,7 @@ impl Hook {
     /// for the entry jump, and `detour` must share its ABI. `slot` is where the
     /// detour reads the trampoline, and it is set before the entry is patched.
     /// No other thread may be running `target`, and the kibibyte after it must be readable.
-    pub unsafe fn install<F: Copy>(target: usize, slot: &Trampoline<F>, detour: F) -> Result<Hook, String> {
+    pub unsafe fn install<F: HookFn>(target: usize, slot: &Trampoline<F>, detour: F) -> Result<Hook, String> {
         Hook::install_untyped(target, address_of(detour), &slot.0)
     }
 

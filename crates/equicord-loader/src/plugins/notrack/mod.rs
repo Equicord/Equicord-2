@@ -6,7 +6,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 
 use crate::api::settings_model::{self, Choices, Literal, Setting, ANALYTICS};
 use crate::plugins::{Dev, Plugin};
-use crate::utils::hook::{Hook, Trampoline};
+use crate::utils::hook::{Hook, HookFn, Trampoline};
 
 #[cfg(any(windows, target_os = "linux"))]
 pub mod events;
@@ -138,7 +138,7 @@ extern "C" fn getaddrinfow_detour(
 /// # Safety
 ///
 /// `detour` has the ABI of the resolver export `name`.
-unsafe fn hook_export<F: Copy>(
+unsafe fn hook_export<F: HookFn>(
     module: *mut c_void,
     name: &CStr,
     slot: &Trampoline<F>,

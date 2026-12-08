@@ -746,7 +746,7 @@ impl Image {
         self.find(needle).into_iter().flat_map(|at| self.lea_refs(at)).collect()
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn call_refs(&self, target: usize) -> Vec<usize> {
         self.refs(Refs::Calls, target)
     }
@@ -771,7 +771,6 @@ impl Image {
         callers
     }
 
-    #[allow(dead_code)]
     pub fn calls_in(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
         let Some(bytes) = end.checked_sub(start).and_then(|len| self.read(start, len)) else {
             return Vec::new();
@@ -797,7 +796,7 @@ impl Image {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn pointer_refs(&self, target: usize) -> Vec<usize> {
         let code = self.code.map(|(start, end)| self.base + start..self.base + end);
         self.find(&target.to_le_bytes())
@@ -807,7 +806,7 @@ impl Image {
     }
 
     // `core::panic::Location` structs whose file path ends with `file`.
-    #[allow(dead_code)]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn locations_at_column(&self, file: &[u8], col: u32) -> Vec<usize> {
         let search = || {
             let mut out = Vec::new();
@@ -829,7 +828,7 @@ impl Image {
         self.answered(Query::Column(col, file.to_vec()), search)
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn column_refs(&self, file: &[u8], col: u32) -> Vec<usize> {
         self.locations_at_column(file, col)
             .into_iter()
@@ -837,7 +836,7 @@ impl Image {
             .collect()
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn functions_at_column(&self, file: &[u8], col: u32) -> Vec<(usize, usize)> {
         let mut functions: Vec<(usize, usize)> = self
             .column_refs(file, col)

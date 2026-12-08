@@ -25,7 +25,7 @@ static FLAG: Trampoline<Lookup> = Trampoline::new();
 static SEND_FAIL: AtomicU8 = AtomicU8::new(0);
 static POST_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static POST_NONCE: AtomicUsize = AtomicUsize::new(0);
-static SEND_BYTES: Trampoline<unsafe extern "C" fn()> = Trampoline::new();
+static SEND_BYTES: Trampoline<AsmShim> = Trampoline::new();
 static BODY: AtomicUsize = AtomicUsize::new(0);
 static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
 static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
@@ -40,6 +40,7 @@ thread_local! {
 type Poll = extern "C-unwind" fn(usize, usize, usize) -> usize;
 type Create = extern "C-unwind" fn(usize, *const u8, usize, u64) -> usize;
 type Lookup = extern "C-unwind" fn(usize, usize) -> usize;
+type AsmShim = unsafe extern "C" fn();
 
 struct Restore(&'static LocalKey<Cell<usize>>, usize);
 

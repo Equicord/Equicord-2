@@ -851,20 +851,22 @@ fn prepare_scope(image: &Image) -> Result<usize, String> {
         let lookup = *direct_calls(image, reader, 0x10, false)?
             .first()
             .ok_or("no entity lookup")?;
-        let loads = |at: u64| {
+        let loads = |at: u64, size: MemorySize| {
             move |ins: &Instruction| {
                 ins.mnemonic() == Mnemonic::Mov
                     && ins.memory_base() == args[0]
                     && ins.memory_index() == Register::None
                     && ins.memory_displacement64() == at
-                    && matches!(ins.memory_size(), MemorySize::UInt64 | MemorySize::UInt32)
+                    && ins.memory_size() == size
             }
         };
         let head: Vec<_> = code(image, lookup, 0x20)?
             .into_iter()
             .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
             .collect();
-        if !head.iter().any(loads(0)) || !head.iter().any(loads(8)) {
+        let id = head.iter().any(loads(8, MemorySize::UInt64))
+            || (head.iter().any(loads(8, MemorySize::UInt32)) && head.iter().any(loads(12, MemorySize::UInt32)));
+        if !head.iter().any(loads(0, MemorySize::UInt64)) || !id {
             return Err(format!("{lookup:#x} does not read an app and an entity id"));
         }
         choose(image.callers(reader), Survivors::One, |site| {

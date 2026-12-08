@@ -113,7 +113,7 @@ fn settings(name: &str, defined: &Value) -> &'static [Setting] {
             (false, false) => Choices::Options(Vec::leak(list)),
         };
         out.push(Setting {
-            key: leak(&format!("plugins.{name}.{key}")),
+            key: leak(&plugins::setting_key(name, key)),
             label: leak(def["label"].as_str().unwrap_or(key)),
             description: leak(def["description"].as_str().unwrap_or("")),
             default,
@@ -196,7 +196,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     });
     let owner = name.to_owned();
     set!("getSetting", move |key: String| {
-        let key = format!("plugins.{owner}.{key}");
+        let key = plugins::setting_key(&owner, &key);
         settings_model::value(&key)
             .filter(|value| fits(&owner, &key, value))
             .map(|value| value.to_string())
@@ -206,7 +206,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         let Ok(value) = serde_json::from_str(&json) else {
             return false;
         };
-        let key = format!("plugins.{owner}.{key}");
+        let key = plugins::setting_key(&owner, &key);
         if !fits(&owner, &key, &value) {
             return false;
         }
@@ -636,10 +636,7 @@ impl Engine {
                 }
                 if let Some(host) = Image::host() {
                     let patches = source.as_ref().map_or(&[][..], |source| &source.patches[..]);
-                    let enabled = source.as_ref().is_some_and(|source| {
-                        source.required
-                            || settings_model::get_or(&format!("plugins.{}.enabled", source.name), source.enabled)
-                    });
+                    let enabled = source.as_ref().is_some_and(Source::is_enabled);
                     if let Some(status) = declared::load(&host, &name, patches, enabled) {
                         log(&status);
                     }

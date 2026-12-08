@@ -48,12 +48,16 @@ impl Plugin {
     };
 
     pub fn key(&self) -> String {
-        format!("plugins.{}.enabled", self.name)
+        setting_key(self.name, "enabled")
     }
 
     pub fn enabled(&self) -> bool {
         self.required || crate::api::settings_model::get_or(&self.key(), self.enabled_by_default)
     }
+}
+
+pub fn setting_key(plugin: &str, key: &str) -> String {
+    format!("plugins.{plugin}.{key}")
 }
 
 static PLUGINS: RwLock<Vec<&'static Plugin>> = RwLock::new(Vec::new());

@@ -220,7 +220,10 @@ fn gateway_events(source: &str) -> Result<Vec<Vec<String>>, String> {
             .into_iter()
             .map(|line| {
                 line.split_once(':')
-                    .map(|(key, _)| key.trim().to_owned())
+                    .map(|(key, _)| {
+                        let key = key.trim();
+                        key.strip_suffix('?').unwrap_or(key).to_owned()
+                    })
                     .ok_or_else(|| format!("GatewayEvents: cannot read {line:?}"))
             })
             .collect::<Result<Vec<String>, String>>()?;
@@ -231,14 +234,23 @@ fn gateway_events(source: &str) -> Result<Vec<Vec<String>>, String> {
 
 fn rust_constants(source: &str) -> Result<BTreeMap<String, String>, String> {
     let mut constants = BTreeMap::new();
-    for line in source.lines() {
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
         let Some(rest) = line.trim().strip_prefix("pub const ") else {
             continue;
         };
         if rest.starts_with("fn ") {
             continue;
         }
-        let (name, value) = rest
+        let mut declaration = rest.to_owned();
+        while !declaration.ends_with(';') {
+            let Some(next) = lines.next() else {
+                break;
+            };
+            declaration.push(' ');
+            declaration.push_str(next.trim());
+        }
+        let (name, value) = declaration
             .split_once(": ")
             .and_then(|(name, rest)| Some((name, rest.split_once(" = ")?.1.strip_suffix(';')?)))
             .ok_or_else(|| format!("cannot read {line:?}"))?;
@@ -533,6 +545,33 @@ fn only_public_constants_are_read_and_const_fns_are_skipped() {
             ("CURRENT_USER".to_owned(), "\"/users/@me\"".to_owned()),
             ("SUPPRESS_NOTIFICATIONS".to_owned(), "MessageFlags(1 << 12)".to_owned()),
         ]))
+    );
+}
+
+#[test]
+fn a_constant_rustfmt_wrapped_onto_a_second_line_is_read() {
+    assert_eq!(
+        rust_constants("pub const LONG: &str =\n    \"/users/@me\";\npub const READY: &str = \"READY\";\n"),
+        Ok(BTreeMap::from([
+            ("LONG".to_owned(), "\"/users/@me\"".to_owned()),
+            ("READY".to_owned(), "\"READY\"".to_owned()),
+        ]))
+    );
+}
+
+#[test]
+fn a_constant_never_ended_is_refused() {
+    assert_eq!(
+        rust_constants("pub const LONG: &str =\n"),
+        Err("cannot read \"pub const LONG: &str =\"".to_owned())
+    );
+}
+
+#[test]
+fn an_optional_gateway_key_is_read_by_its_name() {
+    assert_eq!(
+        gateway_events("interface GatewayEvents {\n    A?: X;\n}\n"),
+        Ok(vec![vec!["A".to_owned()]])
     );
 }
 

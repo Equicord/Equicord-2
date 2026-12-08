@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use discord_types::shared::ids::{GuildId, UserId};
+use discord_types::shared::ids::{GuildId, RoleId, UserId};
 use discord_types::stores::cache::member_key;
 
 const CONTRIBUTORS: &[u64] = include!("contributors.rs");
@@ -14,9 +14,9 @@ pub const CONTRIBUTOR: u8 = 1;
 pub const EQUICORD_DONOR: u8 = 2;
 pub const VENCORD_DONOR: u8 = 4;
 const EQUICORD_GUILD: GuildId = GuildId::new(1173279886065029291);
-const EQUICORD_DONOR_ROLE: &[u8] = b"1173316879083896912";
+const EQUICORD_DONOR_ROLE: RoleId = RoleId::new(1173316879083896912);
 const VENCORD_GUILD: GuildId = GuildId::new(1015060230222131221);
-const VENCORD_DONOR_ROLE: &[u8] = b"1042507929485586532";
+const VENCORD_DONOR_ROLE: RoleId = RoleId::new(1042507929485586532);
 static FLAGS: AtomicU8 = AtomicU8::new(0);
 const SQLITE_OPEN_READONLY: i32 = 1;
 const SQLITE_OPEN_READWRITE: i32 = 2;
@@ -118,7 +118,8 @@ fn local_flags(root: PathBuf, memory: &Db) -> Option<(UserId, u8)> {
             (VENCORD_GUILD, VENCORD_DONOR_ROLE, VENCORD_DONOR),
         ] {
             let key = member_key(guild, id);
-            if cache.int(MEMBER_ROLE, &[key.as_bytes(), role]) == Some(1) {
+            let role = role.to_string();
+            if cache.int(MEMBER_ROLE, &[key.as_bytes(), role.as_bytes()]) == Some(1) {
                 flags |= flag;
             }
         }

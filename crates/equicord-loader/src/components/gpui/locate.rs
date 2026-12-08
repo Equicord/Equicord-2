@@ -214,7 +214,6 @@ impl SvgBuilders {
     }
 }
 
-#[allow(dead_code)]
 pub struct Layout {
     pub size: usize,
     pub max_size: usize,

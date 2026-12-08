@@ -1,3 +1,4 @@
+import { Route } from "../shared/discord";
 import { ids } from "../shared/text";
 
 const { OptionType, RestAPI, definePlugin, definePluginSettings } = equicord;
@@ -27,7 +28,7 @@ definePlugin({
     tags: ["Voice"],
     settings,
     start() {
-        RestAPI.get("/users/@me").then(res => self ??= res.body.id, () => {});
+        RestAPI.get(Route.CurrentUser).then(res => self ??= res.body.id, () => {});
     },
     gateway: {
         READY(data: { user: { id: string; }; }) {

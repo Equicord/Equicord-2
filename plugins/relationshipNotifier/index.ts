@@ -1,4 +1,4 @@
-import { ChannelType, RelationshipType } from "../shared/discord";
+import { ChannelType, RelationshipType, Route } from "../shared/discord";
 
 const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
 
@@ -93,7 +93,7 @@ async function syncAndRunChecks() {
     checking = true;
     try {
         const [user, guilds, channels, relationships] = await Promise.all(
-            ["/users/@me", "/users/@me/guilds", "/users/@me/channels", "/users/@me/relationships"].map(url => RestAPI.get(url)),
+            [Route.CurrentUser, Route.CurrentUserGuilds, Route.CurrentUserChannels, Route.CurrentUserRelationships].map(url => RestAPI.get(url)),
         );
         me = user.body.id as string;
         const old = storage.get<Lists | undefined>(me);

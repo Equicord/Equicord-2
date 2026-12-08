@@ -855,11 +855,36 @@ impl Pins {
         }
     }
 
-    fn surveyed(&self) -> Vec<String> {
-        self.found
-            .values
-            .iter()
-            .map(|(name, entry)| format!("survey {name} = {entry}"))
+    fn report(&self) -> Vec<String> {
+        let lines: Vec<String> = match &self.mode {
+            Mode::Update(stored) => {
+                let reviews = reviews(&self.found, &self.layout, stored, &self.target.known());
+                let changes = self.write();
+                let changes = changes.iter().map(ToString::to_string);
+                changes.chain(reviews.iter().map(ToString::to_string)).collect()
+            }
+            Mode::Survey => {
+                let reviews = reviews(&self.found, &self.layout, &Snapshot::default(), &self.target.known());
+                let surveyed = self.found.values.iter();
+                let surveyed = surveyed.map(|(name, entry)| format!("survey {name} = {entry}"));
+                surveyed.chain(reviews.iter().map(ToString::to_string)).collect()
+            }
+            Mode::Check(stored) => {
+                let unchecked: Vec<&String> = stored
+                    .names_under(self.scope)
+                    .filter(|name| !self.found.values.contains_key(*name))
+                    .collect();
+                assert!(
+                    unchecked.is_empty(),
+                    "{} pins {unchecked:?}, which no test checked. Run with {UPDATE}=1 to drop them.",
+                    self.target.label
+                );
+                Vec::new()
+            }
+        };
+        lines
+            .into_iter()
+            .map(|line| format!("{}: {line}", self.target.label))
             .collect()
     }
 
@@ -916,39 +941,10 @@ impl Drop for Pins {
         if std::thread::panicking() {
             return;
         }
-        match &self.mode {
-            Mode::Update(stored) => {
-                let reviews = reviews(&self.found, &self.layout, stored, &self.target.known());
-                let changes = self.write();
-                let mut report = std::io::stderr().lock();
-                for change in changes {
-                    let _ = writeln!(report, "{}: {change}", self.target.label);
-                }
-                for review in reviews {
-                    let _ = writeln!(report, "{}: {review}", self.target.label);
-                }
-            }
-            Mode::Survey => {
-                let reviews = reviews(&self.found, &self.layout, &Snapshot::default(), &self.target.known());
-                let mut report = std::io::stderr().lock();
-                for line in self.surveyed() {
-                    let _ = writeln!(report, "{}: {line}", self.target.label);
-                }
-                for review in reviews {
-                    let _ = writeln!(report, "{}: {review}", self.target.label);
-                }
-            }
-            Mode::Check(stored) => {
-                let unchecked: Vec<&String> = stored
-                    .names_under(self.scope)
-                    .filter(|name| !self.found.values.contains_key(*name))
-                    .collect();
-                assert!(
-                    unchecked.is_empty(),
-                    "{} pins {unchecked:?}, which no test checked. Run with {UPDATE}=1 to drop them.",
-                    self.target.label
-                );
-            }
+        let lines = self.report();
+        let mut report = std::io::stderr().lock();
+        for line in lines {
+            let _ = writeln!(report, "{line}");
         }
     }
 }
@@ -1351,27 +1347,78 @@ b.other = 0x4
         );
     }
 
+    fn made_up(folder: &Path, build: u32) -> Target {
+        Target {
+            path: folder.join(format!("made-up-{build}.txt")),
+            header: "A made-up build.".to_owned(),
+            label: format!("made-up build {build}"),
+            platform: "made-up",
+            variable: "EQUICORD_TEST_PE",
+        }
+    }
+
     #[test]
-    fn a_survey_of_a_build_without_pins_prints_what_it_found_and_writes_nothing() {
-        let mut target = scratch("survey_no_file", "");
-        std::fs::remove_file(&target.path).unwrap();
-        target.path.set_extension("surveyed");
+    fn an_update_reports_its_changes_and_the_layout_values_to_review() {
+        let folder = fresh_folder("update_report");
+        std::fs::write(folder.join("made-up-1.txt"), "a.at = 0x5\na.kept_offset = 0x8\n").unwrap();
+        std::fs::write(
+            folder.join("made-up-2.txt"),
+            "a.at = 0x10\na.field_offset = 0x20\na.kept_offset = 0x8\na.only_offset = 0x40\n",
+        )
+        .unwrap();
+        let mut pins = Pins::begin(made_up(&folder, 2), 0, "a", Run::Update);
+        pins.pin("at", Address(0x11));
+        pins.pin("field_offset", Offset(0x28));
+        pins.pin("kept_offset", Offset(0x8));
+        pins.pin("only_offset", Offset(0x40));
+        assert_eq!(
+            pins.report(),
+            vec![
+                "made-up build 2: changed a.at from 0x10 to 0x11",
+                "made-up build 2: changed a.field_offset from 0x20 to 0x28",
+                "made-up build 2: review a.field_offset, it changed from 0x20 to 0x28",
+                "made-up build 2: review a.only_offset = 0x40, no other build pins it",
+            ]
+        );
+        drop(pins);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_survey_of_a_build_without_pins_reports_what_it_found_and_writes_nothing() {
+        let folder = fresh_folder("survey_report");
+        std::fs::write(
+            folder.join("made-up-1.txt"),
+            "a.field_offset = 0x20\na.kept_offset = 0x8\n",
+        )
+        .unwrap();
+        let target = made_up(&folder, 3);
         let path = target.path.clone();
         let mut pins = Pins::begin(target, 0x1000, "a", Run::Survey);
-        pins.address("at", 0x1010);
-        pins.pin("field_offset", Offset(0x2340));
+        pins.address("at", 0x1030);
+        pins.pin("field_offset", Offset(0x28));
+        pins.pin("kept_offset", Offset(0x8));
         pins.list("items", [Address(0x30)]);
         assert_eq!(
-            pins.surveyed(),
+            pins.report(),
             vec![
-                "survey a.at = 0x10",
-                "survey a.field_offset = 0x2340",
-                "survey a.items.0 = 0x30",
-                "survey a.items.count = 1",
+                "made-up build 3: survey a.at = 0x30",
+                "made-up build 3: survey a.field_offset = 0x28",
+                "made-up build 3: survey a.items.0 = 0x30",
+                "made-up build 3: survey a.items.count = 1",
+                "made-up build 3: survey a.kept_offset = 0x8",
+                "made-up build 3: review a.field_offset = 0x28, other builds pin 0x20",
+                "made-up build 3: review a.items.count = 1, no other build pins it",
             ]
         );
         drop(pins);
         assert!(!path.exists(), "{} was written.", path.display());
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            1,
+            "a survey wrote or removed a pin file."
+        );
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

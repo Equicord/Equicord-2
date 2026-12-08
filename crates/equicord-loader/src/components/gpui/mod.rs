@@ -671,6 +671,15 @@ fn prepare_switch_disabled(image: &Image, switch_new: usize, switch_size: usize)
     Ok(disabled)
 }
 
+fn keep<T>(cell: &OnceLock<T>, found: Result<T, String>, off: &str) {
+    match found {
+        Ok(found) => {
+            let _ = cell.set(found);
+        }
+        Err(err) => crate::log(&format!("settings: {off}: {err}")),
+    }
+}
+
 pub fn prepare(image: &Image, developer_mode: usize) -> Result<(), String> {
     let result = prepare_controls(image, developer_mode);
     let _ = PREPARED.set(result.is_ok());
@@ -681,48 +690,37 @@ fn prepare_controls(image: &Image, developer_mode: usize) -> Result<(), String> 
     let basics = BASICS.get().ok_or("GPUI builders not located")?;
     let controls = controls(image, developer_mode, basics)?;
     artwork::ready(controls.builders.allocate);
-    match prepare_hover(image, basics.text_block) {
-        Ok(hover) => {
-            let _ = HOVER.set(hover);
-        }
-        Err(err) => crate::log(&format!("settings: hover styles unavailable: {err}")),
-    }
-    match prepare_overlay(image, basics.style_mut) {
-        Ok(overlay) => {
-            let _ = OVERLAY.set(overlay);
-        }
-        Err(err) => crate::log(&format!("settings: dropdown overlays off: {err}")),
-    }
-    match prepare_dismiss(image, basics.into_any) {
-        Ok(dismiss) => {
-            let _ = DISMISS.set(dismiss);
-        }
-        Err(err) => crate::log(&format!("settings: dropdown outside clicks and scrolling off: {err}")),
-    }
-    match prepare_clipboard(image) {
-        Ok(clipboard) => {
-            let _ = CLIPBOARD.set(clipboard);
-        }
-        Err(err) => crate::log(&format!("settings: clipboard unavailable: {err}")),
-    }
-    match prepare_button_fields(image, controls.builders.button_size) {
-        Ok(fields) => {
-            let _ = BUTTON_FIELDS.set(fields);
-        }
-        Err(err) => crate::log(&format!("settings: button icons and disabled buttons off: {err}")),
-    }
-    match prepare_switch_disabled(image, controls.builders.switch_new, controls.builders.switch_size) {
-        Ok(disabled) => {
-            let _ = SWITCH_DISABLED.set(disabled);
-        }
-        Err(err) => crate::log(&format!("settings: disabled switches unavailable: {err}")),
-    }
-    match locate::icon_names(image, "icons/Settings.svg") {
-        Ok(icons) => {
-            let _ = ICONS.set(icons);
-        }
-        Err(err) => crate::log(&format!("settings: native icon names unavailable: {err}")),
-    }
+    keep(
+        &HOVER,
+        prepare_hover(image, basics.text_block),
+        "hover styles unavailable",
+    );
+    keep(
+        &OVERLAY,
+        prepare_overlay(image, basics.style_mut),
+        "dropdown overlays off",
+    );
+    keep(
+        &DISMISS,
+        prepare_dismiss(image, basics.into_any),
+        "dropdown outside clicks and scrolling off",
+    );
+    keep(&CLIPBOARD, prepare_clipboard(image), "clipboard unavailable");
+    keep(
+        &BUTTON_FIELDS,
+        prepare_button_fields(image, controls.builders.button_size),
+        "button icons and disabled buttons off",
+    );
+    keep(
+        &SWITCH_DISABLED,
+        prepare_switch_disabled(image, controls.builders.switch_new, controls.builders.switch_size),
+        "disabled switches unavailable",
+    );
+    keep(
+        &ICONS,
+        locate::icon_names(image, "icons/Settings.svg"),
+        "native icon names unavailable",
+    );
     if let Err(err) = &controls.builders.svg {
         crate::log(&format!("settings: vector artwork off: {err}"));
     }

@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
 use super::locate::{abi, branch_target, call_target};
-use super::{anchor, direct_calls, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
+use super::{anchor, direct_calls, keep, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
 use crate::utils::arguments::{self, Abi, Holding};
 use crate::utils::image::{choose, Image, Survivors};
 use crate::utils::sync::lock;
@@ -2127,45 +2127,23 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
     let modals = modals(image, settings_section)?;
     let api = modals.api;
     let api_callers = image.callers(api);
-    match confirm_body(image, &modals) {
-        Ok(confirm) => {
-            let _ = CONFIRM.set(confirm);
-        }
-        Err(err) => crate::log(&format!("settings: info modals unavailable: {err}")),
-    }
-    match prepare_scope(image) {
-        Ok(scope) => {
-            let _ = SCOPE.set(scope);
-        }
-        Err(err) => crate::log(&format!("settings: account scope unavailable: {err}")),
-    }
-    match prepare_avatars(image) {
-        Ok(avatars) => {
-            let _ = AVATARS.set(avatars);
-        }
-        Err(err) => crate::log(&format!("settings: native avatars unavailable: {err}")),
-    }
-    match prepare_profile(image, api, &api_callers) {
-        Ok(profile) => {
-            let _ = PROFILE.set(profile);
-        }
-        Err(err) => crate::log(&format!("settings: profiles unavailable: {err}")),
-    }
-    match prepare_tooltip(image) {
-        Ok(tooltip) => {
-            let _ = TOOLTIP.set(tooltip);
-        }
-        Err(err) => crate::log(&format!("settings: tooltips unavailable: {err}")),
-    }
+    keep(&CONFIRM, confirm_body(image, &modals), "info modals unavailable");
+    keep(&SCOPE, prepare_scope(image), "account scope unavailable");
+    keep(&AVATARS, prepare_avatars(image), "native avatars unavailable");
+    keep(
+        &PROFILE,
+        prepare_profile(image, api, &api_callers),
+        "profiles unavailable",
+    );
+    keep(&TOOLTIP, prepare_tooltip(image), "tooltips unavailable");
     match &modals.entity {
         Ok(entity) => match prepare_inputs(image, entity.lookup) {
             Ok(inputs) => {
-                match prepare_placeholder(image, &inputs) {
-                    Ok(placeholder) => {
-                        let _ = PLACEHOLDER.set(placeholder);
-                    }
-                    Err(err) => crate::log(&format!("settings: input placeholders unavailable: {err}")),
-                }
+                keep(
+                    &PLACEHOLDER,
+                    prepare_placeholder(image, &inputs),
+                    "input placeholders unavailable",
+                );
                 let _ = INPUTS.set(inputs);
             }
             Err(err) => crate::log(&format!("settings: text inputs unavailable: {err}")),
@@ -2176,12 +2154,7 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
         .get()
         .ok_or_else(|| "GPUI builders not located".to_owned())
         .and_then(|basics| prepare_views(image, api, &api_callers, basics.into_any));
-    match views {
-        Ok(views) => {
-            let _ = VIEWS.set(views);
-        }
-        Err(err) => crate::log(&format!("settings: view modals unavailable: {err}")),
-    }
+    keep(&VIEWS, views, "view modals unavailable");
     MODALS.set(modals).map_err(|_| "modals already prepared".to_owned())
 }
 

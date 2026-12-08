@@ -1,15 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::io;
 use std::iter::Enumerate;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::Lines;
 
 use discord_types::shared::channel::ChannelType;
 use discord_types::shared::message::{MessageType, TimestampStyle};
 use discord_types::shared::relationship::RelationshipType;
 
-const PLUGIN_FOLDER: &str = "plugins/shared/discord/shared";
+const PLUGIN_ROOT: &str = "plugins/shared/discord";
+const SHARED_FOLDER: &str = "plugins/shared/discord/shared";
+const STORES_FOLDER: &str = "plugins/shared/discord/stores";
 const CRATE_FOLDER: &str = "crates/discord-types/src/shared";
 const GATEWAY_TS: &str = "gateway.ts";
 const GATEWAY_RS: &str = "gateway.rs";
@@ -34,6 +37,15 @@ struct TsEnum {
     name: String,
     members: Vec<Member>,
 }
+
+#[derive(Clone, Copy)]
+enum Presence {
+    Required,
+    Optional,
+}
+
+const PLUGIN_FOLDERS: [(&str, Presence); 2] =
+    [(SHARED_FOLDER, Presence::Required), (STORES_FOLDER, Presence::Optional)];
 
 #[derive(Clone, Copy)]
 enum Counterpart {
@@ -245,21 +257,34 @@ fn read(folder: &str, file: &str) -> Result<String, String> {
         .map_err(|err| format!("{folder}/{file}: cannot read it ({err})"))
 }
 
-fn ts_files() -> Result<Vec<String>, String> {
-    let entries = fs::read_dir(repository().join(PLUGIN_FOLDER))
-        .map_err(|err| format!("{PLUGIN_FOLDER}: cannot list it ({err})"))?;
+fn ts_files(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
     let mut files = Vec::new();
-    for entry in entries {
-        let name = entry
-            .map_err(|err| format!("{PLUGIN_FOLDER}: cannot list it ({err})"))?
-            .file_name()
-            .to_string_lossy()
-            .into_owned();
-        if name.ends_with(".ts") {
-            files.push(name);
+    for (folder, presence) in PLUGIN_FOLDERS {
+        let entries = match (fs::read_dir(root.join(folder)), presence) {
+            (Ok(entries), _) => entries,
+            (Err(err), Presence::Optional) if err.kind() == io::ErrorKind::NotFound => continue,
+            (Err(err), Presence::Required | Presence::Optional) => {
+                return Err(format!("{folder}: cannot list it ({err})"));
+            }
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("{folder}: cannot list it ({err})"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry
+                .file_type()
+                .map_err(|err| format!("{folder}/{name}: cannot read its type ({err})"))?
+                .is_dir()
+            {
+                return Err(format!("{folder}/{name}: a subfolder is not read"));
+            }
+            if name.ends_with(".ts") {
+                names.push(name);
+            }
         }
+        names.sort();
+        files.extend(names.into_iter().map(|name| (folder, name)));
     }
-    files.sort();
     Ok(files)
 }
 
@@ -315,10 +340,10 @@ fn compare() -> Result<Vec<String>, String> {
     let counterparts: BTreeMap<&str, Counterpart> = COUNTERPARTS.into_iter().collect();
     let mut problems = Vec::new();
     let mut found = BTreeSet::new();
-    for file in ts_files()? {
-        let source = read(PLUGIN_FOLDER, &file)?;
-        for ts_enum in ts_enums(&source).map_err(|err| format!("{PLUGIN_FOLDER}/{file}: {err}"))? {
-            let at = format!("{PLUGIN_FOLDER}/{file}: {}", ts_enum.name);
+    for (folder, file) in ts_files(&repository())? {
+        let source = read(folder, &file)?;
+        for ts_enum in ts_enums(&source).map_err(|err| format!("{folder}/{file}: {err}"))? {
+            let at = format!("{folder}/{file}: {}", ts_enum.name);
             if !found.insert(ts_enum.name.clone()) {
                 problems.push(format!("{at} is declared a second time"));
             }
@@ -333,14 +358,14 @@ fn compare() -> Result<Vec<String>, String> {
     }
     for name in counterparts.keys() {
         if !found.contains(*name) {
-            problems.push(format!("{PLUGIN_FOLDER}: no const enum {name} found"));
+            problems.push(format!("{PLUGIN_ROOT}: no const enum {name} found"));
         }
     }
 
-    let events = gateway_events(&read(PLUGIN_FOLDER, GATEWAY_TS)?)
-        .map_err(|err| format!("{PLUGIN_FOLDER}/{GATEWAY_TS}: {err}"))?;
+    let events = gateway_events(&read(SHARED_FOLDER, GATEWAY_TS)?)
+        .map_err(|err| format!("{SHARED_FOLDER}/{GATEWAY_TS}: {err}"))?;
     if events.is_empty() {
-        problems.push(format!("{PLUGIN_FOLDER}/{GATEWAY_TS}: GatewayEvents has no members"));
+        problems.push(format!("{SHARED_FOLDER}/{GATEWAY_TS}: GatewayEvents has no members"));
     }
     let names: BTreeSet<String> = rust_constants(&read(CRATE_FOLDER, GATEWAY_RS)?)
         .map_err(|err| format!("{CRATE_FOLDER}/{GATEWAY_RS}: {err}"))?
@@ -356,7 +381,7 @@ fn compare() -> Result<Vec<String>, String> {
     for event in events {
         if !names.contains(&event) {
             problems.push(format!(
-                "{PLUGIN_FOLDER}/{GATEWAY_TS}: GatewayEvents.{event} has no constant with that text in {CRATE_FOLDER}/{GATEWAY_RS}"
+                "{SHARED_FOLDER}/{GATEWAY_TS}: GatewayEvents.{event} has no constant with that text in {CRATE_FOLDER}/{GATEWAY_RS}"
             ));
         }
     }
@@ -549,4 +574,72 @@ fn a_text_with_a_quote_inside_is_refused() {
 #[test]
 fn a_reference_to_another_member_is_refused() {
     assert_eq!(parse_value("Shape.Round"), None);
+}
+
+fn plugin_tree(test: &str, entries: &[&str]) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("plugin_values").join(test);
+    if root.exists() {
+        fs::remove_dir_all(&root).expect("the old fixture tree can be removed");
+    }
+    for entry in entries {
+        let path = root.join(PLUGIN_ROOT).join(entry);
+        if entry.ends_with('/') {
+            fs::create_dir_all(&path).expect("a fixture folder can be made");
+        } else {
+            fs::create_dir_all(path.parent().expect("a fixture file has a folder"))
+                .expect("a fixture folder can be made");
+            fs::write(&path, "").expect("a fixture file can be written");
+        }
+    }
+    root
+}
+
+#[test]
+fn the_stores_folder_is_read_after_the_shared_folder_when_it_is_there() {
+    let root = plugin_tree(
+        "stores",
+        &["shared/b.ts", "shared/a.ts", "shared/notes.txt", "stores/c.ts"],
+    );
+    assert_eq!(
+        ts_files(&root),
+        Ok(vec![
+            (SHARED_FOLDER, "a.ts".to_owned()),
+            (SHARED_FOLDER, "b.ts".to_owned()),
+            (STORES_FOLDER, "c.ts".to_owned()),
+        ])
+    );
+}
+
+#[test]
+fn a_missing_stores_folder_is_skipped() {
+    let root = plugin_tree("no_stores", &["shared/a.ts"]);
+    assert_eq!(ts_files(&root), Ok(vec![(SHARED_FOLDER, "a.ts".to_owned())]));
+}
+
+#[test]
+fn a_missing_shared_folder_is_refused() {
+    let root = plugin_tree("no_shared", &["stores/c.ts"]);
+    let err = ts_files(&root).expect_err("the shared folder is required");
+    assert!(
+        err.starts_with("plugins/shared/discord/shared: cannot list it ("),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_subfolder_of_a_plugin_folder_is_refused() {
+    let root = plugin_tree("subfolder", &["shared/a.ts", "shared/sub/"]);
+    assert_eq!(
+        ts_files(&root),
+        Err("plugins/shared/discord/shared/sub: a subfolder is not read".to_owned())
+    );
+}
+
+#[test]
+fn a_subfolder_of_the_stores_folder_is_refused() {
+    let root = plugin_tree("stores_subfolder", &["shared/a.ts", "stores/sub/"]);
+    assert_eq!(
+        ts_files(&root),
+        Err("plugins/shared/discord/stores/sub: a subfolder is not read".to_owned())
+    );
 }

@@ -815,7 +815,7 @@ pub fn render(g: &Gpui) -> Div {
     row = match g.text_input(input, URL, &url, "", edit_url) {
         Some(input) => g.child(row, input),
         None => {
-            let text = g.style(g.text(intern(url.clone()), 14.0, 0.0, MUTED), |style| {
+            let text = g.style(g.text(intern(url), 14.0, 0.0, MUTED), |style| {
                 style.grow();
             });
             let row = g.child(row, text);

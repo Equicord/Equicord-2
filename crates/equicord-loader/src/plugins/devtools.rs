@@ -26,7 +26,6 @@ pub static PLUGIN: Plugin = define_plugin! {
 #[link(name = "kernel32")]
 extern "system" {
     fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32;
-    fn GetCurrentProcessId() -> u32;
 }
 
 #[link(name = "user32")]
@@ -59,10 +58,8 @@ extern "system" fn bitfield_detour(settings: *mut c_void) -> u64 {
 fn foreground_is_ours() -> bool {
     let mut pid = 0u32;
     // SAFETY: GetForegroundWindow may return null; GetWindowThreadProcessId tolerates it.
-    unsafe {
-        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
-        pid == GetCurrentProcessId()
-    }
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    pid == std::process::id()
 }
 
 // (render-gate je, bitfield getter, popout jne sites, record resolver)

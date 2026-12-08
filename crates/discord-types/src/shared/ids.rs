@@ -10,11 +10,13 @@ pub enum UserMarker {}
 pub enum ChannelMarker {}
 pub enum GuildMarker {}
 pub enum MessageMarker {}
+pub enum RoleMarker {}
 
 pub type UserId = Id<UserMarker>;
 pub type ChannelId = Id<ChannelMarker>;
 pub type GuildId = Id<GuildMarker>;
 pub type MessageId = Id<MessageMarker>;
+pub type RoleId = Id<RoleMarker>;
 
 #[repr(transparent)]
 pub struct Id<M> {

@@ -526,12 +526,9 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
         .filter(|ins| ins.mnemonic() == Mnemonic::Lea && ins.is_ip_rel_memory_operand())
         .filter_map(|ins| {
             let vtable = ins.ip_rel_memory_address() as usize;
-            let word = |at: usize| {
-                image
-                    .read(at, 8)
-                    .map(|bytes| usize::from_le_bytes(bytes.try_into().unwrap()))
-            };
-            let mut layout = word(vtable + 0x20).filter(|_| word(vtable + 0x10) == Some(8))?;
+            let mut layout = image
+                .read_usize(vtable + 0x20)
+                .filter(|_| image.read_usize(vtable + 0x10) == Some(8))?;
             if !(code.base..code.base + code.size).contains(&layout) {
                 return None;
             }

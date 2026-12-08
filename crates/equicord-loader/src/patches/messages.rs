@@ -405,8 +405,8 @@ fn post_poll(
                         ins.code() == Code::Lea_r64_m
                             && ins.is_ip_rel_memory_operand()
                             && image
-                                .read(ins.ip_rel_memory_address() as usize + 8 * index as usize, 8)
-                                .is_some_and(|word| names.contains(&usize::from_le_bytes(word.try_into().unwrap())))
+                                .read_usize(ins.ip_rel_memory_address() as usize + 8 * index as usize)
+                                .is_some_and(|word| names.contains(&word))
                     })
             })
         })

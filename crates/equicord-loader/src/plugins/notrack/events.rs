@@ -266,10 +266,7 @@ fn passes_name_to_gate(image: &Image, tracker: usize, gate: usize) -> Result<(),
 fn branch_target(image: &Image, ins: &Instruction) -> Option<usize> {
     match ins.code() {
         Code::Call_rel32_64 | Code::Jmp_rel32_64 => Some(ins.near_branch_target() as usize),
-        Code::Call_rm64 if ins.is_ip_rel_memory_operand() => image
-            .read(ins.ip_rel_memory_address() as usize, 8)
-            .and_then(|slot| slot.try_into().ok())
-            .map(usize::from_le_bytes),
+        Code::Call_rm64 if ins.is_ip_rel_memory_operand() => image.read_usize(ins.ip_rel_memory_address() as usize),
         _ => None,
     }
 }

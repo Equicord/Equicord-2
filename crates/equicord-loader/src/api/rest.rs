@@ -655,11 +655,6 @@ mod native {
 
     pub(super) fn resolve(image: &Image) -> Result<Native, String> {
         let code = image.code().ok_or("executable code range missing")?;
-        let word = |at: usize| {
-            image
-                .read(at, 8)
-                .map(|bytes| usize::from_le_bytes(bytes.try_into().unwrap()))
-        };
 
         // Bytes::new() makes empty Bytes with the static vtable, the only lea pointing at code behind several panics.
         let mut vtable_lines: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
@@ -680,7 +675,11 @@ mod native {
                     .flatten()
                     .filter(|ins| ins.code() == Code::Lea_r64_m && ins.is_ip_rel_memory_operand())
                     .map(|ins| ins.ip_rel_memory_address() as usize)
-                    .filter(|&at| word(at).is_some_and(|slot| (code.base..code.base + code.size).contains(&slot)));
+                    .filter(|&at| {
+                        image
+                            .read_usize(at)
+                            .is_some_and(|slot| (code.base..code.base + code.size).contains(&slot))
+                    });
                 for vtable in vtables {
                     vtable_lines.entry(vtable).or_default().push(line);
                 }
@@ -716,7 +715,8 @@ mod native {
                             continue;
                         }
                         let vtable = ins.ip_rel_memory_address() as usize;
-                        let polls_column = word(vtable + 0x18)
+                        let polls_column = image
+                            .read_usize(vtable + 0x18)
                             .and_then(|poll| image.function_bounds(poll).filter(|&(from, _)| from == poll))
                             .is_some_and(|(from, to)| poll_sites.iter().any(|site| (from..to).contains(site)));
                         if polls_column {
@@ -727,7 +727,9 @@ mod native {
             }
         }
         let (send_bytes, vtable) = unique(boxed, "send_bytes")?;
-        let poll = word(vtable + 0x18).ok_or_else(|| format!("reply poll unreadable in vtable {vtable:#x}"))?;
+        let poll = image
+            .read_usize(vtable + 0x18)
+            .ok_or_else(|| format!("reply poll unreadable in vtable {vtable:#x}"))?;
         let reply = reply_field(image, poll)?;
         let mut sizes: Vec<usize> = routes
             .iter()
@@ -753,7 +755,7 @@ mod native {
         };
 
         // The future's drop frees the boxed send future, then the arguments.
-        let box_drop = match callees(image, word(vtable).unwrap_or_default())[..] {
+        let box_drop = match callees(image, image.read_usize(vtable).unwrap_or_default())[..] {
             [box_drop, _] => box_drop,
             ref found => return Err(format!("Box drop not found ({} calls)", found.len())),
         };

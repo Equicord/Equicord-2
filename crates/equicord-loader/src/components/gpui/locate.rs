@@ -374,8 +374,7 @@ pub(super) fn branch_target(image: &Image, ins: &Instruction) -> Option<usize> {
     match ins.op0_kind() {
         OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
         OpKind::Memory if ins.is_ip_rel_memory_operand() => {
-            let slot = image.read(ins.ip_rel_memory_address() as usize, 8)?;
-            let target = usize::from_le_bytes(slot.try_into().ok()?);
+            let target = image.read_usize(ins.ip_rel_memory_address() as usize)?;
             let code = image.code()?;
             (code.base..code.base + code.size).contains(&target).then_some(target)
         }
@@ -876,12 +875,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         return Err(format!("settings section table not unique ({} matches)", loops.len()));
     };
     let is_section = |entry: usize| {
-        let word = |i: usize| {
-            image
-                .read(entry + i * 8, 8)
-                .and_then(|bytes| bytes.try_into().ok())
-                .map(usize::from_le_bytes)
-        };
+        let word = |i: usize| image.read_usize(entry + i * 8);
         let text = |i: usize| {
             word(i)
                 .zip(word(i + 1).filter(|len| (1..0x100).contains(len)))
@@ -895,16 +889,15 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         return Err(format!("settings has {sections} native sections, not {SECTIONS}"));
     }
     let table_end = table + sections * ENTRY;
-    let word = |at: usize| {
-        image
-            .read(at, 8)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(usize::from_le_bytes)
-    };
     let mut last_native_page = 0;
     for section in (table..table_end).step_by(ENTRY) {
-        let pages = word(section + 0x30)
-            .zip(word(section + 0x38).filter(|count| (1..0x100).contains(count)))
+        let pages = image
+            .read_usize(section + 0x30)
+            .zip(
+                image
+                    .read_usize(section + 0x38)
+                    .filter(|count| (1..0x100).contains(count)),
+            )
             .and_then(|(pages, count)| image.read(pages, count))
             .ok_or_else(|| format!("settings section at {section:#x} has no readable page list"))?;
         last_native_page = pages.iter().copied().fold(last_native_page, u8::max);
@@ -1171,7 +1164,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
 pub fn icon_names(image: &Image, first: &str) -> Result<Vec<(String, u16)>, String> {
     // IconName records are 0x50 bytes; the packed asset catalog uses a different index.
     let path = |record: usize| {
-        let descriptor = usize::from_le_bytes(image.read(record + 0x10, 8)?.try_into().ok()?);
+        let descriptor = image.read_usize(record + 0x10)?;
         let slice = image.read(descriptor.wrapping_add(0x18), 16)?;
         let path = image.read(
             usize::from_le_bytes(slice[..8].try_into().ok()?),

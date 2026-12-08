@@ -1490,11 +1490,7 @@ fn on_close_setters(image: &Image, methods: &[usize], modal_size: usize) -> Resu
 }
 
 fn close_slot(image: &Image, api: usize, vtable: usize, args: [Register; 4]) -> Result<usize, String> {
-    let call = image
-        .read(vtable + 0x20, 8)
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(usize::from_le_bytes)
-        .ok_or("closure vtable outside image")?;
+    let call = image.read_usize(vtable + 0x20).ok_or("closure vtable outside image")?;
     let close_fn = match code(image, call, 9)?.as_slice() {
         [mov, jump, ..]
             if mov.mnemonic() == Mnemonic::Mov
@@ -2042,8 +2038,7 @@ fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
                 .iter()
                 .rfind(|load| load.mnemonic() == Mnemonic::Mov && load.op0_register() == ins.op0_register())
                 .filter(|load| load.is_ip_rel_memory_operand())
-                .and_then(|load| image.read(load.ip_rel_memory_address() as usize, 8))
-                .map(|slot| usize::from_le_bytes(slot.try_into().unwrap())),
+                .and_then(|load| image.read_usize(load.ip_rel_memory_address() as usize)),
             _ => call_target(image, ins),
         })
         .collect();

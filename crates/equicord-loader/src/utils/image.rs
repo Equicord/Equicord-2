@@ -808,27 +808,26 @@ impl Image {
     }
 
     fn is_location(&self, at: usize, file: &[u8], col: u32) -> bool {
-        let int = |addr: usize| {
-            self.read(addr, 8)
-                .map(|bytes| usize::from_le_bytes(bytes.try_into().unwrap()))
-        };
         at.is_multiple_of(8)
             && !self
                 .code
                 .is_some_and(|(start, end)| (self.base + start..self.base + end).contains(&at))
             && self.read(at + 20, 4) == Some(&col.to_le_bytes()[..])
-            && int(at).zip(int(at + 8)).is_some_and(|(ptr, len)| {
-                let separator = |byte: u8| byte == b'/' || byte == b'\\';
-                let Some(path) = self.read(ptr, len).filter(|path| path.len() >= file.len()) else {
-                    return false;
-                };
-                let (before, name) = path.split_at(path.len() - file.len());
-                before.last().is_none_or(|&byte| separator(byte))
-                    && name
-                        .iter()
-                        .zip(file)
-                        .all(|(&have, &want)| have == want || separator(have) && separator(want))
-            })
+            && self
+                .read_usize(at)
+                .zip(self.read_usize(at + 8))
+                .is_some_and(|(ptr, len)| {
+                    let separator = |byte: u8| byte == b'/' || byte == b'\\';
+                    let Some(path) = self.read(ptr, len).filter(|path| path.len() >= file.len()) else {
+                        return false;
+                    };
+                    let (before, name) = path.split_at(path.len() - file.len());
+                    before.last().is_none_or(|&byte| separator(byte))
+                        && name
+                            .iter()
+                            .zip(file)
+                            .all(|(&have, &want)| have == want || separator(have) && separator(want))
+                })
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -927,6 +926,11 @@ impl Image {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn read_i32(&self, addr: usize) -> Option<i32> {
         Some(i32::from_le_bytes(self.read(addr, 4)?.try_into().ok()?))
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn read_usize(&self, addr: usize) -> Option<usize> {
+        Some(usize::from_le_bytes(self.read(addr, 8)?.try_into().ok()?))
     }
 
     /// # Safety
@@ -1185,7 +1189,7 @@ mod tests {
             pins.address("lea", refs[0]);
             pins.address("function", start);
             drop(pins);
-            let file = usize::from_le_bytes(image.read(locations[0], 8).unwrap().try_into().unwrap());
+            let file = image.read_usize(locations[0]).unwrap();
             assert!(image.pointer_refs(file).contains(&locations[0]));
             let &(site, target) = image
                 .calls_in(start, end)

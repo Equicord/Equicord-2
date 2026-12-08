@@ -55,8 +55,8 @@ fn locate(image: &Image, arg: Register) -> Result<(usize, Vec<u8>), String> {
             match ins.code() {
                 Code::Call_rel32_64 => targets.push(ins.near_branch_target() as usize),
                 Code::Call_rm64 if ins.is_ip_rel_memory_operand() => {
-                    if let Some(slot) = image.read(ins.ip_rel_memory_address() as usize, 8) {
-                        targets.push(usize::from_le_bytes(slot.try_into().unwrap()));
+                    if let Some(slot) = image.read_usize(ins.ip_rel_memory_address() as usize) {
+                        targets.push(slot);
                     }
                 }
                 _ => {}

@@ -80,6 +80,11 @@ pub enum Size {
 }
 
 #[repr(u8)]
+pub enum AlignItems {
+    Center = 4,
+}
+
+#[repr(u8)]
 pub enum Align {
     Start = 0,
     FlexEnd = 3,
@@ -1172,7 +1177,7 @@ impl Gpui {
         });
         let root = self.style(self.stack(0.0), |style| {
             style.width(1.0);
-            style.align_items(Align::Center);
+            style.align_items(AlignItems::Center);
         });
         self.child(root, content)
     }
@@ -1423,7 +1428,7 @@ impl Gpui {
             let layer = self.style(self.flex(self.div()), |style| {
                 style.put(style.layout.position, 1u8);
                 style.px::<4>(style.layout.inset, 0.0);
-                style.align_items(Align::Center);
+                style.align_items(AlignItems::Center);
                 style.justify_content(Align::Center);
             });
             let group = self.style(self.div(), |style| {

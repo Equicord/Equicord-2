@@ -8,7 +8,7 @@ use super::backup_restore::Scope;
 use super::{CENTER, DANGER, DANGER_SECONDARY, LINK, MEDIUM, MUTED, PRIMARY, RED, SECONDARY, YELLOW};
 use crate::api::rest::{self, Response, RestError};
 use crate::api::settings_model::{self, Literal};
-use crate::components::gpui::{intern, Access, Ask, Choice, Div, Gpui};
+use crate::components::gpui::{intern, Access, AlignItems, Ask, Choice, Div, Gpui};
 use crate::utils::sync::lock;
 use crate::{home, log};
 
@@ -805,7 +805,7 @@ pub fn render(g: &Gpui) -> Div {
     page = g.child(page, g.select("cloud-backend", &backends, pick, false, choose_backend));
     let mut row = g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.gap, 8.0);
-        style.align_items(CENTER);
+        style.align_items(AlignItems::Center);
     });
     let input = || {
         g.style(g.div(), |style| {

@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::modal::RENDER_WINDOW;
 use super::{
-    allocate, intern, Align, CallbackVtable, Div, Gpui, StrAction, Variant, BUTTON_FOR_CALLBACK, DISMISS, HOVER,
-    OVERLAY,
+    allocate, intern, Align, AlignItems, CallbackVtable, Div, Gpui, StrAction, Variant, BUTTON_FOR_CALLBACK, DISMISS,
+    HOVER, OVERLAY,
 };
 use crate::utils::sync::lock;
 
@@ -124,7 +124,7 @@ impl Gpui {
         let wide = WIDE.get_or_init(|| intern("\u{2003}".repeat(64)));
         let button = self.any_button(self.flex(self.div()), id, wide, Variant::Secondary, action, vtable);
         let layer = self.style(button, |style| {
-            style.align_items(Align::Center);
+            style.align_items(AlignItems::Center);
             style.put(style.layout.position, 1u8);
             style.px::<4>(style.layout.inset, 0.0);
             style.put(style.layout.overflow, [2u8; 2]);
@@ -219,7 +219,7 @@ impl Gpui {
         let open = !disabled && lock(&OPEN).contains(id);
         let row = |choice: Option<&Choice>, text: Div, height: f32| {
             let row = self.style(self.flex(self.div()), |style| {
-                style.align_items(Align::Center);
+                style.align_items(AlignItems::Center);
                 style.justify_content(Align::SpaceBetween);
                 style.px::<1>(style.layout.size + 8, height);
                 style.px::<1>(style.layout.padding + 8, 12.0);
@@ -227,7 +227,7 @@ impl Gpui {
                 style.px::<4>(style.layout.corner_radii, 4.0);
             });
             let mut label = self.style(self.flex(self.div()), |style| {
-                style.align_items(Align::Center);
+                style.align_items(AlignItems::Center);
                 style.px::<2>(style.layout.gap, 8.0);
             });
             if let Some(icon) = choice.and_then(|choice| choice.icon) {
@@ -286,7 +286,7 @@ impl Gpui {
             });
             if placeholder.is_some() {
                 let mut checkbox = self.style(self.flex(self.div()), |style| {
-                    style.align_items(Align::Center);
+                    style.align_items(AlignItems::Center);
                     style.justify_content(Align::Center);
                     style.put(style.layout.flex_shrink, 1u64);
                     style.px::<2>(style.layout.size, 18.0);

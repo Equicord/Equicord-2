@@ -81,7 +81,7 @@ impl Style {
         self.lengths::<N>(at, Length::Px(value));
     }
 
-    pub fn align_items(&self, align: super::Align) {
+    pub fn align_items(&self, align: super::AlignItems) {
         self.put(self.layout.align_items, align);
     }
 

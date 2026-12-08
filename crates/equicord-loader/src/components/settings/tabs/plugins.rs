@@ -114,6 +114,9 @@ fn refuses(status: u16) -> bool {
 // or Discord's default avatar. The modal redraws once it lands.
 #[cfg(windows)]
 fn avatar(id: UserId) -> Option<&'static str> {
+    use discord_types::shared::media::{self, ImageSize};
+    use discord_types::shared::routes;
+
     static AVATARS: Mutex<BTreeMap<UserId, Avatar>> = Mutex::new(BTreeMap::new());
     fn settle(id: UserId, avatar: Avatar) {
         crate::utils::sync::lock(&AVATARS).insert(id, avatar);
@@ -130,8 +133,8 @@ fn avatar(id: UserId) -> Option<&'static str> {
     fn download(id: UserId, hash: Option<String>) {
         std::thread::spawn(move || {
             let url = match hash {
-                Some(hash) => format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"),
-                None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (id.get() >> 22) % 6),
+                Some(hash) => media::user_avatar(id, &hash, ImageSize::Px64),
+                None => media::default_avatar(id),
             };
             let Some(bytes) = recognition::download(&url) else {
                 crate::log(&format!("plugins: avatar {id} could not be downloaded"));
@@ -153,7 +156,7 @@ fn avatar(id: UserId) -> Option<&'static str> {
         download(id, user["avatar"].as_str().map(str::to_owned));
         return None;
     }
-    let request = serde_json::json!({ "method": "GET", "path": format!("/users/{id}/profile") }).to_string();
+    let request = serde_json::json!({ "method": "GET", "path": routes::user_profile(id) }).to_string();
     rest::send(&request, move |result| {
         // Discord refuses profiles of users you share no server with; those get the default avatar.
         let user = match result {

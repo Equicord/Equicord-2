@@ -45,10 +45,9 @@ pub fn request() {
         match result {
             Ok(mut child) => {
                 if let Err(error) = crate::utils::sys::quit_thread(ui_thread) {
-                    log(&format!("relaunch: {error}"));
                     let _ = child.kill();
                     let _ = child.wait();
-                    REQUESTED.store(false, Ordering::Relaxed);
+                    give_up(error);
                 }
             }
             Err(error) => give_up(error),

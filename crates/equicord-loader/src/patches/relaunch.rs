@@ -21,6 +21,11 @@ const PREVIOUS: &str = "EQUICORD_RELAUNCH_AFTER";
 
 static REQUESTED: AtomicBool = AtomicBool::new(false);
 
+fn give_up(why: impl std::fmt::Display) {
+    log(&format!("relaunch: {why}"));
+    REQUESTED.store(false, Ordering::Relaxed);
+}
+
 // The patched Discord.exe loads us again, and waits in DllMain until this process is gone.
 #[cfg(windows)]
 pub fn request() {
@@ -46,10 +51,7 @@ pub fn request() {
                     REQUESTED.store(false, Ordering::Relaxed);
                 }
             }
-            Err(error) => {
-                log(&format!("relaunch: {error}"));
-                REQUESTED.store(false, Ordering::Relaxed);
-            }
+            Err(error) => give_up(error),
         }
     });
 }
@@ -91,8 +93,7 @@ pub fn request() {
         (Some(appimage), _) => command.arg(appimage).arg("--appimage-extract-and-run"),
         (None, Ok(exe)) => command.arg(exe),
         (None, Err(error)) => {
-            log(&format!("relaunch: {error}"));
-            REQUESTED.store(false, Ordering::Relaxed);
+            give_up(error);
             return;
         }
     };
@@ -101,9 +102,6 @@ pub fn request() {
         Ok(_) => unsafe {
             kill(std::process::id() as i32, SIGTERM);
         },
-        Err(error) => {
-            log(&format!("relaunch: {error}"));
-            REQUESTED.store(false, Ordering::Relaxed);
-        }
+        Err(error) => give_up(error),
     }
 }

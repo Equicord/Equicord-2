@@ -12,6 +12,9 @@ const PLUGIN_FOLDER: &str = "plugins/shared/discord/shared";
 const CRATE_FOLDER: &str = "crates/discord-types/src/shared";
 const GATEWAY_TS: &str = "gateway.ts";
 const GATEWAY_RS: &str = "gateway.rs";
+const JS_SHIFT_LIMIT: u32 = 31;
+const JS_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const JS_INT_MAX: u64 = 2_147_483_647;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Value {
@@ -101,6 +104,27 @@ fn parse_value(text: &str) -> Option<Value> {
     text.parse().ok().map(Value::Number)
 }
 
+fn ts_value(text: &str) -> Result<Value, String> {
+    let text = text.trim();
+    let value = parse_value(text);
+    let wide_shift = text.split_once("<<").is_some_and(|(_, shift)| {
+        shift.trim().parse::<u32>().is_ok_and(|shift| shift >= JS_SHIFT_LIMIT)
+            || matches!(value, Some(Value::Number(number)) if number > JS_INT_MAX)
+    });
+    if wide_shift {
+        return Err(format!(
+            "{text} is another number in JavaScript, which shifts within 32 bits"
+        ));
+    }
+    match value {
+        Some(Value::Number(number)) if number > JS_SAFE_INTEGER => Err(format!(
+            "{text} is above {JS_SAFE_INTEGER}, the largest whole number JavaScript holds exactly"
+        )),
+        Some(value) => Ok(value),
+        None => Err(format!("cannot read {text:?}")),
+    }
+}
+
 fn unwrap_newtype<'a>(text: &'a str, newtype: Option<&str>) -> Option<&'a str> {
     match newtype {
         Some(name) => text.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')'),
@@ -148,14 +172,16 @@ fn ts_enums(source: &str) -> Result<Vec<TsEnum>, String> {
             .map_err(|err| format!("{name}: {err}"))?
             .into_iter()
             .map(|line| {
-                let (member, value) = line.trim_end_matches(',').split_once(" = ")?;
-                Some(Member {
+                let (member, value) = line
+                    .trim_end_matches(',')
+                    .split_once(" = ")
+                    .ok_or_else(|| format!("{name}: a member line cannot be read"))?;
+                Ok(Member {
                     name: member.to_owned(),
-                    value: parse_value(value)?,
+                    value: ts_value(value).map_err(|err| format!("{name}.{member}: {err}"))?,
                 })
             })
-            .collect::<Option<Vec<Member>>>()
-            .ok_or_else(|| format!("{name}: a member line cannot be read"))?;
+            .collect::<Result<Vec<Member>, String>>()?;
         enums.push(TsEnum {
             name: name.to_owned(),
             members,
@@ -448,6 +474,43 @@ fn a_constant_declared_twice_is_refused() {
         rust_constants("pub const READY: &str = \"READY\";\npub const READY: &str = \"READY\";\n"),
         Err("READY is declared twice".to_owned())
     );
+}
+
+#[test]
+fn a_shift_of_31_or_more_is_refused_on_the_typescript_side() {
+    assert_eq!(
+        ts_enums("export const enum S {\n    A = 1 << 31,\n}\n"),
+        Err("S.A: 1 << 31 is another number in JavaScript, which shifts within 32 bits".to_owned())
+    );
+    assert_eq!(
+        ts_enums("export const enum S {\n    A = 1 << 40,\n}\n"),
+        Err("S.A: 1 << 40 is another number in JavaScript, which shifts within 32 bits".to_owned())
+    );
+}
+
+#[test]
+fn a_shift_above_the_32_bit_range_is_refused_on_the_typescript_side() {
+    assert_eq!(
+        ts_enums("export const enum S {\n    A = 3 << 30,\n}\n"),
+        Err("S.A: 3 << 30 is another number in JavaScript, which shifts within 32 bits".to_owned())
+    );
+}
+
+#[test]
+fn the_highest_shift_javascript_keeps_is_read_on_the_typescript_side() {
+    assert_eq!(ts_value("1 << 30"), Ok(Value::Number(1_073_741_824)));
+}
+
+#[test]
+fn a_decimal_above_the_javascript_safe_integer_is_refused_on_the_typescript_side() {
+    assert_eq!(
+        ts_enums("export const enum S {\n    A = 9007199254740992,\n}\n"),
+        Err(
+            "S.A: 9007199254740992 is above 9007199254740991, the largest whole number JavaScript holds exactly"
+                .to_owned()
+        )
+    );
+    assert_eq!(ts_value("9007199254740991"), Ok(Value::Number(9_007_199_254_740_991)));
 }
 
 #[test]

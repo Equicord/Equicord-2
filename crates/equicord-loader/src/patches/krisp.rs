@@ -93,13 +93,6 @@ fn read_flags() -> Option<HostFlags> {
     })
 }
 
-fn upgraded(protect: u32, upgrade: bool) -> u32 {
-    match upgrade {
-        true => protect & !0xFF | PAGE_WRITECOPY,
-        false => protect,
-    }
-}
-
 /// # Safety
 ///
 /// `ptr` is null or points to a readable value.
@@ -131,7 +124,11 @@ extern "system" fn create_section_detour(
     // can only land on a copy-on-write page, never read-only or file-backed shared.
     let upgrade =
         !DONE.load(Ordering::Relaxed) && protect & 0xFF == PAGE_READONLY && !file.is_null() && is_discord_exe(file);
-    let protect = upgraded(protect, upgrade);
+    let protect = if upgrade {
+        protect & !0xFF | PAGE_WRITECOPY
+    } else {
+        protect
+    };
     // SAFETY: set before the entry is patched.
     let orig = unsafe { CS_TRAMP.original() };
     let status = unsafe {
@@ -182,7 +179,11 @@ extern "system" fn map_view_detour(
             .unwrap()
             .as_ref()
             .is_some_and(|s| s.contains(&(section as usize)));
-    let protect = upgraded(protect, covers);
+    let protect = if covers {
+        protect & !0xFF | PAGE_WRITECOPY
+    } else {
+        protect
+    };
     // SAFETY: set before the entry is patched.
     let orig = unsafe { MV_TRAMP.original() };
     let status = unsafe {

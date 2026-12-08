@@ -116,7 +116,11 @@ fn main() {
 }
 
 fn library(given: Option<std::path::PathBuf>, beside_installer: &str) -> std::path::PathBuf {
-    let lib = given.unwrap_or_else(|| std::env::current_exe().unwrap().with_file_name(beside_installer));
+    let lib = given.unwrap_or_else(|| {
+        std::env::current_exe()
+            .unwrap_or_else(|err| fail(format_args!("could not find the installer's own path: {err}")))
+            .with_file_name(beside_installer)
+    });
     let lib = std::fs::canonicalize(&lib).unwrap_or(lib);
     if !lib.exists() {
         fail(format_args!("library not found: {}", lib.display()));

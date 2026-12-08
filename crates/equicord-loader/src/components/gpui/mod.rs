@@ -155,7 +155,7 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
             if found.len() == count {
                 return Some(found);
             }
-            let ins = Decoder::with_ip(64, image.read(ip, 16)?, ip as u64, DecoderOptions::NONE).decode();
+            let ins = image.decoder(ip, 16)?.decode();
             ip = match ins.mnemonic() {
                 Mnemonic::Jmp if ins.op0_kind() == OpKind::NearBranch64 => ins.near_branch_target() as usize,
                 Mnemonic::Jmp | Mnemonic::Ret | Mnemonic::Ud2 => return None,
@@ -169,18 +169,15 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
         None
     };
     let decode = |function: usize| -> Vec<Instruction> {
-        image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {
-            image.read(start, end - start).map_or_else(Vec::new, |code| {
-                Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
-                    .into_iter()
-                    .collect()
-            })
-        })
+        image
+            .function_bounds(function)
+            .and_then(|(start, end)| image.instructions(start, end - start))
+            .unwrap_or_default()
     };
     let glue = |mut ip: usize| -> Option<[usize; 2]> {
         let mut drop = None;
         for _ in 0..16 {
-            let ins = Decoder::with_ip(64, image.read(ip, 16)?, ip as u64, DecoderOptions::NONE).decode();
+            let ins = image.decoder(ip, 16)?.decode();
             match ins.mnemonic() {
                 Mnemonic::Call if drop.is_none() => {
                     drop = Some(*direct_calls(image, ip, ins.len(), false).ok()?.first()?)
@@ -249,12 +246,12 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
             let paste = *spawner.get(1)?;
             let (start, end) = image.function_bounds(paste)?;
             // After ClipboardItem::text, no text drops the item and empty text drops the text, then the item.
-            let mut branches =
-                Decoder::with_ip(64, image.read(start, end - start)?, start as u64, DecoderOptions::NONE)
-                    .into_iter()
-                    .skip_while(|ins| ins.mnemonic() != Mnemonic::Call)
-                    .filter(|ins| ins.mnemonic() == Mnemonic::Je)
-                    .map(|ins| ins.near_branch_target() as usize);
+            let mut branches = image
+                .decoder(start, end - start)?
+                .into_iter()
+                .skip_while(|ins| ins.mnemonic() != Mnemonic::Call)
+                .filter(|ins| ins.mnemonic() == Mnemonic::Je)
+                .map(|ins| ins.near_branch_target() as usize);
             let (item, both) = (follow(branches.next()?, 2)?, follow(branches.next()?, 4)?);
             (both[2..] == item[..]).then_some((
                 *spawner.first()?,
@@ -285,7 +282,8 @@ fn prepare_hover(image: &Image, text_block: usize) -> Result<(usize, usize, usiz
         .filter_map(|element| {
             let default = *calls(element).first()?;
             let (start, end) = image.function_bounds(element)?;
-            Decoder::with_ip(64, image.read(start, end - start)?, start as u64, DecoderOptions::NONE)
+            image
+                .decoder(start, end - start)?
                 .into_iter()
                 .any(|ins| {
                     ins.mnemonic() == Mnemonic::Mov
@@ -316,11 +314,11 @@ fn prepare_hover(image: &Image, text_block: usize) -> Result<(usize, usize, usiz
     let offsets: Vec<(usize, usize, Option<usize>)> = reached
         .into_iter()
         .filter_map(|function| {
-            let code: Vec<Instruction> =
-                Decoder::with_ip(64, image.read(function, 0x100)?, function as u64, DecoderOptions::NONE)
-                    .into_iter()
-                    .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-                    .collect();
+            let code: Vec<Instruction> = image
+                .decoder(function, 0x100)?
+                .into_iter()
+                .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+                .collect();
             // It first checks hitbox_behavior != Normal.
             let behaviour = code.first().filter(|ins| {
                 ins.mnemonic() == Mnemonic::Cmp
@@ -384,14 +382,16 @@ fn prepare_overlay(image: &Image, style_mut: usize) -> Result<(usize, usize), St
     let [site] = sites[..] else {
         return Err(format!("deferred() caller not unique ({} matches)", sites.len()));
     };
-    let code = image.read(site, 0x40).ok_or("deferred() caller outside image")?;
-    let into_any = Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE)
+    let into_any = image
+        .decoder(site, 0x40)
+        .ok_or("deferred() caller outside image")?
         .into_iter()
         .skip(1)
         .find_map(|ins| locate::call_target(image, &ins))
         .ok_or("Deferred into_any missing")?;
-    let code = image.read(style_mut, 0x40).ok_or("Div style accessor outside image")?;
-    let loads: Vec<usize> = Decoder::with_ip(64, code, style_mut as u64, DecoderOptions::NONE)
+    let loads: Vec<usize> = image
+        .decoder(style_mut, 0x40)
+        .ok_or("Div style accessor outside image")?
         .into_iter()
         .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
         .filter(|ins| ins.mnemonic() == Mnemonic::Mov && ins.op1_kind() == OpKind::Memory)
@@ -535,11 +535,12 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
             if !(code.base..code.base + code.size).contains(&layout) {
                 return None;
             }
-            let thunk = Decoder::with_ip(64, image.read(layout, 0x10)?, layout as u64, DecoderOptions::NONE).decode();
+            let thunk = image.decoder(layout, 0x10)?.decode();
             if thunk.mnemonic() == Mnemonic::Jmp {
                 layout = locate::branch_target(image, &thunk)?;
             }
-            Decoder::with_ip(64, image.read(layout, 0x100)?, layout as u64, DecoderOptions::NONE)
+            image
+                .decoder(layout, 0x100)?
                 .into_iter()
                 .find(|ins| {
                     ins.mnemonic() == Mnemonic::Cmp
@@ -561,10 +562,7 @@ fn prepare_button_fields(image: &Image, button_size: usize) -> Result<(usize, us
     // log out button, and the Clear button (its English label sits right before its key).
     // A build can inline either one, so each that still calls it must agree on the field.
     let icon_field = |icon_button: usize| {
-        let code = image.read(icon_button, 0x90)?;
-        let code: Vec<Instruction> = Decoder::with_ip(64, code, icon_button as u64, DecoderOptions::NONE)
-            .into_iter()
-            .collect();
+        let code = image.instructions(icon_button, 0x90)?;
         let at = code.iter().position(|ins| {
             ins.mnemonic() == Mnemonic::Mov
                 && ins.op0_kind() == OpKind::Memory
@@ -600,10 +598,9 @@ fn prepare_button_fields(image: &Image, button_size: usize) -> Result<(usize, us
     // The payment flow's subscribe button is disabled by the flag that also gives it its tooltip.
     let site = anchor(image, b"DESKTOP_DEVTOOLS_PAYMENT_FLOW_ALREADY_SUBSCRIBED")?;
     let start = image.function_start(site).ok_or("payment flow outside a function")?;
-    let code = image.read(start, site - start).ok_or("payment flow outside image")?;
-    let code: Vec<Instruction> = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
-        .into_iter()
-        .collect();
+    let code = image
+        .instructions(start, site - start)
+        .ok_or("payment flow outside image")?;
     let test = code
         .windows(2)
         .rposition(|pair| {
@@ -641,8 +638,9 @@ fn prepare_button_fields(image: &Image, button_size: usize) -> Result<(usize, us
 
 // Switch::new clears the two flags after the checked byte with one word store; disabled is the first.
 fn prepare_switch_disabled(image: &Image, switch_new: usize, switch_size: usize) -> Result<usize, String> {
-    let code = image.read(switch_new, 0x110).ok_or("switch builder outside image")?;
-    let disabled = Decoder::with_ip(64, code, switch_new as u64, DecoderOptions::NONE)
+    let disabled = image
+        .decoder(switch_new, 0x110)
+        .ok_or("switch builder outside image")?
         .into_iter()
         .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
         .find(|ins| {
@@ -744,11 +742,11 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
             .into_iter()
             .chain(inner.first().copied())
             .find_map(|function| {
-                let code: Vec<Instruction> =
-                    Decoder::with_ip(64, image.read(function, 0x150)?, function as u64, DecoderOptions::NONE)
-                        .into_iter()
-                        .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-                        .collect();
+                let code: Vec<Instruction> = image
+                    .decoder(function, 0x150)?
+                    .into_iter()
+                    .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+                    .collect();
                 code.windows(2).find_map(|window| {
                     let [tag, check] = window else { return None };
                     (tag.mnemonic() == Mnemonic::Movzx
@@ -767,8 +765,9 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
         return Err("Developer Mode switch layout changed".to_owned());
     }
     let remove = anchor(image, b"forum-reaction-remove")?;
-    let code = image.read(remove, 0x40).ok_or("forum reaction button outside image")?;
-    let button_scale = Decoder::with_ip(64, code, remove as u64, DecoderOptions::NONE)
+    let button_scale = image
+        .decoder(remove, 0x40)
+        .ok_or("forum reaction button outside image")?
         .into_iter()
         .find(|ins| {
             ins.mnemonic() == Mnemonic::Mov
@@ -786,7 +785,8 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
         .string_refs(b"register-submit")
         .into_iter()
         .filter_map(|site| {
-            Decoder::with_ip(64, image.read(site, 0x40)?, site as u64, DecoderOptions::NONE)
+            image
+                .decoder(site, 0x40)?
                 .into_iter()
                 .skip_while(|ins| locate::call_target(image, ins) != Some(builders.button_new))
                 .find(|ins| {

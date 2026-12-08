@@ -59,7 +59,7 @@ mod native {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::OnceLock;
 
-    use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+    use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
     use serde_json::Value;
 
     use super::{Done, Response};
@@ -430,7 +430,7 @@ mod native {
         let mut out = Holding::new(Register::RCX, Abi::Win64);
         let mut stores = Vec::new();
         let mut past_end = Vec::new();
-        for ins in decoded(image, start, end) {
+        for ins in image.instructions(start, end - start).unwrap_or_default() {
             if ins.mnemonic() == Mnemonic::Mov
                 && ins.op0_kind() == OpKind::Memory
                 && ins.memory_index() == Register::None
@@ -459,17 +459,12 @@ mod native {
         Ok(ReplyField { bytes, status })
     }
 
-    fn decoded(image: &Image, start: usize, end: usize) -> Vec<Instruction> {
-        let code = image.read(start, end - start).unwrap_or_default();
-        Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
-            .into_iter()
-            .collect()
-    }
-
     // ASM: has_token opens with the lock, then `cmp byte ptr [inner+no_token], 0xff` and `setne`.
     fn no_token_check(image: &Image, target: usize) -> Option<usize> {
         let (start, end) = image.function_bounds(target).filter(|&(start, _)| start == target)?;
-        decoded(image, start, end.min(start + 0x80))
+        image
+            .instructions(start, (end - start).min(0x80))
+            .unwrap_or_default()
             .windows(2)
             .find(|pair| {
                 pair[0].code() == Code::Cmp_rm8_imm8
@@ -493,7 +488,7 @@ mod native {
             let Some((start, end)) = image.function_bounds(site) else {
                 continue;
             };
-            let code = decoded(image, start, end);
+            let code = image.instructions(start, end - start).unwrap_or_default();
             for (at, ins) in code.iter().enumerate() {
                 if ins.code() != Code::Call_rel32_64 {
                     continue;
@@ -557,7 +552,7 @@ mod native {
             return Err(format!("spawn caller not unique ({} matches)", sites.len()));
         };
         let (_, end) = image.function_bounds(site).ok_or("spawn caller has no unwind info")?;
-        let code = decoded(image, site, end.min(site + 0x40));
+        let code = image.instructions(site, (end - site).min(0x40)).unwrap_or_default();
         let call = code
             .iter()
             .position(|ins| ins.code() == Code::Call_rel32_64)
@@ -592,7 +587,7 @@ mod native {
         };
         let mut options = Holding::new(Register::R8, Abi::Win64);
         let mut found = Vec::new();
-        for ins in decoded(image, start, end.min(start + 0x80)) {
+        for ins in image.instructions(start, (end - start).min(0x80)).unwrap_or_default() {
             if ins.code() == Code::Cmp_rm64_imm8
                 && ins.immediate8to64() == -1
                 && ins.memory_index() == Register::None
@@ -641,7 +636,7 @@ mod native {
             return None;
         };
         let (start, end) = image.function_bounds(builder)?;
-        let code = decoded(image, start, end.min(start + 0x80));
+        let code = image.instructions(start, (end - start).min(0x80)).unwrap_or_default();
         let options = code.iter().find_map(|ins| {
             let from_r8 = ins.op0_kind() == OpKind::Register
                 && ins.op1_kind() == OpKind::Register
@@ -679,9 +674,10 @@ mod native {
                 .into_iter()
                 .filter_map(|site| image.function_bounds(site))
             {
-                let body = image.read(start, end - start).unwrap_or_default();
-                let vtables = Decoder::with_ip(64, body, start as u64, DecoderOptions::NONE)
+                let vtables = image
+                    .decoder(start, end - start)
                     .into_iter()
+                    .flatten()
                     .filter(|ins| ins.code() == Code::Lea_r64_m && ins.is_ip_rel_memory_operand())
                     .map(|ins| ins.ip_rel_memory_address() as usize)
                     .filter(|&at| word(at).is_some_and(|slot| (code.base..code.base + code.size).contains(&slot)));
@@ -712,8 +708,7 @@ mod native {
                     let Some((start, end)) = image.function_bounds(boxer).filter(|&(start, _)| start == boxer) else {
                         continue;
                     };
-                    let code = image.read(start, end - start).unwrap_or_default();
-                    for ins in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
+                    for ins in image.decoder(start, end - start).into_iter().flatten() {
                         if ins.code() != Code::Lea_r64_m
                             || ins.op0_register() != Register::RDX
                             || !ins.is_ip_rel_memory_operand()
@@ -738,14 +733,7 @@ mod native {
             .iter()
             .filter_map(|&route| image.function_bounds(route))
             .flat_map(|(start, end)| {
-                let code: Vec<_> = Decoder::with_ip(
-                    64,
-                    image.read(start, end - start).unwrap_or_default(),
-                    start as u64,
-                    DecoderOptions::NONE,
-                )
-                .into_iter()
-                .collect();
+                let code = image.instructions(start, end - start).unwrap_or_default();
                 code.windows(4)
                     .filter(|window| {
                         window[0].code() == Code::Mov_r32_imm32
@@ -779,8 +767,7 @@ mod native {
                 let Some((start, end)) = image.function_bounds(target).filter(|&(start, _)| start == target) else {
                     return false;
                 };
-                let code = image.read(start, (end - start).min(0x40)).unwrap_or_default();
-                let mut code = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE).into_iter();
+                let mut code = image.decoder(start, (end - start).min(0x40)).into_iter().flatten();
                 code.any(|ins| ins.mnemonic() == Mnemonic::Sub && ins.try_immediate(1).ok() == Some(2))
                     && code.any(|ins| ins.mnemonic() == Mnemonic::Cmp && ins.try_immediate(1).ok() == Some(7))
             })
@@ -865,7 +852,7 @@ mod native {
         let (start, end) = image
             .function_bounds(streaming)
             .ok_or("external streaming poll has no unwind info")?;
-        let code = decoded(image, start, end);
+        let code = image.instructions(start, end - start).unwrap_or_default();
         let call = code
             .iter()
             .position(|ins| ins.code() == Code::Call_rel32_64 && ins.near_branch_target() as usize == execute)
@@ -1698,7 +1685,7 @@ mod tests {
 
     #[test]
     fn defaults_match_the_saved_messages_options() {
-        use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+        use iced_x86::{Mnemonic, OpKind, Register};
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
@@ -1709,7 +1696,7 @@ mod tests {
              messages send.",
         );
         let end = pins.address_by_hand("store.end", "It is the address just past the last of those stores.");
-        let code = image.read(start, end - start).unwrap();
+        let code = image.decoder(start, end - start).unwrap();
         let widest = |register: Register| match register {
             Register::AL | Register::EAX => Register::RAX,
             other => other,
@@ -1717,7 +1704,7 @@ mod tests {
         let mut registers: std::collections::HashMap<Register, u128> = std::collections::HashMap::new();
         let mut pushed = 0u64;
         let mut written = std::collections::BTreeMap::new();
-        for ins in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
+        for ins in code {
             match ins.mnemonic() {
                 Mnemonic::Xor | Mnemonic::Xorps => {
                     registers.insert(widest(ins.op0_register()), 0u128);

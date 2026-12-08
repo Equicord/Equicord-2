@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use iced_x86::{Code, Decoder, DecoderOptions};
+use iced_x86::{Code, Decoder, DecoderOptions, Instruction};
 
 use crate::utils::arm64::{self, Ins};
 use crate::utils::sync::lock;
@@ -907,6 +907,21 @@ impl Image {
             self.base + int(table + index * 12 + 4, 4)?
         };
         (addr < end).then_some((function, end))
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn decoder(&self, start: usize, len: usize) -> Option<Decoder<'_>> {
+        Some(Decoder::with_ip(
+            64,
+            self.read(start, len)?,
+            start as u64,
+            DecoderOptions::NONE,
+        ))
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn instructions(&self, start: usize, len: usize) -> Option<Vec<Instruction>> {
+        Some(self.decoder(start, len)?.into_iter().collect())
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]

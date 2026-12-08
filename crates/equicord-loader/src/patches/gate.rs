@@ -1,4 +1,4 @@
-use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+use iced_x86::{Mnemonic, OpKind, Register};
 
 use crate::utils::arm64::{self, Ins};
 use crate::utils::image::{unique, Image};
@@ -69,12 +69,8 @@ fn access(image: &Image) -> Result<usize, String> {
                 }
             } else {
                 image
-                    .read(site, 20)
-                    .and_then(|code| {
-                        Decoder::with_ip(64, code, site as u64, DecoderOptions::NONE)
-                            .into_iter()
-                            .nth(1)
-                    })
+                    .decoder(site, 20)
+                    .and_then(|code| code.into_iter().nth(1))
                     .is_some_and(|ins| {
                         ins.mnemonic() == Mnemonic::Cmp
                             && ins.op0_register() == Register::AL

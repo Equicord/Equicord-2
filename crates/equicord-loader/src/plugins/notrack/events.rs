@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, Register};
+use iced_x86::{Code, Instruction, Mnemonic, Register};
 
 use super::BADGES;
 use crate::api::settings_model::{self, ANALYTICS};
@@ -204,9 +204,10 @@ fn locate(image: &Image) -> Result<(usize, usize, Tracker), String> {
         let Some((start, end)) = image.function_bounds(function) else {
             return Vec::new();
         };
-        let bytes = image.read(start, end - start).unwrap_or_default();
-        Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
+        image
+            .decoder(start, end - start)
             .into_iter()
+            .flatten()
             .filter_map(|ins| branch_target(image, &ins))
             .collect::<Vec<_>>()
     };
@@ -254,12 +255,9 @@ fn passes_name_to_gate(image: &Image, tracker: usize, gate: usize) -> Result<(),
     let (start, end) = image
         .function_bounds(tracker)
         .ok_or("notrack: event tracker has no unwind info")?;
-    let bytes = image
-        .read(start, end - start)
+    let code = image
+        .instructions(start, end - start)
         .ok_or("notrack: event tracker outside image")?;
-    let code: Vec<Instruction> = Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
-        .into_iter()
-        .collect();
     let probe = arguments::stack_probe(image, abi);
     let probing = |ins: &Instruction| ins.code() == Code::Call_rel32_64 && probe(ins.near_branch_target() as usize);
     name_reaches_gate(&code, abi, probing, |ins| branch_target(image, ins) == Some(gate))

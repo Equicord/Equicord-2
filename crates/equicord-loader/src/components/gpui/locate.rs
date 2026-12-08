@@ -359,9 +359,8 @@ pub fn abi(image: &Image) -> ([Register; 4], [Register; 4]) {
     }
 }
 
-fn decode<'a>(image: &'a Image, start: usize, len: usize) -> Result<Decoder<'a>, String> {
-    let code = image.read(start, len).ok_or("GPUI code outside image")?;
-    Ok(Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE))
+fn decode(image: &Image, start: usize, len: usize) -> Result<Decoder<'_>, String> {
+    Ok(image.decoder(start, len).ok_or("GPUI code outside image")?)
 }
 
 pub fn call_target(image: &Image, ins: &Instruction) -> Option<usize> {

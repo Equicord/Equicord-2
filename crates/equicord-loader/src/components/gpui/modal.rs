@@ -1398,13 +1398,13 @@ fn modal_child(
     const CHAIN_WINDOW: usize = 0x400;
     let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
     for site in sites {
-        let Some(bytes) = image
+        let Some(code) = image
             .function_bounds(site)
-            .and_then(|(_, end)| image.read(site, (end - site).min(CHAIN_WINDOW)))
+            .and_then(|(_, end)| image.decoder(site, (end - site).min(CHAIN_WINDOW)))
         else {
             continue;
         };
-        let mut called: Vec<usize> = Decoder::with_ip(64, bytes, site as u64, DecoderOptions::NONE)
+        let mut called: Vec<usize> = code
             .into_iter()
             .filter_map(|ins| call_target(image, &ins))
             .filter(|callee| methods.binary_search(callee).is_ok())
@@ -1651,10 +1651,7 @@ fn hosted_type(image: &Image, path: &str) -> Result<Vec<usize>, String> {
 }
 
 fn code(image: &Image, start: usize, len: usize) -> Result<Vec<Instruction>, String> {
-    let bytes = image.read(start, len).ok_or("modal code outside image")?;
-    Ok(Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
-        .into_iter()
-        .collect())
+    Ok(image.instructions(start, len).ok_or("modal code outside image")?)
 }
 
 fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
@@ -1822,8 +1819,7 @@ fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<Enti
     let (_, end) = image
         .function_bounds(read)
         .ok_or_else(|| format!("entity read {read:#x} has no function bounds"))?;
-    let bytes = image.read(read, end - read).ok_or("modal code outside image")?;
-    let read_code = Decoder::with_ip(64, bytes, read as u64, DecoderOptions::NONE);
+    let read_code = image.decoder(read, end - read).ok_or("modal code outside image")?;
     let (call, entities) = app_entities(read_code, args).map_err(|err| format!("entity read {read:#x}: {err}"))?;
     let function = lookup_function(image, read, &call)?;
     Ok(EntityLookup { function, entities })

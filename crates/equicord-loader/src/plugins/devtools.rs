@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+use iced_x86::{Code, Mnemonic, OpKind, Register};
 
 use crate::plugins::{Dev, Plugin};
 use crate::utils::hook::Hook;
@@ -87,8 +87,9 @@ fn locate(image: &Image) -> Result<(usize, usize, Vec<usize>, Option<usize>), St
                 if pair[1].1 != getter {
                     continue;
                 }
-                let code = image.read(pair[0].0, 0x20).unwrap_or_default();
-                let mut decoder = Decoder::with_ip(64, code, pair[0].0 as u64, DecoderOptions::NONE);
+                let Some(mut decoder) = image.decoder(pair[0].0, 0x20) else {
+                    continue;
+                };
                 let [_, test, je] = [decoder.decode(), decoder.decode(), decoder.decode()];
                 if test.mnemonic() == Mnemonic::Test
                     && test.op0_register() == Register::AL
@@ -106,9 +107,10 @@ fn locate(image: &Image) -> Result<(usize, usize, Vec<usize>, Option<usize>), St
 
     let mut popout = Vec::new();
     for &(call, _) in calls.iter().filter(|&&(_, target)| target == readiness) {
-        let code = image.read(call, 0x20).unwrap_or_default();
-        let mut code = Decoder::with_ip(64, code, call as u64, DecoderOptions::NONE)
+        let mut code = image
+            .decoder(call, 0x20)
             .into_iter()
+            .flatten()
             .skip(1)
             .skip_while(|ins| {
                 ins.mnemonic() == Mnemonic::Nop
@@ -136,10 +138,9 @@ fn locate(image: &Image) -> Result<(usize, usize, Vec<usize>, Option<usize>), St
         .calls_in(getter, getter_end)
         .into_iter()
         .find(|&(call, _)| {
-            let code = image.read(call, 0x20).unwrap_or_default();
-            Decoder::with_ip(64, code, call as u64, DecoderOptions::NONE)
-                .into_iter()
-                .nth(1)
+            image
+                .decoder(call, 0x20)
+                .and_then(|code| code.into_iter().nth(1))
                 .is_some_and(|test| {
                     test.mnemonic() == Mnemonic::Test
                         && test.op0_register() == Register::RAX
@@ -166,11 +167,9 @@ pub fn enable(image: &Image) -> String {
 
     let mut status = String::from("devtools: Ctrl+Shift+I toggles devtools");
 
-    let code = image.read(render_je, 2).unwrap_or_default();
-    if Decoder::with_ip(64, code, render_je as u64, DecoderOptions::NONE)
-        .decode()
-        .code()
-        == Code::Je_rel8_64
+    if image
+        .decoder(render_je, 2)
+        .is_some_and(|mut code| code.decode().code() == Code::Je_rel8_64)
     {
         // SAFETY: replacing the readiness je rel8 with two NOPs in the image's code.
         if !unsafe { image.write(render_je, &[0x90, 0x90]) } {
@@ -185,11 +184,9 @@ pub fn enable(image: &Image) -> String {
     match popout.as_slice() {
         [jne] => {
             let jne = *jne;
-            let code = image.read(jne, 2).unwrap_or_default();
-            if Decoder::with_ip(64, code, jne as u64, DecoderOptions::NONE)
-                .decode()
-                .code()
-                == Code::Jne_rel8_64
+            if image
+                .decoder(jne, 2)
+                .is_some_and(|mut code| code.decode().code() == Code::Jne_rel8_64)
             {
                 // SAFETY: flipping the jne opcode to jmp (rel8 unchanged) in the image's code.
                 if !unsafe { image.write(jne, &[0xEB]) } {

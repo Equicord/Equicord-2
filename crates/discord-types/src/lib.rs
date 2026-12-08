@@ -2,3 +2,4 @@
 // shared/ holds the models the whole client uses, stores/ the state the loader reads.
 
 pub mod shared;
+pub mod stores;

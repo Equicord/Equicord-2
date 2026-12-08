@@ -408,33 +408,18 @@ impl Image {
             saved.extend(bytes);
         };
         for (query, answer) in answers.known.iter().filter(|(_, answer)| answer.used) {
-            match query {
-                Query::Find(needle) => {
-                    saved.push(0);
-                    put(&mut saved, needle);
-                }
-                Query::Lea(target) => {
-                    saved.push(1);
-                    saved.extend(target.0.to_le_bytes());
-                }
-                Query::Call(target) => {
-                    saved.push(2);
-                    saved.extend(target.0.to_le_bytes());
-                }
-                Query::Pointed(target, rest) => {
-                    saved.push(3);
-                    saved.extend(target.0.to_le_bytes());
-                    put(&mut saved, rest);
-                }
-                Query::Code(needle) => {
-                    saved.push(4);
-                    put(&mut saved, needle);
-                }
-                Query::Column(col, file) => {
-                    saved.push(5);
-                    saved.extend(col.to_le_bytes());
-                    put(&mut saved, file);
-                }
+            let (tag, number, bytes): (u8, Option<u32>, Option<&[u8]>) = match query {
+                Query::Find(needle) => (0, None, Some(needle)),
+                Query::Lea(target) => (1, Some(target.0), None),
+                Query::Call(target) => (2, Some(target.0), None),
+                Query::Pointed(target, rest) => (3, Some(target.0), Some(rest)),
+                Query::Code(needle) => (4, None, Some(needle)),
+                Query::Column(col, file) => (5, Some(*col), Some(file)),
+            };
+            saved.push(tag);
+            saved.extend(number.iter().flat_map(|number| number.to_le_bytes()));
+            if let Some(bytes) = bytes {
+                put(&mut saved, bytes);
             }
             saved.extend((answer.hits.len() as u32).to_le_bytes());
             saved.extend(answer.hits.iter().flat_map(|hit| hit.0.to_le_bytes()));

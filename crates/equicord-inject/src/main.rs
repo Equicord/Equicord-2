@@ -41,10 +41,7 @@ fn main() {
         let copy = apps.join("Equicord Phoenix.app");
         let meta = match std::fs::metadata(target.join("Contents/MacOS/Discord")) {
             Ok(meta) => meta,
-            Err(err) => {
-                eprintln!("equicord-inject: {} is not Discord Phoenix: {err}", target.display());
-                std::process::exit(1);
-            }
+            Err(err) => fail(format_args!("{} is not Discord Phoenix: {err}", target.display())),
         };
         let stamp = format!("{} {} {}", meta.size(), meta.mtime(), lib.display());
         let stamp_file = copy.join("Contents/Resources/equicord-source");
@@ -89,9 +86,8 @@ fn main() {
                     .status()
                     .is_ok_and(|s| s.success());
             if !ready {
-                eprintln!("equicord-inject: could not prepare {}", copy.display());
                 let _ = std::fs::remove_dir_all(&copy);
-                std::process::exit(1);
+                fail(format_args!("could not prepare {}", copy.display()));
             }
         }
         copy.join("Contents/MacOS/Discord")

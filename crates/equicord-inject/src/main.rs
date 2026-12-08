@@ -441,6 +441,7 @@ fn launch_and_inject() {
     use std::env;
     use std::ffi::{c_void, OsStr, OsString};
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::PathBuf;
     use std::ptr;
 
@@ -454,6 +455,20 @@ fn launch_and_inject() {
         thread_id: u32,
     }
 
+    #[repr(C)]
+    struct StartupInfo {
+        cb: u32,
+        strings: [*mut u16; 3],
+        placement: [u32; 8],
+        show_window: u16,
+        reserved_size: u16,
+        reserved: *mut u8,
+        std_handles: [Handle; 3],
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<StartupInfo>() == 104);
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateProcessW(
@@ -465,7 +480,7 @@ fn launch_and_inject() {
             flags: u32,
             environment: *const c_void,
             directory: *const u16,
-            startup: *const c_void,
+            startup: *const StartupInfo,
             info: *mut ProcessInformation,
         ) -> i32;
         fn VirtualAllocEx(process: Handle, addr: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
@@ -481,7 +496,6 @@ fn launch_and_inject() {
         fn QueueUserAPC(func: *const c_void, thread: Handle, data: usize) -> u32;
         fn ResumeThread(thread: Handle) -> u32;
         fn TerminateProcess(process: Handle, code: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
         fn GetLastError() -> u32;
     }
 
@@ -511,9 +525,15 @@ fn launch_and_inject() {
     let mut cmd_w = wide(&OsString::from(format!("\"{}\"", exe.display())));
     let dir_w = wide(app.as_os_str());
 
-    // STARTUPINFOW is 104 bytes on x64; only `cb` matters here.
-    let mut startup = [0u8; 104];
-    startup[0..4].copy_from_slice(&104u32.to_le_bytes());
+    let startup = StartupInfo {
+        cb: std::mem::size_of::<StartupInfo>() as u32,
+        strings: [ptr::null_mut(); 3],
+        placement: [0; 8],
+        show_window: 0,
+        reserved_size: 0,
+        reserved: ptr::null_mut(),
+        std_handles: [ptr::null_mut(); 3],
+    };
     let mut info: ProcessInformation = unsafe { std::mem::zeroed() };
 
     // SAFETY: standard CreateProcessW with a null-terminated path and command.
@@ -527,7 +547,7 @@ fn launch_and_inject() {
             CREATE_SUSPENDED,
             ptr::null(),
             dir_w.as_ptr(),
-            startup.as_ptr().cast(),
+            &startup,
             &mut info,
         )
     };
@@ -536,36 +556,55 @@ fn launch_and_inject() {
             GetLastError()
         }));
     }
+    // SAFETY: CreateProcessW succeeded, so both handles are open and owned by nothing else.
+    let (process, thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(info.process),
+            OwnedHandle::from_raw_handle(info.thread),
+        )
+    };
 
     let dll_w = wide(dll.as_os_str());
     let bytes = dll_w.len() * 2;
     // SAFETY: the process was just created suspended; the handle is valid.
-    let remote = unsafe { VirtualAllocEx(info.process, ptr::null(), bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+    let remote = unsafe {
+        VirtualAllocEx(
+            process.as_raw_handle(),
+            ptr::null(),
+            bytes,
+            MEM_COMMIT_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
     let kernel32 = unsafe { GetModuleHandleW(wide(OsStr::new("kernel32.dll")).as_ptr()) };
     let load_library = unsafe { GetProcAddress(kernel32, c"LoadLibraryW".as_ptr().cast()) };
 
     let queued = !remote.is_null()
         && !load_library.is_null()
-        && unsafe { WriteProcessMemory(info.process, remote, dll_w.as_ptr().cast(), bytes, ptr::null_mut()) } != 0
-        && unsafe { QueueUserAPC(load_library, info.thread, remote as usize) } != 0;
+        && unsafe {
+            WriteProcessMemory(
+                process.as_raw_handle(),
+                remote,
+                dll_w.as_ptr().cast(),
+                bytes,
+                ptr::null_mut(),
+            )
+        } != 0
+        && unsafe { QueueUserAPC(load_library, thread.as_raw_handle(), remote as usize) } != 0;
 
     if !queued {
         let error = unsafe { GetLastError() };
         // SAFETY: the suspended process we created, torn down since injection failed.
-        unsafe {
-            TerminateProcess(info.process, 1);
-            CloseHandle(info.thread);
-            CloseHandle(info.process);
-        }
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+        drop(thread);
+        drop(process);
         fail(format_args!("injection failed: error {error}"));
     }
 
     // SAFETY: resuming the thread runs the queued LoadLibraryW during init.
-    unsafe {
-        ResumeThread(info.thread);
-        CloseHandle(info.thread);
-        CloseHandle(info.process);
-    }
+    unsafe { ResumeThread(thread.as_raw_handle()) };
+    drop(thread);
+    drop(process);
     println!("equicord-inject: loaded into Discord Phoenix (pid {})", info.process_id);
     if app.join("version.dll").is_file() {
         println!(

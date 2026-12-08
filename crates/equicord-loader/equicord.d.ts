@@ -151,7 +151,7 @@ declare namespace Equicord {
     interface GetRoutes {}
 
     interface Get extends Request {
-        <K extends keyof GetRoutes>(url: K): Promise<Response<GetRoutes[K]>>;
+        <K extends keyof GetRoutes>(url: K | `${K}`): Promise<Response<GetRoutes[K]>>;
     }
 
     interface FetchInit {

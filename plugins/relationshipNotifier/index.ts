@@ -1,4 +1,4 @@
-import { ChannelType, RelationshipType, Route, type Channel, type GatewayGuild, type Guild, type GuildDelete, type RecipientChange, type User } from "../shared/discord";
+import { ChannelType, RelationshipType, Route, type Channel, type GatewayGuild, type Guild, type GuildDelete, type RecipientChange, type Relationship, type RemovedRelationship } from "../shared/discord";
 
 const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
 
@@ -36,12 +36,6 @@ type Lists = {
     friends: Record<string, string>;
     requests: Record<string, string>;
 };
-
-interface Relationship {
-    id: string;
-    type: number;
-    user?: Pick<User, "username">;
-}
 
 let me: string | undefined;
 let lists: Lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
@@ -158,7 +152,7 @@ definePlugin({
             track(relationship);
             save();
         },
-        RELATIONSHIP_REMOVE({ id, type }: Relationship) {
+        RELATIONSHIP_REMOVE({ id, type }: RemovedRelationship) {
             const name = lists.friends[id] ?? lists.requests[id] ?? users.get(id)?.username;
             delete lists.friends[id];
             delete lists.requests[id];

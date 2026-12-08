@@ -413,6 +413,9 @@ mod tests {
         assert_eq!(Tracker::reading(10), None);
         assert_eq!(Tracker::reading(12), None);
         assert_eq!(Tracker::reading(4), None);
+        assert_eq!(Tracker::Nine.arguments(), 9);
+        assert_eq!(Tracker::WithSource.arguments(), 11);
+        assert_eq!(Tracker::Thirteen.arguments(), 13);
         assert_eq!(
             Tracker::Nine.planned(0x1000),
             Planned::new(0x1000, &super::TRACK_TRAMP, super::track_detour)

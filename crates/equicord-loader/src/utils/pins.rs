@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::utils::files;
-use crate::utils::image::Image;
+use crate::utils::image::{from_le, Image};
 use crate::utils::sync::lock;
 
 const ABSENT: &str = "none";
@@ -369,13 +369,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn word(bytes: &[u8], at: usize, len: usize) -> Option<usize> {
-    Some(
-        bytes
-            .get(at..at.checked_add(len)?)?
-            .iter()
-            .rev()
-            .fold(0, |value, &byte| value << 8 | byte as usize),
-    )
+    Some(from_le(bytes.get(at..at.checked_add(len)?)?))
 }
 
 #[derive(Debug, PartialEq, Eq)]

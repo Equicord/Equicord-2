@@ -97,11 +97,7 @@ impl Image {
     // `base` must start a loaded module whose headers are mapped.
     pub fn loaded(base: usize, size: usize) -> Image {
         let whole = Image::new(base, size);
-        let int = |offset: usize, len: usize| {
-            whole
-                .read(base.checked_add(offset)?, len)
-                .map(|bytes| bytes.iter().rev().fold(0, |v, &b| v << 8 | b as usize))
-        };
+        let int = |offset: usize, len: usize| whole.read(base.checked_add(offset)?, len).map(from_le);
         let mut mapped = vec![(0, size)];
         let mut sections = Vec::new();
         let mut code = None;
@@ -865,10 +861,7 @@ impl Image {
             return (addr < end).then_some((self.base + starts[i] as usize, end));
         }
         let at = self.base + start;
-        let int = |addr: usize, len: usize| {
-            self.read(addr, len)
-                .map(|bytes| bytes.iter().rev().fold(0, |v, &b| v << 8 | b as usize))
-        };
+        let int = |addr: usize, len: usize| self.read(addr, len).map(from_le);
         let elf = self.read(self.base, 4) == Some(&b"\x7fELF"[..]);
         // .eh_frame_hdr must use the usual pcrel/udata4/datarel sdata4 encodings.
         if elf && self.read(at, 4)? != [1, 0x1b, 0x03, 0x3b] {
@@ -939,6 +932,10 @@ impl Image {
     pub unsafe fn write(&self, addr: usize, bytes: &[u8]) -> bool {
         sys::write_code(addr, bytes)
     }
+}
+
+pub fn from_le(bytes: &[u8]) -> usize {
+    bytes.iter().rev().fold(0, |value, &byte| value << 8 | byte as usize)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1013,7 +1010,7 @@ pub fn choose<C, T: PartialEq>(
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use super::Image;
+    use super::{from_le, Image};
     use std::io::{Read, Seek, SeekFrom};
 
     pub fn load(variable: &str) -> Option<(Vec<u64>, Image)> {
@@ -1024,8 +1021,7 @@ pub(crate) mod testing {
         let mut file = std::fs::File::open(path).unwrap();
         let mut head = vec![0u8; 0x10000];
         file.read_exact(&mut head).unwrap();
-        let int =
-            |bytes: &[u8], at: usize, len: usize| bytes[at..at + len].iter().rev().fold(0, |v, &b| v << 8 | b as usize);
+        let int = |bytes: &[u8], at: usize, len: usize| from_le(&bytes[at..at + len]);
         let (mut pieces, mut dynamic, mut relocs, mut size) = (Vec::new(), None, None, 0);
         let mut fixups = Vec::new();
         if head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {

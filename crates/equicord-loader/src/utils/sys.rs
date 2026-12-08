@@ -371,6 +371,18 @@ pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn near_candidates_alternate_down_and_up_and_skip_zero() {
+        use super::candidates_near;
+        assert_eq!(
+            candidates_near(0x1_0000_8000).take(4).collect::<Vec<_>>(),
+            [0x1_0000_0000, 0x1_0001_0000, 0xFFFF_0000, 0x1_0002_0000]
+        );
+        assert_eq!(candidates_near(0x8000).next(), Some(0x10000));
+        assert!(candidates_near(0x8000).all(|candidate| candidate != 0));
+    }
+
     #[cfg(windows)]
     #[test]
     fn wide_text_ends_in_one_nul_and_keeps_surrogate_pairs() {

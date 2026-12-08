@@ -442,6 +442,11 @@ mod tests {
             let patch = json!({ "match": { "windows": weak, "linux": weak }, "replace": "90" });
             let refused = parse(&patch).err().unwrap();
             assert_eq!(refused, "match needs 4 fixed bytes in a row", "{weak}");
+            assert_eq!(
+                super::load(&crate::utils::image::Image::new(0, 0), "Weak", &[patch], false),
+                Some("Weak: patch 0 skipped, match needs 4 fixed bytes in a row".to_owned()),
+                "{weak}"
+            );
         }
     }
 

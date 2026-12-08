@@ -188,10 +188,7 @@ fn unpack_entries(reader: impl Read, dest: &Path, limits: Limits) -> Result<Delt
         let mut entry = entry.map_err(UnpackError::Archive)?;
         if entry.header().entry_type().is_gnu_longname() {
             let header_name = entry.path_bytes().into_owned();
-            let refused = |refusal| UnpackError::Refused {
-                path: String::from_utf8_lossy(&header_name[..header_name.len().min(MAX_NAME_BYTES)]).into_owned(),
-                refusal,
-            };
+            let refused = refusing(&header_name);
             if long_name.is_some() {
                 return Err(refused(Refusal::RepeatedLongName));
             }
@@ -214,10 +211,7 @@ fn unpack_entries(reader: impl Read, dest: &Path, limits: Limits) -> Result<Delt
             Some(name) => name,
             None => entry.path_bytes().into_owned(),
         };
-        let refused = |refusal| UnpackError::Refused {
-            path: String::from_utf8_lossy(&raw[..raw.len().min(MAX_NAME_BYTES)]).into_owned(),
-            refusal,
-        };
+        let refused = refusing(&raw);
         let kind = kind(entry.header().entry_type()).map_err(refused)?;
         let name = match kind {
             Kind::Dir => raw.strip_suffix(b"/").unwrap_or(&raw),
@@ -255,6 +249,13 @@ fn unpack_entries(reader: impl Read, dest: &Path, limits: Limits) -> Result<Delt
     let manifest = parse_delta(&manifest.ok_or(UnpackError::MissingManifest)?).map_err(UnpackError::Manifest)?;
     verify(&manifest, &written)?;
     Ok(manifest)
+}
+
+fn refusing(raw: &[u8]) -> impl Fn(Refusal) -> UnpackError + Copy + '_ {
+    move |refusal| UnpackError::Refused {
+        path: String::from_utf8_lossy(&raw[..raw.len().min(MAX_NAME_BYTES)]).into_owned(),
+        refusal,
+    }
 }
 
 fn read_manifest(entry: &mut impl Read, cap: u64) -> Result<Vec<u8>, UnpackError> {

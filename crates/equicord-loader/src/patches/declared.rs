@@ -11,6 +11,15 @@ struct Site {
     replace: Vec<u8>,
 }
 
+impl Site {
+    fn span(&self) -> Span {
+        Span {
+            addr: self.addr,
+            len: self.replace.len(),
+        }
+    }
+}
+
 struct Patched {
     plugin: String,
     sites: Vec<Site>,
@@ -24,8 +33,17 @@ const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
 // address in the code is a candidate.
 const FIXED_RUN: usize = 4;
 
-// A stretch of code, as (address, length).
-type Range = (usize, usize);
+#[derive(Clone, Copy)]
+struct Span {
+    addr: usize,
+    len: usize,
+}
+
+impl Span {
+    fn overlaps(self, start: usize, end: usize) -> bool {
+        self.addr < end && start < self.addr + self.len
+    }
+}
 
 fn anchored(mask: &[bool]) -> bool {
     mask.split(|&fixed| !fixed).any(|run| run.len() >= FIXED_RUN)
@@ -34,12 +52,12 @@ fn anchored(mask: &[bool]) -> bool {
 // The plugin that declares a patch over part of this stretch, applied or not.
 // A plugin that is off still holds its site, its restore would undo the other's bytes.
 // Returned with the address of that patch.
-fn owner(all: &[Patched], (addr, len): Range) -> Option<(&str, usize)> {
+fn owner(all: &[Patched], span: Span) -> Option<(&str, usize)> {
     all.iter().find_map(|patched| {
         patched
             .sites
             .iter()
-            .find(|site| site.addr < addr + len && addr < site.addr + site.replace.len())
+            .find(|site| span.overlaps(site.addr, site.addr + site.replace.len()))
             .map(|site| (patched.plugin.as_str(), site.addr))
     })
 }
@@ -74,7 +92,7 @@ fn functions(image: &Image, text: &str) -> Vec<usize> {
 // is never reached: removed when it jumps to the load, made unconditional when it
 // jumps past it. The branch is picked by reading the code before the load, so a
 // patch of another plugin in that code is refused, it has changed what is read.
-fn locate_skip(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, String> {
+fn locate_skip(image: &Image, patch: &Value, taken: &[Span]) -> Result<Site, String> {
     if patch["skip"].as_str() != Some("load") {
         return Err("skip is not \"load\"".to_owned());
     }
@@ -90,7 +108,7 @@ fn locate_skip(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, St
         let Some(code) = image.decoder(start, load - start) else {
             continue;
         };
-        if let Some((addr, _)) = taken.iter().find(|&&(addr, len)| addr < load && start < addr + len) {
+        if let Some(&Span { addr, .. }) = taken.iter().find(|span| span.overlaps(start, load)) {
             return Err(format!("another plugin declares a patch in this code at {addr:#x}"));
         }
         let branch = code
@@ -225,7 +243,7 @@ fn guards_the_load(image: &Image, text: &str, site: &Site) -> Result<(), String>
     }
 }
 
-fn locate(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, String> {
+fn locate(image: &Image, patch: &Value, taken: &[Span]) -> Result<Site, String> {
     if !patch["skip"].is_null() {
         return locate_skip(image, patch, taken);
     }
@@ -314,11 +332,7 @@ pub fn load(image: &Image, plugin: &str, patches: &[Value], enabled: bool) -> Op
     if patches.is_empty() {
         return None;
     }
-    let taken: Vec<Range> = all
-        .iter()
-        .flat_map(|patched| &patched.sites)
-        .map(|site| (site.addr, site.replace.len()))
-        .collect();
+    let taken: Vec<Span> = all.iter().flat_map(|patched| &patched.sites).map(Site::span).collect();
     let mut status = Vec::new();
     let mut sites = Vec::new();
     for (index, patch) in patches
@@ -327,7 +341,7 @@ pub fn load(image: &Image, plugin: &str, patches: &[Value], enabled: bool) -> Op
         .filter(|(_, patch)| !patch["skip"].is_null() || !patch["match"][PLATFORM].is_null())
     {
         match locate(image, patch, &taken) {
-            Ok(site) => match owner(&all, (site.addr, site.replace.len())) {
+            Ok(site) => match owner(&all, site.span()) {
                 Some((other, at)) => {
                     status.push(format!("patch {index} skipped, {other} declares a patch at {at:#x}"));
                 }
@@ -368,7 +382,7 @@ pub fn toggle(plugin: &str, enabled: bool) {
 mod tests {
     use serde_json::json;
 
-    use super::{anchored, guards_the_load, hex, locate, owner, Patched, Site};
+    use super::{anchored, guards_the_load, hex, locate, owner, Patched, Site, Span};
     use crate::utils::image::Image;
     use crate::utils::pins::{Byte, Pins};
 
@@ -410,12 +424,13 @@ mod tests {
                 applied: false,
             },
         ];
-        assert_eq!(owner(&all, (0x1000, 2)), Some(("First", 0x1000)));
-        assert_eq!(owner(&all, (0x1001, 4)), Some(("First", 0x1000)));
-        assert_eq!(owner(&all, (0x0ffe, 2)), None);
-        assert_eq!(owner(&all, (0x1002, 6)), None);
-        assert_eq!(owner(&all, (0x2004, 1)), Some(("Second", 0x2000)));
-        assert_eq!(owner(&all, (0x2fff, 2)), Some(("Second", 0x3000)));
+        let span = |addr, len| Span { addr, len };
+        assert_eq!(owner(&all, span(0x1000, 2)), Some(("First", 0x1000)));
+        assert_eq!(owner(&all, span(0x1001, 4)), Some(("First", 0x1000)));
+        assert_eq!(owner(&all, span(0x0ffe, 2)), None);
+        assert_eq!(owner(&all, span(0x1002, 6)), None);
+        assert_eq!(owner(&all, span(0x2004, 1)), Some(("Second", 0x2000)));
+        assert_eq!(owner(&all, span(0x2fff, 2)), Some(("Second", 0x3000)));
     }
 
     #[test]
@@ -479,7 +494,7 @@ mod tests {
             pins.list("replace", site.replace.iter().copied().map(Byte));
             drop(pins);
 
-            let taken = [(site.addr, site.replace.len())];
+            let taken = [site.span()];
             let refused = locate(&image, &patch, &taken).err().unwrap();
             let at = format!("{:#x}", site.addr);
             assert_eq!(

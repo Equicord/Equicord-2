@@ -62,6 +62,12 @@ function save() {
     if (me) storage.set(me, lists);
 }
 
+function gone(old: Record<string, string>, now: Record<string, string>, text: (name: string) => string) {
+    for (const [id, name] of Object.entries(old)) {
+        if (!(id in now)) notify(text(name));
+    }
+}
+
 function groupName(group: Group) {
     return group.name || (group.recipients ?? []).map(r => r.username).join(", ");
 }
@@ -101,21 +107,9 @@ async function syncAndRunChecks() {
         save();
         if (!old || !settings.store.offlineRemovals) return;
 
-        if (settings.store.groups) {
-            for (const [id, name] of Object.entries(old.groups)) {
-                if (!(id in lists.groups)) notify(`You are no longer in the group ${name}.`);
-            }
-        }
-        if (settings.store.servers) {
-            for (const [id, name] of Object.entries(old.guilds)) {
-                if (!(id in lists.guilds)) notify(`You are no longer in the server ${name}.`);
-            }
-        }
-        if (settings.store.friends) {
-            for (const [id, name] of Object.entries(old.friends)) {
-                if (!(id in lists.friends)) notify(`You are no longer friends with ${name}.`);
-            }
-        }
+        if (settings.store.groups) gone(old.groups, lists.groups, name => `You are no longer in the group ${name}.`);
+        if (settings.store.servers) gone(old.guilds, lists.guilds, name => `You are no longer in the server ${name}.`);
+        if (settings.store.friends) gone(old.friends, lists.friends, name => `You are no longer friends with ${name}.`);
         if (settings.store.friendRequestCancels) {
             const kept = new Set(relationships.body.filter((r: Relationship) => [RelationshipType.Friend, RelationshipType.Blocked, RelationshipType.IncomingRequest, RelationshipType.OutgoingRequest].includes(r.type)).map((r: Relationship) => r.id));
             for (const [id, name] of Object.entries(old.requests)) {

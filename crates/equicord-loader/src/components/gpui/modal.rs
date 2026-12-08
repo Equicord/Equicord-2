@@ -689,9 +689,8 @@ unsafe extern "C" fn on_close_view(
 fn prepare_scope(image: &Image) -> Result<usize, String> {
     let (args, _) = abi(image);
     let mut readers: Vec<usize> = image
-        .find(WORKSPACE_TYPE.as_bytes())
+        .string_refs(WORKSPACE_TYPE.as_bytes())
         .into_iter()
-        .flat_map(|name| image.lea_refs(name))
         .filter_map(|site| image.function_start(site))
         .collect();
     readers.sort_unstable();
@@ -887,9 +886,8 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
         return Err("avatar url options changed".to_owned());
     }
     let mut sessions: Vec<usize> = image
-        .find(b"call for an ended sign-in; using its connection")
+        .string_refs(b"call for an ended sign-in; using its connection")
         .into_iter()
-        .flat_map(|string| image.lea_refs(string))
         .filter_map(|site| image.function_start(site))
         .collect();
     sessions.dedup();
@@ -1754,9 +1752,8 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
     // the app API's confirm modal slot from its wrapper.
     let body_key = b"RESET_VOICE_SETTINGS_BODY";
     let resets: Vec<usize> = image
-        .find(b"RESET_VOICE_AND_VIDEO_SETTINGS")
+        .string_refs(b"RESET_VOICE_AND_VIDEO_SETTINGS")
         .into_iter()
-        .flat_map(|at| image.lea_refs(at))
         .chain(
             image
                 .find(body_key)

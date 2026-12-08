@@ -63,9 +63,8 @@ fn hex(text: &str) -> Option<(Vec<u8>, Vec<bool>)> {
 // Functions that load the find string.
 fn functions(image: &Image, text: &str) -> Vec<usize> {
     image
-        .find(text.as_bytes())
+        .string_refs(text.as_bytes())
         .into_iter()
-        .flat_map(|string| image.lea_refs(string))
         .filter_map(|lea| image.function_start(lea))
         .collect()
 }

@@ -210,9 +210,8 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
         follow(after, 2)?.try_into().ok()
     };
     let from_paste_error = image
-        .find(b"the clipboard holds no text")
+        .string_refs(b"the clipboard holds no text")
         .into_iter()
-        .flat_map(|at| image.lea_refs(at))
         .filter_map(|site| image.function_start(site))
         .flat_map(|function| {
             let code: Vec<Instruction> = decode(function)
@@ -596,8 +595,7 @@ fn prepare_button_fields(image: &Image, button_size: usize) -> Result<(usize, us
     };
     let mut icons: Vec<usize> = [&b"AUTH_SESSIONS_SESSION_LOG_OUT"[..], b"ClearCLEAR"]
         .into_iter()
-        .flat_map(|key| image.find(key))
-        .flat_map(|at| image.lea_refs(at))
+        .flat_map(|key| image.string_refs(key))
         .filter_map(|site| match direct_calls(image, site, 0x80, false).ok()?[..] {
             [_, icon_button, ..] => icon_field(icon_button),
             _ => None,
@@ -794,9 +792,8 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
     }
     // The register page's submit button is a full width Mana button.
     let mut wide: Vec<usize> = image
-        .find(b"register-submit")
+        .string_refs(b"register-submit")
         .into_iter()
-        .flat_map(|at| image.lea_refs(at))
         .filter_map(|site| {
             Decoder::with_ip(64, image.read(site, 0x40)?, site as u64, DecoderOptions::NONE)
                 .into_iter()

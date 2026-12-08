@@ -123,10 +123,7 @@ impl Raster {
         // This use of the balance card's PNG constructs an embedded GPUI Img,
         // sets its width and height, then adds it directly to a Div.
         let (args, args32) = abi(image);
-        let sites = image
-            .find(b"features_ui/orbs/balance_widget_card_asset.png")
-            .into_iter()
-            .flat_map(|literal| image.lea_refs(literal));
+        let sites = image.string_refs(b"features_ui/orbs/balance_widget_card_asset.png");
         choose(sites, Survivors::One, |site| {
             let setup: Vec<Instruction> = decode(image, site, 0x20)?.into_iter().collect();
             if !setup.iter().any(|ins| ins.mnemonic() == Mnemonic::Call) {
@@ -396,11 +393,7 @@ pub fn direct_calls(image: &Image, start: usize, len: usize, through_return: boo
 }
 
 pub fn anchor(image: &Image, key: &[u8]) -> Result<usize, String> {
-    let sites: Vec<_> = image
-        .find(key)
-        .into_iter()
-        .flat_map(|addr| image.lea_refs(addr))
-        .collect();
+    let sites: Vec<_> = image.string_refs(key);
     match sites.as_slice() {
         [] => Err(format!("GPUI anchor {:?} is missing", String::from_utf8_lossy(key))),
         [site] => Ok(*site),
@@ -1080,11 +1073,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
 
     // The gear menu ids each row `settings-{page:?}`, and that Debug impl indexes its name tables unchecked.
     let mut page_names = Vec::new();
-    for site in image
-        .find(b"settings-logout")
-        .into_iter()
-        .flat_map(|logout| image.lea_refs(logout))
-    {
+    for site in image.string_refs(b"settings-logout") {
         let (start, end) = image
             .function_bounds(site)
             .ok_or("settings gear menu outside a function")?;

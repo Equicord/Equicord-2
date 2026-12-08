@@ -703,6 +703,11 @@ impl Image {
         self.refs(false, target)
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn string_refs(&self, needle: &[u8]) -> Vec<usize> {
+        self.find(needle).into_iter().flat_map(|at| self.lea_refs(at)).collect()
+    }
+
     #[allow(dead_code)]
     pub fn call_refs(&self, target: usize) -> Vec<usize> {
         self.refs(true, target)

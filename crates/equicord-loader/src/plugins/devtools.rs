@@ -67,11 +67,7 @@ fn foreground_is_ours() -> bool {
 
 // (render-gate je, bitfield getter, popout jne sites, record resolver)
 fn locate(image: &Image) -> Result<(usize, usize, Vec<usize>, Option<usize>), String> {
-    let refs: Vec<usize> = image
-        .find(b"DISCORD_DESKTOP_DEVTOOLS_OPEN")
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .collect();
+    let refs: Vec<usize> = image.string_refs(b"DISCORD_DESKTOP_DEVTOOLS_OPEN");
     let [lea] = refs.as_slice() else {
         return Err(format!("devtools: bitfield getter not unique ({} refs)", refs.len()));
     };

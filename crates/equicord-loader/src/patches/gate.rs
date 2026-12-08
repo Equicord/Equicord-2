@@ -25,11 +25,7 @@ fn access_gate(image: &Image) -> String {
 }
 
 fn access(image: &Image) -> Result<usize, String> {
-    let refs: Vec<usize> = image
-        .find(b"desktop_access_gate_blocked")
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .collect();
+    let refs: Vec<usize> = image.string_refs(b"desktop_access_gate_blocked");
     let [lea] = refs.as_slice() else {
         return Err(format!("access gate: blocked string not unique ({} refs)", refs.len()));
     };

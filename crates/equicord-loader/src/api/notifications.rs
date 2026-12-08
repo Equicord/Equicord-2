@@ -120,11 +120,7 @@ fn locate(image: &Image) -> Result<[usize; 3], String> {
             .filter(|target| !(start..end).contains(target))
             .collect()
     };
-    let sites: Vec<usize> = image
-        .find(b"DESKTOP_SECRETS_SESSION_ONLY_WARNING")
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .collect();
+    let sites: Vec<usize> = image.string_refs(b"DESKTOP_SECRETS_SESSION_ONLY_WARNING");
     let [site] = sites[..] else {
         return Err(format!("boot warning not unique ({} matches)", sites.len()));
     };

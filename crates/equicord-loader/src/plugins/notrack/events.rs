@@ -221,9 +221,8 @@ fn locate(image: &Image) -> Result<(usize, usize, Tracker), String> {
     let launch = unique(
         "launch_game tracking",
         image
-            .find(b"launch_game")
+            .string_refs(b"launch_game")
             .into_iter()
-            .flat_map(|name| image.lea_refs(name))
             .filter_map(|site| image.function_start(site))
             .filter(|&function| calls(function).contains(&gate))
             .collect(),

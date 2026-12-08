@@ -624,9 +624,8 @@ mod native {
 
     fn flags_offset(image: &Image, body: usize) -> Option<usize> {
         let mfa: Vec<usize> = image
-            .find(b"x-discord-mfa-authorization")
+            .string_refs(b"x-discord-mfa-authorization")
             .into_iter()
-            .flat_map(|at| image.lea_refs(at))
             .filter_map(|site| image.function_start(site))
             .collect();
         let mfa: std::collections::HashSet<usize> = mfa
@@ -715,11 +714,7 @@ mod native {
         let poll_sites = image.locations_at_column(b"http/src/client.rs", 22);
         let poll_sites: Vec<usize> = poll_sites.into_iter().flat_map(|at| image.lea_refs(at)).collect();
         let mut boxed = Vec::new();
-        let routes: Vec<usize> = image
-            .find(b"/users/@me/saved-messages")
-            .into_iter()
-            .flat_map(|at| image.lea_refs(at))
-            .collect();
+        let routes: Vec<usize> = image.string_refs(b"/users/@me/saved-messages");
         for &route in &routes {
             for send_bytes in callees(image, route) {
                 for boxer in callees(image, send_bytes) {
@@ -789,11 +784,7 @@ mod native {
         };
 
         // ASM: only the Error drop opens with `sub rcx, 2` and then `cmp rax, 7`, two registers.
-        let send_poll = image
-            .find(b"captcha: retry answered")
-            .into_iter()
-            .flat_map(|at| image.lea_refs(at))
-            .collect();
+        let send_poll = image.string_refs(b"captcha: retry answered");
         let send_poll = function(image, "send poll", send_poll)?;
         let mut errors: Vec<usize> = callees(image, send_poll)
             .into_iter()
@@ -813,11 +804,7 @@ mod native {
             return Err(format!("Error drop not unique ({} matches)", errors.len()));
         };
 
-        let body = image
-            .find(b"invalid Content-Type")
-            .into_iter()
-            .flat_map(|at| image.lea_refs(at))
-            .collect();
+        let body = image.string_refs(b"invalid Content-Type");
         let body = function(image, "body builder", body)?;
         let (parts_content_type, content_type) = content_types(image, body);
         Ok(Native {
@@ -848,17 +835,12 @@ mod native {
             calls.find(|target| !(start..end).contains(target))
         };
 
-        let builder = image
-            .find(b"X-Installation-ID")
-            .into_iter()
-            .flat_map(|at| image.lea_refs(at))
-            .collect();
+        let builder = image.string_refs(b"X-Installation-ID");
         let builder = function(image, "header builder", builder)?;
         let header_map = *callees(image, builder).first().ok_or("HeaderMap::new not found")?;
         let mut inserts: Vec<usize> = [&b"X-Installation-ID"[..], b"X-Fingerprint"]
             .into_iter()
-            .flat_map(|name| image.find(name))
-            .flat_map(|at| image.lea_refs(at))
+            .flat_map(|name| image.string_refs(name))
             .filter_map(first_call)
             .collect();
         inserts.sort_unstable();
@@ -869,9 +851,8 @@ mod native {
 
         // The transport turns this message into its error with a helper that only calls str::to_owned.
         let mut messages: Vec<usize> = image
-            .find(b"a host file body needs the host's transport")
+            .string_refs(b"a host file body needs the host's transport")
             .into_iter()
-            .flat_map(|at| image.lea_refs(at))
             .filter_map(first_call)
             .collect();
         messages.sort_unstable();

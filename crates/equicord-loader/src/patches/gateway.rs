@@ -60,9 +60,8 @@ extern "C-unwind" fn detour(
 
 fn frame(image: &Image) -> Result<usize, String> {
     let mut inflate: Vec<(usize, usize)> = image
-        .find(b"gateway: zstd-stream failed; reconnecting with zlib-stream")
+        .string_refs(b"gateway: zstd-stream failed; reconnecting with zlib-stream")
         .into_iter()
-        .flat_map(|at| image.lea_refs(at))
         .filter_map(|lea| image.function_bounds(lea))
         .collect();
     inflate.dedup();

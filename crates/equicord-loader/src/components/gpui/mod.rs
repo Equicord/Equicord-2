@@ -1027,7 +1027,7 @@ impl Gpui {
     }
 
     // A Mana button with a leading icon (an IconName path such as "icons/Trash.svg").
-    // A disabled button never calls click. size is Mana's Xs 0, Sm 1 or Md 2, wide fills the parent.
+    // A disabled button never calls click. wide fills the parent.
     #[allow(clippy::too_many_arguments)]
     pub fn button_with(
         &self,

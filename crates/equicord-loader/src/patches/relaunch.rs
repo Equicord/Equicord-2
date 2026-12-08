@@ -11,12 +11,6 @@ extern "system" {
     fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
 }
 
-#[cfg(windows)]
-#[link(name = "user32")]
-extern "system" {
-    fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
-}
-
 #[cfg(target_os = "linux")]
 extern "C" {
     fn kill(pid: i32, signal: i32) -> i32;
@@ -30,7 +24,6 @@ static REQUESTED: AtomicBool = AtomicBool::new(false);
 // The patched Discord.exe loads us again, and waits in DllMain until this process is gone.
 #[cfg(windows)]
 pub fn request() {
-    const WM_QUIT: u32 = 0x0012;
     if REQUESTED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -46,9 +39,8 @@ pub fn request() {
         });
         match result {
             Ok(mut child) => {
-                // SAFETY: WM_QUIT is a thread message and carries no pointers.
-                if unsafe { PostThreadMessageW(ui_thread, WM_QUIT, 0, 0) } == 0 {
-                    log(&format!("relaunch: {}", std::io::Error::last_os_error()));
+                if let Err(error) = crate::utils::sys::quit_thread(ui_thread) {
+                    log(&format!("relaunch: {error}"));
                     let _ = child.kill();
                     let _ = child.wait();
                     REQUESTED.store(false, Ordering::Relaxed);

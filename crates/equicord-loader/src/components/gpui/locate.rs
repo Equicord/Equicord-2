@@ -53,6 +53,14 @@ impl Style {
         self.put(at, [u64::from(value.to_bits()) << 32; N]);
     }
 
+    pub fn align_items(&self, align: super::Align) {
+        self.put(self.layout.align_items, align);
+    }
+
+    pub fn justify_content(&self, justify: super::Align) {
+        self.put(self.layout.justify_content, justify);
+    }
+
     pub fn width(&self, width: f32) {
         self.put(self.layout.size, (u64::from(width.to_bits()) << 32) | 2);
     }

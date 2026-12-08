@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::modal::RENDER_WINDOW;
 use super::{
-    intern, CallbackVtable, Div, Gpui, Style, Variant, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER, OVERLAY,
-    STYLE_REFINEMENT_SIZE,
+    intern, Align, CallbackVtable, Div, Gpui, Style, Variant, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER,
+    OVERLAY, STYLE_REFINEMENT_SIZE,
 };
 use crate::utils::sync::lock;
 
@@ -23,8 +23,6 @@ const THUMB: [f32; 4] = [0.0, 0.0, 1.0, 0.25];
 const CHECK: &str = "icons/CheckmarkLargeBold.svg";
 const OPTION: f32 = 32.0;
 const LIST: f32 = 180.0;
-const CENTER: u8 = 4;
-const SPACE_BETWEEN: u8 = 6;
 const GROW: u64 = (0x3f80_0000 << 32) | 1;
 
 // Selects whose option list is open, by id.
@@ -139,7 +137,7 @@ impl Gpui {
         let wide = WIDE.get_or_init(|| intern("\u{2003}".repeat(64)));
         let button = self.any_button(self.flex(self.div()), id, wide, Variant::Secondary, action, vtable);
         let layer = self.style(button, |style| {
-            style.put(style.layout.align_items, CENTER);
+            style.align_items(Align::Center);
             style.put(style.layout.position, 1u8);
             style.px::<4>(style.layout.inset, 0.0);
             style.put(style.layout.overflow, [2u8; 2]);
@@ -236,15 +234,15 @@ impl Gpui {
         let open = !disabled && lock(&OPEN).contains(id);
         let row = |choice: Option<&Choice>, text: Div, height: f32| {
             let row = self.style(self.flex(self.div()), |style| {
-                style.put(style.layout.align_items, CENTER);
-                style.put(style.layout.justify_content, SPACE_BETWEEN);
+                style.align_items(Align::Center);
+                style.justify_content(Align::SpaceBetween);
                 style.px::<1>(style.layout.size + 8, height);
                 style.px::<1>(style.layout.padding + 8, 12.0);
                 style.px::<1>(style.layout.padding + 24, 12.0);
                 style.px::<4>(style.layout.corner_radii, 4.0);
             });
             let mut label = self.style(self.flex(self.div()), |style| {
-                style.put(style.layout.align_items, CENTER);
+                style.align_items(Align::Center);
                 style.px::<2>(style.layout.gap, 8.0);
             });
             if let Some(icon) = choice.and_then(|choice| choice.icon) {
@@ -305,8 +303,8 @@ impl Gpui {
             });
             if placeholder.is_some() {
                 let mut checkbox = self.style(self.flex(self.div()), |style| {
-                    style.put(style.layout.align_items, CENTER);
-                    style.put(style.layout.justify_content, CENTER);
+                    style.align_items(Align::Center);
+                    style.justify_content(Align::Center);
                     style.put(style.layout.flex_shrink, 1u64);
                     style.px::<2>(style.layout.size, 18.0);
                     style.px::<4>(style.layout.corner_radii, 4.0);

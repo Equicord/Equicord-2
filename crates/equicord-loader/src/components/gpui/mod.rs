@@ -79,6 +79,12 @@ pub enum Size {
     Md = 2,
 }
 
+#[repr(u8)]
+pub enum Align {
+    Center = 4,
+    SpaceBetween = 6,
+}
+
 static SWITCH_CALLBACK: CallbackVtable = CallbackVtable::new(on_switch as *const c_void);
 static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const c_void);
 static BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_for as *const c_void);
@@ -1114,7 +1120,7 @@ impl Gpui {
         });
         let root = self.style(self.stack(0.0), |style| {
             style.width(1.0);
-            style.put(style.layout.align_items, 4u8);
+            style.align_items(Align::Center);
         });
         self.child(root, content)
     }
@@ -1358,8 +1364,8 @@ impl Gpui {
             let layer = self.style(self.flex(self.div()), |style| {
                 style.put(style.layout.position, 1u8);
                 style.px::<4>(style.layout.inset, 0.0);
-                style.put(style.layout.align_items, 4u8);
-                style.put(style.layout.justify_content, 4u8);
+                style.align_items(Align::Center);
+                style.justify_content(Align::Center);
             });
             let group = self.style(self.div(), |style| {
                 style.px::<1>(style.layout.size, label_width + icon_width);

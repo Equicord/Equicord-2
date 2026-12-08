@@ -15,6 +15,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::utils::files;
 use crate::utils::image::Image;
 use crate::utils::sync::lock;
 
@@ -768,10 +769,7 @@ impl Pins {
             Err(error) => panic!("{}: {error}", path.display()),
         };
         let changes = merge(&mut file, self.scope, &self.found);
-        fs::create_dir_all(path.parent().expect("a pin file has a folder")).unwrap();
-        let temporary = path.with_extension("txt.tmp");
-        fs::write(&temporary, file.render(&self.target.header)).unwrap();
-        fs::rename(&temporary, path).unwrap();
+        files::replace(path, file.render(&self.target.header)).unwrap();
         changes
     }
 }

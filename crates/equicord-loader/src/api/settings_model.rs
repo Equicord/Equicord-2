@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use serde_json::Value;
 
 use crate::home;
+use crate::utils::files;
 use crate::utils::sync::lock;
 
 // The longest text a setting holds. Every save rewrites the whole file and the
@@ -233,11 +234,7 @@ fn save(text: &str) -> std::io::Result<()> {
             "the settings.json on disk was never read, so it is not replaced",
         ));
     }
-    let d = dir();
-    fs::create_dir_all(&d)?;
-    let tmp = d.join("settings.json.tmp");
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, d.join("settings.json"))
+    files::replace(&dir().join("settings.json"), text)
 }
 
 fn save_logged(text: &str) {

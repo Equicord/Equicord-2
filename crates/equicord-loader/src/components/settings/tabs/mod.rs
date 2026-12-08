@@ -9,11 +9,7 @@ pub mod updater;
 // Writes a tab's own state file under settings/, whole or not at all. The
 // caller holds its file's lock from its read to here.
 fn store(name: &str, state: &serde_json::Value) -> std::io::Result<()> {
-    let dir = crate::home().join("settings");
-    let staged = dir.join(format!("{name}.tmp"));
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(&staged, state.to_string())?;
-    std::fs::rename(&staged, dir.join(name))
+    crate::utils::files::replace(&crate::home().join("settings").join(name), state.to_string())
 }
 
 #[cfg(test)]

@@ -235,7 +235,7 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let mut found: Vec<(usize, usize, [usize; 2], [usize; 2])> = image
+    let found: Vec<(usize, usize, [usize; 2], [usize; 2])> = image
         .find(b"failed to read the clipboard for paste: ")
         .into_iter()
         // The format template starts with the piece's length byte.
@@ -265,12 +265,7 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
         })
         .chain(from_paste_error)
         .collect();
-    found.sort_unstable();
-    found.dedup();
-    match found[..] {
-        [clipboard] => Ok(clipboard),
-        _ => Err(format!("clipboard read not unique ({} matches)", found.len())),
-    }
+    crate::utils::image::unique(found, "clipboard read")
 }
 
 fn prepare_hover(image: &Image, text_block: usize) -> Result<(usize, usize, usize, Option<usize>), String> {
@@ -485,7 +480,7 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
     )
     .named("App::notify")?;
     // Window::current_view reads the rendered view stack's len, then its ptr.
-    let mut views: Vec<[usize; 2]> = functions("Window::current_view", b"src/window.rs", 52)?
+    let views: Vec<[usize; 2]> = functions("Window::current_view", b"src/window.rs", 52)?
         .into_iter()
         .filter_map(|function| {
             let loads: Vec<usize> = body(function)
@@ -505,11 +500,7 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
             }
         })
         .collect();
-    views.sort_unstable();
-    views.dedup();
-    let [views] = views[..] else {
-        return Err(format!("Window::current_view not unique ({} matches)", views.len()));
-    };
+    let views = crate::utils::image::unique(views, "Window::current_view")?;
     // Interactivity::paint drains mouse_down_listeners first: lea of the Vec, then its len.
     let paints = functions("Interactivity::paint", b"elements/div.rs", 35)?;
     let [paint] = paints[..] else {

@@ -953,6 +953,18 @@ impl<T> Chosen<T> {
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn unique<T: Ord>(mut found: Vec<T>, name: &str) -> Result<T, String> {
+    found.sort_unstable();
+    found.dedup();
+    let count = found.len();
+    match <[T; 1]>::try_from(found) {
+        Ok([one]) => Chosen::One(one),
+        Err(_) => Chosen::Ambiguous(count),
+    }
+    .named(name)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn choose<C, T: PartialEq>(
     candidates: impl IntoIterator<Item = C>,
     survivors: Survivors,
@@ -1422,6 +1434,20 @@ mod tests {
         assert_eq!(
             choose([2, 6], Survivors::One, check).named("half"),
             Err("half not unique (2 matches)".to_owned())
+        );
+    }
+
+    #[test]
+    fn unique_counts_matches_after_dropping_repeats() {
+        use super::unique;
+        assert_eq!(unique(vec![7, 7, 7], "entry"), Ok(7));
+        assert_eq!(
+            unique(vec![9, 3, 9], "entry"),
+            Err("entry not unique (2 matches)".to_owned())
+        );
+        assert_eq!(
+            unique(Vec::<usize>::new(), "entry"),
+            Err("entry not unique (0 matches)".to_owned())
         );
     }
 

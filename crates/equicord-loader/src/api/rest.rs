@@ -65,7 +65,7 @@ mod native {
     use super::{Done, Response};
     use crate::utils::arguments::{self, Abi, Holding};
     use crate::utils::hook::Hook;
-    use crate::utils::image::Image;
+    use crate::utils::image::{unique, Image};
     use crate::{log, LogOnce};
 
     const OPTIONS_WORDS: usize = 0x298 / 8;
@@ -406,16 +406,11 @@ mod native {
     }
 
     fn function(image: &Image, name: &str, sites: Vec<usize>) -> Result<usize, String> {
-        let mut found: Vec<_> = sites
+        let found: Vec<_> = sites
             .into_iter()
             .filter_map(|site| image.function_start(site))
             .collect();
-        found.sort_unstable();
-        found.dedup();
-        match found.as_slice() {
-            [found] => Ok(*found),
-            found => Err(format!("{name} not unique ({} matches)", found.len())),
-        }
+        unique(found, name)
     }
 
     fn callees(image: &Image, function: usize) -> Vec<usize> {
@@ -456,11 +451,7 @@ mod native {
                 "reply poll writes past the {REPLY_SIZE:#x} byte answer at {at:#x}"
             ));
         }
-        stores.sort_unstable();
-        stores.dedup();
-        let [status] = stores[..] else {
-            return Err(format!("reply status store not unique ({} matches)", stores.len()));
-        };
+        let status = unique(stores, "reply status store")?;
         let bytes = status
             .checked_sub(BYTES_SIZE)
             .filter(|&bytes| bytes >= 8 && bytes % 8 == 0 && status + 2 <= REPLY_SIZE)
@@ -740,11 +731,7 @@ mod native {
                 }
             }
         }
-        boxed.sort_unstable();
-        boxed.dedup();
-        let [(send_bytes, vtable)] = boxed[..] else {
-            return Err(format!("send_bytes not unique ({} matches)", boxed.len()));
-        };
+        let (send_bytes, vtable) = unique(boxed, "send_bytes")?;
         let poll = word(vtable + 0x18).ok_or_else(|| format!("reply poll unreadable in vtable {vtable:#x}"))?;
         let reply = reply_field(image, poll)?;
         let mut sizes: Vec<usize> = routes
@@ -786,7 +773,7 @@ mod native {
         // ASM: only the Error drop opens with `sub rcx, 2` and then `cmp rax, 7`, two registers.
         let send_poll = image.string_refs(b"captcha: retry answered");
         let send_poll = function(image, "send poll", send_poll)?;
-        let mut errors: Vec<usize> = callees(image, send_poll)
+        let errors: Vec<usize> = callees(image, send_poll)
             .into_iter()
             .filter(|&target| {
                 let Some((start, end)) = image.function_bounds(target).filter(|&(start, _)| start == target) else {
@@ -798,11 +785,7 @@ mod native {
                     && code.any(|ins| ins.mnemonic() == Mnemonic::Cmp && ins.try_immediate(1).ok() == Some(7))
             })
             .collect();
-        errors.sort_unstable();
-        errors.dedup();
-        let [error_drop] = errors[..] else {
-            return Err(format!("Error drop not unique ({} matches)", errors.len()));
-        };
+        let error_drop = unique(errors, "Error drop")?;
 
         let body = image.string_refs(b"invalid Content-Type");
         let body = function(image, "body builder", body)?;
@@ -838,16 +821,12 @@ mod native {
         let builder = image.string_refs(b"X-Installation-ID");
         let builder = function(image, "header builder", builder)?;
         let header_map = *callees(image, builder).first().ok_or("HeaderMap::new not found")?;
-        let mut inserts: Vec<usize> = [&b"X-Installation-ID"[..], b"X-Fingerprint"]
+        let inserts: Vec<usize> = [&b"X-Installation-ID"[..], b"X-Fingerprint"]
             .into_iter()
             .flat_map(|name| image.string_refs(name))
             .filter_map(first_call)
             .collect();
-        inserts.sort_unstable();
-        inserts.dedup();
-        let [insert] = inserts[..] else {
-            return Err(format!("header insert not unique ({} matches)", inserts.len()));
-        };
+        let insert = unique(inserts, "header insert")?;
 
         // The transport turns this message into its error with a helper that only calls str::to_owned.
         let mut messages: Vec<usize> = image
@@ -901,18 +880,14 @@ mod native {
                 HTTP_REQUEST * 8
             ));
         }
-        let mut requests: Vec<usize> = calls
+        let requests: Vec<usize> = calls
             .iter()
             .copied()
             .filter(|&target| callees(image, target).contains(&header_map))
             .collect();
-        requests.sort_unstable();
-        requests.dedup();
-        let [request] = requests[..] else {
-            return Err(format!("default HttpRequest not unique ({} matches)", requests.len()));
-        };
+        let request = unique(requests, "default HttpRequest")?;
         // The response drop frees the HeaderMap and the body Vec, both also dropped directly there.
-        let mut drops: Vec<usize> = calls
+        let drops: Vec<usize> = calls
             .iter()
             .copied()
             .filter(|&target| match callees(image, target)[..] {
@@ -920,11 +895,7 @@ mod native {
                 _ => false,
             })
             .collect();
-        drops.sort_unstable();
-        drops.dedup();
-        let [response_drop] = drops[..] else {
-            return Err(format!("response drop not unique ({} matches)", drops.len()));
-        };
+        let response_drop = unique(drops, "response drop")?;
 
         // hyper's h1 encode calls write_headers (HeaderMap::iter, Iter::next, HeaderName::as_str,
         // Vec::extend) and its title case twin, which starts with the same three. Encode calls as_str too.
@@ -941,7 +912,7 @@ mod native {
                 })
             })
             .collect();
-        let mut writers: Vec<&Vec<usize>> = lists
+        let writers: Vec<&Vec<usize>> = lists
             .iter()
             .filter(|calls| {
                 calls.len() == 4
@@ -949,11 +920,7 @@ mod native {
                     && lists.iter().any(|twin| twin.len() > 4 && twin[..3] == calls[..3])
             })
             .collect();
-        writers.sort_unstable();
-        writers.dedup();
-        let [writer] = writers[..] else {
-            return Err(format!("write_headers not unique ({} matches)", writers.len()));
-        };
+        let writer = unique(writers, "write_headers")?;
         Ok(External {
             execute,
             request,

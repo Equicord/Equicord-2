@@ -6,7 +6,7 @@ use iced_x86::{
     OpKind, Register,
 };
 
-use crate::utils::image::{choose, Image, Survivors};
+use crate::utils::image::{choose, unique, Image, Survivors};
 
 pub static BASICS: OnceLock<Basics> = OnceLock::new();
 pub static PREPARED: OnceLock<bool> = OnceLock::new();
@@ -1106,11 +1106,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
             }
         }
     }
-    page_names.sort_unstable();
-    page_names.dedup();
-    let [(page_name, write_str)] = page_names[..] else {
-        return Err(format!("settings page name not unique ({} matches)", page_names.len()));
-    };
+    let (page_name, write_str) = unique(page_names, "settings page name")?;
 
     // The row builder, or a getter it calls, reads a u16 icon id indexed by page.
     let mut icon_tables = Vec::new();
@@ -1131,14 +1127,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
                 .then(|| lea.ip_rel_memory_address() as usize)
         }));
     }
-    icon_tables.sort_unstable();
-    icon_tables.dedup();
-    let [icon_table] = icon_tables[..] else {
-        return Err(format!(
-            "settings icon table not unique ({} matches)",
-            icon_tables.len()
-        ));
-    };
+    let icon_table = unique(icon_tables, "settings icon table")?;
     let icon_sites = image.lea_refs(icon_table);
 
     let first = icons.first().ok_or("no native icons requested")?;

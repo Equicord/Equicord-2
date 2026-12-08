@@ -15,7 +15,7 @@ use crate::api::gateway::{self, Verdict};
 use crate::api::rest;
 use crate::log;
 use crate::utils::hook::Hook;
-use crate::utils::image::{choose, Image, Survivors};
+use crate::utils::image::{choose, unique, Image, Survivors};
 
 static POLL: AtomicUsize = AtomicUsize::new(0);
 static CREATE: AtomicUsize = AtomicUsize::new(0);
@@ -297,7 +297,7 @@ fn decode(image: &Image, start: usize, end: usize) -> Decoder<'_> {
 
 // Of the poll's callees only CreateMessage::new loads "unknown", its default mobile_network_type.
 fn create_fn(image: &Image, (start, end): (usize, usize)) -> Result<usize, String> {
-    let mut found: Vec<usize> = image
+    let found: Vec<usize> = image
         .calls_in(start, end)
         .into_iter()
         .filter_map(|(_, target)| image.function_bounds(target).filter(|&(from, _)| from == target))
@@ -310,15 +310,7 @@ fn create_fn(image: &Image, (start, end): (usize, usize)) -> Result<usize, Strin
         })
         .map(|(from, _)| from)
         .collect();
-    found.sort_unstable();
-    found.dedup();
-    let [target] = found[..] else {
-        return Err(format!(
-            "messages: CreateMessage::new not unique ({} matches)",
-            found.len()
-        ));
-    };
-    Ok(target)
+    unique(found, "messages: CreateMessage::new")
 }
 
 // On its first poll the op moves the channel id within the future: the first store

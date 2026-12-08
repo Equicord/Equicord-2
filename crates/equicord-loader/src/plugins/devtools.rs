@@ -12,7 +12,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 use crate::plugins::{Dev, Plugin};
 use crate::utils::hook::Hook;
-use crate::utils::image::{choose, Image, Survivors};
+use crate::utils::image::{choose, unique, Image, Survivors};
 
 pub static PLUGIN: Plugin = define_plugin! {
     name: "DevTools",
@@ -99,12 +99,8 @@ fn locate(image: &Image) -> Result<(usize, usize, Vec<usize>, Option<usize>), St
                 }
             }
         }
-        chain.sort_unstable();
-        chain.dedup();
-        match chain[..] {
-            [(je, readiness)] => Ok((je, readiness, calls)),
-            _ => Err(format!("render gate not unique ({} matches)", chain.len())),
-        }
+        let (je, readiness) = unique(chain, "render gate")?;
+        Ok((je, readiness, calls))
     })
     .named("devtools: popout fn")?;
 

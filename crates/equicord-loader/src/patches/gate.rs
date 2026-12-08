@@ -1,7 +1,7 @@
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 use crate::utils::arm64::{self, Ins};
-use crate::utils::image::Image;
+use crate::utils::image::{unique, Image};
 
 // No file I/O, so it is safe to call from the entry point under the loader lock.
 pub fn open(image: &Image) -> String {
@@ -87,12 +87,7 @@ fn access(image: &Image) -> Result<usize, String> {
             }
         }
     }
-    found.sort_unstable();
-    found.dedup();
-    let [target] = found.as_slice() else {
-        return Err(format!("access gate: access fn not unique ({} matches)", found.len()));
-    };
-    Ok(*target)
+    unique(found, "access gate: access fn")
 }
 
 #[cfg(test)]

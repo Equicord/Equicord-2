@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::api::gateway;
 use crate::utils::arguments;
 use crate::utils::hook::Hook;
-use crate::utils::image::Image;
+use crate::utils::image::{unique, Image};
 
 type Handle = extern "C-unwind" fn(*mut u8, *mut u8, *const [usize; 2], u64, u8, *mut u8) -> *mut u8;
 const ARGUMENTS: usize = 6;
@@ -70,18 +70,14 @@ fn frame(image: &Image) -> Result<usize, String> {
     };
     // Of the inflate fn's callees only the frame handler inlines serde_json's serializer.
     let serializers = image.column_refs(b"ser.rs", 42);
-    let mut found: Vec<usize> = image
+    let found: Vec<usize> = image
         .calls_in(start, end)
         .into_iter()
         .filter_map(|(_, target)| image.function_bounds(target).filter(|&(from, _)| from == target))
         .filter(|&(from, to)| serializers.iter().any(|site| (from..to).contains(site)))
         .map(|(from, _)| from)
         .collect();
-    found.sort_unstable();
-    found.dedup();
-    let [target] = found[..] else {
-        return Err(format!("gateway: frame handler not unique ({} matches)", found.len()));
-    };
+    let target = unique(found, "gateway: frame handler")?;
     arguments::forwards(image, target, ARGUMENTS).map_err(|refusal| refusal.describe("gateway: frame handler"))?;
     Ok(target)
 }

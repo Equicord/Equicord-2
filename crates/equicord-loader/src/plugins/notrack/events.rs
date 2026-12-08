@@ -7,7 +7,7 @@ use super::BADGES;
 use crate::api::settings_model::{self, ANALYTICS};
 use crate::utils::arguments::{self, Abi, Holding};
 use crate::utils::hook::Hook;
-use crate::utils::image::{choose, Image, Survivors};
+use crate::utils::image::{choose, unique, Image, Survivors};
 
 static GATE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static TRACK_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -187,25 +187,17 @@ extern "C-unwind" fn track_thirteen_detour(
 }
 
 fn locate(image: &Image) -> Result<(usize, usize, Tracker), String> {
-    let unique = |name: &str, mut found: Vec<usize>| {
-        found.sort_unstable();
-        found.dedup();
-        match found[..] {
-            [found] => Ok(found),
-            _ => Err(format!("notrack: {name} not unique ({} matches)", found.len())),
-        }
-    };
     let lists = image
         .find(b"session_start_client")
         .into_iter()
         .flat_map(|name| image.pointer_refs(name))
         .filter(|&entry| image.read(entry + 8, 8) == Some(&20usize.to_le_bytes()[..]));
     let gate = unique(
-        "event gate",
         lists
             .flat_map(|list| image.lea_refs(list))
             .filter_map(|site| image.function_start(site))
             .collect(),
+        "notrack: event gate",
     )?;
     // The Linux build calls through GOT slots as well as directly.
     let calls = |function: usize| {
@@ -219,13 +211,13 @@ fn locate(image: &Image) -> Result<(usize, usize, Tracker), String> {
             .collect::<Vec<_>>()
     };
     let launch = unique(
-        "launch_game tracking",
         image
             .string_refs(b"launch_game")
             .into_iter()
             .filter_map(|site| image.function_start(site))
             .filter(|&function| calls(function).contains(&gate))
             .collect(),
+        "notrack: launch_game tracking",
     )?;
     let asks_gate = |target: usize| -> Result<usize, String> {
         let called = calls(target);

@@ -1,4 +1,4 @@
-import type { Channel, PrivateCall, RecipientChange } from "./channel";
+import type { PrivateCall, RecipientChange, WireChannel } from "./channel";
 import type { GatewayGuild, GuildDelete } from "./guild";
 import type { Snowflake } from "./ids";
 import type { Message, MessageUpdate } from "./message";
@@ -24,8 +24,8 @@ declare global {
             TYPING_START: TypingStart;
             GUILD_CREATE: GatewayGuild;
             GUILD_DELETE: GuildDelete;
-            CHANNEL_CREATE: Channel;
-            CHANNEL_DELETE: Channel;
+            CHANNEL_CREATE: WireChannel;
+            CHANNEL_DELETE: WireChannel;
             CHANNEL_RECIPIENT_REMOVE: RecipientChange;
             RELATIONSHIP_ADD: Relationship;
             RELATIONSHIP_UPDATE: Relationship;

@@ -1,4 +1,4 @@
-import { ChannelType, RelationshipType, Route, type Channel, type GatewayGuild, type GuildDelete, type RecipientChange, type Relationship, type RemovedRelationship } from "../shared/discord";
+import { ChannelType, RelationshipType, Route, type GatewayGuild, type GuildDelete, type RecipientChange, type Relationship, type RemovedRelationship, type WireChannel } from "../shared/discord";
 
 const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
 
@@ -55,7 +55,7 @@ function gone(old: Record<string, string>, has: (id: string) => boolean, text: (
     }
 }
 
-function groupName(group: Channel) {
+function groupName(group: WireChannel) {
     return group.name || (group.recipients ?? []).map(r => r.username).join(", ");
 }
 
@@ -136,12 +136,12 @@ definePlugin({
             save();
             if (settings.store.servers) notify(`You were removed from the server ${name}.`);
         },
-        CHANNEL_CREATE(channel: Channel) {
+        CHANNEL_CREATE(channel: WireChannel) {
             if (channel.type !== ChannelType.GroupDm) return;
             lists.groups[channel.id] = groupName(channel);
             save();
         },
-        CHANNEL_DELETE({ id, type }: Channel) {
+        CHANNEL_DELETE({ id, type }: WireChannel) {
             if (type === ChannelType.GroupDm) leftGroup(id);
         },
         CHANNEL_RECIPIENT_REMOVE({ channel_id, user }: RecipientChange) {

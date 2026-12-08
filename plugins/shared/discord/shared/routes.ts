@@ -1,4 +1,4 @@
-import type { Channel } from "./channel";
+import type { WireChannel } from "./channel";
 import type { Guild } from "./guild";
 import type { Relationship } from "./relationship";
 import type { User } from "./user";
@@ -15,7 +15,7 @@ declare global {
         interface GetRoutes {
             [Route.CurrentUser]: User;
             [Route.CurrentUserGuilds]: Guild[];
-            [Route.CurrentUserChannels]: Channel[];
+            [Route.CurrentUserChannels]: WireChannel[];
             [Route.CurrentUserRelationships]: Relationship[];
         }
     }

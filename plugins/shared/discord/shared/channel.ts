@@ -5,7 +5,7 @@ export const enum ChannelType {
     GroupDm = 3,
 }
 
-export interface Channel {
+export interface WireChannel {
     id: Snowflake;
     type: number;
     name?: string | null;

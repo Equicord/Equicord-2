@@ -147,6 +147,13 @@ declare namespace Equicord {
 
     type Request = <T = any>(options: RequestOptions | string) => Promise<Response<T>>;
 
+    /** API path to the body a GET of it answers. Empty here, declarations elsewhere fill it in. A path not listed gets any. */
+    interface GetRoutes {}
+
+    interface Get extends Request {
+        <K extends keyof GetRoutes>(url: K): Promise<Response<GetRoutes[K]>>;
+    }
+
     interface FetchInit {
         method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
         headers?: Record<string, string>;
@@ -203,7 +210,7 @@ declare const equicord: {
     };
     /** Rejects when the status is not 2xx. The error has the response fields on it. */
     readonly RestAPI: {
-        readonly get: Equicord.Request;
+        readonly get: Equicord.Get;
         readonly post: Equicord.Request;
         readonly put: Equicord.Request;
         readonly patch: Equicord.Request;

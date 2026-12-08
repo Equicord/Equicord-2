@@ -1,4 +1,4 @@
-import { ChannelType, RelationshipType, Route, type Channel, type GatewayGuild, type Guild, type GuildDelete, type RecipientChange, type Relationship, type RemovedRelationship } from "../shared/discord";
+import { ChannelType, RelationshipType, Route, type Channel, type GatewayGuild, type GuildDelete, type RecipientChange, type Relationship, type RemovedRelationship } from "../shared/discord";
 
 const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
 
@@ -79,14 +79,17 @@ async function syncAndRunChecks() {
     if (checking) return;
     checking = true;
     try {
-        const [user, guilds, channels, relationships] = await Promise.all(
-            [Route.CurrentUser, Route.CurrentUserGuilds, Route.CurrentUserChannels, Route.CurrentUserRelationships].map(url => RestAPI.get(url)),
-        );
-        me = user.body.id as string;
+        const [user, guilds, channels, relationships] = await Promise.all([
+            RestAPI.get(Route.CurrentUser),
+            RestAPI.get(Route.CurrentUserGuilds),
+            RestAPI.get(Route.CurrentUserChannels),
+            RestAPI.get(Route.CurrentUserRelationships),
+        ]);
+        me = user.body.id;
         const old = storage.get<Lists | undefined>(me);
         lists = {
-            guilds: Object.fromEntries(guilds.body.map((guild: Guild) => [guild.id, guild.name])),
-            groups: Object.fromEntries(channels.body.filter((channel: Channel) => channel.type === ChannelType.GroupDm).map((group: Channel) => [group.id, groupName(group)])),
+            guilds: Object.fromEntries(guilds.body.map(guild => [guild.id, guild.name])),
+            groups: Object.fromEntries(channels.body.filter(channel => channel.type === ChannelType.GroupDm).map(group => [group.id, groupName(group)])),
             friends: {},
             requests: {},
         };
@@ -98,7 +101,7 @@ async function syncAndRunChecks() {
         if (settings.store.servers) gone(old.guilds, id => id in lists.guilds, name => `You are no longer in the server ${name}.`);
         if (settings.store.friends) gone(old.friends, id => id in lists.friends, name => `You are no longer friends with ${name}.`);
         if (settings.store.friendRequestCancels) {
-            const kept = new Set(relationships.body.filter((r: Relationship) => [RelationshipType.Friend, RelationshipType.Blocked, RelationshipType.IncomingRequest, RelationshipType.OutgoingRequest].includes(r.type)).map((r: Relationship) => r.id));
+            const kept = new Set(relationships.body.filter(r => [RelationshipType.Friend, RelationshipType.Blocked, RelationshipType.IncomingRequest, RelationshipType.OutgoingRequest].includes(r.type)).map(r => r.id));
             gone(old.requests, id => kept.has(id), name => `Friend request from ${name} has been revoked.`);
         }
     } catch (e) {

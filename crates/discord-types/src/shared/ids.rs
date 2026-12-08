@@ -4,7 +4,6 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::str::FromStr;
 
-pub const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 pub const TIMESTAMP_SHIFT: u32 = 22;
 
 pub enum UserMarker {}
@@ -44,10 +43,6 @@ impl<M> Id<M> {
 
     pub const fn millis_since_discord_epoch(self) -> u64 {
         self.value >> TIMESTAMP_SHIFT
-    }
-
-    pub const fn unix_millis(self) -> u64 {
-        self.millis_since_discord_epoch() + DISCORD_EPOCH
     }
 }
 
@@ -153,8 +148,6 @@ mod tests {
     fn the_timestamp_comes_from_the_top_bits_after_the_discord_epoch() {
         let owner = UserId::new(390884143749136386);
         assert_eq!(owner.millis_since_discord_epoch(), 93194042146);
-        assert_eq!(owner.unix_millis(), 1513264442146);
         assert_eq!(UserId::new(1).millis_since_discord_epoch(), 0);
-        assert_eq!(UserId::new(1).unix_millis(), 1420070400000);
     }
 }

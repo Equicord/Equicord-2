@@ -179,6 +179,42 @@ impl std::fmt::Display for SetupError {
 }
 
 #[cfg(windows)]
+#[derive(Debug, PartialEq)]
+enum Done {
+    Patched { from: DependentFlags, to: DependentFlags },
+    AlreadyAllowsAppDir,
+    Installed,
+    Restored(DependentFlags),
+    OtherFlags(DependentFlags),
+    OtherBuild,
+    NoRecord,
+    Uninstalled,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for Done {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Done::Patched { from, to } => write!(f, "DependentLoadFlags {:#06x} -> {:#06x}", from.0, to.0),
+            Done::AlreadyAllowsAppDir => write!(f, "DependentLoadFlags already allows the app dir"),
+            Done::Installed => write!(f, "installed. Launch Discord Phoenix normally."),
+            Done::Restored(flags) => write!(f, "restored DependentLoadFlags to {:#06x}", flags.0),
+            Done::OtherFlags(flags) => write!(
+                f,
+                "Discord.exe has other DependentLoadFlags ({:#06x}) than the install wrote, left its DependentLoadFlags alone",
+                flags.0
+            ),
+            Done::OtherBuild => write!(
+                f,
+                "Discord.exe is not the build that was patched, left its DependentLoadFlags alone"
+            ),
+            Done::NoRecord => write!(f, "no install record, left DependentLoadFlags as it is"),
+            Done::Uninstalled => write!(f, "uninstalled."),
+        }
+    }
+}
+
+#[cfg(windows)]
 fn app_dir() -> Result<std::path::PathBuf, SetupError> {
     let local = std::env::var_os("LOCALAPPDATA").ok_or(SetupError::NoLocalAppData)?;
     Ok(std::path::PathBuf::from(local).join("DiscordPhoenix").join("app"))
@@ -322,7 +358,7 @@ fn remove_if_present(path: &std::path::Path, what: &'static str) -> Result<(), S
 }
 
 #[cfg(windows)]
-fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Vec<String>, SetupError> {
+fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Vec<Done>, SetupError> {
     if !loader.is_file() {
         return Err(SetupError::LoaderMissing(loader.to_owned()));
     }
@@ -352,16 +388,16 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Vec<String
         .map_err(|err| SetupError::Write("equicord-loadcfg.bak", err))?;
         let patched = val.with_app_dir();
         write_flags(&mut patching, off, patched)?;
-        done.push(format!("DependentLoadFlags {:#06x} -> {:#06x}", val.0, patched.0));
+        done.push(Done::Patched { from: val, to: patched });
     } else {
-        done.push("DependentLoadFlags already allows the app dir".to_owned());
+        done.push(Done::AlreadyAllowsAppDir);
     }
-    done.push("installed. Launch Discord Phoenix normally.".to_owned());
+    done.push(Done::Installed);
     Ok(done)
 }
 
 #[cfg(windows)]
-fn uninstall(app: &std::path::Path) -> Result<Vec<String>, SetupError> {
+fn uninstall(app: &std::path::Path) -> Result<Vec<Done>, SetupError> {
     let exe = phoenix_exe(app);
     let bak = app.join("equicord-loadcfg.bak");
     if !exe.is_file() {
@@ -377,28 +413,23 @@ fn uninstall(app: &std::path::Path) -> Result<Vec<String>, SetupError> {
         match load_flags(&exe) {
             Some(now) if saved.was_patched_into(&now) => {
                 write_flags(&mut patching, now.offset, saved.value)?;
-                done.push(format!("restored DependentLoadFlags to {:#06x}", saved.value.0));
+                done.push(Done::Restored(saved.value));
             }
             Some(now) if (now.offset, now.value) == (saved.offset, saved.value) => {}
-            Some(now) if saved.same_place(&now) => done.push(format!(
-                "Discord.exe has other DependentLoadFlags ({:#06x}) than the install wrote, left its DependentLoadFlags alone",
-                now.value.0
-            )),
-            Some(_) => {
-                done.push("Discord.exe is not the build that was patched, left its DependentLoadFlags alone".to_owned())
-            }
+            Some(now) if saved.same_place(&now) => done.push(Done::OtherFlags(now.value)),
+            Some(_) => done.push(Done::OtherBuild),
             None => return Err(SetupError::LoadFlagsNotFound),
         }
     } else if load_flags(&exe).is_some_and(|now| now.value.allows_app_dir()) {
-        done.push("no install record, left DependentLoadFlags as it is".to_owned());
+        done.push(Done::NoRecord);
     }
     remove_if_present(&bak, "equicord-loadcfg.bak")?;
-    done.push("uninstalled.".to_owned());
+    done.push(Done::Uninstalled);
     Ok(done)
 }
 
 #[cfg(windows)]
-fn report(result: Result<Vec<String>, SetupError>) {
+fn report(result: Result<Vec<Done>, SetupError>) {
     match result {
         Ok(done) => done.iter().for_each(|line| println!("equicord-inject: {line}")),
         Err(err) => fail(err),
@@ -600,7 +631,16 @@ mod tests {
         let shipped = shipped();
         let (app, loader) = app_with("roundtrip", &shipped);
 
-        install(&app, &loader).unwrap();
+        assert_eq!(
+            install(&app, &loader).unwrap(),
+            [
+                Done::Patched {
+                    from: DependentFlags(SHIPPED_FLAGS),
+                    to: DependentFlags(0x0A00)
+                },
+                Done::Installed
+            ]
+        );
         let mut patched = shipped.clone();
         patched[0x205E..0x2060].copy_from_slice(&0x0A00u16.to_le_bytes());
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), patched);
@@ -610,13 +650,19 @@ mod tests {
             RECORD
         );
 
-        install(&app, &loader).unwrap();
+        assert_eq!(
+            install(&app, &loader).unwrap(),
+            [Done::AlreadyAllowsAppDir, Done::Installed]
+        );
         assert_eq!(
             std::fs::read_to_string(app.join("equicord-loadcfg.bak")).unwrap(),
             RECORD
         );
 
-        uninstall(&app).unwrap();
+        assert_eq!(
+            uninstall(&app).unwrap(),
+            [Done::Restored(DependentFlags(SHIPPED_FLAGS)), Done::Uninstalled]
+        );
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);
         assert!(!app.join("version.dll").exists());
         assert!(!app.join("equicord-loadcfg.bak").exists());
@@ -673,27 +719,58 @@ mod tests {
     #[test]
     fn uninstall_does_not_write_into_another_build() {
         let later_builds = [
-            discord_exe(BUILD + 1, 0x3400, SHIPPED_FLAGS),
-            discord_exe(BUILD + 1, 0x3400, 0x0A00),
-            discord_exe(BUILD + 1, 0x3010, 0x0A00),
-            discord_exe(BUILD, 0x3010, 0x0100),
+            (discord_exe(BUILD + 1, 0x3400, SHIPPED_FLAGS), Done::OtherBuild),
+            (discord_exe(BUILD + 1, 0x3400, 0x0A00), Done::OtherBuild),
+            (discord_exe(BUILD + 1, 0x3010, 0x0A00), Done::OtherBuild),
+            (
+                discord_exe(BUILD, 0x3010, 0x0100),
+                Done::OtherFlags(DependentFlags(0x0100)),
+            ),
         ];
-        for (case, updated) in later_builds.iter().enumerate() {
+        for (case, (updated, left_alone)) in later_builds.into_iter().enumerate() {
             let (app, loader) = app_with(&format!("updated-{case}"), &shipped());
             install(&app, &loader).unwrap();
-            std::fs::write(app.join("Discord.exe"), updated).unwrap();
+            std::fs::write(app.join("Discord.exe"), &updated).unwrap();
 
-            let done = uninstall(&app).unwrap();
-            assert_eq!(&std::fs::read(app.join("Discord.exe")).unwrap(), updated, "case {case}");
-            assert!(
-                done.iter()
-                    .any(|line| line.contains("left its DependentLoadFlags alone")),
-                "case {case}"
-            );
+            assert_eq!(uninstall(&app).unwrap(), [left_alone, Done::Uninstalled], "case {case}");
+            assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), updated, "case {case}");
             assert!(!app.join("version.dll").exists());
             assert!(!app.join("equicord-loadcfg.bak").exists());
             std::fs::remove_dir_all(&app).unwrap();
         }
+    }
+
+    #[test]
+    fn every_outcome_reads_as_the_injector_prints_it() {
+        let said: Vec<String> = [
+            Done::Patched {
+                from: DependentFlags(0x0800),
+                to: DependentFlags(0x0A00),
+            },
+            Done::AlreadyAllowsAppDir,
+            Done::Installed,
+            Done::Restored(DependentFlags(0x0800)),
+            Done::OtherFlags(DependentFlags(0x0100)),
+            Done::OtherBuild,
+            Done::NoRecord,
+            Done::Uninstalled,
+        ]
+        .iter()
+        .map(Done::to_string)
+        .collect();
+        assert_eq!(
+            said,
+            [
+                "DependentLoadFlags 0x0800 -> 0x0a00",
+                "DependentLoadFlags already allows the app dir",
+                "installed. Launch Discord Phoenix normally.",
+                "restored DependentLoadFlags to 0x0800",
+                "Discord.exe has other DependentLoadFlags (0x0100) than the install wrote, left its DependentLoadFlags alone",
+                "Discord.exe is not the build that was patched, left its DependentLoadFlags alone",
+                "no install record, left DependentLoadFlags as it is",
+                "uninstalled.",
+            ]
+        );
     }
 
     #[test]

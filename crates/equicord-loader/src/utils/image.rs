@@ -353,14 +353,19 @@ impl Image {
             }
             take(rest, len).map(<[u8]>::to_vec)
         }
+        let rva = |value: u32| {
+            ((value as usize) < self.size)
+                .then_some(Rva(value))
+                .ok_or(MalformedAnswers)
+        };
         let mut rest = saved.strip_prefix(ANSWERS_MAGIC).ok_or(MalformedAnswers)?;
         let mut known = BTreeMap::new();
         while !rest.is_empty() {
             let query = match take(&mut rest, 1)?[0] {
                 0 => Query::Find(bytes(&mut rest)?),
-                1 => Query::Lea(Rva(int(&mut rest)?)),
-                2 => Query::Call(Rva(int(&mut rest)?)),
-                3 => Query::Pointed(Rva(int(&mut rest)?), bytes(&mut rest)?),
+                1 => Query::Lea(rva(int(&mut rest)?)?),
+                2 => Query::Call(rva(int(&mut rest)?)?),
+                3 => Query::Pointed(rva(int(&mut rest)?)?, bytes(&mut rest)?),
                 4 => Query::Code(bytes(&mut rest)?),
                 5 => Query::Column(int(&mut rest)?, bytes(&mut rest)?),
                 _ => return Err(MalformedAnswers),
@@ -373,8 +378,8 @@ impl Image {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|&hit| Rva(u32::from_le_bytes(hit)))
-                .collect();
+                .map(|&hit| rva(u32::from_le_bytes(hit)))
+                .collect::<Result<_, _>>()?;
             if !hits.is_sorted_by(|a, b| a < b)
                 || known
                     .insert(
@@ -504,7 +509,9 @@ impl Image {
         }
         let mut answers = lock(&self.index.answers);
         if answers.known.len() < ANSWERS_MAX || answers.known.contains_key(&query) {
-            let hits = hits.iter().map(|&at| Rva((at - self.base) as u32)).collect();
+            let Some(hits) = hits.iter().map(|&at| self.rva(at)).collect() else {
+                return;
+            };
             answers.known.insert(
                 query,
                 Answer {
@@ -1492,6 +1499,8 @@ mod tests {
             &[1u8, 0, 0x21, 0, 0, 2, 0, 0, 0, 0x40, 0x10, 0, 0, 0x40, 0x10, 0, 0][..],
         ]
         .concat();
+        let hit_past_the_end = [&saved[..5], &[1u8, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x30, 0, 0][..]].concat();
+        let target_past_the_end = [&saved[..5], &[1u8, 0, 0x30, 0, 0, 0, 0, 0, 0][..]].concat();
         let outside_literals = [
             &saved[..5],
             &[0u8, 2, 0, 0, 0, b'P', b'E', 1, 0, 0, 0, 0x80, 0, 0, 0][..],
@@ -1502,6 +1511,8 @@ mod tests {
             &wrong_magic[..],
             &unknown_kind[..],
             &huge_count[..],
+            &hit_past_the_end[..],
+            &target_past_the_end[..],
             &b""[..],
         ] {
             assert_eq!(image.restore(bad), Err(super::MalformedAnswers));

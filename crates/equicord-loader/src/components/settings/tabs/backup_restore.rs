@@ -177,12 +177,12 @@ pub(super) const IMPORT_LIMIT: u64 = 8 << 20;
 // The dialogs pump messages, so they run off the GPUI thread.
 // Plugins covers the plugin settings, All adds the top-level toggles.
 #[derive(Clone, Copy)]
-enum Scope {
+pub(super) enum Scope {
     All,
     Plugins,
 }
 
-fn keys(scope: Scope) -> impl Iterator<Item = (String, Literal)> {
+pub(super) fn keys(scope: Scope) -> impl Iterator<Item = (String, Literal)> {
     let toggles = match scope {
         Scope::All => TOGGLES.as_slice(),
         Scope::Plugins => &[],

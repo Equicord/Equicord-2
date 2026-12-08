@@ -4,12 +4,13 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use super::backup_restore::Scope;
 use super::{CENTER, DANGER, DANGER_SECONDARY, LINK, MEDIUM, MUTED, PRIMARY, RED, SECONDARY, YELLOW};
 use crate::api::rest::{self, Response, RestError};
-use crate::api::settings_model::{self, Literal, TOGGLES};
+use crate::api::settings_model::{self, Literal};
 use crate::components::gpui::{intern, Ask, Choice, Div, Gpui};
 use crate::utils::sync::lock;
-use crate::{home, log, plugins};
+use crate::{home, log};
 
 const AUTHENTICATED: &str = "cloud.authenticated";
 const SYNC: &str = "cloud.settingsSync";
@@ -237,10 +238,7 @@ fn escape(text: &str) -> String {
 }
 
 fn keys() -> impl Iterator<Item = (String, Literal)> {
-    TOGGLES
-        .iter()
-        .map(|t| (t.key.to_owned(), Literal::Bool(t.default)))
-        .chain(plugins::setting_keys())
+    super::backup_restore::keys(Scope::All)
 }
 
 #[derive(Debug, PartialEq)]

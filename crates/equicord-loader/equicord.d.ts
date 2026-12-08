@@ -203,10 +203,8 @@ declare const equicord: {
     };
     /** Both return a function that removes the handler. Handlers are removed when the plugin stops. */
     readonly gateway: {
-        on<K extends keyof Equicord.GatewayEvents>(event: K, handler: Equicord.Listener<Equicord.GatewayEvents[K]>): () => void;
-        on(event: string, handler: Equicord.Listener): () => void;
-        before<K extends keyof Equicord.GatewayEvents>(event: K, handler: Equicord.Interceptor<Equicord.GatewayEvents[K]>): () => void;
-        before(event: string, handler: Equicord.Interceptor): () => void;
+        on<E extends string>(event: E, handler: Equicord.Listener<E extends keyof Equicord.GatewayEvents ? Equicord.GatewayEvents[E] : any>): () => void;
+        before<E extends string>(event: E, handler: Equicord.Interceptor<E extends keyof Equicord.GatewayEvents ? Equicord.GatewayEvents[E] : any>): () => void;
     };
     /** Rejects when the status is not 2xx. The error has the response fields on it. */
     readonly RestAPI: {

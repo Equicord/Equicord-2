@@ -455,11 +455,13 @@ fn load(image: &Image, func: usize, base: Register) -> Result<usize, String> {
 fn immediate(image: &Image, func: usize, register: Register) -> Result<usize, String> {
     decode(image, func, 0x150)?
         .into_iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == register && ins.op1_kind() == OpKind::Immediate32
-        })
-        .map(|ins| ins.immediate32() as usize)
+        .find_map(|ins| mov_imm32(&ins, register))
         .ok_or_else(|| "GPUI setter size missing".to_owned())
+}
+
+pub(super) fn mov_imm32(ins: &Instruction, register: Register) -> Option<usize> {
+    (ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == register && ins.op1_kind() == OpKind::Immediate32)
+        .then(|| ins.immediate32() as usize)
 }
 
 fn callback_layout(image: &Image, setter: usize) -> Result<(usize, usize), String> {

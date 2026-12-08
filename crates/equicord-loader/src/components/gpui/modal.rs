@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use super::locate::{abi, branch_target, call_target};
+use super::locate::{abi, branch_target, call_target, mov_imm32};
 use super::{
     anchor, direct_calls, keep, Callback, CallbackVtable, Div, Gpui, SharedString, Size, StrAction, Variant, BASICS,
     CONTROLS,
@@ -843,11 +843,7 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
     let into_any = *into_any;
     let copied_len = |setter: usize| {
         code(image, setter, 0x100).ok()?.windows(4).find_map(|copy| {
-            (copy[0].mnemonic() == Mnemonic::Mov
-                && copy[0].op0_register() == args32[2]
-                && copy[0].op1_kind() == OpKind::Immediate32
-                && copy[1..].iter().any(|ins| ins.mnemonic() == Mnemonic::Call))
-            .then(|| copy[0].immediate32() as usize)
+            mov_imm32(&copy[0], args32[2]).filter(|_| copy[1..].iter().any(|ins| ins.mnemonic() == Mnemonic::Call))
         })
     };
     let (flag, source, avatar_len) = setters
@@ -1119,12 +1115,7 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
         .ok_or("FieldState value field missing")?;
     let field_size = setter
         .iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_register() == Register::ECX
-                && ins.op1_kind() == OpKind::Immediate32
-        })
-        .map(|ins| ins.immediate32() as usize)
+        .find_map(|ins| mov_imm32(ins, Register::ECX))
         .ok_or("FieldState size missing")?;
     let (input_new, input_child) = match anchor(image, b"ti-helper") {
         // Discord's text input story: its three fields, the layout, TextInput::new, label,
@@ -1149,13 +1140,8 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
                 .flat_map(|name| image.lea_refs(name))
                 .filter_map(|site| image.function_start(site))
                 .filter(|&start| {
-                    code(image, start, 0x20).is_ok_and(|code| {
-                        code.iter().any(|ins| {
-                            ins.mnemonic() == Mnemonic::Mov
-                                && ins.op0_register() == args32[2]
-                                && ins.op1_kind() == OpKind::Immediate32
-                        })
-                    })
+                    code(image, start, 0x20)
+                        .is_ok_and(|code| code.iter().any(|ins| mov_imm32(ins, args32[2]).is_some()))
                 })
                 .collect();
             let [into_any] = into_any[..] else {
@@ -1204,10 +1190,7 @@ fn text_input_size(image: &Image, input_child: usize) -> Result<usize, String> {
         .ok_or("TextInput into AnyElement missing")?;
     code(image, into_any, 0x20)?
         .iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == args32[2] && ins.op1_kind() == OpKind::Immediate32
-        })
-        .map(|ins| ins.immediate32() as usize)
+        .find_map(|ins| mov_imm32(ins, args32[2]))
         .ok_or_else(|| "TextInput size missing".to_owned())
 }
 
@@ -1220,12 +1203,7 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
     let moves_state = code(image, setter, 0x180)?
         .iter()
         .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-        .any(|ins| {
-            ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_register() == Register::ECX
-                && ins.op1_kind() == OpKind::Immediate32
-                && ins.immediate32() as usize == inputs.field_size
-        });
+        .any(|ins| copies(ins, inputs.field_size));
     match setter != inputs.field_value && moves_state {
         true => Ok(setter),
         false => Err("FieldState placeholder setter not found".to_owned()),
@@ -1307,12 +1285,8 @@ fn modal_into_any(image: &Image, args32: [Register; 4]) -> Result<(usize, usize)
             .ok_or("no call before the type name")?;
         body[..copy]
             .iter()
-            .find(|ins| {
-                ins.mnemonic() == Mnemonic::Mov
-                    && ins.op0_register() == args32[2]
-                    && ins.op1_kind() == OpKind::Immediate32
-            })
-            .map(|ins| (start, ins.immediate32() as usize))
+            .find_map(|ins| mov_imm32(ins, args32[2]))
+            .map(|size| (start, size))
             .ok_or_else(|| "no copy size before the first call".to_owned())
     })
     .named("Modal into AnyElement")
@@ -1336,10 +1310,7 @@ fn modal_methods(image: &Image, modal_size: usize) -> Result<Vec<usize>, String>
 }
 
 fn copies(ins: &Instruction, size: usize) -> bool {
-    ins.mnemonic() == Mnemonic::Mov
-        && ins.op0_register() == Register::ECX
-        && ins.op1_kind() == OpKind::Immediate32
-        && ins.immediate32() as usize == size
+    mov_imm32(ins, Register::ECX) == Some(size)
 }
 
 fn modal_child(

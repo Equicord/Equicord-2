@@ -369,12 +369,7 @@ fn prepare_hover(image: &Image, text_block: usize) -> Result<Hover, String> {
             image
                 .decoder(start, end - start)?
                 .into_iter()
-                .any(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && ins.op0_register() == args[2]
-                        && ins.op1_kind() == OpKind::Immediate32
-                        && ins.immediate32() as usize == STYLE_REFINEMENT_SIZE
-                })
+                .any(|ins| locate::mov_imm32(&ins, args[2]) == Some(STYLE_REFINEMENT_SIZE))
                 .then_some(default)
         })
         .collect();

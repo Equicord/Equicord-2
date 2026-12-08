@@ -18,10 +18,7 @@ mod tests {
 
     #[test]
     fn a_state_file_that_cannot_be_written_keeps_its_old_content() {
-        let _lock = crate::utils::sync::lock(&crate::api::settings_model::tests::LOCK);
-        let home = std::env::temp_dir().join(format!("eq-state-test-{}", std::process::id()));
-        std::env::set_var("EQUICORD_HOME", &home);
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::api::settings_model::tests::Home::new("state");
         let file = home.join("settings").join("made-up.json");
 
         super::store("made-up.json", &json!({ "written": 1 })).unwrap();
@@ -31,6 +28,5 @@ mod tests {
         std::fs::create_dir_all(home.join("settings").join("made-up.json.tmp")).unwrap();
         assert!(super::store("made-up.json", &json!({ "written": 2 })).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"written":1}"#);
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

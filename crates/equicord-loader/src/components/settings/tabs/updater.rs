@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::api::{notifications, rest, settings_model};
+use crate::api::settings_model::{self, AUTO_UPDATE, AUTO_UPDATE_NOTIFICATION};
+use crate::api::{notifications, rest};
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::log;
 
@@ -79,7 +80,7 @@ fn set(state: State) {
         _ => false,
     };
     *lock(&STATE) = state;
-    if notify && settings_model::get("autoUpdateNotification") {
+    if notify && AUTO_UPDATE_NOTIFICATION.get() {
         notifications::show("Equicord has been updated!");
     }
 }
@@ -208,7 +209,7 @@ fn finish(state: State) {
     set(state);
     if !outdated || !AUTO.load(Ordering::Relaxed) {
         AUTO.store(false, Ordering::Relaxed);
-    } else if settings_model::get("autoUpdate") && !cfg!(feature = "dev") {
+    } else if AUTO_UPDATE.get() && !cfg!(feature = "dev") {
         update();
     } else {
         AUTO.store(false, Ordering::Relaxed);
@@ -444,7 +445,7 @@ pub fn start() {
             }
         }
     }
-    if cfg!(feature = "dev") && !settings_model::get("autoUpdate") {
+    if cfg!(feature = "dev") && !AUTO_UPDATE.get() {
         return;
     }
     AUTO.store(true, Ordering::Relaxed);
@@ -479,7 +480,7 @@ pub fn render(g: &Gpui) -> Div {
             } else {
                 "When enabled, Equicord will automatically download and install updates in the background without asking for confirmation. You'll need to restart Discord to apply the changes."
             },
-            settings_model::get("autoUpdate"),
+            AUTO_UPDATE.get(),
             settings_model::set,
         ),
     );
@@ -489,8 +490,8 @@ pub fn render(g: &Gpui) -> Div {
             "autoUpdateNotification",
             "Get notified when an automatic update completes",
             "Receive a notification when Equicord finishes downloading an update in the background, so you know when to restart Discord.",
-            settings_model::get("autoUpdateNotification"),
-            !settings_model::get("autoUpdate"),
+            AUTO_UPDATE_NOTIFICATION.get(),
+            !AUTO_UPDATE.get(),
             settings_model::set,
         ),
     );

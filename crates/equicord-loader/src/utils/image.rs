@@ -43,10 +43,20 @@ struct Index {
 }
 
 #[derive(Clone, Copy)]
-struct Build {
+pub struct Build {
     stamp: u32,
     size: u32,
     checksum: u32,
+}
+
+impl Build {
+    pub fn cache_name(self) -> String {
+        format!("{SEARCH_RULES:08x}-{}", self.pin_name())
+    }
+
+    pub fn pin_name(self) -> String {
+        format!("{:08x}-{:08x}-{:08x}", self.stamp, self.size, self.checksum)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -304,13 +314,8 @@ impl Image {
             .map(|(start, bytes)| &bytes[addr - start..end - start])
     }
 
-    pub fn build(&self) -> Option<String> {
-        self.build.map(|build| {
-            format!(
-                "{SEARCH_RULES:08x}-{:08x}-{:08x}-{:08x}",
-                build.stamp, build.size, build.checksum
-            )
-        })
+    pub fn build(&self) -> Option<Build> {
+        self.build
     }
 
     pub fn restore(&self, saved: &[u8]) -> Result<usize, MalformedAnswers> {
@@ -1323,7 +1328,7 @@ mod tests {
     fn saved_answers_are_reused_only_while_the_bytes_still_agree() {
         let mut first = amd64_image(0x2100);
         let image = loaded(&mut first);
-        assert!(image.build().unwrap().ends_with("-60000001-00003000-00000000"));
+        assert_eq!(image.build().unwrap().pin_name(), "60000001-00003000-00000000");
         assert_eq!(image.find(b"anchor"), [image.base + 0x2100]);
         assert_eq!(image.lea_refs(image.base + 0x2100), [image.base + 0x1040]);
         assert_eq!(image.pointer_refs(image.base + 0x2100), [image.base + 0x2208]);

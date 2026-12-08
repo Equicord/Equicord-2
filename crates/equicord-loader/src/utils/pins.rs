@@ -434,11 +434,10 @@ fn macho_uuid(image: &Image) -> Result<String, IdentityError> {
 
 pub fn identity(image: &Image) -> Result<Identity, IdentityError> {
     let (platform, build) = match image.format {
-        Format::Pe => {
-            let build = image.build().ok_or(IdentityError::NoPeBuild)?;
-            let (_, build) = build.split_once('-').ok_or(IdentityError::NoPeBuild)?;
-            (Platform::Windows, build.to_owned())
-        }
+        Format::Pe => (
+            Platform::Windows,
+            image.build().ok_or(IdentityError::NoPeBuild)?.pin_name(),
+        ),
         Format::Elf => (Platform::Linux, elf_build_id(image)?),
         Format::MachO => (Platform::Macos, macho_uuid(image)?),
         Format::Raw => return Err(IdentityError::UnknownFormat),

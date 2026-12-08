@@ -7,7 +7,7 @@ use std::path::Path;
 use sha2::Digest;
 
 use crate::manifest::{parse_delta, printable, DeltaManifest, ManifestError, Sha256};
-use crate::path_error::PathError;
+use crate::path_error::{ignore_missing, PathError};
 
 pub const MANIFEST_NAME: &str = "delta_manifest.json";
 pub const FILES_DIR: &str = "files";
@@ -158,10 +158,7 @@ pub fn install(tar: impl Read, staging: &Path, tree: &Path, package: Sha256) -> 
 }
 
 fn remove_dir_if_present(dir: &Path) -> Result<(), UnpackError> {
-    match fs::remove_dir_all(dir) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(PathError::at(dir)(err).into()),
-        _ => Ok(()),
-    }
+    Ok(ignore_missing(fs::remove_dir_all(dir)).map_err(PathError::at(dir))?)
 }
 
 fn unpack(tar: impl Read, dest: &Path, limits: Limits) -> Result<DeltaManifest, UnpackError> {

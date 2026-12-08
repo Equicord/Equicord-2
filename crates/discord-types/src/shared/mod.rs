@@ -38,7 +38,10 @@ macro_rules! wire_enum {
 }
 
 pub mod channel;
+pub mod gateway;
 pub mod ids;
+pub mod media;
 pub mod message;
 pub mod permissions;
 pub mod relationship;
+pub mod routes;

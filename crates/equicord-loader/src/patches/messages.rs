@@ -105,6 +105,7 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
     let (1.., Some(&FieldOffset(channel_at))) = (future, SEND_CHANNEL.get()) else {
         return original(out, text, len, nonce);
     };
+    let nonce = Nonce::new(nonce);
     // SAFETY: the op future outlives its poll, and the content is a &str.
     let (channel, content) = unsafe {
         let channel = ((future + channel_at) as *const u64).read_unaligned();
@@ -128,32 +129,20 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
             // The poll sets the CreateMessage flags after this returns, so they are added to the POST body instead.
             let flags = MessageFlags::from_bits_retain(message["flags"].as_u64().unwrap_or(0));
             if !flags.is_empty() {
-                remember(
-                    &FLAGGED,
-                    Flagged {
-                        nonce: Nonce::new(nonce),
-                        flags,
-                    },
-                );
+                remember(&FLAGGED, Flagged { nonce, flags });
             }
             match message["content"].as_str() {
-                Some(content) => original(out, content.as_ptr(), content.len(), nonce),
-                None => original(out, text, len, nonce),
+                Some(content) => original(out, content.as_ptr(), content.len(), nonce.get()),
+                None => original(out, text, len, nonce.get()),
             }
         }
         Ok(Some(Verdict::Drop)) => {
             // The echo is built after this call, so the outbox fails the send instead.
-            remember(
-                &CANCELLED,
-                Cancelled {
-                    channel,
-                    nonce: Nonce::new(nonce),
-                },
-            );
+            remember(&CANCELLED, Cancelled { channel, nonce });
             log("messages: a plugin cancelled a send");
-            original(out, text, len, nonce)
+            original(out, text, len, nonce.get())
         }
-        Ok(Some(Verdict::Pass) | None) | Err(_) => original(out, text, len, nonce),
+        Ok(Some(Verdict::Pass) | None) | Err(_) => original(out, text, len, nonce.get()),
     }
 }
 

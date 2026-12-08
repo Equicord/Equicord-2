@@ -1337,6 +1337,26 @@ mod tests {
     const LEA: [u8; 3] = [0x48, 0x8D, 0x05];
 
     #[test]
+    fn an_elf_header_sets_the_format_and_the_arch() {
+        const EM_X86_64: u16 = 0x3e;
+        const EM_AARCH64: u16 = 0xb7;
+        let mut memory = [0u8; 0x40];
+        memory[..4].copy_from_slice(b"\x7fELF");
+        memory[0x12..0x14].copy_from_slice(&EM_X86_64.to_le_bytes());
+        let image = super::Image::loaded(memory.as_ptr() as usize, memory.len());
+        assert!(matches!(
+            (image.format, image.arch),
+            (super::Format::Elf, super::Arch::X64)
+        ));
+        memory[0x12..0x14].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        let image = super::Image::loaded(memory.as_ptr() as usize, memory.len());
+        assert!(matches!(
+            (image.format, image.arch),
+            (super::Format::Elf, super::Arch::Arm64)
+        ));
+    }
+
+    #[test]
     fn saved_answers_are_reused_only_while_the_bytes_still_agree() {
         let mut first = amd64_image(0x2100);
         let image = loaded(&mut first);

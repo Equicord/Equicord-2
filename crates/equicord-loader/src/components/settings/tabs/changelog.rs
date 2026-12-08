@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use super::github::{self, commit_url, short, HASH, REPO, REPO_URL};
 use super::{
     DANGER, DANGER_SECONDARY, LINK, MUTED, POSITIVE, PRIMARY, RED, SECONDARY, SMALL, SPACE_BETWEEN, START, SURFACE,
     TEXT,
@@ -14,10 +15,6 @@ use crate::api::{notifications, rest};
 use crate::components::gpui::{intern, Ask, Div, Gpui};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
-
-const REPO: &str = "Equicord/Equicord-2";
-const REPO_URL: &str = "https://github.com/Equicord/Equicord-2";
-const HASH: &str = env!("EQUICORD_GIT_HASH");
 
 const CLEAR: Ask = Ask {
     title: "Clear All Logs",
@@ -74,10 +71,6 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
-fn short(hash: &str) -> &str {
-    hash.get(..7).unwrap_or(hash)
-}
-
 // The last seen build, the last repository check, the plugins known at the last
 // version and the update logs. Kept out of settings.json so exports leave them out.
 fn state() -> Value {
@@ -107,7 +100,7 @@ fn entries(list: &Value) -> Vec<Commit> {
             let hash = entry["hash"].as_str().unwrap_or_default();
             Commit {
                 short: intern(short(hash).to_owned()),
-                url: intern(format!("https://github.com/{REPO}/commit/{hash}")),
+                url: intern(commit_url(hash)),
                 by: intern(format!("by {}", entry["author"].as_str().unwrap_or("Unknown"))),
                 message: intern(entry["message"].as_str().unwrap_or_default().to_owned()),
             }
@@ -191,9 +184,8 @@ fn compare(from: &str, to: &str, done: impl FnOnce(Result<Value, String>) + Send
                     })
                     .collect())
             }
-            Ok(response) if response.status == 404 => Err("This build's commit is not on GitHub.".to_owned()),
-            Ok(response) => Err(format!("GitHub returned status {}.", response.status)),
-            Err(err) => Err(format!("Could not reach GitHub: {err}")),
+            Ok(response) if response.status == 404 => Err(github::NOT_ON_GITHUB.to_owned()),
+            other => Err(github::failure(&other)),
         })
     });
 }
@@ -448,14 +440,7 @@ pub fn render(g: &Gpui) -> Div {
         page = g.child(page, g.notice("icons/Warning.svg", RED, content));
     }
 
-    static BUILD: OnceLock<[&'static str; 2]> = OnceLock::new();
-    let [hash, url] = *BUILD.get_or_init(|| {
-        [
-            format!("({})", short(HASH)),
-            format!("https://github.com/{REPO}/commit/{HASH}"),
-        ]
-        .map(intern)
-    });
+    let [hash, url] = github::build();
     page = g.child(page, g.divider());
     page = g.child(
         page,

@@ -5,11 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use super::github::{self, short, HASH, REPO, REPO_URL};
 use super::{LINK, MUTED, PRIMARY, TEXT};
 use crate::api::settings_model::{self, AUTO_UPDATE, AUTO_UPDATE_NOTIFICATION};
 use crate::api::{notifications, rest};
@@ -18,9 +19,6 @@ use crate::log;
 use crate::patches::relaunch;
 use crate::utils::sync::lock;
 
-const REPO: &str = "Equicord/Equicord-2";
-const REPO_URL: &str = "https://github.com/Equicord/Equicord-2";
-const HASH: &str = env!("EQUICORD_GIT_HASH");
 const SOURCE: &str = env!("EQUICORD_SOURCE_DIR");
 #[cfg(windows)]
 const ASSET: &str = "equicord.dll";
@@ -183,13 +181,10 @@ fn run(dir: &Path, argv: &[&str]) -> Result<String, &'static str> {
 }
 
 fn failure(result: Result<rest::Response, rest::RestError>) -> State {
-    State::Failed(match result {
-        Ok(response) => intern(format!("GitHub returned status {}.", response.status)),
-        Err(err) => {
-            log(&format!("updater: {err}"));
-            intern(format!("Could not reach GitHub: {err}"))
-        }
-    })
+    if let Err(err) = &result {
+        log(&format!("updater: {err}"));
+    }
+    State::Failed(intern(github::failure(&result)))
 }
 
 fn outdated(commits: Commits, download: Option<(String, usize)>) -> State {
@@ -297,7 +292,7 @@ fn check() {
                             .unwrap_or("Unknown");
                         (
                             intern(message.lines().next().unwrap_or_default().to_owned()),
-                            intern(format!("{} by {author}", sha.get(..7).unwrap_or(sha))),
+                            intern(format!("{} by {author}", short(sha))),
                         )
                     });
                     match (json["ahead_by"].as_u64(), download) {
@@ -306,7 +301,7 @@ fn check() {
                         (_, download) => outdated(commits.collect(), download),
                     }
                 }
-                Ok(response) if response.status == 404 => State::Failed("This build's commit is not on GitHub."),
+                Ok(response) if response.status == 404 => State::Failed(github::NOT_ON_GITHUB),
                 other => failure(other),
             });
         });
@@ -491,14 +486,7 @@ pub fn render(g: &Gpui) -> Div {
             settings_model::set,
         ),
     );
-    static COMMIT: OnceLock<[&'static str; 2]> = OnceLock::new();
-    let [hash, commit] = *COMMIT.get_or_init(|| {
-        [
-            format!("({})", &HASH[..HASH.len().min(7)]),
-            format!("https://github.com/{REPO}/commit/{HASH}"),
-        ]
-        .map(intern)
-    });
+    let [hash, commit] = github::build();
     let source = match cfg!(feature = "dev") {
         true => (SOURCE, None),
         false => (REPO, Some(REPO_URL)),

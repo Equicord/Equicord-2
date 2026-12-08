@@ -431,15 +431,15 @@ fn launch_and_inject() {
         "equicord.dll",
     );
 
-    let local = env::var_os("LOCALAPPDATA").unwrap_or_else(|| fail("LOCALAPPDATA is not set"));
-    let exe = phoenix_exe(&PathBuf::from(local).join("DiscordPhoenix").join("app"));
+    let app = app_dir().unwrap_or_else(|err| fail(err));
+    let exe = phoenix_exe(&app);
     if !exe.exists() {
         fail(format_args!("Discord Phoenix is not installed at {}", exe.display()));
     }
 
     let exe_w = wide(exe.as_os_str());
     let mut cmd_w = wide(&OsString::from(format!("\"{}\"", exe.display())));
-    let dir_w = wide(exe.parent().unwrap().as_os_str());
+    let dir_w = wide(app.as_os_str());
 
     // STARTUPINFOW is 104 bytes on x64; only `cb` matters here.
     let mut startup = [0u8; 104];
@@ -497,7 +497,7 @@ fn launch_and_inject() {
         CloseHandle(info.process);
     }
     println!("equicord-inject: loaded into Discord Phoenix (pid {})", info.process_id);
-    if app_dir().is_ok_and(|app| app.join("version.dll").is_file()) {
+    if app.join("version.dll").is_file() {
         println!(
             "equicord-inject: version.dll is installed there, so that copy attached first and this one stays idle"
         );

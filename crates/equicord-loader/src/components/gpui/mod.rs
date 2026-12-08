@@ -85,20 +85,37 @@ pub enum Align {
     SpaceBetween = 6,
 }
 
+#[repr(C)]
+struct StrAction {
+    call: usize,
+    arg: *const u8,
+    len: usize,
+}
+
+impl StrAction {
+    fn words(call: usize, arg: &'static str) -> [usize; 3] {
+        [call, arg.as_ptr() as usize, arg.len()]
+    }
+
+    fn arg(&self) -> &'static str {
+        // SAFETY: words is the only writer of these words, and it takes them from a &'static str.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.arg, self.len)) }
+    }
+}
+
 static SWITCH_CALLBACK: CallbackVtable = CallbackVtable::new(on_switch as *const c_void);
 static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const c_void);
 static BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_for as *const c_void);
 
-unsafe extern "C" fn on_switch(action: *const [usize; 3], checked: bool, _window: *mut c_void, _app: *mut c_void) {
-    // SAFETY: our GPUI closure captures a change handler and the &'static str id it is called with.
-    unsafe {
-        let [change, id, len] = *action;
-        let change: fn(&'static str, bool) = transmute(change);
-        change(
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(id as *const u8, len)),
-            checked,
-        );
-    }
+unsafe extern "C" fn on_switch(action: *const StrAction, checked: bool, _window: *mut c_void, _app: *mut c_void) {
+    // SAFETY: our GPUI closure captures a change handler and the id it is called with.
+    let (change, id) = unsafe {
+        (
+            transmute::<usize, fn(&'static str, bool)>((*action).call),
+            (*action).arg(),
+        )
+    };
+    change(id, checked);
 }
 
 unsafe extern "C" fn on_button(action: *const usize, _event: *const c_void, _window: *mut c_void, _app: *mut c_void) {
@@ -108,22 +125,14 @@ unsafe extern "C" fn on_button(action: *const usize, _event: *const c_void, _win
 }
 
 unsafe extern "C" fn on_button_for(
-    action: *const [usize; 3],
+    action: *const StrAction,
     _event: *const c_void,
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    scoped(&[(&CLICK_APP, app as usize)], || {
-        // SAFETY: our GPUI closure captures a click handler and the &'static str it is called with.
-        unsafe {
-            let [click, arg, len] = *action;
-            let click: fn(&'static str) = transmute(click);
-            click(std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-                arg as *const u8,
-                len,
-            )));
-        }
-    });
+    // SAFETY: our GPUI closure captures a click handler and the arg it is called with.
+    let (click, arg) = unsafe { (transmute::<usize, fn(&'static str)>((*action).call), (*action).arg()) };
+    scoped(&[(&CLICK_APP, app as usize)], || click(arg));
 }
 
 struct Controls {
@@ -938,7 +947,7 @@ impl Gpui {
         variant: Variant,
         click: fn(&'static str),
     ) -> Div {
-        let action = [click as usize, arg.as_ptr() as usize, arg.len()];
+        let action = StrAction::words(click as usize, arg);
         self.any_button(parent, arg, label, variant, action, &BUTTON_FOR_CALLBACK)
     }
 
@@ -1437,7 +1446,7 @@ impl Gpui {
             }
             self.callback(
                 ptr.add(controls.builders.switch_change),
-                [change as usize, id.as_ptr() as usize, id.len()],
+                StrAction::words(change as usize, id),
                 &SWITCH_CALLBACK,
             );
             let into_div: extern "C" fn(*mut u8, *mut u8) -> *mut u8 = transmute(controls.builders.switch_into_div);

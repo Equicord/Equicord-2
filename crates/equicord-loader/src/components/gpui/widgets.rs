@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::modal::RENDER_WINDOW;
 use super::{
-    intern, Align, CallbackVtable, Div, Gpui, Style, Variant, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER,
-    OVERLAY, STYLE_REFINEMENT_SIZE,
+    intern, Align, CallbackVtable, Div, Gpui, StrAction, Style, Variant, BASICS, BUTTON_FOR_CALLBACK, CONTROLS,
+    DISMISS, HOVER, OVERLAY, STYLE_REFINEMENT_SIZE,
 };
 use crate::utils::sync::lock;
 
@@ -68,19 +68,13 @@ unsafe extern "C" fn on_dismiss(
 }
 
 unsafe extern "C" fn on_select(
-    action: *const [usize; 3],
+    action: *const StrAction,
     _event: *const c_void,
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    // SAFETY: our GPUI closure captures a choose handler (0 for the select itself) and its &'static str.
-    let (choose, arg) = unsafe {
-        let [choose, arg, len] = *action;
-        (
-            choose,
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(arg as *const u8, len)),
-        )
-    };
+    // SAFETY: our GPUI closure captures a choose handler (0 for the select itself) and its arg.
+    let (choose, arg) = unsafe { ((*action).call, (*action).arg()) };
     let mut open = lock(&OPEN);
     if choose == 0 {
         if !open.remove(arg) {
@@ -105,19 +99,13 @@ unsafe extern "C" fn on_select(
 }
 
 unsafe extern "C" fn on_toggle(
-    action: *const [usize; 3],
+    action: *const StrAction,
     _event: *const c_void,
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    // SAFETY: option buttons capture a fn(&'static str) and its &'static str.
-    let (toggle, arg): (fn(&'static str), &'static str) = unsafe {
-        let [toggle, arg, len] = *action;
-        (
-            transmute::<usize, fn(&'static str)>(toggle),
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(arg as *const u8, len)),
-        )
-    };
+    // SAFETY: option buttons capture a fn(&'static str) and its arg.
+    let (toggle, arg) = unsafe { (transmute::<usize, fn(&'static str)>((*action).call), (*action).arg()) };
     toggle(arg);
     redraw(app);
 }
@@ -170,7 +158,7 @@ impl Gpui {
                 continue;
             };
             let word = self.text(text, size, 0.0, link);
-            let action = [click as usize, arg.as_ptr() as usize, arg.len()];
+            let action = StrAction::words(click as usize, arg);
             flow = self.child(flow, self.pressable(word, arg, action, &BUTTON_FOR_CALLBACK));
         }
         flow
@@ -278,7 +266,7 @@ impl Gpui {
         });
         let field = match disabled {
             true => field,
-            false => self.pressable(field, id, [0, id.as_ptr() as usize, id.len()], &SELECT_CALLBACK),
+            false => self.pressable(field, id, StrAction::words(0, id), &SELECT_CALLBACK),
         };
         let mut select = self.child(self.stack(4.0), field);
         if !open {
@@ -343,7 +331,7 @@ impl Gpui {
                 Some(_) => &TOGGLE_CALLBACK,
                 None => &SELECT_CALLBACK,
             };
-            let action = [choose as usize, choice.value.as_ptr() as usize, choice.value.len()];
+            let action = StrAction::words(choose as usize, choice.value);
             list = self.child(list, self.pressable(option, choice.value, action, vtable));
         }
         let (Some(hover), Some(overlay)) = (HOVER.get(), OVERLAY.get()) else {

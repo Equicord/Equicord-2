@@ -8,7 +8,8 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 
 use super::locate::{abi, branch_target, call_target};
 use super::{
-    anchor, direct_calls, keep, Callback, CallbackVtable, Div, Gpui, SharedString, Size, Variant, BASICS, CONTROLS,
+    anchor, direct_calls, keep, Callback, CallbackVtable, Div, Gpui, SharedString, Size, StrAction, Variant, BASICS,
+    CONTROLS,
 };
 use crate::utils::arguments::{self, Abi, Holding};
 use crate::utils::image::{choose, Image, Survivors};
@@ -197,16 +198,13 @@ static VIEW_CLOSE_CALLBACK: CallbackVtable = CallbackVtable::new(on_view_close a
 static CLOSE_VIEW_CALLBACK: CallbackVtable = CallbackVtable::new(on_close_view as *const c_void);
 static PROFILE_CALLBACK: CallbackVtable = CallbackVtable::new(on_profile as *const c_void);
 
-unsafe extern "C" fn on_info(action: *const [usize; 3], _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
-    // SAFETY: our GPUI closure captures a content handler and the &'static str it is called with.
-    let (title, message) = unsafe {
-        let [content, id, len] = *action;
-        let content: fn(&'static str) -> (&'static str, &'static str) = transmute(content);
-        content(std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-            id as *const u8,
-            len,
-        )))
+unsafe extern "C" fn on_info(action: *const StrAction, _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
+    // SAFETY: our GPUI closure captures a content handler and the name it is called with.
+    let (content, name) = unsafe {
+        let content: fn(&'static str) -> (&'static str, &'static str) = transmute((*action).call);
+        (content, (*action).arg())
     };
+    let (title, message) = content(name);
     let (Some(modals), id) = (MODALS.get(), WORKSPACE.load(Ordering::Relaxed)) else {
         return;
     };
@@ -2408,7 +2406,7 @@ impl Gpui {
     ) -> Option<Div> {
         VIEWS.get()?;
         entity_read()?;
-        let click = Some(([content as usize, name.as_ptr() as usize, name.len()], &VIEW_CALLBACK));
+        let click = Some((StrAction::words(content as usize, name), &VIEW_CALLBACK));
         Some(self.native_button(
             parent(),
             id,
@@ -2459,7 +2457,7 @@ impl Gpui {
     ) -> Option<Div> {
         CONFIRM.get()?;
         entity_read()?;
-        let click = Some(([content as usize, name.as_ptr() as usize, name.len()], &INFO_CALLBACK));
+        let click = Some((StrAction::words(content as usize, name), &INFO_CALLBACK));
         Some(self.native_button(
             parent(),
             id,

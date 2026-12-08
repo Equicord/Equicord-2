@@ -26,8 +26,7 @@ fn main() {
     };
     let lib = std::fs::canonicalize(&lib).unwrap_or(lib);
     if !lib.exists() {
-        eprintln!("equicord-inject: library not found: {}", lib.display());
-        std::process::exit(1);
+        fail(format_args!("library not found: {}", lib.display()));
     }
 
     #[cfg(target_os = "macos")]
@@ -36,12 +35,10 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("/Applications/Discord Phoenix.app"));
     #[cfg(not(target_os = "macos"))]
     let Some(target) = args.next() else {
-        eprintln!("equicord-inject: usage: equicord-inject [LIBRARY] <discord-binary> [args...]");
-        std::process::exit(1);
+        fail("usage: equicord-inject [LIBRARY] <discord-binary> [args...]");
     };
     if !target.exists() {
-        eprintln!("equicord-inject: Discord Phoenix not found at {}", target.display());
-        std::process::exit(1);
+        fail(format_args!("Discord Phoenix not found at {}", target.display()));
     }
 
     // The shipped app uses the hardened runtime, which ignores DYLD_INSERT_LIBRARIES.
@@ -129,7 +126,11 @@ fn main() {
     };
     cmd.env(PRELOAD, preload);
     let err = cmd.exec();
-    eprintln!("equicord-inject: could not launch {}: {err}", target.display());
+    fail(format_args!("could not launch {}: {err}", target.display()));
+}
+
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("equicord-inject: {message}");
     std::process::exit(1);
 }
 
@@ -362,10 +363,7 @@ fn uninstall(app: &std::path::Path) -> Result<Vec<String>, SetupError> {
 fn report(result: Result<Vec<String>, SetupError>) {
     match result {
         Ok(done) => done.iter().for_each(|line| println!("equicord-inject: {line}")),
-        Err(err) => {
-            eprintln!("equicord-inject: {err}");
-            std::process::exit(1);
-        }
+        Err(err) => fail(err),
     }
 }
 
@@ -425,10 +423,6 @@ fn launch_and_inject() {
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
-    fn fail(message: &str) -> ! {
-        eprintln!("equicord-inject: {message}");
-        std::process::exit(1);
-    }
 
     let dll = env::args_os()
         .nth(1)
@@ -437,13 +431,13 @@ fn launch_and_inject() {
         .unwrap_or_else(|| env::current_exe().unwrap().with_file_name("equicord.dll"));
     let dll = std::fs::canonicalize(&dll).unwrap_or(dll);
     if !dll.exists() {
-        fail(&format!("library not found: {}", dll.display()));
+        fail(format_args!("library not found: {}", dll.display()));
     }
 
     let local = env::var_os("LOCALAPPDATA").unwrap_or_else(|| fail("LOCALAPPDATA is not set"));
     let exe = phoenix_exe(&PathBuf::from(local).join("DiscordPhoenix").join("app"));
     if !exe.exists() {
-        fail(&format!("Discord Phoenix is not installed at {}", exe.display()));
+        fail(format_args!("Discord Phoenix is not installed at {}", exe.display()));
     }
 
     let exe_w = wide(exe.as_os_str());
@@ -471,7 +465,7 @@ fn launch_and_inject() {
         )
     };
     if started == 0 {
-        fail(&format!("could not launch Discord: error {}", unsafe {
+        fail(format_args!("could not launch Discord: error {}", unsafe {
             GetLastError()
         }));
     }
@@ -496,7 +490,7 @@ fn launch_and_inject() {
             CloseHandle(info.thread);
             CloseHandle(info.process);
         }
-        fail(&format!("injection failed: error {error}"));
+        fail(format_args!("injection failed: error {error}"));
     }
 
     // SAFETY: resuming the thread runs the queued LoadLibraryW during init.

@@ -103,12 +103,15 @@ extern "C" fn getaddrinfo_detour(
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> c_int {
-    // SAFETY: getaddrinfo's node name is a NUL-terminated C string when non-null, and its result a valid out pointer.
-    if !node.is_null() && unsafe { refused(|| CStr::from_ptr(node).to_string_lossy(), result) } {
-        return HOST_NOT_FOUND;
-    }
     // SAFETY: set before the entry is patched.
     let orig = unsafe { GAI_TRAMP.original() };
+    if node.is_null() {
+        return orig(node, service, hints, result);
+    }
+    // SAFETY: getaddrinfo's node name is a NUL-terminated C string when non-null, and its result a valid out pointer.
+    if unsafe { refused(|| CStr::from_ptr(node).to_string_lossy(), result) } {
+        return HOST_NOT_FOUND;
+    }
     orig(node, service, hints, result)
 }
 
@@ -119,6 +122,11 @@ extern "C" fn getaddrinfow_detour(
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> c_int {
+    // SAFETY: set before the entry is patched.
+    let orig = unsafe { GAIW_TRAMP.original() };
+    if node.is_null() {
+        return orig(node, service, hints, result);
+    }
     let host = || {
         let mut len = 0usize;
         // SAFETY: a NUL-terminated wide string per the GetAddrInfoW contract.
@@ -130,12 +138,10 @@ extern "C" fn getaddrinfow_detour(
             std::slice::from_raw_parts(node, len)
         }))
     };
-    // SAFETY: ppResult is a valid out pointer per the GetAddrInfoW contract.
-    if !node.is_null() && unsafe { refused(host, result) } {
+    // SAFETY: node is non-null here, and ppResult is a valid out pointer per the GetAddrInfoW contract.
+    if unsafe { refused(host, result) } {
         return HOST_NOT_FOUND;
     }
-    // SAFETY: set before the entry is patched.
-    let orig = unsafe { GAIW_TRAMP.original() };
     orig(node, service, hints, result)
 }
 

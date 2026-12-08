@@ -1340,10 +1340,14 @@ mod native {
         join_drop(&handle);
     }
 
-    fn ready<T>(
-        request: &Value,
-        build: impl FnOnce(&'static Native) -> Option<T>,
-    ) -> Result<(&'static Native, T, usize, u64), RestError> {
+    struct Ready<T> {
+        native: &'static Native,
+        built: T,
+        core: usize,
+        method: u64,
+    }
+
+    fn ready<T>(request: &Value, build: impl FnOnce(&'static Native) -> Option<T>) -> Result<Ready<T>, RestError> {
         let native = loaded().ok_or(RestError::NoBuild)?;
         let built = build(native).ok_or(RestError::NoBuild)?;
         let core = CORE.load(Ordering::Acquire);
@@ -1351,7 +1355,12 @@ mod native {
             return Err(RestError::NotReady);
         }
         let method = method(request).ok_or(RestError::UnsupportedMethod)?;
-        Ok((native, built, core, method))
+        Ok(Ready {
+            native,
+            built,
+            core,
+            method,
+        })
     }
 
     fn headers(request: &Value) -> Vec<(String, String)> {
@@ -1370,7 +1379,12 @@ mod native {
                 .inspect_err(|err| REFUSAL_LOGGED.log(|| format!("rest: {err}")))
                 .ok()
         };
-        let (native, layout, _, method) = match ready(request, layout) {
+        let Ready {
+            native,
+            built: layout,
+            method,
+            ..
+        } = match ready(request, layout) {
             Ok(ready) => ready,
             Err(err) => return done(Err(err)),
         };
@@ -1429,7 +1443,9 @@ mod native {
                 .as_ref()
                 .ok()
         };
-        let (native, _, core, method) = match ready(request, external) {
+        let Ready {
+            native, core, method, ..
+        } = match ready(request, external) {
             Ok(ready) => ready,
             Err(err) => return done(Err(err)),
         };

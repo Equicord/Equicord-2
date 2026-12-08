@@ -139,6 +139,12 @@ pub fn is_ready() -> bool {
     BASICS.get().is_some() && CONTROLS.get().is_some()
 }
 
+/// Returns the live GPUI `&mut App` pointer while inside a `button_for` / `slot_icon_button`
+/// click handler on the main thread, or null outside of a click callback.
+pub fn click_app() -> *mut c_void {
+    CLICK_APP.load(Ordering::Relaxed) as *mut c_void
+}
+
 pub fn render_with_app<R>(app: *mut c_void, render: impl FnOnce() -> R) -> R {
     IMAGE_APP.store(app as usize, Ordering::Relaxed);
     let rendered = render();

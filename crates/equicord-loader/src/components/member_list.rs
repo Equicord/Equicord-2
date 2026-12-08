@@ -195,21 +195,46 @@ extern "C" {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_member_list_try_collapse(out: *mut u8) -> u32 {
+    if out.is_null() || !gpui::is_ready() {
+        return 0;
+    }
+    if crate::api::settings_model::get_or("plugins.CollapsibleUI.enabled", false)
+        && crate::api::settings_model::get_or("plugins.CollapsibleUI.membersListCollapsed", false)
+    {
+        let g = Gpui;
+        g.into_any(g.div(), out);
+        return 1;
+    }
+    0
+}
+
+#[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
     ".globl _eq_member_list_entry",
     ".p2align 2",
     "_eq_member_list_entry:",
-    "    stp x29, x30, [sp, #-32]!",
+    "    stp x29, x30, [sp, #-64]!",
     "    mov x29, sp",
-    "    str x19, [sp, #16]",
+    "    stp x19, x20, [sp, #16]",
+    "    stp x0, x1, [sp, #32]",
+    "    str x2, [sp, #48]",
     "    mov x19, x8",
+    "    mov x0, x8",
+    "    bl _eq_member_list_try_collapse",
+    "    cbnz w0, 1f",
+    "    ldp x0, x1, [sp, #32]",
+    "    ldr x2, [sp, #48]",
+    "    mov x8, x19",
     "    adrp x16, {tramp}@PAGE",
     "    ldr x16, [x16, {tramp}@PAGEOFF]",
     "    blr x16",
     "    mov x0, x19",
     "    bl {post}",
-    "    ldr x19, [sp, #16]",
-    "    ldp x29, x30, [sp], #32",
+    "1:",
+    "    ldp x19, x20, [sp, #16]",
+    "    ldp x29, x30, [sp], #64",
     "    ret",
     tramp = sym MEMBER_LIST_TRAMP,
     post = sym eq_member_list_post,

@@ -80,6 +80,17 @@ fn on_user_area_click(arg: &'static str) {
     let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return;
     };
+    #[cfg(target_arch = "aarch64")]
+    {
+        let app = gpui::click_app();
+        if !app.is_null() {
+            if owner == "MicLoopbackTester" {
+                crate::patches::native_plugins::toggle_mic_loopback(app);
+            } else if owner == "AltKrispSwitch" {
+                crate::patches::native_plugins::toggle_alt_krisp(app);
+            }
+        }
+    }
     let ctx = crate::api::extensions::live_context();
     let mut payload = json!({
         "slot": slot,

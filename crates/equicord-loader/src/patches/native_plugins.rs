@@ -21,6 +21,10 @@
 // - `PlainFolderIcon`       (live B.GE->B patch forcing native plain folder icon)
 // - `ColorSighted`          (status_morph_geometry -> plain circle + artwork.rs SVG remap)
 // - `NoRoleHeaders`         (member_group_header_height + MemberList row renderer empty div)
+// - `AltKrispSwitch`        (noise-cancellation popout switch -> Krisp/None via set_voice_processing_patch)
+// - `MicLoopbackTester`     (direct-call noise_popout::set_mic_test from user_area click)
+// - `CollapsibleUI`         (GuildRail, SidebarNav, MemberList, ChannelHeader, UserPanels native collapse)
+// - `FontLoader`            (gpui::text_system::TextSystem::resolve_font + CoreText font registration)
 //
 // Zero hex byte patterns: every target is anchored by unique string literals,
 // panic `Location`s, ADRP+ADD xrefs, vtable slots, and deterministic call-graph hops.
@@ -28,7 +32,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::api::settings_model;
@@ -69,6 +73,22 @@ static GIF_PICKER_MODE_OFF: AtomicUsize = AtomicUsize::new(0);
 static COLOR_SIGHTED_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ROLE_HEADER_HEIGHT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ROLE_HEADER_ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static ALT_KRISP_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static VOICE_PROC_PATCH_FN: AtomicUsize = AtomicUsize::new(0);
+static ALT_KRISP_ACTIVE: AtomicBool = AtomicBool::new(true);
+static SET_MIC_TEST_FN: AtomicUsize = AtomicUsize::new(0);
+static MIC_TEST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GUILD_BAR_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static CHANNEL_LIST_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static HEADER_BAR_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static USER_AREA_PANEL_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static RESOLVE_FONT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static FONT_LOADER_ENABLED: AtomicBool = AtomicBool::new(false);
+static FONT_LOADER_CODE: AtomicBool = AtomicBool::new(false);
+static FONT_LOADER_FAMILY_PTR: AtomicUsize = AtomicUsize::new(0);
+static FONT_LOADER_FAMILY_LEN: AtomicUsize = AtomicUsize::new(0);
+static FONT_INTERNED: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
+static FONT_REGISTERED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 // Live-patchable `mov w8, #0x43480000` (200.0f32) addresses for VolumeBooster.
 static VOL_CLAMP_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -1565,6 +1585,10 @@ extern "C" {
     fn eq_pulse_anim_entry();
     fn eq_gif_load_favs_entry();
     fn eq_role_header_row_entry();
+    fn eq_collapse_guild_bar_entry();
+    fn eq_collapse_channel_list_entry();
+    fn eq_collapse_header_bar_entry();
+    fn eq_collapse_user_area_entry();
 }
 
 // ---------------------------------------------------------------------------
@@ -2591,6 +2615,717 @@ core::arch::global_asm!(
 );
 
 // ---------------------------------------------------------------------------
+// 23. AltKrispSwitch — noise popout switch -> Krisp/None via voice processing patch
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct AltKrispSwitchTargets {
+    pub popout_switch_on_change: usize,
+    pub set_voice_processing_patch: usize,
+}
+
+fn external_callees_of(image: &Image, func: usize) -> Vec<usize> {
+    let Some((s, e)) = image.function_bounds(func) else {
+        return Vec::new();
+    };
+    let mut out: Vec<usize> = image
+        .calls_in(s, e)
+        .into_iter()
+        .filter_map(|(_, c)| (c < s || c >= e).then_some(c))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn external_bl_targets(image: &Image, func: usize) -> Vec<usize> {
+    let Some((s, e)) = image.function_bounds(func) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut pc = s;
+    while pc + 4 <= e {
+        if let Some(w) = read_u32(image, pc) {
+            if let Ins::Bl(target) = arm64::decode(w, pc) {
+                out.push(target);
+            }
+        }
+        pc += 4;
+    }
+    out
+}
+
+fn last_external_b(image: &Image, func: usize) -> Option<usize> {
+    let (s, e) = image.function_bounds(func)?;
+    let mut last = None;
+    let mut pc = s;
+    while pc + 4 <= e {
+        if let Some(w) = read_u32(image, pc) {
+            if let Ins::B(target) = arm64::decode(w, pc) {
+                if target < s || target >= e {
+                    last = Some(target);
+                }
+            }
+        }
+        pc += 4;
+    }
+    last
+}
+
+/// Follow up to 3 closure-vtable tail-branch wrappers (stopping once a function
+/// makes `BL` calls or has no external tail `B`).
+fn follow_wrapper_tail_b(image: &Image, mut func: usize) -> usize {
+    for _ in 0..4 {
+        if !external_bl_targets(image, func).is_empty() {
+            break;
+        }
+        if let Some(next) = last_external_b(image, func) {
+            func = next;
+        } else {
+            break;
+        }
+    }
+    func
+}
+
+fn lea_sites_in(image: &Image, needle: &[u8], start: usize, end: usize) -> Vec<usize> {
+    let mut sites: Vec<usize> = image
+        .find(needle)
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter(|&site| site >= start && site < end)
+        .collect();
+    sites.sort_unstable();
+    sites.dedup();
+    sites
+}
+
+pub fn locate_alt_krisp_switch(image: &Image) -> Result<AltKrispSwitchTargets, String> {
+    let render_fns = functions_referencing(image, b"noise-cancellation-popout-switch");
+    if render_fns.len() != 1 {
+        return Err(format!("noise_popout::render not unique ({} matches)", render_fns.len()));
+    }
+    let render_fn = *render_fns.iter().next().unwrap();
+    let Some((rs, re)) = image.function_bounds(render_fn) else {
+        return Err("noise_popout::render missing bounds".to_owned());
+    };
+    let start_sites = lea_sites_in(image, b"noise-cancellation-popout-switch", rs, re);
+    let end_sites = lea_sites_in(image, b"noise-cancellation-popout-switch-wrap", rs, re);
+    // Filter out sites that actually belong to the longer `-wrap` string when finding start.
+    let end_pc = *end_sites
+        .first()
+        .ok_or_else(|| "noise-cancellation-popout-switch-wrap ref missing".to_owned())?;
+    let start_pc = start_sites
+        .into_iter()
+        .find(|&p| p < end_pc)
+        .ok_or_else(|| "noise-cancellation-popout-switch ref before wrap missing".to_owned())?;
+
+    let mut switch_handlers = Vec::new();
+    for (_, callee) in image.calls_in(start_pc, end_pc) {
+        if callee >= rs && callee < re {
+            continue;
+        }
+        let Some((cs, ce)) = image.function_bounds(callee) else {
+            continue;
+        };
+        for (_, vt) in adrp_add_targets(image, cs, ce) {
+            // Closure vtable slot 4 (+0x20) is `FnMut::call_mut`.
+            if let Some(call_mut) = read_vtable_fn(image, vt + 32) {
+                if image.function_bounds(call_mut).is_some() {
+                    let target = follow_wrapper_tail_b(image, call_mut);
+                    if external_bl_targets(image, target).len() >= 2 {
+                        switch_handlers.push(target);
+                    }
+                }
+            }
+        }
+    }
+    switch_handlers.sort_unstable();
+    switch_handlers.dedup();
+    let [popout_switch_on_change] = switch_handlers[..] else {
+        return Err(format!(
+            "noise popout switch on_change not unique ({} matches)",
+            switch_handlers.len()
+        ));
+    };
+
+    let bls = external_bl_targets(image, popout_switch_on_change);
+    let set_nc = *bls
+        .get(1)
+        .ok_or_else(|| "popout switch on_change missing 2nd BL (set_noise_cancellation)".to_owned())?;
+    let nc_callees: HashSet<usize> = external_callees_of(image, set_nc).into_iter().collect();
+
+    let cam_fns = functions_referencing(image, b"NO_CAMERA_ACCESS");
+    if cam_fns.len() != 1 {
+        return Err(format!("NO_CAMERA_ACCESS handler not unique ({} matches)", cam_fns.len()));
+    }
+    let voice_settings_fn = *cam_fns.iter().next().unwrap();
+    let mut patch_fns = Vec::new();
+    for callee in external_callees_of(image, voice_settings_fn) {
+        if callee == set_nc {
+            continue;
+        }
+        let shared = external_callees_of(image, callee)
+            .into_iter()
+            .filter(|c| nc_callees.contains(c))
+            .count();
+        if shared >= 10 {
+            patch_fns.push(callee);
+        }
+    }
+    patch_fns.sort_unstable();
+    patch_fns.dedup();
+    let [set_voice_processing_patch] = patch_fns[..] else {
+        return Err(format!(
+            "set_voice_processing_patch not unique ({} matches)",
+            patch_fns.len()
+        ));
+    };
+
+    Ok(AltKrispSwitchTargets {
+        popout_switch_on_change,
+        set_voice_processing_patch,
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn toggle_alt_krisp(app: *mut c_void) {
+    if app.is_null() {
+        return;
+    }
+    let patch_fn = VOICE_PROC_PATCH_FN.load(Ordering::Acquire);
+    if patch_fn == 0 {
+        return;
+    }
+    let next = !ALT_KRISP_ACTIVE.load(Ordering::Relaxed);
+    ALT_KRISP_ACTIVE.store(next, Ordering::Relaxed);
+    let patch: [u8; 4] = [2, 0, u8::from(next), 2];
+    let f: extern "C" fn(*mut c_void, u32, u8, *const [u8; 4]) = unsafe { std::mem::transmute(patch_fn) };
+    f(app, 0x0000_0101, 1, &patch);
+}
+
+extern "C" fn alt_krisp_switch_detour(checked: u8, app: *mut c_void) {
+    if !app.is_null() && settings_model::get_or("plugins.AltKrispSwitch.enabled", false) {
+        let patch_fn = VOICE_PROC_PATCH_FN.load(Ordering::Acquire);
+        if patch_fn != 0 {
+            let krisp_on = (checked & 1) != 0;
+            ALT_KRISP_ACTIVE.store(krisp_on, Ordering::Relaxed);
+            // `[echo_cancellation=None(2), noise_suppression=Some(false)(0), noise_cancellation=Some(krisp_on), agc=None(2)]`
+            let patch: [u8; 4] = [2, 0, u8::from(krisp_on), 2];
+            let f: extern "C" fn(*mut c_void, u32, u8, *const [u8; 4]) = unsafe { std::mem::transmute(patch_fn) };
+            f(app, 0x0000_0101, 1, &patch);
+            return;
+        }
+    }
+    let orig = ALT_KRISP_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(u8, *mut c_void) = unsafe { std::mem::transmute(orig) };
+    f(checked, app);
+}
+
+// ---------------------------------------------------------------------------
+// 24. MicLoopbackTester — direct call to `noise_popout::set_mic_test`
+// ---------------------------------------------------------------------------
+
+pub fn locate_mic_loopback_tester(image: &Image) -> Result<usize, String> {
+    let render_fns = functions_referencing(image, b"noise-popout-mic-test");
+    if render_fns.len() != 1 {
+        return Err(format!("noise_popout::render not unique ({} matches)", render_fns.len()));
+    }
+    let render_fn = *render_fns.iter().next().unwrap();
+    let Some((rs, re)) = image.function_bounds(render_fn) else {
+        return Err("noise_popout::render missing bounds".to_owned());
+    };
+    let start_pc = *lea_sites_in(image, b"noise-popout-mic-test", rs, re)
+        .first()
+        .ok_or_else(|| "noise-popout-mic-test ref missing".to_owned())?;
+    let end_pc = *lea_sites_in(image, b"NOISE_CANCELLATION_POPOUT_MIC_TEST_TITLE", rs, re)
+        .first()
+        .ok_or_else(|| "NOISE_CANCELLATION_POPOUT_MIC_TEST_TITLE ref missing".to_owned())?;
+    if start_pc >= end_pc {
+        return Err("noise-popout-mic-test range inverted".to_owned());
+    }
+    let mut hits = Vec::new();
+    for (_, callee) in image.calls_in(start_pc, end_pc) {
+        if callee >= rs && callee < re {
+            continue;
+        }
+        let Some((cs, ce)) = image.function_bounds(callee) else {
+            continue;
+        };
+        for (_, vt) in adrp_add_targets(image, cs, ce) {
+            if let Some(call_mut) = read_vtable_fn(image, vt + 32) {
+                if let Some(target) = last_external_b(image, call_mut) {
+                    if image.function_bounds(target).is_some_and(|(ts, te)| te - ts >= 0x100) {
+                        hits.push(target);
+                    }
+                }
+            }
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    match hits[..] {
+        [target] => Ok(target),
+        _ => Err(format!("noise_popout::set_mic_test not unique ({} matches)", hits.len())),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn toggle_mic_loopback(app: *mut c_void) {
+    if app.is_null() {
+        return;
+    }
+    let f_addr = SET_MIC_TEST_FN.load(Ordering::Acquire);
+    if f_addr == 0 {
+        return;
+    }
+    let next = !MIC_TEST_ACTIVE.load(Ordering::Relaxed);
+    MIC_TEST_ACTIVE.store(next, Ordering::Relaxed);
+    let f: extern "C" fn(u8, *mut c_void) = unsafe { std::mem::transmute(f_addr) };
+    f(u8::from(next), app);
+}
+
+// ---------------------------------------------------------------------------
+// 25. CollapsibleUI — native GPUI panel collapse hooks
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct CollapsibleUiTargets {
+    pub guild_bar: usize,
+    pub channel_list: usize,
+    pub header_bar: usize,
+    pub user_area: usize,
+}
+
+pub fn locate_collapsible_ui(image: &Image) -> Result<CollapsibleUiTargets, String> {
+    let rail_scroll = functions_referencing(image, b"rail-scroll");
+    let rail_nav = functions_referencing(image, b"rail-nav");
+    let guild_hits: Vec<usize> = rail_scroll.intersection(&rail_nav).copied().collect();
+    let [guild_bar] = guild_hits[..] else {
+        return Err(format!("GuildRail::render not unique ({} matches)", guild_hits.len()));
+    };
+
+    let ch_hits = functions_referencing(image, b"sidebar-nav");
+    if ch_hits.len() != 1 {
+        return Err(format!("SidebarNav render not unique ({} matches)", ch_hits.len()));
+    }
+    let channel_list = *ch_hits.iter().next().unwrap();
+
+    let hdr_a11y = functions_referencing(image, b"CHANNEL_HEADER_BAR_A11Y_LABEL");
+    let hdr_jump = functions_referencing(image, b"channel-header-jump");
+    let hdr_hits: Vec<usize> = hdr_a11y.intersection(&hdr_jump).copied().collect();
+    let [header_bar] = hdr_hits[..] else {
+        return Err(format!("ChannelHeader render not unique ({} matches)", hdr_hits.len()));
+    };
+
+    let user_hits = functions_referencing(image, b"user-panels");
+    if user_hits.len() != 1 {
+        return Err(format!("UserPanels render not unique ({} matches)", user_hits.len()));
+    }
+    let user_area = *user_hits.iter().next().unwrap();
+
+    Ok(CollapsibleUiTargets {
+        guild_bar,
+        channel_list,
+        header_bar,
+        user_area,
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_try_collapse_any(out: *mut u8, panel_kind: u32) -> u32 {
+    if out.is_null() || !gpui::is_ready() {
+        return 0;
+    }
+    if !settings_model::get_or("plugins.CollapsibleUI.enabled", false) {
+        return 0;
+    }
+    let key = match panel_kind {
+        0 => "plugins.CollapsibleUI.guildBarCollapsed",
+        1 => "plugins.CollapsibleUI.channelListCollapsed",
+        _ => return 0,
+    };
+    if !settings_model::get_or(key, false) {
+        return 0;
+    }
+    let g = Gpui;
+    g.into_any(g.div(), out);
+    1
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_try_collapse_header_div(out: *mut u8) -> u32 {
+    if out.is_null() || !gpui::is_ready() {
+        return 0;
+    }
+    if !settings_model::get_or("plugins.CollapsibleUI.enabled", false)
+        || !settings_model::get_or("plugins.CollapsibleUI.headerBarCollapsed", false)
+    {
+        return 0;
+    }
+    // `ChannelHeader` returns a `0x88`-byte `gpui::Div` directly in `x8` (NOT `AnyElement`).
+    unsafe { std::ptr::write(out.cast::<gpui::Div>(), Gpui.div()) };
+    1
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_user_area_post_collapse(out: *mut u8) {
+    if out.is_null() || !gpui::is_ready() {
+        return;
+    }
+    if !settings_model::get_or("plugins.CollapsibleUI.enabled", false)
+        || !settings_model::get_or("plugins.CollapsibleUI.userAreaCollapsed", false)
+    {
+        return;
+    }
+    // `UserPanels` owns `x0` and drops it in its epilogue, so we always run the
+    // trampoline first and then collapse the returned `0x88`-byte `Div` in place.
+    let div = unsafe { std::ptr::read(out.cast::<gpui::Div>()) };
+    let collapsed = Gpui.style(div, |style| {
+        style.px::<2>(style.layout.size, 0.0);
+        style.px::<2>(style.layout.max_size, 0.0);
+        style.px::<2>(style.layout.min_size, 0.0);
+        style.px::<4>(style.layout.padding, 0.0);
+        style.put(style.layout.overflow, [2u8; 2]);
+        style.put(style.layout.opacity, 1u32);
+        style.put(style.layout.opacity + 4, 0.0f32);
+    });
+    unsafe { std::ptr::write(out.cast::<gpui::Div>(), collapsed) };
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_collapse_guild_bar_entry",
+    ".p2align 2",
+    "_eq_collapse_guild_bar_entry:",
+    "    stp x29, x30, [sp, #-64]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x8, [sp, #32]",
+    "    mov x0, x8",
+    "    mov w1, #0",
+    "    bl _eq_try_collapse_any",
+    "    cbnz w0, 1f",
+    "    ldp x2, x8, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #64",
+    "    adrp x16, {guild_bar_tramp}@PAGE",
+    "    ldr x16, [x16, {guild_bar_tramp}@PAGEOFF]",
+    "    br x16",
+    "1:",
+    "    ldp x29, x30, [sp], #64",
+    "    ret",
+    ".globl _eq_collapse_channel_list_entry",
+    ".p2align 2",
+    "_eq_collapse_channel_list_entry:",
+    "    stp x29, x30, [sp, #-64]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x8, [sp, #32]",
+    "    mov x0, x8",
+    "    mov w1, #1",
+    "    bl _eq_try_collapse_any",
+    "    cbnz w0, 1f",
+    "    ldp x2, x8, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #64",
+    "    adrp x16, {channel_list_tramp}@PAGE",
+    "    ldr x16, [x16, {channel_list_tramp}@PAGEOFF]",
+    "    br x16",
+    "1:",
+    "    ldp x29, x30, [sp], #64",
+    "    ret",
+    ".globl _eq_collapse_header_bar_entry",
+    ".p2align 2",
+    "_eq_collapse_header_bar_entry:",
+    "    stp x29, x30, [sp, #-80]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    str x8, [sp, #64]",
+    "    mov x0, x8",
+    "    bl _eq_try_collapse_header_div",
+    "    cbnz w0, 1f",
+    "    ldr x8, [sp, #64]",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #80",
+    "    adrp x16, {header_bar_tramp}@PAGE",
+    "    ldr x16, [x16, {header_bar_tramp}@PAGEOFF]",
+    "    br x16",
+    "1:",
+    "    ldp x29, x30, [sp], #80",
+    "    ret",
+    ".globl _eq_collapse_user_area_entry",
+    ".p2align 2",
+    "_eq_collapse_user_area_entry:",
+    "    stp x29, x30, [sp, #-32]!",
+    "    mov x29, sp",
+    "    str x19, [sp, #16]",
+    "    mov x19, x8",
+    "    adrp x16, {user_area_tramp}@PAGE",
+    "    ldr x16, [x16, {user_area_tramp}@PAGEOFF]",
+    "    blr x16",
+    "    mov x0, x19",
+    "    bl _eq_user_area_post_collapse",
+    "    ldr x19, [sp, #16]",
+    "    ldp x29, x30, [sp], #32",
+    "    ret",
+    guild_bar_tramp = sym GUILD_BAR_TRAMP,
+    channel_list_tramp = sym CHANNEL_LIST_TRAMP,
+    header_bar_tramp = sym HEADER_BAR_TRAMP,
+    user_area_tramp = sym USER_AREA_PANEL_TRAMP,
+);
+
+// ---------------------------------------------------------------------------
+// 26. FontLoader — `gpui::text_system::TextSystem::resolve_font` + CoreText
+// ---------------------------------------------------------------------------
+
+pub fn locate_font_loader(image: &Image) -> Result<usize, String> {
+    let ts_fns = functions_referencing(image, b"gpui::text_system");
+    if ts_fns.is_empty() {
+        return Err("gpui::text_system not found".to_owned());
+    }
+    let slow = ts_fns
+        .into_iter()
+        .filter_map(|f| image.function_bounds(f).map(|(s, e)| (e - s, f)))
+        .min_by_key(|&(sz, _)| sz)
+        .map(|(_, f)| f)
+        .ok_or_else(|| "gpui::text_system missing bounds".to_owned())?;
+    unique_caller_of(image, slow, "TextSystem::resolve_font")
+}
+
+#[cfg(target_os = "macos")]
+mod coretext_fonts {
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreText", kind = "framework")]
+    extern "C" {
+        fn CTFontManagerRegisterFontsForURL(font_url: *const c_void, scope: u32, error: *mut *const c_void) -> u8;
+    }
+
+    pub fn register_font_file(path: &Path) -> bool {
+        let Some(s) = path.to_str() else {
+            return false;
+        };
+        let bytes = s.as_bytes();
+        // SAFETY: `bytes` is a valid UTF-8 filesystem path; scope 1 = kCTFontManagerScopeProcess.
+        unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                0,
+            );
+            if url.is_null() {
+                return false;
+            }
+            let ok = CTFontManagerRegisterFontsForURL(url, 1, std::ptr::null_mut()) != 0;
+            CFRelease(url);
+            ok
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn intern_font_family(family: &str) -> &'static str {
+    let mut guard = FONT_INTERNED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(&s) = map.get(family) {
+        return s;
+    }
+    let leaked: &'static str = Box::leak(family.to_owned().into_boxed_str());
+    map.insert(family.to_owned(), leaked);
+    leaked
+}
+
+#[cfg(target_arch = "aarch64")]
+fn ensure_google_font_registered(family: String) {
+    {
+        let mut guard = FONT_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(HashSet::new);
+        if !set.insert(family.clone()) {
+            return;
+        }
+    }
+    std::thread::spawn(move || {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(home)
+            .join(".local/share/equicord/fonts")
+            .join(
+                family
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect::<String>(),
+            );
+        let _ = std::fs::create_dir_all(&dir);
+        let mut ttf_files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "ttf" || e == "otf"))
+            .collect();
+        if ttf_files.is_empty() {
+            let encoded: String = family
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+                    b' ' => "+".to_owned(),
+                    _ => format!("%{:02X}", b),
+                })
+                .collect();
+            let css_url = format!(
+                "https://fonts.googleapis.com/css2?family={encoded}:wght@400;500;600;700&display=swap"
+            );
+            // Classic Safari UA instructs Google Fonts CSS2 to serve direct .ttf URLs.
+            let Ok(out) = std::process::Command::new("/usr/bin/curl")
+                .args([
+                    "-sL",
+                    "--max-time",
+                    "8",
+                    "-A",
+                    "Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_8; en-us) AppleWebKit/533.21.1",
+                    &css_url,
+                ])
+                .output()
+            else {
+                return;
+            };
+            if !out.status.success() {
+                return;
+            }
+            let css = String::from_utf8_lossy(&out.stdout);
+            let mut idx = 0usize;
+            for part in css.split("url(").skip(1) {
+                let Some(end) = part.find(')') else { continue };
+                let url = part[..end].trim().trim_matches(|c| c == '\'' || c == '"');
+                if !url.starts_with("https://fonts.gstatic.com/") || (!url.ends_with(".ttf") && !url.ends_with(".otf"))
+                {
+                    continue;
+                }
+                let ext = if url.ends_with(".otf") { "otf" } else { "ttf" };
+                let dest = dir.join(format!("face-{idx}.{ext}"));
+                idx += 1;
+                if let Ok(st) = std::process::Command::new("/usr/bin/curl")
+                    .args(["-sL", "--max-time", "10", "-o"])
+                    .arg(&dest)
+                    .arg(url)
+                    .status()
+                {
+                    if st.success() && dest.metadata().is_ok_and(|m| m.len() > 1024) {
+                        ttf_files.push(dest);
+                    }
+                }
+                if idx >= 6 {
+                    break;
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        for file in ttf_files {
+            let _ = coretext_fonts::register_font_file(&file);
+        }
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+fn sync_font_loader_state() {
+    let enabled = settings_model::get_or("plugins.FontLoader.enabled", false);
+    let code = settings_model::get_or("plugins.FontLoader.applyOnCodeBlocks", false);
+    let family = settings_model::value("plugins.FontLoader.selectedFont")
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+        .unwrap_or_default();
+    FONT_LOADER_CODE.store(code, Ordering::Relaxed);
+    if enabled && !family.is_empty() {
+        let interned = intern_font_family(&family);
+        FONT_LOADER_FAMILY_PTR.store(interned.as_ptr() as usize, Ordering::Release);
+        FONT_LOADER_FAMILY_LEN.store(interned.len(), Ordering::Release);
+        FONT_LOADER_ENABLED.store(true, Ordering::Release);
+        ensure_google_font_registered(family);
+    } else {
+        FONT_LOADER_ENABLED.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn on_font_loader_setting_change(path: &str) {
+    if path.starts_with("plugins.FontLoader.") {
+        sync_font_loader_state();
+    }
+}
+
+fn read_gpui_shared_str(raw: &[u8; 24]) -> Option<&str> {
+    let tag = raw[0];
+    if tag <= 23 {
+        std::str::from_utf8(&raw[1..1 + usize::from(tag)]).ok()
+    } else if tag == 24 {
+        let ptr = usize::from_le_bytes(raw[8..16].try_into().ok()?);
+        let len = usize::from_le_bytes(raw[16..24].try_into().ok()?);
+        if ptr == 0 || len > 512 {
+            return None;
+        }
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }).ok()
+    } else {
+        let arc = usize::from_le_bytes(raw[8..16].try_into().ok()?);
+        let len = usize::from_le_bytes(raw[16..24].try_into().ok()?);
+        if arc == 0 || len > 512 {
+            return None;
+        }
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts((arc + 16) as *const u8, len) }).ok()
+    }
+}
+
+extern "C" fn resolve_font_detour(text_system: *const c_void, font: *const [u8; 48]) -> usize {
+    let orig = RESOLVE_FONT_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*const c_void, *const [u8; 48]) -> usize = unsafe { std::mem::transmute(orig) };
+    if FONT_LOADER_ENABLED.load(Ordering::Acquire) && !font.is_null() {
+        let ptr = FONT_LOADER_FAMILY_PTR.load(Ordering::Acquire);
+        let len = FONT_LOADER_FAMILY_LEN.load(Ordering::Acquire);
+        if ptr != 0 && len > 0 {
+            let bytes = unsafe { *font };
+            let family_bytes: [u8; 24] = bytes[0..24].try_into().unwrap();
+            if let Some(fam) = read_gpui_shared_str(&family_bytes) {
+                let is_ui_font = fam.eq_ignore_ascii_case("gg sans");
+                let is_code_font = FONT_LOADER_CODE.load(Ordering::Relaxed)
+                    && (fam.eq_ignore_ascii_case("gg sans mono") || fam.eq_ignore_ascii_case("monospace"));
+                if is_ui_font || is_code_font {
+                    // Stack-local bitwise copy of `Font` with `SharedString::Static` family.
+                    // Never dropped here so borrowed `Arc`s at +0x18/+0x20 keep exact refcounts.
+                    let mut patched = bytes;
+                    patched[0..8].fill(0);
+                    patched[0] = 24; // SharedString::Static
+                    patched[8..16].copy_from_slice(&ptr.to_le_bytes());
+                    patched[16..24].copy_from_slice(&len.to_le_bytes());
+                    return f(text_system, &patched);
+                }
+            }
+        }
+    }
+    f(text_system, font)
+}
+
+// ---------------------------------------------------------------------------
 // Unified ARM64 installer
 // ---------------------------------------------------------------------------
 
@@ -3051,6 +3786,121 @@ pub fn install(image: &Image) -> Vec<String> {
         Err(e) => lines.push(format!("NoRoleHeaders: {e}")),
     }
 
+    match locate_alt_krisp_switch(image) {
+        Ok(targets) => {
+            VOICE_PROC_PATCH_FN.store(targets.set_voice_processing_patch, Ordering::Release);
+            match unsafe {
+                Hook::install(
+                    targets.popout_switch_on_change,
+                    alt_krisp_switch_detour as *const () as usize,
+                    &ALT_KRISP_TRAMP,
+                )
+            } {
+                Ok(h) => {
+                    std::mem::forget(h);
+                    lines.push(format!(
+                        "AltKrispSwitch: hooked popout switch at {:#x} (patch_fn={:#x})",
+                        targets.popout_switch_on_change - image.base,
+                        targets.set_voice_processing_patch - image.base,
+                    ));
+                }
+                Err(e) => lines.push(format!("AltKrispSwitch: hook failed: {e}")),
+            }
+        }
+        Err(e) => lines.push(format!("AltKrispSwitch: {e}")),
+    }
+
+    match locate_mic_loopback_tester(image) {
+        Ok(target) => {
+            SET_MIC_TEST_FN.store(target, Ordering::Release);
+            lines.push(format!(
+                "MicLoopbackTester: bound noise_popout::set_mic_test at {:#x}",
+                target - image.base
+            ));
+        }
+        Err(e) => lines.push(format!("MicLoopbackTester: {e}")),
+    }
+
+    match locate_collapsible_ui(image) {
+        Ok(targets) => {
+            let h1 = unsafe {
+                Hook::install(
+                    targets.guild_bar,
+                    eq_collapse_guild_bar_entry as *const () as usize,
+                    &GUILD_BAR_TRAMP,
+                )
+            };
+            let h2 = unsafe {
+                Hook::install(
+                    targets.channel_list,
+                    eq_collapse_channel_list_entry as *const () as usize,
+                    &CHANNEL_LIST_TRAMP,
+                )
+            };
+            let h3 = unsafe {
+                Hook::install(
+                    targets.header_bar,
+                    eq_collapse_header_bar_entry as *const () as usize,
+                    &HEADER_BAR_TRAMP,
+                )
+            };
+            let h4 = unsafe {
+                Hook::install(
+                    targets.user_area,
+                    eq_collapse_user_area_entry as *const () as usize,
+                    &USER_AREA_PANEL_TRAMP,
+                )
+            };
+            match (h1, h2, h3, h4) {
+                (Ok(h1), Ok(h2), Ok(h3), Ok(h4)) => {
+                    std::mem::forget(h1);
+                    std::mem::forget(h2);
+                    std::mem::forget(h3);
+                    std::mem::forget(h4);
+                    lines.push(format!(
+                        "CollapsibleUI: hooked guild={:#x}, channel={:#x}, header={:#x}, user_area={:#x} (+ member_list)",
+                        targets.guild_bar - image.base,
+                        targets.channel_list - image.base,
+                        targets.header_bar - image.base,
+                        targets.user_area - image.base,
+                    ));
+                }
+                (r1, r2, r3, r4) => lines.push(format!(
+                    "CollapsibleUI: hook failed (guild={:?}, ch={:?}, hdr={:?}, user={:?})",
+                    r1.err(),
+                    r2.err(),
+                    r3.err(),
+                    r4.err(),
+                )),
+            }
+        }
+        Err(e) => lines.push(format!("CollapsibleUI: {e}")),
+    }
+
+    match locate_font_loader(image) {
+        Ok(target) => {
+            sync_font_loader_state();
+            settings_model::on_change(on_font_loader_setting_change);
+            match unsafe {
+                Hook::install(
+                    target,
+                    resolve_font_detour as *const () as usize,
+                    &RESOLVE_FONT_TRAMP,
+                )
+            } {
+                Ok(h) => {
+                    std::mem::forget(h);
+                    lines.push(format!(
+                        "FontLoader: hooked TextSystem::resolve_font at {:#x}",
+                        target - image.base
+                    ));
+                }
+                Err(e) => lines.push(format!("FontLoader: hook failed: {e}")),
+            }
+        }
+        Err(e) => lines.push(format!("FontLoader: {e}")),
+    }
+
     lines
 }
 
@@ -3085,6 +3935,10 @@ mod tests {
         let plain_folder = locate_plain_folder_icon(&image).expect("PlainFolderIcon");
         let color_sighted = locate_color_sighted(&image).expect("ColorSighted");
         let no_roles = locate_no_role_headers(&image).expect("NoRoleHeaders");
+        let alt_krisp = locate_alt_krisp_switch(&image).expect("AltKrispSwitch");
+        let mic_test = locate_mic_loopback_tester(&image).expect("MicLoopbackTester");
+        let collapse = locate_collapsible_ui(&image).expect("CollapsibleUI");
+        let font_loader = locate_font_loader(&image).expect("FontLoader");
 
         assert!(idle > image.base);
         assert!(acc > image.base);
@@ -3117,6 +3971,14 @@ mod tests {
         assert!(plain_folder.site > image.base && plain_folder.orig_word != plain_folder.enabled_word);
         assert!(color_sighted > image.base);
         assert!(no_roles.height_fn > image.base && no_roles.row_render_fn > image.base);
+        assert!(alt_krisp.popout_switch_on_change > image.base);
+        assert!(alt_krisp.set_voice_processing_patch > image.base);
+        assert!(mic_test > image.base);
+        assert!(collapse.guild_bar > image.base);
+        assert!(collapse.channel_list > image.base);
+        assert!(collapse.header_bar > image.base);
+        assert!(collapse.user_area > image.base);
+        assert!(font_loader > image.base);
     }
 
     #[test]

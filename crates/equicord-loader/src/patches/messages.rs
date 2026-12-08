@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::LocalKey;
 
 use discord_types::shared::ids::ChannelId;
-use discord_types::shared::message::Nonce;
+use discord_types::shared::message::{MessageFlags, Nonce};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use serde_json::{json, Value};
 
@@ -51,7 +51,7 @@ struct Cancelled {
 
 struct Flagged {
     nonce: Nonce,
-    flags: u64,
+    flags: MessageFlags,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,14 +114,14 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
         };
         (ChannelId::new(channel), std::str::from_utf8(bytes).unwrap_or_default())
     };
-    let data = json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
+    let data = json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": MessageFlags::empty().bits() });
     let verdict = catch_unwind(AssertUnwindSafe(|| gateway::local("equicord:send", data.to_string())));
     match verdict {
         Ok(Some(Verdict::Replace(json))) => {
             let message: Value = serde_json::from_str(&json).unwrap_or_default();
             // The poll sets the CreateMessage flags after this returns, so they are added to the POST body instead.
-            let flags = message["flags"].as_u64().unwrap_or(0);
-            if flags != 0 {
+            let flags = MessageFlags::from_bits_retain(message["flags"].as_u64().unwrap_or(0));
+            if !flags.is_empty() {
                 remember(
                     &FLAGGED,
                     Flagged {
@@ -314,7 +314,9 @@ extern "C" fn edit(
                 flagged.remove(at).map(|flagged| flagged.flags)
             });
             if let Some(flags) = flags {
-                json["flags"] = (json["flags"].as_u64().unwrap_or(0) | flags).into();
+                json["flags"] = (MessageFlags::from_bits_retain(json["flags"].as_u64().unwrap_or(0)) | flags)
+                    .bits()
+                    .into();
                 let body: &'static [u8] = Vec::leak(json.to_string().into_bytes());
                 let options = std::slice::from_raw_parts_mut(options, layout.size / 8);
                 rest::put_body(options, layout, JSON_TYPE, body, static_bytes);

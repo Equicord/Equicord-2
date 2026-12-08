@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
 use discord_types::shared::gateway;
+use discord_types::shared::message::{MessageFlags, MessageType};
 
 use super::engine::Engine;
 use super::*;
@@ -938,22 +939,28 @@ fn message_notifier_toasts_chosen_users() {
     });
     settings_model::put("plugins.MessageNotifier.users", json!("1, 2"));
     rig.builtin("MessageNotifier");
-    let message = |kind: u8, author: Value| json!({ "type": kind, "author": author }).to_string();
+    let message = |kind: MessageType, author: Value| json!({ "type": u8::from(kind), "author": author }).to_string();
     rig.after(
         gateway::MESSAGE_CREATE,
-        &message(0, json!({ "id": "1", "username": "one", "global_name": "One" })),
+        &message(
+            MessageType::Default,
+            json!({ "id": "1", "username": "one", "global_name": "One" }),
+        ),
     );
     rig.after(
         gateway::MESSAGE_CREATE,
-        &message(0, json!({ "id": "2", "username": "two", "global_name": null })),
+        &message(
+            MessageType::Default,
+            json!({ "id": "2", "username": "two", "global_name": null }),
+        ),
     );
     rig.after(
         gateway::MESSAGE_CREATE,
-        &message(19, json!({ "id": "1", "username": "one" })),
+        &message(MessageType::Reply, json!({ "id": "1", "username": "one" })),
     );
     rig.after(
         gateway::MESSAGE_CREATE,
-        &message(0, json!({ "id": "3", "username": "three" })),
+        &message(MessageType::Default, json!({ "id": "3", "username": "three" })),
     );
     assert_eq!(*TOASTS.lock().unwrap(), ["One sent a message", "two sent a message"]);
     plugins::unregister("MessageNotifier");
@@ -1208,7 +1215,7 @@ fn send_handlers_can_add_flags() {
     };
     assert_eq!(
         serde_json::from_str::<Value>(&json).unwrap(),
-        json!({ "channelId": "1", "content": "hi", "nonce": "2", "flags": 4096 })
+        json!({ "channelId": "1", "content": "hi", "nonce": "2", "flags": MessageFlags::SUPPRESS_NOTIFICATIONS.bits() })
     );
 }
 
@@ -1253,13 +1260,13 @@ fn silent_message_toggle_flags_the_next_send() {
     assert_eq!(silent(), Some(json!(false)));
     assert_eq!(flags(&mut rig), 0);
     settings_model::put("plugins.SilentMessageToggle.silent", json!(true));
-    assert_eq!(flags(&mut rig), 4096);
+    assert_eq!(flags(&mut rig), MessageFlags::SUPPRESS_NOTIFICATIONS.bits());
     assert_eq!(silent(), Some(json!(false)));
     assert_eq!(flags(&mut rig), 0);
     settings_model::set("plugins.SilentMessageToggle.autoDisable", false);
     settings_model::put("plugins.SilentMessageToggle.silent", json!(true));
-    assert_eq!(flags(&mut rig), 4096);
-    assert_eq!(flags(&mut rig), 4096);
+    assert_eq!(flags(&mut rig), MessageFlags::SUPPRESS_NOTIFICATIONS.bits());
+    assert_eq!(flags(&mut rig), MessageFlags::SUPPRESS_NOTIFICATIONS.bits());
     settings_model::put("plugins.SilentMessageToggle.persistState", json!("restarts"));
     rig.builtin("SilentMessageToggle");
     assert_eq!(silent(), Some(json!(true)));

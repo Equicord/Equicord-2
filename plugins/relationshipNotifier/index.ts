@@ -39,13 +39,13 @@ type Lists = {
 
 interface Relationship {
     id: string;
-    type: RelationshipType;
+    type: number;
     user?: { username: string; };
 }
 
 interface Group {
     id: string;
-    type: ChannelType;
+    type: number;
     name?: string | null;
     recipients?: { username: string; }[];
 }

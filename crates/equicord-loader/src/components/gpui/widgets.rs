@@ -413,7 +413,8 @@ impl Gpui {
             let into_any: extern "C" fn(*mut u64, *mut u64) = transmute(overlay.into_any);
             into_any(element.as_mut_ptr(), child.as_mut_ptr());
         }
-        self.push_element(&mut select, &mut element);
+        // SAFETY: into_any just built the AnyElement in element, and the Div takes it over.
+        unsafe { self.push_element(&mut select, &mut element) };
         select
     }
 }

@@ -1202,7 +1202,10 @@ impl Gpui {
         })
     }
 
-    fn push_element(&self, div: &mut Div, element: &mut [u64; 4]) {
+    /// # Safety
+    ///
+    /// `element` holds an AnyElement that Phoenix's into_any built and nothing else owns.
+    unsafe fn push_element(&self, div: &mut Div, element: &mut [u64; 4]) {
         let basics = BASICS.get().unwrap();
         // SAFETY: the Div's children Vec takes the AnyElement over.
         unsafe {
@@ -1271,7 +1274,8 @@ impl Gpui {
             }
             into_any(element.as_mut_ptr(), art.0.as_mut_ptr());
         }
-        self.push_element(&mut div, &mut element);
+        // SAFETY: into_any just built the AnyElement in element, and the Div takes it over.
+        unsafe { self.push_element(&mut div, &mut element) };
         div
     }
 

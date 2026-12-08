@@ -2222,7 +2222,8 @@ impl Gpui {
             into_any(element.as_mut_ptr(), built.0.as_mut_ptr());
         }
         let mut div = self.div();
-        self.push_element(&mut div, &mut element);
+        // SAFETY: into_any just built the AnyElement in element, and the Div takes it over.
+        unsafe { self.push_element(&mut div, &mut element) };
         Ok(div)
     }
 

@@ -187,7 +187,13 @@ extern "C-unwind" fn track_thirteen_detour(
     original(out, analytics, flag, name, len, properties, a, b, c, d, e, f, g)
 }
 
-fn locate(image: &Image) -> Result<(usize, usize, Tracker), String> {
+struct Hooks {
+    gate: usize,
+    track: usize,
+    tracker: Tracker,
+}
+
+fn locate(image: &Image) -> Result<Hooks, String> {
     let lists = image
         .find(b"session_start_client")
         .into_iter()
@@ -248,7 +254,7 @@ fn locate(image: &Image) -> Result<(usize, usize, Tracker), String> {
     let tracker = Tracker::reading(read).ok_or(format!(
         "notrack: event tracker takes {read} arguments, not 9, 11 or 13"
     ))?;
-    Ok((gate, track, tracker))
+    Ok(Hooks { gate, track, tracker })
 }
 
 fn passes_name_to_gate(image: &Image, tracker: usize, gate: usize) -> Result<(), String> {
@@ -298,7 +304,7 @@ fn name_reaches_gate(
 }
 
 pub fn install(image: &Image) -> String {
-    let (gate, track, tracker) = match locate(image) {
+    let Hooks { gate, track, tracker } = match locate(image) {
         Ok(found) => found,
         Err(err) => return err,
     };
@@ -327,7 +333,7 @@ mod tests {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
-            let (gate, track, tracker) =
+            let super::Hooks { gate, track, tracker } =
                 super::locate(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
             assert_ne!(gate, track, "{variable}");
             let mut pins = Pins::open(&image, "notrack");

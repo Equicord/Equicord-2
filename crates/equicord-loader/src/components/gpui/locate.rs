@@ -6,7 +6,7 @@ use iced_x86::{
     OpKind, Register,
 };
 
-use crate::utils::image::{choose, unique, Image, Survivors};
+use crate::utils::image::{choose, unique, Format, Image, Survivors};
 
 pub static BASICS: OnceLock<Basics> = OnceLock::new();
 pub static PREPARED: OnceLock<bool> = OnceLock::new();
@@ -346,16 +346,15 @@ impl Layout {
 }
 
 pub fn abi(image: &Image) -> ([Register; 4], [Register; 4]) {
-    if image.read(image.base, 4) == Some(&b"\x7fELF"[..]) {
-        (
+    match image.format {
+        Format::Elf => (
             [Register::RDI, Register::RSI, Register::RDX, Register::RCX],
             [Register::EDI, Register::ESI, Register::EDX, Register::ECX],
-        )
-    } else {
-        (
+        ),
+        Format::Pe | Format::MachO | Format::Raw => (
             [Register::RCX, Register::RDX, Register::R8, Register::R9],
             [Register::ECX, Register::EDX, Register::R8D, Register::R9D],
-        )
+        ),
     }
 }
 

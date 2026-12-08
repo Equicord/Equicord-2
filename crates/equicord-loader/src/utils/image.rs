@@ -14,9 +14,24 @@ pub struct Image {
     literals: Vec<(usize, usize)>,
     code: Option<(usize, usize)>,
     unwind: Option<(usize, usize)>,
-    pub arm64: bool,
+    pub format: Format,
+    pub arch: Arch,
     build: Option<Build>,
     index: Arc<Index>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Format {
+    Pe,
+    Elf,
+    MachO,
+    Raw,
+}
+
+#[derive(Clone, Copy)]
+pub enum Arch {
+    X64,
+    Arm64,
 }
 
 #[derive(Default)]
@@ -84,7 +99,8 @@ impl Image {
             literals: vec![(0, size)],
             code: None,
             unwind: None,
-            arm64: false,
+            format: Format::Raw,
+            arch: Arch::X64,
             build: None,
             index: Arc::default(),
         }
@@ -102,9 +118,11 @@ impl Image {
         let mut sections = Vec::new();
         let mut code = None;
         let mut unwind = None;
-        let mut arm64 = false;
+        let mut format = Format::Raw;
+        let mut arch = Arch::X64;
         let mut build = None;
         if let Some(pe) = int(0x3c, 4).filter(|&pe| whole.read(base + pe, 4) == Some(&b"PE\0\0"[..])) {
+            format = Format::Pe;
             code = int(pe + 0x2c, 4)
                 .zip(int(pe + 0x1c, 4))
                 .map(|(start, len)| (start, start + len))
@@ -144,7 +162,12 @@ impl Image {
             const PT_GNU_EH_FRAME: usize = 0x6474e550;
             const PF_X: usize = 1;
             mapped.clear();
-            arm64 = int(0x12, 2) == Some(0xb7);
+            format = Format::Elf;
+            arch = if int(0x12, 2) == Some(0xb7) {
+                Arch::Arm64
+            } else {
+                Arch::X64
+            };
             let (phoff, phentsize, phnum) = (
                 int(0x20, 8).unwrap_or(0),
                 int(0x36, 2).unwrap_or(0),
@@ -179,7 +202,12 @@ impl Image {
             const LC_SEGMENT_64: usize = 0x19;
             const LC_FUNCTION_STARTS: usize = 0x26;
             mapped.clear();
-            arm64 = int(4, 4) == Some(0x0100000c);
+            format = Format::MachO;
+            arch = if int(4, 4) == Some(0x0100000c) {
+                Arch::Arm64
+            } else {
+                Arch::X64
+            };
             let (mut text, mut files, mut starts, mut header) = (None, Vec::new(), None, 0x20);
             for _ in 0..int(0x10, 4).unwrap_or(0) {
                 let (Some(kind), Some(len)) = (int(header, 4), int(header + 4, 4)) else {
@@ -249,7 +277,8 @@ impl Image {
             literals,
             code,
             unwind,
-            arm64,
+            format,
+            arch,
             build,
             index,
         }
@@ -579,7 +608,7 @@ impl Image {
     pub fn code(&self) -> Option<Self> {
         let (start, end) = self.code?;
         Some(Self {
-            arm64: self.arm64,
+            arch: self.arch,
             ..Self::new(self.base + start, end - start)
         })
     }
@@ -588,62 +617,67 @@ impl Image {
         let code = self.code();
         let image = code.as_ref().unwrap_or(self);
         for (base, h) in image.segments() {
-            if self.arm64 {
-                let word = |i: usize| u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().unwrap());
-                for i in 0..h.len() / 4 {
-                    let at = base + i * 4;
-                    if word(i) & 0x7C00_0000 != 0x1400_0000 && word(i) & 0x1F00_0000 != 0x1000_0000 {
-                        continue;
-                    }
-                    match arm64::decode(word(i), at) {
-                        Ins::Bl(target) | Ins::B(target) if calls => found(at, target),
-                        Ins::Adr { target, .. } if !calls => found(at, target),
-                        Ins::Adrp { rd, page } if !calls => {
-                            for j in i + 1..(i + 9).min(h.len() / 4) {
-                                let ins = arm64::decode(word(j), base + j * 4);
-                                match ins {
-                                    Ins::Add {
-                                        rn, imm, flags: false, ..
-                                    } if rn == rd => found(at, page.wrapping_add(imm as usize)),
-                                    Ins::Load { rn, offset, .. } | Ins::Store { rn, offset, .. } if rn == rd => {
-                                        found(at, page + offset)
+            match self.arch {
+                Arch::Arm64 => {
+                    let word = |i: usize| u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().unwrap());
+                    for i in 0..h.len() / 4 {
+                        let at = base + i * 4;
+                        if word(i) & 0x7C00_0000 != 0x1400_0000 && word(i) & 0x1F00_0000 != 0x1000_0000 {
+                            continue;
+                        }
+                        match arm64::decode(word(i), at) {
+                            Ins::Bl(target) | Ins::B(target) if calls => found(at, target),
+                            Ins::Adr { target, .. } if !calls => found(at, target),
+                            Ins::Adrp { rd, page } if !calls => {
+                                for j in i + 1..(i + 9).min(h.len() / 4) {
+                                    let ins = arm64::decode(word(j), base + j * 4);
+                                    match ins {
+                                        Ins::Add {
+                                            rn, imm, flags: false, ..
+                                        } if rn == rd => found(at, page.wrapping_add(imm as usize)),
+                                        Ins::Load { rn, offset, .. } | Ins::Store { rn, offset, .. } if rn == rd => {
+                                            found(at, page + offset)
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
-                                }
-                                let reads = matches!(
-                                    ins,
-                                    Ins::Store { .. }
-                                        | Ins::StorePair { .. }
-                                        | Ins::BCond { .. }
-                                        | Ins::Cbz { .. }
-                                        | Ins::Tbz { .. }
-                                );
-                                if (word(j) & 31 == rd as u32 && !reads)
-                                    || matches!(ins, Ins::B(_) | Ins::Bl(_) | Ins::Ret)
-                                {
-                                    break;
+                                    let reads = matches!(
+                                        ins,
+                                        Ins::Store { .. }
+                                            | Ins::StorePair { .. }
+                                            | Ins::BCond { .. }
+                                            | Ins::Cbz { .. }
+                                            | Ins::Tbz { .. }
+                                    );
+                                    if (word(j) & 31 == rd as u32 && !reads)
+                                        || matches!(ins, Ins::B(_) | Ins::Bl(_) | Ins::Ret)
+                                    {
+                                        break;
+                                    }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
-            } else if calls {
-                let Some(opcodes) = h.get(..h.len().saturating_sub(4)) else {
-                    continue;
-                };
-                for i in memchr::memchr2_iter(0xE8, 0xE9, opcodes) {
-                    let rel = i32::from_le_bytes([h[i + 1], h[i + 2], h[i + 3], h[i + 4]]);
-                    found(base + i, (base + i).wrapping_add(5).wrapping_add(rel as usize));
-                }
-            } else {
-                let Some(opcodes) = h.get(1..h.len().saturating_sub(6)) else {
-                    continue;
-                };
-                for i in memchr::memchr_iter(0x8D, opcodes) {
-                    if (h[i] == 0x48 || h[i] == 0x4C) && h[i + 2] & 0xC7 == 0x05 {
-                        let rel = i32::from_le_bytes([h[i + 3], h[i + 4], h[i + 5], h[i + 6]]);
-                        found(base + i, (base + i).wrapping_add(7).wrapping_add(rel as usize));
+                Arch::X64 => {
+                    if calls {
+                        let Some(opcodes) = h.get(..h.len().saturating_sub(4)) else {
+                            continue;
+                        };
+                        for i in memchr::memchr2_iter(0xE8, 0xE9, opcodes) {
+                            let rel = i32::from_le_bytes([h[i + 1], h[i + 2], h[i + 3], h[i + 4]]);
+                            found(base + i, (base + i).wrapping_add(5).wrapping_add(rel as usize));
+                        }
+                    } else {
+                        let Some(opcodes) = h.get(1..h.len().saturating_sub(6)) else {
+                            continue;
+                        };
+                        for i in memchr::memchr_iter(0x8D, opcodes) {
+                            if (h[i] == 0x48 || h[i] == 0x4C) && h[i + 2] & 0xC7 == 0x05 {
+                                let rel = i32::from_le_bytes([h[i + 3], h[i + 4], h[i + 5], h[i + 6]]);
+                                found(base + i, (base + i).wrapping_add(7).wrapping_add(rel as usize));
+                            }
+                        }
                     }
                 }
             }
@@ -713,7 +747,11 @@ impl Image {
     pub fn callers(&self, target: usize) -> Vec<usize> {
         let slots = self.pointer_refs(target);
         let mut callers = self.call_refs(target);
-        if let Some(code) = self.code().filter(|_| !slots.is_empty() && !self.arm64) {
+        let indirect = match self.arch {
+            Arch::X64 => !slots.is_empty(),
+            Arch::Arm64 => false,
+        };
+        if let Some(code) = self.code().filter(|_| indirect) {
             let bytes = code.read(code.base, code.size).unwrap_or_default();
             for at in memchr::memchr_iter(0xFF, &bytes[..bytes.len().saturating_sub(5)]) {
                 let rel = i32::from_le_bytes([bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5]]) as usize;
@@ -730,8 +768,8 @@ impl Image {
         let Some(bytes) = end.checked_sub(start).and_then(|len| self.read(start, len)) else {
             return Vec::new();
         };
-        if self.arm64 {
-            return bytes
+        match self.arch {
+            Arch::Arm64 => bytes
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -742,13 +780,13 @@ impl Image {
                         _ => None,
                     },
                 )
-                .collect();
+                .collect(),
+            Arch::X64 => Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
+                .into_iter()
+                .filter(|ins| matches!(ins.code(), Code::Call_rel32_64 | Code::Jmp_rel32_64))
+                .map(|ins| (ins.ip() as usize, ins.near_branch_target() as usize))
+                .collect(),
         }
-        Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
-            .into_iter()
-            .filter(|ins| matches!(ins.code(), Code::Call_rel32_64 | Code::Jmp_rel32_64))
-            .map(|ins| (ins.ip() as usize, ins.near_branch_target() as usize))
-            .collect()
     }
 
     #[allow(dead_code)]
@@ -838,36 +876,39 @@ impl Image {
 
     pub fn function_bounds(&self, addr: usize) -> Option<(usize, usize)> {
         let (start, len) = self.unwind?;
-        if self.read(self.base, 4) == Some(&0xfeedfacfu32.to_le_bytes()[..]) {
-            let starts = self.index.functions.get_or_init(|| {
-                let (mut out, mut function, mut delta, mut shift) = (Vec::new(), 0, 0, 0);
-                for &byte in self.read(self.base + start, len).unwrap_or_default() {
-                    delta |= (byte as usize & 0x7f) << shift;
-                    shift += 7;
-                    if byte & 0x80 == 0 {
-                        if delta == 0 {
-                            break;
+        let elf = match self.format {
+            Format::Elf => true,
+            Format::Pe | Format::Raw => false,
+            Format::MachO => {
+                let starts = self.index.functions.get_or_init(|| {
+                    let (mut out, mut function, mut delta, mut shift) = (Vec::new(), 0, 0, 0);
+                    for &byte in self.read(self.base + start, len).unwrap_or_default() {
+                        delta |= (byte as usize & 0x7f) << shift;
+                        shift += 7;
+                        if byte & 0x80 == 0 {
+                            if delta == 0 {
+                                break;
+                            }
+                            function += delta;
+                            out.push(function as u32);
+                            (delta, shift) = (0, 0);
                         }
-                        function += delta;
-                        out.push(function as u32);
-                        (delta, shift) = (0, 0);
                     }
-                }
-                out
-            });
-            let i = starts
-                .partition_point(|&function| self.base + function as usize <= addr)
-                .checked_sub(1)?;
-            let end = self.base
-                + starts
-                    .get(i + 1)
-                    .map(|&next| next as usize)
-                    .or(self.code.map(|(_, end)| end))?;
-            return (addr < end).then_some((self.base + starts[i] as usize, end));
-        }
+                    out
+                });
+                let i = starts
+                    .partition_point(|&function| self.base + function as usize <= addr)
+                    .checked_sub(1)?;
+                let end = self.base
+                    + starts
+                        .get(i + 1)
+                        .map(|&next| next as usize)
+                        .or(self.code.map(|(_, end)| end))?;
+                return (addr < end).then_some((self.base + starts[i] as usize, end));
+            }
+        };
         let at = self.base + start;
         let int = |addr: usize, len: usize| self.read(addr, len).map(from_le);
-        let elf = self.read(self.base, 4) == Some(&b"\x7fELF"[..]);
         // .eh_frame_hdr must use the usual pcrel/udata4/datarel sdata4 encodings.
         if elf && self.read(at, 4)? != [1, 0x1b, 0x03, 0x3b] {
             return None;

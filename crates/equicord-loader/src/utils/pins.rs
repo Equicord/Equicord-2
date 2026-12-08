@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::utils::files;
-use crate::utils::image::{from_le, Image};
+use crate::utils::image::{from_le, Format, Image};
 use crate::utils::sync::lock;
 
 const ABSENT: &str = "none";
@@ -433,17 +433,15 @@ fn macho_uuid(image: &Image) -> Result<String, IdentityError> {
 }
 
 pub fn identity(image: &Image) -> Result<Identity, IdentityError> {
-    let magic = image.read(image.base, 4).ok_or(IdentityError::Unreadable)?;
-    let (platform, build) = if magic.starts_with(b"MZ") {
-        let build = image.build().ok_or(IdentityError::NoPeBuild)?;
-        let (_, build) = build.split_once('-').ok_or(IdentityError::NoPeBuild)?;
-        (Platform::Windows, build.to_owned())
-    } else if magic == b"\x7fELF" {
-        (Platform::Linux, elf_build_id(image)?)
-    } else if magic == [0xcf, 0xfa, 0xed, 0xfe] {
-        (Platform::Macos, macho_uuid(image)?)
-    } else {
-        return Err(IdentityError::UnknownFormat);
+    let (platform, build) = match image.format {
+        Format::Pe => {
+            let build = image.build().ok_or(IdentityError::NoPeBuild)?;
+            let (_, build) = build.split_once('-').ok_or(IdentityError::NoPeBuild)?;
+            (Platform::Windows, build.to_owned())
+        }
+        Format::Elf => (Platform::Linux, elf_build_id(image)?),
+        Format::MachO => (Platform::Macos, macho_uuid(image)?),
+        Format::Raw => return Err(IdentityError::UnknownFormat),
     };
     Ok(Identity { platform, build })
 }
@@ -761,7 +759,7 @@ mod tests {
         identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Index, Offset, Origin, PinError, Pins,
         Run, Size, Snapshot, Target, UpdateInCi,
     };
-    use crate::utils::image::Image;
+    use crate::utils::image::{Format, Image};
     use std::ffi::OsStr;
     use std::path::Path;
 
@@ -789,7 +787,9 @@ mod tests {
     }
 
     fn identify(bytes: &[u8]) -> Result<String, IdentityError> {
-        identity(&Image::new(bytes.as_ptr() as usize, bytes.len())).map(|identity| identity.build)
+        let mut image = Image::new(bytes.as_ptr() as usize, bytes.len());
+        image.format = Format::Elf;
+        identity(&image).map(|identity| identity.build)
     }
 
     fn scratch(test: &str, text: &str) -> Target {

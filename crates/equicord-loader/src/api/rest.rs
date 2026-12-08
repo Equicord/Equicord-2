@@ -141,7 +141,7 @@ mod native {
         flags: 0x288,
     };
 
-    static LAYOUTS: [&Layout; 4] = [&OPTIONS_218, &OPTIONS_258, &OPTIONS_290, &OPTIONS_298];
+    const LAYOUTS: [&Layout; 4] = [&OPTIONS_218, &OPTIONS_258, &OPTIONS_290, &OPTIONS_298];
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct Shape {
@@ -189,12 +189,13 @@ mod native {
         }
     }
 
-    const _: () = assert!(
-        OPTIONS_218.size <= OPTIONS_WORDS * 8
-            && OPTIONS_258.size <= OPTIONS_WORDS * 8
-            && OPTIONS_290.size <= OPTIONS_WORDS * 8
-            && OPTIONS_298.size <= OPTIONS_WORDS * 8
-    );
+    const _: () = {
+        let mut at = 0;
+        while at < LAYOUTS.len() {
+            assert!(LAYOUTS[at].size <= OPTIONS_WORDS * 8);
+            at += 1;
+        }
+    };
 
     const PENDING: u64 = -2i64 as u64;
     const OK: u64 = -1i64 as u64;

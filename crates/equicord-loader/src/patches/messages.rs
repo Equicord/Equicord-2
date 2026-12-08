@@ -60,6 +60,25 @@ struct Flagged {
     flags: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FieldOffset(usize);
+
+#[derive(PartialEq)]
+struct SendPoll {
+    poll: usize,
+    create: usize,
+    channel: FieldOffset,
+}
+
+#[derive(Debug, PartialEq)]
+struct Outbox {
+    post: usize,
+    flag: usize,
+    send_fail: u8,
+    channel: FieldOffset,
+    nonce: FieldOffset,
+}
+
 struct Restore(&'static LocalKey<Cell<usize>>, usize);
 
 impl Drop for Restore {
@@ -349,7 +368,7 @@ fn create_fn(image: &Image, (start, end): (usize, usize)) -> Result<usize, Strin
 
 // On its first poll the op moves the channel id within the future: the first store
 // through rdx copies a value just loaded through rdx.
-fn channel_offset(image: &Image, (start, end): (usize, usize)) -> Result<usize, String> {
+fn channel_offset(image: &Image, (start, end): (usize, usize)) -> Result<FieldOffset, String> {
     let code: Vec<_> = image
         .decoder(start, end - start)
         .into_iter()
@@ -364,15 +383,21 @@ fn channel_offset(image: &Image, (start, end): (usize, usize)) -> Result<usize, 
                 && pair[1].memory_base() == Register::RDX
                 && pair[1].op1_register() == pair[0].op0_register()
         })
-        .map(|pair| pair[1].memory_displacement64() as usize)
+        .map(|pair| FieldOffset(pair[1].memory_displacement64() as usize))
         .ok_or_else(|| "messages: channel id offset missing".to_owned())
 }
 
-fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
+fn locate(image: &Image) -> Result<SendPoll, String> {
     choose(
         image.functions_at_column(b"messages.rs", 79),
         Survivors::One,
-        |bounds| Ok((bounds.0, create_fn(image, bounds)?, channel_offset(image, bounds)?)),
+        |bounds| {
+            Ok(SendPoll {
+                poll: bounds.0,
+                create: create_fn(image, bounds)?,
+                channel: channel_offset(image, bounds)?,
+            })
+        },
     )
     .named("messages: send poll")
 }
@@ -381,7 +406,7 @@ fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
 // below the name's slot that code loads. The POST poll is the caller that passes that index as
 // `mov rcx, [fut+client]; mov dl, index`. It later passes the client, channel id and nonce in rcx,
 // rdx and r8, loaded from the future in that order.
-fn outbox(image: &Image) -> Result<(usize, usize, u8, usize, usize), String> {
+fn outbox(image: &Image) -> Result<Outbox, String> {
     let names = image.find(b"send_fail_100");
     if names.is_empty() {
         return Err("messages: send_fail_100 not found".to_owned());
@@ -410,11 +435,7 @@ fn outbox(image: &Image) -> Result<(usize, usize, u8, usize, usize), String> {
     choose(callers, Survivors::One, |bounds| post_poll(image, bounds, &names)).named("messages: outbox poll")
 }
 
-fn post_poll(
-    image: &Image,
-    (start, end): (usize, usize),
-    names: &[usize],
-) -> Result<(usize, usize, u8, usize, usize), String> {
+fn post_poll(image: &Image, (start, end): (usize, usize), names: &[usize]) -> Result<Outbox, String> {
     let code: Vec<_> = image.instructions(start, end - start).unwrap_or_default();
     let loads = |ins: &Instruction, register: Register| {
         ins.code() == Code::Mov_r64_rm64
@@ -460,20 +481,26 @@ fn post_poll(
         })
         .map(|ins| {
             (
-                ins[1].memory_displacement64() as usize,
-                ins[2].memory_displacement64() as usize,
+                FieldOffset(ins[1].memory_displacement64() as usize),
+                FieldOffset(ins[2].memory_displacement64() as usize),
             )
         })
         .ok_or("messages: outbox channel and nonce offsets missing")?;
-    Ok((start, lookup, index, channel, nonce))
+    Ok(Outbox {
+        post: start,
+        flag: lookup,
+        send_fail: index,
+        channel,
+        nonce,
+    })
 }
 
 pub fn install(image: &Image) -> String {
-    let (poll_at, create_at, channel) = match locate(image) {
+    let send = match locate(image) {
         Ok(found) => found,
         Err(err) => return err,
     };
-    let (post_at, flag_at, send_fail, post_channel, post_nonce) = match outbox(image) {
+    let out = match outbox(image) {
         Ok(found) => found,
         Err(err) => return err,
     };
@@ -481,17 +508,17 @@ pub fn install(image: &Image) -> String {
         Ok(native) => native,
         Err(err) => return format!("messages: {err}"),
     };
-    CHANNEL.store(channel, Ordering::Relaxed);
-    SEND_FAIL.store(send_fail, Ordering::Relaxed);
-    POST_CHANNEL.store(post_channel, Ordering::Relaxed);
-    POST_NONCE.store(post_nonce, Ordering::Relaxed);
+    CHANNEL.store(send.channel.0, Ordering::Relaxed);
+    SEND_FAIL.store(out.send_fail, Ordering::Relaxed);
+    POST_CHANNEL.store(out.channel.0, Ordering::Relaxed);
+    POST_NONCE.store(out.nonce.0, Ordering::Relaxed);
     BODY.store(native.body, Ordering::Relaxed);
     let _ = STATIC_BYTES.set(native.static_bytes);
     let mut hooks = vec![
-        Planned::new(create_at, &CREATE, create),
-        Planned::new(poll_at, &POLL, poll),
-        Planned::new(flag_at, &FLAG, flag),
-        Planned::new(post_at, &OUTBOX, post),
+        Planned::new(send.create, &CREATE, create),
+        Planned::new(send.poll, &POLL, poll),
+        Planned::new(out.flag, &FLAG, flag),
+        Planned::new(out.post, &OUTBOX, post),
     ];
     let edits = native.layout();
     if let Ok(layout) = edits {
@@ -502,6 +529,7 @@ pub fn install(image: &Image) -> String {
     if let Err((_, err)) = unsafe { Hook::install_all(&hooks) } {
         return format!("messages: {err}");
     }
+    let (poll_at, create_at, post_at, flag_at) = (send.poll, send.create, out.post, out.flag);
     match edits {
         Ok(_) => format!(
             "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x}, {flag_at:#x} and {:#x}",
@@ -525,11 +553,11 @@ mod tests {
         let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
             return;
         };
-        let (poll, create, channel) = super::locate(&image).unwrap();
+        let send = super::locate(&image).unwrap();
         let mut pins = Pins::open(&image, "messages.send");
-        pins.address("poll", poll);
-        pins.address("create_message", create);
-        pins.pin("channel_offset", Offset(channel));
+        pins.address("poll", send.poll);
+        pins.address("create_message", send.create);
+        pins.pin("channel_offset", Offset(send.channel.0));
     }
 
     #[test]
@@ -537,14 +565,14 @@ mod tests {
         let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
             return;
         };
-        let (post, flag, index, channel, nonce) = super::outbox(&image).unwrap();
-        assert_ne!(channel, nonce);
+        let outbox = super::outbox(&image).unwrap();
+        assert_ne!(outbox.channel, outbox.nonce);
         let mut pins = Pins::open(&image, "messages.outbox");
-        pins.address("post", post);
-        pins.address("flag_lookup", flag);
-        pins.pin("index", Index(usize::from(index)));
-        pins.pin("channel_offset", Offset(channel));
-        pins.pin("nonce_offset", Offset(nonce));
+        pins.address("post", outbox.post);
+        pins.address("flag_lookup", outbox.flag);
+        pins.pin("index", Index(usize::from(outbox.send_fail)));
+        pins.pin("channel_offset", Offset(outbox.channel.0));
+        pins.pin("nonce_offset", Offset(outbox.nonce.0));
     }
 
     #[test]
@@ -571,7 +599,12 @@ mod tests {
         let Some((mut memory, image)) = load("EQUICORD_TEST_PE") else {
             return;
         };
-        let (post, flag, index, _, _) = super::outbox(&image).unwrap();
+        let super::Outbox {
+            post,
+            flag,
+            send_fail: index,
+            ..
+        } = super::outbox(&image).unwrap();
         let (from, to) = image.function_bounds(post).unwrap();
         let code = image.instructions(from, to - from).unwrap_or_default();
         let sites: Vec<usize> = code

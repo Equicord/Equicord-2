@@ -135,6 +135,11 @@ extern "C" fn getaddrinfow_detour(
     orig(node, service, hints, result)
 }
 
+enum ExportRefusal {
+    NotFound,
+    Hook(String),
+}
+
 /// # Safety
 ///
 /// `detour` has the ABI of the resolver export `name`.
@@ -143,7 +148,7 @@ unsafe fn hook_export<F: HookFn>(
     name: &CStr,
     slot: &Trampoline<F>,
     detour: F,
-) -> Option<Result<Hook, String>> {
+) -> Result<Hook, ExportRefusal> {
     // SAFETY: GetProcAddress for a known ws2_32 export.
     #[cfg(windows)]
     let target = unsafe { GetProcAddress(module, name.as_ptr().cast()) } as usize;
@@ -151,10 +156,10 @@ unsafe fn hook_export<F: HookFn>(
     #[cfg(not(windows))]
     let target = unsafe { dlsym(module, name.as_ptr()) } as usize;
     if target == 0 {
-        return None;
+        return Err(ExportRefusal::NotFound);
     }
     // SAFETY: the resolver export has a relocatable prologue; the detour matches its ABI.
-    Some(unsafe { Hook::install(target, slot, detour) })
+    unsafe { Hook::install(target, slot, detour) }.map_err(ExportRefusal::Hook)
 }
 
 pub fn install() -> String {
@@ -174,16 +179,16 @@ pub fn install() -> String {
     let mut hooked = Vec::new();
     // SAFETY: the detour has getaddrinfo's ABI.
     match unsafe { hook_export(module, c"getaddrinfo", &GAI_TRAMP, getaddrinfo_detour) } {
-        Some(Ok(_)) => hooked.push("getaddrinfo"),
-        Some(Err(err)) => return format!("notrack: getaddrinfo hook failed: {err}"),
-        None => return "notrack: getaddrinfo not found".to_owned(),
+        Ok(_) => hooked.push("getaddrinfo"),
+        Err(ExportRefusal::Hook(err)) => return format!("notrack: getaddrinfo hook failed: {err}"),
+        Err(ExportRefusal::NotFound) => return "notrack: getaddrinfo not found".to_owned(),
     }
     // SAFETY: the detour has GetAddrInfoW's ABI.
     #[cfg(windows)]
     match unsafe { hook_export(module, c"GetAddrInfoW", &GAIW_TRAMP, getaddrinfow_detour) } {
-        Some(Ok(_)) => hooked.push("GetAddrInfoW"),
-        Some(Err(err)) => crate::log(&format!("notrack: GetAddrInfoW hook failed: {err}")),
-        None => {}
+        Ok(_) => hooked.push("GetAddrInfoW"),
+        Err(ExportRefusal::Hook(err)) => crate::log(&format!("notrack: GetAddrInfoW hook failed: {err}")),
+        Err(ExportRefusal::NotFound) => {}
     }
     format!("notrack: telemetry DNS block installed ({})", hooked.join(", "))
 }

@@ -62,9 +62,9 @@ function save() {
     if (me) storage.set(me, lists);
 }
 
-function gone(old: Record<string, string>, now: Record<string, string>, text: (name: string) => string) {
+function gone(old: Record<string, string>, has: (id: string) => boolean, text: (name: string) => string) {
     for (const [id, name] of Object.entries(old)) {
-        if (!(id in now)) notify(text(name));
+        if (!has(id)) notify(text(name));
     }
 }
 
@@ -107,14 +107,12 @@ async function syncAndRunChecks() {
         save();
         if (!old || !settings.store.offlineRemovals) return;
 
-        if (settings.store.groups) gone(old.groups, lists.groups, name => `You are no longer in the group ${name}.`);
-        if (settings.store.servers) gone(old.guilds, lists.guilds, name => `You are no longer in the server ${name}.`);
-        if (settings.store.friends) gone(old.friends, lists.friends, name => `You are no longer friends with ${name}.`);
+        if (settings.store.groups) gone(old.groups, id => id in lists.groups, name => `You are no longer in the group ${name}.`);
+        if (settings.store.servers) gone(old.guilds, id => id in lists.guilds, name => `You are no longer in the server ${name}.`);
+        if (settings.store.friends) gone(old.friends, id => id in lists.friends, name => `You are no longer friends with ${name}.`);
         if (settings.store.friendRequestCancels) {
             const kept = new Set(relationships.body.filter((r: Relationship) => [RelationshipType.Friend, RelationshipType.Blocked, RelationshipType.IncomingRequest, RelationshipType.OutgoingRequest].includes(r.type)).map((r: Relationship) => r.id));
-            for (const [id, name] of Object.entries(old.requests)) {
-                if (!kept.has(id)) notify(`Friend request from ${name} has been revoked.`);
-            }
+            gone(old.requests, id => kept.has(id), name => `Friend request from ${name} has been revoked.`);
         }
     } catch (e) {
         log.warn(`could not load your servers, groups and friends: ${e instanceof Error ? e.message : e}`);

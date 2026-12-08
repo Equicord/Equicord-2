@@ -63,6 +63,7 @@ mod native {
     use serde_json::Value;
 
     use super::{Done, Response};
+    use crate::api::{Location, LOCATION};
     use crate::utils::arguments::{self, Abi, Holding};
     use crate::utils::hook::{Hook, Trampoline};
     use crate::utils::image::{unique, Image};
@@ -294,24 +295,6 @@ mod native {
     pub fn resolved(image: &Image) -> Result<&'static Native, String> {
         NATIVE.get_or_init(|| resolve(image)).as_ref().map_err(Clone::clone)
     }
-
-    #[repr(C)]
-    struct Location {
-        file: *const u8,
-        len: usize,
-        line: u32,
-        col: u32,
-    }
-
-    // SAFETY: points at a static string.
-    unsafe impl Sync for Location {}
-
-    static LOCATION: Location = Location {
-        file: "equicord".as_ptr(),
-        len: 8,
-        line: 1,
-        col: 1,
-    };
 
     // Box<dyn Future<Output = ()> + Send>. Size 0 so Phoenix never frees our memory.
     #[repr(C)]

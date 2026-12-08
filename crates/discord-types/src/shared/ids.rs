@@ -26,6 +26,7 @@ pub struct Id<M> {
 pub enum ParseIdError {
     Empty,
     NotDecimal,
+    LeadingZero,
     TooLarge,
 }
 
@@ -102,6 +103,9 @@ impl<M> FromStr for Id<M> {
         if !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(ParseIdError::NotDecimal);
         }
+        if text.len() > 1 && text.starts_with('0') {
+            return Err(ParseIdError::LeadingZero);
+        }
         text.parse().map(Id::new).map_err(|_| ParseIdError::TooLarge)
     }
 }
@@ -111,6 +115,7 @@ impl fmt::Display for ParseIdError {
         f.write_str(match self {
             ParseIdError::Empty => "the id is empty",
             ParseIdError::NotDecimal => "the id is not decimal digits",
+            ParseIdError::LeadingZero => "the id starts with a zero",
             ParseIdError::TooLarge => "the id does not fit in 64 bits",
         })
     }
@@ -132,6 +137,7 @@ mod tests {
         assert_eq!(owner.to_string(), "390884143749136386");
         assert_eq!(other.to_string(), "1");
         assert_eq!(UserId::new(u64::MAX).to_string(), "18446744073709551615");
+        assert_eq!("0".parse::<UserId>(), Ok(UserId::new(0)));
     }
 
     #[test]
@@ -141,6 +147,8 @@ mod tests {
         assert_eq!("-1".parse::<UserId>(), Err(ParseIdError::NotDecimal));
         assert_eq!(" 1".parse::<UserId>(), Err(ParseIdError::NotDecimal));
         assert_eq!("1a".parse::<UserId>(), Err(ParseIdError::NotDecimal));
+        assert_eq!("01".parse::<UserId>(), Err(ParseIdError::LeadingZero));
+        assert_eq!("00".parse::<UserId>(), Err(ParseIdError::LeadingZero));
         assert_eq!("18446744073709551616".parse::<UserId>(), Err(ParseIdError::TooLarge));
     }
 

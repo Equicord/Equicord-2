@@ -93,6 +93,11 @@ mod tests {
             "/channels/1/messages/2/messages",
             "/channels/1/messages/2/reactions",
             "/channels/+1/messages",
+            "/channels/01/messages",
+            "/channels/007/messages/08",
+            "/channels/1/messages/01",
+            "/channels/18446744073709551616/messages",
+            "/channels/1/messages/18446744073709551616",
             "/guilds/1/messages",
         ] {
             assert_eq!(MessageRoute::parse(route), None, "{route}");

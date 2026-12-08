@@ -1002,7 +1002,7 @@ impl Gpui {
     #[allow(clippy::too_many_arguments)]
     fn any_button_with(
         &self,
-        mut parent: Div,
+        parent: Div,
         id: &'static str,
         label: &'static str,
         variant: Variant,
@@ -1014,39 +1014,59 @@ impl Gpui {
         vtable: &'static CallbackVtable,
     ) -> Div {
         let controls = CONTROLS.get().unwrap();
-        let builders = &controls.builders;
-        let mut button = Button([0; 0x400]);
-        let mut out = Div([0; 0x88]);
-        let text = SharedString::new(label);
+        let fields = BUTTON_FIELDS.get();
         let icon = icon.and_then(|path| ICONS.get()?.iter().find(|(name, _)| name == path).map(|&(_, id)| id));
-        // SAFETY: prepared builders consume native button and div buffers. The icon,
-        // disabled and full width offsets were checked against the button size.
-        unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
-            new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
-            button.0[builders.button_variant] = variant as u8;
-            button.0[controls.button_scale] = size as u8;
+        let extra = |button: &mut Button| {
             if let (true, Some(at)) = (wide, controls.button_wide) {
                 button.0[at] = 1;
             }
-            if let (Some(icon), Some(&ButtonFields { icon: at, .. })) = (icon, BUTTON_FIELDS.get()) {
+            if let (Some(icon), Some(&ButtonFields { icon: at, .. })) = (icon, fields) {
                 button.0[at..at + 2].copy_from_slice(&icon.to_le_bytes());
             }
-            if let (true, Some(&ButtonFields { disabled: at, .. })) = (disabled, BUTTON_FIELDS.get()) {
+            if let (true, Some(&ButtonFields { disabled: at, .. })) = (disabled, fields) {
                 button.0[at] = 1;
             }
-            if !disabled {
+        };
+        let click = (!disabled).then_some((action, vtable));
+        if disabled && fields.is_none() {
+            let dimmed = self.style(self.div(), |style| {
+                style.put(style.layout.opacity, 1u32);
+                style.put(style.layout.opacity + 4, 0.5f32);
+            });
+            return self.child(
+                parent,
+                self.native_button(dimmed, id, label, variant, size, click, extra),
+            );
+        }
+        self.native_button(parent, id, label, variant, size, click, extra)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn native_button(
+        &self,
+        mut parent: Div,
+        id: &'static str,
+        label: &'static str,
+        variant: Variant,
+        size: Size,
+        click: Option<([usize; 3], &'static CallbackVtable)>,
+        extra: impl FnOnce(&mut Button),
+    ) -> Div {
+        let controls = CONTROLS.get().unwrap();
+        let builders = &controls.builders;
+        let mut button = Button([0; 0x400]);
+        let mut out = Div([0; 0x88]);
+        // SAFETY: prepared builders consume native button and div buffers.
+        unsafe {
+            let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
+            new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &SharedString::new(label));
+            button.0[builders.button_variant] = variant as u8;
+            button.0[controls.button_scale] = size as u8;
+            extra(&mut button);
+            if let Some((action, vtable)) = click {
                 self.callback(button.0.as_mut_ptr().add(builders.button_click), action, vtable);
             }
             let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            if disabled && BUTTON_FIELDS.get().is_none() {
-                let mut dimmed = self.style(self.div(), |style| {
-                    style.put(style.layout.opacity, 1u32);
-                    style.put(style.layout.opacity + 4, 0.5f32);
-                });
-                child(out.0.as_mut_ptr(), dimmed.0.as_mut_ptr(), button.0.as_mut_ptr());
-                return self.child(parent, out);
-            }
             child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
         }
         out

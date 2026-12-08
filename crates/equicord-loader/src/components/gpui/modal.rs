@@ -8,8 +8,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 
 use super::locate::{abi, branch_target, call_target};
 use super::{
-    anchor, direct_calls, keep, Button, Callback, CallbackVtable, Div, Gpui, SharedString, Size, Variant, BASICS,
-    CONTROLS,
+    anchor, direct_calls, keep, Callback, CallbackVtable, Div, Gpui, SharedString, Size, Variant, BASICS, CONTROLS,
 };
 use crate::utils::arguments::{self, Abi, Holding};
 use crate::utils::image::{choose, Image, Survivors};
@@ -2377,37 +2376,32 @@ impl Gpui {
             text: tooltip,
             position,
         } = TOOLTIP.get()?;
-        let controls = CONTROLS.get().unwrap();
-        let builders = &controls.builders;
+        let builders = &CONTROLS.get().unwrap().builders;
         if tooltip + size_of::<SharedString>() > builders.button_size || position >= builders.button_size {
             return None;
         }
-        let mut button = Button([0; 0x400]);
-        let mut out = Div([0; 0x88]);
-        let label = SharedString::new("\u{2003}");
-        // SAFETY: prepared builders consume native button and div buffers. On a fresh
-        // button both tooltip fields are None, so writing them drops nothing.
-        unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
-            new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &label);
-            button
-                .0
-                .as_mut_ptr()
-                .add(tooltip)
-                .cast::<SharedString>()
-                .write_unaligned(SharedString::new(text));
-            button.0[position] = 0;
-            button.0[builders.button_variant] = Variant::DangerSecondary as u8;
-            button.0[controls.button_scale] = Size::Sm as u8;
-            self.callback(
-                button.0.as_mut_ptr().add(builders.button_click),
-                [user as usize, 0, 0],
-                &PROFILE_CALLBACK,
-            );
-            let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            child(out.0.as_mut_ptr(), parent().0.as_mut_ptr(), button.0.as_mut_ptr());
-        }
-        Some(out)
+        let click = Some(([user as usize, 0, 0], &PROFILE_CALLBACK));
+        Some(self.native_button(
+            parent(),
+            id,
+            "\u{2003}",
+            Variant::DangerSecondary,
+            Size::Sm,
+            click,
+            |button| {
+                // SAFETY: on a fresh button both tooltip fields are None, so writing them drops nothing.
+                // The offsets were checked against the button size.
+                unsafe {
+                    button
+                        .0
+                        .as_mut_ptr()
+                        .add(tooltip)
+                        .cast::<SharedString>()
+                        .write_unaligned(SharedString::new(text));
+                }
+                button.0[position] = 0;
+            },
+        ))
     }
 
     // Opens Phoenix's modal with content(name) as its body.
@@ -2420,26 +2414,16 @@ impl Gpui {
     ) -> Option<Div> {
         VIEWS.get()?;
         entity_read()?;
-        let controls = CONTROLS.get().unwrap();
-        let builders = &controls.builders;
-        let mut button = Button([0; 0x400]);
-        let mut out = Div([0; 0x88]);
-        let text = SharedString::new("\u{2003}");
-        // SAFETY: prepared builders consume native button and div buffers.
-        unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
-            new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
-            button.0[builders.button_variant] = Variant::DangerSecondary as u8;
-            button.0[controls.button_scale] = Size::Sm as u8;
-            self.callback(
-                button.0.as_mut_ptr().add(builders.button_click),
-                [content as usize, name.as_ptr() as usize, name.len()],
-                &VIEW_CALLBACK,
-            );
-            let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            child(out.0.as_mut_ptr(), parent().0.as_mut_ptr(), button.0.as_mut_ptr());
-        }
-        Some(out)
+        let click = Some(([content as usize, name.as_ptr() as usize, name.len()], &VIEW_CALLBACK));
+        Some(self.native_button(
+            parent(),
+            id,
+            "\u{2003}",
+            Variant::DangerSecondary,
+            Size::Sm,
+            click,
+            |_| {},
+        ))
     }
 
     // A button that asks with Phoenix's confirm modal before running ask.action.
@@ -2481,26 +2465,16 @@ impl Gpui {
     ) -> Option<Div> {
         CONFIRM.get()?;
         entity_read()?;
-        let controls = CONTROLS.get().unwrap();
-        let builders = &controls.builders;
-        let mut button = Button([0; 0x400]);
-        let mut out = Div([0; 0x88]);
-        let text = SharedString::new("\u{2003}");
-        // SAFETY: prepared builders consume native button and div buffers.
-        unsafe {
-            let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
-            new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
-            button.0[builders.button_variant] = Variant::DangerSecondary as u8;
-            button.0[controls.button_scale] = Size::Sm as u8;
-            self.callback(
-                button.0.as_mut_ptr().add(builders.button_click),
-                [content as usize, name.as_ptr() as usize, name.len()],
-                &INFO_CALLBACK,
-            );
-            let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-            child(out.0.as_mut_ptr(), parent().0.as_mut_ptr(), button.0.as_mut_ptr());
-        }
-        Some(out)
+        let click = Some(([content as usize, name.as_ptr() as usize, name.len()], &INFO_CALLBACK));
+        Some(self.native_button(
+            parent(),
+            id,
+            "\u{2003}",
+            Variant::DangerSecondary,
+            Size::Sm,
+            click,
+            |_| {},
+        ))
     }
 }
 

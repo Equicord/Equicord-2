@@ -14,7 +14,6 @@ const PLUGIN_ROOT: &str = "plugins/shared/discord";
 const SHARED_FOLDER: &str = "plugins/shared/discord/shared";
 const STORES_FOLDER: &str = "plugins/shared/discord/stores";
 const CRATE_FOLDER: &str = "crates/discord-types/src/shared";
-const GATEWAY_TS: &str = "gateway.ts";
 const GATEWAY_RS: &str = "gateway.rs";
 const JS_SHIFT_LIMIT: u32 = 31;
 const JS_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -210,22 +209,24 @@ fn ts_enums(source: &str) -> Result<Vec<TsEnum>, String> {
     Ok(enums)
 }
 
-fn gateway_events(source: &str) -> Result<Vec<String>, String> {
+fn gateway_events(source: &str) -> Result<Vec<Vec<String>>, String> {
     let mut lines = source.lines().enumerate();
-    if !lines
+    let mut blocks = Vec::new();
+    while lines
         .by_ref()
         .any(|(_, line)| line.trim() == "interface GatewayEvents {")
     {
-        return Err("no interface GatewayEvents".to_owned());
+        let keys = block(&mut lines)?
+            .into_iter()
+            .map(|line| {
+                line.split_once(':')
+                    .map(|(key, _)| key.trim().to_owned())
+                    .ok_or_else(|| format!("GatewayEvents: cannot read {line:?}"))
+            })
+            .collect::<Result<Vec<String>, String>>()?;
+        blocks.push(keys);
     }
-    block(&mut lines)?
-        .into_iter()
-        .map(|line| {
-            line.split_once(':')
-                .map(|(key, _)| key.trim().to_owned())
-                .ok_or_else(|| format!("GatewayEvents: cannot read {line:?}"))
-        })
-        .collect()
+    Ok(blocks)
 }
 
 fn rust_constants(source: &str) -> Result<BTreeMap<String, String>, String> {
@@ -336,12 +337,43 @@ fn check_enum(at: &str, ts_enum: &TsEnum, counterpart: Counterpart, problems: &m
     Ok(())
 }
 
+fn check_events(blocks: &[(String, Vec<String>)], constants: &BTreeMap<String, String>, problems: &mut Vec<String>) {
+    if blocks.is_empty() {
+        problems.push(format!("{PLUGIN_ROOT}: no interface GatewayEvents found"));
+    } else if blocks.iter().all(|(_, events)| events.is_empty()) {
+        problems.push(format!("{PLUGIN_ROOT}: GatewayEvents has no members"));
+    }
+    let names: BTreeSet<String> = constants
+        .values()
+        .filter_map(|text| match parse_value(text)? {
+            Value::Number(_) => None,
+            Value::Text(text) => Some(text),
+        })
+        .collect();
+    if names.is_empty() {
+        problems.push(format!("{CRATE_FOLDER}/{GATEWAY_RS}: no text constant found"));
+    }
+    for (at, events) in blocks {
+        for event in events {
+            if !names.contains(event) {
+                problems.push(format!(
+                    "{at}: GatewayEvents.{event} has no constant with that text in {CRATE_FOLDER}/{GATEWAY_RS}"
+                ));
+            }
+        }
+    }
+}
+
 fn compare() -> Result<Vec<String>, String> {
     let counterparts: BTreeMap<&str, Counterpart> = COUNTERPARTS.into_iter().collect();
     let mut problems = Vec::new();
     let mut found = BTreeSet::new();
+    let mut event_blocks = Vec::new();
     for (folder, file) in ts_files(&repository())? {
         let source = read(folder, &file)?;
+        for events in gateway_events(&source).map_err(|err| format!("{folder}/{file}: {err}"))? {
+            event_blocks.push((format!("{folder}/{file}"), events));
+        }
         for ts_enum in ts_enums(&source).map_err(|err| format!("{folder}/{file}: {err}"))? {
             let at = format!("{folder}/{file}: {}", ts_enum.name);
             if !found.insert(ts_enum.name.clone()) {
@@ -362,29 +394,9 @@ fn compare() -> Result<Vec<String>, String> {
         }
     }
 
-    let events = gateway_events(&read(SHARED_FOLDER, GATEWAY_TS)?)
-        .map_err(|err| format!("{SHARED_FOLDER}/{GATEWAY_TS}: {err}"))?;
-    if events.is_empty() {
-        problems.push(format!("{SHARED_FOLDER}/{GATEWAY_TS}: GatewayEvents has no members"));
-    }
-    let names: BTreeSet<String> = rust_constants(&read(CRATE_FOLDER, GATEWAY_RS)?)
-        .map_err(|err| format!("{CRATE_FOLDER}/{GATEWAY_RS}: {err}"))?
-        .values()
-        .filter_map(|text| match parse_value(text)? {
-            Value::Number(_) => None,
-            Value::Text(text) => Some(text),
-        })
-        .collect();
-    if names.is_empty() {
-        problems.push(format!("{CRATE_FOLDER}/{GATEWAY_RS}: no text constant found"));
-    }
-    for event in events {
-        if !names.contains(&event) {
-            problems.push(format!(
-                "{SHARED_FOLDER}/{GATEWAY_TS}: GatewayEvents.{event} has no constant with that text in {CRATE_FOLDER}/{GATEWAY_RS}"
-            ));
-        }
-    }
+    let constants = rust_constants(&read(CRATE_FOLDER, GATEWAY_RS)?)
+        .map_err(|err| format!("{CRATE_FOLDER}/{GATEWAY_RS}: {err}"))?;
+    check_events(&event_blocks, &constants, &mut problems);
     Ok(problems)
 }
 
@@ -446,7 +458,52 @@ fn an_enum_member_takes_a_number_a_shift_or_a_text() {
 fn gateway_keys_are_read_from_the_gateway_events_interface() {
     assert_eq!(
         gateway_events(TS_SAMPLE),
-        Ok(vec!["READY".to_owned(), "CALL_CREATE".to_owned()])
+        Ok(vec![vec!["READY".to_owned(), "CALL_CREATE".to_owned()]])
+    );
+}
+
+#[test]
+fn gateway_keys_are_read_from_every_gateway_events_interface_of_a_file() {
+    assert_eq!(
+        gateway_events("interface GatewayEvents {\n    A: X;\n}\ninterface GatewayEvents {\n    B: Y;\n}\n"),
+        Ok(vec![vec!["A".to_owned()], vec!["B".to_owned()]])
+    );
+}
+
+#[test]
+fn a_gateway_key_of_any_file_is_checked() {
+    let constants = BTreeMap::from([("READY".to_owned(), "\"READY\"".to_owned())]);
+    let mut problems = Vec::new();
+    check_events(
+        &[
+            ("a.ts".to_owned(), vec!["READY".to_owned()]),
+            ("b.ts".to_owned(), vec!["NOBODY".to_owned()]),
+        ],
+        &constants,
+        &mut problems,
+    );
+    assert_eq!(
+        problems,
+        vec!["b.ts: GatewayEvents.NOBODY has no constant with that text in crates/discord-types/src/shared/gateway.rs"]
+    );
+}
+
+#[test]
+fn gateway_events_without_a_key_in_any_file_is_a_problem() {
+    let constants = BTreeMap::from([("READY".to_owned(), "\"READY\"".to_owned())]);
+    let mut problems = Vec::new();
+    check_events(&[("a.ts".to_owned(), Vec::new())], &constants, &mut problems);
+    assert_eq!(problems, vec!["plugins/shared/discord: GatewayEvents has no members"]);
+}
+
+#[test]
+fn no_gateway_events_interface_in_any_file_is_a_problem() {
+    let constants = BTreeMap::from([("READY".to_owned(), "\"READY\"".to_owned())]);
+    let mut problems = Vec::new();
+    check_events(&[], &constants, &mut problems);
+    assert_eq!(
+        problems,
+        vec!["plugins/shared/discord: no interface GatewayEvents found"]
     );
 }
 
@@ -509,11 +566,8 @@ fn an_enum_head_in_another_form_is_refused_with_its_line() {
 }
 
 #[test]
-fn a_source_without_gateway_events_is_refused() {
-    assert_eq!(
-        gateway_events("interface Other {\n}\n"),
-        Err("no interface GatewayEvents".to_owned())
-    );
+fn a_source_without_gateway_events_has_no_gateway_keys() {
+    assert_eq!(gateway_events("interface Other {\n}\n"), Ok(Vec::new()));
 }
 
 #[test]

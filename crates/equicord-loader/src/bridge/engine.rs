@@ -30,7 +30,23 @@ const MAX_STRIKES: u32 = 3;
 const OWN_TIME: Duration = Duration::from_millis(50);
 const MAX_EXCUSED: u32 = 10;
 
-type Subscriptions = HashMap<(String, String), (u64, Vec<String>)>;
+type Subscriptions = HashMap<(Kind, String), (u64, Vec<String>)>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Before,
+    After,
+}
+
+impl Kind {
+    fn from_js(kind: &str) -> Option<Kind> {
+        match kind {
+            "before" => Some(Kind::Before),
+            "after" => Some(Kind::After),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Shared {
@@ -129,8 +145,8 @@ fn storage_path(name: &str) -> PathBuf {
     home().join("plugins-data").join(format!("{name}.json"))
 }
 
-fn unsubscribe(shared: &Shared, name: &str, kind: &str, event: &str) {
-    let key = (kind.to_owned(), event.to_owned());
+fn unsubscribe(shared: &Shared, name: &str, kind: Kind, event: &str) {
+    let key = (kind, event.to_owned());
     let mut subscriptions = shared.subscriptions.borrow_mut();
     if let Some((id, names)) = subscriptions.get_mut(&key) {
         names.retain(|other| other != name);
@@ -216,14 +232,16 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     host.set(
         "subscribe",
         Function::new(ctx.clone(), move |kind: String, event: String| {
+            let Some(kind) = Kind::from_js(&kind) else {
+                return;
+            };
             let mut subscriptions = state.subscriptions.borrow_mut();
-            let entry = subscriptions.entry((kind.clone(), event.clone())).or_insert_with(|| {
-                let id = if kind == "before" {
-                    gateway::before(state.owner, &event, super::ask)
-                } else {
-                    gateway::after(state.owner, &event, |event, data| {
+            let entry = subscriptions.entry((kind, event.clone())).or_insert_with(|| {
+                let id = match kind {
+                    Kind::Before => gateway::before(state.owner, &event, super::ask),
+                    Kind::After => gateway::after(state.owner, &event, |event, data| {
                         super::send_after(event, data);
-                    })
+                    }),
                 };
                 (id, Vec::new())
             });
@@ -234,7 +252,9 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     host.set(
         "unsubscribe",
         Function::new(ctx.clone(), move |kind: String, event: String| {
-            unsubscribe(&state, &owner, &kind, &event);
+            if let Some(kind) = Kind::from_js(&kind) {
+                unsubscribe(&state, &owner, kind, &event);
+            }
         })?,
     )?;
     let (owner, state) = (name.to_owned(), shared.clone());
@@ -529,7 +549,7 @@ impl Engine {
     fn release(&self, name: &str) {
         let keys: Vec<_> = self.shared.subscriptions.borrow().keys().cloned().collect();
         for (kind, event) in keys {
-            unsubscribe(&self.shared, name, &kind, &event);
+            unsubscribe(&self.shared, name, kind, &event);
         }
         self.shared.timers.borrow_mut().retain(|_, owner| owner != name);
     }
@@ -561,13 +581,9 @@ impl Engine {
         }
     }
 
-    fn listeners(&self, kind: &str, event: &str) -> Vec<usize> {
+    fn listeners(&self, kind: Kind, event: &str) -> Vec<usize> {
         let subscriptions = self.shared.subscriptions.borrow();
-        let listed = |event: &str| {
-            subscriptions
-                .get(&(kind.to_owned(), event.to_owned()))
-                .map(|(_, names)| names)
-        };
+        let listed = |event: &str| subscriptions.get(&(kind, event.to_owned())).map(|(_, names)| names);
         self.loaded
             .iter()
             .enumerate()
@@ -585,7 +601,7 @@ impl Engine {
 
     fn before(&mut self, event: &str, data: String, deadline: Instant) -> Verdict {
         let open = self
-            .listeners("before", event)
+            .listeners(Kind::Before, event)
             .into_iter()
             .map(|index| (index, deadline.saturating_duration_since(Instant::now())))
             .take_while(|(_, left)| !left.is_zero());
@@ -618,7 +634,7 @@ impl Engine {
                 }
             }
             Task::After { event, data } => {
-                for index in self.listeners("after", &event) {
+                for index in self.listeners(Kind::After, &event) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge
                             .get::<_, Function>("after")?

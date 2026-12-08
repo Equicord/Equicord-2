@@ -5,10 +5,12 @@
 // variables set, then review the diff. A few values are inputs a test cannot locate itself.
 // Their lines end in `# by hand`, an update keeps them as they are, and a test that needs one
 // fails by name until it is added. With `EQUICORD_SURVEY_PINS=1` instead, a build that has no file
-// is not checked but printed, and nothing is written. Addresses are relative to the image base, the
-// other hex values are offsets and sizes inside a struct or frame, and a name says which it holds.
+// is not checked but printed, and nothing is written. Both modes print a review line for each
+// value other than an address that changed or that no other build of the platform pins.
+// Addresses are relative to the image base, the other hex values are offsets and sizes inside a
+// struct or frame, and a name says which it holds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -51,7 +53,14 @@ pub struct Id(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Byte(pub u8);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Address,
+    Layout,
+}
+
 pub trait Pinned: Sized + PartialEq + fmt::Debug {
+    const KIND: Kind;
     const WORD: Option<&'static str> = None;
     fn parse(text: &str) -> Option<Self>;
     fn render(&self) -> String;
@@ -73,8 +82,9 @@ fn decimal(text: &str) -> Option<usize> {
 }
 
 macro_rules! pinned {
-    ($name:ident, $parse:ident, $render:literal $(, $word:literal)?) => {
+    ($name:ident, $kind:ident, $parse:ident, $render:literal $(, $word:literal)?) => {
         impl Pinned for $name {
+            const KIND: Kind = Kind::$kind;
             $(const WORD: Option<&'static str> = Some($word);)?
 
             fn parse(text: &str) -> Option<Self> {
@@ -88,14 +98,16 @@ macro_rules! pinned {
     };
 }
 
-pinned!(Address, hex, "{:#x}");
-pinned!(Offset, hex, "{:#x}", "offset");
-pinned!(Size, hex, "{:#x}", "size");
-pinned!(Index, decimal, "{}");
-pinned!(Count, decimal, "{}");
-pinned!(Id, decimal, "{}");
+pinned!(Address, Address, hex, "{:#x}");
+pinned!(Offset, Layout, hex, "{:#x}", "offset");
+pinned!(Size, Layout, hex, "{:#x}", "size");
+pinned!(Index, Layout, decimal, "{}");
+pinned!(Count, Layout, decimal, "{}");
+pinned!(Id, Layout, decimal, "{}");
 
 impl Pinned for Byte {
+    const KIND: Kind = Kind::Layout;
+
     fn parse(text: &str) -> Option<Self> {
         hex(text).and_then(|value| u8::try_from(value).ok()).map(Byte)
     }
@@ -106,6 +118,7 @@ impl Pinned for Byte {
 }
 
 impl<T: Pinned> Pinned for Option<T> {
+    const KIND: Kind = T::KIND;
     const WORD: Option<&'static str> = T::WORD;
 
     fn parse(text: &str) -> Option<Self> {
@@ -566,6 +579,64 @@ fn merge(file: &mut Snapshot, scope: &str, found: &Snapshot) -> Vec<Change> {
     changes
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Review {
+    Changed {
+        name: String,
+        old: String,
+        new: String,
+    },
+    Unseen {
+        name: String,
+        value: String,
+        others: BTreeSet<String>,
+    },
+}
+
+impl fmt::Display for Review {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Review::Changed { name, old, new } => write!(f, "review {name}, it changed from {old} to {new}"),
+            Review::Unseen { name, value, others } if others.is_empty() => {
+                write!(f, "review {name} = {value}, no other build pins it")
+            }
+            Review::Unseen { name, value, others } => {
+                let others: Vec<&str> = others.iter().map(String::as_str).collect();
+                write!(f, "review {name} = {value}, other builds pin {}", others.join(", "))
+            }
+        }
+    }
+}
+
+fn reviews(
+    found: &Snapshot,
+    layout: &BTreeSet<String>,
+    stored: &Snapshot,
+    known: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<Review> {
+    let mut reviews = Vec::new();
+    for name in layout {
+        let Some(Entry { text: new, .. }) = found.values.get(name) else {
+            continue;
+        };
+        let others = known.get(name);
+        match stored.values.get(name) {
+            Some(Entry { text: old, .. }) if old != new => reviews.push(Review::Changed {
+                name: name.clone(),
+                old: old.clone(),
+                new: new.clone(),
+            }),
+            _ if others.is_some_and(|others| others.contains(new)) => {}
+            _ => reviews.push(Review::Unseen {
+                name: name.clone(),
+                value: new.clone(),
+                others: others.cloned().unwrap_or_default(),
+            }),
+        }
+    }
+    reviews
+}
+
 enum Mode {
     Check(Snapshot),
     Update(Snapshot),
@@ -576,7 +647,34 @@ struct Target {
     path: PathBuf,
     header: String,
     label: String,
+    platform: &'static str,
     variable: &'static str,
+}
+
+impl Target {
+    fn known(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let prefix = format!("{}-", self.platform);
+        let folder = self.path.parent().unwrap_or(Path::new("."));
+        let entries = fs::read_dir(folder).unwrap_or_else(|error| panic!("{}: {error}", folder.display()));
+        let mut known: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|error| panic!("{}: {error}", folder.display()))
+                .path();
+            let ours = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with(&prefix));
+            if !ours || path.extension().is_none_or(|extension| extension != "txt") {
+                continue;
+            }
+            let snapshot = Snapshot::load(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            for (name, entry) in snapshot.values {
+                known.entry(name).or_default().insert(entry.text);
+            }
+        }
+        known
+    }
 }
 
 impl Identity {
@@ -585,6 +683,7 @@ impl Identity {
             path: self.path(),
             header: self.header(),
             label: format!("{} build {}", self.platform.name(), self.build),
+            platform: self.platform.name(),
             variable: self.platform.variable(),
         }
     }
@@ -616,6 +715,7 @@ pub struct Pins {
     scope: &'static str,
     mode: Mode,
     found: Snapshot,
+    layout: BTreeSet<String>,
 }
 
 impl Pins {
@@ -657,6 +757,7 @@ impl Pins {
             scope,
             mode,
             found: Snapshot::default(),
+            layout: BTreeSet::new(),
         }
     }
 
@@ -682,6 +783,12 @@ impl Pins {
                 found.render(),
                 pinned.render()
             );
+        }
+        match T::KIND {
+            Kind::Address => {}
+            Kind::Layout => {
+                self.layout.insert(full.clone());
+            }
         }
         self.found.set(&full, &found, Origin::Located);
     }
@@ -804,17 +911,25 @@ impl Drop for Pins {
             return;
         }
         match &self.mode {
-            Mode::Update(_) => {
+            Mode::Update(stored) => {
+                let reviews = reviews(&self.found, &self.layout, stored, &self.target.known());
                 let changes = self.write();
                 let mut report = std::io::stderr().lock();
                 for change in changes {
                     let _ = writeln!(report, "{}: {change}", self.target.label);
                 }
+                for review in reviews {
+                    let _ = writeln!(report, "{}: {review}", self.target.label);
+                }
             }
             Mode::Survey => {
+                let reviews = reviews(&self.found, &self.layout, &Snapshot::default(), &self.target.known());
                 let mut report = std::io::stderr().lock();
                 for line in self.surveyed() {
                     let _ = writeln!(report, "{}: {line}", self.target.label);
+                }
+                for review in reviews {
+                    let _ = writeln!(report, "{}: {review}", self.target.label);
                 }
             }
             Mode::Check(stored) => {
@@ -835,10 +950,11 @@ impl Drop for Pins {
 #[cfg(test)]
 mod tests {
     use super::{
-        identity, merge, run_from, Address, Byte, Change, Count, IdentityError, Index, Offset, Origin, PinError, Pins,
-        Run, RunRefusal, Size, Snapshot, Target,
+        identity, merge, reviews, run_from, Address, Byte, Change, Count, IdentityError, Index, Offset, Origin,
+        PinError, Pins, Review, Run, RunRefusal, Size, Snapshot, Target,
     };
     use crate::utils::image::{Format, Image};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::path::Path;
 
@@ -880,6 +996,7 @@ mod tests {
             path,
             header: "A made-up build.".to_owned(),
             label: "made-up build 1".to_owned(),
+            platform: "made-up",
             variable: "EQUICORD_TEST_PE",
         }
     }
@@ -1047,6 +1164,7 @@ a.items.1 = 0x20
             path: folder.join("windows-new.txt"),
             header: "A made-up build.".to_owned(),
             label: "made-up build 1".to_owned(),
+            platform: "windows",
             variable: "EQUICORD_TEST_PE",
         };
         let path = target.path.clone();
@@ -1252,6 +1370,113 @@ b.other = 0x4
         target.path.set_extension("surveyed");
         Pins::begin(target, 0, "a", Run::Survey).address_by_hand("store", HOW);
     }
+
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_changed_offset_or_size_is_reviewed_and_a_changed_address_is_not() {
+        let target = scratch(
+            "review_changed",
+            "a.at = 0x10\na.field_offset = 0x20\na.size = 0x30\na.kept_offset = 0x8\n",
+        );
+        let mut pins = Pins::begin(target, 0, "a", Run::Update);
+        pins.pin("at", Address(0x11));
+        pins.pin("field_offset", Offset(0x28));
+        pins.pin("size", Size(0x38));
+        pins.pin("kept_offset", Offset(0x8));
+        assert_eq!(pins.layout, names(&["a.field_offset", "a.kept_offset", "a.size"]));
+        let stored =
+            Snapshot::parse("a.at = 0x10\na.field_offset = 0x20\na.size = 0x30\na.kept_offset = 0x8\n").unwrap();
+        let known = BTreeMap::from([("a.kept_offset".to_owned(), names(&["0x8"]))]);
+        let found = reviews(&pins.found, &pins.layout, &stored, &known);
+        drop(pins);
+        assert_eq!(
+            found,
+            vec![
+                Review::Changed {
+                    name: "a.field_offset".to_owned(),
+                    old: "0x20".to_owned(),
+                    new: "0x28".to_owned()
+                },
+                Review::Changed {
+                    name: "a.size".to_owned(),
+                    old: "0x30".to_owned(),
+                    new: "0x38".to_owned()
+                },
+            ]
+        );
+        assert_eq!(
+            found[0].to_string(),
+            "review a.field_offset, it changed from 0x20 to 0x28"
+        );
+    }
+
+    #[test]
+    fn a_layout_value_no_other_build_pins_is_reviewed() {
+        let found = Snapshot::parse(
+            "a.at = 0x99\na.current_offset = 0x1460\na.users_offset = 0x1aa0\na.new_size = 0x10\na.slots.count = 2\n",
+        )
+        .unwrap();
+        let layout = names(&["a.current_offset", "a.users_offset", "a.new_size", "a.slots.count"]);
+        let known = BTreeMap::from([
+            ("a.at".to_owned(), names(&["0x10"])),
+            ("a.current_offset".to_owned(), names(&["0x2340", "0x2348"])),
+            ("a.users_offset".to_owned(), names(&["0x1aa0"])),
+            ("a.slots.count".to_owned(), names(&["2"])),
+        ]);
+        let found = reviews(&found, &layout, &Snapshot::default(), &known);
+        assert_eq!(
+            found,
+            vec![
+                Review::Unseen {
+                    name: "a.current_offset".to_owned(),
+                    value: "0x1460".to_owned(),
+                    others: names(&["0x2340", "0x2348"])
+                },
+                Review::Unseen {
+                    name: "a.new_size".to_owned(),
+                    value: "0x10".to_owned(),
+                    others: BTreeSet::new()
+                },
+            ]
+        );
+        assert_eq!(
+            found[0].to_string(),
+            "review a.current_offset = 0x1460, other builds pin 0x2340, 0x2348"
+        );
+        assert_eq!(found[1].to_string(), "review a.new_size = 0x10, no other build pins it");
+    }
+
+    #[test]
+    fn the_values_other_builds_pin_come_from_the_files_of_the_same_platform() {
+        let folder = std::env::temp_dir().join(format!("equicord-pins-known-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("made-up-1.txt"),
+            "a.field_offset = 0x20\na.store = 0x5 # by hand\n",
+        )
+        .unwrap();
+        std::fs::write(folder.join("made-up-2.txt"), "a.field_offset = 0x28\n").unwrap();
+        std::fs::write(folder.join("other-1.txt"), "a.field_offset = 0x30\n").unwrap();
+        std::fs::write(folder.join("made-up-3.log"), "a.field_offset = 0x38\n").unwrap();
+        let target = Target {
+            path: folder.join("made-up-4.txt"),
+            header: "A made-up build.".to_owned(),
+            label: "made-up build 4".to_owned(),
+            platform: "made-up",
+            variable: "EQUICORD_TEST_PE",
+        };
+        assert_eq!(
+            target.known(),
+            BTreeMap::from([
+                ("a.field_offset".to_owned(), names(&["0x20", "0x28"])),
+                ("a.store".to_owned(), names(&["0x5"])),
+            ])
+        );
+    }
+
     #[test]
     fn reads_the_gnu_build_id_of_an_elf_image() {
         assert_eq!(

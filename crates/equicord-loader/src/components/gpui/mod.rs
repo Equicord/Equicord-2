@@ -213,8 +213,8 @@ pub fn render_with_app<R>(app: *mut c_void, render: impl FnOnce() -> R) -> R {
 }
 
 fn scoped<R>(values: &[(&AtomicUsize, usize)], run: impl FnOnce() -> R) -> R {
-    struct Restore<'a>(&'a [(&'a AtomicUsize, usize)]);
-    impl Drop for Restore<'_> {
+    struct Clear<'a>(&'a [(&'a AtomicUsize, usize)]);
+    impl Drop for Clear<'_> {
         fn drop(&mut self) {
             for (cell, _) in self.0 {
                 cell.store(0, Ordering::Relaxed);
@@ -224,7 +224,7 @@ fn scoped<R>(values: &[(&AtomicUsize, usize)], run: impl FnOnce() -> R) -> R {
     for (cell, value) in values {
         cell.store(*value, Ordering::Relaxed);
     }
-    let _restore = Restore(values);
+    let _clear = Clear(values);
     run()
 }
 

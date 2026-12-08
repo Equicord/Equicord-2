@@ -399,7 +399,8 @@ fn authorize() {
                 return report("Setup failed, couldn't get the OAuth configuration.".to_owned());
             };
             let path = format!(
-                "{OAUTH2_AUTHORIZE}?client_id={}&response_type={RESPONSE_TYPE_CODE}&redirect_uri={}&scope={SCOPE_IDENTIFY}",
+                "{OAUTH2_AUTHORIZE}?client_id={}&response_type={RESPONSE_TYPE_CODE}\
+                 &redirect_uri={}&scope={SCOPE_IDENTIFY}",
                 escape(client),
                 escape(redirect)
             );

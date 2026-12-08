@@ -343,21 +343,11 @@ fn check_events(blocks: &[(String, Vec<String>)], constants: &BTreeMap<String, S
     } else if blocks.iter().all(|(_, events)| events.is_empty()) {
         problems.push(format!("{PLUGIN_ROOT}: GatewayEvents has no members"));
     }
-    let names: BTreeSet<String> = constants
-        .values()
-        .filter_map(|text| match parse_value(text)? {
-            Value::Number(_) => None,
-            Value::Text(text) => Some(text),
-        })
-        .collect();
-    if names.is_empty() {
-        problems.push(format!("{CRATE_FOLDER}/{GATEWAY_RS}: no text constant found"));
-    }
     for (at, events) in blocks {
         for event in events {
-            if !names.contains(event) {
+            if constants.get(event) != Some(&format!("\"{event}\"")) {
                 problems.push(format!(
-                    "{at}: GatewayEvents.{event} has no constant with that text in {CRATE_FOLDER}/{GATEWAY_RS}"
+                    "{at}: GatewayEvents.{event} has no constant {event} = \"{event}\" in {CRATE_FOLDER}/{GATEWAY_RS}"
                 ));
             }
         }
@@ -484,7 +474,35 @@ fn a_gateway_key_of_any_file_is_checked() {
     );
     assert_eq!(
         problems,
-        vec!["b.ts: GatewayEvents.NOBODY has no constant with that text in crates/discord-types/src/shared/gateway.rs"]
+        vec!["b.ts: GatewayEvents.NOBODY has no constant NOBODY = \"NOBODY\" in crates/discord-types/src/shared/gateway.rs"]
+    );
+}
+
+#[test]
+fn a_gateway_key_is_not_matched_by_the_text_of_a_constant_with_another_name() {
+    let constants = BTreeMap::from([("EVENT_FIELD".to_owned(), "\"t\"".to_owned())]);
+    let mut problems = Vec::new();
+    check_events(&[("a.ts".to_owned(), vec!["t".to_owned()])], &constants, &mut problems);
+    assert_eq!(
+        problems,
+        vec!["a.ts: GatewayEvents.t has no constant t = \"t\" in crates/discord-types/src/shared/gateway.rs"]
+    );
+}
+
+#[test]
+fn a_gateway_key_whose_constant_holds_another_text_is_a_problem() {
+    let constants = BTreeMap::from([("READY".to_owned(), "\"RESUMED\"".to_owned())]);
+    let mut problems = Vec::new();
+    check_events(
+        &[("a.ts".to_owned(), vec!["READY".to_owned()])],
+        &constants,
+        &mut problems,
+    );
+    assert_eq!(
+        problems,
+        vec![
+            "a.ts: GatewayEvents.READY has no constant READY = \"READY\" in crates/discord-types/src/shared/gateway.rs"
+        ]
     );
 }
 

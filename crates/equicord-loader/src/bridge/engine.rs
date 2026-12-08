@@ -581,6 +581,12 @@ impl Engine {
         }
     }
 
+    fn running(&self, name: &str) -> Option<usize> {
+        self.loaded
+            .iter()
+            .position(|loaded| loaded.plugin.name == name && loaded.running)
+    }
+
     fn listeners(&self, kind: Kind, event: &str) -> Vec<usize> {
         let subscriptions = self.shared.subscriptions.borrow();
         let listed = |event: &str| subscriptions.get(&(kind, event.to_owned())).map(|(_, names)| names);
@@ -693,8 +699,7 @@ impl Engine {
                 }
             }
             Task::Settled { plugin, id, json } => {
-                let running = |loaded: &Loaded| loaded.plugin.name == plugin && loaded.running;
-                if let Some(index) = self.loaded.iter().position(running) {
+                if let Some(index) = self.running(&plugin) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge.get::<_, Function>("settled")?.call::<_, ()>((id, json.as_str()))
                     });
@@ -712,11 +717,7 @@ impl Engine {
                 std::mem::replace(&mut *timers, later).into_iter().collect()
             };
             for ((_, id), name) in due {
-                if let Some(index) = self
-                    .loaded
-                    .iter()
-                    .position(|loaded| loaded.plugin.name == name && loaded.running)
-                {
+                if let Some(index) = self.running(&name) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge.get::<_, Function>("timer")?.call::<_, ()>((id,))
                     });

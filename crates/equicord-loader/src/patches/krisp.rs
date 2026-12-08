@@ -44,9 +44,18 @@ static FLAGS_OFFSET: AtomicU64 = AtomicU64::new(0);
 static ORIGINAL_FLAGS: AtomicU32 = AtomicU32::new(0);
 static SECTIONS: RwLock<Option<HashSet<usize>>> = RwLock::new(None);
 
-// DependentLoadFlags file offset in Discord.exe and its value before our patch, or
-// None if the file is not patched (signature intact, nothing to spoof).
-fn original_flags() -> Option<(u64, u16)> {
+enum HostFlags {
+    Patched { at: u64, original: u16 },
+    NotPatched,
+    Unreadable,
+}
+
+fn host_flags() -> HostFlags {
+    read_flags().unwrap_or(HostFlags::Unreadable)
+}
+
+// DependentLoadFlags file offset in Discord.exe and its value before our patch.
+fn read_flags() -> Option<HostFlags> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
     let mut h = vec![0u8; 0x2000];
@@ -58,7 +67,7 @@ fn original_flags() -> Option<(u64, u16)> {
     let opt = pe + 24;
     let lc_rva = g32(opt + 112 + 10 * 8) as u64;
     if lc_rva == 0 {
-        return None;
+        return Some(HostFlags::NotPatched);
     }
     let sec = opt + g16(pe + 20) as usize;
     let mut lc_off = None;
@@ -75,7 +84,13 @@ fn original_flags() -> Option<(u64, u16)> {
     let mut b = [0u8; 2];
     f.read_exact(&mut b).ok()?;
     let cur = u16::from_le_bytes(b);
-    (cur & APP_DIR != 0).then_some((off, cur & !APP_DIR))
+    Some(match cur & APP_DIR {
+        0 => HostFlags::NotPatched,
+        _ => HostFlags::Patched {
+            at: off,
+            original: cur & !APP_DIR,
+        },
+    })
 }
 
 fn upgraded(protect: u32, upgrade: bool) -> u32 {
@@ -200,8 +215,11 @@ extern "system" fn map_view_detour(
 }
 
 pub fn install() -> String {
-    let Some((off, orig)) = original_flags() else {
-        return "krisp: host signature intact; spoof not needed".to_owned();
+    let (off, orig) = match host_flags() {
+        HostFlags::Patched { at, original } => (at, original),
+        HostFlags::NotPatched | HostFlags::Unreadable => {
+            return "krisp: host signature intact; spoof not needed".to_owned()
+        }
     };
     FLAGS_OFFSET.store(off, Ordering::Relaxed);
     ORIGINAL_FLAGS.store(orig as u32, Ordering::Relaxed);

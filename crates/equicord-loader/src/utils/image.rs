@@ -1361,6 +1361,11 @@ mod tests {
         let mut first = amd64_image(0x2100);
         let image = loaded(&mut first);
         assert_eq!(image.build().unwrap().pin_name(), "60000001-00003000-00000000");
+        assert!(image
+            .build()
+            .unwrap()
+            .cache_name()
+            .ends_with("-60000001-00003000-00000000"));
         assert_eq!(image.find(b"anchor"), [image.base + 0x2100]);
         assert_eq!(image.lea_refs(image.base + 0x2100), [image.base + 0x1040]);
         assert_eq!(image.pointer_refs(image.base + 0x2100), [image.base + 0x2208]);

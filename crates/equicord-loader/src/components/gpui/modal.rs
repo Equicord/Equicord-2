@@ -1866,25 +1866,67 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         .collect();
     let update = choose(updates, Survivors::Agree, Ok).named("settings update_entity")?;
 
-    // Clear Verification (Reset Voice and Video Settings on SharedString builds) builds a
-    // confirm body, then hands it to the app API's confirm modal slot from its wrapper.
-    let body_key = b"E2EE_CLEAR_VERIFICATION_CONFIRM_SUBTITLE";
-    let sites: Vec<usize> = image
-        .string_refs(b"RESET_VOICE_AND_VIDEO_SETTINGS")
+    let (call, wrapper) = confirm_call(image)?;
+    Ok(Modals {
+        settings,
+        entity,
+        update,
+        api: call.api,
+        confirm: call.confirm,
+        builder: call.builder,
+        wrapper,
+        body: call.body,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ConfirmCall {
+    builder: usize,
+    api: usize,
+    confirm: usize,
+    body: usize,
+}
+
+const CONFIRM_BODIES: [&str; 3] = [
+    "RESET_VOICE_SETTINGS_BODY",
+    "SWITCH_SUBSYSTEM_BODY",
+    "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+];
+
+fn confirm_call(image: &Image) -> Result<(ConfirmCall, usize), String> {
+    let mut wrappers = Vec::new();
+    let call = choose(
+        CONFIRM_BODIES
+            .iter()
+            .flat_map(|&body_key| confirm_sites(image, body_key)),
+        Survivors::Agree,
+        |(body_key, site)| {
+            let (call, wrapper) = confirm_opener(image, site).map_err(|err| format!("{body_key}: {err}"))?;
+            wrappers.push(wrapper);
+            Ok(call)
+        },
+    )
+    .named("confirm modal API")?;
+    if call.body > 0x100 || call.confirm > 0x4000 {
+        return Err("confirm modal API layout changed".to_owned());
+    }
+    let wrapper = *wrappers.first().ok_or("confirm modal API has no wrapper")?;
+    Ok((call, wrapper))
+}
+
+fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, usize)> {
+    image
+        .find(body_key.as_bytes())
         .into_iter()
-        .chain(
-            image
-                .find(body_key)
-                .into_iter()
-                .flat_map(|at| image.pointer_refs(at))
-                .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
-                .flat_map(|record| image.lea_refs(record)),
-        )
-        .collect();
-    let [site] = sites[..] else {
-        return Err(format!("confirm modal anchor not unique ({} matches)", sites.len()));
-    };
-    let (builder, wrapper, api, confirm, body) = direct_calls(image, site, 0x100, false)?
+        .flat_map(|at| image.pointer_refs(at))
+        .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
+        .flat_map(|record| image.lea_refs(record))
+        .map(|site| (body_key, site))
+        .collect()
+}
+
+fn confirm_opener(image: &Image, site: usize) -> Result<(ConfirmCall, usize), String> {
+    direct_calls(image, site, 0x100, false)?
         .into_iter()
         .find_map(|opener| {
             let calls = direct_calls(image, opener, 0x80, false).ok()?;
@@ -1918,22 +1960,17 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
                     }
                     _ => None,
                 })?;
-            Some((*builder, *wrapper, api, confirm, body))
+            Some((
+                ConfirmCall {
+                    builder: *builder,
+                    api,
+                    confirm,
+                    body,
+                },
+                *wrapper,
+            ))
         })
-        .ok_or("confirm modal API missing")?;
-    if body > 0x100 || confirm > 0x4000 {
-        return Err("confirm modal API layout changed".to_owned());
-    }
-    Ok(Modals {
-        settings,
-        entity,
-        update,
-        api,
-        confirm,
-        builder,
-        wrapper,
-        body,
-    })
+        .ok_or_else(|| format!("no confirm wrapper called after {site:#x}"))
 }
 
 fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<EntityLookup, String> {

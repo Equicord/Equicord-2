@@ -1215,7 +1215,7 @@ fn send_handlers_can_add_flags() {
     };
     assert_eq!(
         serde_json::from_str::<Value>(&json).unwrap(),
-        json!({ "channelId": "1", "content": "hi", "nonce": "2", "flags": MessageFlags::SUPPRESS_NOTIFICATIONS.bits() })
+        json!({ "channelId": "1", "content": "hi", "nonce": "2", "flags": 4096 })
     );
 }
 

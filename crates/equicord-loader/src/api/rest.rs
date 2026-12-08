@@ -239,7 +239,7 @@ mod native {
         ZeroThenLocation,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) struct TokenField {
         pub(crate) client: usize,
         pub(crate) no_token: usize,
@@ -503,12 +503,7 @@ mod native {
                 }
             }
         }
-        found.sort_unstable_by_key(|field| (field.client, field.no_token));
-        found.dedup();
-        match found[..] {
-            [field] => Ok(field),
-            _ => Err(format!("client token field not unique ({} matches)", found.len())),
-        }
+        unique(found, "client token field")
     }
 
     // ops/typing.rs column 14 passes its Location to spawn, then drops the JoinHandle.

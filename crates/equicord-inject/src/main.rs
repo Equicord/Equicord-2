@@ -194,26 +194,62 @@ fn phoenix_exe(app: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
-#[derive(Debug, PartialEq)]
-struct LoadFlags {
-    offset: u64,
-    value: u16,
-    build: u32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FileOffset(u64);
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BuildStamp(u32);
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DependentFlags(u16);
+
+#[cfg(windows)]
+impl DependentFlags {
+    fn allows_app_dir(self) -> bool {
+        self.0 & LOAD_LIBRARY_SEARCH_APPLICATION_DIR != 0
+    }
+
+    fn with_app_dir(self) -> DependentFlags {
+        DependentFlags(self.0 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
+    }
 }
 
 #[cfg(windows)]
-impl LoadFlags {
-    fn saved(text: &str) -> Option<(u64, u16, Option<u32>)> {
+#[derive(Debug, PartialEq)]
+struct LoadFlags {
+    offset: FileOffset,
+    value: DependentFlags,
+    build: BuildStamp,
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct SavedFlags {
+    offset: FileOffset,
+    value: DependentFlags,
+    build: Option<BuildStamp>,
+}
+
+#[cfg(windows)]
+impl SavedFlags {
+    fn parse(text: &str) -> Option<SavedFlags> {
         let mut fields = text.split_whitespace();
         let (offset, value) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
-        Some((offset, value, fields.next().and_then(|build| build.parse().ok())))
+        Some(SavedFlags {
+            offset: FileOffset(offset),
+            value: DependentFlags(value),
+            build: fields.next().and_then(|build| build.parse().ok()).map(BuildStamp),
+        })
     }
 
-    fn was_patched_from(&self, (offset, value, build): (u64, u16, Option<u32>)) -> bool {
-        self.offset == offset
-            && build.is_none_or(|build| build == self.build)
-            && value & LOAD_LIBRARY_SEARCH_APPLICATION_DIR == 0
-            && self.value == value | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+    fn same_place(&self, now: &LoadFlags) -> bool {
+        self.offset == now.offset && self.build.is_none_or(|build| build == now.build)
+    }
+
+    fn was_patched_into(&self, now: &LoadFlags) -> bool {
+        self.same_place(now) && !self.value.allows_app_dir() && now.value == self.value.with_app_dir()
     }
 }
 
@@ -253,9 +289,9 @@ fn load_flags(exe: &std::path::Path) -> Option<LoadFlags> {
     let mut b = [0u8; 2];
     f.read_exact(&mut b).ok()?;
     Some(LoadFlags {
-        offset: off,
-        value: u16::from_le_bytes(b),
-        build,
+        offset: FileOffset(off),
+        value: DependentFlags(u16::from_le_bytes(b)),
+        build: BuildStamp(build),
     })
 }
 
@@ -269,10 +305,10 @@ fn open_for_patching(exe: &std::path::Path) -> Result<std::fs::File, SetupError>
 }
 
 #[cfg(windows)]
-fn write_flags(exe: &mut std::fs::File, off: u64, val: u16) -> Result<(), SetupError> {
+fn write_flags(exe: &mut std::fs::File, off: FileOffset, val: DependentFlags) -> Result<(), SetupError> {
     use std::io::{Seek, SeekFrom, Write};
-    exe.seek(SeekFrom::Start(off))
-        .and_then(|_| exe.write_all(&val.to_le_bytes()))
+    exe.seek(SeekFrom::Start(off.0))
+        .and_then(|_| exe.write_all(&val.0.to_le_bytes()))
         .and_then(|()| exe.sync_all())
         .map_err(|err| SetupError::Write("Discord.exe", err))
 }
@@ -308,12 +344,15 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Vec<String
             SetupError::Write("version.dll", err)
         })?;
     let mut done = Vec::new();
-    if val & LOAD_LIBRARY_SEARCH_APPLICATION_DIR == 0 {
-        std::fs::write(app.join("equicord-loadcfg.bak"), format!("{off} {val} {build}"))
-            .map_err(|err| SetupError::Write("equicord-loadcfg.bak", err))?;
-        let patched = val | LOAD_LIBRARY_SEARCH_APPLICATION_DIR;
+    if !val.allows_app_dir() {
+        std::fs::write(
+            app.join("equicord-loadcfg.bak"),
+            format!("{} {} {}", off.0, val.0, build.0),
+        )
+        .map_err(|err| SetupError::Write("equicord-loadcfg.bak", err))?;
+        let patched = val.with_app_dir();
         write_flags(&mut patching, off, patched)?;
-        done.push(format!("DependentLoadFlags {val:#06x} -> {patched:#06x}"));
+        done.push(format!("DependentLoadFlags {:#06x} -> {:#06x}", val.0, patched.0));
     } else {
         done.push("DependentLoadFlags already allows the app dir".to_owned());
     }
@@ -330,27 +369,27 @@ fn uninstall(app: &std::path::Path) -> Result<Vec<String>, SetupError> {
     }
     let saved = std::fs::read_to_string(&bak)
         .ok()
-        .and_then(|text| LoadFlags::saved(&text));
+        .and_then(|text| SavedFlags::parse(&text));
     let mut patching = open_for_patching(&exe)?;
     remove_if_present(&app.join("version.dll"), "version.dll")?;
     let mut done = Vec::new();
     if let Some(saved) = saved {
         match load_flags(&exe) {
-            Some(now) if now.was_patched_from(saved) => {
-                write_flags(&mut patching, now.offset, saved.1)?;
-                done.push(format!("restored DependentLoadFlags to {:#06x}", saved.1));
+            Some(now) if saved.was_patched_into(&now) => {
+                write_flags(&mut patching, now.offset, saved.value)?;
+                done.push(format!("restored DependentLoadFlags to {:#06x}", saved.value.0));
             }
-            Some(now) if (now.offset, now.value) == (saved.0, saved.1) => {}
-            Some(now) if (now.offset, saved.2.unwrap_or(now.build)) == (saved.0, now.build) => done.push(format!(
+            Some(now) if (now.offset, now.value) == (saved.offset, saved.value) => {}
+            Some(now) if saved.same_place(&now) => done.push(format!(
                 "Discord.exe has other DependentLoadFlags ({:#06x}) than the install wrote, left its DependentLoadFlags alone",
-                now.value
+                now.value.0
             )),
             Some(_) => {
                 done.push("Discord.exe is not the build that was patched, left its DependentLoadFlags alone".to_owned())
             }
             None => return Err(SetupError::LoadFlagsNotFound),
         }
-    } else if load_flags(&exe).is_some_and(|now| now.value & LOAD_LIBRARY_SEARCH_APPLICATION_DIR != 0) {
+    } else if load_flags(&exe).is_some_and(|now| now.value.allows_app_dir()) {
         done.push("no install record, left DependentLoadFlags as it is".to_owned());
     }
     remove_if_present(&bak, "equicord-loadcfg.bak")?;

@@ -262,7 +262,6 @@ fn export_settings(scope: Scope) {
 
 pub fn render(g: &Gpui) -> Div {
     let status = STATUS.lock().ok().and_then(|status| *status);
-    let heading = |title, text| g.text_block(title, text);
     let row = || {
         g.style(g.flex(g.div()), |style| {
             style.px::<2>(style.layout.gap, 8.0);
@@ -271,7 +270,7 @@ pub fn render(g: &Gpui) -> Div {
     };
     let mut page = g.child(
         g.stack(16.0),
-        heading(
+        g.text_block(
             "Backup & Restore",
             "Import and export your Equicord settings as a JSON file. This allows you to easily transfer your settings to another device, or recover them after reinstalling Equicord or Discord.",
         ),
@@ -286,11 +285,11 @@ pub fn render(g: &Gpui) -> Div {
         |_| {},
     );
     page = g.child(page, g.notice("icons/Warning.svg", YELLOW, warning));
-    page = g.child(page, heading("What's included in a backup", "• Plugin Settings"));
+    page = g.child(page, g.text_block("What's included in a backup", "• Plugin Settings"));
     page = g.child(page, g.divider());
     page = g.child(
         page,
-        heading(
+        g.text_block(
             "Import Settings",
             "Select a previously exported settings file to restore your configuration. This will replace all your current settings with the ones from the backup.",
         ),
@@ -309,7 +308,7 @@ pub fn render(g: &Gpui) -> Div {
     page = g.child(page, g.divider());
     page = g.child(
         page,
-        heading(
+        g.text_block(
             "Export Settings",
             "Download your current settings as a backup file. You can export everything at once, or choose to export only specific parts of your configuration.",
         ),

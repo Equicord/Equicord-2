@@ -739,12 +739,11 @@ pub fn render(g: &Gpui) -> Div {
     let sync = authenticated && sync_on;
     let url = url();
     let direction = direction();
-    let heading = |title, text| g.text_block(title, text);
-    let section = |page: Div, title, text| g.child(g.child(page, g.divider()), heading(title, text));
+    let section = |page: Div, title, text| g.child(g.child(page, g.divider()), g.text_block(title, text));
 
     let mut page = g.child(
         g.stack(16.0),
-        heading(
+        g.text_block(
             "Cloud Integration",
             "Equicord's cloud integration allows you to sync your settings across multiple devices and Discord installations. Your data is securely stored and can be easily restored at any time.",
         ),

@@ -75,7 +75,6 @@ fn contributors() {
 }
 
 pub fn render(g: &Gpui) -> Div {
-    let text = |title, description| g.text_block(title, description);
     let flags = recognition::flags();
     let equicord_donor = flags & recognition::EQUICORD_DONOR != 0;
     let vencord_donor = flags & recognition::VENCORD_DONOR != 0;
@@ -121,7 +120,7 @@ pub fn render(g: &Gpui) -> Div {
     );
 
     let actions = g.stack(10.0);
-    let actions = g.child(actions, text(
+    let actions = g.child(actions, g.text_block(
         "Quick Actions",
         "Common actions you might want to perform. These shortcuts give you quick access to frequently used features without navigating through menus.",
     ));
@@ -148,7 +147,7 @@ pub fn render(g: &Gpui) -> Div {
     let actions = g.child(actions, g.child(action_card, action_row));
 
     let client = g.stack(16.0);
-    let client = g.child(client, text(
+    let client = g.child(client, g.text_block(
         "Client Settings",
         "Configure how Equicord behaves and integrates with Discord. These settings affect the Discord client's appearance and behavior.",
     ));

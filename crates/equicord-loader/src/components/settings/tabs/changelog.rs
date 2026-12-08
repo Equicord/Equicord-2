@@ -382,7 +382,6 @@ pub fn render(g: &Gpui) -> Div {
         start();
     }
     let changes = lock(&CHANGES);
-    let heading = |title, text| g.text_block(title, text);
     let row = |justify| super::plugins::row(g, 8.0, justify);
     let commit = |commit: &Commit, linked: bool| {
         let header = g.rich_text(
@@ -397,7 +396,7 @@ pub fn render(g: &Gpui) -> Div {
 
     let mut page = g.child(
         g.stack(16.0),
-        heading(
+        g.text_block(
             "Fetch Changes",
             "Check the repository for new commits, plugin updates, and code changes. This will compare your current version with the latest available and show you what's new.",
         ),
@@ -444,7 +443,7 @@ pub fn render(g: &Gpui) -> Div {
     page = g.child(page, g.divider());
     page = g.child(
         page,
-        heading(
+        g.text_block(
             "Repository",
             "This is the GitHub repository where Equicord fetches updates from.",
         ),
@@ -458,7 +457,7 @@ pub fn render(g: &Gpui) -> Div {
         page = g.child(page, g.divider());
         page = g.child(
             page,
-            heading(
+            g.text_block(
                 "Recent Changes",
                 "These are the new commits and plugin updates since your last version. You can see what features were added, bugs were fixed, and which plugins received updates.",
             ),
@@ -505,7 +504,7 @@ pub fn render(g: &Gpui) -> Div {
         page = g.child(page, g.divider());
         page = g.child(
             page,
-            heading(
+            g.text_block(
                 "Recent Changes",
                 "No commits available ahead of your current version. Click \"Fetch from Repository\" to check for new changes.",
             ),
@@ -518,7 +517,7 @@ pub fn render(g: &Gpui) -> Div {
         page = g.child(page, g.divider());
         page = g.child(
             page,
-            heading(
+            g.text_block(
                 intern(format!("Update Logs ({count} {unit})")),
                 "A history of your previous update sessions with their commit history and plugin changes. Click on a log to expand it and see the details.",
             ),

@@ -754,3 +754,100 @@ fn a_subfolder_of_the_stores_folder_is_refused() {
         Err("plugins/shared/discord/stores/sub: a subfolder is not read".to_owned())
     );
 }
+
+fn checked(ts_enum: &TsEnum, counterpart: Counterpart) -> Vec<String> {
+    let mut problems = Vec::new();
+    check_enum("a.ts: Sample", ts_enum, counterpart, &mut problems).expect("the crate files can be read");
+    problems
+}
+
+fn sample(name: &str, members: Vec<Member>) -> TsEnum {
+    TsEnum {
+        name: name.to_owned(),
+        members,
+    }
+}
+
+#[test]
+fn a_value_that_is_another_variant_in_the_crate_is_a_problem() {
+    assert_eq!(
+        checked(
+            &sample("ChannelType", vec![member("Nobody", Value::Number(3))]),
+            Counterpart::Variant(numbered::<ChannelType>)
+        ),
+        vec!["a.ts: Sample.Nobody = 3, but that value is ChannelType::GroupDm in the crate"]
+    );
+}
+
+#[test]
+fn a_value_with_no_variant_in_the_crate_is_a_problem() {
+    assert_eq!(
+        checked(
+            &sample("ChannelType", vec![member("GroupDm", Value::Number(0))]),
+            Counterpart::Variant(numbered::<ChannelType>)
+        ),
+        vec!["a.ts: Sample.GroupDm = 0, but the crate's ChannelType has no variant with that value"]
+    );
+}
+
+#[test]
+fn a_member_with_no_constant_in_the_crate_is_a_problem() {
+    assert_eq!(
+        checked(
+            &sample("Route", vec![member("Nobody", Value::Text("/users/1".to_owned()))]),
+            Counterpart::Constant {
+                file: "routes.rs",
+                newtype: None,
+            }
+        ),
+        vec!["a.ts: Sample.Nobody has no constant NOBODY in crates/discord-types/src/shared/routes.rs"]
+    );
+}
+
+#[test]
+fn a_member_whose_constant_holds_another_value_is_a_problem() {
+    assert_eq!(
+        checked(
+            &sample("Route", vec![member("CurrentUser", Value::Text("/users/1".to_owned()))]),
+            Counterpart::Constant {
+                file: "routes.rs",
+                newtype: None,
+            }
+        ),
+        vec!["a.ts: Sample.CurrentUser = \"/users/1\", but crates/discord-types/src/shared/routes.rs has CURRENT_USER = \"/users/@me\""]
+    );
+}
+
+#[test]
+fn a_constant_that_is_not_its_newtype_is_a_problem() {
+    assert_eq!(
+        checked(
+            &sample(
+                "Route",
+                vec![member("CurrentUser", Value::Text("/users/@me".to_owned()))]
+            ),
+            Counterpart::Constant {
+                file: "routes.rs",
+                newtype: Some("MessageFlags"),
+            }
+        ),
+        vec!["crates/discord-types/src/shared/routes.rs: cannot read the value of CURRENT_USER: \"/users/@me\""]
+    );
+}
+
+#[test]
+fn a_matching_member_is_no_problem() {
+    assert_eq!(
+        checked(
+            &sample(
+                "MessageFlags",
+                vec![member("SuppressNotifications", Value::Number(4096))]
+            ),
+            Counterpart::Constant {
+                file: "message.rs",
+                newtype: Some("MessageFlags"),
+            }
+        ),
+        Vec::<String>::new()
+    );
+}

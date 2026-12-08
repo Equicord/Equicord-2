@@ -1,3 +1,4 @@
+import type { User } from "../shared/discord";
 import { ids } from "../shared/text";
 
 const { OptionType, definePlugin, definePluginSettings } = equicord;
@@ -10,7 +11,7 @@ const settings = definePluginSettings({
     },
 });
 
-function silence(message: { author?: { id: string; }; }) {
+function silence(message: { author?: Pick<User, "id">; }) {
     const muted = ids(settings.store.mutedUserIds);
     if (message.author && muted.includes(message.author.id)) return { ...message, mention_everyone: false, mention_roles: [], mentions: [] };
 }

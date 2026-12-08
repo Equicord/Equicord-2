@@ -1,4 +1,4 @@
-import { ChannelType, RelationshipType, Route } from "../shared/discord";
+import { ChannelType, RelationshipType, Route, type User } from "../shared/discord";
 
 const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
 
@@ -40,14 +40,14 @@ type Lists = {
 interface Relationship {
     id: string;
     type: number;
-    user?: { username: string; };
+    user?: Pick<User, "username">;
 }
 
 interface Group {
     id: string;
     type: number;
     name?: string | null;
-    recipients?: { username: string; }[];
+    recipients?: Pick<User, "username">[];
 }
 
 let me: string | undefined;
@@ -154,7 +154,7 @@ definePlugin({
         CHANNEL_DELETE({ id, type }: Group) {
             if (type === ChannelType.GroupDm) leftGroup(id);
         },
-        CHANNEL_RECIPIENT_REMOVE({ channel_id, user }: { channel_id: string; user: { id: string; }; }) {
+        CHANNEL_RECIPIENT_REMOVE({ channel_id, user }: { channel_id: string; user: Pick<User, "id">; }) {
             if (user.id === me) leftGroup(channel_id);
         },
         RELATIONSHIP_ADD(relationship: Relationship) {

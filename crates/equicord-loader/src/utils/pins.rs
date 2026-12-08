@@ -790,9 +790,9 @@ impl Pins {
                 pinned.render()
             );
         }
-        match T::KIND {
-            Kind::Address => {}
-            Kind::Layout => {
+        match (&self.mode, T::KIND) {
+            (Mode::Check(_), _) | (_, Kind::Address) => {}
+            (Mode::Update(_) | Mode::Survey, Kind::Layout) => {
                 self.layout.insert(full.clone());
             }
         }

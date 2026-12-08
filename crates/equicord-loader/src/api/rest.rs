@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+const BODY_LIMIT: usize = 32 << 20;
+
 pub struct Response {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
@@ -25,7 +27,7 @@ pub enum RestError {
     Cancelled,
     Failed(u64),
     TransportFailed,
-    TooLarge(usize),
+    TooLarge,
 }
 
 impl std::fmt::Display for RestError {
@@ -41,7 +43,7 @@ impl std::fmt::Display for RestError {
             RestError::Cancelled => write!(f, "the request was cancelled"),
             RestError::Failed(tag) => write!(f, "request failed (error {tag})"),
             RestError::TransportFailed => write!(f, "the request failed"),
-            RestError::TooLarge(limit) => write!(f, "the response is larger than {} MiB", limit >> 20),
+            RestError::TooLarge => write!(f, "the response is larger than {} MiB", BODY_LIMIT >> 20),
         }
     }
 }
@@ -96,7 +98,7 @@ mod native {
     use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
     use serde_json::Value;
 
-    use super::{Done, Response, RestError};
+    use super::{Done, Response, RestError, BODY_LIMIT};
     use crate::api::{Location, LOCATION};
     use crate::utils::arguments::{self, Abi, Holding};
     use crate::utils::hook::{Hook, Trampoline};
@@ -1231,7 +1233,6 @@ mod native {
         let result = if out[0] == u64::MAX {
             Err(RestError::TransportFailed)
         } else {
-            const BODY_LIMIT: usize = 32 << 20;
             let body = (out[14] as usize <= BODY_LIMIT)
                 .then(|| std::slice::from_raw_parts(out[13] as *const u8, out[14] as usize).to_vec());
             let status = out[15] as u16;
@@ -1271,7 +1272,7 @@ mod native {
                     text: String::from_utf8_lossy(&bytes).into_owned(),
                     bytes,
                 }),
-                None => Err(RestError::TooLarge(BODY_LIMIT)),
+                None => Err(RestError::TooLarge),
             }
         };
         settle(fetch.done.take(), result);

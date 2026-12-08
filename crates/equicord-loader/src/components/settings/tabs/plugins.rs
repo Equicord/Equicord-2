@@ -23,18 +23,9 @@ const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
 const ICON: [f32; 4] = [0.0, 0.0, 0.73, 1.0];
 
 // GPUI AlignItems / JustifyContent discriminants.
-const START: u8 = 0;
-const FLEX_END: u8 = 3;
-const CENTER: u8 = 4;
-const SPACE_BETWEEN: u8 = 6;
-const SPACE_EVENLY: u8 = 7;
-
-use crate::components::gpui::Variant;
-
-// Mana button variants.
-const PRIMARY: Variant = Variant::Primary;
-const SECONDARY: Variant = Variant::Secondary;
-const DANGER: Variant = Variant::Danger;
+use super::{CENTER, FLEX_END, SPACE_BETWEEN, SPACE_EVENLY, START};
+use super::{DANGER, PRIMARY, SECONDARY};
+use crate::components::gpui::Align;
 
 const SHOW_ALL: &str = "show-all";
 const SHOW_ENABLED: &str = "show-enabled";
@@ -174,8 +165,8 @@ fn avatar(_id: u64) -> Option<&'static str> {
 // It is wider than the icon, so center it to keep its tooltip over the icon.
 fn overlay(g: &Gpui, button: Div, icon: Div) -> Div {
     let button = g.style(g.flex(button), |style| {
-        style.put(style.layout.align_items, CENTER);
-        style.put(style.layout.justify_content, CENTER);
+        style.align_items(CENTER);
+        style.justify_content(CENTER);
         style.put(style.layout.position, 1u8);
         style.px::<4>(style.layout.inset, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
@@ -298,11 +289,11 @@ fn info(name: &'static str) -> (&'static str, &'static str) {
     (name, intern(message))
 }
 
-fn row(g: &Gpui, gap: f32, justify: u8) -> Div {
+pub(super) fn row(g: &Gpui, gap: f32, justify: Align) -> Div {
     g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.gap, gap);
-        style.put(style.layout.align_items, CENTER);
-        style.put(style.layout.justify_content, justify);
+        style.align_items(CENTER);
+        style.justify_content(justify);
     })
 }
 
@@ -319,7 +310,7 @@ pub(super) fn halves(g: &Gpui, left: Div, right: Div) -> Div {
 }
 
 fn stat(g: &Gpui, label: &'static str, value: &'static str) -> Div {
-    let section = g.style(g.stack(4.0), |style| style.put(style.layout.align_items, CENTER));
+    let section = g.style(g.stack(4.0), |style| style.align_items(CENTER));
     g.child(
         g.child(section, g.text(label, 14.0, 600.0, TEXT)),
         g.text(value, 20.0, 700.0, TEXT),

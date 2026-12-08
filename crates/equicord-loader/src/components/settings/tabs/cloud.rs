@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use super::{CENTER, DANGER, DANGER_SECONDARY, LINK, MEDIUM, MUTED, PRIMARY, RED, SECONDARY, YELLOW};
 use crate::api::rest::{self, Response, RestError};
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::components::gpui::{intern, Ask, Choice, Div, Gpui, Size, Variant};
+use crate::components::gpui::{intern, Ask, Choice, Div, Gpui};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
 
@@ -57,17 +58,6 @@ const ERASE: Ask = Ask {
     confirm: "Delete Account",
     action: erase,
 };
-
-// Mana button variants and size.
-const PRIMARY: Variant = Variant::Primary;
-const DANGER: Variant = Variant::Danger;
-const DANGER_SECONDARY: Variant = Variant::DangerSecondary;
-const MEDIUM: Size = Size::Md;
-
-const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
-const BLUE: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
-const YELLOW: [f32; 4] = [0.11, 0.9, 0.55, 1.0];
-const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
 
 static STATUS: Mutex<Option<&'static str>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -777,10 +767,10 @@ pub fn render(g: &Gpui) -> Div {
             ),
         ],
         14.0,
-        BLUE,
+        LINK,
         link,
     );
-    page = g.child(page, g.notice("icons/CircleInformation.svg", BLUE, about));
+    page = g.child(page, g.notice("icons/CircleInformation.svg", LINK, about));
     if let Some(status) = status {
         page = g.child(page, g.text(status, 14.0, 0.0, MUTED));
     }
@@ -822,7 +812,7 @@ pub fn render(g: &Gpui) -> Div {
     page = g.child(page, g.select("cloud-backend", &backends, pick, false, choose_backend));
     let mut row = g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.gap, 8.0);
-        style.put(style.layout.align_items, 4u8);
+        style.align_items(CENTER);
     });
     let input = || {
         g.style(g.div(), |style| {
@@ -837,7 +827,7 @@ pub fn render(g: &Gpui) -> Div {
             });
             let row = g.child(row, text);
             match g.can_paste() {
-                true => g.button_for(row, "cloud-url-paste", "Paste", Variant::Secondary, paste_url),
+                true => g.button_for(row, "cloud-url-paste", "Paste", SECONDARY, paste_url),
                 false => row,
             }
         }
@@ -907,7 +897,7 @@ pub fn render(g: &Gpui) -> Div {
         let cell = g.style(g.flex(g.div()), |style| {
             style.px::<1>(style.layout.flex_basis, 0.0);
             style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
-            style.put(style.layout.justify_content, 4u8);
+            style.justify_content(CENTER);
         });
         let button = g.button_with(cell, label, PRIMARY, MEDIUM, true, Some(icon), !sync || !allowed, click);
         buttons = g.child(buttons, button);

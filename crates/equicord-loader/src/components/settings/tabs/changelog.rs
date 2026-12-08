@@ -6,31 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use super::{
+    DANGER, DANGER_SECONDARY, LINK, MUTED, POSITIVE, PRIMARY, RED, SECONDARY, SMALL, SPACE_BETWEEN, START, SURFACE,
+    TEXT,
+};
 use crate::api::{notifications, rest};
-use crate::components::gpui::{intern, Ask, Div, Gpui, Size, Variant};
+use crate::components::gpui::{intern, Ask, Div, Gpui};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
 
 const REPO: &str = "Equicord/Equicord-2";
 const REPO_URL: &str = "https://github.com/Equicord/Equicord-2";
 const HASH: &str = env!("EQUICORD_GIT_HASH");
-const SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
-const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
-const LINK: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
-const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
-
-// GPUI AlignItems / JustifyContent discriminants.
-const CENTER: u8 = 4;
-const SPACE_BETWEEN: u8 = 6;
-
-// Mana button variants and size.
-const PRIMARY: Variant = Variant::Primary;
-const SECONDARY: Variant = Variant::Secondary;
-const DANGER: Variant = Variant::Danger;
-const DANGER_SECONDARY: Variant = Variant::DangerSecondary;
-const POSITIVE: Variant = Variant::Positive;
-const SMALL: Size = Size::Sm;
 
 const CLEAR: Ask = Ask {
     title: "Clear All Logs",
@@ -404,13 +391,7 @@ pub fn render(g: &Gpui) -> Div {
     }
     let changes = lock(&CHANGES);
     let heading = |title, text| g.text_block(title, text);
-    let row = |justify: u8| {
-        g.style(g.flex(g.div()), |style| {
-            style.px::<2>(style.layout.gap, 8.0);
-            style.put(style.layout.align_items, CENTER);
-            style.put(style.layout.justify_content, justify);
-        })
-    };
+    let row = |justify| super::plugins::row(g, 8.0, justify);
     let commit = |commit: &Commit, linked: bool| {
         let header = g.rich_text(
             &[(commit.short, linked.then_some(commit.url)), (commit.by, None)],
@@ -435,7 +416,7 @@ pub fn render(g: &Gpui) -> Div {
         (false, false) => "Fetch from Repository",
     };
     let variant = if changes.checked { POSITIVE } else { PRIMARY };
-    let mut controls = g.button_with(row(0), label, variant, SMALL, false, None, changes.loading, fetch);
+    let mut controls = g.button_with(row(START), label, variant, SMALL, false, None, changes.loading, fetch);
     if !changes.history.is_empty() {
         let (label, variant) = match changes.logs {
             true => ("Hide Logs", PRIMARY),
@@ -586,7 +567,7 @@ pub fn render(g: &Gpui) -> Div {
                 true => "icons/ChevronSmallUp.svg",
                 false => "icons/ChevronSmallDown.svg",
             };
-            let actions = g.child(row(0), g.hover_icon(chevron, 18.0, MUTED, MUTED));
+            let actions = g.child(row(START), g.hover_icon(chevron, 18.0, MUTED, MUTED));
             let actions = g.button_for(
                 actions,
                 intern(format!("{} clear", log.id)),

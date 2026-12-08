@@ -10,9 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use super::{LINK, MUTED, PRIMARY, TEXT};
 use crate::api::settings_model::{self, AUTO_UPDATE, AUTO_UPDATE_NOTIFICATION};
 use crate::api::{notifications, rest};
-use crate::components::gpui::{intern, Div, Gpui, Variant};
+use crate::components::gpui::{intern, Div, Gpui};
 use crate::log;
 use crate::patches::relaunch;
 use crate::utils::sync::lock;
@@ -29,9 +30,6 @@ const ASSET: &str = "libequicord.so";
 const MAGIC: &[u8] = b"MZ";
 #[cfg(not(windows))]
 const MAGIC: &[u8] = b"\x7fELF";
-const TEXT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
-const LINK: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
 
 type Commits = Vec<(&'static str, &'static str)>;
 
@@ -537,7 +535,7 @@ pub fn render(g: &Gpui) -> Div {
     let page = g.child(page, g.text_block("Updates", status));
     let page = match &*state {
         State::Idle | State::Checking | State::Updating(_) => page,
-        State::Updated => g.child(page, g.button(g.div(), "Restart", Variant::Primary, relaunch::request)),
+        State::Updated => g.child(page, g.button(g.div(), "Restart", PRIMARY, relaunch::request)),
         State::Outdated(..) => g.child(
             page,
             g.action_row(

@@ -127,7 +127,7 @@ pub fn render(g: &Gpui) -> Div {
         "Quick Actions",
         "Common actions you might want to perform. These shortcuts give you quick access to frequently used features without navigating through menus.",
     ));
-    let action_card = g.card(0.0, 3.0, [0.65, 0.08, 0.52, 0.05], true);
+    let action_card = g.card(0.0, 3.0, super::SURFACE, true);
     let action_row = g.action_row(
         true,
         None,

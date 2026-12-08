@@ -9,9 +9,10 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use super::{MUTED, PRIMARY, SECONDARY, YELLOW};
 use crate::api::notifications;
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::components::gpui::{intern, Div, Gpui, Variant};
+use crate::components::gpui::{intern, Div, Gpui};
 use crate::log;
 use crate::plugins;
 
@@ -72,13 +73,6 @@ const OFN_PATHMUSTEXIST: u32 = 0x800;
 const OFN_FILEMUSTEXIST: u32 = 0x1000;
 #[cfg(windows)]
 const OFN_EXPLORER: u32 = 0x80000;
-
-const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
-const YELLOW: [f32; 4] = [0.11, 0.9, 0.55, 1.0];
-
-// Mana button variants.
-const PRIMARY: Variant = Variant::Primary;
-const SECONDARY: Variant = Variant::Secondary;
 
 static STATUS: Mutex<Option<&'static str>> = Mutex::new(None);
 

@@ -81,8 +81,11 @@ pub enum Size {
 
 #[repr(u8)]
 pub enum Align {
+    Start = 0,
+    FlexEnd = 3,
     Center = 4,
     SpaceBetween = 6,
+    SpaceEvenly = 7,
 }
 
 #[repr(C)]

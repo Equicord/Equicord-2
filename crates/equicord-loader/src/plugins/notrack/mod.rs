@@ -92,7 +92,8 @@ fn is_analytics_host(host: &str) -> bool {
 unsafe fn refused<'a>(host: impl FnOnce() -> Cow<'a, str>, result: *mut *mut c_void) -> bool {
     let refused = settings_model::get(ANALYTICS.key) && is_analytics_host(&host());
     if refused && !result.is_null() {
-        *result = std::ptr::null_mut();
+        // SAFETY: result is non-null and the caller vouches it is a valid out pointer.
+        unsafe { *result = std::ptr::null_mut() };
     }
     refused
 }

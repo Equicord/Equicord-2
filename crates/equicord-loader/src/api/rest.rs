@@ -701,9 +701,7 @@ mod native {
                 (lines.len() > 1).then_some(vtable)
             })
             .collect();
-        let [static_bytes] = shared[..] else {
-            return Err(format!("static Bytes vtable not unique ({} matches)", shared.len()));
-        };
+        let static_bytes = unique(shared, "static Bytes vtable")?;
 
         let poll_sites = image.locations_at_column(b"http/src/client.rs", 22);
         let poll_sites: Vec<usize> = poll_sites.into_iter().flat_map(|at| image.lea_refs(at)).collect();

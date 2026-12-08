@@ -1,3 +1,5 @@
+import { ChannelType, RelationshipType } from "../shared/discord";
+
 const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
 
 const settings = definePluginSettings({
@@ -37,13 +39,13 @@ type Lists = {
 
 interface Relationship {
     id: string;
-    type: number;
+    type: RelationshipType;
     user?: { username: string; };
 }
 
 interface Group {
     id: string;
-    type: number;
+    type: ChannelType;
     name?: string | null;
     recipients?: { username: string; }[];
 }
@@ -68,8 +70,8 @@ function track({ id, type, user }: Relationship) {
     const name = user?.username ?? lists.friends[id] ?? lists.requests[id] ?? users.get(id)?.username ?? id;
     delete lists.friends[id];
     delete lists.requests[id];
-    if (type === 1) lists.friends[id] = name;
-    if (type === 3) lists.requests[id] = name;
+    if (type === RelationshipType.Friend) lists.friends[id] = name;
+    if (type === RelationshipType.IncomingRequest) lists.requests[id] = name;
 }
 
 function leftGroup(id: string) {
@@ -91,7 +93,7 @@ async function syncAndRunChecks() {
         const old = storage.get<Lists | undefined>(me);
         lists = {
             guilds: Object.fromEntries(guilds.body.map((guild: { id: string; name: string; }) => [guild.id, guild.name])),
-            groups: Object.fromEntries(channels.body.filter((channel: Group) => channel.type === 3).map((group: Group) => [group.id, groupName(group)])),
+            groups: Object.fromEntries(channels.body.filter((channel: Group) => channel.type === ChannelType.GroupDm).map((group: Group) => [group.id, groupName(group)])),
             friends: {},
             requests: {},
         };
@@ -115,7 +117,7 @@ async function syncAndRunChecks() {
             }
         }
         if (settings.store.friendRequestCancels) {
-            const kept = new Set(relationships.body.filter((r: Relationship) => [1, 2, 3, 4].includes(r.type)).map((r: Relationship) => r.id));
+            const kept = new Set(relationships.body.filter((r: Relationship) => [RelationshipType.Friend, RelationshipType.Blocked, RelationshipType.IncomingRequest, RelationshipType.OutgoingRequest].includes(r.type)).map((r: Relationship) => r.id));
             for (const [id, name] of Object.entries(old.requests)) {
                 if (!kept.has(id)) notify(`Friend request from ${name} has been revoked.`);
             }
@@ -153,12 +155,12 @@ definePlugin({
             if (settings.store.servers) notify(`You were removed from the server ${name}.`);
         },
         CHANNEL_CREATE(channel: Group) {
-            if (channel.type !== 3) return;
+            if (channel.type !== ChannelType.GroupDm) return;
             lists.groups[channel.id] = groupName(channel);
             save();
         },
         CHANNEL_DELETE({ id, type }: Group) {
-            if (type === 3) leftGroup(id);
+            if (type === ChannelType.GroupDm) leftGroup(id);
         },
         CHANNEL_RECIPIENT_REMOVE({ channel_id, user }: { channel_id: string; user: { id: string; }; }) {
             if (user.id === me) leftGroup(channel_id);
@@ -177,8 +179,8 @@ definePlugin({
             delete lists.requests[id];
             save();
             if (name == null) return;
-            if (type === 1 && settings.store.friends) notify(`${name} removed you as a friend.`);
-            if (type === 3 && settings.store.friendRequestCancels) notify(`A friend request from ${name} has been removed.`);
+            if (type === RelationshipType.Friend && settings.store.friends) notify(`${name} removed you as a friend.`);
+            if (type === RelationshipType.IncomingRequest && settings.store.friendRequestCancels) notify(`A friend request from ${name} has been removed.`);
         },
     },
 });

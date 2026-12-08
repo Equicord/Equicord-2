@@ -68,69 +68,28 @@ fn decimal(text: &str) -> Option<usize> {
     text.parse().ok()
 }
 
-impl Pinned for Address {
-    fn parse(text: &str) -> Option<Self> {
-        hex(text).map(Address)
-    }
+macro_rules! pinned {
+    ($name:ident, $parse:ident, $render:literal $(, $word:literal)?) => {
+        impl Pinned for $name {
+            $(const WORD: Option<&'static str> = Some($word);)?
 
-    fn render(&self) -> String {
-        format!("{:#x}", self.0)
-    }
+            fn parse(text: &str) -> Option<Self> {
+                $parse(text).map($name)
+            }
+
+            fn render(&self) -> String {
+                format!($render, self.0)
+            }
+        }
+    };
 }
 
-impl Pinned for Offset {
-    const WORD: Option<&'static str> = Some("offset");
-
-    fn parse(text: &str) -> Option<Self> {
-        hex(text).map(Offset)
-    }
-
-    fn render(&self) -> String {
-        format!("{:#x}", self.0)
-    }
-}
-
-impl Pinned for Size {
-    const WORD: Option<&'static str> = Some("size");
-
-    fn parse(text: &str) -> Option<Self> {
-        hex(text).map(Size)
-    }
-
-    fn render(&self) -> String {
-        format!("{:#x}", self.0)
-    }
-}
-
-impl Pinned for Index {
-    fn parse(text: &str) -> Option<Self> {
-        decimal(text).map(Index)
-    }
-
-    fn render(&self) -> String {
-        self.0.to_string()
-    }
-}
-
-impl Pinned for Count {
-    fn parse(text: &str) -> Option<Self> {
-        decimal(text).map(Count)
-    }
-
-    fn render(&self) -> String {
-        self.0.to_string()
-    }
-}
-
-impl Pinned for Id {
-    fn parse(text: &str) -> Option<Self> {
-        decimal(text).map(Id)
-    }
-
-    fn render(&self) -> String {
-        self.0.to_string()
-    }
-}
+pinned!(Address, hex, "{:#x}");
+pinned!(Offset, hex, "{:#x}", "offset");
+pinned!(Size, hex, "{:#x}", "size");
+pinned!(Index, decimal, "{}");
+pinned!(Count, decimal, "{}");
+pinned!(Id, decimal, "{}");
 
 impl Pinned for Byte {
     fn parse(text: &str) -> Option<Self> {

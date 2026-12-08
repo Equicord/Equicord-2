@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sha2::Digest;
 
 use crate::manifest::{parse_delta, printable, DeltaManifest, ManifestError, Sha256};
+use crate::path_error::PathError;
 
 pub const MANIFEST_NAME: &str = "delta_manifest.json";
 pub const FILES_DIR: &str = "files";
@@ -49,10 +50,7 @@ pub enum Refusal {
 
 #[derive(Debug)]
 pub enum UnpackError {
-    Io {
-        what: PathBuf,
-        err: io::Error,
-    },
+    Io(PathError),
     Archive(io::Error),
     Refused {
         path: String,
@@ -149,11 +147,8 @@ pub fn install(tar: impl Read, staging: &Path, tree: &Path, package: Sha256) -> 
     remove_dir_if_present(staging)?;
     let result = unpack(tar, staging, LIMITS).and_then(|manifest| {
         let marker = staging.join(MARKER);
-        fs::write(&marker, package.to_string()).map_err(|err| UnpackError::Io { what: marker, err })?;
-        fs::rename(staging, tree).map_err(|err| UnpackError::Io {
-            what: tree.to_path_buf(),
-            err,
-        })?;
+        fs::write(&marker, package.to_string()).map_err(PathError::at(&marker))?;
+        fs::rename(staging, tree).map_err(PathError::at(tree))?;
         Ok(manifest)
     });
     if result.is_err() {
@@ -164,19 +159,13 @@ pub fn install(tar: impl Read, staging: &Path, tree: &Path, package: Sha256) -> 
 
 fn remove_dir_if_present(dir: &Path) -> Result<(), UnpackError> {
     match fs::remove_dir_all(dir) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(UnpackError::Io {
-            what: dir.to_path_buf(),
-            err,
-        }),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(PathError::at(dir)(err).into()),
         _ => Ok(()),
     }
 }
 
 fn unpack(tar: impl Read, dest: &Path, limits: Limits) -> Result<DeltaManifest, UnpackError> {
-    fs::create_dir(dest).map_err(|err| UnpackError::Io {
-        what: dest.to_path_buf(),
-        err,
-    })?;
+    fs::create_dir(dest).map_err(PathError::at(dest))?;
     let mut limited = Limited {
         inner: tar,
         left: limits.unpacked,
@@ -253,18 +242,12 @@ fn unpack_entries(reader: impl Read, dest: &Path, limits: Limits) -> Result<Delt
             }
             (Kind::File, [first, rest @ ..]) if *first == FILES_DIR && !rest.is_empty() => {
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|err| UnpackError::Io {
-                        what: parent.to_path_buf(),
-                        err,
-                    })?;
+                    fs::create_dir_all(parent).map_err(PathError::at(parent))?;
                 }
                 written.insert(rest.join("/"), write_new(&target, &mut entry)?);
             }
             (Kind::Dir, [first, ..]) if *first == FILES_DIR => {
-                fs::create_dir_all(&target).map_err(|err| UnpackError::Io {
-                    what: target.clone(),
-                    err,
-                })?;
+                fs::create_dir_all(&target).map_err(PathError::at(&target))?;
             }
             _ => return Err(refused(Refusal::OutsideLayout)),
         }
@@ -290,10 +273,7 @@ fn read_manifest(entry: &mut impl Read, cap: u64) -> Result<Vec<u8>, UnpackError
 }
 
 fn write_new(target: &Path, source: &mut impl Read) -> Result<Sha256, UnpackError> {
-    let io_err = |err| UnpackError::Io {
-        what: target.to_path_buf(),
-        err,
-    };
+    let io_err = PathError::at(target);
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -389,10 +369,16 @@ impl fmt::Display for Refusal {
     }
 }
 
+impl From<PathError> for UnpackError {
+    fn from(err: PathError) -> UnpackError {
+        UnpackError::Io(err)
+    }
+}
+
 impl fmt::Display for UnpackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UnpackError::Io { what, err } => write!(f, "{}: {err}", what.display()),
+            UnpackError::Io(err) => write!(f, "{err}"),
             UnpackError::Archive(err) => write!(
                 f,
                 "the package does not read as a Brotli tar: {}",
@@ -431,6 +417,7 @@ impl fmt::Display for UnpackError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

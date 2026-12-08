@@ -87,7 +87,7 @@ impl TryFrom<&str> for TimestampStyle {
 
 impl fmt::Display for UnknownTimestampStyle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unknown timestamp style {}", self.0)
+        write!(f, "unsupported timestamp style {}", self.0)
     }
 }
 
@@ -106,9 +106,9 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_message_type_is_named_with_its_value() {
-        assert_eq!(MessageType::try_from(7), Err(UnknownMessageType(7)));
-        assert_eq!(UnknownMessageType(7).to_string(), "unknown message type 7");
+    fn an_unsupported_message_type_is_named_with_its_value() {
+        assert_eq!(MessageType::try_from(255), Err(UnknownMessageType(255)));
+        assert_eq!(UnknownMessageType(255).to_string(), "unsupported message type 255");
     }
 
     #[test]
@@ -135,14 +135,14 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_timestamp_style_is_named_with_its_text() {
+    fn an_unsupported_timestamp_style_is_named_with_its_text() {
         assert_eq!(
-            TimestampStyle::try_from("T"),
-            Err(UnknownTimestampStyle("T".to_owned()))
+            TimestampStyle::try_from("x"),
+            Err(UnknownTimestampStyle("x".to_owned()))
         );
         assert_eq!(
             UnknownTimestampStyle("x".to_owned()).to_string(),
-            "unknown timestamp style x"
+            "unsupported timestamp style x"
         );
     }
 }

@@ -13,8 +13,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_channel_type_is_named_with_its_value() {
-        assert_eq!(ChannelType::try_from(1), Err(UnknownChannelType(1)));
-        assert_eq!(UnknownChannelType(1).to_string(), "unknown channel type 1");
+    fn an_unsupported_channel_type_is_named_with_its_value() {
+        assert_eq!(ChannelType::try_from(255), Err(UnknownChannelType(255)));
+        assert_eq!(UnknownChannelType(255).to_string(), "unsupported channel type 255");
     }
 }

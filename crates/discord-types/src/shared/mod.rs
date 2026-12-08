@@ -29,7 +29,7 @@ macro_rules! wire_enum {
 
         impl std::fmt::Display for $error {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, concat!("unknown ", $what, " {}"), self.0)
+                write!(f, concat!("unsupported ", $what, " {}"), self.0)
             }
         }
 

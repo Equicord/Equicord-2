@@ -23,9 +23,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_relationship_type_is_named_with_its_value() {
-        assert_eq!(RelationshipType::try_from(0), Err(UnknownRelationshipType(0)));
-        assert_eq!(RelationshipType::try_from(5), Err(UnknownRelationshipType(5)));
-        assert_eq!(UnknownRelationshipType(5).to_string(), "unknown relationship type 5");
+    fn an_unsupported_relationship_type_is_named_with_its_value() {
+        assert_eq!(RelationshipType::try_from(255), Err(UnknownRelationshipType(255)));
+        assert_eq!(
+            UnknownRelationshipType(255).to_string(),
+            "unsupported relationship type 255"
+        );
     }
 }

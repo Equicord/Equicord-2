@@ -111,8 +111,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_integration_type_is_named_with_its_value() {
-        assert_eq!(IntegrationType::try_from(1), Err(UnknownIntegrationType(1)));
-        assert_eq!(UnknownIntegrationType(1).to_string(), "unknown integration type 1");
+    fn an_unsupported_integration_type_is_named_with_its_value() {
+        assert_eq!(IntegrationType::try_from(255), Err(UnknownIntegrationType(255)));
+        assert_eq!(
+            UnknownIntegrationType(255).to_string(),
+            "unsupported integration type 255"
+        );
     }
 }

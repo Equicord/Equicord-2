@@ -473,7 +473,7 @@ pub fn render(g: &Gpui) -> Div {
     let page = g.child(
         page,
         g.switch_row(
-            "autoUpdate",
+            AUTO_UPDATE.key,
             "Automatically update",
             if cfg!(feature = "dev") {
                 "When enabled, Equicord checks for new commits when Discord starts. Dev builds are never rebuilt automatically."
@@ -487,8 +487,8 @@ pub fn render(g: &Gpui) -> Div {
     let page = g.child(
         page,
         g.switch_with(
-            "autoUpdateNotification",
-            "Get notified when an automatic update completes",
+            AUTO_UPDATE_NOTIFICATION.key,
+            AUTO_UPDATE_NOTIFICATION.label,
             "Receive a notification when Equicord finishes downloading an update in the background, so you know when to restart Discord.",
             AUTO_UPDATE_NOTIFICATION.get(),
             !AUTO_UPDATE.get(),

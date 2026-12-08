@@ -1930,3 +1930,27 @@ mod tests {
         assert_eq!(image.read(site, 2), Some(original));
     }
 }
+
+#[cfg(test)]
+mod error_tests {
+    use super::RestError;
+
+    #[test]
+    fn each_rest_error_reads_as_its_own_text() {
+        for (error, text) in [
+            (RestError::NotAnApiPath, "url must be an API path like /users/@me"),
+            (RestError::NotHttps, "url must start with https://"),
+            (RestError::NoPlatform, "RestAPI is not available on this platform yet"),
+            (RestError::NoBuild, "RestAPI is not available on this Discord build"),
+            (RestError::NotReady, "Discord is not ready yet"),
+            (RestError::UnsupportedMethod, "unsupported method"),
+            (RestError::NotSignedIn, "not signed in"),
+            (RestError::Cancelled, "the request was cancelled"),
+            (RestError::Failed(7), "request failed (error 7)"),
+            (RestError::TransportFailed, "the request failed"),
+            (RestError::TooLarge, "the response is larger than 32 MiB"),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
+    }
+}

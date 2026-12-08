@@ -1,4 +1,4 @@
-import { Route, type PrivateCall, type User } from "../shared/discord";
+import { Route, type PrivateCall, type Ready } from "../shared/discord";
 import { ids } from "../shared/text";
 
 const { OptionType, RestAPI, definePlugin, definePluginSettings } = equicord;
@@ -31,7 +31,7 @@ definePlugin({
         RestAPI.get(Route.CurrentUser).then(res => self ??= res.body.id, () => {});
     },
     gateway: {
-        READY(data: { user: Pick<User, "id">; }) {
+        READY(data: Ready) {
             self = data.user.id;
         },
     },

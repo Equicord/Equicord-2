@@ -1035,10 +1035,7 @@ impl Gpui {
         };
         let click = (!disabled).then_some((action, vtable));
         if disabled && fields.is_none() {
-            let dimmed = self.style(self.div(), |style| {
-                style.put(style.layout.opacity, 1u32);
-                style.put(style.layout.opacity + 4, 0.5f32);
-            });
+            let dimmed = self.style(self.div(), |style| style.opacity(0.5));
             return self.child(
                 parent,
                 self.native_button(dimmed, id, label, variant, size, click, extra),
@@ -1177,8 +1174,7 @@ impl Gpui {
                 layout: &controls.layout,
             };
             style.put(style.layout.position, 1u8);
-            style.put(style.layout.text_color, 1u32);
-            style.put(style.layout.text_color + 4, [0.0f32, 0.0, 1.0, 1.0]);
+            style.some(style.layout.text_color, [0.0f32, 0.0, 1.0, 1.0]);
             layout(&style);
             if let (
                 Some(color),
@@ -1196,8 +1192,7 @@ impl Gpui {
                     ptr: refinement,
                     layout: &controls.layout,
                 };
-                hover.put(hover.layout.text_color, 1u32);
-                hover.put(hover.layout.text_color + 4, color);
+                hover.some(hover.layout.text_color, color);
                 art.0
                     .as_mut_ptr()
                     .add(offset)
@@ -1220,14 +1215,13 @@ impl Gpui {
             },
         );
         let card = self.svg_layer(card, pattern, |style| {
-            let percent = |fraction: f32| (u64::from(fraction.to_bits()) << 32) | 2;
             // GPUI fits SVGs inside their bounds. Extend the donation art into the clipped edges.
             if donations {
-                style.put(style.layout.inset, [percent(-0.05); 4]);
-                style.put(style.layout.size, [percent(1.1); 2]);
+                style.lengths::<4>(style.layout.inset, locate::Length::Percent(-0.05));
+                style.lengths::<2>(style.layout.size, locate::Length::Percent(1.1));
             } else {
                 style.px::<4>(style.layout.inset, 0.0);
-                style.put(style.layout.size, [percent(1.0); 2]);
+                style.lengths::<2>(style.layout.size, locate::Length::Percent(1.0));
             }
             style.put(style.layout.text_color + 4, [0.0f32, 0.0, 1.0, 0.70]);
         });
@@ -1307,11 +1301,9 @@ impl Gpui {
         let mut line = self.style(self.div(), |style| {
             style.px::<1>(style.layout.font_size, size);
             if weight > 0.0 {
-                style.put(style.layout.font_weight, 1u32);
-                style.put(style.layout.font_weight + 4, weight);
+                style.some(style.layout.font_weight, weight);
             }
-            style.put(style.layout.text_color, 1u32);
-            style.put(style.layout.text_color + 4, color);
+            style.some(style.layout.text_color, color);
         });
         let mut out = Div([0; 0x88]);
         let mut child = SharedString::new(text);
@@ -1345,7 +1337,7 @@ impl Gpui {
                         style.px::<4>(style.layout.padding, 3.0);
                     } else {
                         style.px::<1>(style.layout.flex_basis, 0.0);
-                        style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
+                        style.grow();
                         style.px::<1>(style.layout.min_size, 200.0);
                     }
                 });
@@ -1438,10 +1430,7 @@ impl Gpui {
         if !disabled || SWITCH_DISABLED.get().is_some() {
             return out;
         }
-        self.style(out, |style| {
-            style.put(style.layout.opacity, 1u32);
-            style.put(style.layout.opacity + 4, 0.5f32);
-        })
+        self.style(out, |style| style.opacity(0.5))
     }
 
     pub fn div(&self) -> Div {

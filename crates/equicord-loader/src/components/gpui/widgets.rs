@@ -23,7 +23,6 @@ const THUMB: [f32; 4] = [0.0, 0.0, 1.0, 0.25];
 const CHECK: &str = "icons/CheckmarkLargeBold.svg";
 const OPTION: f32 = 32.0;
 const LIST: f32 = 180.0;
-const GROW: u64 = (0x3f80_0000 << 32) | 1;
 
 // Selects whose option list is open, by id.
 static OPEN: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
@@ -141,8 +140,7 @@ impl Gpui {
             style.put(style.layout.position, 1u8);
             style.px::<4>(style.layout.inset, 0.0);
             style.put(style.layout.overflow, [2u8; 2]);
-            style.put(style.layout.opacity, 1u32);
-            style.put(style.layout.opacity + 4, 0.0f32);
+            style.opacity(0.0);
         });
         let content = self.style(content, |style| style.put(style.layout.overflow, [2u8; 2]));
         self.child(content, layer)
@@ -162,7 +160,7 @@ impl Gpui {
             style.px::<1>(style.layout.gap, 4.0);
             style.px::<1>(style.layout.gap + 8, 2.0);
             style.px::<1>(style.layout.flex_basis, 0.0);
-            style.put(style.layout.flex_grow, GROW);
+            style.grow();
         });
         for &(text, arg) in parts {
             let Some(arg) = arg else {
@@ -187,8 +185,7 @@ impl Gpui {
             style.px::<4>(style.layout.padding, 12.0);
             style.px::<4>(style.layout.corner_radii, 8.0);
             style.px::<4>(style.layout.border_widths, 1.0);
-            style.put(style.layout.border_color, 1u32);
-            style.put(style.layout.border_color + 4, [h, s, l, 0.6]);
+            style.some(style.layout.border_color, [h, s, l, 0.6]);
             style.background([h, s, l, 0.1]);
         });
         let icon = self.style(self.hover_icon(icon, 20.0, color, color), |style| {
@@ -273,12 +270,10 @@ impl Gpui {
         let field = self.style(field, |style| {
             style.px::<4>(style.layout.corner_radii, 8.0);
             style.px::<4>(style.layout.border_widths, 1.0);
-            style.put(style.layout.border_color, 1u32);
-            style.put(style.layout.border_color + 4, if open { BRAND } else { BORDER });
+            style.some(style.layout.border_color, if open { BRAND } else { BORDER });
             style.background(FIELD);
             if disabled {
-                style.put(style.layout.opacity, 1u32);
-                style.put(style.layout.opacity + 4, 0.5f32);
+                style.opacity(0.5);
             }
         });
         let field = match disabled {
@@ -309,8 +304,7 @@ impl Gpui {
                     style.px::<2>(style.layout.size, 18.0);
                     style.px::<4>(style.layout.corner_radii, 4.0);
                     style.px::<4>(style.layout.border_widths, 1.0);
-                    style.put(style.layout.border_color, 1u32);
-                    style.put(style.layout.border_color + 4, if picked { BRAND } else { PLACEHOLDER });
+                    style.some(style.layout.border_color, if picked { BRAND } else { PLACEHOLDER });
                     if picked {
                         style.background(BRAND);
                     }

@@ -38,6 +38,20 @@ impl SharedString {
     }
 }
 
+pub enum Length {
+    Px(f32),
+    Percent(f32),
+}
+
+impl Length {
+    fn encoded(self) -> u64 {
+        match self {
+            Length::Px(px) => u64::from(px.to_bits()) << 32,
+            Length::Percent(fraction) => (u64::from(fraction.to_bits()) << 32) | 2,
+        }
+    }
+}
+
 pub struct Style {
     pub(super) ptr: *mut u8,
     pub layout: &'static Layout,
@@ -49,8 +63,17 @@ impl Style {
         unsafe { self.ptr.add(at).cast::<T>().write_unaligned(value) }
     }
 
+    pub fn some<T>(&self, at: usize, value: T) {
+        self.put(at, 1u32);
+        self.put(at + 4, value);
+    }
+
+    pub fn lengths<const N: usize>(&self, at: usize, length: Length) {
+        self.put(at, [length.encoded(); N]);
+    }
+
     pub fn px<const N: usize>(&self, at: usize, value: f32) {
-        self.put(at, [u64::from(value.to_bits()) << 32; N]);
+        self.lengths::<N>(at, Length::Px(value));
     }
 
     pub fn align_items(&self, align: super::Align) {
@@ -62,13 +85,20 @@ impl Style {
     }
 
     pub fn width(&self, width: f32) {
-        self.put(self.layout.size, (u64::from(width.to_bits()) << 32) | 2);
+        self.lengths::<1>(self.layout.size, Length::Percent(width));
+    }
+
+    pub fn opacity(&self, opacity: f32) {
+        self.some(self.layout.opacity, opacity);
+    }
+
+    pub fn grow(&self) {
+        self.put(self.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
     }
 
     pub fn border(&self) {
         self.px::<4>(self.layout.border_widths, 1.0);
-        self.put(self.layout.border_color, 1u32);
-        self.put(self.layout.border_color + 4, [0.65f32, 0.05, 0.65, 0.18]);
+        self.some(self.layout.border_color, [0.65f32, 0.05, 0.65, 0.18]);
     }
 
     pub fn background(&self, color: [f32; 4]) {

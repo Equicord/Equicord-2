@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::LocalKey;
 
@@ -20,12 +20,10 @@ use crate::utils::image::{choose, unique, Image, Survivors};
 
 static POLL: Trampoline<Poll> = Trampoline::new();
 static CREATE: Trampoline<Create> = Trampoline::new();
-static CHANNEL: AtomicUsize = AtomicUsize::new(0);
+static SEND_CHANNEL: OnceLock<FieldOffset> = OnceLock::new();
 static OUTBOX: Trampoline<Lookup> = Trampoline::new();
 static FLAG: Trampoline<Lookup> = Trampoline::new();
-static SEND_FAIL: AtomicU8 = AtomicU8::new(0);
-static POST_CHANNEL: AtomicUsize = AtomicUsize::new(0);
-static POST_NONCE: AtomicUsize = AtomicUsize::new(0);
+static POSTED: OnceLock<Outbox> = OnceLock::new();
 static SEND_BYTES: Trampoline<AsmShim> = Trampoline::new();
 static BODY: AtomicUsize = AtomicUsize::new(0);
 static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
@@ -70,7 +68,7 @@ struct SendPoll {
     channel: FieldOffset,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Outbox {
     post: usize,
     flag: usize,
@@ -107,12 +105,12 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
     // SAFETY: set before the entry is patched.
     let original = unsafe { CREATE.original() };
     let future = FUTURE.get();
-    if future == 0 {
+    let (1.., Some(&FieldOffset(channel_at))) = (future, SEND_CHANNEL.get()) else {
         return original(out, text, len, nonce);
-    }
+    };
     // SAFETY: the op future outlives its poll, and the content is a &str.
     let (channel, content) = unsafe {
-        let channel = ((future + CHANNEL.load(Ordering::Relaxed)) as *const u64).read_unaligned();
+        let channel = ((future + channel_at) as *const u64).read_unaligned();
         let bytes = if len == 0 {
             &[][..]
         } else {
@@ -169,15 +167,18 @@ extern "C-unwind" fn flag(client: usize, index: usize) -> usize {
     // SAFETY: set before the entry is patched.
     let original = unsafe { FLAG.original() };
     let future = POST.get();
-    if future == 0 || index as u8 != SEND_FAIL.load(Ordering::Relaxed) {
+    let Some(outbox) = POSTED.get() else {
+        return original(client, index);
+    };
+    if future == 0 || index as u8 != outbox.send_fail {
         return original(client, index);
     }
     // SAFETY: the outbox future outlives its poll.
     let target = unsafe {
-        let read = |at: &AtomicUsize| ((future + at.load(Ordering::Relaxed)) as *const u64).read_unaligned();
+        let read = |FieldOffset(at): FieldOffset| ((future + at) as *const u64).read_unaligned();
         Cancelled {
-            channel: ChannelId(read(&POST_CHANNEL)),
-            nonce: Nonce(read(&POST_NONCE)),
+            channel: ChannelId(read(outbox.channel)),
+            nonce: Nonce(read(outbox.nonce)),
         }
     };
     if CANCELLED.lock().is_ok_and(|cancelled| cancelled.contains(&target)) {
@@ -508,10 +509,8 @@ pub fn install(image: &Image) -> String {
         Ok(native) => native,
         Err(err) => return format!("messages: {err}"),
     };
-    CHANNEL.store(send.channel.0, Ordering::Relaxed);
-    SEND_FAIL.store(out.send_fail, Ordering::Relaxed);
-    POST_CHANNEL.store(out.channel.0, Ordering::Relaxed);
-    POST_NONCE.store(out.nonce.0, Ordering::Relaxed);
+    let _ = SEND_CHANNEL.set(send.channel);
+    let _ = POSTED.set(out);
     BODY.store(native.body, Ordering::Relaxed);
     let _ = STATIC_BYTES.set(native.static_bytes);
     let mut hooks = vec![

@@ -149,11 +149,11 @@ fn add_timer(shared: &Shared, name: &str, id: u32, wait: f64) {
         .insert((Instant::now() + wait, id), name.to_owned());
 }
 
-fn settle(plugin: String, id: u32) -> impl FnOnce(Result<rest::Response, String>) + Send + 'static {
+fn settle(plugin: String, id: u32) -> impl FnOnce(Result<rest::Response, rest::RestError>) + Send + 'static {
     move |result| {
         let json = match result {
             Ok(response) => json!({ "status": response.status, "headers": response.headers, "text": response.text }),
-            Err(error) => json!({ "error": error }),
+            Err(error) => json!({ "error": error.to_string() }),
         };
         super::send(Task::Settled {
             plugin,

@@ -13,43 +13,77 @@ pub struct Response {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-type Done = Box<dyn FnOnce(Result<Response, String>) + Send>;
+pub enum RestError {
+    NotAnApiPath,
+    NotHttps,
+    #[cfg_attr(windows, allow(dead_code))]
+    NoPlatform,
+    NoBuild,
+    NotReady,
+    UnsupportedMethod,
+    NotSignedIn,
+    Cancelled,
+    Failed(u64),
+    TransportFailed,
+    TooLarge(usize),
+}
+
+impl std::fmt::Display for RestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            RestError::NotAnApiPath => write!(f, "url must be an API path like /users/@me"),
+            RestError::NotHttps => write!(f, "url must start with https://"),
+            RestError::NoPlatform => write!(f, "RestAPI is not available on this platform yet"),
+            RestError::NoBuild => write!(f, "RestAPI is not available on this Discord build"),
+            RestError::NotReady => write!(f, "Discord is not ready yet"),
+            RestError::UnsupportedMethod => write!(f, "unsupported method"),
+            RestError::NotSignedIn => write!(f, "not signed in"),
+            RestError::Cancelled => write!(f, "the request was cancelled"),
+            RestError::Failed(tag) => write!(f, "request failed (error {tag})"),
+            RestError::TransportFailed => write!(f, "the request failed"),
+            RestError::TooLarge(limit) => write!(f, "the response is larger than {} MiB", limit >> 20),
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+type Done = Box<dyn FnOnce(Result<Response, RestError>) + Send>;
 
 #[cfg(windows)]
 pub use native::{core, defaults, install, put_body, resolved, take_bytes, Layout, StaticBytesVtable};
 
 // request is {"method", "path", "body"?, "headers"?}.
-pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
+pub fn send(request: &str, done: impl FnOnce(Result<Response, RestError>) + Send + 'static) {
     let request: Value = serde_json::from_str(request).unwrap_or_default();
     let path = request["path"].as_str().unwrap_or_default();
     if !path.starts_with('/') || path.starts_with("//") {
-        return done(Err("url must be an API path like /users/@me".to_owned()));
+        return done(Err(RestError::NotAnApiPath));
     }
     #[cfg(windows)]
     native::send(&request, Box::new(done));
     #[cfg(not(windows))]
-    done(Err("RestAPI is not available on this platform yet".to_owned()));
+    done(Err(RestError::NoPlatform));
 }
 
 // Our own calls to other hosts, straight to Phoenix's HTTP transport. Only our headers go out.
-pub fn external(request: &Value, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
+pub fn external(request: &Value, done: impl FnOnce(Result<Response, RestError>) + Send + 'static) {
     let body = (!request["body"].is_null()).then(|| (request["body"].to_string().into_bytes(), "application/json"));
     fetch(request, body, Box::new(done));
 }
 
-pub fn external_raw(request: &Value, body: Vec<u8>, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
+pub fn external_raw(request: &Value, body: Vec<u8>, done: impl FnOnce(Result<Response, RestError>) + Send + 'static) {
     fetch(request, Some((body, "application/octet-stream")), Box::new(done));
 }
 
 #[cfg_attr(not(windows), allow(unused_variables))]
 fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
     if !request["path"].as_str().unwrap_or_default().starts_with("https://") {
-        return done(Err("url must start with https://".to_owned()));
+        return done(Err(RestError::NotHttps));
     }
     #[cfg(windows)]
     native::external(request, body, done);
     #[cfg(not(windows))]
-    done(Err("RestAPI is not available on this platform yet".to_owned()));
+    done(Err(RestError::NoPlatform));
 }
 
 #[cfg(windows)]
@@ -62,7 +96,7 @@ mod native {
     use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
     use serde_json::Value;
 
-    use super::{Done, Response};
+    use super::{Done, Response, RestError};
     use crate::api::{Location, LOCATION};
     use crate::utils::arguments::{self, Abi, Holding};
     use crate::utils::hook::{Hook, Trampoline};
@@ -1002,7 +1036,7 @@ mod native {
     }
 
     // send_bytes output: -1 Ok (Bytes and status where reply_field found them), else an Error.
-    unsafe fn finish(native: &Native, layout: &Layout, out: &mut [u64; 16]) -> Result<Response, String> {
+    unsafe fn finish(native: &Native, layout: &Layout, out: &mut [u64; 16]) -> Result<Response, RestError> {
         let words = out.as_mut_ptr();
         if out[0] == OK {
             let status = *words.cast::<u8>().add(native.reply.status).cast::<u16>();
@@ -1041,7 +1075,7 @@ mod native {
                 text,
                 bytes: Vec::new(),
             }),
-            None => Err(format!("request failed (error {tag})")),
+            None => Err(RestError::Failed(tag)),
         }
     }
 
@@ -1055,7 +1089,7 @@ mod native {
 
     // Runs a reply handler on Phoenix's executor. A panic in it ends there and
     // never unwinds into Phoenix.
-    pub(super) fn settle(done: Option<Done>, result: Result<Response, String>) {
+    pub(super) fn settle(done: Option<Done>, result: Result<Response, RestError>) {
         let Some(done) = done else { return };
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| done(result))).is_err() {
             log("rest: a reply handler panicked, its reply is dropped");
@@ -1071,7 +1105,7 @@ mod native {
                 let core = CORE.load(Ordering::Acquire);
                 let client = core + native.token.client;
                 if *((*(client as *const usize) + native.token.no_token) as *const u8) == 0xff {
-                    settle(request.done.take(), Err("not signed in".to_owned()));
+                    settle(request.done.take(), Err(RestError::NotSignedIn));
                     return 0;
                 }
                 let mut future = [0usize; 2];
@@ -1113,7 +1147,7 @@ mod native {
     unsafe extern "C-unwind" fn drop_request(data: *mut Request) {
         let mut request = Box::from_raw(data);
         drop_future(&mut request.future);
-        settle(request.done.take(), Err("the request was cancelled".to_owned()));
+        settle(request.done.take(), Err(RestError::Cancelled));
     }
 
     unsafe extern "C" fn clone_body(
@@ -1197,7 +1231,7 @@ mod native {
         // Transport output: -1 an error at +8, leaked since its drop is not located. Else
         // HeaderMap +0, body Vec cap +0x60, ptr +0x68, len +0x70, status +0x78.
         let result = if out[0] == u64::MAX {
-            Err("the request failed".to_owned())
+            Err(RestError::TransportFailed)
         } else {
             const BODY_LIMIT: usize = 32 << 20;
             let body = (out[14] as usize <= BODY_LIMIT)
@@ -1239,7 +1273,7 @@ mod native {
                     text: String::from_utf8_lossy(&bytes).into_owned(),
                     bytes,
                 }),
-                None => Err(format!("the response is larger than {} MiB", BODY_LIMIT >> 20)),
+                None => Err(RestError::TooLarge(BODY_LIMIT)),
             }
         };
         settle(fetch.done.take(), result);
@@ -1249,7 +1283,7 @@ mod native {
     unsafe extern "C-unwind" fn drop_fetch(data: *mut Fetch) {
         let mut fetch = Box::from_raw(data);
         drop_future(&mut fetch.future);
-        settle(fetch.done.take(), Err("the request was cancelled".to_owned()));
+        settle(fetch.done.take(), Err(RestError::Cancelled));
     }
 
     fn loaded() -> Option<&'static Native> {
@@ -1309,21 +1343,21 @@ mod native {
 
     pub fn send(request: &Value, done: Done) {
         let Some(native) = loaded() else {
-            return done(Err("RestAPI is not available on this Discord build".to_owned()));
+            return done(Err(RestError::NoBuild));
         };
         let layout = match native.layout() {
             Ok(layout) => layout,
             Err(err) => {
                 REFUSAL_LOGGED.log(|| format!("rest: {err}"));
-                return done(Err("RestAPI is not available on this Discord build".to_owned()));
+                return done(Err(RestError::NoBuild));
             }
         };
         let core = CORE.load(Ordering::Acquire);
         if core == 0 {
-            return done(Err("Discord is not ready yet".to_owned()));
+            return done(Err(RestError::NotReady));
         }
         let Some(method) = method(request) else {
-            return done(Err("unsupported method".to_owned()));
+            return done(Err(RestError::UnsupportedMethod));
         };
 
         let mut content_type = "";
@@ -1373,7 +1407,7 @@ mod native {
 
     pub fn external(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
         let Some(native) = loaded() else {
-            return done(Err("RestAPI is not available on this Discord build".to_owned()));
+            return done(Err(RestError::NoBuild));
         };
         let external = EXTERNAL.get_or_init(|| {
             let external = IMAGE
@@ -1386,14 +1420,14 @@ mod native {
             external
         });
         if external.is_err() {
-            return done(Err("RestAPI is not available on this Discord build".to_owned()));
+            return done(Err(RestError::NoBuild));
         }
         let core = CORE.load(Ordering::Acquire);
         if core == 0 {
-            return done(Err("Discord is not ready yet".to_owned()));
+            return done(Err(RestError::NotReady));
         }
         let Some(method) = method(request) else {
-            return done(Err("unsupported method".to_owned()));
+            return done(Err(RestError::UnsupportedMethod));
         };
         let mut headers: Vec<(String, String)> = request["headers"]
             .as_object()
@@ -1474,10 +1508,10 @@ mod tests {
                 seen.store(true, std::sync::atomic::Ordering::Release);
                 panic!("made-up handler failure");
             })),
-            Err("the request failed".to_owned()),
+            Err(super::RestError::TransportFailed),
         );
         assert!(ran.load(std::sync::atomic::Ordering::Acquire));
-        super::native::settle(None, Err("the request failed".to_owned()));
+        super::native::settle(None, Err(super::RestError::TransportFailed));
     }
 
     #[test]

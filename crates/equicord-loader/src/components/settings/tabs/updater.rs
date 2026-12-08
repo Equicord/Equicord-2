@@ -185,7 +185,7 @@ fn run(dir: &Path, argv: &[&str]) -> Result<String, &'static str> {
     Err(intern(format!("{name} failed: {reason}")))
 }
 
-fn failure(result: Result<rest::Response, String>) -> State {
+fn failure(result: Result<rest::Response, rest::RestError>) -> State {
     State::Failed(match result {
         Ok(response) => intern(format!("GitHub returned status {}.", response.status)),
         Err(err) => {

@@ -418,7 +418,7 @@ mod native {
         layout: &'static Layout,
         _content_type: &'static str,
         _headers: Vec<[usize; 6]>,
-        _header_text: Vec<String>,
+        _header_text: Vec<(String, String)>,
         future: Option<[usize; 2]>,
         done: Option<Done>,
     }
@@ -1341,23 +1341,39 @@ mod native {
         join_drop(&handle);
     }
 
-    pub fn send(request: &Value, done: Done) {
-        let Some(native) = loaded() else {
-            return done(Err(RestError::NoBuild));
-        };
-        let layout = match native.layout() {
-            Ok(layout) => layout,
-            Err(err) => {
-                REFUSAL_LOGGED.log(|| format!("rest: {err}"));
-                return done(Err(RestError::NoBuild));
-            }
-        };
+    fn ready<T>(
+        request: &Value,
+        build: impl FnOnce(&'static Native) -> Option<T>,
+    ) -> Result<(&'static Native, T, usize, u64), RestError> {
+        let native = loaded().ok_or(RestError::NoBuild)?;
+        let built = build(native).ok_or(RestError::NoBuild)?;
         let core = CORE.load(Ordering::Acquire);
         if core == 0 {
-            return done(Err(RestError::NotReady));
+            return Err(RestError::NotReady);
         }
-        let Some(method) = method(request) else {
-            return done(Err(RestError::UnsupportedMethod));
+        let method = method(request).ok_or(RestError::UnsupportedMethod)?;
+        Ok((native, built, core, method))
+    }
+
+    fn headers(request: &Value) -> Vec<(String, String)> {
+        request["headers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+            .collect()
+    }
+
+    pub fn send(request: &Value, done: Done) {
+        let layout = |native: &'static Native| {
+            native
+                .layout()
+                .inspect_err(|err| REFUSAL_LOGGED.log(|| format!("rest: {err}")))
+                .ok()
+        };
+        let (native, layout, _, method) = match ready(request, layout) {
+            Ok(ready) => ready,
+            Err(err) => return done(Err(err)),
         };
 
         let mut content_type = "";
@@ -1368,17 +1384,10 @@ mod native {
             let bytes: &'static [u8] = Vec::leak(request["body"].to_string().into_bytes());
             body = Some((bytes, native.static_bytes));
         }
-        let header_text: Vec<String> = request["headers"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(key, value)| Some([key.clone(), value.as_str()?.to_owned()]))
-            .flatten()
-            .collect();
+        let header_text = headers(request);
         let headers: Vec<[usize; 6]> = header_text
-            .chunks(2)
-            .map(|pair| {
-                let [key, value] = [&pair[0], &pair[1]];
+            .iter()
+            .map(|(key, value)| {
                 [
                     key.len(),
                     key.as_ptr() as usize,
@@ -1406,35 +1415,26 @@ mod native {
     }
 
     pub fn external(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
-        let Some(native) = loaded() else {
-            return done(Err(RestError::NoBuild));
+        let external = |native: &'static Native| {
+            EXTERNAL
+                .get_or_init(|| {
+                    let external = IMAGE
+                        .get()
+                        .ok_or_else(|| "host image not found".to_owned())
+                        .and_then(|&(base, size)| resolve_external(&Image::loaded(base, size), native.box_drop));
+                    if let Err(err) = &external {
+                        log(&format!("rest: {err}"));
+                    }
+                    external
+                })
+                .as_ref()
+                .ok()
         };
-        let external = EXTERNAL.get_or_init(|| {
-            let external = IMAGE
-                .get()
-                .ok_or_else(|| "host image not found".to_owned())
-                .and_then(|&(base, size)| resolve_external(&Image::loaded(base, size), native.box_drop));
-            if let Err(err) = &external {
-                log(&format!("rest: {err}"));
-            }
-            external
-        });
-        if external.is_err() {
-            return done(Err(RestError::NoBuild));
-        }
-        let core = CORE.load(Ordering::Acquire);
-        if core == 0 {
-            return done(Err(RestError::NotReady));
-        }
-        let Some(method) = method(request) else {
-            return done(Err(RestError::UnsupportedMethod));
+        let (native, _, core, method) = match ready(request, external) {
+            Ok(ready) => ready,
+            Err(err) => return done(Err(err)),
         };
-        let mut headers: Vec<(String, String)> = request["headers"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
-            .collect();
+        let mut headers = headers(request);
         // GitHub's API refuses requests without a User-Agent.
         let content_type = body.as_ref().map(|&(_, kind)| ("Content-Type", kind));
         for (name, value) in [("User-Agent", "Equicord")].into_iter().chain(content_type) {

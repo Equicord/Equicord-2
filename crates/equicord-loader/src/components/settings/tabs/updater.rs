@@ -12,10 +12,8 @@ use serde_json::Value;
 
 use crate::api::settings_model::{self, AUTO_UPDATE, AUTO_UPDATE_NOTIFICATION};
 use crate::api::{notifications, rest};
-use crate::components::gpui::{Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Div, Gpui, SharedString};
 use crate::log;
-
-use super::plugins::intern;
 use crate::patches::relaunch;
 use crate::utils::sync::lock;
 
@@ -501,7 +499,7 @@ pub fn render(g: &Gpui) -> Div {
             format!("({})", &HASH[..HASH.len().min(7)]),
             format!("https://github.com/{REPO}/commit/{HASH}"),
         ]
-        .map(|text| &*Box::leak(text.into_boxed_str()))
+        .map(intern)
     });
     let source = match cfg!(feature = "dev") {
         true => (SOURCE, None),

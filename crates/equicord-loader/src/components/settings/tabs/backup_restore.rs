@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use crate::api::notifications;
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::components::gpui::{Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Div, Gpui, SharedString};
 use crate::log;
 use crate::plugins;
 
@@ -170,8 +170,7 @@ fn pick(save: Option<&str>) -> Option<PathBuf> {
 
 fn report(status: String) -> &'static str {
     log(&format!("settings: {status}"));
-    // Native text is borrowed for as long as Phoenix keeps the element.
-    let status: &'static str = Box::leak(status.into_boxed_str());
+    let status = intern(status);
     if let Ok(mut slot) = STATUS.lock() {
         *slot = Some(status);
     }

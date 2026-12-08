@@ -1,6 +1,6 @@
 #[cfg(windows)]
 use std::collections::BTreeMap;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -67,20 +67,7 @@ static SEARCH: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<&'static str> = Mutex::new(SHOW_ALL);
 static TAGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-// Native text borrows its string for as long as Phoenix keeps the element.
-pub(super) fn intern(text: String) -> &'static str {
-    static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut texts = crate::utils::sync::lock(&TEXTS);
-    let texts = texts.get_or_insert_default();
-    match texts.get(text.as_str()) {
-        Some(text) => text,
-        None => {
-            let text: &'static str = Box::leak(text.into_boxed_str());
-            texts.insert(text);
-            text
-        }
-    }
-}
+use crate::components::gpui::intern;
 
 // Users whose profile Discord refuses, so Phoenix's profile view would show only the ID.
 static REFUSED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());

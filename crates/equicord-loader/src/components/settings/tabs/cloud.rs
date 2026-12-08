@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::api::rest::{self, Response, RestError};
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::components::gpui::{Ask, Choice, Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Ask, Choice, Div, Gpui, SharedString};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
 
@@ -86,8 +86,7 @@ static FILE: Mutex<()> = Mutex::new(());
 fn report(status: String) {
     log(&format!("cloud: {status}"));
     if let Ok(mut slot) = STATUS.lock() {
-        // Native text is borrowed for as long as Phoenix keeps the element.
-        *slot = Some(Box::leak(status.into_boxed_str()));
+        *slot = Some(intern(status));
     }
     ENABLING.store(false, Ordering::Release);
     BUSY.store(false, Ordering::Release);
@@ -833,12 +832,7 @@ pub fn render(g: &Gpui) -> Div {
     row = match g.text_input(input, URL, &url, "", edit_url) {
         Some(input) => g.child(row, input),
         None => {
-            static SHOWN: Mutex<Option<(String, &'static str)>> = Mutex::new(None);
-            let mut shown = lock(&SHOWN);
-            if shown.as_ref().is_none_or(|(text, _)| *text != url) {
-                *shown = Some((url.clone(), String::leak(url.clone())));
-            }
-            let text = g.style(g.text(shown.as_ref().unwrap().1, 14.0, 0.0, MUTED), |style| {
+            let text = g.style(g.text(intern(url.clone()), 14.0, 0.0, MUTED), |style| {
                 style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
             });
             let row = g.child(row, text);

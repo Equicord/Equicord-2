@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::modal::RENDER_WINDOW;
 use super::{
-    CallbackVtable, Div, Gpui, Style, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER, OVERLAY,
+    intern, CallbackVtable, Div, Gpui, Style, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER, OVERLAY,
     STYLE_REFINEMENT_SIZE,
 };
 use crate::utils::sync::lock;
@@ -35,7 +35,6 @@ static TOGGLE_CALLBACK: CallbackVtable = CallbackVtable::new(on_toggle as *const
 // The Rc<RefCell<Point<Pixels>>> scroll offset of open lists. It keeps one strong count of
 // its own so gpui never frees it.
 static SCROLL: AtomicUsize = AtomicUsize::new(0);
-static JOINED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 // The EntityId of the view that rendered the last open select.
 static VIEW: AtomicU64 = AtomicU64::new(0);
 
@@ -137,7 +136,7 @@ impl Gpui {
     // makes the button wider than any row, and content clips it.
     fn pressable(&self, content: Div, id: &'static str, action: [usize; 3], vtable: &'static CallbackVtable) -> Div {
         static WIDE: OnceLock<&'static str> = OnceLock::new();
-        let wide = WIDE.get_or_init(|| String::leak("\u{2003}".repeat(64)));
+        let wide = WIDE.get_or_init(|| intern("\u{2003}".repeat(64)));
         let button = self.any_button(self.flex(self.div()), id, wide, 1, action, vtable);
         let layer = self.style(button, |style| {
             style.put(style.layout.align_items, CENTER);
@@ -261,16 +260,7 @@ impl Gpui {
         let text = match (placeholder, &current[..]) {
             (Some(placeholder), []) => self.text(placeholder, 14.0, 0.0, PLACEHOLDER),
             (Some(_), picked) => {
-                let joined = picked.iter().map(|choice| choice.label).collect::<Vec<_>>().join(", ");
-                let mut texts = lock(&JOINED);
-                let joined = match texts.get(joined.as_str()) {
-                    Some(&text) => text,
-                    None => {
-                        let text: &'static str = String::leak(joined);
-                        texts.insert(text);
-                        text
-                    }
-                };
+                let joined = intern(picked.iter().map(|choice| choice.label).collect::<Vec<_>>().join(", "));
                 self.text(joined, 14.0, 0.0, TEXT)
             }
             (None, picked) => self.text(picked.first().map_or("None", |choice| choice.label), 14.0, 0.0, TEXT),

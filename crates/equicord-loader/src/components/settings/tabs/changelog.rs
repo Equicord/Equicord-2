@@ -6,9 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use super::plugins::intern;
 use crate::api::{notifications, rest};
-use crate::components::gpui::{Ask, Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Ask, Div, Gpui, SharedString};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
 
@@ -474,7 +473,7 @@ pub fn render(g: &Gpui) -> Div {
             format!("({})", short(HASH)),
             format!("https://github.com/{REPO}/commit/{HASH}"),
         ]
-        .map(|text| &*Box::leak(text.into_boxed_str()))
+        .map(intern)
     });
     page = g.child(page, g.divider());
     page = g.child(

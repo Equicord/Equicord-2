@@ -7,10 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::components::gpui::{Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Div, Gpui, SharedString};
 use crate::utils::sync::lock;
-
-use super::plugins::intern;
 
 // How long an unfinished trace is shown before the log is read again.
 const RELOAD: Duration = Duration::from_secs(2);

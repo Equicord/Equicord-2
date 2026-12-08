@@ -199,7 +199,7 @@ static CLOSE_VIEW_CALLBACK: CallbackVtable = CallbackVtable::new(on_close_view a
 static PROFILE_CALLBACK: CallbackVtable = CallbackVtable::new(on_profile as *const c_void);
 
 unsafe extern "C" fn on_info(action: *const StrAction, _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
-    // SAFETY: our GPUI closure captures a content handler and the name it is called with.
+    // SAFETY: our GPUI closure captures a content handler and the name it is called with, written by StrAction::words.
     let (content, name) = unsafe {
         let content: fn(&'static str) -> (&'static str, &'static str) = transmute((*action).call);
         (content, (*action).arg())

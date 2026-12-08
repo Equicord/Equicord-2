@@ -73,7 +73,7 @@ unsafe extern "C" fn on_select(
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    // SAFETY: our GPUI closure captures a choose handler (0 for the select itself) and its arg.
+    // SAFETY: our GPUI closure captures a choose handler (0 for the select itself) and its StrAction::words arg.
     let (choose, arg) = unsafe { ((*action).call, (*action).arg()) };
     let mut open = lock(&OPEN);
     if choose == 0 {
@@ -104,7 +104,7 @@ unsafe extern "C" fn on_toggle(
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    // SAFETY: option buttons capture a fn(&'static str) and its arg.
+    // SAFETY: option buttons capture a fn(&'static str) and its arg, written by StrAction::words.
     let (toggle, arg) = unsafe { (transmute::<usize, fn(&'static str)>((*action).call), (*action).arg()) };
     toggle(arg);
     redraw(app);

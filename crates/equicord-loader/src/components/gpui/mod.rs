@@ -117,9 +117,11 @@ impl StrAction {
         [call, arg.as_ptr() as usize, arg.len()]
     }
 
-    fn arg(&self) -> &'static str {
-        // SAFETY: words is the only writer of these words, and it takes them from a &'static str.
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.arg, self.len)) }
+    /// # Safety
+    ///
+    /// These words were written by `words`, which takes them from a `&'static str`.
+    unsafe fn arg(&self) -> &'static str {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.arg, self.len))
     }
 }
 
@@ -128,7 +130,7 @@ static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const
 static BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_for as *const c_void);
 
 unsafe extern "C" fn on_switch(action: *const StrAction, checked: bool, _window: *mut c_void, _app: *mut c_void) {
-    // SAFETY: our GPUI closure captures a change handler and the id it is called with.
+    // SAFETY: our GPUI closure captures a change handler and the id it is called with, written by StrAction::words.
     let (change, id) = unsafe {
         (
             transmute::<usize, fn(&'static str, bool)>((*action).call),
@@ -150,7 +152,7 @@ unsafe extern "C" fn on_button_for(
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    // SAFETY: our GPUI closure captures a click handler and the arg it is called with.
+    // SAFETY: our GPUI closure captures a click handler and the arg it is called with, written by StrAction::words.
     let (click, arg) = unsafe { (transmute::<usize, fn(&'static str)>((*action).call), (*action).arg()) };
     scoped(&[(&CLICK_APP, app as usize)], || click(arg));
 }

@@ -85,22 +85,26 @@ fn is_analytics_host(host: &str) -> bool {
     under("sentry.io") || under("vibeyard.tools") || host == "science.discord.com"
 }
 
+/// # Safety
+///
+/// `result` is null or a valid out pointer.
+unsafe fn refused(host: impl FnOnce() -> String, result: *mut *mut c_void) -> bool {
+    let refused = settings_model::get(ANALYTICS.key) && is_analytics_host(&host());
+    if refused && !result.is_null() {
+        *result = std::ptr::null_mut();
+    }
+    refused
+}
+
 extern "C" fn getaddrinfo_detour(
     node: *const c_char,
     service: *const c_char,
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> c_int {
-    if !node.is_null() && settings_model::get(ANALYTICS.key) {
-        // SAFETY: getaddrinfo's node name is a NUL-terminated C string when non-null.
-        let host = unsafe { CStr::from_ptr(node) }.to_string_lossy();
-        if is_analytics_host(&host) {
-            if !result.is_null() {
-                // SAFETY: the result is a valid out pointer per the getaddrinfo contract.
-                unsafe { *result = std::ptr::null_mut() };
-            }
-            return HOST_NOT_FOUND;
-        }
+    // SAFETY: getaddrinfo's node name is a NUL-terminated C string when non-null, and its result a valid out pointer.
+    if !node.is_null() && unsafe { refused(|| CStr::from_ptr(node).to_string_lossy().into_owned(), result) } {
+        return HOST_NOT_FOUND;
     }
     // SAFETY: set before the entry is patched.
     let orig = unsafe { GAI_TRAMP.original() };
@@ -114,21 +118,18 @@ extern "C" fn getaddrinfow_detour(
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> c_int {
-    if !node.is_null() && settings_model::get(ANALYTICS.key) {
+    let host = || {
         let mut len = 0usize;
         // SAFETY: a NUL-terminated wide string per the GetAddrInfoW contract.
         while unsafe { *node.add(len) } != 0 {
             len += 1;
         }
         // SAFETY: len counts the code units up to the terminator.
-        let host = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(node, len) });
-        if is_analytics_host(&host) {
-            if !result.is_null() {
-                // SAFETY: ppResult is a valid out pointer per the GetAddrInfoW contract.
-                unsafe { *result = std::ptr::null_mut() };
-            }
-            return HOST_NOT_FOUND;
-        }
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(node, len) })
+    };
+    // SAFETY: ppResult is a valid out pointer per the GetAddrInfoW contract.
+    if !node.is_null() && unsafe { refused(host, result) } {
+        return HOST_NOT_FOUND;
     }
     // SAFETY: set before the entry is patched.
     let orig = unsafe { GAIW_TRAMP.original() };

@@ -62,8 +62,8 @@ struct Span {
 }
 
 impl Span {
-    fn overlaps(self, start: usize, end: usize) -> bool {
-        self.addr < end && start < self.addr + self.len
+    fn overlaps(self, other: Span) -> bool {
+        self.addr < other.addr + other.len && other.addr < self.addr + self.len
     }
 }
 
@@ -79,7 +79,7 @@ fn owner(all: &[Patched], span: Span) -> Option<(&str, usize)> {
         patched
             .sites
             .iter()
-            .find(|site| span.overlaps(site.addr, site.addr + site.replace.len()))
+            .find(|site| span.overlaps(site.span()))
             .map(|site| (patched.plugin.as_str(), site.addr))
     })
 }
@@ -126,7 +126,11 @@ fn locate_skip(image: &Image, text: &str, taken: &[Span]) -> Result<Site, String
         let Some(code) = image.decoder(start, load - start) else {
             continue;
         };
-        if let Some(&Span { addr, .. }) = taken.iter().find(|span| span.overlaps(start, load)) {
+        let read = Span {
+            addr: start,
+            len: load - start,
+        };
+        if let Some(&Span { addr, .. }) = taken.iter().find(|span| span.overlaps(read)) {
             return Err(format!("another plugin declares a patch in this code at {addr:#x}"));
         }
         let branch = code

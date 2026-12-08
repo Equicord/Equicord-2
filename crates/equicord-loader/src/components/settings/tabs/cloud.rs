@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::backup_restore::Scope;
-use super::{CENTER, DANGER, DANGER_SECONDARY, LINK, MEDIUM, MUTED, PRIMARY, RED, SECONDARY, YELLOW};
+use super::{LINK, MUTED, RED, YELLOW};
 use crate::api::rest::{self, Response, RestError};
 use crate::api::settings_model::{self, Literal};
-use crate::components::gpui::{intern, Access, AlignItems, Ask, Choice, Div, Gpui};
+use crate::components::gpui::{intern, Access, Align, AlignItems, Ask, Choice, Div, Gpui, Size, Variant};
 use crate::utils::sync::lock;
 use crate::{home, log};
 
@@ -820,7 +820,7 @@ pub fn render(g: &Gpui) -> Div {
             });
             let row = g.child(row, text);
             match g.can_paste() {
-                true => g.button_for(row, "cloud-url-paste", "Paste", SECONDARY, paste_url),
+                true => g.button_for(row, "cloud-url-paste", "Paste", Variant::Secondary, paste_url),
                 false => row,
             }
         }
@@ -828,8 +828,8 @@ pub fn render(g: &Gpui) -> Div {
     row = g.button_with(
         row,
         "Reauthorize",
-        PRIMARY,
-        MEDIUM,
+        Variant::Primary,
+        Size::Md,
         false,
         Some("icons/Refresh.svg"),
         !authenticated,
@@ -894,9 +894,18 @@ pub fn render(g: &Gpui) -> Div {
         let cell = g.style(g.flex(g.div()), |style| {
             style.px::<1>(style.layout.flex_basis, 0.0);
             style.grow();
-            style.justify_content(CENTER);
+            style.justify_content(Align::Center);
         });
-        let button = g.button_with(cell, label, PRIMARY, MEDIUM, true, Some(icon), !sync || !allowed, click);
+        let button = g.button_with(
+            cell,
+            label,
+            Variant::Primary,
+            Size::Md,
+            true,
+            Some(icon),
+            !sync || !allowed,
+            click,
+        );
         buttons = g.child(buttons, button);
     }
     page = g.child(page, buttons);
@@ -919,8 +928,8 @@ pub fn render(g: &Gpui) -> Div {
     let row = g.button_with(
         row,
         "Delete Cloud Settings",
-        DANGER,
-        MEDIUM,
+        Variant::Danger,
+        Size::Md,
         false,
         Some("icons/Trash.svg"),
         !sync,
@@ -931,8 +940,8 @@ pub fn render(g: &Gpui) -> Div {
         .confirm_button(
             || g.div(),
             "Delete Cloud Account",
-            DANGER_SECONDARY,
-            MEDIUM,
+            Variant::DangerSecondary,
+            Size::Md,
             skull,
             !authenticated,
             &ERASE,
@@ -945,8 +954,8 @@ pub fn render(g: &Gpui) -> Div {
             g.button_with(
                 g.div(),
                 label,
-                DANGER_SECONDARY,
-                MEDIUM,
+                Variant::DangerSecondary,
+                Size::Md,
                 false,
                 skull,
                 !authenticated,

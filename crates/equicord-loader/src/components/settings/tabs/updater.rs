@@ -11,10 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use super::github::{self, short, HASH, REPO, REPO_URL};
-use super::{LINK, MUTED, PRIMARY, TEXT};
+use super::{LINK, MUTED, TEXT};
 use crate::api::settings_model::{self, AUTO_UPDATE, AUTO_UPDATE_NOTIFICATION};
 use crate::api::{notifications, rest};
-use crate::components::gpui::{intern, Access, Div, Gpui};
+use crate::components::gpui::{intern, Access, Div, Gpui, Variant};
 use crate::log;
 use crate::patches::relaunch;
 use crate::utils::sync::lock;
@@ -523,7 +523,7 @@ pub fn render(g: &Gpui) -> Div {
     let page = g.child(page, g.text_block("Updates", status));
     let page = match &*state {
         State::Idle | State::Checking | State::Updating(_) => page,
-        State::Updated => g.child(page, g.button(g.div(), "Restart", PRIMARY, relaunch::request)),
+        State::Updated => g.child(page, g.button(g.div(), "Restart", Variant::Primary, relaunch::request)),
         State::Outdated(..) => g.child(
             page,
             g.action_row(

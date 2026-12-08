@@ -9,10 +9,10 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use super::{MUTED, PRIMARY, SECONDARY, YELLOW};
+use super::{MUTED, YELLOW};
 use crate::api::notifications;
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::components::gpui::{intern, Div, Gpui};
+use crate::components::gpui::{intern, Div, Gpui, Variant};
 use crate::log;
 use crate::plugins;
 
@@ -298,12 +298,18 @@ pub fn render(g: &Gpui) -> Div {
         row(),
         "Import All Settings",
         "Import All Settings",
-        SECONDARY,
+        Variant::Secondary,
         import_all,
     );
     page = g.child(
         page,
-        g.button_for(import, "Import Plugins", "Import Plugins", PRIMARY, import_plugins),
+        g.button_for(
+            import,
+            "Import Plugins",
+            "Import Plugins",
+            Variant::Primary,
+            import_plugins,
+        ),
     );
     page = g.child(page, g.divider());
     page = g.child(
@@ -317,12 +323,18 @@ pub fn render(g: &Gpui) -> Div {
         row(),
         "Export All Settings",
         "Export All Settings",
-        SECONDARY,
+        Variant::Secondary,
         export_all,
     );
     page = g.child(
         page,
-        g.button_for(export, "Export Plugins", "Export Plugins", PRIMARY, export_plugins),
+        g.button_for(
+            export,
+            "Export Plugins",
+            "Export Plugins",
+            Variant::Primary,
+            export_plugins,
+        ),
     );
     if let Some(status) = status {
         page = g.child(page, g.text(status, 14.0, 0.0, MUTED));

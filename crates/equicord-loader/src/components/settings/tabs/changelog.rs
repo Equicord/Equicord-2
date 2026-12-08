@@ -7,12 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::github::{self, commit_url, short, HASH, REPO, REPO_URL};
-use super::{
-    DANGER, DANGER_SECONDARY, LINK, MUTED, POSITIVE, PRIMARY, RED, SECONDARY, SMALL, SPACE_BETWEEN, START, SURFACE,
-    TEXT,
-};
+use super::{LINK, MUTED, RED, SURFACE, TEXT};
 use crate::api::{notifications, rest};
-use crate::components::gpui::{intern, Ask, Div, Gpui};
+use crate::components::gpui::{intern, Align, Ask, Div, Gpui, Size, Variant};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
 
@@ -406,22 +403,52 @@ pub fn render(g: &Gpui) -> Div {
         (false, true) => "Repository Up to Date",
         (false, false) => "Fetch from Repository",
     };
-    let variant = if changes.checked { POSITIVE } else { PRIMARY };
-    let mut controls = g.button_with(row(START), label, variant, SMALL, false, None, changes.loading, fetch);
+    let variant = if changes.checked {
+        Variant::Positive
+    } else {
+        Variant::Primary
+    };
+    let mut controls = g.button_with(
+        row(Align::Start),
+        label,
+        variant,
+        Size::Sm,
+        false,
+        None,
+        changes.loading,
+        fetch,
+    );
     if !changes.history.is_empty() {
         let (label, variant) = match changes.logs {
-            true => ("Hide Logs", PRIMARY),
-            false => ("Show Logs", SECONDARY),
+            true => ("Hide Logs", Variant::Primary),
+            false => ("Show Logs", Variant::Secondary),
         };
-        controls = g.button_with(controls, label, variant, SMALL, false, None, false, toggle_logs);
+        controls = g.button_with(controls, label, variant, Size::Sm, false, None, false, toggle_logs);
         let clear = g
-            .confirm_button(|| g.div(), "Clear All Logs", DANGER, SMALL, None, false, &CLEAR)
+            .confirm_button(
+                || g.div(),
+                "Clear All Logs",
+                Variant::Danger,
+                Size::Sm,
+                None,
+                false,
+                &CLEAR,
+            )
             .unwrap_or_else(|| {
                 let label = match ARMED.load(Ordering::Relaxed) {
                     true => "Clear All",
                     false => "Clear All Logs",
                 };
-                g.button_with(g.div(), label, DANGER, SMALL, false, None, false, clear_armed)
+                g.button_with(
+                    g.div(),
+                    label,
+                    Variant::Danger,
+                    Size::Sm,
+                    false,
+                    None,
+                    false,
+                    clear_armed,
+                )
             });
         controls = g.child(controls, clear);
     }
@@ -551,17 +578,17 @@ pub fn render(g: &Gpui) -> Div {
                 true => "icons/ChevronSmallUp.svg",
                 false => "icons/ChevronSmallDown.svg",
             };
-            let actions = g.child(row(START), g.hover_icon(chevron, 18.0, MUTED, MUTED));
+            let actions = g.child(row(Align::Start), g.hover_icon(chevron, 18.0, MUTED, MUTED));
             let actions = g.button_for(
                 actions,
                 intern(format!("{} clear", log.id)),
                 "Clear Log",
-                DANGER_SECONDARY,
+                Variant::DangerSecondary,
                 clear_log,
             );
             let mut card = g.child(
                 g.card(8.0, 12.0, SURFACE, true),
-                g.child(g.child(row(SPACE_BETWEEN), info), actions),
+                g.child(g.child(row(Align::SpaceBetween), info), actions),
             );
             if expanded {
                 for &name in &log.plugins {

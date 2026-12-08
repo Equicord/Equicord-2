@@ -23,9 +23,7 @@ const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
 const ICON: [f32; 4] = [0.0, 0.0, 0.73, 1.0];
 
 // GPUI AlignItems / JustifyContent discriminants.
-use super::{CENTER, FLEX_END, SPACE_BETWEEN, SPACE_EVENLY, START};
-use super::{DANGER, PRIMARY, SECONDARY};
-use crate::components::gpui::{Align, AlignItems};
+use crate::components::gpui::{Align, AlignItems, Variant};
 
 const SHOW_ALL: &str = "show-all";
 const SHOW_ENABLED: &str = "show-enabled";
@@ -185,7 +183,7 @@ fn avatar(_id: u64) -> Option<&'static str> {
 fn overlay(g: &Gpui, button: Div, icon: Div) -> Div {
     let button = g.style(g.flex(button), |style| {
         style.align_items(AlignItems::Center);
-        style.justify_content(CENTER);
+        style.justify_content(Align::Center);
         style.put(style.layout.position, 1u8);
         style.px::<4>(style.layout.inset, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
@@ -336,7 +334,7 @@ fn stat(g: &Gpui, label: &'static str, value: &'static str) -> Div {
 }
 
 fn tile(g: &Gpui, sections: &[(&'static str, &'static str)]) -> Div {
-    let mut content = row(g, 10.0, SPACE_EVENLY);
+    let mut content = row(g, 10.0, Align::SpaceEvenly);
     for (i, &(label, value)) in sections.iter().enumerate() {
         if i > 0 {
             let divider = g.style(g.div(), |style| {
@@ -378,10 +376,10 @@ pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
     };
     // The switch keeps empty room on its left, so the icon moves toward it instead.
     let icon = g.style(icon, |style| style.px::<1>(style.layout.inset + 24, 7.0));
-    let controls = g.child(row(g, 0.0, START), icon);
+    let controls = g.child(row(g, 0.0, Align::Start), icon);
     let change: fn(&'static str, bool) = if plugin.required { |_, _| {} } else { set };
     let controls = g.child(controls, g.switch_row(plugin.name, "", "", plugin.enabled(), change));
-    let header = g.style(row(g, 8.0, SPACE_BETWEEN), |style| {
+    let header = g.style(row(g, 8.0, Align::SpaceBetween), |style| {
         style.px::<1>(style.layout.size + 8, 24.0)
     });
     let header = g.child(g.child(header, g.text(plugin.name, 16.0, 700.0, TEXT)), controls);
@@ -448,7 +446,12 @@ fn management(g: &Gpui, enabled: usize) -> Div {
         );
         return g.child(
             card,
-            g.button(row(g, 0.0, START), "Restart", PRIMARY, relaunch::request),
+            g.button(
+                row(g, 0.0, Align::Start),
+                "Restart",
+                Variant::Primary,
+                relaunch::request,
+            ),
         );
     }
     let card = g.child(card, g.text("Plugin Management", 16.0, 700.0, TEXT));
@@ -475,7 +478,12 @@ fn management(g: &Gpui, enabled: usize) -> Div {
     }
     g.child(
         card,
-        g.button(row(g, 0.0, FLEX_END), "Disable All Plugins", DANGER, disable_all),
+        g.button(
+            row(g, 0.0, Align::FlexEnd),
+            "Disable All Plugins",
+            Variant::Danger,
+            disable_all,
+        ),
     )
 }
 
@@ -513,9 +521,13 @@ fn setting_row(g: &Gpui, setting: &'static Setting) -> Div {
     if !setting.description.is_empty() {
         content = g.child(content, g.text(setting.description, 14.0, 0.0, MUTED));
     }
-    let mut controls = row(g, 8.0, START);
+    let mut controls = row(g, 8.0, Align::Start);
     for (index, choice) in setting.choices.list().iter().enumerate() {
-        let variant = if choice.value.is(&value) { PRIMARY } else { SECONDARY };
+        let variant = if choice.value.is(&value) {
+            Variant::Primary
+        } else {
+            Variant::Secondary
+        };
         let arg = intern(format!("{} {index}", setting.key));
         controls = g.child(controls, g.button_for(g.div(), arg, choice.label, variant, choose));
     }
@@ -530,7 +542,7 @@ fn setting_row(g: &Gpui, setting: &'static Setting) -> Div {
                 g.div(),
                 intern(format!("{} {action}", setting.key)),
                 label,
-                SECONDARY,
+                Variant::Secondary,
                 click,
             )
         };
@@ -576,34 +588,37 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
             plugin
                 .tags
                 .iter()
-                .fold(row(g, 6.0, START), |tags, tag| g.child(tags, chip(g, tag))),
+                .fold(row(g, 6.0, Align::Start), |tags, tag| g.child(tags, chip(g, tag))),
         );
     }
     let mut body = g.child(g.stack(16.0), about);
     if !plugin.authors.is_empty() {
-        let avatars = plugin.authors.iter().fold(row(g, 2.0, START), |avatars, author| {
-            let image = (author.id != 0)
-                .then(|| {
-                    g.native_avatar(author.id, author.name, 1)
-                        .or_else(|| avatar(author.id).map(|path| g.rounded_image(path, 20.0)))
-                })
-                .flatten();
-            match image {
-                Some(image) => {
-                    let id = intern(format!("{name}-author-{}", author.id));
-                    let refused = crate::utils::sync::lock(&REFUSED).contains(&author.id);
-                    let image = match (!refused)
-                        .then(|| g.profile_button(|| g.div(), id, author.name, author.id))
-                        .flatten()
-                    {
-                        Some(button) => overlay(g, button, image),
-                        None => image,
-                    };
-                    g.child(avatars, image)
+        let avatars = plugin
+            .authors
+            .iter()
+            .fold(row(g, 2.0, Align::Start), |avatars, author| {
+                let image = (author.id != 0)
+                    .then(|| {
+                        g.native_avatar(author.id, author.name, 1)
+                            .or_else(|| avatar(author.id).map(|path| g.rounded_image(path, 20.0)))
+                    })
+                    .flatten();
+                match image {
+                    Some(image) => {
+                        let id = intern(format!("{name}-author-{}", author.id));
+                        let refused = crate::utils::sync::lock(&REFUSED).contains(&author.id);
+                        let image = match (!refused)
+                            .then(|| g.profile_button(|| g.div(), id, author.name, author.id))
+                            .flatten()
+                        {
+                            Some(button) => overlay(g, button, image),
+                            None => image,
+                        };
+                        g.child(avatars, image)
+                    }
+                    None => avatars,
                 }
-                None => avatars,
-            }
-        });
+            });
         body = g.child(
             body,
             g.child(g.child(g.stack(6.0), g.text("Authors", 16.0, 700.0, TEXT)), avatars),
@@ -624,10 +639,10 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
         settings = g.child(settings, setting_row(g, setting));
     }
     let reset = g.button_for(
-        row(g, 0.0, START),
+        row(g, 0.0, Align::Start),
         intern(format!("{name} defaults")),
         "Reset",
-        DANGER,
+        Variant::Danger,
         reset_all,
     );
     g.child(g.child(body, settings), reset)

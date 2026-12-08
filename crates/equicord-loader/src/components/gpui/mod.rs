@@ -1424,6 +1424,7 @@ impl Gpui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::image::testing::decoded;
     use crate::utils::pins::{Id, Offset, Pins};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1469,10 +1470,7 @@ mod tests {
         let args = [Register::RCX, Register::RDX, Register::R8, Register::R9];
         let args32 = [Register::ECX, Register::EDX, Register::R8D, Register::R9D];
         let check = |head: &[u8]| {
-            let code: Vec<Instruction> =
-                Decoder::with_ip(64, &[head, &CALL[..]].concat(), 0x1000, DecoderOptions::NONE)
-                    .into_iter()
-                    .collect();
+            let code = decoded(0x1000, &[head, &CALL[..]].concat());
             entity_id_halves(&code, args, args32)
         };
         let copies = [0x45, 0x89, 0xC6, 0x41, 0x89, 0xD7, 0x48, 0x89, 0xCF];

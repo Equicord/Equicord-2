@@ -1288,16 +1288,10 @@ pub fn builders(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::image::testing::load;
+    use crate::utils::image::testing::{decoded, load};
     use crate::utils::pins::{Id, Offset, Pins, Size};
 
     const SIDEBAR_ICONS: [&str; 3] = ["icons/Settings.svg", "icons/Clock.svg", "icons/QrCode.svg"];
-
-    fn decoded(ip: u64, bytes: &[u8]) -> Vec<Instruction> {
-        Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE)
-            .into_iter()
-            .collect()
-    }
 
     // ASM: the Windows gear menu loop from its table lea to the back edge, `cmp r12, 0x180` at +0x11,
     // `cmp rdi, 5` at +0x4e, `add r12, 0x40` and `inc rdi` before the jmp.

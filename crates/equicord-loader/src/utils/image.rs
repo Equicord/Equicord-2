@@ -1016,7 +1016,14 @@ pub fn choose<C, T: PartialEq>(
 #[cfg(test)]
 pub(crate) mod testing {
     use super::{from_le, Image};
+    use iced_x86::{Decoder, DecoderOptions, Instruction};
     use std::io::{Read, Seek, SeekFrom};
+
+    pub fn decoded(ip: u64, bytes: &[u8]) -> Vec<Instruction> {
+        Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE)
+            .into_iter()
+            .collect()
+    }
 
     pub fn load(variable: &str) -> Option<(Vec<u64>, Image)> {
         let Ok(path) = std::env::var(variable) else {

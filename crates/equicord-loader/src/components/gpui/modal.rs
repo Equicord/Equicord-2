@@ -2524,6 +2524,7 @@ impl Gpui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::image::testing::decoded;
     use crate::utils::pins::{Offset, Pins, Size};
 
     fn locates(variable: &str) {
@@ -3229,49 +3230,43 @@ mod tests {
         );
     }
 
-    fn decoded(code: &[u8]) -> Vec<Instruction> {
-        Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE)
-            .into_iter()
-            .collect()
-    }
-
     #[test]
     fn accepts_a_call_through_the_loaded_slot() {
-        let call = decoded(&[0xFF, 0xD1]);
+        let call = decoded(0x1000, &[0xFF, 0xD1]);
         assert!(calls_through(
-            &decoded(&[0x48, 0x89, 0xC1]),
+            &decoded(0x1000, &[0x48, 0x89, 0xC1]),
             Register::RAX,
             &call[0],
             Abi::Win64
         ));
-        let guard = decoded(&[0xFF, 0x15, 0, 0, 0, 0]);
+        let guard = decoded(0x1000, &[0xFF, 0x15, 0, 0, 0, 0]);
         assert!(calls_through(&[], Register::RAX, &guard[0], Abi::Win64));
     }
 
     #[test]
     fn refuses_a_direct_call_after_the_slot_load() {
-        let call = decoded(&[0xE8, 0, 0, 0, 0]);
+        let call = decoded(0x1000, &[0xE8, 0, 0, 0, 0]);
         assert!(!calls_through(&[], Register::RAX, &call[0], Abi::Win64));
     }
 
     #[test]
     fn refuses_a_got_call_as_the_slot_call_on_sysv() {
-        let got = decoded(&[0xFF, 0x15, 0, 0, 0, 0]);
+        let got = decoded(0x1000, &[0xFF, 0x15, 0, 0, 0, 0]);
         assert!(!calls_through(&[], Register::RAX, &got[0], Abi::SysV));
     }
 
     #[test]
     fn refuses_a_slot_register_lost_before_the_call() {
-        let call = decoded(&[0xFF, 0xD0]);
+        let call = decoded(0x1000, &[0xFF, 0xD0]);
         assert!(!calls_through(
-            &decoded(&[0xE8, 0, 0, 0, 0]),
+            &decoded(0x1000, &[0xE8, 0, 0, 0, 0]),
             Register::RAX,
             &call[0],
             Abi::SysV
         ));
-        let overwritten = decoded(&[0xFF, 0xD1]);
+        let overwritten = decoded(0x1000, &[0xFF, 0xD1]);
         assert!(!calls_through(
-            &decoded(&[0x31, 0xC9]),
+            &decoded(0x1000, &[0x31, 0xC9]),
             Register::RCX,
             &overwritten[0],
             Abi::Win64

@@ -321,7 +321,7 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::Tracker;
     use crate::utils::arguments::Abi;
-    use crate::utils::image::testing::load;
+    use crate::utils::image::testing::{decoded, load};
     use crate::utils::pins::{Count, Pins};
 
     #[test]
@@ -340,12 +340,6 @@ mod tests {
         }
     }
 
-    fn decoded(code: &[u8]) -> Vec<iced_x86::Instruction> {
-        iced_x86::Decoder::with_ip(64, code, 0x1000, iced_x86::DecoderOptions::NONE)
-            .into_iter()
-            .collect()
-    }
-
     const GATE: u64 = 0x2000;
     const PROBE: u64 = 0x3000;
 
@@ -357,7 +351,7 @@ mod tests {
 
     fn reaches(abi: Abi, code: &[u8]) -> Result<(), String> {
         super::name_reaches_gate(
-            &decoded(code),
+            &decoded(0x1000, code),
             abi,
             |ins| ins.near_branch_target() == PROBE,
             |ins| ins.near_branch_target() == GATE,

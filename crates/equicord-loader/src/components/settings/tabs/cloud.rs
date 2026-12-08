@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::api::rest::{self, Response, RestError};
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::components::gpui::{intern, Ask, Choice, Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Ask, Choice, Div, Gpui, SharedString, Size, Variant};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
 
@@ -59,10 +59,10 @@ const ERASE: Ask = Ask {
 };
 
 // Mana button variants and size.
-const PRIMARY: u8 = 0;
-const DANGER: u8 = 2;
-const DANGER_SECONDARY: u8 = 3;
-const MEDIUM: u8 = 2;
+const PRIMARY: Variant = Variant::Primary;
+const DANGER: Variant = Variant::Danger;
+const DANGER_SECONDARY: Variant = Variant::DangerSecondary;
+const MEDIUM: Size = Size::Md;
 
 const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
 const BLUE: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
@@ -837,7 +837,7 @@ pub fn render(g: &Gpui) -> Div {
             });
             let row = g.child(row, text);
             match g.can_paste() {
-                true => g.button_for(row, "cloud-url-paste", "Paste", 1, paste_url),
+                true => g.button_for(row, "cloud-url-paste", "Paste", Variant::Secondary, paste_url),
                 false => row,
             }
         }

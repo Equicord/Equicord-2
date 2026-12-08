@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::api::settings_model::{self, AUTO_UPDATE, AUTO_UPDATE_NOTIFICATION};
 use crate::api::{notifications, rest};
-use crate::components::gpui::{intern, Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Div, Gpui, SharedString, Variant};
 use crate::log;
 use crate::patches::relaunch;
 use crate::utils::sync::lock;
@@ -540,7 +540,7 @@ pub fn render(g: &Gpui) -> Div {
     );
     let page = match &*state {
         State::Idle | State::Checking | State::Updating(_) => page,
-        State::Updated => g.child(page, g.button(g.div(), "Restart", 0, relaunch::request)),
+        State::Updated => g.child(page, g.button(g.div(), "Restart", Variant::Primary, relaunch::request)),
         State::Outdated(..) => g.child(
             page,
             g.action_row(

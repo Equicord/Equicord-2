@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::modal::RENDER_WINDOW;
 use super::{
-    intern, CallbackVtable, Div, Gpui, Style, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER, OVERLAY,
+    intern, CallbackVtable, Div, Gpui, Style, Variant, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER, OVERLAY,
     STYLE_REFINEMENT_SIZE,
 };
 use crate::utils::sync::lock;
@@ -137,7 +137,7 @@ impl Gpui {
     fn pressable(&self, content: Div, id: &'static str, action: [usize; 3], vtable: &'static CallbackVtable) -> Div {
         static WIDE: OnceLock<&'static str> = OnceLock::new();
         let wide = WIDE.get_or_init(|| intern("\u{2003}".repeat(64)));
-        let button = self.any_button(self.flex(self.div()), id, wide, 1, action, vtable);
+        let button = self.any_button(self.flex(self.div()), id, wide, Variant::Secondary, action, vtable);
         let layer = self.style(button, |style| {
             style.put(style.layout.align_items, CENTER);
             style.put(style.layout.position, 1u8);

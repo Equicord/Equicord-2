@@ -7,7 +7,10 @@ use std::sync::{Mutex, OnceLock};
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
 use super::locate::{abi, branch_target, call_target};
-use super::{anchor, direct_calls, keep, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
+use super::{
+    anchor, direct_calls, keep, Button, Callback, CallbackVtable, Div, Gpui, SharedString, Size, Variant, BASICS,
+    CONTROLS,
+};
 use crate::utils::arguments::{self, Abi, Holding};
 use crate::utils::image::{choose, Image, Survivors};
 use crate::utils::sync::lock;
@@ -2394,8 +2397,8 @@ impl Gpui {
                 .cast::<SharedString>()
                 .write_unaligned(SharedString::new(text));
             button.0[position] = 0;
-            button.0[builders.button_variant] = 3;
-            button.0[controls.button_scale] = 1;
+            button.0[builders.button_variant] = Variant::DangerSecondary as u8;
+            button.0[controls.button_scale] = Size::Sm as u8;
             self.callback(
                 button.0.as_mut_ptr().add(builders.button_click),
                 [user as usize, 0, 0],
@@ -2426,8 +2429,8 @@ impl Gpui {
         unsafe {
             let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
             new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
-            button.0[builders.button_variant] = 3;
-            button.0[controls.button_scale] = 1;
+            button.0[builders.button_variant] = Variant::DangerSecondary as u8;
+            button.0[controls.button_scale] = Size::Sm as u8;
             self.callback(
                 button.0.as_mut_ptr().add(builders.button_click),
                 [content as usize, name.as_ptr() as usize, name.len()],
@@ -2446,8 +2449,8 @@ impl Gpui {
         &self,
         parent: impl FnOnce() -> Div,
         label: &'static str,
-        variant: u8,
-        size: u8,
+        variant: Variant,
+        size: Size,
         icon: Option<&'static str>,
         disabled: bool,
         ask: &'static Ask,
@@ -2487,8 +2490,8 @@ impl Gpui {
         unsafe {
             let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
             new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
-            button.0[builders.button_variant] = 3;
-            button.0[controls.button_scale] = 1;
+            button.0[builders.button_variant] = Variant::DangerSecondary as u8;
+            button.0[controls.button_scale] = Size::Sm as u8;
             self.callback(
                 button.0.as_mut_ptr().add(builders.button_click),
                 [content as usize, name.as_ptr() as usize, name.len()],

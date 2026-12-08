@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use crate::api::notifications;
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::components::gpui::{intern, Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Div, Gpui, SharedString, Variant};
 use crate::log;
 use crate::plugins;
 
@@ -77,8 +77,8 @@ const MUTED: [f32; 4] = [0.0, 0.0, 0.86, 1.0];
 const YELLOW: [f32; 4] = [0.11, 0.9, 0.55, 1.0];
 
 // Mana button variants.
-const PRIMARY: u8 = 0;
-const SECONDARY: u8 = 1;
+const PRIMARY: Variant = Variant::Primary;
+const SECONDARY: Variant = Variant::Secondary;
 
 static STATUS: Mutex<Option<&'static str>> = Mutex::new(None);
 

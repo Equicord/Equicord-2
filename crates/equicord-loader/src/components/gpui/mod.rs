@@ -64,6 +64,21 @@ impl CallbackVtable {
     }
 }
 
+#[repr(u8)]
+pub enum Variant {
+    Primary = 0,
+    Secondary = 1,
+    Danger = 2,
+    DangerSecondary = 3,
+    Positive = 4,
+}
+
+#[repr(u8)]
+pub enum Size {
+    Sm = 1,
+    Md = 2,
+}
+
 static SWITCH_CALLBACK: CallbackVtable = CallbackVtable::new(on_switch as *const c_void);
 static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const c_void);
 static BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_for as *const c_void);
@@ -883,7 +898,7 @@ impl Gpui {
         }
     }
 
-    pub fn button(&self, parent: Div, label: &'static str, variant: u8, click: fn()) -> Div {
+    pub fn button(&self, parent: Div, label: &'static str, variant: Variant, click: fn()) -> Div {
         let id = if cfg!(windows) {
             label.trim()
         } else {
@@ -898,7 +913,7 @@ impl Gpui {
         parent: Div,
         arg: &'static str,
         label: &'static str,
-        variant: u8,
+        variant: Variant,
         click: fn(&'static str),
     ) -> Div {
         let action = [click as usize, arg.as_ptr() as usize, arg.len()];
@@ -950,8 +965,8 @@ impl Gpui {
         &self,
         parent: Div,
         label: &'static str,
-        variant: u8,
-        size: u8,
+        variant: Variant,
+        size: Size,
         wide: bool,
         icon: Option<&'static str>,
         disabled: bool,
@@ -977,11 +992,11 @@ impl Gpui {
         parent: Div,
         id: &'static str,
         label: &'static str,
-        variant: u8,
+        variant: Variant,
         action: [usize; 3],
         vtable: &'static CallbackVtable,
     ) -> Div {
-        self.any_button_with(parent, id, label, variant, 1, false, None, false, action, vtable)
+        self.any_button_with(parent, id, label, variant, Size::Sm, false, None, false, action, vtable)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -990,8 +1005,8 @@ impl Gpui {
         mut parent: Div,
         id: &'static str,
         label: &'static str,
-        variant: u8,
-        size: u8,
+        variant: Variant,
+        size: Size,
         wide: bool,
         icon: Option<&'static str>,
         disabled: bool,
@@ -1009,8 +1024,8 @@ impl Gpui {
         unsafe {
             let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
             new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &text);
-            button.0[builders.button_variant] = variant;
-            button.0[controls.button_scale] = size;
+            button.0[builders.button_variant] = variant as u8;
+            button.0[controls.button_scale] = size as u8;
             if let (true, Some(at)) = (wide, controls.button_wide) {
                 button.0[at] = 1;
             }
@@ -1315,7 +1330,7 @@ impl Gpui {
                     style.background(color);
                 });
             }
-            let button = self.button(cell, label, 1, click);
+            let button = self.button(cell, label, Variant::Secondary, click);
             if icon.is_empty() {
                 row = self.child(row, button);
                 continue;

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::api::{notifications, rest};
-use crate::components::gpui::{intern, Ask, Div, Gpui, SharedString};
+use crate::components::gpui::{intern, Ask, Div, Gpui, SharedString, Size, Variant};
 use crate::utils::sync::lock;
 use crate::{home, log, plugins};
 
@@ -25,12 +25,12 @@ const CENTER: u8 = 4;
 const SPACE_BETWEEN: u8 = 6;
 
 // Mana button variants and size.
-const PRIMARY: u8 = 0;
-const SECONDARY: u8 = 1;
-const DANGER: u8 = 2;
-const DANGER_SECONDARY: u8 = 3;
-const POSITIVE: u8 = 4;
-const SMALL: u8 = 1;
+const PRIMARY: Variant = Variant::Primary;
+const SECONDARY: Variant = Variant::Secondary;
+const DANGER: Variant = Variant::Danger;
+const DANGER_SECONDARY: Variant = Variant::DangerSecondary;
+const POSITIVE: Variant = Variant::Positive;
+const SMALL: Size = Size::Sm;
 
 const CLEAR: Ask = Ask {
     title: "Clear All Logs",

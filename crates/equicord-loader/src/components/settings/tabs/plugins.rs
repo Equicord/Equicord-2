@@ -29,10 +29,12 @@ const CENTER: u8 = 4;
 const SPACE_BETWEEN: u8 = 6;
 const SPACE_EVENLY: u8 = 7;
 
+use crate::components::gpui::Variant;
+
 // Mana button variants.
-const PRIMARY: u8 = 0;
-const SECONDARY: u8 = 1;
-const DANGER: u8 = 2;
+const PRIMARY: Variant = Variant::Primary;
+const SECONDARY: Variant = Variant::Secondary;
+const DANGER: Variant = Variant::Danger;
 
 const SHOW_ALL: &str = "show-all";
 const SHOW_ENABLED: &str = "show-enabled";

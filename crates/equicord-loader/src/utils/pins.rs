@@ -323,12 +323,17 @@ pub struct Identity {
     pub build: String,
 }
 
+fn pin_file_parts(platform: &str) -> (String, &'static str) {
+    (format!("{platform}-"), ".txt")
+}
+
 impl Identity {
     fn path(&self) -> PathBuf {
+        let (prefix, suffix) = pin_file_parts(self.platform.name());
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("pins")
-            .join(format!("{}-{}.txt", self.platform.name(), self.build))
+            .join(format!("{prefix}{}{suffix}", self.build))
     }
 
     fn header(&self) -> String {
@@ -653,7 +658,7 @@ struct Target {
 
 impl Target {
     fn known(&self) -> BTreeMap<String, BTreeSet<String>> {
-        let prefix = format!("{}-", self.platform);
+        let (prefix, suffix) = pin_file_parts(self.platform);
         let folder = self.path.parent().unwrap_or(Path::new("."));
         let entries = fs::read_dir(folder).unwrap_or_else(|error| panic!("{}: {error}", folder.display()));
         let mut known: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -664,8 +669,9 @@ impl Target {
             let ours = path
                 .file_name()
                 .and_then(OsStr::to_str)
-                .is_some_and(|name| name.starts_with(&prefix));
-            if !ours || path.extension().is_none_or(|extension| extension != "txt") {
+                .and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(suffix))
+                .is_some_and(|build| !build.is_empty());
+            if !ours || path == self.path {
                 continue;
             }
             let snapshot = Snapshot::load(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
@@ -1465,27 +1471,32 @@ b.other = 0x4
     }
 
     #[test]
-    fn the_values_other_builds_pin_come_from_the_files_of_the_same_platform() {
+    fn the_values_other_builds_pin_come_from_the_other_files_of_the_same_platform() {
         let folder = fresh_folder("known");
         std::fs::write(
             folder.join("made-up-1.txt"),
             "a.field_offset = 0x20\na.store = 0x5 # by hand\n",
         )
         .unwrap();
-        std::fs::write(folder.join("made-up-2.txt"), "a.field_offset = 0x28\n").unwrap();
+        std::fs::write(
+            folder.join("made-up-2.txt"),
+            "a.field_offset = 0x50\na.only_offset = 0x60\n",
+        )
+        .unwrap();
         std::fs::write(folder.join("other-1.txt"), "a.field_offset = 0x30\n").unwrap();
         std::fs::write(folder.join("made-up-3.log"), "a.field_offset = 0x38\n").unwrap();
+        std::fs::write(folder.join("made-up-.txt"), "a.field_offset = 0x40\n").unwrap();
         let target = Target {
-            path: folder.join("made-up-4.txt"),
+            path: folder.join("made-up-2.txt"),
             header: "A made-up build.".to_owned(),
-            label: "made-up build 4".to_owned(),
+            label: "made-up build 2".to_owned(),
             platform: "made-up",
             variable: "EQUICORD_TEST_PE",
         };
         assert_eq!(
             target.known(),
             BTreeMap::from([
-                ("a.field_offset".to_owned(), names(&["0x20", "0x28"])),
+                ("a.field_offset".to_owned(), names(&["0x20"])),
                 ("a.store".to_owned(), names(&["0x5"])),
             ])
         );

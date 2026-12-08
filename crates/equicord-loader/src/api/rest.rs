@@ -533,12 +533,8 @@ mod native {
         let [site] = sites[..] else {
             return Err(format!("spawn caller not unique ({} matches)", sites.len()));
         };
-        let (start, end) = image.function_bounds(site).ok_or("spawn caller has no unwind info")?;
-        let calls = image.calls_in(site, end).into_iter().map(|(_, target)| target);
-        match calls
-            .filter(|target| !(start..end).contains(target))
-            .collect::<Vec<_>>()[..]
-        {
+        image.function_bounds(site).ok_or("spawn caller has no unwind info")?;
+        match image.calls_after(site)[..] {
             [spawn, join_drop, ..] => Ok([spawn, join_drop]),
             _ => Err("spawn call not found".to_owned()),
         }
@@ -800,11 +796,7 @@ mod native {
     // external_streaming.rs calls a foreign host the way external does: a default HttpRequest, then
     // Client::execute right before box_drop frees its future, then the response drop.
     pub(super) fn resolve_external(image: &Image, box_drop: usize) -> Result<External, String> {
-        let first_call = |site: usize| {
-            let (start, end) = image.function_bounds(site)?;
-            let mut calls = image.calls_in(site, end).into_iter().map(|(_, target)| target);
-            calls.find(|target| !(start..end).contains(target))
-        };
+        let first_call = |site: usize| image.calls_after(site).first().copied();
 
         let builder = image.string_refs(b"X-Installation-ID");
         let builder = function(image, "header builder", builder)?;

@@ -797,6 +797,16 @@ impl Image {
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn calls_after(&self, site: usize) -> Vec<usize> {
+        let (start, end) = self.function_bounds(site).unwrap_or((site, site));
+        self.calls_in(site, end)
+            .into_iter()
+            .map(|(_, target)| target)
+            .filter(|target| !(start..end).contains(target))
+            .collect()
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn pointer_refs(&self, target: usize) -> Vec<usize> {
         let code = self.code.map(|(start, end)| self.base + start..self.base + end);
         self.find(&target.to_le_bytes())

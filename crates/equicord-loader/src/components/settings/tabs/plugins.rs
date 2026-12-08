@@ -601,13 +601,12 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
             .authors
             .iter()
             .fold(row(g, 2.0, Align::Start), |avatars, author| {
-                let user = UserId::new(author.id);
-                let image = (author.id != 0)
-                    .then(|| {
-                        g.native_avatar(user, author.name, 1)
-                            .or_else(|| avatar(user).map(|path| g.rounded_image(path, 20.0)))
-                    })
-                    .flatten();
+                let Some(user) = (author.id != 0).then(|| UserId::new(author.id)) else {
+                    return avatars;
+                };
+                let image = g
+                    .native_avatar(user, author.name, 1)
+                    .or_else(|| avatar(user).map(|path| g.rounded_image(path, 20.0)));
                 match image {
                     Some(image) => {
                         let id = intern(format!("{name}-author-{user}"));

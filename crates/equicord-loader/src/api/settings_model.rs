@@ -119,6 +119,7 @@ pub struct Toggle {
 }
 
 impl Toggle {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn get(&self) -> bool {
         get_or(self.key, self.default)
     }
@@ -160,6 +161,7 @@ pub const REACT_DEVTOOLS: Toggle = Toggle {
     default: false,
 };
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub static TOGGLES: [Toggle; 6] = [
     QUICK_CSS,
     ANALYTICS,
@@ -283,6 +285,7 @@ pub fn value(key: &str) -> Option<Value> {
     store().read().ok().and_then(|values| values.get(key).cloned())
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn set(key: &str, value: bool) {
     put(key, Value::Bool(value));
 }

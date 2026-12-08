@@ -3,6 +3,7 @@
 // See docs/re/messages.md.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -32,6 +33,21 @@ static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
 static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
 static CANCELLED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static FLAGGED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static INTERNED_ROUTES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+
+fn intern_route(route: &str) -> Option<&'static str> {
+    let mut guard = INTERNED_ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if let Some(&existing) = set.get(route) {
+        return Some(existing);
+    }
+    if set.len() >= 4096 {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(route.to_owned().into_boxed_str());
+    set.insert(leaked);
+    Some(leaked)
+}
 
 thread_local! {
     static FUTURE: Cell<usize> = const { Cell::new(0) };
@@ -235,26 +251,27 @@ core::arch::global_asm!(
     "    push rdx",
     "    push r8",
     "    push r9",
-    "    sub rsp, 0x48",
-    "    mov rax, [rsp + 0x90]",
+    "    sub rsp, 0x58",
+    "    mov rax, [rsp + 0xa0]",
     "    mov [rsp + 0x20], rax",
-    "    mov rax, [rsp + 0x98]",
+    "    mov rax, [rsp + 0xa8]",
     "    mov [rsp + 0x28], rax",
-    "    lea rax, [rsp + 0x38]",
+    "    lea rax, [rsp + 0x40]",
     "    mov [rsp + 0x30], rax",
+    "    mov qword ptr [rsp + 0x38], 0",
     "    call {edit}",
     "    test al, al",
     "    jnz 2f",
-    "    add rsp, 0x48",
+    "    add rsp, 0x58",
     "    pop r9",
     "    pop r8",
     "    pop rdx",
     "    pop rcx",
     "    jmp qword ptr [rip + {original}]",
     "2:",
-    "    mov rax, [rsp + 0x38]",
-    "    mov rdx, [rsp + 0x40]",
-    "    add rsp, 0x68",
+    "    mov rax, [rsp + 0x40]",
+    "    mov rdx, [rsp + 0x48]",
+    "    add rsp, 0x78",
     "    ret",
     edit = sym edit,
     original = sym SEND_BYTES,
@@ -272,6 +289,7 @@ core::arch::global_asm!(
     "    stp x2, x3, [sp, #32]",
     "    stp x4, x5, [sp, #48]",
     "    add x6, sp, #64",
+    "    add x7, sp, #32",
     "    bl {edit}",
     "    cbnz w0, 2f",
     "    ldp x0, x1, [sp, #16]",
@@ -340,6 +358,7 @@ extern "C" fn edit(
     body: *const u64,
     options: *mut u64,
     out: *mut [usize; 2],
+    route_slot: *mut [usize; 2],
 ) -> bool {
     // SAFETY: send_bytes gets a Method, a borrowed route, an optional &Value and
     // options of the checked layout's size that live in the caller's future.
@@ -435,6 +454,16 @@ extern "C" fn edit(
                         if !next["body"].is_null() && json.as_ref() != Some(&next["body"]) {
                             json = Some(next["body"].clone());
                             dirty = true;
+                        }
+                        if !route_slot.is_null() {
+                            if let Some(new_url) = next["url"]
+                                .as_str()
+                                .filter(|u| u.starts_with('/') && u.len() <= 4096 && *u != route)
+                            {
+                                if let Some(interned) = intern_route(new_url) {
+                                    route_slot.write([interned.as_ptr() as usize, interned.len()]);
+                                }
+                            }
                         }
                     }
                     _ => {}

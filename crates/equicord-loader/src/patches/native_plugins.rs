@@ -25,6 +25,7 @@
 // - `MicLoopbackTester`     (direct-call noise_popout::set_mic_test from user_area click)
 // - `CollapsibleUI`         (GuildRail, SidebarNav, MemberList, ChannelHeader, UserPanels native collapse)
 // - `FontLoader`            (gpui::text_system::TextSystem::resolve_font + CoreText font registration)
+// - `NativeAudio`           (discord_desktop_platform::sounds::play_bundled_core -> CustomSounds + NotificationVolume)
 //
 // Zero hex byte patterns: every target is anchored by unique string literals,
 // panic `Location`s, ADRP+ADD xrefs, vtable slots, and deterministic call-graph hops.
@@ -83,6 +84,7 @@ static CHANNEL_LIST_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static HEADER_BAR_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static USER_AREA_PANEL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static RESOLVE_FONT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_AUDIO_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static FONT_LOADER_ENABLED: AtomicBool = AtomicBool::new(false);
 static FONT_LOADER_CODE: AtomicBool = AtomicBool::new(false);
 static FONT_LOADER_FAMILY_PTR: AtomicUsize = AtomicUsize::new(0);
@@ -3326,6 +3328,147 @@ extern "C" fn resolve_font_detour(text_system: *const c_void, font: *const [u8; 
 }
 
 // ---------------------------------------------------------------------------
+// 27. NativeAudio — `discord_desktop_platform::sounds::play_bundled_core`
+//     (wires Phoenix's built-in notification/voice/UI sound player into
+//      `api::audio` for `CustomSounds` URL rewrites and `NotificationVolume` scaling)
+// ---------------------------------------------------------------------------
+
+pub fn locate_native_audio(image: &Image) -> Result<usize, String> {
+    let voice_fns = functions_referencing(image, b"voice sound: off");
+    if voice_fns.len() != 1 {
+        return Err(format!("play_voice_sound not unique ({} matches)", voice_fns.len()));
+    }
+    let notif_fns = functions_referencing(image, b"notification sound: playing");
+    if notif_fns.len() != 1 {
+        return Err(format!(
+            "play_notification_sound not unique ({} matches)",
+            notif_fns.len()
+        ));
+    }
+    let play_voice = *voice_fns.iter().next().unwrap();
+    let play_notif = *notif_fns.iter().next().unwrap();
+
+    let voice_c: HashSet<usize> = external_callees_of(image, play_voice).into_iter().collect();
+    let notif_c: HashSet<usize> = external_callees_of(image, play_notif).into_iter().collect();
+    let s0: HashSet<usize> = voice_c.intersection(&notif_c).copied().collect();
+
+    let mut s1 = s0.clone();
+    for &f in &s0 {
+        for c in external_callees_of(image, f) {
+            s1.insert(c);
+        }
+    }
+
+    // Expand callees through tiny LLVM outlined thunks (size <= 0x40) so
+    // `ensure_sound_thread` and `Sender::<Command>::send` are always reached.
+    let callees_through_thunks = |func: usize| -> HashSet<usize> {
+        let mut set: HashSet<usize> = external_callees_of(image, func).into_iter().collect();
+        let direct: Vec<usize> = set.iter().copied().collect();
+        for c in direct {
+            if image.function_bounds(c).is_some_and(|(s, e)| e - s <= 0x40) {
+                for sub in external_callees_of(image, c) {
+                    set.insert(sub);
+                }
+            }
+        }
+        set
+    };
+
+    // Soundboard & soundmoji players share `ensure_sound_thread` and `Sender::<Command>::send`
+    // with `play_bundled_core`, whereas generic runtime helpers in `S0` do not.
+    let sb_fns = functions_referencing(image, b"soundboard sound, by key");
+    if sb_fns.len() != 1 {
+        return Err(format!("play_soundboard not unique ({} matches)", sb_fns.len()));
+    }
+    let sm_fns = functions_referencing(image, b"soundmoji, by key");
+    if sm_fns.len() != 1 {
+        return Err(format!("play_soundmoji not unique ({} matches)", sm_fns.len()));
+    }
+    let sb_c = callees_through_thunks(*sb_fns.iter().next().unwrap());
+    let sm_c = callees_through_thunks(*sm_fns.iter().next().unwrap());
+    let sound_thread_helpers: HashSet<usize> = sb_c
+        .intersection(&sm_c)
+        .copied()
+        .filter(|f| !s0.contains(f))
+        .collect();
+
+    let mut hits = Vec::new();
+    for f in s1 {
+        let Some((fs, fe)) = image.function_bounds(f) else {
+            continue;
+        };
+        if !(0x80..=0x400).contains(&(fe - fs)) {
+            continue;
+        }
+        let shared = callees_through_thunks(f)
+            .into_iter()
+            .filter(|c| sound_thread_helpers.contains(c))
+            .count();
+        if shared >= 2 {
+            hits.push(f);
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    match hits[..] {
+        [target] => Ok(target),
+        _ => Err(format!("play_bundled_core not unique ({} matches)", hits.len())),
+    }
+}
+
+unsafe extern "C" fn play_bundled_core_detour(
+    name_ptr: *const u8,
+    name_len: usize,
+    bytes: *mut u8,
+    route: u8,
+    id_present: u64,
+    id_val: u64,
+    fallback_bytes: *mut u8,
+    volume: f32,
+) {
+    let orig: unsafe extern "C" fn(*const u8, usize, *mut u8, u8, u64, u64, *mut u8, f32) =
+        std::mem::transmute(NATIVE_AUDIO_TRAMP.load(Ordering::Acquire));
+    if route == 2 {
+        orig(name_ptr, name_len, bytes, route, id_present, id_val, fallback_bytes, volume);
+        return;
+    }
+    let name = if !name_ptr.is_null() && name_len > 0 && name_len <= 128 {
+        std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len)).ok()
+    } else {
+        None
+    };
+    let key = match name {
+        Some(n) => format!("sounds/{n}.mp3"),
+        None => String::new(),
+    };
+    let (resolved_url, scaled_vol) = crate::api::audio::resolve_global(&key, f64::from(volume));
+    let rewritten = !key.is_empty() && resolved_url != key && resolved_url.starts_with("https://");
+    if rewritten {
+        // Pass route = 2 so Phoenix runs its own `drop_in_place` on `bytes` and `fallback_bytes`
+        // without playing the built-in sound; play the custom URL asynchronously via `api::audio`.
+        orig(name_ptr, name_len, bytes, 2, id_present, id_val, fallback_bytes, 0.0);
+        if scaled_vol > 0.0 {
+            crate::api::audio::play_oneshot(&resolved_url, scaled_vol);
+        }
+        return;
+    }
+    if scaled_vol <= 0.0 {
+        orig(name_ptr, name_len, bytes, 2, id_present, id_val, fallback_bytes, 0.0);
+        return;
+    }
+    orig(
+        name_ptr,
+        name_len,
+        bytes,
+        route,
+        id_present,
+        id_val,
+        fallback_bytes,
+        (scaled_vol as f32).clamp(0.0, 1.0),
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Unified ARM64 installer
 // ---------------------------------------------------------------------------
 
@@ -3901,6 +4044,26 @@ pub fn install(image: &Image) -> Vec<String> {
         Err(e) => lines.push(format!("FontLoader: {e}")),
     }
 
+    match locate_native_audio(image) {
+        Ok(target) => match unsafe {
+            Hook::install(
+                target,
+                play_bundled_core_detour as *const () as usize,
+                &NATIVE_AUDIO_TRAMP,
+            )
+        } {
+            Ok(h) => {
+                std::mem::forget(h);
+                lines.push(format!(
+                    "NativeAudio: hooked play_bundled_core at {:#x} (CustomSounds + NotificationVolume)",
+                    target - image.base
+                ));
+            }
+            Err(e) => lines.push(format!("NativeAudio: hook failed: {e}")),
+        },
+        Err(e) => lines.push(format!("NativeAudio: {e}")),
+    }
+
     lines
 }
 
@@ -3939,6 +4102,7 @@ mod tests {
         let mic_test = locate_mic_loopback_tester(&image).expect("MicLoopbackTester");
         let collapse = locate_collapsible_ui(&image).expect("CollapsibleUI");
         let font_loader = locate_font_loader(&image).expect("FontLoader");
+        let native_audio = locate_native_audio(&image).expect("NativeAudio");
 
         assert!(idle > image.base);
         assert!(acc > image.base);
@@ -3979,6 +4143,7 @@ mod tests {
         assert!(collapse.header_bar > image.base);
         assert!(collapse.user_area > image.base);
         assert!(font_loader > image.base);
+        assert!(native_audio > image.base);
     }
 
     #[test]

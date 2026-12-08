@@ -203,6 +203,7 @@ fn on_attach() {
                     log(&installed.status);
                     api::recognition::start();
                     api::styles::sync_online_themes_async();
+                    api::styles::start_watcher();
                     components::settings::tabs::updater::start();
                     components::settings::tabs::cloud::start();
                 }

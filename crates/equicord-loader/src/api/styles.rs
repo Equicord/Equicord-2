@@ -594,6 +594,57 @@ pub fn reload_themes() {
     bump_theme_revision();
 }
 
+static WATCHER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime))
+}
+
+fn styles_disk_fingerprint() -> (Option<(u64, u128)>, Vec<(String, u64, u128)>) {
+    let qcss = file_stamp(&quick_css_file_path());
+    let mut themes = Vec::new();
+    if let Ok(entries) = fs::read_dir(themes_dir_path()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("css") {
+                if let (Some(name), Some((len, mtime))) = (
+                    path.file_name().and_then(|n| n.to_str()).map(str::to_owned),
+                    file_stamp(&path),
+                ) {
+                    themes.push((name, len, mtime));
+                }
+            }
+        }
+    }
+    themes.sort();
+    (qcss, themes)
+}
+
+/// Watch `quickCss.css` and `themes/*.css` in a lightweight background thread
+/// so external editor edits live-reload `ManaTheme` and the Themes UI automatically.
+pub fn start_watcher() {
+    if WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut last = styles_disk_fingerprint();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let next = styles_disk_fingerprint();
+            if next != last {
+                last = next;
+                reload_themes();
+            }
+        }
+    });
+}
+
 pub fn register_style(owner: &str, id: &str, css: &str) -> Result<(), String> {
     let id = id.trim();
     if id.is_empty() {

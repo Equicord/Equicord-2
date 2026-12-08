@@ -83,6 +83,32 @@ pub fn resolve_global(url: &str, volume: f64) -> (String, f64) {
     (resolved_url, resolved_vol.clamp(0.0, 2.0))
 }
 
+/// Non-blocking one-shot playback of a cached `https://` audio URL at `volume`
+/// (used by the native Phoenix sound-player hook when `CustomSounds` rewrites a built-in sound).
+pub fn play_oneshot(url: &str, volume: f64) {
+    let url = url.trim().to_owned();
+    if !url.starts_with("https://") || volume <= 0.0 {
+        return;
+    }
+    let vol = volume.clamp(0.0, 2.0);
+    std::thread::spawn(move || {
+        let dir = crate::home().join("cache").join("audio");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{:016x}.{}", hash_url(&url), audio_ext(&url)));
+        if !path.exists() {
+            let Some(bytes) = crate::api::rest::download_https(&url) else {
+                return;
+            };
+            if bytes.is_empty() || std::fs::write(&path, bytes).is_err() {
+                return;
+            }
+        }
+        if let Ok(mut child) = spawn_os_player(&path, vol, 1.0) {
+            let _ = child.wait();
+        }
+    });
+}
+
 #[cfg(test)]
 type PlayMock = Box<dyn Fn(&Value) + Send + Sync>;
 #[cfg(test)]

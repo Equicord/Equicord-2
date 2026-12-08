@@ -14,20 +14,10 @@ fn main() {
     const LIB: &str = "libequicord.so";
 
     let mut args = std::env::args_os().skip(1).map(PathBuf::from).peekable();
-    // A leading .so/.dylib overrides the library shipped beside the installer.
-    let lib = if args
-        .peek()
-        .and_then(|p| p.extension())
-        .is_some_and(|e| e == "so" || e == "dylib")
-    {
-        args.next().unwrap()
-    } else {
-        std::env::current_exe().unwrap().with_file_name(LIB)
-    };
-    let lib = std::fs::canonicalize(&lib).unwrap_or(lib);
-    if !lib.exists() {
-        fail(format_args!("library not found: {}", lib.display()));
-    }
+    let lib = library(
+        args.next_if(|p| p.extension().is_some_and(|e| e == "so" || e == "dylib")),
+        LIB,
+    );
 
     #[cfg(target_os = "macos")]
     let target = args
@@ -127,6 +117,15 @@ fn main() {
     cmd.env(PRELOAD, preload);
     let err = cmd.exec();
     fail(format_args!("could not launch {}: {err}", target.display()));
+}
+
+fn library(given: Option<std::path::PathBuf>, beside_installer: &str) -> std::path::PathBuf {
+    let lib = given.unwrap_or_else(|| std::env::current_exe().unwrap().with_file_name(beside_installer));
+    let lib = std::fs::canonicalize(&lib).unwrap_or(lib);
+    if !lib.exists() {
+        fail(format_args!("library not found: {}", lib.display()));
+    }
+    lib
 }
 
 fn fail(message: impl std::fmt::Display) -> ! {
@@ -424,15 +423,13 @@ fn launch_and_inject() {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    let dll = env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
-        .unwrap_or_else(|| env::current_exe().unwrap().with_file_name("equicord.dll"));
-    let dll = std::fs::canonicalize(&dll).unwrap_or(dll);
-    if !dll.exists() {
-        fail(format_args!("library not found: {}", dll.display()));
-    }
+    let dll = library(
+        env::args_os()
+            .nth(1)
+            .map(PathBuf::from)
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"))),
+        "equicord.dll",
+    );
 
     let local = env::var_os("LOCALAPPDATA").unwrap_or_else(|| fail("LOCALAPPDATA is not set"));
     let exe = phoenix_exe(&PathBuf::from(local).join("DiscordPhoenix").join("app"));

@@ -134,7 +134,7 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
             log("messages: a plugin cancelled a send");
             original(out, text, len, nonce)
         }
-        _ => original(out, text, len, nonce),
+        Ok(Some(Verdict::Pass) | None) | Err(_) => original(out, text, len, nonce),
     }
 }
 
@@ -323,7 +323,7 @@ extern "C" fn edit(
                 }
                 false
             }
-            _ => false,
+            Some(Verdict::Pass) | None => false,
         }
     }))
     .unwrap_or(false)

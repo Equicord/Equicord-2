@@ -332,9 +332,7 @@ fn every_discord_value_of_the_plugins_has_the_same_value_in_the_crate() {
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
 
-#[test]
-fn the_reader_takes_enum_members_gateway_keys_and_constants_from_source_lines() {
-    let ts = r#"
+const TS_SAMPLE: &str = r#"
 export const enum Shape {
     Round = 1,
     Flag = 1 << 12,
@@ -351,19 +349,26 @@ declare global {
     }
 }
 "#;
-    let rust = r#"
+
+const RUST_SAMPLE: &str = r#"
 pub const CURRENT_USER: &str = "/users/@me";
 const CHANNELS: &str = "/channels/";
 impl MessageFlags {
     pub const SUPPRESS_NOTIFICATIONS: MessageFlags = MessageFlags(1 << 12);
     pub const fn empty() -> MessageFlags {
 "#;
-    let member = |name: &str, value: Value| Member {
+
+fn member(name: &str, value: Value) -> Member {
+    Member {
         name: name.to_owned(),
         value,
-    };
+    }
+}
+
+#[test]
+fn an_enum_member_takes_a_number_a_shift_or_a_text() {
     assert_eq!(
-        ts_enums(ts),
+        ts_enums(TS_SAMPLE),
         Ok(vec![TsEnum {
             name: "Shape".to_owned(),
             members: vec![
@@ -373,46 +378,89 @@ impl MessageFlags {
             ],
         }])
     );
+}
+
+#[test]
+fn gateway_keys_are_read_from_the_gateway_events_interface() {
     assert_eq!(
-        gateway_events(ts),
+        gateway_events(TS_SAMPLE),
         Ok(vec!["READY".to_owned(), "CALL_CREATE".to_owned()])
     );
-    let constants = rust_constants(rust).expect("the sample has readable constants");
+}
+
+#[test]
+fn only_public_constants_are_read_and_const_fns_are_skipped() {
     assert_eq!(
-        constants,
-        BTreeMap::from([
+        rust_constants(RUST_SAMPLE),
+        Ok(BTreeMap::from([
             ("CURRENT_USER".to_owned(), "\"/users/@me\"".to_owned()),
             ("SUPPRESS_NOTIFICATIONS".to_owned(), "MessageFlags(1 << 12)".to_owned()),
-        ])
+        ]))
     );
+}
+
+#[test]
+fn a_newtype_constant_is_read_through_its_wrapper() {
     assert_eq!(
-        unwrap_newtype(&constants["SUPPRESS_NOTIFICATIONS"], Some("MessageFlags")).and_then(parse_value),
+        unwrap_newtype("MessageFlags(1 << 12)", Some("MessageFlags")).and_then(parse_value),
         Some(Value::Number(4096))
     );
-    assert_eq!(unwrap_newtype(&constants["CURRENT_USER"], Some("MessageFlags")), None);
+}
+
+#[test]
+fn a_plain_constant_is_not_taken_for_a_newtype() {
+    assert_eq!(unwrap_newtype("\"/users/@me\"", Some("MessageFlags")), None);
+}
+
+#[test]
+fn a_camel_case_member_becomes_its_screaming_snake_constant() {
     assert_eq!(screaming_snake("CurrentUserGuilds"), "CURRENT_USER_GUILDS");
     assert_eq!(screaming_snake("SuppressNotifications"), "SUPPRESS_NOTIFICATIONS");
 }
 
 #[test]
-fn the_reader_refuses_what_it_cannot_read_instead_of_skipping_it() {
+fn an_enum_member_without_a_value_is_refused() {
     assert_eq!(
         ts_enums("export const enum Shape {\n    Round,\n}\n"),
         Err("Shape: a member line cannot be read".to_owned())
     );
+}
+
+#[test]
+fn an_enum_that_is_not_closed_is_refused() {
     assert_eq!(
         ts_enums("export const enum Shape {\n    Round = 1,\n"),
         Err("Shape: a block is not closed".to_owned())
     );
+}
+
+#[test]
+fn a_source_without_gateway_events_is_refused() {
     assert_eq!(
         gateway_events("interface Other {\n}\n"),
         Err("no interface GatewayEvents".to_owned())
     );
+}
+
+#[test]
+fn a_constant_declared_twice_is_refused() {
     assert_eq!(
         rust_constants("pub const READY: &str = \"READY\";\npub const READY: &str = \"READY\";\n"),
         Err("READY is declared twice".to_owned())
     );
+}
+
+#[test]
+fn a_shift_past_64_bits_is_refused() {
     assert_eq!(parse_value("1 << 64"), None);
+}
+
+#[test]
+fn a_text_with_a_quote_inside_is_refused() {
     assert_eq!(parse_value("\"a\\\"b\""), None);
+}
+
+#[test]
+fn a_reference_to_another_member_is_refused() {
     assert_eq!(parse_value("Shape.Round"), None);
 }

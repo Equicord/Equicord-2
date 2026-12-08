@@ -263,7 +263,7 @@ fn check() {
     });
     rest::external(&request, |result| {
         let release: Value = match result {
-            Ok(response) if response.status == 200 => serde_json::from_str(&response.text).unwrap_or_default(),
+            Ok(response) if response.status == 200 => response.json(),
             Ok(response) if response.status == 404 => return finish(State::Failed("No release found on GitHub.")),
             other => return finish(failure(other)),
         };
@@ -287,7 +287,7 @@ fn check() {
         rest::external(&request, move |result| {
             finish(match result {
                 Ok(response) if response.status == 200 => {
-                    let json: Value = serde_json::from_str(&response.text).unwrap_or_default();
+                    let json = response.json();
                     let commits = json["commits"].as_array().into_iter().flatten().rev().map(|commit| {
                         let message = commit["commit"]["message"].as_str().unwrap_or_default();
                         let sha = commit["sha"].as_str().unwrap_or_default();

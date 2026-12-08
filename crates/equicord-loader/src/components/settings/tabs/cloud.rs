@@ -243,10 +243,6 @@ fn keys() -> impl Iterator<Item = (String, Literal)> {
         .chain(plugins::setting_keys())
 }
 
-fn json(response: &Response) -> Value {
-    serde_json::from_str(&response.text).unwrap_or_default()
-}
-
 #[derive(Debug, PartialEq)]
 enum Download {
     Missing,
@@ -303,7 +299,7 @@ fn failure(response: &Value) -> Option<String> {
 
 fn me(next: impl FnOnce(String) + Send + 'static) {
     rest::send(r#"{"method":"GET","path":"/users/@me"}"#, move |result| match result {
-        Ok(response) if response.status == 200 => match json(&response)["id"].as_str() {
+        Ok(response) if response.status == 200 => match response.json()["id"].as_str() {
             Some(id) => {
                 *lock(&USER) = Some(id.to_owned());
                 next(id.to_owned())
@@ -345,7 +341,7 @@ fn call(method: &str, url: String, auth: String, body: Option<Value>, done: impl
     if let Some(body) = body {
         request["body"] = body;
     }
-    rest::external(&request, move |result| answer(result, |response| done(json(&response))));
+    rest::external(&request, move |result| answer(result, |response| done(response.json())));
 }
 
 // POST /v2/sync. A backend without it, like Vencord's, is marked v1 and fallback runs instead.
@@ -368,7 +364,7 @@ fn sync_v2(
             save(|state| state["versions"][&base] = Value::from("v1"));
             fallback(base, auth);
         }
-        result => answer(result, |response| done(json(&response))),
+        result => answer(result, |response| done(response.json())),
     });
 }
 
@@ -393,7 +389,7 @@ fn authorize() {
             let config = result
                 .ok()
                 .filter(|response| response.status == 200)
-                .map(|response| json(&response));
+                .map(|response| response.json());
             let config = config.unwrap_or_default();
             let (Some(client), Some(redirect)) = (config["clientId"].as_str(), config["redirectUri"].as_str()) else {
                 settings_model::set(AUTHENTICATED, false);
@@ -408,7 +404,7 @@ fn authorize() {
             let request = json!({ "method": "POST", "path": path, "body": body });
             rest::send(&request.to_string(), move |result| {
                 let location = match result {
-                    Ok(response) if response.status == 200 => json(&response)["location"].as_str().map(str::to_owned),
+                    Ok(response) if response.status == 200 => response.json()["location"].as_str().map(str::to_owned),
                     Ok(response) => return report(format!("Discord refused the authorization ({}).", response.status)),
                     Err(err) => return report(format!("Setup failed: {err}")),
                 };
@@ -417,7 +413,7 @@ fn authorize() {
                 };
                 let request = json!({ "method": "GET", "path": location, "headers": { "Accept": "application/json" } });
                 rest::external(&request, move |result| {
-                    let data = result.map(|response| json(&response)).unwrap_or_default();
+                    let data = result.map(|response| response.json()).unwrap_or_default();
                     let Some(secret) = data["secret"].as_str() else {
                         let reason = brief(data["error"].as_str().unwrap_or("no secret returned"));
                         return report(format!("Setup failed: {reason}."));
@@ -587,7 +583,7 @@ fn push_v1(base: String, auth: String) {
         });
         rest::external_raw(&request, body, |result| {
             answer(result, |response| {
-                if let Some(written) = json(&response)["written"].as_u64() {
+                if let Some(written) = response.json()["written"].as_u64() {
                     save(|state| state["written"] = Value::from(written));
                 }
                 report("Synchronized settings to the cloud.".to_owned());

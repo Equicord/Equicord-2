@@ -169,7 +169,7 @@ fn compare(from: &str, to: &str, done: impl FnOnce(Result<Value, String>) + Send
     rest::external(&request, |result| {
         done(match result {
             Ok(response) if response.status == 200 => {
-                let json: Value = serde_json::from_str(&response.text).unwrap_or_default();
+                let json = response.json();
                 Ok(json["commits"]
                     .as_array()
                     .into_iter()

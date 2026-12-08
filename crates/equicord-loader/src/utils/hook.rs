@@ -191,7 +191,7 @@ impl<F: HookFn> Trampoline<F> {
 
     /// # Safety
     ///
-    /// A hook was installed through this slot, or `set` filled it, so it holds code of type `F`.
+    /// A hook was installed through this slot (in tests, `set` may fill it instead), so it holds code of type `F`.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub unsafe fn original(&self) -> F {
         std::mem::transmute_copy(&self.0.load(Ordering::Acquire))

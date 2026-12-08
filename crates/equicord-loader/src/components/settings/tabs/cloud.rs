@@ -810,14 +810,14 @@ pub fn render(g: &Gpui) -> Div {
     });
     let input = || {
         g.style(g.div(), |style| {
-            style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
+            style.grow();
         })
     };
     row = match g.text_input(input, URL, &url, "", edit_url) {
         Some(input) => g.child(row, input),
         None => {
             let text = g.style(g.text(intern(url.clone()), 14.0, 0.0, MUTED), |style| {
-                style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
+                style.grow();
             });
             let row = g.child(row, text);
             match g.can_paste() {
@@ -890,7 +890,7 @@ pub fn render(g: &Gpui) -> Div {
     ] {
         let cell = g.style(g.flex(g.div()), |style| {
             style.px::<1>(style.layout.flex_basis, 0.0);
-            style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
+            style.grow();
             style.justify_content(CENTER);
         });
         let button = g.button_with(cell, label, PRIMARY, MEDIUM, true, Some(icon), !sync || !allowed, click);

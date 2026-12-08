@@ -189,8 +189,7 @@ fn overlay(g: &Gpui, button: Div, icon: Div) -> Div {
         style.put(style.layout.position, 1u8);
         style.px::<4>(style.layout.inset, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
-        style.put(style.layout.opacity, 1u32);
-        style.put(style.layout.opacity + 4, 0.0f32);
+        style.opacity(0.0);
     });
     let area = g.style(g.div(), |style| style.px::<2>(style.layout.size, 20.0));
     g.child(g.child(area, button), icon)
@@ -396,8 +395,7 @@ pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
         return card;
     }
     g.style(card, |style| {
-        style.put(style.layout.opacity, 1u32);
-        style.put(style.layout.opacity + 4, 0.6f32);
+        style.opacity(0.6);
     })
 }
 
@@ -508,8 +506,7 @@ fn setting_row(g: &Gpui, setting: &'static Setting) -> Div {
             return switch;
         }
         return g.style(switch, |style| {
-            style.put(style.layout.opacity, 1u32);
-            style.put(style.layout.opacity + 4, 0.6f32);
+            style.opacity(0.6);
         });
     }
     let mut content = g.child(g.stack(8.0), g.text(setting.label, 16.0, 600.0, TEXT));
@@ -539,7 +536,7 @@ fn setting_row(g: &Gpui, setting: &'static Setting) -> Div {
         };
         let input = || {
             g.style(g.div(), |style| {
-                style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
+                style.grow();
             })
         };
         if let Some(input) = g.text_input(input, setting.key, value.as_str().unwrap_or(&text), "", edit) {

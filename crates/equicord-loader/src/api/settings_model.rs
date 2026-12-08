@@ -48,7 +48,7 @@ impl Literal {
     pub fn is(self, value: &Value) -> bool {
         match self {
             Literal::Number(number) => value.as_f64() == Some(number),
-            _ => self.value() == *value,
+            Literal::Bool(_) | Literal::Text(_) => self.value() == *value,
         }
     }
 }

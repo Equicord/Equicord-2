@@ -44,7 +44,7 @@ enum Refs {
 struct Index {
     calls: OnceLock<Vec<u64>>,
     loads: OnceLock<Vec<u64>>,
-    functions: OnceLock<Vec<u32>>,
+    functions: OnceLock<Vec<Rva>>,
     answers: Mutex<Answers>,
 }
 
@@ -65,18 +65,21 @@ impl Build {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rva(u32);
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Query {
     Find(Vec<u8>),
-    Pointed(u32, Vec<u8>),
+    Pointed(Rva, Vec<u8>),
     Code(Vec<u8>),
-    Lea(u32),
-    Call(u32),
+    Lea(Rva),
+    Call(Rva),
     Column(u32, Vec<u8>),
 }
 
 struct Answer {
-    hits: Vec<u32>,
+    hits: Vec<Rva>,
     used: bool,
     saved: bool,
 }
@@ -320,6 +323,16 @@ impl Image {
             .map(|(start, bytes)| &bytes[addr - start..end - start])
     }
 
+    fn rva(&self, addr: usize) -> Option<Rva> {
+        addr.checked_sub(self.base)
+            .filter(|&rva| rva < self.size)
+            .map(|rva| Rva(rva as u32))
+    }
+
+    fn at(&self, rva: Rva) -> usize {
+        self.base + rva.0 as usize
+    }
+
     pub fn build(&self) -> Option<Build> {
         self.build
     }
@@ -345,9 +358,9 @@ impl Image {
         while !rest.is_empty() {
             let query = match take(&mut rest, 1)?[0] {
                 0 => Query::Find(bytes(&mut rest)?),
-                1 => Query::Lea(int(&mut rest)?),
-                2 => Query::Call(int(&mut rest)?),
-                3 => Query::Pointed(int(&mut rest)?, bytes(&mut rest)?),
+                1 => Query::Lea(Rva(int(&mut rest)?)),
+                2 => Query::Call(Rva(int(&mut rest)?)),
+                3 => Query::Pointed(Rva(int(&mut rest)?), bytes(&mut rest)?),
                 4 => Query::Code(bytes(&mut rest)?),
                 5 => Query::Column(int(&mut rest)?, bytes(&mut rest)?),
                 _ => return Err(MalformedAnswers),
@@ -356,11 +369,11 @@ impl Image {
             if count > ANSWER_HITS_MAX || known.len() == ANSWERS_MAX {
                 return Err(MalformedAnswers);
             }
-            let hits: Vec<u32> = take(&mut rest, count * 4)?
+            let hits: Vec<Rva> = take(&mut rest, count * 4)?
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|&hit| u32::from_le_bytes(hit))
+                .map(|&hit| Rva(u32::from_le_bytes(hit)))
                 .collect();
             if !hits.is_sorted_by(|a, b| a < b)
                 || known
@@ -402,15 +415,15 @@ impl Image {
                 }
                 Query::Lea(target) => {
                     saved.push(1);
-                    saved.extend(target.to_le_bytes());
+                    saved.extend(target.0.to_le_bytes());
                 }
                 Query::Call(target) => {
                     saved.push(2);
-                    saved.extend(target.to_le_bytes());
+                    saved.extend(target.0.to_le_bytes());
                 }
                 Query::Pointed(target, rest) => {
                     saved.push(3);
-                    saved.extend(target.to_le_bytes());
+                    saved.extend(target.0.to_le_bytes());
                     put(&mut saved, rest);
                 }
                 Query::Code(needle) => {
@@ -424,7 +437,7 @@ impl Image {
                 }
             }
             saved.extend((answer.hits.len() as u32).to_le_bytes());
-            saved.extend(answer.hits.iter().flat_map(|hit| hit.to_le_bytes()));
+            saved.extend(answer.hits.iter().flat_map(|hit| hit.0.to_le_bytes()));
         }
         for answer in answers.known.values_mut() {
             answer.saved = answer.used;
@@ -437,9 +450,9 @@ impl Image {
     }
 
     fn holds(&self, query: &Query, at: usize) -> bool {
-        let reaches = |next: usize, rel: &[u8], target: u32| {
+        let reaches = |next: usize, rel: &[u8], target: Rva| {
             let rel = i32::from_le_bytes([rel[0], rel[1], rel[2], rel[3]]);
-            next.wrapping_add(rel as usize) == self.base + target as usize
+            next.wrapping_add(rel as usize) == self.at(target)
         };
         let within = |ranges: &[(usize, usize)], len: usize| {
             ranges
@@ -459,9 +472,9 @@ impl Image {
         }
         match query {
             Query::Find(needle) | Query::Code(needle) => self.read(at, needle.len()) == Some(&needle[..]),
-            Query::Pointed(target, rest) => self.read(at, 8 + rest.len()).is_some_and(|bytes| {
-                bytes[..8] == (self.base + *target as usize).to_le_bytes() && bytes[8..] == rest[..]
-            }),
+            Query::Pointed(target, rest) => self
+                .read(at, 8 + rest.len())
+                .is_some_and(|bytes| bytes[..8] == self.at(*target).to_le_bytes() && bytes[8..] == rest[..]),
             Query::Lea(target) => self.read(at, 7).is_some_and(|code| {
                 matches!(code[0], 0x48 | 0x4C)
                     && code[1] == 0x8D
@@ -486,7 +499,7 @@ impl Image {
             answers.changed |= left_out;
             hits
         };
-        let hits: Vec<usize> = saved.iter().map(|&hit| self.base + hit as usize).collect();
+        let hits: Vec<usize> = saved.iter().map(|&hit| self.at(hit)).collect();
         hits.iter().all(|&at| self.holds(query, at)).then_some(hits)
     }
 
@@ -506,7 +519,7 @@ impl Image {
         }
         let mut answers = lock(&self.index.answers);
         if answers.known.len() < ANSWERS_MAX || answers.known.contains_key(&query) {
-            let hits = hits.iter().map(|&at| (at - self.base) as u32).collect();
+            let hits = hits.iter().map(|&at| Rva((at - self.base) as u32)).collect();
             answers.known.insert(
                 query,
                 Answer {
@@ -534,10 +547,9 @@ impl Image {
         }
         let pointer = needle
             .first_chunk::<8>()
-            .and_then(|pointer| usize::from_le_bytes(*pointer).checked_sub(self.base))
-            .filter(|&target| target < self.size);
+            .and_then(|pointer| self.rva(usize::from_le_bytes(*pointer)));
         let query = match pointer {
-            Some(target) => Query::Pointed(target as u32, needle[8..].to_vec()),
+            Some(target) => Query::Pointed(target, needle[8..].to_vec()),
             None => Query::Find(needle.to_vec()),
         };
         self.answered(query, || self.search(needle))
@@ -706,12 +718,12 @@ impl Image {
             });
             return out;
         }
-        let Some(rva) = target.checked_sub(self.base).filter(|&rva| rva < self.size) else {
+        let Some(rva) = self.rva(target) else {
             return out;
         };
         let (query, table) = match refs {
-            Refs::Calls => (Query::Call(rva as u32), &self.index.calls),
-            Refs::Loads => (Query::Lea(rva as u32), &self.index.loads),
+            Refs::Calls => (Query::Call(rva), &self.index.calls),
+            Refs::Loads => (Query::Lea(rva), &self.index.loads),
         };
         if let Some(hits) = self.recall(&query) {
             return hits;
@@ -719,20 +731,20 @@ impl Image {
         let table = table.get_or_init(|| {
             let mut table = Vec::new();
             self.scan(refs, |site, to| {
-                if let Some(to) = to.checked_sub(self.base).filter(|&to| to < self.size) {
-                    table.push((to as u64) << 32 | (site - self.base) as u64);
+                if let Some(to) = self.rva(to) {
+                    table.push(u64::from(to.0) << 32 | (site - self.base) as u64);
                 }
             });
             table.sort_unstable();
             table.dedup();
             table
         });
-        let from = table.partition_point(|&entry| entry >> 32 < rva as u64);
+        let from = table.partition_point(|&entry| entry >> 32 < u64::from(rva.0));
         out.extend(
             table[from..]
                 .iter()
-                .take_while(|&&entry| entry >> 32 == rva as u64)
-                .map(|&entry| self.base + (entry as u32) as usize),
+                .take_while(|&&entry| entry >> 32 == u64::from(rva.0))
+                .map(|&entry| self.at(Rva(entry as u32))),
         );
         self.remember(query, &out);
         out
@@ -901,21 +913,21 @@ impl Image {
                                 break;
                             }
                             function += delta;
-                            out.push(function as u32);
+                            out.push(Rva(function as u32));
                             (delta, shift) = (0, 0);
                         }
                     }
                     out
                 });
                 let i = starts
-                    .partition_point(|&function| self.base + function as usize <= addr)
+                    .partition_point(|&function| self.at(function) <= addr)
                     .checked_sub(1)?;
                 let end = self.base
                     + starts
                         .get(i + 1)
-                        .map(|&next| next as usize)
+                        .map(|&next| next.0 as usize)
                         .or(self.code.map(|(_, end)| end))?;
-                return (addr < end).then_some((self.base + starts[i] as usize, end));
+                return (addr < end).then_some((self.at(starts[i]), end));
             }
         };
         let at = self.base + start;

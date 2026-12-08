@@ -3,6 +3,7 @@
 // See docs/re/messages.md.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -29,8 +30,8 @@ static SEND_BYTES: Trampoline<AsmShim> = Trampoline::new();
 static BODY: AtomicUsize = AtomicUsize::new(0);
 static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
 static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
-static CANCELLED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-static FLAGGED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static CANCELLED: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+static FLAGGED: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
 thread_local! {
     static FUTURE: Cell<usize> = const { Cell::new(0) };
@@ -47,6 +48,15 @@ struct Restore(&'static LocalKey<Cell<usize>>, usize);
 impl Drop for Restore {
     fn drop(&mut self) {
         self.0.set(self.1);
+    }
+}
+
+fn remember<T>(list: &Mutex<VecDeque<T>>, item: T) {
+    if let Ok(mut list) = list.lock() {
+        if list.len() == 64 {
+            list.pop_front();
+        }
+        list.push_back(item);
     }
 }
 
@@ -81,11 +91,8 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
             let message: Value = serde_json::from_str(&json).unwrap_or_default();
             // The poll sets the CreateMessage flags after this returns, so they are added to the POST body instead.
             let flags = message["flags"].as_u64().unwrap_or(0);
-            if let (true, Ok(mut flagged)) = (flags != 0, FLAGGED.lock()) {
-                if flagged.len() == 64 {
-                    flagged.remove(0);
-                }
-                flagged.push((nonce, flags));
+            if flags != 0 {
+                remember(&FLAGGED, (nonce, flags));
             }
             match message["content"].as_str() {
                 Some(content) => original(out, content.as_ptr(), content.len(), nonce),
@@ -94,12 +101,7 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
         }
         Ok(Some(Verdict::Drop)) => {
             // The echo is built after this call, so the outbox fails the send instead.
-            if let Ok(mut cancelled) = CANCELLED.lock() {
-                if cancelled.len() == 64 {
-                    cancelled.remove(0);
-                }
-                cancelled.push((channel, nonce));
-            }
+            remember(&CANCELLED, (channel, nonce));
             log("messages: a plugin cancelled a send");
             original(out, text, len, nonce)
         }
@@ -258,7 +260,7 @@ extern "C" fn edit(
             let nonce = json["nonce"].as_str().and_then(|nonce| nonce.parse::<u64>().ok());
             let flags = FLAGGED.lock().ok().and_then(|mut flagged| {
                 let at = flagged.iter().position(|&(other, _)| Some(other) == nonce)?;
-                Some(flagged.remove(at).1)
+                flagged.remove(at).map(|(_, flags)| flags)
             });
             if let Some(flags) = flags {
                 json["flags"] = (json["flags"].as_u64().unwrap_or(0) | flags).into();

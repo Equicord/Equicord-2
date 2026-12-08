@@ -987,9 +987,24 @@ mod tests {
         identity(&image).map(|identity| identity.build)
     }
 
-    fn scratch(test: &str, text: &str) -> Target {
+    fn scratch_folder() -> std::path::PathBuf {
         let folder = std::env::temp_dir().join(format!("equicord-pins-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn fresh_folder(test: &str) -> std::path::PathBuf {
+        let folder = scratch_folder().join(test);
+        match std::fs::remove_dir_all(&folder) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => panic!("{}: {error}", folder.display()),
+            _ => {}
+        }
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    fn scratch(test: &str, text: &str) -> Target {
+        let folder = scratch_folder();
         let path = folder.join(format!("{test}.txt"));
         std::fs::write(&path, text).unwrap();
         Target {
@@ -1451,8 +1466,7 @@ b.other = 0x4
 
     #[test]
     fn the_values_other_builds_pin_come_from_the_files_of_the_same_platform() {
-        let folder = std::env::temp_dir().join(format!("equicord-pins-known-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = fresh_folder("known");
         std::fs::write(
             folder.join("made-up-1.txt"),
             "a.field_offset = 0x20\na.store = 0x5 # by hand\n",
@@ -1475,6 +1489,7 @@ b.other = 0x4
                 ("a.store".to_owned(), names(&["0x5"])),
             ])
         );
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

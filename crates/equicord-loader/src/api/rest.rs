@@ -281,7 +281,7 @@ mod native {
 
     static NATIVE: OnceLock<Result<Native, String>> = OnceLock::new();
     static IMAGE: OnceLock<(usize, usize)> = OnceLock::new();
-    static SPAWN_TRAMP: Trampoline<Spawn> = Trampoline::new();
+    static SPAWN_TRAMP: Trampoline<SpawnWidest> = Trampoline::new();
     // Pointer to the shared client state Arc, kept alive by one strong count.
     static CORE: AtomicUsize = AtomicUsize::new(0);
     static REFUSAL_LOGGED: LogOnce = LogOnce::new();
@@ -913,7 +913,7 @@ mod native {
         })
     }
 
-    type Spawn = extern "C-unwind" fn(*const usize, usize, usize, usize, usize, usize) -> usize;
+    type SpawnWidest = extern "C-unwind" fn(*const usize, usize, usize, usize, usize, usize) -> usize;
 
     extern "C-unwind" fn spawn_detour(
         core: *const usize,

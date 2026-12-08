@@ -19,7 +19,6 @@ const EQ_ID_HASH: u64 = 0x45717569636f7264;
 const EQ_SECTION_HASH: u64 = 0x53514569636f7264;
 const SECTION_ARGUMENTS: usize = 6;
 
-static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static PAGE_AT: AtomicUsize = AtomicUsize::new(0);
 static SECTION_TRAMP: Trampoline<unsafe extern "C" fn(usize, *mut u8, usize, usize, usize, usize) -> usize> =
     Trampoline::new();
@@ -171,7 +170,7 @@ extern "C" fn eq_section_render(
     window: *mut core::ffi::c_void,
     cx: *const *mut core::ffi::c_void,
 ) -> *mut u8 {
-    let g = gpui::Gpui::new(IMAGE_BASE.load(Ordering::Relaxed));
+    let g = gpui::Gpui;
     // SAFETY: the settings locator found the active-page field used by the detour.
     let page = unsafe { *view.add(PAGE_AT.load(Ordering::Relaxed)) };
     // SAFETY: the section's context argument starts with the app pointer.
@@ -462,7 +461,6 @@ pub struct Installed {
 }
 
 pub fn install(image: &Image) -> Result<Installed, String> {
-    IMAGE_BASE.store(image.base, Ordering::Relaxed);
     let developer_mode = gpui::anchor(image, b"set-devmode")?;
     let sidebar = gpui::sidebar(image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon))?;
     if sidebar.last_native_page >= FIRST_PAGE {

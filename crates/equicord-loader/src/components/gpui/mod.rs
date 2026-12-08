@@ -832,10 +832,6 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
 pub struct Gpui;
 
 impl Gpui {
-    pub fn new(_base: usize) -> Gpui {
-        Gpui
-    }
-
     fn callback(&self, target: *mut u8, action: [usize; 3], vtable: &'static CallbackVtable) {
         let controls = &CONTROLS.get().unwrap().builders;
         // SAFETY: Phoenix allocates and later drops this Rc using its own allocator.

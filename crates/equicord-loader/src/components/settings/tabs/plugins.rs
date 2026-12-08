@@ -58,6 +58,25 @@ const STATUSES: [Choice; 4] = [
 static RESTART: AtomicBool = AtomicBool::new(false);
 static SEARCH: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<&'static str> = Mutex::new(SHOW_ALL);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Status {
+    All,
+    Enabled,
+    Disabled,
+    UserPlugins,
+}
+
+impl Status {
+    fn named(value: &str) -> Self {
+        match value {
+            SHOW_ENABLED => Self::Enabled,
+            SHOW_DISABLED => Self::Disabled,
+            SHOW_USERPLUGINS => Self::UserPlugins,
+            _ => Self::All,
+        }
+    }
+}
 static TAGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 use crate::components::gpui::intern;
@@ -382,12 +401,12 @@ pub(super) fn card(g: &Gpui, plugin: &'static Plugin) -> Div {
     })
 }
 
-fn shown(plugin: &Plugin, enabled: bool, search: &str, status: &str, tags: &[&str]) -> bool {
+fn shown(plugin: &Plugin, enabled: bool, search: &str, status: Status, tags: &[&str]) -> bool {
     let state = match status {
-        SHOW_ENABLED => enabled,
-        SHOW_DISABLED => !enabled,
-        SHOW_USERPLUGINS => plugin.userplugin,
-        _ => true,
+        Status::All => true,
+        Status::Enabled => enabled,
+        Status::Disabled => !enabled,
+        Status::UserPlugins => plugin.userplugin,
     };
     if !state || tags.iter().any(|tag| !plugin.tags.contains(tag)) {
         return false;
@@ -405,7 +424,7 @@ fn shown(plugin: &Plugin, enabled: bool, search: &str, status: &str, tags: &[&st
 
 fn grid(g: &Gpui, mut page: Div, required: bool) -> Div {
     let search = crate::utils::sync::lock(&SEARCH).clone();
-    let status = *crate::utils::sync::lock(&STATUS);
+    let status = Status::named(*crate::utils::sync::lock(&STATUS));
     let tags = crate::utils::sync::lock(&TAGS).clone();
     let plugins: Vec<_> = plugins::all()
         .into_iter()
@@ -722,10 +741,10 @@ mod tests {
     #[test]
     fn search_matches_name_acronym_and_description() {
         for search in ["", "better", "Better Folders", "bf", "SIDEBAR", "server folders"] {
-            assert!(shown(&PLUGIN, true, search, SHOW_ALL, &[]), "{search}");
+            assert!(shown(&PLUGIN, true, search, Status::All, &[]), "{search}");
         }
         for search in ["bfx", "folders better", "Servers"] {
-            assert!(!shown(&PLUGIN, true, search, SHOW_ALL, &[]), "{search}");
+            assert!(!shown(&PLUGIN, true, search, Status::All, &[]), "{search}");
         }
     }
 
@@ -735,16 +754,21 @@ mod tests {
             userplugin: true,
             ..PLUGIN
         };
-        assert!(shown(&PLUGIN, true, "", SHOW_ENABLED, &[]));
-        assert!(!shown(&PLUGIN, false, "", SHOW_ENABLED, &[]));
-        assert!(shown(&PLUGIN, false, "", SHOW_DISABLED, &[]));
-        assert!(!shown(&PLUGIN, true, "", SHOW_DISABLED, &[]));
-        assert!(!shown(&PLUGIN, true, "", SHOW_USERPLUGINS, &[]));
-        assert!(shown(&user, false, "", SHOW_USERPLUGINS, &[]));
-        assert!(shown(&PLUGIN, true, "", SHOW_ALL, &["Servers"]));
-        assert!(shown(&PLUGIN, true, "", SHOW_ALL, &["Servers", "Organisation"]));
-        assert!(!shown(&PLUGIN, true, "", SHOW_ALL, &["Chat"]));
-        assert!(!shown(&PLUGIN, true, "", SHOW_ALL, &["Servers", "Chat"]));
-        assert!(!shown(&PLUGIN, true, "zzz", SHOW_ALL, &["Servers"]));
+        assert!(shown(&PLUGIN, true, "", Status::Enabled, &[]));
+        assert!(!shown(&PLUGIN, false, "", Status::Enabled, &[]));
+        assert!(shown(&PLUGIN, false, "", Status::Disabled, &[]));
+        assert!(!shown(&PLUGIN, true, "", Status::Disabled, &[]));
+        assert!(!shown(&PLUGIN, true, "", Status::UserPlugins, &[]));
+        assert!(shown(&user, false, "", Status::UserPlugins, &[]));
+        assert!(shown(&PLUGIN, true, "", Status::All, &["Servers"]));
+        assert!(shown(&PLUGIN, true, "", Status::All, &["Servers", "Organisation"]));
+        assert!(!shown(&PLUGIN, true, "", Status::All, &["Chat"]));
+        assert!(!shown(&PLUGIN, true, "", Status::All, &["Servers", "Chat"]));
+        assert!(!shown(&PLUGIN, true, "zzz", Status::All, &["Servers"]));
+        use Status::{All, Disabled, Enabled, UserPlugins};
+        assert_eq!(
+            STATUSES.map(|choice| Status::named(choice.value)),
+            [All, Enabled, Disabled, UserPlugins]
+        );
     }
 }

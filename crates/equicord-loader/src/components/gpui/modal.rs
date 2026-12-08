@@ -654,11 +654,7 @@ unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_
     let (name, content) = lock(&SHOWN).unwrap_or(("", |g, _| g.div()));
     let mut modal = ModalBuffer([0; 0x400]);
     let mut built = ModalBuffer([0; 0x400]);
-    RENDER_APP.store(_app as usize, Ordering::Relaxed);
-    RENDER_WINDOW.store(window as usize, Ordering::Relaxed);
-    let mut body = super::render_with_app(_app, || content(&Gpui, name));
-    RENDER_APP.store(0, Ordering::Relaxed);
-    RENDER_WINDOW.store(0, Ordering::Relaxed);
+    let mut body = with_window(_app, window, || super::render_with_app(_app, || content(&Gpui, name)));
     // SAFETY: the Modal builders move their inputs; both buffers fit the Modal.
     unsafe {
         let new: extern "C" fn(*mut u8, *const SharedString) = transmute(views.modal_new);
@@ -2173,12 +2169,10 @@ fn entity_read() -> Option<&'static EntityRead> {
 
 // For a settings page that uses text inputs, like our modal does.
 pub fn with_window<R>(app: *mut c_void, window: *mut c_void, render: impl FnOnce() -> R) -> R {
-    RENDER_APP.store(app as usize, Ordering::Relaxed);
-    RENDER_WINDOW.store(window as usize, Ordering::Relaxed);
-    let rendered = render();
-    RENDER_APP.store(0, Ordering::Relaxed);
-    RENDER_WINDOW.store(0, Ordering::Relaxed);
-    rendered
+    super::scoped(
+        &[(&RENDER_APP, app as usize), (&RENDER_WINDOW, window as usize)],
+        render,
+    )
 }
 
 pub fn remember_workspace(view: *const u8, app: *mut c_void) {

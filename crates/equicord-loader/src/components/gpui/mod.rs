@@ -113,17 +113,17 @@ unsafe extern "C" fn on_button_for(
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    CLICK_APP.store(app as usize, Ordering::Relaxed);
-    // SAFETY: our GPUI closure captures a click handler and the &'static str it is called with.
-    unsafe {
-        let [click, arg, len] = *action;
-        let click: fn(&'static str) = transmute(click);
-        click(std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-            arg as *const u8,
-            len,
-        )));
-    }
-    CLICK_APP.store(0, Ordering::Relaxed);
+    scoped(&[(&CLICK_APP, app as usize)], || {
+        // SAFETY: our GPUI closure captures a click handler and the &'static str it is called with.
+        unsafe {
+            let [click, arg, len] = *action;
+            let click: fn(&'static str) = transmute(click);
+            click(std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                arg as *const u8,
+                len,
+            )));
+        }
+    });
 }
 
 struct Controls {
@@ -178,10 +178,23 @@ static IMAGE_SKIP_LOGGED: crate::LogOnce = crate::LogOnce::new();
 pub use modal::with_window;
 
 pub fn render_with_app<R>(app: *mut c_void, render: impl FnOnce() -> R) -> R {
-    IMAGE_APP.store(app as usize, Ordering::Relaxed);
-    let rendered = render();
-    IMAGE_APP.store(0, Ordering::Relaxed);
-    rendered
+    scoped(&[(&IMAGE_APP, app as usize)], render)
+}
+
+fn scoped<R>(values: &[(&AtomicUsize, usize)], run: impl FnOnce() -> R) -> R {
+    struct Restore<'a>(&'a [(&'a AtomicUsize, usize)]);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            for (cell, _) in self.0 {
+                cell.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    for (cell, value) in values {
+        cell.store(*value, Ordering::Relaxed);
+    }
+    let _restore = Restore(values);
+    run()
 }
 
 // Native text borrows its string for as long as Phoenix keeps the element.

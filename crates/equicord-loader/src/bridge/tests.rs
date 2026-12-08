@@ -1,7 +1,9 @@
 use std::sync::mpsc::Receiver;
 
+use discord_types::shared::channel::ChannelType;
 use discord_types::shared::gateway;
 use discord_types::shared::message::{MessageFlags, MessageType};
+use discord_types::shared::relationship::RelationshipType;
 
 use super::engine::Engine;
 use super::*;
@@ -1364,17 +1366,20 @@ fn relationship_notifier_toasts_removals_offline_and_live() {
     .unwrap();
     rig.builtin("RelationshipNotifier");
     rig.after(gateway::READY, r#"{"user":{"id":"5"}}"#);
+    let group = u8::from(ChannelType::GroupDm);
+    let friend = u8::from(RelationshipType::Friend);
+    let incoming = u8::from(RelationshipType::IncomingRequest);
     let bodies = [
         json!({ "id": "5", "username": "me" }),
         json!([{ "id": "11", "name": "Kept Server" }, { "id": "12", "name": "New Server" }]),
         json!([
-            { "id": "21", "type": 3, "name": null, "recipients": [{ "username": "a" }, { "username": "b" }] },
+            { "id": "21", "type": group, "name": null, "recipients": [{ "username": "a" }, { "username": "b" }] },
             { "id": "22", "type": 1, "recipients": [{ "username": "c" }] },
         ]),
         json!([
-            { "id": "31", "type": 1, "user": { "username": "kept" } },
-            { "id": "41", "type": 1, "user": { "username": "accepted" } },
-            { "id": "42", "type": 3, "user": { "username": "asking" } },
+            { "id": "31", "type": friend, "user": { "username": "kept" } },
+            { "id": "41", "type": friend, "user": { "username": "accepted" } },
+            { "id": "42", "type": incoming, "user": { "username": "asking" } },
         ]),
     ];
     for (id, body) in (1..).zip(bodies) {
@@ -1407,8 +1412,14 @@ fn relationship_notifier_toasts_removals_offline_and_live() {
     rig.after(gateway::GUILD_DELETE, r#"{"id":"11"}"#);
     rig.after(gateway::GUILD_CREATE, r#"{"id":"13","properties":{"name":"Joined"}}"#);
     rig.after(gateway::GUILD_DELETE, r#"{"id":"13"}"#);
-    rig.after(gateway::RELATIONSHIP_REMOVE, r#"{"id":"31","type":1}"#);
-    rig.after(gateway::RELATIONSHIP_REMOVE, r#"{"id":"42","type":3}"#);
+    rig.after(
+        gateway::RELATIONSHIP_REMOVE,
+        &json!({ "id": "31", "type": friend }).to_string(),
+    );
+    rig.after(
+        gateway::RELATIONSHIP_REMOVE,
+        &json!({ "id": "42", "type": incoming }).to_string(),
+    );
     rig.after(
         gateway::CHANNEL_RECIPIENT_REMOVE,
         r#"{"channel_id":"21","user":{"id":"6"}}"#,
@@ -1417,9 +1428,15 @@ fn relationship_notifier_toasts_removals_offline_and_live() {
         gateway::CHANNEL_RECIPIENT_REMOVE,
         r#"{"channel_id":"21","user":{"id":"5"}}"#,
     );
-    rig.after(gateway::CHANNEL_DELETE, r#"{"id":"21","type":3}"#);
+    rig.after(
+        gateway::CHANNEL_DELETE,
+        &json!({ "id": "21", "type": group }).to_string(),
+    );
     settings_model::set("plugins.RelationshipNotifier.friends", false);
-    rig.after(gateway::RELATIONSHIP_REMOVE, r#"{"id":"41","type":1}"#);
+    rig.after(
+        gateway::RELATIONSHIP_REMOVE,
+        &json!({ "id": "41", "type": friend }).to_string(),
+    );
     settings_model::set("plugins.RelationshipNotifier.friends", true);
     assert_eq!(
         std::mem::take(&mut *TOASTS.lock().unwrap()),

@@ -11,7 +11,29 @@ struct Site {
     replace: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Bytes {
+    Original,
+    Replaced,
+}
+
+impl Bytes {
+    fn wanted(enabled: bool) -> Bytes {
+        match enabled {
+            true => Bytes::Replaced,
+            false => Bytes::Original,
+        }
+    }
+}
+
 impl Site {
+    fn bytes(&self, which: Bytes) -> &[u8] {
+        match which {
+            Bytes::Original => &self.original,
+            Bytes::Replaced => &self.replace,
+        }
+    }
+
     fn span(&self) -> Span {
         Span {
             addr: self.addr,
@@ -23,7 +45,7 @@ impl Site {
 struct Patched {
     plugin: String,
     sites: Vec<Site>,
-    applied: bool,
+    written: Bytes,
 }
 
 static PATCHED: Mutex<Vec<Patched>> = Mutex::new(Vec::new());
@@ -292,31 +314,24 @@ fn locate(image: &Image, patch: &Value, taken: &[Span]) -> Result<Site, String> 
     })
 }
 
-fn write(patched: &mut Patched, applied: bool) -> Result<(), String> {
-    if patched.applied == applied {
+fn write(patched: &mut Patched, to: Bytes) -> Result<(), String> {
+    if patched.written == to {
         return Ok(());
-    }
-    fn bytes(site: &Site, applied: bool) -> &[u8] {
-        if applied {
-            &site.replace
-        } else {
-            &site.original
-        }
     }
     for (written, site) in patched.sites.iter().enumerate() {
         // SAFETY: the site was matched in the host's code and the bytes are as long as the original.
-        if unsafe { crate::utils::sys::write_code(site.addr, bytes(site, applied)) } {
+        if unsafe { crate::utils::sys::write_code(site.addr, site.bytes(to)) } {
             continue;
         }
         let mut restored = true;
         for earlier in patched.sites[..written].iter().rev() {
             // SAFETY: the same site, given back the bytes it held before this call.
-            restored &= unsafe { crate::utils::sys::write_code(earlier.addr, bytes(earlier, !applied)) };
+            restored &= unsafe { crate::utils::sys::write_code(earlier.addr, earlier.bytes(patched.written)) };
         }
         let rollback = if restored { "" } else { ", rollback incomplete" };
         return Err(format!("write at {:#x} failed{rollback}", site.addr));
     }
-    patched.applied = applied;
+    patched.written = to;
     Ok(())
 }
 
@@ -324,7 +339,7 @@ fn write(patched: &mut Patched, applied: bool) -> Result<(), String> {
 pub fn load(image: &Image, plugin: &str, patches: &[Value], enabled: bool) -> Option<String> {
     let mut all = PATCHED.lock().ok()?;
     if let Some(index) = all.iter().position(|patched| patched.plugin == plugin) {
-        if let Err(err) = write(&mut all[index], false) {
+        if let Err(err) = write(&mut all[index], Bytes::Original) {
             return Some(format!("{plugin}: old patches still applied, {err}"));
         }
         all.remove(index);
@@ -356,9 +371,9 @@ pub fn load(image: &Image, plugin: &str, patches: &[Value], enabled: bool) -> Op
     let mut patched = Patched {
         plugin: plugin.to_owned(),
         sites,
-        applied: false,
+        written: Bytes::Original,
     };
-    let written = write(&mut patched, enabled);
+    let written = write(&mut patched, Bytes::wanted(enabled));
     all.push(patched);
     match written {
         Ok(()) => (!status.is_empty()).then(|| format!("{plugin}: {}", status.join("; "))),
@@ -371,7 +386,7 @@ pub fn toggle(plugin: &str, enabled: bool) {
     let Some(patched) = all.iter_mut().find(|patched| patched.plugin == plugin) else {
         return;
     };
-    let written = write(patched, enabled);
+    let written = write(patched, Bytes::wanted(enabled));
     drop(all);
     if let Err(err) = written {
         crate::log(&format!("{plugin}: patches left as they were, {err}"));
@@ -382,7 +397,7 @@ pub fn toggle(plugin: &str, enabled: bool) {
 mod tests {
     use serde_json::json;
 
-    use super::{anchored, guards_the_load, hex, locate, owner, Patched, Site, Span};
+    use super::{anchored, guards_the_load, hex, locate, owner, Bytes, Patched, Site, Span};
     use crate::utils::image::Image;
     use crate::utils::pins::{Byte, Pins};
 
@@ -416,12 +431,12 @@ mod tests {
             Patched {
                 plugin: "First".to_owned(),
                 sites: vec![site(0x1000, 2)],
-                applied: true,
+                written: Bytes::Replaced,
             },
             Patched {
                 plugin: "Second".to_owned(),
                 sites: vec![site(0x2000, 5), site(0x3000, 1)],
-                applied: false,
+                written: Bytes::Original,
             },
         ];
         let span = |addr, len| Span { addr, len };
@@ -451,10 +466,13 @@ mod tests {
                 site(code + 2, &[0x75], &[0xEB]),
                 site(UNMAPPED, &[0x75], &[0xEB]),
             ],
-            applied: false,
+            written: Bytes::Original,
         };
-        assert_eq!(super::write(&mut patched, true), Err("write at 0x8 failed".to_owned()));
-        assert!(!patched.applied);
+        assert_eq!(
+            super::write(&mut patched, Bytes::Replaced),
+            Err("write at 0x8 failed".to_owned())
+        );
+        assert_eq!(patched.written, Bytes::Original);
         // SAFETY: the four bytes written above.
         assert_eq!(
             unsafe { std::slice::from_raw_parts(code as *const u8, 4) },
@@ -462,7 +480,7 @@ mod tests {
         );
 
         patched.sites.pop();
-        assert_eq!(super::write(&mut patched, true), Ok(()));
+        assert_eq!(super::write(&mut patched, Bytes::Replaced), Ok(()));
         // SAFETY: the same four bytes.
         assert_eq!(
             unsafe { std::slice::from_raw_parts(code as *const u8, 4) },

@@ -2,6 +2,7 @@
 // before a socket opens. Only dedicated analytics subdomains, never the shared API host.
 // Phoenix resolves hosts through the platform getaddrinfo: ws2_32 on Windows, libc on Linux.
 
+use std::borrow::Cow;
 use std::ffi::{c_char, c_int, c_void, CStr};
 
 use crate::api::settings_model::{self, Choices, Literal, Setting, ANALYTICS};
@@ -88,7 +89,7 @@ fn is_analytics_host(host: &str) -> bool {
 /// # Safety
 ///
 /// `result` is null or a valid out pointer.
-unsafe fn refused(host: impl FnOnce() -> String, result: *mut *mut c_void) -> bool {
+unsafe fn refused<'a>(host: impl FnOnce() -> Cow<'a, str>, result: *mut *mut c_void) -> bool {
     let refused = settings_model::get(ANALYTICS.key) && is_analytics_host(&host());
     if refused && !result.is_null() {
         *result = std::ptr::null_mut();
@@ -103,7 +104,7 @@ extern "C" fn getaddrinfo_detour(
     result: *mut *mut c_void,
 ) -> c_int {
     // SAFETY: getaddrinfo's node name is a NUL-terminated C string when non-null, and its result a valid out pointer.
-    if !node.is_null() && unsafe { refused(|| CStr::from_ptr(node).to_string_lossy().into_owned(), result) } {
+    if !node.is_null() && unsafe { refused(|| CStr::from_ptr(node).to_string_lossy(), result) } {
         return HOST_NOT_FOUND;
     }
     // SAFETY: set before the entry is patched.
@@ -125,7 +126,9 @@ extern "C" fn getaddrinfow_detour(
             len += 1;
         }
         // SAFETY: len counts the code units up to the terminator.
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(node, len) })
+        Cow::Owned(String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(node, len)
+        }))
     };
     // SAFETY: ppResult is a valid out pointer per the GetAddrInfoW contract.
     if !node.is_null() && unsafe { refused(host, result) } {

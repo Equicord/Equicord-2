@@ -93,7 +93,11 @@ static MODALS: OnceLock<Modals> = OnceLock::new();
 static CONFIRM: OnceLock<Confirm> = OnceLock::new();
 static VIEWS: OnceLock<Views> = OnceLock::new();
 // Mana Button tooltip text (Option<SharedString>) and position (Option<u8>) offsets.
-static TOOLTIP: OnceLock<(usize, usize)> = OnceLock::new();
+static TOOLTIP: OnceLock<Tooltip> = OnceLock::new();
+struct Tooltip {
+    text: usize,
+    position: usize,
+}
 // Phoenix's account window scope key fn: {app, entity id} -> (u64, u64) in rax:rdx.
 static SCOPE: OnceLock<usize> = OnceLock::new();
 // The profile card's View Full Profile: the app API slot that opens a user's full
@@ -1055,7 +1059,7 @@ fn profile_slot(image: &Image, api: usize, wrapper: usize, args: [Register; 4]) 
 
 // Discord sets a tooltip on the devtools "Already subscribed" button with
 // tooltip_text then tooltip; their stores give the field offsets.
-fn prepare_tooltip(image: &Image) -> Result<(usize, usize), String> {
+fn prepare_tooltip(image: &Image) -> Result<Tooltip, String> {
     let (args, _) = abi(image);
     let site = anchor(image, b"DESKTOP_DEVTOOLS_PAYMENT_FLOW_ALREADY_SUBSCRIBED")?;
     let calls = direct_calls(image, site, 0x70, false)?;
@@ -1077,7 +1081,7 @@ fn prepare_tooltip(image: &Image) -> Result<(usize, usize), String> {
         })
         .map(|ins| ins.memory_displacement64() as usize);
     match (text, position) {
-        (Some(text), Some(position)) => Ok((text, position)),
+        (Some(text), Some(position)) => Ok(Tooltip { text, position }),
         _ => Err("tooltip fields missing".to_owned()),
     }
 }
@@ -2366,7 +2370,10 @@ impl Gpui {
         text: &'static str,
         user: u64,
     ) -> Option<Div> {
-        let &(tooltip, position) = TOOLTIP.get()?;
+        let &Tooltip {
+            text: tooltip,
+            position,
+        } = TOOLTIP.get()?;
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
         if tooltip + size_of::<SharedString>() > builders.button_size || position >= builders.button_size {
@@ -2523,7 +2530,7 @@ mod tests {
         pins.address("builder", m.builder);
         pins.pin("body_offset", Offset(m.body));
 
-        let (text, position) = prepare_tooltip(&image).unwrap_or_else(|refusal| refused("tooltip", refusal));
+        let Tooltip { text, position } = prepare_tooltip(&image).unwrap_or_else(|refusal| refused("tooltip", refusal));
         pins.pin("tooltip.text_offset", Offset(text));
         pins.pin("tooltip.position_offset", Offset(position));
 

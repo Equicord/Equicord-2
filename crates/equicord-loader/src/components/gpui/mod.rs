@@ -116,19 +116,39 @@ struct Controls {
 static CONTROLS: OnceLock<Controls> = OnceLock::new();
 // StyleRefinement::default and the Interactivity hover_style, hitbox behaviour and
 // scroll_offset offsets. See docs/re/hover.md and docs/re/select.md.
-static HOVER: OnceLock<(usize, usize, usize, Option<usize>)> = OnceLock::new();
+static HOVER: OnceLock<Hover> = OnceLock::new();
 // Deferred's into_any and the Div's Interactivity box offset. See docs/re/select.md.
-static OVERLAY: OnceLock<(usize, usize)> = OnceLock::new();
+static OVERLAY: OnceLock<Overlay> = OnceLock::new();
 // Interactivity mouse_down_listeners and element_id offsets, the Window rendered view stack
 // (ptr, len) offsets and App::notify. See docs/re/select.md.
 static DISMISS: OnceLock<(usize, usize, [usize; 2], usize)> = OnceLock::new();
 const STYLE_REFINEMENT_SIZE: usize = 0x280;
 // App's clipboard read, ClipboardItem::text and the drops of the item and the text.
-static CLIPBOARD: OnceLock<(usize, usize, [usize; 2], [usize; 2])> = OnceLock::new();
+static CLIPBOARD: OnceLock<Clipboard> = OnceLock::new();
 // Mana Button icon (Option<IconName> u16) and disabled offsets, Switch disabled offset,
 // and every IconName path with its id.
-static BUTTON_FIELDS: OnceLock<(usize, usize)> = OnceLock::new();
+static BUTTON_FIELDS: OnceLock<ButtonFields> = OnceLock::new();
 static SWITCH_DISABLED: OnceLock<usize> = OnceLock::new();
+struct Hover {
+    default: usize,
+    style: usize,
+    behaviour: usize,
+    scroll: Option<usize>,
+}
+struct Overlay {
+    into_any: usize,
+    interactivity: usize,
+}
+struct Clipboard {
+    read: usize,
+    text: usize,
+    item_drops: [usize; 2],
+    text_drops: [usize; 2],
+}
+struct ButtonFields {
+    icon: usize,
+    disabled: usize,
+}
 static ICONS: OnceLock<Vec<(String, u16)>> = OnceLock::new();
 static CLICK_APP: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_APP: AtomicUsize = AtomicUsize::new(0);
@@ -158,7 +178,7 @@ pub fn intern(text: String) -> &'static str {
     }
 }
 
-fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize; 2]), String> {
+fn prepare_clipboard(image: &Image) -> Result<Clipboard, String> {
     let calls = |function: usize| -> Vec<usize> {
         image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {
             direct_calls(image, start, end - start, false).unwrap_or_default()
@@ -277,10 +297,16 @@ fn prepare_clipboard(image: &Image) -> Result<(usize, usize, [usize; 2], [usize;
         })
         .chain(from_paste_error)
         .collect();
-    crate::utils::image::unique(found, "clipboard read")
+    let (read, text, item_drops, text_drops) = crate::utils::image::unique(found, "clipboard read")?;
+    Ok(Clipboard {
+        read,
+        text,
+        item_drops,
+        text_drops,
+    })
 }
 
-fn prepare_hover(image: &Image, text_block: usize) -> Result<(usize, usize, usize, Option<usize>), String> {
+fn prepare_hover(image: &Image, text_block: usize) -> Result<Hover, String> {
     let (_, args) = locate::abi(image);
     let calls = |function: usize| -> Vec<usize> {
         image.function_bounds(function).map_or_else(Vec::new, |(start, end)| {
@@ -382,10 +408,15 @@ fn prepare_hover(image: &Image, text_block: usize) -> Result<(usize, usize, usiz
     if offset + 8 > size_of::<Svg>() {
         return Err("hover style outside the svg".to_owned());
     }
-    Ok((default, offset, behaviour, scroll))
+    Ok(Hover {
+        default,
+        style: offset,
+        behaviour,
+        scroll,
+    })
 }
 
-fn prepare_overlay(image: &Image, style_mut: usize) -> Result<(usize, usize), String> {
+fn prepare_overlay(image: &Image, style_mut: usize) -> Result<Overlay, String> {
     // Phoenix calls deferred() out of line once and boxes the result right after.
     let sites: Vec<usize> = image
         .locations_at_column(b"elements/deferred.rs", 27)
@@ -413,7 +444,10 @@ fn prepare_overlay(image: &Image, style_mut: usize) -> Result<(usize, usize), St
         .map(|ins| ins.memory_displacement64() as usize)
         .collect();
     match loads[..] {
-        [.., interactivity, _] if interactivity + 8 <= size_of::<Div>() => Ok((into_any, interactivity)),
+        [.., interactivity, _] if interactivity + 8 <= size_of::<Div>() => Ok(Overlay {
+            into_any,
+            interactivity,
+        }),
         _ => Err("Div style accessor changed".to_owned()),
     }
 }
@@ -568,7 +602,7 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
     Ok((mouse_down, element_id, views, notify))
 }
 
-fn prepare_button_fields(image: &Image, button_size: usize) -> Result<(usize, usize), String> {
+fn prepare_button_fields(image: &Image, button_size: usize) -> Result<ButtonFields, String> {
     let stack = |ins: &Instruction| matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP);
     // icon_button(id, IconName, label) right after a translated label: the sessions page's
     // log out button, and the Clear button (its English label sits right before its key).
@@ -645,7 +679,7 @@ fn prepare_button_fields(image: &Image, button_size: usize) -> Result<(usize, us
     if icon + 2 > button_size || disabled >= button_size {
         return Err("button icon or disabled field outside the button".to_owned());
     }
-    Ok((icon, disabled))
+    Ok(ButtonFields { icon, disabled })
 }
 
 // Switch::new clears the two flags after the checked byte with one word store; disabled is the first.
@@ -877,7 +911,7 @@ impl Gpui {
 
     // Only inside a button_for click, which provides the app.
     pub fn clipboard_text(&self) -> Option<String> {
-        let &(read, text, item_drops, text_drops) = CLIPBOARD.get()?;
+        let clipboard = CLIPBOARD.get()?;
         let app = CLICK_APP.load(Ordering::Relaxed);
         if app == 0 {
             return None;
@@ -887,22 +921,22 @@ impl Gpui {
         // None is a first word of usize::MAX. Phoenix's own drops free the item and text,
         // since only Phoenix's allocator can.
         unsafe {
-            let read: extern "C" fn(*mut [usize; 3], usize) = transmute(read);
+            let read: extern "C" fn(*mut [usize; 3], usize) = transmute(clipboard.read);
             read(&mut item, app);
             if item[0] == usize::MAX {
                 return None;
             }
-            let text: extern "C" fn(*mut [usize; 3], *const [usize; 3]) = transmute(text);
+            let text: extern "C" fn(*mut [usize; 3], *const [usize; 3]) = transmute(clipboard.text);
             text(&mut string, &item);
             let pasted = (string[0] != usize::MAX).then(|| {
                 let pasted =
                     String::from_utf8_lossy(std::slice::from_raw_parts(string[1] as *const u8, string[2])).into_owned();
-                for drop in text_drops {
+                for drop in clipboard.text_drops {
                     transmute::<usize, extern "C" fn(*mut [usize; 3])>(drop)(&mut string);
                 }
                 pasted
             });
-            for drop in item_drops {
+            for drop in clipboard.item_drops {
                 transmute::<usize, extern "C" fn(*mut [usize; 3])>(drop)(&mut item);
             }
             pasted
@@ -980,10 +1014,10 @@ impl Gpui {
             if let (true, Some(at)) = (wide, controls.button_wide) {
                 button.0[at] = 1;
             }
-            if let (Some(icon), Some(&(at, _))) = (icon, BUTTON_FIELDS.get()) {
+            if let (Some(icon), Some(&ButtonFields { icon: at, .. })) = (icon, BUTTON_FIELDS.get()) {
                 button.0[at..at + 2].copy_from_slice(&icon.to_le_bytes());
             }
-            if let (true, Some(&(_, at))) = (disabled, BUTTON_FIELDS.get()) {
+            if let (true, Some(&ButtonFields { disabled: at, .. })) = (disabled, BUTTON_FIELDS.get()) {
                 button.0[at] = 1;
             }
             if !disabled {
@@ -1105,7 +1139,13 @@ impl Gpui {
             style.put(style.layout.text_color, 1u32);
             style.put(style.layout.text_color + 4, [0.0f32, 0.0, 1.0, 1.0]);
             layout(&style);
-            if let (Some(color), Some(&(default, offset, _, _))) = (hover, HOVER.get()) {
+            if let (
+                Some(color),
+                Some(&Hover {
+                    default, style: offset, ..
+                }),
+            ) = (hover, HOVER.get())
+            {
                 // gpui owns the Box<StyleRefinement> and frees it with the element.
                 let allocate: extern "C" fn(usize, usize) -> *mut u8 = transmute(controls.allocate);
                 let default: extern "C" fn(*mut u8) = transmute(default);
@@ -1464,12 +1504,12 @@ mod tests {
                 continue;
             };
             let basics = locate::basics(&image, anchor(&image, b"set-devmode").unwrap()).unwrap();
-            let (default, style, behaviour, scroll) = prepare_hover(&image, basics.text_block).unwrap();
+            let hover = prepare_hover(&image, basics.text_block).unwrap();
             let mut pins = Pins::open(&image, "gpui.hover");
-            pins.address("default_style", default);
-            pins.pin("style_offset", Offset(style));
-            pins.pin("behaviour_offset", Offset(behaviour));
-            pins.pin("scroll_offset", scroll.map(Offset));
+            pins.address("default_style", hover.default);
+            pins.pin("style_offset", Offset(hover.style));
+            pins.pin("behaviour_offset", Offset(hover.behaviour));
+            pins.pin("scroll_offset", hover.scroll.map(Offset));
         }
     }
 
@@ -1527,10 +1567,10 @@ mod tests {
                 continue;
             };
             let basics = locate::basics(&image, anchor(&image, b"set-devmode").unwrap()).unwrap();
-            let (into_any, interactivity) = prepare_overlay(&image, basics.style_mut).unwrap();
+            let overlay = prepare_overlay(&image, basics.style_mut).unwrap();
             let mut pins = Pins::open(&image, "gpui.overlay");
-            pins.address("deferred_into_any", into_any);
-            pins.pin("interactivity_offset", Offset(interactivity));
+            pins.address("deferred_into_any", overlay.into_any);
+            pins.pin("interactivity_offset", Offset(overlay.interactivity));
         }
     }
 
@@ -1540,12 +1580,12 @@ mod tests {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
-            let (read, text, item_drops, text_drops) = prepare_clipboard(&image).unwrap();
+            let clipboard = prepare_clipboard(&image).unwrap();
             let mut pins = Pins::open(&image, "gpui.clipboard");
-            pins.address("read", read);
-            pins.address("text", text);
-            pins.addresses("item_drops", item_drops);
-            pins.addresses("text_drops", text_drops);
+            pins.address("read", clipboard.read);
+            pins.address("text", clipboard.text);
+            pins.addresses("item_drops", clipboard.item_drops);
+            pins.addresses("text_drops", clipboard.text_drops);
         }
     }
 
@@ -1576,12 +1616,12 @@ mod tests {
             let basics = locate::basics(&image, developer_mode).unwrap();
             let controls = controls(&image, developer_mode, &basics).unwrap();
             let builders = &controls.builders;
-            let (icon, button_disabled) = prepare_button_fields(&image, builders.button_size).unwrap();
+            let fields = prepare_button_fields(&image, builders.button_size).unwrap();
             let disabled = prepare_switch_disabled(&image, builders.switch_new, builders.switch_size).unwrap();
             let names = locate::icon_names(&image, "icons/Settings.svg").unwrap();
             let mut pins = Pins::open(&image, "gpui.fields");
-            pins.pin("button_icon_offset", Offset(icon));
-            pins.pin("button_disabled_offset", Offset(button_disabled));
+            pins.pin("button_icon_offset", Offset(fields.icon));
+            pins.pin("button_disabled_offset", Offset(fields.disabled));
             pins.pin("switch_disabled_offset", Offset(disabled));
             for (pin, path) in [
                 ("icons.refresh", "icons/Refresh.svg"),

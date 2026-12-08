@@ -324,13 +324,13 @@ impl Gpui {
             } else if picked {
                 option = self.child(option, self.hover_icon(CHECK, 16.0, TEXT, TEXT));
             }
-            if let (Some(&(default, offset, _, _)), Some(&(_, interactivity))) = (HOVER.get(), OVERLAY.get()) {
+            if let (Some(hover), Some(overlay)) = (HOVER.get(), OVERLAY.get()) {
                 // SAFETY: the Div boxes its Interactivity, and gpui owns the Box<StyleRefinement> and
                 // frees it with the element.
                 unsafe {
                     let controls = &CONTROLS.get().unwrap().builders;
                     let allocate: extern "C" fn(usize, usize) -> *mut u8 = transmute(controls.allocate);
-                    let default: extern "C" fn(*mut u8) = transmute(default);
+                    let default: extern "C" fn(*mut u8) = transmute(hover.default);
                     let refinement = allocate(8, STYLE_REFINEMENT_SIZE);
                     default(refinement);
                     Style {
@@ -341,10 +341,10 @@ impl Gpui {
                     let boxed = option
                         .0
                         .as_mut_ptr()
-                        .add(interactivity)
+                        .add(overlay.interactivity)
                         .cast::<*mut u8>()
                         .read_unaligned();
-                    boxed.add(offset).cast::<*mut u8>().write_unaligned(refinement);
+                    boxed.add(hover.style).cast::<*mut u8>().write_unaligned(refinement);
                 }
             }
             let vtable = match placeholder {
@@ -354,14 +354,19 @@ impl Gpui {
             let action = [choose as usize, choice.value.as_ptr() as usize, choice.value.len()];
             list = self.child(list, self.pressable(option, choice.value, action, vtable));
         }
-        let (Some(&(_, _, behaviour, scroll)), Some(&(deferred, interactivity))) = (HOVER.get(), OVERLAY.get()) else {
+        let (Some(hover), Some(overlay)) = (HOVER.get(), OVERLAY.get()) else {
             return self.child(select, list);
         };
         let occlude = |mut div: Div| {
             // SAFETY: the Div boxes its Interactivity at this offset, and 1 is HitboxBehavior::BlockMouse.
             unsafe {
-                let interactivity = div.0.as_mut_ptr().add(interactivity).cast::<*mut u8>().read_unaligned();
-                interactivity.add(behaviour).write(1);
+                let interactivity = div
+                    .0
+                    .as_mut_ptr()
+                    .add(overlay.interactivity)
+                    .cast::<*mut u8>()
+                    .read_unaligned();
+                interactivity.add(hover.behaviour).write(1);
             }
             div
         };
@@ -394,7 +399,7 @@ impl Gpui {
                 let interactivity = list
                     .0
                     .as_mut_ptr()
-                    .add(interactivity)
+                    .add(overlay.interactivity)
                     .cast::<*mut u8>()
                     .read_unaligned();
                 interactivity
@@ -404,7 +409,7 @@ impl Gpui {
             }
         }
         let mut thumb = None;
-        if let Some(field) = scroll {
+        if let Some(field) = hover.scroll {
             list = self.style(list, |style| {
                 style.px::<1>(style.layout.max_size + 8, LIST);
                 style.put(style.layout.overflow, [2u8, 3u8]);
@@ -425,7 +430,7 @@ impl Gpui {
                 let interactivity = list
                     .0
                     .as_mut_ptr()
-                    .add(interactivity)
+                    .add(overlay.interactivity)
                     .cast::<*mut u8>()
                     .read_unaligned();
                 interactivity.add(field).cast::<*mut usize>().write_unaligned(rc);
@@ -459,7 +464,7 @@ impl Gpui {
         // SAFETY: Deferred is the child AnyElement and a priority, and its into_any moves it into
         // an AnyElement that the Div's children own.
         unsafe {
-            let into_any: extern "C" fn(*mut u64, *mut u64) = transmute(deferred);
+            let into_any: extern "C" fn(*mut u64, *mut u64) = transmute(overlay.into_any);
             let push: extern "C" fn(*mut u8, *mut u64) = transmute(BASICS.get().unwrap().push);
             into_any(element.as_mut_ptr(), child.as_mut_ptr());
             push(

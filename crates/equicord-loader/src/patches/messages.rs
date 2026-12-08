@@ -30,8 +30,8 @@ static SEND_BYTES: Trampoline<AsmShim> = Trampoline::new();
 static BODY: AtomicUsize = AtomicUsize::new(0);
 static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
 static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
-static CANCELLED: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
-static FLAGGED: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+static CANCELLED: Mutex<VecDeque<Cancelled>> = Mutex::new(VecDeque::new());
+static FLAGGED: Mutex<VecDeque<Flagged>> = Mutex::new(VecDeque::new());
 
 thread_local! {
     static FUTURE: Cell<usize> = const { Cell::new(0) };
@@ -42,6 +42,23 @@ type Poll = extern "C-unwind" fn(usize, usize, usize) -> usize;
 type Create = extern "C-unwind" fn(usize, *const u8, usize, u64) -> usize;
 type Lookup = extern "C-unwind" fn(usize, usize) -> usize;
 type AsmShim = unsafe extern "C" fn();
+
+#[derive(PartialEq)]
+struct ChannelId(u64);
+
+#[derive(Clone, Copy, PartialEq)]
+struct Nonce(u64);
+
+#[derive(PartialEq)]
+struct Cancelled {
+    channel: ChannelId,
+    nonce: Nonce,
+}
+
+struct Flagged {
+    nonce: Nonce,
+    flags: u64,
+}
 
 struct Restore(&'static LocalKey<Cell<usize>>, usize);
 
@@ -92,7 +109,13 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
             // The poll sets the CreateMessage flags after this returns, so they are added to the POST body instead.
             let flags = message["flags"].as_u64().unwrap_or(0);
             if flags != 0 {
-                remember(&FLAGGED, (nonce, flags));
+                remember(
+                    &FLAGGED,
+                    Flagged {
+                        nonce: Nonce(nonce),
+                        flags,
+                    },
+                );
             }
             match message["content"].as_str() {
                 Some(content) => original(out, content.as_ptr(), content.len(), nonce),
@@ -101,7 +124,13 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
         }
         Ok(Some(Verdict::Drop)) => {
             // The echo is built after this call, so the outbox fails the send instead.
-            remember(&CANCELLED, (channel, nonce));
+            remember(
+                &CANCELLED,
+                Cancelled {
+                    channel: ChannelId(channel),
+                    nonce: Nonce(nonce),
+                },
+            );
             log("messages: a plugin cancelled a send");
             original(out, text, len, nonce)
         }
@@ -127,7 +156,10 @@ extern "C-unwind" fn flag(client: usize, index: usize) -> usize {
     // SAFETY: the outbox future outlives its poll.
     let target = unsafe {
         let read = |at: &AtomicUsize| ((future + at.load(Ordering::Relaxed)) as *const u64).read_unaligned();
-        (read(&POST_CHANNEL), read(&POST_NONCE))
+        Cancelled {
+            channel: ChannelId(read(&POST_CHANNEL)),
+            nonce: Nonce(read(&POST_NONCE)),
+        }
     };
     if CANCELLED.lock().is_ok_and(|cancelled| cancelled.contains(&target)) {
         log("messages: blocked a cancelled send");
@@ -257,10 +289,10 @@ extern "C" fn edit(
         }
         let mut json: Value = serde_json::from_str(&rest::take_bytes(built.as_mut_ptr().add(2))).unwrap_or_default();
         let Some(message) = message else {
-            let nonce = json["nonce"].as_str().and_then(|nonce| nonce.parse::<u64>().ok());
+            let nonce = json["nonce"].as_str().and_then(|nonce| nonce.parse().ok()).map(Nonce);
             let flags = FLAGGED.lock().ok().and_then(|mut flagged| {
-                let at = flagged.iter().position(|&(other, _)| Some(other) == nonce)?;
-                flagged.remove(at).map(|(_, flags)| flags)
+                let at = flagged.iter().position(|flagged| Some(flagged.nonce) == nonce)?;
+                flagged.remove(at).map(|flagged| flagged.flags)
             });
             if let Some(flags) = flags {
                 json["flags"] = (json["flags"].as_u64().unwrap_or(0) | flags).into();

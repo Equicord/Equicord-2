@@ -160,7 +160,7 @@ unsafe fn hook_export<F: Copy>(
 pub fn install() -> String {
     #[cfg(windows)]
     let module = {
-        let name: Vec<u16> = "ws2_32.dll".encode_utf16().chain(std::iter::once(0)).collect();
+        let name = crate::utils::sys::wide("ws2_32.dll");
         // SAFETY: a null-terminated module name; the host loads ws2_32 for its sockets.
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
         if module.is_null() {

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use crate::utils::hook::{Hook, Trampoline};
+use crate::utils::sys;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -210,7 +211,7 @@ pub fn install() -> String {
     FLAGS_OFFSET.store(off, Ordering::Relaxed);
     ORIGINAL_FLAGS.store(orig as u32, Ordering::Relaxed);
 
-    let nt: Vec<u16> = "ntdll.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    let nt = sys::wide("ntdll.dll");
     // SAFETY: a null-terminated module name; ntdll is always loaded.
     let ntdll = unsafe { GetModuleHandleW(nt.as_ptr()) };
     if ntdll.is_null() {

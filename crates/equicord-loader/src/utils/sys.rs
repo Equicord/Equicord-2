@@ -372,3 +372,21 @@ mod imp {
 }
 
 pub use imp::{alloc_exec, alloc_exec_near, host_image, write_code};
+
+#[cfg(windows)]
+pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn wide_text_ends_in_one_nul_and_keeps_surrogate_pairs() {
+        use super::wide;
+        assert_eq!(wide(""), [0]);
+        assert_eq!(wide("aé😀"), [0x61, 0xE9, 0xD83D, 0xDE00, 0]);
+        assert_eq!(wide(std::path::Path::new(r"C:\x")), [0x43, 0x3A, 0x5C, 0x78, 0]);
+    }
+}

@@ -3,8 +3,7 @@
 // keep working. The code sites are found from the DISCORD_DESKTOP_DEVTOOLS_OPEN
 // string and the devtools.rs column 17 panic Locations.
 
-use std::ffi::{c_void, OsStr};
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -13,6 +12,7 @@ use iced_x86::{Code, Mnemonic, OpKind, Register};
 use crate::plugins::{Dev, Plugin};
 use crate::utils::hook::{Hook, Trampoline};
 use crate::utils::image::{choose, unique, Image, Survivors};
+use crate::utils::sys;
 
 pub static PLUGIN: Plugin = define_plugin! {
     name: "DevTools",
@@ -152,11 +152,8 @@ fn locate(image: &Image) -> Result<(usize, usize, Vec<usize>, Option<usize>), St
 }
 
 pub fn enable(image: &Image) -> String {
-    let name: Vec<u16> = OsStr::new("DISCORD_DESKTOP_DEVTOOLS_OPEN")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let one: Vec<u16> = OsStr::new("1").encode_wide().chain(std::iter::once(0)).collect();
+    let name = sys::wide("DISCORD_DESKTOP_DEVTOOLS_OPEN");
+    let one = sys::wide("1");
     // SAFETY: two null-terminated UTF-16 strings.
     unsafe { SetEnvironmentVariableW(name.as_ptr(), one.as_ptr()) };
 

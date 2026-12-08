@@ -85,7 +85,7 @@ pub enum AppRefusal {
 
 // Runs task on the main thread with &mut App when effects next flush.
 pub fn on_app(task: fn(*mut c_void)) -> Result<(), AppRefusal> {
-    if !TRAMPOLINE.is_installed() {
+    if !TRAMPOLINE.has_trampoline() {
         return Err(AppRefusal::NotHooked);
     }
     queue_task(&mut lock(&TASKS), task)?;
@@ -102,7 +102,7 @@ fn queue_task(tasks: &mut Vec<fn(*mut c_void)>, task: fn(*mut c_void)) -> Result
 }
 
 pub fn show(text: &'static str) {
-    if !TRAMPOLINE.is_installed() {
+    if !TRAMPOLINE.has_trampoline() {
         return log(&format!("notification: {text}"));
     }
     lock(&QUEUE).push(text);

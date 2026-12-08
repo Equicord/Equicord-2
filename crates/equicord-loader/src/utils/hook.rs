@@ -185,7 +185,7 @@ impl<F: HookFn> Trampoline<F> {
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub fn is_installed(&self) -> bool {
+    pub fn has_trampoline(&self) -> bool {
         self.0.load(Ordering::Acquire) != 0
     }
 
@@ -493,7 +493,7 @@ mod tests {
                 format!("branch at {:#x} targets the patched entry", inside + 8)
             );
             assert_eq!(std::slice::from_raw_parts(inside as *const u8, 15), &LOOPS_TO_FOUR);
-            assert!(!SLOTS[0].is_installed());
+            assert!(!SLOTS[0].has_trampoline());
             let hook = super::Hook::install(after, &SLOTS[1], detour).unwrap();
             assert_ne!(std::slice::from_raw_parts(after as *const u8, 15), &LOOPS_TO_EIGHT);
             assert!(hook.remove());

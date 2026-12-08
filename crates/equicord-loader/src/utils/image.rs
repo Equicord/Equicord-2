@@ -1358,6 +1358,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pe_header_sets_the_format_and_the_arch() {
+        let mut memory = [0u8; 0x80];
+        memory[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        memory[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let image = super::Image::loaded(memory.as_ptr() as usize, memory.len());
+        assert!(matches!(
+            (image.format, image.arch),
+            (super::Format::Pe, super::Arch::X64)
+        ));
+    }
+
+    #[test]
+    fn a_macho_header_sets_the_format_and_the_arch() {
+        const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+        const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+        let mut memory = [0u8; 0x40];
+        memory[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        memory[4..8].copy_from_slice(&CPU_TYPE_X86_64.to_le_bytes());
+        let image = super::Image::loaded(memory.as_ptr() as usize, memory.len());
+        assert!(matches!(
+            (image.format, image.arch),
+            (super::Format::MachO, super::Arch::X64)
+        ));
+        memory[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+        let image = super::Image::loaded(memory.as_ptr() as usize, memory.len());
+        assert!(matches!(
+            (image.format, image.arch),
+            (super::Format::MachO, super::Arch::Arm64)
+        ));
+    }
+
+    #[test]
     fn saved_answers_are_reused_only_while_the_bytes_still_agree() {
         let mut first = amd64_image(0x2100);
         let image = loaded(&mut first);

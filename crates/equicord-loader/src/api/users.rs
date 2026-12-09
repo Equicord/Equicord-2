@@ -46,9 +46,12 @@ fn store_calls(addresses: &[usize], site: usize) -> Option<(usize, usize)> {
     (read + 1 < addresses.len()).then_some((read, read + 1))
 }
 
+fn media_sites(image: &Image) -> Vec<usize> {
+    image.column_refs(b"discord-desktop-shared/src/media.rs", 24)
+}
+
 fn locate(image: &Image) -> Result<(usize, Store), String> {
-    let sites = image.column_refs(b"discord-desktop-shared/src/media.rs", 24);
-    choose(sites, Survivors::Agree, |site| {
+    choose(media_sites(image), Survivors::Agree, |site| {
         let builder = image.function_start(site).ok_or("avatar url builder missing")?;
         Ok((builder, store_at(image, site)?))
     })
@@ -251,7 +254,7 @@ mod tests {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
-            let mut sites = image.column_refs(b"discord-desktop-shared/src/media.rs", 24);
+            let mut sites = super::media_sites(&image);
             sites.sort_unstable();
             let (mut agree, mut refused) = (Vec::new(), BTreeMap::<String, Vec<usize>>::new());
             for site in sites {

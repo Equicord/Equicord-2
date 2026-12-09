@@ -780,6 +780,7 @@ mod native {
         UnknownValue { at: usize },
         PastEnd { at: usize, offset: usize, size: usize },
         TwoBases { at: usize },
+        Derived { at: usize },
     }
 
     impl std::fmt::Display for DefaultsError {
@@ -804,6 +805,10 @@ mod native {
                     f,
                     "request defaults: the store at {at:#x} writes at {offset:#x}, past the {size:#x} byte options"
                 ),
+                DefaultsError::Derived { at } => write!(
+                    f,
+                    "request defaults: the instruction at {at:#x} makes a pointer from the options that is not followed"
+                ),
                 DefaultsError::TwoBases { at } => write!(
                     f,
                     "request defaults: the store at {at:#x} reaches the options through a second register"
@@ -816,6 +821,13 @@ mod native {
         matches!(
             access,
             OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+        )
+    }
+
+    fn reads(access: OpAccess) -> bool {
+        matches!(
+            access,
+            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
         )
     }
 
@@ -923,13 +935,30 @@ mod native {
                 }
                 end = Some(ins.next_ip() as usize);
             }
-            for used in info.used_registers().iter().filter(|used| writes(used.access())) {
+            let target = ins.op0_register().full_register();
+            let register_to_register = ins.op0_kind() == OpKind::Register && ins.op1_kind() == OpKind::Register;
+            let copy = ins.mnemonic() == Mnemonic::Mov
+                && register_to_register
+                && ins.op0_register().size() == 8
+                && ins.op1_register().size() == 8;
+            let registers = info.used_registers();
+            let from_holder = registers
+                .iter()
+                .any(|used| reads(used.access()) && holders.contains(&used.register().full_register()));
+            let into_register = registers.iter().any(|used| writes(used.access()));
+            let interior = ins.mnemonic() == Mnemonic::Lea
+                && ins.memory_base() == slot.base
+                && Slot::of(ins) != Some(slot)
+                && (ins.memory_index() != Register::None
+                    || ins.memory_displacement64().wrapping_sub(slot.offset) < size as u64);
+            if from_holder && into_register && !copy || interior {
+                return Err(DefaultsError::Derived { at });
+            }
+            for used in registers.iter().filter(|used| writes(used.access())) {
                 let register = used.register().full_register();
                 values.remove(&register);
                 holders.retain(|&holder| holder != register);
             }
-            let target = ins.op0_register().full_register();
-            let register_to_register = ins.op0_kind() == OpKind::Register && ins.op1_kind() == OpKind::Register;
             match ins.mnemonic() {
                 Mnemonic::Xor | Mnemonic::Xorps | Mnemonic::Pxor
                     if register_to_register
@@ -947,9 +976,7 @@ mod native {
                         values.insert(target, value);
                     }
                 }
-                Mnemonic::Mov
-                    if register_to_register && ins.op0_register().size() == 8 && ins.op1_register().size() == 8 =>
-                {
+                Mnemonic::Mov if copy => {
                     let source = ins.op1_register();
                     if let Some(&value) = values.get(&source) {
                         values.insert(target, value);
@@ -2008,6 +2035,16 @@ mod tests {
     const SECOND_REGISTER: &[u8] = &[0x48, 0x89, 0xd0, 0x48, 0x83, 0x60, 0x08, 0x00];
     // ASM: mov qword ptr [rbp-0x48], 0
     const THROUGH_FRAME: &[u8] = &[0x48, 0xc7, 0x45, 0xb8, 0x00, 0x00, 0x00, 0x00];
+    // ASM: lea rax, [rdx+0x240] then or qword ptr [rax], -1
+    const LEA_FROM_BASE: &[u8] = &[0x48, 0x8d, 0x82, 0x40, 0x02, 0x00, 0x00, 0x48, 0x83, 0x08, 0xff];
+    // ASM: lea rax, [rbp+0x1f0] then or qword ptr [rax], -1
+    const LEA_INSIDE_SLOT: &[u8] = &[0x48, 0x8d, 0x85, 0xf0, 0x01, 0x00, 0x00, 0x48, 0x83, 0x08, 0xff];
+    // ASM: add rdx, 8 then and qword ptr [rdx], 0
+    const ADD_TO_BASE: &[u8] = &[0x48, 0x83, 0xc2, 0x08, 0x48, 0x83, 0x22, 0x00];
+    // ASM: xchg rdx, rax then and qword ptr [rax], 0
+    const XCHG_BASE: &[u8] = &[0x48, 0x92, 0x48, 0x83, 0x20, 0x00];
+    // ASM: push rdx then pop rax then and qword ptr [rax], 0
+    const PUSH_BASE: &[u8] = &[0x52, 0x58, 0x48, 0x83, 0x20, 0x00];
     // ASM: jmp rax
     const JMP_RAX: &[u8] = &[0xff, 0xe0];
     // ASM: call +0
@@ -2129,6 +2166,21 @@ mod tests {
         assert_eq!(
             run(&[LEA_RDX, TAG, THROUGH_FRAME], 0x290),
             Err(DefaultsError::TwoBases { at: 0x100b })
+        );
+    }
+
+    #[test]
+    fn a_pointer_made_from_the_options_that_is_not_followed_refuses() {
+        for derived in [LEA_FROM_BASE, LEA_INSIDE_SLOT, ADD_TO_BASE, XCHG_BASE, PUSH_BASE] {
+            assert_eq!(
+                run(&[LEA_RDX, derived], 0x290),
+                Err(DefaultsError::Derived { at: 0x1004 }),
+                "{derived:02x?}"
+            );
+        }
+        assert_eq!(
+            DefaultsError::Derived { at: 0x1004 }.to_string(),
+            "request defaults: the instruction at 0x1004 makes a pointer from the options that is not followed"
         );
     }
 

@@ -63,9 +63,17 @@ jobs:
             - name: Bundle plugins
               run: pnpm --dir plugins run bundle
 
+            - name: Test the images tool
+              working-directory: tools/equicord-images
+              run: cargo test --locked
+
+            - name: Build the images tool
+              working-directory: tools/equicord-images
+              run: cargo build --release --locked
+
             - name: Fetch the newest images and run the locator tests
               working-directory: tools/equicord-images
               env:
                   EQUICORD_IMAGES_MANIFEST_URL: ${{ secrets.EQUICORD_IMAGES_MANIFEST_URL }}
                   EQUICORD_SURVEY_PINS: "1"
-              run: cargo run --release --locked
+              run: ./target/release/equicord-images

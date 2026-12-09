@@ -881,6 +881,7 @@ fn reads_app_and_entity_id(lookup: &[Instruction], app: Register) -> bool {
     let loads = |at: u64, size: MemorySize| {
         head.iter().any(|ins| {
             ins.mnemonic() == Mnemonic::Mov
+                && ins.op1_kind() == OpKind::Memory
                 && ins.memory_base() == app
                 && ins.memory_index() == Register::None
                 && ins.memory_displacement64() == at
@@ -4086,6 +4087,23 @@ mod tests {
             ],
         );
         assert!(reads_app_and_entity_id(&lookup, Register::RCX));
+    }
+
+    #[test]
+    fn accepts_an_entity_id_loaded_whole() {
+        // ASM: mov rax [rcx+8], mov r8 [rcx], jmp.
+        let lookup = decoded(0x1000, &[0x48, 0x8b, 0x41, 0x08, 0x4c, 0x8b, 0x01, 0xe9, 0, 0, 0, 0]);
+        assert!(reads_app_and_entity_id(&lookup, Register::RCX));
+    }
+
+    #[test]
+    fn refuses_id_halves_that_are_stored() {
+        // ASM: mov [rcx+8] eax, mov [rcx+0xc] edx, mov r8 [rcx], jmp.
+        let lookup = decoded(
+            0x1000,
+            &[0x89, 0x41, 0x08, 0x89, 0x51, 0x0c, 0x4c, 0x8b, 0x01, 0xe9, 0, 0, 0, 0],
+        );
+        assert!(!reads_app_and_entity_id(&lookup, Register::RCX));
     }
 
     #[test]

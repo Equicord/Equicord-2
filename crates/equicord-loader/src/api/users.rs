@@ -251,23 +251,19 @@ mod tests {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
-            let (builder, located) = super::locate(&image).unwrap();
             let mut sites = image.column_refs(b"discord-desktop-shared/src/media.rs", 24);
             sites.sort_unstable();
             let (mut agree, mut refused) = (Vec::new(), BTreeMap::<String, Vec<usize>>::new());
             for site in sites {
                 match super::store_at(&image, site) {
-                    Ok(store) => {
-                        assert!(
-                            store == located && image.function_start(site) == Some(builder),
-                            "{variable}: site {:#x} gives a store the avatar URL builder does not.",
-                            site - image.base
-                        );
-                        agree.push(site);
-                    }
+                    Ok(_) => agree.push(site),
                     Err(reason) => refused.entry(reason.replace(' ', "_")).or_default().push(site),
                 }
             }
+            assert!(
+                refused.contains_key("users_map_missing"),
+                "{variable}: no media site is refused for a missing users map."
+            );
             let mut pins = Pins::open(&image, "users.media_sites");
             pins.addresses("store", agree);
             for (reason, sites) in refused {

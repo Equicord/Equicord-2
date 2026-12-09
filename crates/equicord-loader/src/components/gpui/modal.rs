@@ -1894,10 +1894,11 @@ struct ConfirmCall {
     body_drop: Option<usize>,
 }
 
-const CONFIRM_BODIES: [&str; 3] = [
+const CONFIRM_BODIES: &[&str] = &[
     "RESET_VOICE_SETTINGS_BODY",
     "SWITCH_SUBSYSTEM_BODY",
     "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+    "E2EE_CLEAR_VERIFICATION_CONFIRM_SUBTITLE",
 ];
 
 fn confirm_call(image: &Image) -> Result<(ConfirmCall, Vec<&'static str>), String> {

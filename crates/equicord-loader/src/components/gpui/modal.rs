@@ -2003,14 +2003,21 @@ fn refused_dialogs(refused: &[(&'static str, WalkRefusal)]) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Walked {
+    call: ConfirmCall,
+    opener: usize,
+    wrapper: usize,
+}
+
 fn agree_on_confirm(
-    found: impl IntoIterator<Item = (&'static str, Result<ConfirmCall, WalkRefusal>)>,
+    found: impl IntoIterator<Item = (&'static str, Result<Walked, WalkRefusal>)>,
 ) -> Result<Agreed, String> {
     let (mut resolved, mut tried, mut refused) = (Vec::new(), 0, Vec::<(&'static str, WalkRefusal)>::new());
     for (dialog, call) in found {
         tried += 1;
         match call {
-            Ok(call) => resolved.push((dialog, call)),
+            Ok(walked) => resolved.push((dialog, walked)),
             Err(reason) => match refused.iter_mut().find(|(other, _)| *other == dialog) {
                 Some((_, furthest)) => *furthest = (*furthest).max(reason),
                 None => refused.push((dialog, reason)),
@@ -2018,7 +2025,7 @@ fn agree_on_confirm(
         }
     }
     refused.retain(|(dialog, _)| !resolved.iter().any(|(other, _)| other == dialog));
-    let Some(&(first, call)) = resolved.first() else {
+    let Some(&(first, Walked { call, .. })) = resolved.first() else {
         return Err(match tried {
             0 => "confirm modal API not found (no confirm dialog in the image)".to_owned(),
             tried => format!(
@@ -2027,10 +2034,22 @@ fn agree_on_confirm(
             ),
         });
     };
-    if let Some(&(other, _)) = resolved.iter().find(|(_, other)| *other != call) {
+    if let Some(&(other, _)) = resolved.iter().find(|(_, other)| other.call != call) {
         return Err(format!(
             "confirm dialogs {first} and {other} disagree on the confirm modal API"
         ));
+    }
+    for (at, (one, walked)) in resolved.iter().enumerate() {
+        for (other, shared) in resolved[at + 1..].iter().filter(|(other, _)| other != one) {
+            let part = match (shared.opener == walked.opener, shared.wrapper == walked.wrapper) {
+                (true, _) => format!("opener {:#x}", walked.opener),
+                (false, true) => format!("wrapper {:#x}", walked.wrapper),
+                (false, false) => continue,
+            };
+            return Err(format!(
+                "confirm dialogs {one} and {other} walk through one {part}, so they count as one walk"
+            ));
+        }
     }
     let mut dialogs: Vec<&'static str> = resolved.iter().map(|&(dialog, _)| dialog).collect();
     dialogs.dedup();
@@ -2055,7 +2074,7 @@ fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, us
         .collect()
 }
 
-fn confirm_opener(image: &Image, site: usize) -> Result<ConfirmCall, WalkRefusal> {
+fn confirm_opener(image: &Image, site: usize) -> Result<Walked, WalkRefusal> {
     let mut furthest = WalkRefusal::NoOpener { site };
     for opener in direct_calls(image, site, 0x100, false).map_err(|_| WalkRefusal::UnreadableOpener { at: site })? {
         match confirm_wrapper(image, opener) {
@@ -2066,7 +2085,7 @@ fn confirm_opener(image: &Image, site: usize) -> Result<ConfirmCall, WalkRefusal
     Err(furthest)
 }
 
-fn confirm_wrapper(image: &Image, opener: usize) -> Result<ConfirmCall, WalkRefusal> {
+fn confirm_wrapper(image: &Image, opener: usize) -> Result<Walked, WalkRefusal> {
     let calls = direct_calls(image, opener, 0x80, false).map_err(|_| WalkRefusal::UnreadableOpener { at: opener })?;
     let [builder, wrapper, ..] = calls[..] else {
         return Err(WalkRefusal::NoWrapper { opener });
@@ -2100,12 +2119,16 @@ fn confirm_wrapper(image: &Image, opener: usize) -> Result<ConfirmCall, WalkRefu
             _ => None,
         })
         .ok_or(WalkRefusal::NoBodySize { wrapper })?;
-    Ok(ConfirmCall {
-        builder,
-        api,
-        confirm,
-        body,
-        body_drop: tail_jump(image, wrapper, 0x200).ok(),
+    Ok(Walked {
+        call: ConfirmCall {
+            builder,
+            api,
+            confirm,
+            body,
+            body_drop: tail_jump(image, wrapper, 0x200).ok(),
+        },
+        opener,
+        wrapper,
     })
 }
 
@@ -3852,13 +3875,60 @@ mod tests {
             .any(|what| what.starts_with("inputs") || what.starts_with("placeholder")));
     }
 
+    fn walked(opener: usize) -> Walked {
+        Walked {
+            call: AGREED,
+            opener,
+            wrapper: opener + 1,
+        }
+    }
+
+    #[test]
+    fn refuses_two_confirm_dialogs_that_walk_through_one_opener() {
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+                Ok(Walked {
+                    wrapper: 0x201,
+                    ..walked(0x100)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err("confirm dialogs SWITCH_SUBSYSTEM_BODY and USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY walk through one opener 0x100, so they count as one walk".to_owned())
+        );
+    }
+
+    #[test]
+    fn refuses_two_confirm_dialogs_that_walk_through_one_wrapper() {
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+                Ok(Walked {
+                    opener: 0x200,
+                    ..walked(0x100)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err("confirm dialogs SWITCH_SUBSYSTEM_BODY and USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY walk through one wrapper 0x101, so they count as one walk".to_owned())
+        );
+    }
+
     #[test]
     fn names_the_confirm_dialogs_that_agree() {
         let found = [
             ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoOpener { site: 0x10 })),
-            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
-            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
-            ("USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY", Ok(AGREED)),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+                Ok(walked(0x200)),
+            ),
         ];
         assert_eq!(
             agree_on_confirm(found),
@@ -3885,8 +3955,11 @@ mod tests {
                 }),
             ),
             ("SWITCH_SUBSYSTEM_BODY", Err(WalkRefusal::NoWrapper { opener: 0x40 })),
-            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
-            ("USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY", Ok(AGREED)),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+                Ok(walked(0x200)),
+            ),
         ];
         assert_eq!(
             agree_on_confirm(found).map(|agreed| agreed.line()),
@@ -3901,8 +3974,14 @@ mod tests {
             ..AGREED
         };
         let found = [
-            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
-            ("RESET_VOICE_SETTINGS_BODY", Ok(other)),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: other,
+                    ..walked(0x300)
+                }),
+            ),
         ];
         assert_eq!(
             agree_on_confirm(found),
@@ -3935,8 +4014,8 @@ mod tests {
     fn refuses_the_confirm_api_when_only_one_dialog_resolves() {
         let found = [
             ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoSite)),
-            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
-            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
             (
                 "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
                 Err(WalkRefusal::NoBodySize { wrapper: 0x40 }),

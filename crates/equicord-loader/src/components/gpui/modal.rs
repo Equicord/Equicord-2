@@ -1896,7 +1896,30 @@ struct ConfirmCall {
     api: usize,
     confirm: usize,
     body: usize,
-    body_drop: Option<usize>,
+    body_drop: Result<usize, BodyDropRefusal>,
+}
+
+impl ConfirmCall {
+    fn api_fields(&self) -> (usize, usize, usize, usize) {
+        (self.builder, self.api, self.confirm, self.body)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BodyDropRefusal {
+    NoTailJump,
+    Disagree { one: &'static str, other: &'static str },
+}
+
+impl BodyDropRefusal {
+    fn describe(self) -> String {
+        match self {
+            BodyDropRefusal::NoTailJump => "confirm wrapper does not tail jump to a body drop".to_owned(),
+            BodyDropRefusal::Disagree { one, other } => {
+                format!("confirm dialogs {one} and {other} reach different body drops")
+            }
+        }
+    }
 }
 
 const CONFIRM_BODIES: &[&str] = &[
@@ -2028,7 +2051,7 @@ fn agree_on_confirm(
         }
     }
     refused.retain(|(dialog, _)| !resolved.iter().any(|(other, _)| other == dialog));
-    let Some(&(first, Walked { call, .. })) = resolved.first() else {
+    let Some(&(first, Walked { mut call, .. })) = resolved.first() else {
         return Err(match tried {
             0 => "confirm modal API not found (no confirm dialog in the image)".to_owned(),
             tried => format!(
@@ -2037,7 +2060,10 @@ fn agree_on_confirm(
             ),
         });
     };
-    if let Some(&(other, _)) = resolved.iter().find(|(_, other)| other.call != call) {
+    if let Some(&(other, _)) = resolved
+        .iter()
+        .find(|(_, other)| other.call.api_fields() != call.api_fields())
+    {
         return Err(format!(
             "confirm dialogs {first} and {other} disagree on the confirm modal API"
         ));
@@ -2062,6 +2088,12 @@ fn agree_on_confirm(
             CONFIRM_BODIES.len(),
             refused_dialogs(&refused)
         ));
+    }
+    if let Some(&(other, _)) = resolved
+        .iter()
+        .find(|(_, other)| other.call.body_drop != call.body_drop)
+    {
+        call.body_drop = Err(BodyDropRefusal::Disagree { one: first, other });
     }
     Ok(Agreed { call, dialogs, refused })
 }
@@ -2134,7 +2166,7 @@ fn confirm_wrapper(image: &Image, opener: usize) -> Result<Walked, WalkRefusal> 
             api,
             confirm,
             body,
-            body_drop: tail_jump(image, wrapper, 0x200).ok(),
+            body_drop: tail_jump(image, wrapper, 0x200).map_err(|_| BodyDropRefusal::NoTailJump),
         },
         opener,
         wrapper,
@@ -2399,9 +2431,7 @@ fn confirm_records(image: &Image, call: &ConfirmCall) -> Result<Confirm, String>
     if calls != 4 || !reads_hash {
         return Err("confirm Message maker does not take an intl record".to_owned());
     }
-    let body_drop = call
-        .body_drop
-        .ok_or("confirm wrapper does not tail jump to a body drop")?;
+    let body_drop = call.body_drop.map_err(BodyDropRefusal::describe)?;
     let (_, drop_end) = image
         .function_at(body_drop)
         .ok_or("confirm body drop has no unwind info")?;
@@ -3703,7 +3733,7 @@ mod tests {
         api: 0x2000,
         confirm: 0x670,
         body: 0xf0,
-        body_drop: Some(0x3000),
+        body_drop: Ok(0x3000),
     };
 
     struct Located {
@@ -3727,6 +3757,7 @@ mod tests {
     impl FeatureLocators for Located {
         fn confirm_layout(&self, call: &ConfirmCall) -> Result<Confirm, String> {
             self.call(format!("confirm_layout {:#x}", call.builder));
+            call.body_drop.map_err(BodyDropRefusal::describe)?;
             self.layout.clone()
         }
 
@@ -3870,6 +3901,27 @@ mod tests {
     }
 
     #[test]
+    fn a_body_drop_the_dialogs_disagree_on_turns_off_only_the_confirm_modal() {
+        let located = Located::new(Ok(Confirm::Records { cancel_drop: 0x70 }));
+        let call = ConfirmCall {
+            body_drop: Err(BodyDropRefusal::Disagree {
+                one: "SWITCH_SUBSYSTEM_BODY",
+                other: "RESET_VOICE_SETTINGS_BODY",
+            }),
+            ..AGREED
+        };
+        let found = features(&located, &Ok(ENTITY), Ok(call));
+        assert_eq!(
+            found.confirm.err().as_deref(),
+            Some("confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY reach different body drops")
+        );
+        assert_eq!(found.profile.map(|profile| profile.api), Ok(AppApi(0x2000)));
+        assert_eq!(found.views.map(|views| views.api), Ok(AppApi(0x2000)));
+        assert_eq!(found.scope, Ok(0x10));
+        assert!(found.avatars.is_ok() && found.tooltip.is_ok() && found.inputs.is_ok());
+    }
+
+    #[test]
     fn a_resolved_confirm_walk_builds_the_confirm_modal_from_the_agreed_call() {
         let located = Located::new(Ok(Confirm::Records { cancel_drop: 0x70 }));
         let confirm = features(&located, &Ok(ENTITY), Ok(AGREED)).confirm.unwrap();
@@ -3987,9 +4039,42 @@ mod tests {
     }
 
     #[test]
-    fn refuses_confirm_dialogs_whose_wrappers_reach_different_body_drops() {
+    fn keeps_the_confirm_api_without_a_body_drop_when_wrappers_reach_different_ones() {
         let other = ConfirmCall {
-            body_drop: Some(0x4000),
+            body_drop: Ok(0x4000),
+            ..AGREED
+        };
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: other,
+                    ..walked(0x300)
+                }),
+            ),
+        ];
+        let agreed = agree_on_confirm(found).unwrap();
+        assert_eq!(
+            agreed.call,
+            ConfirmCall {
+                builder: 0x1000,
+                api: 0x2000,
+                confirm: 0x670,
+                body: 0xf0,
+                body_drop: Err(BodyDropRefusal::Disagree {
+                    one: "SWITCH_SUBSYSTEM_BODY",
+                    other: "RESET_VOICE_SETTINGS_BODY"
+                }),
+            }
+        );
+        assert_eq!(agreed.dialogs, ["SWITCH_SUBSYSTEM_BODY", "RESET_VOICE_SETTINGS_BODY"]);
+    }
+
+    #[test]
+    fn refuses_confirm_dialogs_that_reach_different_slots() {
+        let other = ConfirmCall {
+            confirm: 0x678,
             ..AGREED
         };
         let found = [

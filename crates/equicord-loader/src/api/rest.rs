@@ -2047,12 +2047,42 @@ mod tests {
             .flat_map(|word| word.to_le_bytes())
             .collect();
         assert_eq!(filled[idempotent_retries], 2, "Phoenix's own retry limit is kept");
-        let digest = written.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &(at, byte)| {
-            [at as u8, (at >> 8) as u8, byte].into_iter().fold(hash, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-            })
-        });
-        pins.pin("store.digest", Count(digest as usize));
+        let bytes: std::collections::BTreeMap<usize, u8> = written.iter().copied().collect();
+        let value = |at: usize, len: usize| -> Option<u64> {
+            (at..at + len)
+                .rev()
+                .try_fold(0u64, |value, at| Some(value << 8 | u64::from(*bytes.get(&at)?)))
+        };
+        let (mut unset_qwords, mut unset_dwords, mut eights, mut tags, mut others) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for qword in (0..layout.size).step_by(8) {
+            match value(qword, 8) {
+                Some(u64::MAX) => unset_qwords.push(Offset(qword)),
+                Some(8) => eights.push(Offset(qword)),
+                Some(2) => tags.push(qword),
+                _ => {
+                    for dword in [qword, qword + 4] {
+                        if value(dword, 4) == Some(0xffff_ffff) {
+                            unset_dwords.push(Offset(dword));
+                        } else {
+                            others.extend((dword..dword + 4).filter_map(|at| Some((at, *bytes.get(&at)?))));
+                        }
+                    }
+                }
+            }
+        }
+        let [tag] = tags[..] else {
+            panic!("the defaults do not hold one qword tag of 2: {tags:x?}");
+        };
+        let unexplained: Vec<(usize, u8)> = others
+            .into_iter()
+            .filter(|&(at, byte)| byte != 0 && at != idempotent_retries)
+            .collect();
+        assert_eq!(unexplained, [], "every other written byte is 0");
+        pins.pin("store.tag_offset", Offset(tag));
+        pins.list("store.unset_qword_offsets", unset_qwords);
+        pins.list("store.unset_dword_offsets", unset_dwords);
+        pins.list("store.eight_qword_offsets", eights);
     }
 
     // ASM: xor eax, eax

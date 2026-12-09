@@ -1906,6 +1906,8 @@ const CONFIRM_BODIES: &[&str] = &[
     "E2EE_CLEAR_VERIFICATION_CONFIRM_SUBTITLE",
 ];
 
+const CONFIRM_TITLES: &[(&str, &[u8])] = &[("RESET_VOICE_SETTINGS_BODY", b"RESET_VOICE_AND_VIDEO_SETTINGS")];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum WalkRefusal {
     NoSite,
@@ -2065,12 +2067,18 @@ fn agree_on_confirm(
 }
 
 fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, usize)> {
-    image
-        .find(body_key.as_bytes())
-        .into_iter()
-        .flat_map(|at| image.pointer_refs(at))
-        .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
-        .flat_map(|record| image.lea_refs(record))
+    CONFIRM_TITLES
+        .iter()
+        .filter(|&&(dialog, _)| dialog == body_key)
+        .flat_map(|&(_, title)| image.string_refs(title))
+        .chain(
+            image
+                .find(body_key.as_bytes())
+                .into_iter()
+                .flat_map(|at| image.pointer_refs(at))
+                .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
+                .flat_map(|record| image.lea_refs(record)),
+        )
         .map(|site| (body_key, site))
         .collect()
 }

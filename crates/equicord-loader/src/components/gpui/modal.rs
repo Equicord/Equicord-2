@@ -1952,6 +1952,20 @@ enum WalkRefusal {
 }
 
 impl WalkRefusal {
+    fn has_site(self) -> bool {
+        match self {
+            WalkRefusal::NoSite => false,
+            WalkRefusal::NoOpener { .. }
+            | WalkRefusal::UnreadableOpener { .. }
+            | WalkRefusal::NoWrapper { .. }
+            | WalkRefusal::UnreadableWrapper { .. }
+            | WalkRefusal::NoGetter { .. }
+            | WalkRefusal::IndirectGetter { .. }
+            | WalkRefusal::NoSlot { .. }
+            | WalkRefusal::NoBodySize { .. } => true,
+        }
+    }
+
     fn describe(self) -> String {
         match self {
             WalkRefusal::NoSite => "no lea of its intl record".to_owned(),
@@ -2048,7 +2062,7 @@ fn agree_on_confirm(
 ) -> Result<Agreed, String> {
     let (mut resolved, mut sites, mut refused) = (Vec::new(), 0, Vec::<(&'static str, WalkRefusal)>::new());
     for (dialog, call) in found {
-        if call != Err(WalkRefusal::NoSite) {
+        if call.as_ref().map_or_else(|refusal| refusal.has_site(), |_| true) {
             sites += 1;
         }
         match call {

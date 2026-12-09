@@ -2100,12 +2100,18 @@ fn agree_on_confirm(
             refused_dialogs(&refused)
         ));
     }
-    if let Some(&(other, _)) = resolved
-        .iter()
-        .find(|(_, other)| other.call.body_drop != call.body_drop)
-    {
-        call.body_drop = Err(BodyDropRefusal::Disagree { one: first, other });
-    }
+    call.body_drop = match resolved.iter().find_map(|(_, walked)| walked.call.body_drop.err()) {
+        Some(refusal) => Err(refusal),
+        None => resolved
+            .iter()
+            .find_map(|&(one, walked)| {
+                resolved
+                    .iter()
+                    .find(|(other, shared)| *other != one && shared.call.body_drop != walked.call.body_drop)
+                    .map(|&(other, _)| BodyDropRefusal::Disagree { one, other })
+            })
+            .map_or(call.body_drop, Err),
+    };
     Ok(Agreed { call, dialogs, refused })
 }
 
@@ -4078,6 +4084,51 @@ mod tests {
             }
         );
         assert_eq!(agreed.dialogs, ["SWITCH_SUBSYSTEM_BODY", "RESET_VOICE_SETTINGS_BODY"]);
+    }
+
+    #[test]
+    fn keeps_the_confirm_api_without_a_body_drop_when_one_wrapper_has_none() {
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: ConfirmCall {
+                        body_drop: Err(BodyDropRefusal::NoTailJump),
+                        ..AGREED
+                    },
+                    ..walked(0x300)
+                }),
+            ),
+        ];
+        let agreed = agree_on_confirm(found).unwrap();
+        assert_eq!(agreed.call.body_drop, Err(BodyDropRefusal::NoTailJump));
+        assert_eq!(agreed.call.api_fields(), (0x1000, 0x2000, 0x670, 0xf0));
+    }
+
+    #[test]
+    fn names_two_different_dialogs_when_body_drops_differ() {
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "SWITCH_SUBSYSTEM_BODY",
+                Ok(Walked {
+                    call: ConfirmCall {
+                        body_drop: Ok(0x4000),
+                        ..AGREED
+                    },
+                    ..walked(0x200)
+                }),
+            ),
+            ("RESET_VOICE_SETTINGS_BODY", Ok(walked(0x300))),
+        ];
+        assert_eq!(
+            agree_on_confirm(found).map(|agreed| agreed.call.body_drop),
+            Ok(Err(BodyDropRefusal::Disagree {
+                one: "SWITCH_SUBSYSTEM_BODY",
+                other: "RESET_VOICE_SETTINGS_BODY"
+            }))
+        );
     }
 
     #[test]

@@ -23,9 +23,13 @@ jobs:
               id: check
               env:
                   EQUICORD_IMAGES_MANIFEST_URL: ${{ secrets.EQUICORD_IMAGES_MANIFEST_URL }}
+                  REPOSITORY: ${{ github.repository }}
               run: |
                   if [ -n "$EQUICORD_IMAGES_MANIFEST_URL" ]; then
                       echo "present=true" >> "$GITHUB_OUTPUT"
+                  elif [ "$REPOSITORY" = "Equicord/Equicord-2" ]; then
+                      echo "::error::The EQUICORD_IMAGES_MANIFEST_URL secret is missing, so the newest images cannot be checked."
+                      exit 1
                   else
                       echo "There is no EQUICORD_IMAGES_MANIFEST_URL secret here, so the newest images are not checked."
                       echo "present=false" >> "$GITHUB_OUTPUT"

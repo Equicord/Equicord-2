@@ -20,10 +20,10 @@ the binaries.
 
 ## Setup
 
-The update server's address is not in the repository. Ask a maintainer for it
-and put it in `tools/equicord-images/manifest-url.local` (git ignores that
-file) as one line: the manifest address template, with `{platform}`, `{arch}`
-and `{channel}` where those values go. `EQUICORD_IMAGES_MANIFEST_URL` overrides
+The update server's address is not in the repository. Put the manifest address
+template in `tools/equicord-images/manifest-url.local` (git ignores that file)
+as one line, with `{platform}`, `{arch}` and `{channel}` where those values
+go. `EQUICORD_IMAGES_MANIFEST_URL` overrides
 the file. Without either, the tool stops and says which file to create.
 
 The loader build needs the bundled plugins, so run `pnpm install` and

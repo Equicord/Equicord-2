@@ -1988,6 +1988,10 @@ fn agree_on_confirm(
     }
     let mut dialogs: Vec<&'static str> = resolved.iter().map(|&(dialog, _)| dialog).collect();
     dialogs.dedup();
+    if let [only] = dialogs[..] {
+        let resolved = format!("only one of {} confirm dialogs resolved ({only})", CONFIRM_BODIES.len());
+        return Err(last.map_or_else(|| resolved.clone(), |last| format!("{resolved}, last refusal: {last}")));
+    }
     Ok((call, dialogs))
 }
 
@@ -3497,6 +3501,23 @@ mod tests {
         assert_eq!(
             agree_on_confirm(found),
             Err("confirm modal API not found (2 candidates, last: SWITCH_SUBSYSTEM_BODY: wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
+        );
+    }
+
+    #[test]
+    fn refuses_the_confirm_api_when_only_one_dialog_resolves() {
+        let found = [
+            ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoSite)),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
+            (
+                "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+                Err(WalkRefusal::NoBodySize { wrapper: 0x40 }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err("only one of 4 confirm dialogs resolved (SWITCH_SUBSYSTEM_BODY), last refusal: USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY: wrapper 0x40 copies no body of a known size".to_owned())
         );
     }
 

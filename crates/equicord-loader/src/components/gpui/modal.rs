@@ -43,8 +43,11 @@ enum Confirm {
     Records { cancel_drop: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AppApi(usize);
+
 struct ConfirmModal {
-    api: usize,
+    api: AppApi,
     slot: usize,
     builder: usize,
     layout: Confirm,
@@ -81,7 +84,7 @@ const CONFIRM_RECORDS_BODY: usize = 0xf0;
 // A view modal: our own AnyView whose render fn wraps our Div in Phoenix's Modal.
 // See docs/re/view-modal.md.
 struct Views {
-    api: usize,
+    api: AppApi,
     open: usize,
     close: usize,
     upgrade: usize,
@@ -112,7 +115,7 @@ static SCOPE: OnceLock<usize> = OnceLock::new();
 // flag, and the wrapper Phoenix calls the slot through. See docs/re/user-profile.md.
 #[derive(PartialEq)]
 struct Profile {
-    api: usize,
+    api: AppApi,
     slot: usize,
     context: usize,
     flag: usize,
@@ -286,7 +289,7 @@ unsafe extern "C" fn on_workspace(
                 info_records(&mut body);
             }
         }
-        let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(confirm.api);
+        let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(confirm.api.0);
         let table = api(app);
         if table.is_null() {
             return;
@@ -357,7 +360,7 @@ unsafe extern "C" fn on_ask_workspace(
                 builder(body.as_mut_ptr(), &records[0], &records[1], &records[2]);
             }
         }
-        let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(confirm.api);
+        let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(confirm.api.0);
         let table = api(app);
         if table.is_null() {
             return;
@@ -535,10 +538,10 @@ fn update_workspace(app: *mut c_void, data: *mut c_void, vtable: &'static Callba
     }
 }
 
-fn api_slot(app: *mut c_void, api: usize, slot: usize) -> Option<usize> {
+fn api_slot(app: *mut c_void, api: AppApi, slot: usize) -> Option<usize> {
     // SAFETY: the getter returns null off the main thread or before the table is filled.
     unsafe {
-        let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(api);
+        let api: extern "C" fn(*mut c_void) -> *const u8 = transmute(api.0);
         let table = api(app);
         (!table.is_null()).then(|| table.add(slot).cast::<usize>().read())
     }
@@ -1070,7 +1073,7 @@ fn prepare_avatars(image: &Image) -> Result<Avatars, String> {
 // The profile card's View Full Profile calls an app API slot through a wrapper that
 // reads it right after the getter. The card is one of the calls of the function that
 // holds the render.rs location.
-fn prepare_profile(image: &Image, api: usize, api_callers: &[usize]) -> Result<Profile, String> {
+fn prepare_profile(image: &Image, api: AppApi, api_callers: &[usize]) -> Result<Profile, String> {
     let mut cards = Vec::new();
     for site in image.column_refs(b"nav/profile/render.rs", 47) {
         let (start, end) = image
@@ -1083,7 +1086,7 @@ fn prepare_profile(image: &Image, api: usize, api_callers: &[usize]) -> Result<P
     choose(cards, Survivors::One, |card| profile_at(image, api, api_callers, card)).named("profile card")
 }
 
-fn profile_at(image: &Image, api: usize, api_callers: &[usize], card: usize) -> Result<Profile, String> {
+fn profile_at(image: &Image, api: AppApi, api_callers: &[usize], card: usize) -> Result<Profile, String> {
     let [context] = direct_calls(image, card, 0x80, true)?[..] else {
         return Err("profile context missing".to_owned());
     };
@@ -1144,7 +1147,7 @@ fn profile_at(image: &Image, api: usize, api_callers: &[usize], card: usize) -> 
     wrappers.sort_unstable();
     wrappers.dedup();
     let (wrapper, slot) = choose(wrappers, Survivors::One, |wrapper| {
-        profile_slot(image, api, wrapper, args)
+        profile_slot(image, api.0, wrapper, args)
     })
     .named("profile card wrapper")?;
     if slot > 0x4000 {
@@ -1376,7 +1379,8 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
     }
 }
 
-fn prepare_views(image: &Image, api: usize, api_callers: &[usize], div_into_any: usize) -> Result<Views, String> {
+fn prepare_views(image: &Image, app_api: AppApi, api_callers: &[usize], div_into_any: usize) -> Result<Views, String> {
+    let AppApi(api) = app_api;
     let (args, args32) = abi(image);
     let (modal_any, modal_size) = modal_into_any(image, args32)?;
     if !(MODAL_MIN..=size_of::<ModalBuffer>()).contains(&modal_size) {
@@ -1419,7 +1423,7 @@ fn prepare_views(image: &Image, api: usize, api_callers: &[usize], div_into_any:
         .first()
         .ok_or("upgrade missing")?;
     let views = Views {
-        api,
+        api: app_api,
         open,
         close,
         upgrade,
@@ -2430,9 +2434,9 @@ trait FeatureLocators {
     fn tooltip(&self) -> Result<Tooltip, String>;
     fn inputs(&self, lookup: EntityLookup) -> Result<Inputs, String>;
     fn placeholder(&self, inputs: &Inputs) -> Result<usize, String>;
-    fn callers(&self, api: usize) -> Vec<usize>;
-    fn profile(&self, api: usize, api_callers: &[usize]) -> Result<Profile, String>;
-    fn views(&self, api: usize, api_callers: &[usize]) -> Result<Views, String>;
+    fn callers(&self, api: AppApi) -> Vec<usize>;
+    fn profile(&self, api: AppApi, api_callers: &[usize]) -> Result<Profile, String>;
+    fn views(&self, api: AppApi, api_callers: &[usize]) -> Result<Views, String>;
 }
 
 struct InImage<'a>(&'a Image);
@@ -2462,15 +2466,15 @@ impl FeatureLocators for InImage<'_> {
         prepare_placeholder(self.0, inputs)
     }
 
-    fn callers(&self, api: usize) -> Vec<usize> {
-        self.0.callers(api)
+    fn callers(&self, api: AppApi) -> Vec<usize> {
+        self.0.callers(api.0)
     }
 
-    fn profile(&self, api: usize, api_callers: &[usize]) -> Result<Profile, String> {
+    fn profile(&self, api: AppApi, api_callers: &[usize]) -> Result<Profile, String> {
         prepare_profile(self.0, api, api_callers)
     }
 
-    fn views(&self, api: usize, api_callers: &[usize]) -> Result<Views, String> {
+    fn views(&self, api: AppApi, api_callers: &[usize]) -> Result<Views, String> {
         let basics = BASICS.get().ok_or("GPUI builders not located")?;
         prepare_views(self.0, api, api_callers, basics.into_any)
     }
@@ -2491,12 +2495,15 @@ fn features(
     entity: &Result<EntityRead, String>,
     confirm: Result<ConfirmCall, String>,
 ) -> Features {
-    let api = confirm.as_ref().map(|call| call.api).map_err(|_| NO_APP_API.to_owned());
+    let api = confirm
+        .as_ref()
+        .map(|call| AppApi(call.api))
+        .map_err(|_| NO_APP_API.to_owned());
     let api_callers = api.as_ref().map_or_else(|_| Vec::new(), |&api| locate.callers(api));
     Features {
         confirm: confirm.and_then(|call| {
             Ok(ConfirmModal {
-                api: call.api,
+                api: AppApi(call.api),
                 slot: call.confirm,
                 builder: call.builder,
                 layout: locate.confirm_layout(&call)?,
@@ -2880,9 +2887,9 @@ mod tests {
             .unwrap_or_else(|refusal| refused(variable, "entity read", refusal))
     }
 
-    fn app_api(variable: &str, what: &str, image: &Image) -> usize {
+    fn app_api(variable: &str, what: &str, image: &Image) -> AppApi {
         confirm_call(image)
-            .map(|agreed| agreed.call.api)
+            .map(|agreed| AppApi(agreed.call.api))
             .unwrap_or_else(|refusal| refused(variable, what, format!("{NO_APP_API} ({refusal})")))
     }
 
@@ -2986,7 +2993,7 @@ mod tests {
             return;
         };
         let api = app_api(variable, "profile", &image);
-        let p = prepare_profile(&image, api, &image.callers(api))
+        let p = prepare_profile(&image, api, &image.callers(api.0))
             .unwrap_or_else(|refusal| refused(variable, "profile", refusal));
         let mut pins = Pins::open(&image, "modal.functions.profile");
         pins.pin("slot_offset", Offset(p.slot));
@@ -3002,7 +3009,7 @@ mod tests {
         };
         let api = app_api(variable, "views", &image);
         let basics = super::super::locate::basics(&image, anchor(&image, b"set-devmode").unwrap()).unwrap();
-        let v = prepare_views(&image, api, &image.callers(api), basics.into_any)
+        let v = prepare_views(&image, api, &image.callers(api.0), basics.into_any)
             .unwrap_or_else(|refusal| refused(variable, "views", refusal));
         let mut pins = Pins::open(&image, "modal.functions.views");
         pins.pin("open_offset", Offset(v.open));
@@ -3034,7 +3041,7 @@ mod tests {
             Div::EMPTY
         }
         VIEWS.get_or_init(|| Views {
-            api: 0,
+            api: AppApi(0),
             open: 0,
             close: 0,
             upgrade: 0,
@@ -3055,7 +3062,7 @@ mod tests {
             ("Plugin", "About.")
         }
         CONFIRM.get_or_init(|| ConfirmModal {
-            api: 0,
+            api: AppApi(0),
             slot: 0,
             builder: 0,
             layout: Confirm::Records { cancel_drop: 0 },
@@ -3726,13 +3733,13 @@ mod tests {
             Ok(0x25)
         }
 
-        fn callers(&self, api: usize) -> Vec<usize> {
-            self.call(format!("callers {api:#x}"));
+        fn callers(&self, api: AppApi) -> Vec<usize> {
+            self.call(format!("callers {:#x}", api.0));
             vec![0x31, 0x32]
         }
 
-        fn profile(&self, api: usize, api_callers: &[usize]) -> Result<Profile, String> {
-            self.call(format!("profile {api:#x} {api_callers:x?}"));
+        fn profile(&self, api: AppApi, api_callers: &[usize]) -> Result<Profile, String> {
+            self.call(format!("profile {:#x} {api_callers:x?}", api.0));
             Ok(Profile {
                 api,
                 slot: 0x7f8,
@@ -3743,8 +3750,8 @@ mod tests {
             })
         }
 
-        fn views(&self, api: usize, api_callers: &[usize]) -> Result<Views, String> {
-            self.call(format!("views {api:#x} {api_callers:x?}"));
+        fn views(&self, api: AppApi, api_callers: &[usize]) -> Result<Views, String> {
+            self.call(format!("views {:#x} {api_callers:x?}", api.0));
             Ok(Views {
                 api,
                 open: 0x660,
@@ -3802,8 +3809,8 @@ mod tests {
         let located = Located::new(Err(refusal.to_owned()));
         let found = features(&located, &Ok(ENTITY), Ok(AGREED));
         assert_eq!(found.confirm.err().as_deref(), Some(refusal));
-        assert_eq!(found.profile.map(|profile| profile.api), Ok(0x2000));
-        assert_eq!(found.views.map(|views| views.api), Ok(0x2000));
+        assert_eq!(found.profile.map(|profile| profile.api), Ok(AppApi(0x2000)));
+        assert_eq!(found.views.map(|views| views.api), Ok(AppApi(0x2000)));
         assert_eq!(
             called(&located),
             [
@@ -3826,7 +3833,7 @@ mod tests {
         let confirm = features(&located, &Ok(ENTITY), Ok(AGREED)).confirm.unwrap();
         assert_eq!(
             (confirm.api, confirm.slot, confirm.builder, confirm.layout),
-            (0x2000, 0x670, 0x1000, Confirm::Records { cancel_drop: 0x70 })
+            (AppApi(0x2000), 0x670, 0x1000, Confirm::Records { cancel_drop: 0x70 })
         );
     }
 

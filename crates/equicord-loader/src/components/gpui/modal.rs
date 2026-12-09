@@ -1905,8 +1905,9 @@ const CONFIRM_BODIES: &[&str] = &[
 enum WalkRefusal {
     NoSite,
     NoOpener { site: usize },
-    Unreadable { at: usize },
+    UnreadableOpener { at: usize },
     NoWrapper { opener: usize },
+    UnreadableWrapper { wrapper: usize },
     NoGetter { wrapper: usize },
     IndirectGetter { wrapper: usize, call: usize },
     NoSlot { wrapper: usize, getter: usize },
@@ -1918,10 +1919,11 @@ impl WalkRefusal {
         match self {
             WalkRefusal::NoSite => "no lea of its intl record".to_owned(),
             WalkRefusal::NoOpener { site } => format!("no call after the record at {site:#x}"),
-            WalkRefusal::Unreadable { at } => format!("code at {at:#x} lies outside the image"),
+            WalkRefusal::UnreadableOpener { at } => format!("code at {at:#x} lies outside the image"),
             WalkRefusal::NoWrapper { opener } => {
                 format!("opener {opener:#x} calls fewer than two functions, so no builder and wrapper")
             }
+            WalkRefusal::UnreadableWrapper { wrapper } => format!("wrapper {wrapper:#x} lies outside the image"),
             WalkRefusal::NoGetter { wrapper } => format!("wrapper {wrapper:#x} calls no API getter"),
             WalkRefusal::IndirectGetter { wrapper, call } => {
                 format!("wrapper {wrapper:#x} calls its API getter at {call:#x} through an unresolved slot")
@@ -2008,7 +2010,7 @@ fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, us
 
 fn confirm_opener(image: &Image, site: usize) -> Result<ConfirmCall, WalkRefusal> {
     let mut furthest = WalkRefusal::NoOpener { site };
-    for opener in direct_calls(image, site, 0x100, false).map_err(|_| WalkRefusal::Unreadable { at: site })? {
+    for opener in direct_calls(image, site, 0x100, false).map_err(|_| WalkRefusal::UnreadableOpener { at: site })? {
         match confirm_wrapper(image, opener) {
             Ok(call) => return Ok(call),
             Err(refusal) => furthest = furthest.max(refusal),
@@ -2018,11 +2020,11 @@ fn confirm_opener(image: &Image, site: usize) -> Result<ConfirmCall, WalkRefusal
 }
 
 fn confirm_wrapper(image: &Image, opener: usize) -> Result<ConfirmCall, WalkRefusal> {
-    let calls = direct_calls(image, opener, 0x80, false).map_err(|_| WalkRefusal::Unreadable { at: opener })?;
+    let calls = direct_calls(image, opener, 0x80, false).map_err(|_| WalkRefusal::UnreadableOpener { at: opener })?;
     let [builder, wrapper, ..] = calls[..] else {
         return Err(WalkRefusal::NoWrapper { opener });
     };
-    let wrapper_code = code(image, wrapper, 0x80).map_err(|_| WalkRefusal::Unreadable { at: wrapper })?;
+    let wrapper_code = code(image, wrapper, 0x80).map_err(|_| WalkRefusal::UnreadableWrapper { wrapper })?;
     let at = wrapper_code
         .iter()
         .position(|ins| ins.mnemonic() == Mnemonic::Call)
@@ -3881,8 +3883,9 @@ mod tests {
         let steps = [
             WalkRefusal::NoSite,
             WalkRefusal::NoOpener { site: 0x50 },
-            WalkRefusal::Unreadable { at: 0x50 },
+            WalkRefusal::UnreadableOpener { at: 0x50 },
             WalkRefusal::NoWrapper { opener: 0x50 },
+            WalkRefusal::UnreadableWrapper { wrapper: 0x10 },
             WalkRefusal::NoGetter { wrapper: 0x50 },
             WalkRefusal::IndirectGetter {
                 wrapper: 0x50,

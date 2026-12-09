@@ -123,18 +123,19 @@ extern "C" fn eq_chat_bar_post(out: *mut [u64; 4]) {
     let g = Gpui;
     let outer = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.width(1.0);
-        style.px::<2>(style.layout.gap, 4.0);
+        style.px::<2>(style.layout.gap, 2.0);
     });
     let outer = g.push_any(outer, orig);
 
     let mut strip = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
         style.put(style.layout.flex_wrap, 1u8);
-        style.px::<2>(style.layout.gap, 4.0);
+        style.px::<2>(style.layout.gap, 2.0);
         style.px::<1>(style.layout.padding + 8, 16.0); // right
         style.px::<1>(style.layout.padding + 24, 16.0); // left
-        style.px::<1>(style.layout.padding + 16, 4.0); // bottom
+        style.px::<1>(style.layout.padding + 16, 2.0); // bottom
         style.put(style.layout.align_items, 4u8); // Center
+        style.put(style.layout.justify_content, 3u8); // FlexEnd (right-aligned, clear of typing indicator)
     });
 
     for entry in entries.iter().take(MAX_CHAT_BUTTONS) {
@@ -161,8 +162,8 @@ extern "C" fn eq_chat_bar_post(out: *mut [u64; 4]) {
                 arg,
                 tooltip,
                 icon_path,
-                28.0,
-                20.0,
+                24.0,
+                16.0,
                 4.0,
                 color,
                 hover,

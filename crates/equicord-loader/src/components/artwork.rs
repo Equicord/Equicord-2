@@ -70,15 +70,16 @@ fn remap_color_sighted_asset(req: &[u8]) -> Option<&'static [u8]> {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-unsafe extern "C" fn load(sret: *mut Loaded, path: *const u8, len: usize) -> *mut Loaded {
+unsafe extern "C-unwind" fn load(sret: *mut Loaded, path: *const u8, len: usize) -> *mut Loaded {
+    let allocate = ALLOCATE.load(Ordering::Acquire);
     // SAFETY: host passes a valid UTF-8 asset path slice.
     let req = unsafe { std::slice::from_raw_parts(path, len) };
     if let Some(remapped) = remap_color_sighted_asset(req) {
-        let original: unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded =
+        let original: unsafe extern "C-unwind" fn(*mut Loaded, *const u8, usize) -> *mut Loaded =
             unsafe { core::mem::transmute(LOAD.load(Ordering::Acquire)) };
         return unsafe { original(sret, remapped.as_ptr(), remapped.len()) };
     }
-    if req.starts_with(b"equicord/") {
+    if allocate != 0 && req.starts_with(b"equicord/") {
         let mut found: Option<&[u8]> = ASSETS
             .iter()
             .find(|&&(name, _)| name.as_bytes() == req)
@@ -97,8 +98,7 @@ unsafe extern "C" fn load(sret: *mut Loaded, path: *const u8, len: usize) -> *mu
             }
             // SAFETY: the host owns the returned Vec and frees it with this allocator.
             unsafe {
-                let allocate: extern "C" fn(usize, usize) -> *mut u8 =
-                    core::mem::transmute(ALLOCATE.load(Ordering::Relaxed));
+                let allocate: extern "C" fn(usize, usize) -> *mut u8 = core::mem::transmute(allocate);
                 let bytes = allocate(1, asset.len());
                 core::ptr::copy_nonoverlapping(asset.as_ptr(), bytes, asset.len());
                 sret.write(Loaded {
@@ -111,7 +111,7 @@ unsafe extern "C" fn load(sret: *mut Loaded, path: *const u8, len: usize) -> *mu
         }
     }
     // SAFETY: the hook trampoline shares the asset loader's ABI.
-    let original: unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded =
+    let original: unsafe extern "C-unwind" fn(*mut Loaded, *const u8, usize) -> *mut Loaded =
         unsafe { core::mem::transmute(LOAD.load(Ordering::Acquire)) };
     unsafe { original(sret, path, len) }
 }
@@ -131,11 +131,12 @@ extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
-unsafe extern "C" fn eq_artwork_load(
+unsafe extern "C-unwind" fn eq_artwork_load(
     path: *const u8,
     len: usize,
     sret: *mut Loaded,
 ) -> crate::utils::arm64::Pair {
+    let allocate = ALLOCATE.load(Ordering::Acquire);
     // SAFETY: host passes a valid UTF-8 asset path slice.
     let req = unsafe { std::slice::from_raw_parts(path, len) };
     if let Some(remapped) = remap_color_sighted_asset(req) {
@@ -148,7 +149,7 @@ unsafe extern "C" fn eq_artwork_load(
             )
         };
     }
-    if req.starts_with(b"equicord/") {
+    if allocate != 0 && req.starts_with(b"equicord/") {
         let mut found: Option<&[u8]> = ASSETS
             .iter()
             .find(|&&(name, _)| name.as_bytes() == req)
@@ -167,8 +168,7 @@ unsafe extern "C" fn eq_artwork_load(
             }
             // SAFETY: the host owns the returned Vec and frees it with this allocator.
             unsafe {
-                let allocate: extern "C" fn(usize, usize) -> *mut u8 =
-                    core::mem::transmute(ALLOCATE.load(Ordering::Relaxed));
+                let allocate: extern "C" fn(usize, usize) -> *mut u8 = core::mem::transmute(allocate);
                 let bytes = allocate(1, asset.len());
                 core::ptr::copy_nonoverlapping(asset.as_ptr(), bytes, asset.len());
                 sret.write(Loaded {
@@ -186,10 +186,10 @@ unsafe extern "C" fn eq_artwork_load(
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-unsafe extern "C" fn mana_load(sret: *mut Loaded, path: *const u8, len: usize) -> *mut Loaded {
+unsafe extern "C-unwind" fn mana_load(sret: *mut Loaded, path: *const u8, len: usize) -> *mut Loaded {
     // SAFETY: host passes a valid UTF-8 asset path slice.
     let req = unsafe { std::slice::from_raw_parts(path, len) };
-    let original: unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded =
+    let original: unsafe extern "C-unwind" fn(*mut Loaded, *const u8, usize) -> *mut Loaded =
         unsafe { core::mem::transmute(MANA_LOAD.load(Ordering::Acquire)) };
     if let Some(remapped) = remap_color_sighted_asset(req) {
         return unsafe { original(sret, remapped.as_ptr(), remapped.len()) };
@@ -212,7 +212,7 @@ extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
-unsafe extern "C" fn eq_mana_artwork_load(
+unsafe extern "C-unwind" fn eq_mana_artwork_load(
     path: *const u8,
     len: usize,
     sret: *mut Loaded,
@@ -240,15 +240,21 @@ pub fn add(path: &'static str, bytes: &'static [u8]) {
     }
 }
 
-pub fn prepare(image: &Image, allocator: usize) -> Result<(), String> {
-    let loader = gpui::asset_loader(image)?;
-    ALLOCATE.store(allocator, Ordering::Relaxed);
+pub fn install(image: &Image) -> String {
+    let loader = match gpui::asset_loader(image) {
+        Ok(loader) => loader,
+        Err(err) => return format!("artwork: asset loader not hooked: {err}"),
+    };
     #[cfg(not(target_arch = "aarch64"))]
     let entry = load as *const () as usize;
     #[cfg(target_arch = "aarch64")]
     let entry = eq_artwork_entry as *const () as usize;
-    // SAFETY: this is the native asset loader, matched by bundle identity and call shape.
-    unsafe { Hook::install(loader, entry, &LOAD) }?;
+    // SAFETY: this is the native asset loader, matched by bundle identity and call shape, and the host has no
+    // thread running it yet.
+    let status = match unsafe { Hook::install(loader, entry, &LOAD) } {
+        Ok(_) => format!("artwork: asset loader hooked at {loader:#x}"),
+        Err(err) => return format!("artwork: asset loader not hooked: {err}"),
+    };
     // Also hook the separate `mana` asset bundle (`mana/status-*.svg`) for ColorSighted.
     if let Ok(mana_loader) = gpui::mana_asset_loader(image) {
         if mana_loader != loader {
@@ -266,5 +272,9 @@ pub fn prepare(image: &Image, allocator: usize) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    status
+}
+
+pub fn ready(allocator: usize) {
+    ALLOCATE.store(allocator, Ordering::Release);
 }

@@ -1085,9 +1085,29 @@ impl Image {
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn callers(&self, target: usize) -> Vec<usize> {
+        let slots = self.pointer_refs(target);
+        let mut callers = self.call_refs(target);
+        if let Some(code) = self.code().filter(|_| !slots.is_empty() && !self.arm64) {
+            let bytes = code.read(code.base, code.size).unwrap_or_default();
+            for at in memchr::memchr_iter(0xFF, &bytes[..bytes.len().saturating_sub(5)]) {
+                let rel = i32::from_le_bytes([bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5]]) as usize;
+                if bytes[at + 1] == 0x15 && slots.contains(&(code.base + at + 6).wrapping_add(rel)) {
+                    callers.push(code.base + at);
+                }
+            }
+        }
+        callers
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn try_read_i32(&self, addr: usize) -> Option<i32> {
+        Some(i32::from_le_bytes(self.read(addr, 4)?.try_into().ok()?))
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn read_i32(&self, addr: usize) -> i32 {
-        // SAFETY: callers pass an address within this mapped image.
-        unsafe { std::ptr::read_unaligned(addr as *const i32) }
+        self.try_read_i32(addr).unwrap_or(0)
     }
 
     /// # Safety

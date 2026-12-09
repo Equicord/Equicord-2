@@ -546,20 +546,6 @@ definePlugin({
         if (saved && typeof saved === "object") userDecorations = { ...saved };
         if (savedTokens && typeof savedTokens === "object") authTokens = { ...savedTokens };
 
-        removeSection = ui.profileSections.add("decor-avatar-decoration", {
-            icon: "icons/ImageSparkle.svg",
-            label: "Decor Avatar Decoration",
-            tooltip: "Look up this user's Decor decoration",
-            onClick(event) {
-                const userId = event.userId || stores.me()?.id || "";
-                if (!userId) {
-                    native.showToast?.("No user selected to inspect Decor decoration.", "warning");
-                    return;
-                }
-                void inspectDecorForUser(userId);
-            },
-        });
-
         removeUserContext = ui.contextMenus.add("user-context", {
             id: "decor-inspect-user",
             label: "Inspect Decor Decoration",
@@ -593,8 +579,6 @@ definePlugin({
         selectedHash = "";
         cdnUrl = DEFAULT_CDN_URL;
         clientId = DEFAULT_CLIENT_ID;
-        removeSection?.();
-        removeSection = null;
         removeUserContext?.();
         removeUserContext = null;
     },

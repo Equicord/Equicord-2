@@ -307,22 +307,26 @@ core::arch::global_asm!(
     original = sym SEND_BYTES,
 );
 
+#[repr(C)]
+struct RefusedPoll([u64; 4]);
+
 // Box<dyn Future> for send_bytes. Size 0 so Phoenix never frees it.
 #[repr(C)]
 struct FutureVtable {
     drop: extern "C" fn(usize),
     size: usize,
     align: usize,
-    poll: unsafe extern "C" fn(*mut u64, usize, usize),
+    poll: unsafe extern "C" fn(usize, usize) -> RefusedPoll,
 }
 
 extern "C" fn keep(_: usize) {}
 
 // Ready(Err) with the error variant that only holds a String. Capacity 0 is never freed.
-unsafe extern "C" fn refuse(out: *mut u64, _: usize, _: usize) {
+// Returning a 32-byte #[repr(C)] struct by value uses indirect sret in x8 on AArch64 and
+// arg0 on x86_64, matching Phoenix's `Poll<Result<..., Error>>` ABI without touching `self`.
+unsafe extern "C" fn refuse(_: usize, _: usize) -> RefusedPoll {
     const REASON: &str = "Cancelled by a plugin";
-    out.cast::<[u64; 4]>()
-        .write([2, 0, REASON.as_ptr() as u64, REASON.len() as u64]);
+    RefusedPoll([2, 0, REASON.as_ptr() as u64, REASON.len() as u64])
 }
 
 static REFUSED: FutureVtable = FutureVtable {
@@ -1016,5 +1020,26 @@ mod tests {
             refused.ends_with(" candidates, last: messages: send_fail_100 lookup not found)"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn refuse_writes_sret_without_dereferencing_self() {
+        let mut out = [0u64; 4];
+        let poll = super::REFUSED.poll as *const () as usize;
+        // SAFETY: `super::refuse` ignores `self` (passed as sentinel `1`) and writes a 32-byte
+        // `RefusedPoll` into `out` via the platform's indirect sret ABI (`x8` on AArch64).
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            crate::utils::arm64::call_sret(poll, out.as_mut_ptr().cast(), [1, 0, 0, 0, 0, 0, 0, 0]);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let f: unsafe extern "C" fn(*mut u64, usize, usize) = std::mem::transmute(poll);
+                f(out.as_mut_ptr(), 1, 0);
+            }
+        }
+        assert_eq!(out[0], 2);
+        assert_eq!(out[1], 0);
+        let text = unsafe { std::slice::from_raw_parts(out[2] as *const u8, out[3] as usize) };
+        assert_eq!(text, b"Cancelled by a plugin");
     }
 }

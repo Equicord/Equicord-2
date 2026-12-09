@@ -391,9 +391,11 @@ pub fn render(g: &Gpui) -> Div {
             toggle_quick_css,
         ),
     );
-    let qcss_holder = g.style(g.div(), |style| {
-        style.width(1.0);
-    });
+    let qcss_holder = || {
+        g.style(g.div(), |style| {
+            style.width(1.0);
+        })
+    };
     if let Some(input) = g.text_input(
         qcss_holder,
         "eq-quick-css-input",
@@ -496,9 +498,11 @@ pub fn render(g: &Gpui) -> Div {
     );
     let link_draft = NEW_LINK.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut add_row = row(g, 8.0, START);
-    let input_holder = g.style(g.div(), |style| {
-        style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
-    });
+    let input_holder = || {
+        g.style(g.div(), |style| {
+            style.flex_grow(1.0);
+        })
+    };
     if let Some(input) = g.text_input(
         input_holder,
         "eq-theme-link-input",

@@ -146,32 +146,9 @@ definePlugin({
     start() {
         const me = stores.me();
         selfId = typeof me?.id === "string" ? me.id : null;
-        removeDeco = ui.messageDecorations.add("message-latency", {
-            icon: "icons/ConnectionAverage.svg",
-            label: "Latency",
-            tooltip: "Inspect message send latency",
-            onClick(event) {
-                const record = event.messageId ? latencyCache.get(event.messageId) : undefined;
-                if (record) {
-                    native.showToast?.(record.summary, record.severity);
-                    return;
-                }
-                if (event.channelId && event.messageId) {
-                    const msg = stores.message(event.channelId, event.messageId);
-                    const computed = msg ? computeLatency(msg) : null;
-                    if (computed) {
-                        native.showToast?.(computed.summary, computed.severity);
-                        return;
-                    }
-                }
-                native.showToast?.("No latency anomaly detected for this message.", "info");
-            },
-        });
     },
 
     stop() {
-        removeDeco?.();
-        removeDeco = null;
         latencyCache.clear();
         selfId = null;
     },

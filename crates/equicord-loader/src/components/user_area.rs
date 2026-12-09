@@ -774,7 +774,7 @@ fn render_music_control_btn(
     let glyph = g.hover_icon(icon, icon_size, color, [0.0, 0.0, 1.0, 1.0]);
     let btn = g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.size, 30.0);
-        style.put(style.layout.flex_shrink, 0.0f32);
+        style.flex_shrink(0.0);
         style.put(style.layout.align_items, 4u8); // Center
         style.put(style.layout.justify_content, 4u8); // Center
         style.px::<4>(style.layout.corner_radii, 6.0);
@@ -808,14 +808,14 @@ fn render_lyrics_strip(g: &Gpui, line: &'static str) -> Div {
         [0.0, 0.0, 0.90, 1.0],
     );
     let txt = g.style(g.text(line, 12.0, 500.0, [0.0, 0.0, 0.90, 1.0]), |style| {
-        style.put(style.layout.flex_shrink, 1.0f32);
+        style.flex_shrink(1.0);
         style.px::<1>(style.layout.min_size, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
     });
     g.child(g.child(strip, note), txt)
 }
 
-fn render_music_player(g: &Gpui) -> Option<Div> {
+fn active_music_track() -> Option<(MusicPlayerState, bool, bool)> {
     if !settings_model::get_or("plugins.MusicControls.enabled", false) {
         return None;
     }
@@ -858,6 +858,11 @@ fn render_music_player(g: &Gpui) -> Option<Div> {
     } else {
         show_spotify_lyrics
     };
+    Some((track, show_player, show_lyrics))
+}
+
+fn build_music_player_div(g: &Gpui, track: MusicPlayerState, show_player: bool, show_lyrics: bool) -> Div {
+    let is_tidal = track.service == "Tidal";
 
     let lyrics_above = settings_model::value("plugins.MusicControls.lyricsPosition")
         .and_then(|v| v.as_str().map(|s| s == "above"))
@@ -907,7 +912,7 @@ fn render_music_player(g: &Gpui) -> Option<Div> {
         style.px::<1>(style.layout.inset + 8, 0.0); // right: 0
         style.width(1.0);
         style.px::<2>(style.layout.gap, 4.0);
-        style.put(style.layout.flex_shrink, 0.0f32);
+        style.flex_shrink(0.0);
     });
     wrapper = g.block_mouse(wrapper);
 
@@ -971,7 +976,7 @@ fn render_music_player(g: &Gpui) -> Option<Div> {
             );
             let box_div = g.style(g.flex(g.div()), |style| {
                 style.px::<2>(style.layout.size, 44.0);
-                style.put(style.layout.flex_shrink, 0.0f32);
+                style.flex_shrink(0.0);
                 style.put(style.layout.align_items, 4u8);
                 style.put(style.layout.justify_content, 4u8);
                 style.px::<4>(style.layout.corner_radii, 4.0);
@@ -981,13 +986,13 @@ fn render_music_player(g: &Gpui) -> Option<Div> {
         };
         let art_wrap = g.style(g.div(), |style| {
             style.px::<2>(style.layout.size, 44.0);
-            style.put(style.layout.flex_shrink, 0.0f32);
+            style.flex_shrink(0.0);
         });
         let art_slot = g.child(g.attach_left_click(art_wrap, "music:open", on_music_left_click), art_box);
 
         let mut info = g.style(g.flex_col(g.flex(g.div())), |style| {
-            style.put(style.layout.flex_grow, 1.0f32);
-            style.put(style.layout.flex_shrink, 1.0f32);
+            style.flex_grow(1.0);
+            style.flex_shrink(1.0);
             style.px::<1>(style.layout.min_size, 0.0);
             style.px::<2>(style.layout.gap, 1.0);
             style.put(style.layout.overflow, [2u8; 2]);
@@ -1033,14 +1038,32 @@ fn render_music_player(g: &Gpui) -> Option<Div> {
             style.px::<4>(style.layout.corner_radii, 2.0);
             style.background([0.653, 0.86, 0.65, 1.0]); // Blurple progress bar
         });
+        // Position the 12px scrubber knob via proportional flex spacers across the full bar width
+        // so 0% sits flush at the left edge and 100% sits flush at the right edge at any sidebar width.
+        let left_spacer = g.style(g.div(), |style| {
+            style.px::<1>(style.layout.min_size, 0.0);
+            style.flex_grow(progress);
+            style.flex_shrink(1.0);
+        });
         let knob = g.style(g.div(), |style| {
-            style.put(style.layout.position, 1u8);
-            style.px::<1>(style.layout.inset, 1.0); // top
-            style.put(style.layout.inset + 24, percent_len((progress * 0.95).clamp(0.0, 0.95)));
             style.px::<2>(style.layout.size, 12.0);
+            style.flex_shrink(0.0);
             style.px::<4>(style.layout.corner_radii, 6.0);
             style.background([0.0, 0.0, 1.0, 1.0]); // White scrubber knob
         });
+        let right_spacer = g.style(g.div(), |style| {
+            style.px::<1>(style.layout.min_size, 0.0);
+            style.flex_grow((1.0 - progress).max(0.0));
+            style.flex_shrink(1.0);
+        });
+        let knob_track = g.style(g.flex(g.div()), |style| {
+            style.put(style.layout.position, 1u8);
+            style.px::<4>(style.layout.inset, 0.0);
+            style.width(1.0);
+            style.px::<1>(style.layout.size + 8, 14.0);
+            style.put(style.layout.align_items, 4u8);
+        });
+        let knob_track = g.child(g.child(g.child(knob_track, left_spacer), knob), right_spacer);
 
         let bar_wrap = g.style(g.flex(g.div()), |style| {
             style.width(1.0);
@@ -1048,7 +1071,7 @@ fn render_music_player(g: &Gpui) -> Option<Div> {
             style.put(style.layout.align_items, 4u8);
         });
         let bar_wrap = g.attach_seek_bar(bar_wrap, on_music_seek);
-        let bar_wrap = g.child(g.child(g.child(bar_wrap, rail), fill), knob);
+        let bar_wrap = g.child(g.child(g.child(bar_wrap, rail), fill), knob_track);
 
         let times = g.style(g.flex(g.div()), |style| {
             style.width(1.0);
@@ -1140,7 +1163,7 @@ fn render_music_player(g: &Gpui) -> Option<Div> {
         }
     }
 
-    Some(wrapper)
+    wrapper
 }
 
 fn on_user_area_right_click(arg: &'static str, app: *mut c_void) {
@@ -1165,7 +1188,7 @@ fn dismiss_game_activity_menu(app: *mut c_void) {
     }
 }
 
-fn on_spotify_share_click(_arg: &'static str) {
+fn on_spotify_share_click(_arg: &'static str, app: *mut c_void) {
     let next = !SPOTIFY_SHARE_ENABLED.load(Ordering::Acquire);
     SPOTIFY_SHARE_ENABLED.store(next, Ordering::Release);
     GAME_ACTIVITY_MENU_OPEN.store(false, Ordering::Release);
@@ -1179,7 +1202,6 @@ fn on_spotify_share_click(_arg: &'static str) {
             "value": if next { "true" } else { "false" },
         }),
     );
-    let app = gpui::click_app();
     Gpui::notify_current_view(app);
 }
 
@@ -1189,7 +1211,7 @@ fn render_game_activity_popover(g: &Gpui) -> Div {
     // Checkbox matching Discord Stable's `"Share Spotify Activity [ ]"` right-click popover.
     let checkbox = g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.size, 20.0);
-        style.put(style.layout.flex_shrink, 0.0f32);
+        style.flex_shrink(0.0);
         style.put(style.layout.align_items, 4u8);
         style.put(style.layout.justify_content, 4u8);
         style.px::<4>(style.layout.corner_radii, 4.0);
@@ -1223,30 +1245,10 @@ fn render_game_activity_popover(g: &Gpui) -> Div {
         style.px::<4>(style.layout.corner_radii, 6.0);
         style.background([0.65, 0.07, 0.14, 0.98]);
     });
+    let row_inner = g.hover_background(row_inner, [0.65, 0.09, 0.22, 1.0]);
+    let row_inner = g.attach_left_click(row_inner, "gat:toggle-spotify", on_spotify_share_click);
     let label = g.text("Share Spotify Activity", 14.0, 500.0, [0.0, 0.0, 0.96, 1.0]);
-    let click_cover = g.style(
-        g.slot_icon_button(
-            "gat:toggle-spotify",
-            "Share Spotify Activity",
-            "icons/SpotifyBrand.svg",
-            40.0,
-            1.0,
-            6.0,
-            [0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0],
-            None,
-            on_spotify_share_click,
-        ),
-        |style| {
-            style.put(style.layout.position, 1u8);
-            style.px::<4>(style.layout.inset, 0.0);
-            style.width(1.0);
-            style.px::<1>(style.layout.size + 8, 40.0);
-            style.put(style.layout.opacity, 1u32);
-            style.put(style.layout.opacity + 4, 0.0f32);
-        },
-    );
-    let item = g.child(g.child(g.child(row_inner, label), checkbox), click_cover);
+    let item = g.child(g.child(row_inner, label), checkbox);
 
     let card = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.put(style.layout.position, 1u8);
@@ -1274,18 +1276,23 @@ pub fn attach_user_panels_overlays(orig_any: [u64; 4], app: *mut c_void) {
         return;
     }
     let g = Gpui;
-    let music = render_music_player(&g);
+    let music = active_music_track();
     let popover_open = GAME_ACTIVITY_MENU_OPEN.load(Ordering::Acquire);
     if music.is_none() && !popover_open {
         return;
     }
 
-    if let Some(player) = music {
-        let _ = g.append_to_any_div(orig_any, player);
+    if let Some((track, show_player, show_lyrics)) = music {
+        let _ = g.append_to_any_div(orig_any, || {
+            build_music_player_div(&g, track, show_player, show_lyrics)
+        });
     }
     if popover_open {
-        let popover = render_game_activity_popover(&g);
-        let _ = g.append_deferred_overlay_to_any_div(orig_any, popover, Some(dismiss_game_activity_menu));
+        let _ = g.append_deferred_overlay_to_any_div(
+            orig_any,
+            || render_game_activity_popover(&g),
+            Some(dismiss_game_activity_menu),
+        );
     }
 }
 

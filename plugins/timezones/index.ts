@@ -15,7 +15,6 @@ let customZoneInput = "";
 let started = false;
 
 let disposeUserContext: (() => void) | null = null;
-let disposeMessageHeader: (() => void) | null = null;
 let disposeProfileSection: (() => void) | null = null;
 
 function getSystemTimezone(): string {
@@ -158,39 +157,6 @@ async function resolveEffectiveZone(userId: string): Promise<string | null> {
     return local || (userId === me ? getSystemTimezone() : null);
 }
 
-function syncMessageHeaderSlot(): void {
-    disposeMessageHeader?.();
-    disposeMessageHeader = null;
-    if (!started || !settings.store.showMessageHeaderTime) return;
-    disposeMessageHeader = ui.messageDecorations.add("timezones-header", {
-        icon: "icons/Clock.svg",
-        label: "Local Time",
-        tooltip: "Show author's local time",
-        async onClick(event) {
-            const message = await getContextMessage(event);
-            let userId = message?.author?.id;
-            if (userId && userId === stores.me()?.id && settings.store.recipientTimezoneInDms && event.channelId) {
-                const channel = stores.channel(event.channelId);
-                if (channel?.type === 1) userId = channel.recipients?.[0]?.id ?? channel.recipient_ids?.[0] ?? userId;
-            }
-            if (!userId) {
-                native.showToast?.("Timezones: could not determine message author.", "warning");
-                return;
-            }
-            const user = stores.user(userId);
-            const displayName = user?.global_name || user?.username || userId;
-            const zone = await resolveEffectiveZone(userId);
-            if (!zone) {
-                native.showToast?.(`No timezone saved for ${displayName}. Use /tz ${userId} <IANA_zone>.`, "info");
-                return;
-            }
-            const sentAt = typeof message?.timestamp === "string" ? new Date(message.timestamp) : new Date();
-            const formatted = formatTimeForZone(zone, sentAt) || zone;
-            native.showToast?.(`${displayName}: ${formatted}`, "info");
-        },
-    });
-}
-
 function syncProfileSlot(): void {
     disposeProfileSection?.();
     disposeProfileSection = null;
@@ -259,9 +225,6 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show time in message headers",
         default: true,
-        onChange() {
-            syncMessageHeaderSlot();
-        },
     },
     recipientTimezoneInDms: {
         type: OptionType.BOOLEAN,
@@ -508,7 +471,6 @@ definePlugin({
             },
         });
 
-        syncMessageHeaderSlot();
         syncProfileSlot();
     },
 
@@ -516,8 +478,6 @@ definePlugin({
         started = false;
         disposeUserContext?.();
         disposeUserContext = null;
-        disposeMessageHeader?.();
-        disposeMessageHeader = null;
         disposeProfileSection?.();
         disposeProfileSection = null;
         databaseZones = {};

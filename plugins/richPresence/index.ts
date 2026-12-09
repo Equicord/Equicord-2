@@ -1226,9 +1226,9 @@ definePlugin({
 
     commands: [
         {
-            name: "rpc",
+            name: "richpresence",
             description: "Inspect, refresh, or clear RichPresence hub status",
-            usage: "/rpc [refresh|clear]",
+            usage: "/richpresence [refresh|clear]",
             execute(ctx) {
                 const sub = (ctx.args[0] || "").toLowerCase();
                 if (sub === "clear") {
@@ -1240,7 +1240,7 @@ definePlugin({
                 } else {
                     messages.sendBotMessage(
                         ctx.channelId,
-                        lastActivitySummary || "RichPresence: no active broadcast. Enable a service in Settings or run `/rpc refresh`.",
+                        lastActivitySummary || "RichPresence: no active broadcast. Enable a service in Settings or run `/richpresence refresh`.",
                     );
                 }
                 return { cancel: true };

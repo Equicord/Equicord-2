@@ -53,6 +53,14 @@ impl Style {
         self.put(at + 8, color);
         self.put(at + 0x18, [0u64; 6]);
     }
+
+    pub fn flex_grow(&self, value: f32) {
+        self.put(self.layout.flex_grow, (u64::from(value.to_bits()) << 32) | 1);
+    }
+
+    pub fn flex_shrink(&self, value: f32) {
+        self.put(self.layout.flex_shrink, (u64::from(value.to_bits()) << 32) | 1);
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -84,8 +92,8 @@ pub struct Builders {
     pub button_size: usize,
     pub button_variant: usize,
     pub layout: Layout,
-    pub svg: SvgBuilders,
-    pub raster: Raster,
+    pub svg: Result<SvgBuilders, String>,
+    pub raster: Result<Raster, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1195,6 +1203,7 @@ pub struct Sidebar {
     pub native_starts: Vec<usize>,
     pub bounds: Vec<Bound>,
     pub last_section: u8,
+    pub last_native_page: u8,
     pub last_section_tests: Vec<usize>,
     pub icon_table: usize,
     pub icon_sites: Vec<usize>,
@@ -1483,6 +1492,20 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         return Err(format!("settings has {sections} native sections, not {SECTIONS}"));
     }
     let table_end = table + sections * ENTRY;
+    let word = |at: usize| {
+        image
+            .read(at, 8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(usize::from_le_bytes)
+    };
+    let mut last_native_page = 0;
+    for section in (table..table_end).step_by(ENTRY) {
+        let pages = word(section + 0x30)
+            .zip(word(section + 0x38).filter(|count| (1..0x100).contains(count)))
+            .and_then(|(pages, count)| image.read(pages, count))
+            .ok_or_else(|| format!("settings section at {section:#x} has no readable page list"))?;
+        last_native_page = pages.iter().copied().fold(last_native_page, u8::max);
+    }
 
     let (rows, rows_end) = image
         .function_bounds(row_loop)
@@ -1748,6 +1771,7 @@ pub fn sidebar(image: &Image, developer_mode: usize, icons: &[&str]) -> Result<S
         native_starts,
         bounds,
         last_section: SECTIONS as u8 - 1,
+        last_native_page,
         last_section_tests,
         icon_table,
         icon_sites,
@@ -1919,6 +1943,20 @@ fn sidebar_arm64(image: &Image, developer_mode: usize, icons: &[&str]) -> Result
         return Err(format!("settings section table not unique ({} matches)", loops.len()));
     };
     let table_end = table + SECTIONS * ENTRY;
+    let word = |at: usize| {
+        image
+            .read(at, 8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(usize::from_le_bytes)
+    };
+    let mut last_native_page = 0;
+    for section in (table..table_end).step_by(ENTRY) {
+        let pages = word(section + 0x30)
+            .zip(word(section + 0x38).filter(|count| (1..0x100).contains(count)))
+            .and_then(|(pages, count)| image.read(pages, count))
+            .ok_or_else(|| format!("settings section at {section:#x} has no readable page list"))?;
+        last_native_page = pages.iter().copied().fold(last_native_page, u8::max);
+    }
 
     let (rows, rows_end) = image
         .function_bounds(row_loop)
@@ -2360,6 +2398,7 @@ fn sidebar_arm64(image: &Image, developer_mode: usize, icons: &[&str]) -> Result
         native_starts,
         bounds,
         last_section: (SECTIONS - 1) as u8,
+        last_native_page,
         last_section_tests,
         icon_table,
         icon_sites,
@@ -2523,8 +2562,8 @@ pub fn builders(
         button_size,
         button_variant,
         layout: Layout::resolve(image)?,
-        svg: SvgBuilders::resolve(image, svg)?,
-        raster: Raster::resolve(image, svg)?,
+        svg: SvgBuilders::resolve(image, svg),
+        raster: Raster::resolve(image, svg),
     })
 }
 
@@ -2798,6 +2837,8 @@ mod tests {
         let basics = basics(&image, developer_mode).unwrap();
         let builders = builders(&image, developer_mode, &basics, 0x258, 0x400, 0x600).unwrap();
         let sidebar = sidebar(&image, developer_mode, &SIDEBAR_ICONS).unwrap();
+        let (svg, raster) = (builders.svg.as_ref().unwrap(), builders.raster.as_ref().unwrap());
+        assert!(sidebar.last_native_page > 0 && sidebar.last_native_page < 100);
 
         let mut pins = Pins::open(&image, "gpui.builders");
         for (name, at) in [
@@ -2816,11 +2857,11 @@ mod tests {
             ("switch_new", builders.switch_new),
             ("switch_into_div", builders.switch_into_div),
             ("button_new", builders.button_new),
-            ("svg.new", builders.svg.new),
-            ("svg.path", builders.svg.path),
-            ("svg.into_any", builders.svg.into_any),
-            ("raster.construct", builders.raster.construct),
-            ("raster.add", builders.raster.add),
+            ("svg.new", svg.new),
+            ("svg.path", svg.path),
+            ("svg.into_any", svg.into_any),
+            ("raster.construct", raster.construct),
+            ("raster.add", raster.add),
         ] {
             pins.address(name, at);
         }
@@ -2857,8 +2898,8 @@ mod tests {
             ("layout.flex_basis_offset", l.flex_basis),
             ("layout.flex_grow_offset", l.flex_grow),
             ("layout.flex_shrink_offset", l.flex_shrink),
-            ("svg.style_box_offset", builders.svg.style_box),
-            ("raster.style_box_offset", builders.raster.style_box),
+            ("svg.style_box_offset", svg.style_box),
+            ("raster.style_box_offset", raster.style_box),
         ] {
             pins.pin(name, Offset(offset));
         }
@@ -2910,7 +2951,7 @@ mod tests {
         let Some((_memory, _image, builders)) = located("EQUICORD_TEST_PE") else {
             return;
         };
-        assert_eq!(builders.raster.fourth, RasterArg::App);
+        assert_eq!(builders.raster.map(|raster| raster.fourth), Ok(RasterArg::App));
     }
 
     #[test]

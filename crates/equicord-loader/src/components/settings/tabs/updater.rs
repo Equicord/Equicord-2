@@ -87,11 +87,6 @@ extern "C" {
     fn dladdr(address: *const core::ffi::c_void, info: *mut DlInfo) -> i32;
 }
 
-// Native text borrows its string for as long as Phoenix keeps the element.
-fn leak(text: String) -> &'static str {
-    intern(text)
-}
-
 fn set(state: State) {
     let notify = match state {
         State::Updated | State::Failed(_) => AUTO.swap(false, Ordering::Relaxed) && matches!(state, State::Updated),
@@ -193,7 +188,7 @@ fn run(dir: &Path, argv: &[&str]) -> Result<String, &'static str> {
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     let output = command
         .output()
-        .map_err(|err| leak(format!("Could not run {name}: {err}")))?;
+        .map_err(|err| intern(format!("Could not run {name}: {err}")))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if output.status.success() {
         return Ok(stdout);
@@ -206,15 +201,15 @@ fn run(dir: &Path, argv: &[&str]) -> Result<String, &'static str> {
         .map(str::trim)
         .rfind(|line| !line.is_empty())
         .unwrap_or("no output");
-    Err(leak(format!("{name} failed: {reason}")))
+    Err(intern(format!("{name} failed: {reason}")))
 }
 
 fn failure(result: Result<rest::Response, String>) -> State {
     State::Failed(match result {
-        Ok(response) => leak(format!("GitHub returned status {}.", response.status)),
+        Ok(response) => intern(format!("GitHub returned status {}.", response.status)),
         Err(err) => {
             log(&format!("updater: {err}"));
-            leak(format!("Could not reach GitHub: {err}"))
+            intern(format!("Could not reach GitHub: {err}"))
         }
     })
 }
@@ -224,7 +219,7 @@ fn outdated(commits: Commits, download: Option<(String, usize)>) -> State {
         1 => "There is 1 update available.".to_owned(),
         count => format!("There are {count} updates available."),
     };
-    State::Outdated(leak(text), commits, download)
+    State::Outdated(intern(text), commits, download)
 }
 
 fn finish(state: State) {
@@ -240,9 +235,18 @@ fn finish(state: State) {
     }
 }
 
+// An installed update waits for its restart, a check then would compare the
+// build that still runs and offer the same update again.
+fn may_check(state: &State) -> bool {
+    match state {
+        State::Checking | State::Updating(_) | State::Updated => false,
+        State::Idle | State::UpToDate | State::Newer(_) | State::Outdated(..) | State::Failed(_) => true,
+    }
+}
+
 fn check() {
     let mut state = STATE.lock().unwrap_or_else(|err| err.into_inner());
-    if matches!(*state, State::Checking | State::Updating(_)) {
+    if !may_check(&state) {
         return;
     }
     *state = State::Checking;
@@ -258,10 +262,10 @@ fn check() {
                             let (sha, author, message) = (fields.next()?, fields.next()?, fields.next()?);
                             let short = sha.get(..7).unwrap_or(sha);
                             Some(Commit {
-                                short: leak(short.to_owned()),
-                                url: leak(format!("https://github.com/{REPO}/commit/{sha}")),
-                                by: leak(format!("by {author}")),
-                                message: leak(message.to_owned()),
+                                short: intern(short.to_owned()),
+                                url: intern(format!("https://github.com/{REPO}/commit/{sha}")),
+                                by: intern(format!("by {author}")),
+                                message: intern(message.to_owned()),
                             })
                         })
                         .collect::<Commits>()
@@ -326,16 +330,16 @@ fn check() {
                             .or(commit["commit"]["author"]["name"].as_str())
                             .unwrap_or("Unknown");
                         Commit {
-                            short: leak(sha[..sha.len().min(7)].to_owned()),
-                            url: leak(format!("https://github.com/{REPO}/commit/{sha}")),
-                            by: leak(format!("by {author}")),
-                            message: leak(message.lines().next().unwrap_or_default().to_owned()),
+                            short: intern(sha.get(..7).unwrap_or(sha).to_owned()),
+                            url: intern(format!("https://github.com/{REPO}/commit/{sha}")),
+                            by: intern(format!("by {author}")),
+                            message: intern(message.lines().next().unwrap_or_default().to_owned()),
                         }
                     });
                     let list: Vec<Commit> = commits.collect();
                     match (json["ahead_by"].as_u64(), list.is_empty(), download) {
                         (Some(0), _, _) | (None, true, _) => State::UpToDate,
-                        (_, _, None) => State::Failed(leak(format!("The latest release has no {ASSET}."))),
+                        (_, _, None) => State::Failed(intern(format!("The latest release has no {ASSET}."))),
                         (_, _, download) => outdated(list, download),
                     }
                 }
@@ -382,7 +386,8 @@ fn download_update(url: String, size: usize, redirects_left: u8) {
         Ok(response) if response.status == 200 && response.bytes.len() == size && is_valid_binary(&response.bytes) => {
             std::thread::spawn(move || {
                 let installed = module().and_then(|live| {
-                    replace(&live, &response.bytes).map_err(|err| leak(format!("Could not install the update: {err}")))
+                    replace(&live, &response.bytes)
+                        .map_err(|err| intern(format!("Could not install the update: {err}")))
                 });
                 set(match installed {
                     Ok(()) => State::Updated,
@@ -391,7 +396,7 @@ fn download_update(url: String, size: usize, redirects_left: u8) {
             });
         }
         Ok(response) if response.status == 200 => {
-            set(State::Failed(leak(format!("The download is not a valid {ASSET}."))))
+            set(State::Failed(intern(format!("The download is not a valid {ASSET}."))))
         }
         other => set(failure(other)),
     });
@@ -469,7 +474,7 @@ fn rebuild() {
     let installed = built.and_then(|()| match moved.is_empty() {
         true => fs::read(&output)
             .and_then(|bytes| replace(&live, &bytes))
-            .map_err(|err| leak(format!("Could not install the build: {err}"))),
+            .map_err(|err| intern(format!("Could not install the build: {err}"))),
         false => Ok(()),
     });
     if installed.is_err() {
@@ -556,7 +561,7 @@ pub fn render(g: &Gpui) -> Div {
             [format!("(v{})", env!("CARGO_PKG_VERSION")), REPO_URL.to_owned()].map(intern)
         } else {
             [
-                format!("({})", &HASH[..HASH.len().min(7)]),
+                format!("({})", HASH.get(..7).unwrap_or(HASH)),
                 format!("https://github.com/{REPO}/commit/{HASH}"),
             ]
             .map(intern)
@@ -695,6 +700,22 @@ mod tests {
         // SAFETY: the handle came from LoadLibraryW above.
         unsafe { FreeLibrary(handle) };
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_check_runs_while_one_is_under_way_or_an_update_waits_for_its_restart() {
+        for state in [State::Checking, State::Updating("Downloading"), State::Updated] {
+            assert!(!may_check(&state));
+        }
+        for state in [
+            State::Idle,
+            State::UpToDate,
+            State::Newer(Vec::new()),
+            State::Outdated("1 update available", Vec::new(), None),
+            State::Failed("made-up failure"),
+        ] {
+            assert!(may_check(&state));
+        }
     }
 
     #[test]

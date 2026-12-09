@@ -7,12 +7,16 @@
 //! decorator strip at the top of the member list sidebar whose clicks dispatch
 //! `equicord:extension-click`.
 
+#[cfg(target_arch = "aarch64")]
+use core::ffi::c_void;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
 use serde_json::json;
 
+#[cfg(target_arch = "aarch64")]
+use crate::components::gpui::Div;
 use crate::components::gpui::{self, Gpui};
 use crate::utils::image::Image;
 
@@ -93,6 +97,37 @@ fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize)
 }
 
 #[cfg(target_arch = "aarch64")]
+fn on_member_list_left_click(arg: &'static str, _app: *mut c_void) {
+    on_member_list_click(arg);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn is_member_list_header_entry(
+    entry: &crate::api::extensions::ExtensionEntry,
+    guild_str: &str,
+    ch_str: &str,
+) -> bool {
+    let is_header = entry.owner == "MemberCount"
+        || entry.meta["header"].as_bool() == Some(true)
+        || entry.meta["position"].as_str() == Some("header");
+    if !is_header {
+        return false;
+    }
+    crate::api::extensions::entry_matches_context(entry, "", ch_str, guild_str, "")
+}
+
+#[cfg(target_arch = "aarch64")]
+fn member_count_display_text(entry: &crate::api::extensions::ExtensionEntry) -> Option<String> {
+    if let Some(tip) = entry.meta["tooltip"].as_str().map(str::trim).filter(|s| s.contains('·')) {
+        return Some(tip.to_owned());
+    }
+    if let Some(txt) = entry.meta["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(txt.to_owned());
+    }
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
 extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
     if out.is_null() || !gpui::is_ready() {
         return;
@@ -102,65 +137,110 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
     if orig[0] == 0 {
         return;
     }
-    let mut entries = crate::api::extensions::visible_for_slot("member_list");
-    let nickname_icons = crate::api::extensions::visible_for_slot("nickname_icon");
-    for icon_entry in nickname_icons {
-        if !entries
-            .iter()
-            .any(|e| e.owner == icon_entry.owner && e.id == icon_entry.id)
-        {
-            entries.push(icon_entry);
-        }
-    }
+    let ctx = crate::api::extensions::live_context();
+    let guild_str = if ctx.guild_id != 0 { ctx.guild_id.to_string() } else { String::new() };
+    let ch_str = if ctx.channel_id != 0 { ctx.channel_id.to_string() } else { String::new() };
+
+    // Only keep true list-header items (such as `MemberCount`); do NOT merge global
+    // `nickname_icon`s or per-member row decorators into the top of the member list.
+    let entries: Vec<_> = crate::api::extensions::visible_for_slot("member_list")
+        .into_iter()
+        .filter(|e| is_member_list_header_entry(e, &guild_str, &ch_str))
+        .filter(|e| e.owner != "MemberCount" || member_count_display_text(e).is_some())
+        .collect();
     if entries.is_empty() {
         return;
     }
 
     let g = Gpui;
     let percent_100 = (u64::from(1.0f32.to_bits()) << 32) | 2;
-    let some_one_f32 = (u64::from(1.0f32.to_bits()) << 32) | 1;
-    let some_zero_f32 = (u64::from(0.0f32.to_bits()) << 32) | 1;
     let mut outer = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.put(style.layout.size, [percent_100; 2]);
-        style.put(style.layout.flex_grow, some_one_f32);
+        style.flex_grow(1.0);
         style.px::<2>(style.layout.min_size, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
     });
 
-    let mut strip = g.style(g.flex(g.div()), |style| {
-        style.width(1.0);
-        style.put(style.layout.flex_shrink, some_zero_f32);
-        style.put(style.layout.flex_wrap, 1u8);
-        style.px::<4>(style.layout.padding, 6.0);
-        style.px::<2>(style.layout.gap, 4.0);
-        style.put(style.layout.align_items, 4u8);
-    });
-    let mut has_buttons = false;
+    // Lazily allocate `strip` only when at least one item is actually added so we never leak
+    // an unused host `Div`.
+    let mut strip: Option<Div> = None;
+    let mut rendered_any = false;
     for entry in entries.iter().take(MAX_MEMBER_LIST_ITEMS) {
-        let slot_name = if entry.slot == "nickname_icon" {
-            "nickname_icon"
-        } else {
-            "member_list"
-        };
+        let arg = intern(&format!("member_list\x1f{}\x1f{}", entry.owner, entry.id));
+
+        // Render `MemberCount` as compact muted inline text (never a giant gray Mana button).
+        if entry.owner == "MemberCount" {
+            let Some(count_text) = member_count_display_text(entry) else {
+                continue;
+            };
+            let mut s = strip.take().unwrap_or_else(|| {
+                g.style(g.flex(g.div()), |style| {
+                    style.width(1.0);
+                    style.flex_shrink(0.0);
+                    style.put(style.layout.flex_wrap, 1u8);
+                    style.px::<1>(style.layout.padding, 6.0);
+                    style.px::<1>(style.layout.padding + 8, 12.0);
+                    style.px::<1>(style.layout.padding + 16, 4.0);
+                    style.px::<1>(style.layout.padding + 24, 16.0);
+                    style.px::<2>(style.layout.gap, 6.0);
+                    style.put(style.layout.align_items, 4u8);
+                })
+            });
+            let mut row = g.style(g.flex(g.div()), |style| {
+                style.px::<1>(style.layout.padding, 2.0);
+                style.px::<1>(style.layout.padding + 8, 6.0);
+                style.px::<1>(style.layout.padding + 16, 2.0);
+                style.px::<1>(style.layout.padding + 24, 4.0);
+                style.px::<2>(style.layout.gap, 6.0);
+                style.put(style.layout.align_items, 4u8);
+                style.px::<4>(style.layout.corner_radii, 4.0);
+            });
+            row = g.hover_background(row, [0.0, 0.0, 1.0, 0.06]);
+            row = g.attach_left_click(row, arg, on_member_list_left_click);
+            let dot = g.style(g.div(), |style| {
+                style.px::<2>(style.layout.size, 7.0);
+                style.flex_shrink(0.0);
+                style.px::<4>(style.layout.corner_radii, 3.5);
+                style.background([0.388, 0.62, 0.45, 1.0]); // Discord online green dot
+            });
+            let label = g.text(intern(&count_text), 11.5, 600.0, [0.65, 0.06, 0.66, 1.0]);
+            row = g.child(g.child(row, dot), label);
+            s = g.child(s, row);
+            strip = Some(s);
+            rendered_any = true;
+            continue;
+        }
+
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
             let owner = intern(&entry.owner);
             let id = intern(&entry.id);
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 &g,
-                slot_name,
+                "member_list",
                 owner,
                 id,
                 &entry.meta["node"],
             );
             outer = g.child(outer, rendered);
+            rendered_any = true;
             continue;
         }
-        let arg = intern(&format!("{slot_name}\x1f{}\x1f{}", entry.owner, entry.id));
+
+        let mut s = strip.take().unwrap_or_else(|| {
+            g.style(g.flex(g.div()), |style| {
+                style.width(1.0);
+                style.flex_shrink(0.0);
+                style.put(style.layout.flex_wrap, 1u8);
+                style.px::<4>(style.layout.padding, 6.0);
+                style.px::<2>(style.layout.gap, 4.0);
+                style.put(style.layout.align_items, 4u8);
+            })
+        });
         let icon = g.valid_icon(&entry.meta).map(intern);
         let has_label = entry.meta["label"]
             .as_str()
             .or_else(|| entry.meta["text"].as_str())
-            .is_some_and(|s| !s.trim().is_empty());
+            .is_some_and(|t| !t.trim().is_empty());
         let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
             && entry.meta["showLabel"].as_bool() != Some(true);
         if let (Some(icon_path), true) = (icon, icon_only) {
@@ -178,21 +258,28 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
                 bg,
                 on_member_list_click,
             );
-            strip = g.child(strip, btn);
+            s = g.child(s, btn);
         } else {
             let label = intern(&short_label(entry, 22));
             let variant = Gpui::slot_button_variant(&entry.meta);
-            strip = g.button_for_icon(strip, arg, label, variant, 0, icon, on_member_list_click);
+            s = g.button_for_icon(s, arg, label, variant, 0, icon, on_member_list_click);
         }
-        has_buttons = true;
+        strip = Some(s);
+        rendered_any = true;
     }
 
-    if has_buttons {
-        outer = g.child(outer, strip);
+    if let Some(s) = strip {
+        outer = g.child(outer, s);
+    }
+    if !rendered_any {
+        // Still attach `orig` into `outer` so `outer` is not leaked, or pass through cleanly.
+        let outer = g.push_any(outer, orig);
+        g.into_any(outer, out.cast());
+        return;
     }
     let body = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.put(style.layout.size, [percent_100; 2]);
-        style.put(style.layout.flex_grow, some_one_f32);
+        style.flex_grow(1.0);
         style.px::<2>(style.layout.min_size, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
     });

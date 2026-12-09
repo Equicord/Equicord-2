@@ -10,7 +10,6 @@ const STYLE_CSS = `
 }
 `;
 
-let removeSlot: (() => void) | null = null;
 let removeStyle: (() => void) | null = null;
 
 const settings = definePluginSettings({
@@ -41,9 +40,6 @@ const settings = definePluginSettings({
             { label: "Compact", value: "compact" },
             { label: "Cozy", value: "cozy" },
         ],
-        onChange(value) {
-            if (removeSlot) ui.messageAccessories.update("message-link-tooltip", { display: value });
-        },
     },
 });
 
@@ -72,51 +68,9 @@ definePlugin({
 
     start() {
         removeStyle = styles.register(STYLE_ID, STYLE_CSS);
-        removeSlot = ui.messageAccessories.add("message-link-tooltip", {
-            icon: "icons/Link.svg",
-            label: "Message Link Tooltip",
-            tooltip: "Preview linked, replied, or forwarded message",
-            display: settings.store.display,
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                if (!msg) {
-                    native.showToast?.("No message data available.", "info");
-                    return;
-                }
-
-                const link = settings.store.onLink ? String(msg.content ?? "").match(LINK_RE) : null;
-                const reference = msg.message_reference;
-                const isForward = reference?.type === 1 || (Array.isArray(msg.message_snapshots) && msg.message_snapshots.length > 0);
-                let preview: Record<string, any> | undefined;
-
-                if (link) {
-                    preview = await getContextMessage({ channelId: link[1], messageId: link[2] });
-                }
-                if (!preview && isForward && settings.store.onForward) {
-                    if (reference?.channel_id && reference?.message_id) {
-                        preview = await getContextMessage({
-                            channelId: reference.channel_id,
-                            messageId: reference.message_id,
-                        });
-                    }
-                    preview ??= msg.message_snapshots?.[0]?.message;
-                }
-                if (!preview && !isForward && settings.store.onReply && reference?.message_id) {
-                    preview = msg.referenced_message ?? await getContextMessage({
-                        channelId: reference.channel_id || event.channelId,
-                        messageId: reference.message_id,
-                    });
-                }
-
-                if (preview) ui.modals.alert("Linked Message Preview", summarize(preview));
-                else native.showToast?.("No linked message preview available.", "info");
-            },
-        });
     },
 
     stop() {
-        removeSlot?.();
-        removeSlot = null;
         removeStyle?.();
         removeStyle = null;
     },

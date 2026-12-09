@@ -1,6 +1,6 @@
 import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, ui, messages, native, commands } = equicord;
 
 const DefaultEngines: Record<string, string> = {
     Google: "https://www.google.com/search?q=",
@@ -124,16 +124,30 @@ definePlugin({
         removeMenu = null;
     },
 
+    onBeforeMessageSend(channelId, message) {
+        const raw = typeof message.content === "string" ? message.content.trim() : "";
+        if (!/^\/search(?:\s|$)/i.test(raw)) return;
+        if (commands.list().some(c => c.name === "search")) return;
+        const query = raw.slice("/search".length).trim();
+        if (!query) {
+            const active = resolveActiveEngine();
+            messages.sendBotMessage(channelId, `Usage: /websearch <query> (active engine: ${active.name})`);
+            return { cancel: true };
+        }
+        runSearch(query);
+        return { cancel: true };
+    },
+
     commands: [
         {
-            name: "search",
+            name: "websearch",
             description: "Search the web with your configured search engine",
-            usage: "/search <query>",
+            usage: "/websearch <query>",
             execute(ctx) {
                 const query = ctx.rawArgs.trim();
                 if (!query) {
                     const active = resolveActiveEngine();
-                    messages.sendBotMessage(ctx.channelId, `Usage: /search <query> (active engine: ${active.name})`);
+                    messages.sendBotMessage(ctx.channelId, `Usage: /websearch <query> (active engine: ${active.name})`);
                     return { cancel: true };
                 }
                 runSearch(query);

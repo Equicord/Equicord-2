@@ -406,7 +406,7 @@ const settings = definePluginSettings({
         description: "Show Spotify Lyrics",
         type: OptionType.BOOLEAN,
         default: false,
-        onChange() { syncLyricsLoop(); },
+        onChange() { syncLyricsLoop(); syncFallbackSlot(); },
     },
     useSpotifyUris: {
         type: OptionType.BOOLEAN,
@@ -447,7 +447,7 @@ const settings = definePluginSettings({
         description: "Show Tidal Controls",
         type: OptionType.BOOLEAN,
         default: false,
-        onChange() { syncTidalConnection(); syncLyricsLoop(); },
+        onChange() { syncTidalConnection(); syncLyricsLoop(); syncFallbackSlot(); },
     },
     websocketURL: {
         type: OptionType.STRING,
@@ -705,7 +705,12 @@ function syncLyricsLoop(): void {
 }
 
 function syncFallbackSlot(): void {
-    const hasCard = Boolean(settings.store.showSpotifyControls || settings.store.showTidalControls);
+    const hasCard = Boolean(
+        settings.store.showSpotifyControls
+        || settings.store.showTidalControls
+        || settings.store.showSpotifyLyrics
+        || settings.store.showTidalLyrics,
+    );
     if (hasCard) {
         removeSlot?.();
         removeSlot = null;

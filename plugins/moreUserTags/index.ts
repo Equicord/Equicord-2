@@ -311,26 +311,9 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.messageDecorations.add("more-user-tags", {
-                icon: "icons/Tag.svg",
-                label: "User Role Tags",
-                tooltip: "Inspect moderation & staff role tags",
-                color: "default",
-                onClick(event) {
-                    void inspectUserTags(event, true);
-                },
-            }),
             ui.memberList.add("more-user-tags", {
                 icon: "icons/Tag.svg",
                 label: "Role Tags",
-                tooltip: "Inspect moderation & staff role tags",
-                color: "default",
-                onClick(event) {
-                    void inspectUserTags(event, false);
-                },
-            }),
-            ui.nicknameIcons.add("more-user-tags", {
-                icon: "icons/Tag.svg",
                 tooltip: "Inspect moderation & staff role tags",
                 color: "default",
                 onClick(event) {

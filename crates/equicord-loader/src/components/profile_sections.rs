@@ -22,6 +22,8 @@ static POPOUT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static MODAL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 const MAX_PROFILE_SECTIONS: usize = 8;
+#[cfg(target_arch = "aarch64")]
+const HOST_DIV_SIZE: usize = 0x88;
 
 static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
 
@@ -134,7 +136,13 @@ fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize)
     }
 }
 
-fn build_profile_sections_div(g: &Gpui, entries: &[crate::api::extensions::ExtensionEntry], prefix: &str) -> Div {
+fn build_profile_sections_div(
+    g: &Gpui,
+    entries: &[crate::api::extensions::ExtensionEntry],
+) -> Option<Div> {
+    if entries.is_empty() {
+        return None;
+    }
     let mut card = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.width(1.0);
         style.px::<4>(style.layout.padding, 8.0);
@@ -146,13 +154,9 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::api::extensions::Exten
     let heading = g.text("EQUICORD", 11.0, 700.0, [0.65, 0.12, 0.78, 1.0]);
     card = g.child(card, heading);
 
-    let mut row = g.style(g.flex(g.div()), |style| {
-        style.width(1.0);
-        style.put(style.layout.flex_wrap, 1u8);
-        style.px::<2>(style.layout.gap, 6.0);
-        style.put(style.layout.align_items, 4u8);
-    });
-    let mut has_buttons = false;
+    // Lazily allocate `row` only when at least one button entry is rendered so we never
+    // leak an unused host `Div` when all entries are custom `UiNode`s.
+    let mut row: Option<Div> = None;
     for entry in entries.iter().take(MAX_PROFILE_SECTIONS) {
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
             let owner = intern(&entry.owner);
@@ -167,10 +171,16 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::api::extensions::Exten
             card = g.child(card, rendered);
             continue;
         }
+        let mut r = row.take().unwrap_or_else(|| {
+            g.style(g.flex(g.div()), |style| {
+                style.width(1.0);
+                style.put(style.layout.flex_wrap, 1u8);
+                style.px::<2>(style.layout.gap, 6.0);
+                style.put(style.layout.align_items, 4u8);
+            })
+        });
         let arg = intern(&format!("profile_section\x1f{}\x1f{}", entry.owner, entry.id));
-        let elem_id = intern(&format!("{prefix}\x1f{}\x1f{}", entry.owner, entry.id));
         let icon = g.valid_icon(&entry.meta).map(intern);
-        let _ = elem_id;
         let has_label = entry.meta["title"]
             .as_str()
             .or_else(|| entry.meta["label"].as_str())
@@ -193,18 +203,36 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::api::extensions::Exten
                 bg,
                 on_profile_section_click,
             );
-            row = g.child(row, btn);
+            r = g.child(r, btn);
         } else {
             let label = intern(&short_label(entry, 24));
             let variant = Gpui::slot_button_variant(&entry.meta);
-            row = g.button_for_icon(row, arg, label, variant, 0, icon, on_profile_section_click);
+            r = g.button_for_icon(r, arg, label, variant, 0, icon, on_profile_section_click);
         }
-        has_buttons = true;
+        row = Some(r);
     }
-    if has_buttons {
-        card = g.child(card, row);
+    if let Some(r) = row {
+        card = g.child(card, r);
     }
-    card
+    Some(card)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn entry_matches_profile_user(
+    entry: &crate::api::extensions::ExtensionEntry,
+    user_str: &str,
+    guild_str: &str,
+    ch_str: &str,
+) -> bool {
+    if entry.meta["hidden"].as_bool() == Some(true) || entry.meta["visible"].as_bool() == Some(false) {
+        return false;
+    }
+    if let Some(aid) = entry.meta["authorId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if user_str.is_empty() || aid != user_str {
+            return false;
+        }
+    }
+    crate::api::extensions::entry_matches_context(entry, "", ch_str, guild_str, user_str)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -217,13 +245,15 @@ fn visible_profile_sections() -> Vec<crate::api::extensions::ExtensionEntry> {
     let user_str = if ctx.user_id != 0 { ctx.user_id.to_string() } else { String::new() };
     let guild_str = if ctx.guild_id != 0 { ctx.guild_id.to_string() } else { String::new() };
     let ch_str = if ctx.channel_id != 0 { ctx.channel_id.to_string() } else { String::new() };
+    let mut seen = HashSet::new();
     all.into_iter()
-        .filter(|e| crate::api::extensions::entry_matches_context(e, "", &ch_str, &guild_str, &user_str))
+        .filter(|e| entry_matches_profile_user(e, &user_str, &guild_str, &ch_str))
+        .filter(|e| seen.insert((e.owner.clone(), e.id.clone())))
         .collect()
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_profile_popout_post(out: *mut Div) {
+extern "C" fn eq_profile_popout_post(out: *mut u8) {
     if out.is_null() || !gpui::is_ready() {
         return;
     }
@@ -232,12 +262,22 @@ extern "C" fn eq_profile_popout_post(out: *mut Div) {
         return;
     }
     let g = Gpui;
-    // SAFETY: `out` holds the initialized 0x88-byte `Div` returned by Phoenix's profile popout body.
-    let orig = unsafe { std::ptr::read(out) };
-    let section = build_profile_sections_div(&g, &entries, "popout");
+    let Some(section) = build_profile_sections_div(&g, &entries) else {
+        return;
+    };
+    let mut orig_slot = core::mem::MaybeUninit::<Div>::zeroed();
+    // SAFETY: `out` holds the initialized 0x88-byte host `Div` returned by Phoenix's profile
+    // popout body. Copying exactly `HOST_DIV_SIZE` bytes avoids reading/writing past the sret slot.
+    let orig = unsafe {
+        core::ptr::copy_nonoverlapping(out, orig_slot.as_mut_ptr().cast::<u8>(), HOST_DIV_SIZE);
+        orig_slot.assume_init()
+    };
     let updated = g.child(orig, section);
-    // SAFETY: writes the moved `Div` back into the caller's sret buffer.
-    unsafe { std::ptr::write(out, updated) };
+    // SAFETY: writes exactly the 0x88-byte moved `Div` back into the caller's sret buffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping((&updated as *const Div).cast::<u8>(), out, HOST_DIV_SIZE);
+        core::mem::forget(updated);
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -255,12 +295,14 @@ extern "C" fn eq_profile_modal_post(out: *mut [u64; 4]) {
         return;
     }
     let g = Gpui;
+    let Some(section) = build_profile_sections_div(&g, &entries) else {
+        return;
+    };
     let outer = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.width(1.0);
         style.px::<2>(style.layout.gap, 8.0);
     });
     let outer = g.push_any(outer, orig);
-    let section = build_profile_sections_div(&g, &entries, "modal");
     let outer = g.child(outer, section);
     // SAFETY: `orig` was moved into `outer`; `into_any` writes the replacement `AnyElement` into `out`.
     g.into_any(outer, out.cast());

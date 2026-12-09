@@ -91,12 +91,17 @@ function syncPhantomAccessory(): void {
     const queue = loadQueue();
     if (!queue.length) return;
     const next = queue[0];
-    removeAccessory = ui.messageAccessories.add("scheduled-messages-phantom", {
-        icon: "icons/PaperClock.svg",
-        label: `Scheduled (${queue.length}) · Next: ${safeFormatTime(next.sendAt)}${formatRemaining(next.sendAt)}`,
-        tooltip: "Click to view scheduled messages",
-        onClick: openViewScheduledModal,
-    });
+    removeAccessory = ui.messageAccessories.add(
+        "scheduled-messages-phantom",
+        {
+            icon: "icons/PaperClock.svg",
+            label: `Scheduled (${queue.length}) · Next: ${safeFormatTime(next.sendAt)}${formatRemaining(next.sendAt)}`,
+            tooltip: "Click to view scheduled messages",
+            channelId: next.channelId,
+            onClick: openViewScheduledModal,
+        },
+        next.channelId,
+    );
 }
 
 function parseScheduleTime(spec: string): number | null {

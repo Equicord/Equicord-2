@@ -1,10 +1,6 @@
-import { getContextMessage } from "../viewRaw/messageContext";
-
 const { OptionType, definePlugin, definePluginSettings, ui, stores, native } = equicord;
 
 const cleanups: (() => void)[] = [];
-let removeProfileSection: (() => void) | null = null;
-let running = false;
 
 function copyMemberRoleColor(
     guildId: string | undefined,
@@ -40,40 +36,18 @@ function copyMemberRoleColor(
     native.showToast?.("No colored role found for this member.", "info");
 }
 
-function syncProfileSection(enabled: boolean): void {
-    removeProfileSection?.();
-    removeProfileSection = null;
-    if (!running || !enabled) return;
-
-    removeProfileSection = ui.profileSections.add("better-role-dot-profile", {
-        icon: "icons/PaintPalette.svg",
-        label: "Copy Role Color",
-        tooltip: "Click to copy highest role color in this server",
-        onClick(event) {
-            const guildId = event.guildId || (event.channelId ? String(stores.channel(event.channelId)?.guild_id ?? "") : undefined);
-            copyMemberRoleColor(guildId, event.userId);
-        },
-    });
-}
-
 const settings = definePluginSettings({
     bothStyles: {
         type: OptionType.BOOLEAN,
         description: "Show both role dot and coloured names",
         restartNeeded: true,
         default: false,
-        onChange(value) {
-            if (running) ui.messageDecorations.update("better-role-dot", { bothStyles: value });
-        },
     },
     copyRoleColorInProfilePopout: {
         type: OptionType.BOOLEAN,
         description: "Allow click on role dot in profile popout to copy role color",
         restartNeeded: true,
         default: false,
-        onChange(value) {
-            syncProfileSection(value);
-        },
     },
 });
 
@@ -88,28 +62,20 @@ definePlugin({
     settings,
 
     start() {
-        running = true;
         cleanups.push(
-            ui.messageDecorations.add("better-role-dot", {
+            ui.contextMenus.add("user-context", {
+                id: "vc-better-role-dot-copy",
                 icon: "icons/PaintPalette.svg",
-                label: "Role Dot",
-                tooltip: "Click to copy highest role color",
-                bothStyles: settings.store.bothStyles,
-                async onClick(event) {
+                label: "Copy Role Color",
+                onClick(event) {
                     const guildId = event.guildId || (event.channelId ? String(stores.channel(event.channelId)?.guild_id ?? "") : undefined);
-                    const msg = await getContextMessage(event);
-                    const userId = msg?.author?.id ? String(msg.author.id) : event.userId;
-                    copyMemberRoleColor(guildId, userId, msg?.member?.roles);
+                    copyMemberRoleColor(guildId, event.userId);
                 },
             }),
         );
-        syncProfileSection(settings.store.copyRoleColorInProfilePopout);
     },
 
     stop() {
-        running = false;
         while (cleanups.length) cleanups.pop()?.();
-        removeProfileSection?.();
-        removeProfileSection = null;
     },
 });

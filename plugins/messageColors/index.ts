@@ -38,8 +38,6 @@ const BlockDisplayType = {
     BOTH: 2,
 } as const;
 
-let removeDeco: (() => void) | null = null;
-
 const settings = definePluginSettings({
     renderType: {
         type: OptionType.SELECT,
@@ -50,9 +48,6 @@ const settings = definePluginSettings({
             { label: "Block nearby", value: RenderType.BLOCK },
             { label: "Background color", value: RenderType.BACKGROUND },
         ],
-        onChange(value) {
-            if (removeDeco) ui.messageDecorations.update("message-colors", { renderType: value });
-        },
     },
     enableShortHexCodes: {
         type: OptionType.BOOLEAN,
@@ -69,9 +64,6 @@ const settings = definePluginSettings({
             { label: "Left side", value: BlockDisplayType.LEFT },
             { label: "Both sides", value: BlockDisplayType.BOTH },
         ],
-        onChange(value) {
-            if (removeDeco) ui.messageDecorations.update("message-colors", { blockView: value });
-        },
     },
 });
 
@@ -210,35 +202,9 @@ definePlugin({
 
     start() {
         removeStyle = styles.register(STYLE_ID, STYLE_CSS);
-        removeDeco = ui.messageDecorations.add("message-colors", {
-            icon: "icons/PaintPalette.svg",
-            label: "Message Colors",
-            tooltip: "Inspect color codes in this message",
-            renderType: settings.store.renderType,
-            blockView: settings.store.blockView,
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                const content = String(msg?.content ?? "");
-                const summaries = extractColorCodes(content)
-                    .map(formatColorSummary)
-                    .filter((s): s is string => s !== null);
-
-                if (summaries.length > 0) {
-                    const out = summaries.join("\n");
-                    native.copyToClipboard?.(out);
-                    ui.modals.alert("Message Colors", out);
-                    native.showToast?.(`Copied ${summaries.length} color value(s).`, "success");
-                    return;
-                }
-
-                native.showToast?.("This message has no supported color codes.", "info");
-            },
-        });
     },
 
     stop() {
-        removeDeco?.();
-        removeDeco = null;
         removeStyle?.();
         removeStyle = null;
     },

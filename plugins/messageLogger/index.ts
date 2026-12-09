@@ -303,19 +303,6 @@ function clearMessageHistory(entry: CachedMessage): void {
     });
 }
 
-function formatHistoryModalBody(entry: CachedMessage): string {
-    const lines: string[] = [];
-    if (entry.deleted) lines.push("[Deleted Message]");
-    entry.history.forEach((h, i) => {
-        lines.push(`Edit #${i + 1} (${new Date(h.timestamp).toLocaleTimeString()}): ${h.content}`);
-    });
-    lines.push(`Current: ${entry.content}`);
-    if (entry.deletedAttachmentIds.size > 0) {
-        lines.push(`Deleted attachments: ${entry.deletedAttachmentIds.size}`);
-    }
-    return lines.join("\n");
-}
-
 definePlugin({
     name: "MessageLogger",
     description: "Temporarily logs deleted and edited messages.",
@@ -359,27 +346,6 @@ definePlugin({
         };
 
         cleanups.push(
-            ui.messagePopover.add("ml-clear-history", {
-                icon: "icons/PaperClock.svg",
-                label: "Clear history",
-                tooltip: "View or clear MessageLogger history",
-                onClick(event) {
-                    const entry = event.messageId ? cache.get(event.messageId) : undefined;
-                    if (!doesHaveHistory(entry) || !entry) {
-                        native.showToast?.("No logged edit or delete history for this message.", "info");
-                        return;
-                    }
-                    ui.modals.confirm({
-                        title: "Message History",
-                        body: formatHistoryModalBody(entry),
-                        confirmText: "Clear History",
-                        onConfirm() {
-                            clearMessageHistory(entry);
-                            native.showToast?.("Cleared message history.", "success");
-                        },
-                    });
-                },
-            }),
             ui.contextMenus.add("message", {
                 id: "ml-toggle-diff",
                 icon: "icons/Eye.svg",

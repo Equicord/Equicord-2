@@ -91,14 +91,19 @@ extern "C" fn eq_global_banner_post(out: *mut [u64; 4], _app: *mut c_void) {
 
     let g = Gpui;
     let bg = banner_bg(&notice.kind);
-    let label = intern(&format!("[{}] {}", notice.owner, notice.message));
-    let action_label = if notice.button_text.trim().is_empty() {
+    let trimmed_msg = notice.message.trim();
+    let label = intern(if trimmed_msg.is_empty() {
+        &notice.owner
+    } else {
+        trimmed_msg
+    });
+    let trimmed_btn = notice.button_text.trim();
+    let action_label = if trimmed_btn.is_empty() {
         "OK"
     } else {
-        intern(&notice.button_text)
+        intern(trimmed_btn)
     };
     let action_id = intern(&notice.id);
-    let dismiss_id = intern(&format!("dismiss:{}", notice.id));
 
     let bar = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
@@ -109,15 +114,22 @@ extern "C" fn eq_global_banner_post(out: *mut [u64; 4], _app: *mut c_void) {
         style.put(style.layout.justify_content, 4u8); // Center
     });
 
-    let msg = g.text(label, 13.0, 600.0, [0.0, 0.0, 1.0, 1.0]);
+    let msg = g.style(g.text(label, 13.0, 600.0, [0.0, 0.0, 1.0, 1.0]), |style| {
+        style.flex_shrink(1.0);
+        style.px::<1>(style.layout.min_size, 0.0);
+    });
     let bar = g.child(bar, msg);
 
-    let actions = g.style(g.flex(g.div()), |style| {
+    let mut actions = g.style(g.flex(g.div()), |style| {
+        style.flex_shrink(0.0);
         style.px::<2>(style.layout.gap, 6.0);
         style.put(style.layout.align_items, 4u8);
     });
-    let actions = g.button_for_with(actions, action_id, action_label, 1, 0, false, on_notice_action);
-    let actions = g.button_for_with(actions, dismiss_id, "Dismiss", 1, 0, false, on_notice_dismiss_arg);
+    actions = g.button_for_with(actions, action_id, action_label, 1, 0, false, on_notice_action);
+    if !action_label.eq_ignore_ascii_case("dismiss") {
+        let dismiss_id = intern(&format!("dismiss:{}", notice.id));
+        actions = g.button_for_with(actions, dismiss_id, "Dismiss", 1, 0, false, on_notice_dismiss_arg);
+    }
     let bar = g.child(bar, actions);
 
     // SAFETY: `out` is an `Option<AnyElement>` slot currently holding `None`; writing a valid

@@ -262,8 +262,6 @@ function collectUserBadges(userId: string, fallbackAuthor?: Record<string, any>)
     return out;
 }
 
-let removeDeco: (() => void) | null = null;
-
 definePlugin({
     name: "ShowBadgesInChat",
     description: "Shows the message author's badges beside their name in chat.",
@@ -273,38 +271,6 @@ definePlugin({
         { name: "krystalskullofficial", id: "929208515883569182" },
     ],
     settings,
-
-    start() {
-        removeDeco = ui.messageDecorations.add("show-badges-in-chat", {
-            icon: "icons/Badge.svg",
-            label: "Chat Badges",
-            tooltip: "Show author's badges",
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                const userId = msg?.author?.id || event.userId;
-                if (!userId) {
-                    native.showToast?.("ShowBadgesInChat: no user found for this message.", "warning");
-                    return;
-                }
-                const user = stores.user(userId);
-                const displayName = user?.global_name || user?.username || msg?.author?.global_name || msg?.author?.username || userId;
-                const list = collectUserBadges(userId, msg?.author);
-                if (!list.length) {
-                    native.showToast?.(`No badges found for ${displayName}.`, "info");
-                    return;
-                }
-                ui.modals.alert(
-                    `Badges — ${displayName}`,
-                    list.map(b => `• ${b}`).join("\n"),
-                );
-            },
-        });
-    },
-
-    stop() {
-        removeDeco?.();
-        removeDeco = null;
-    },
 
     commands: [
         {

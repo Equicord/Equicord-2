@@ -26,6 +26,8 @@ const MEMORY_LIMIT: usize = 256 << 20;
 const STACK_LIMIT: usize = 1 << 20;
 // A plugin that keeps hitting the time limit is stopped.
 const MAX_STRIKES: u32 = 3;
+const OWN_TIME: Duration = Duration::from_millis(50);
+const MAX_EXCUSED: u32 = 10;
 
 #[derive(Default)]
 struct Shared {
@@ -33,6 +35,7 @@ struct Shared {
     deadline: Cell<Option<Instant>>,
     interrupted: Cell<bool>,
     next_timer: Cell<u32>,
+    next_request: Cell<u32>,
     timers: RefCell<BTreeMap<(Instant, u32), String>>,
     subscriptions: RefCell<HashMap<(String, String), (u64, Vec<String>)>>,
     settings: RefCell<HashMap<String, Value>>,
@@ -50,6 +53,7 @@ struct Loaded {
     live: Option<LiveContext>,
     running: bool,
     strikes: u32,
+    excused: u32,
 }
 
 pub struct Engine {
@@ -305,10 +309,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                     gateway::before(state.owner, &event, super::ask)
                 } else {
                     gateway::after(state.owner, &event, |event, data| {
-                        super::send(Task::After {
-                            event: event.to_owned(),
-                            data: data.to_owned(),
-                        });
+                        super::send_after(event, data);
                     })
                 };
                 (id, Vec::new())
@@ -366,7 +367,18 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 .and_then(|()| std::fs::rename(&tmp, &path));
             if let Err(err) = written {
                 log(&format!("{owner}: storage could not be saved: {err}"));
+            } else if owner == "CustomSounds" {
+                crate::api::audio::invalidate_custom_sounds_cache();
             }
+        })?,
+    )?;
+    let state = shared.clone();
+    host.set(
+        "requestId",
+        Function::new(ctx.clone(), move || {
+            let id = state.next_request.get() + 1;
+            state.next_request.set(id);
+            id
         })?,
     )?;
     let owner = name.to_owned();
@@ -765,6 +777,22 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                     crate::api::audio::set_volume_scale(&owner, payload["scale"].as_f64().unwrap_or(1.0));
                     json!({ "ok": true })
                 }
+                "setSoundVolume" => {
+                    crate::api::audio::set_sound_volume(
+                        &owner,
+                        payload["match"].as_str().unwrap_or_default(),
+                        payload["scale"].as_f64().unwrap_or(1.0),
+                    );
+                    json!({ "ok": true })
+                }
+                "setSoundRemap" => {
+                    crate::api::audio::set_sound_remap(
+                        &owner,
+                        payload["match"].as_str().unwrap_or_default(),
+                        payload["target"].as_str().unwrap_or_default(),
+                    );
+                    json!({ "ok": true })
+                }
                 "setUrlRewrite" => match crate::api::audio::set_url_rewrite(
                     &owner,
                     payload["match"].as_str().unwrap_or_default(),
@@ -1111,6 +1139,7 @@ impl Engine {
             live,
             running: false,
             strikes: 0,
+            excused: 0,
         });
         self.sync(self.loaded.len() - 1);
         Ok(())
@@ -1149,6 +1178,7 @@ impl Engine {
         let Some(live) = self.loaded[index].live.as_ref() else {
             return None;
         };
+        let began = Instant::now();
         let deadline = self.arm(limit);
         let result = live.context.with(|ctx| {
             let run = || run(&ctx, &live.bridge.clone().restore(&ctx)?);
@@ -1159,13 +1189,32 @@ impl Engine {
         let interrupted = self.shared.interrupted.get();
         self.disarm();
         let loaded = &mut self.loaded[index];
-        if interrupted {
+        if interrupted && began.elapsed() < OWN_TIME {
+            loaded.excused += 1;
+            if loaded.excused == 1 {
+                log(&format!(
+                    "{}: interrupted before it had run for {} ms, the event's time was used up, so this is no strike",
+                    loaded.plugin.name,
+                    OWN_TIME.as_millis()
+                ));
+            }
+            if loaded.excused == MAX_EXCUSED {
+                loaded.strikes = MAX_STRIKES;
+                log(&format!(
+                    "{}: stopped until the next restart, it was interrupted {MAX_EXCUSED} times in a row",
+                    loaded.plugin.name
+                ));
+                self.stop(index);
+            }
+        } else if interrupted {
             loaded.strikes += 1;
             log(&format!("{}: took too long and was interrupted", loaded.plugin.name));
             if loaded.strikes == MAX_STRIKES {
                 log(&format!("{}: stopped until the next restart", loaded.plugin.name));
                 self.stop(index);
             }
+        } else {
+            loaded.excused = 0;
         }
         match result {
             Ok(value) => Some(value),
@@ -1314,6 +1363,7 @@ impl Engine {
                     });
                 }
             }
+            Task::Alive => {}
             Task::Setting(key) => {
                 for index in 0..self.loaded.len() {
                     let plugin = self.loaded[index].plugin;
@@ -1468,7 +1518,13 @@ impl Engine {
                 None => tasks.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match task {
-                Ok(task) => self.handle(task),
+                Ok(task) => {
+                    if matches!(task, Task::After { .. }) {
+                        super::after_taken();
+                    }
+                    self.handle(task);
+                    super::task_done();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }

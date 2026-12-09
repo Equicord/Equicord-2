@@ -9,11 +9,13 @@ use serde_json::Value;
 
 use crate::api::settings_model::{self, Choices, Literal, Setting};
 #[cfg(any(windows, target_os = "macos"))]
-use crate::api::{recognition, rest};
+use crate::api::{recognition, rest, users};
 use crate::bridge;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::artwork;
-use crate::components::gpui::{Ask, Choice, Div, Gpui};
+#[cfg(any(windows, target_os = "macos"))]
+use crate::components::gpui::{redraw_view, ViewRefusal};
+use crate::components::gpui::{open_view_modal, Ask, Choice, Div, Gpui};
 use crate::patches::relaunch;
 use crate::plugins::{self, Plugin};
 
@@ -117,45 +119,92 @@ pub(super) fn intern(text: String) -> &'static str {
 // Users whose profile Discord refuses, so Phoenix's profile view would show only the ID.
 static REFUSED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
-// The asset path once the avatar is downloaded. The first call starts the
-// download: GET /users/<id>/profile for the hash, then the CDN, or Discord's default avatar.
+#[cfg(any(windows, target_os = "macos"))]
+enum Avatar {
+    Loading,
+    Ready(&'static str),
+    Failed(std::time::Instant),
+}
+
+// How long a failed avatar waits before the next draw asks for it again.
+#[cfg(any(windows, target_os = "macos"))]
+const RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(any(windows, target_os = "macos"))]
+fn wanted(avatar: Option<&Avatar>, now: std::time::Instant) -> bool {
+    match avatar {
+        None => true,
+        Some(Avatar::Loading | Avatar::Ready(_)) => false,
+        Some(Avatar::Failed(at)) => now.saturating_duration_since(*at) >= RETRY,
+    }
+}
+
+// Discord's answer for a profile it will not show, as opposed to a lookup that failed.
+#[cfg(any(windows, target_os = "macos"))]
+fn refuses(status: u16) -> bool {
+    matches!(status, 403 | 404)
+}
+
+// The asset path once the avatar is downloaded. A call starts the download when none
+// runs: the hash from Phoenix's user store, else GET /users/<id>/profile, then the CDN,
+// or Discord's default avatar. The modal redraws once it lands.
 #[cfg(any(windows, target_os = "macos"))]
 fn avatar(id: u64) -> Option<&'static str> {
-    static AVATARS: Mutex<BTreeMap<u64, Option<&'static str>>> = Mutex::new(BTreeMap::new());
-    let mut avatars = AVATARS.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(path) = avatars.get(&id) {
-        return *path;
+    static AVATARS: Mutex<BTreeMap<u64, Avatar>> = Mutex::new(BTreeMap::new());
+    fn settle(id: u64, avatar: Avatar) {
+        AVATARS.lock().unwrap_or_else(|err| err.into_inner()).insert(id, avatar);
     }
-    avatars.insert(id, None);
+    let mut avatars = AVATARS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(Avatar::Ready(path)) = avatars.get(&id) {
+        return Some(path);
+    }
+    if !wanted(avatars.get(&id), std::time::Instant::now()) {
+        return None;
+    }
+    avatars.insert(id, Avatar::Loading);
     drop(avatars);
-    let request = serde_json::json!({ "method": "GET", "path": format!("/users/{id}/profile") }).to_string();
-    rest::send(&request, move |result| {
-        // Discord refuses profiles of users you share no server with; those get the default avatar.
-        let user = match result {
-            Ok(response) if response.status == 200 => serde_json::from_str::<Value>(&response.text).unwrap_or_default(),
-            failed => {
-                let reason = failed.map_or_else(|err| err, |response| format!("status {}", response.status));
-                crate::log(&format!("plugins: avatar {id} lookup failed: {reason}"));
-                REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
-                Value::Null
-            }
-        };
-        let hash = user["user"]["avatar"].as_str().map(str::to_owned);
+    fn download(id: u64, hash: Option<String>) {
         std::thread::spawn(move || {
             let url = match hash {
                 Some(hash) => format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"),
                 None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (id >> 22) % 6),
             };
             let Some(bytes) = recognition::download(&url) else {
-                return crate::log(&format!("plugins: avatar {id} could not be downloaded"));
+                crate::log(&format!("plugins: avatar {id} could not be downloaded"));
+                return settle(id, Avatar::Failed(std::time::Instant::now()));
             };
             let path = intern(format!("equicord/avatars/{id}.png"));
             artwork::add(path, Vec::leak(bytes));
-            AVATARS
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .insert(id, Some(path));
+            settle(id, Avatar::Ready(path));
+            match redraw_view() {
+                Ok(()) | Err(ViewRefusal::NotOpen) => {}
+                Err(refused) => crate::log(&format!(
+                    "plugins: avatar {id} is ready but the modal was not redrawn: {}",
+                    refused.describe()
+                )),
+            }
         });
+    }
+    if let Some(user) = users::get(id) {
+        download(id, user["avatar"].as_str().map(str::to_owned));
+        return None;
+    }
+    let request = serde_json::json!({ "method": "GET", "path": format!("/users/{id}/profile") }).to_string();
+    rest::send(&request, move |result| {
+        // Discord refuses profiles of users you share no server with; those get the default avatar.
+        let user = match result {
+            Ok(response) if response.status == 200 => serde_json::from_str::<Value>(&response.text).unwrap_or_default(),
+            Ok(response) if refuses(response.status) => {
+                REFUSED.lock().unwrap_or_else(|err| err.into_inner()).insert(id);
+                Value::Null
+            }
+            failed => {
+                let reason = failed.map_or_else(|err| err, |response| format!("status {}", response.status));
+                crate::log(&format!("plugins: avatar {id} lookup failed: {reason}"));
+                return settle(id, Avatar::Failed(std::time::Instant::now()));
+            }
+        };
+        download(id, user["user"]["avatar"].as_str().map(str::to_owned));
     });
     None
 }
@@ -734,9 +783,9 @@ fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled
         ICON,
         TEXT,
     );
-    let button = g.modal_button(g.div(), meta.info_id, plugin.name, modal);
+    let button = g.modal_button(|| g.div(), meta.info_id, plugin.name, modal);
     let button = if button.is_none() && !meta.has_settings {
-        g.info_button(g.div(), meta.info_id, plugin.name, info)
+        g.info_button(|| g.div(), meta.info_id, plugin.name, info)
     } else {
         button
     };
@@ -753,14 +802,14 @@ fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled
     #[cfg(not(any(windows, target_os = "macos")))]
     let source_icon = g.div();
     let controls = g.style(row(g, 8.0, START), |style| {
-        style.put(style.layout.flex_shrink, 0.0f32);
+        style.flex_shrink(0.0);
     });
     let controls = g.child(g.child(controls, source_icon), icon);
     let change: fn(&'static str, bool) = if plugin.required { |_, _| {} } else { set };
     let controls = g.child(controls, g.switch_row(plugin.name, "", "", enabled, change));
     let title = g.style(g.text(meta.display_name, 15.0, 700.0, TEXT), |style| {
-        style.put(style.layout.flex_grow, 1.0f32);
-        style.put(style.layout.flex_shrink, 1.0f32);
+        style.flex_grow(1.0);
+        style.flex_shrink(1.0);
         style.px::<1>(style.layout.min_size, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
     });
@@ -790,7 +839,7 @@ fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled
 fn spacer(g: &Gpui, height: f32) -> Div {
     g.style(g.div(), |style| {
         style.px::<1>(style.layout.size + 8, height);
-        style.put(style.layout.flex_shrink, 0.0f32);
+        style.flex_shrink(0.0);
     })
 }
 
@@ -799,7 +848,7 @@ fn grid_row(g: &Gpui, left: Div, right: Div) -> Div {
     let wrap = g.style(g.div(), |style| {
         style.px::<1>(style.layout.size + 8, ROW_STRIDE);
         style.px::<1>(style.layout.padding + 16, ROW_GAP);
-        style.put(style.layout.flex_shrink, 0.0f32);
+        style.flex_shrink(0.0);
     });
     g.child(wrap, inner)
 }
@@ -1029,7 +1078,7 @@ fn management(g: &Gpui, enabled: usize) -> Div {
     }
     let disable = g
         .confirm_button(
-            row(g, 0.0, FLEX_END),
+            || row(g, 0.0, FLEX_END),
             "Disable All Plugins",
             DANGER,
             SMALL,
@@ -1380,9 +1429,11 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             if disabled {
                 return g.text(intern(value.to_owned()), 13.0, 0.0, MUTED);
             }
-            let holder = g.style(g.div(), |style| {
-                style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
-            });
+            let holder = || {
+                g.style(g.div(), |style| {
+                    style.flex_grow(1.0);
+                })
+            };
             g.text_input(holder, token, value, placeholder, component_input)
                 .unwrap_or_else(|| g.text(intern(value.to_owned()), 13.0, 0.0, MUTED))
         }
@@ -1574,9 +1625,11 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
             let current_num = value.as_f64().unwrap_or_default();
             let current_str = current_num.to_string();
             let mut fine = row(g, 8.0, START);
-            let input_holder = g.style(g.div(), |style| {
-                style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
-            });
+            let input_holder = || {
+                g.style(g.div(), |style| {
+                    style.flex_grow(1.0);
+                })
+            };
             if let Some(input) = g.text_input(input_holder, setting.key, &current_str, "", edit) {
                 fine = g.child(fine, input);
             } else {
@@ -1612,9 +1665,11 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
             click,
         )
     };
-    let input = g.style(g.div(), |style| {
-        style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
-    });
+    let input = || {
+        g.style(g.div(), |style| {
+            style.flex_grow(1.0);
+        })
+    };
     if let Some(input) = g.text_input(input, setting.key, value.as_str().unwrap_or(&text), "", edit) {
         controls = g.child(controls, input);
     } else if number {
@@ -1708,7 +1763,7 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
                     let id = intern(format!("{name}-author-{}", author.id));
                     let refused = REFUSED.lock().unwrap_or_else(|err| err.into_inner()).contains(&author.id);
                     let image = match (!refused)
-                        .then(|| g.profile_button(g.div(), id, author.name, author.id))
+                        .then(|| g.profile_button(|| g.div(), id, author.name, author.id))
                         .flatten()
                     {
                         Some(button) => overlay(g, button, image),
@@ -1766,7 +1821,7 @@ fn modal(g: &Gpui, name: &'static str) -> Div {
     }
     let reset = g
         .confirm_button(
-            row(g, 0.0, START),
+            || row(g, 0.0, START),
             "Reset Settings",
             DANGER,
             MEDIUM,
@@ -1855,6 +1910,10 @@ fn ui_elements_modal(g: &Gpui, _title: &'static str) -> Div {
     body
 }
 
+fn open_ui_elements_modal(_: &'static str, app: *mut core::ffi::c_void) {
+    open_view_modal(app, "Manage plugin UI elements", ui_elements_modal);
+}
+
 fn ui_elements_button(g: &Gpui) -> Div {
     let text = g.child(
         g.child(
@@ -1867,17 +1926,10 @@ fn ui_elements_button(g: &Gpui) -> Div {
     let chevron = g.hover_icon(artwork::CHEVRON_RIGHT, 20.0, ICON, TEXT);
     #[cfg(not(any(windows, target_os = "macos")))]
     let chevron = g.text(">", 16.0, 700.0, ICON);
-    let chevron = match g.modal_button(
-        g.div(),
-        "manage-ui-elements",
-        "Manage plugin UI elements",
-        ui_elements_modal,
-    ) {
-        Some(button) => overlay(g, button, chevron),
-        None => chevron,
-    };
     let content = g.child(g.child(row(g, 12.0, SPACE_BETWEEN), text), chevron);
-    g.child(g.card(0.0, 14.0, SURFACE, true), content)
+    let card = g.hover_background(g.card(0.0, 14.0, SURFACE, true), [0.65, 0.08, 0.52, 0.10]);
+    let card = g.attach_left_click(card, "manage-ui-elements", open_ui_elements_modal);
+    g.child(card, content)
 }
 
 pub fn render(g: &Gpui) -> Div {
@@ -1966,7 +2018,7 @@ pub fn render(g: &Gpui) -> Div {
     }
     let mut filters = g.child(g.stack(8.0), filter_header);
     if let Some(input) = g.text_input(
-        g.div(),
+        || g.div(),
         "plugin-search",
         &search,
         "Search for a plugin...",
@@ -2043,6 +2095,27 @@ pub fn render(g: &Gpui) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn an_avatar_is_asked_for_once_and_again_only_a_minute_after_it_failed() {
+        let now = std::time::Instant::now();
+        assert!(wanted(None, now));
+        assert!(!wanted(Some(&Avatar::Loading), now));
+        assert!(!wanted(Some(&Avatar::Ready("equicord/avatars/1.png")), now));
+        assert!(!wanted(
+            Some(&Avatar::Failed(now)),
+            now + RETRY - std::time::Duration::from_secs(1)
+        ));
+        assert!(wanted(Some(&Avatar::Failed(now)), now + RETRY));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn only_a_profile_discord_will_not_show_is_refused() {
+        assert_eq!([403, 404].map(refuses), [true, true]);
+        assert_eq!([200, 401, 429, 500, 503].map(refuses), [false; 5]);
+    }
 
     const PLUGIN: Plugin = Plugin {
         name: "BetterFolders",

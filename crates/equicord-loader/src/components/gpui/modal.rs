@@ -1,7 +1,7 @@
 use core::ffi::c_void;
 use core::mem::transmute;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
@@ -152,6 +152,9 @@ impl AvatarOutcome {
     }
 }
 static AVATAR_OUTCOMES: AtomicU8 = AtomicU8::new(0);
+// The EntityId of the view our modal last rendered in, for redraw_view.
+static MODAL_VIEW: AtomicU64 = AtomicU64::new(0);
+static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 // Mana's text input: a FieldState entity that owns the text and a TextInput element
 // built from it on every render. See docs/re/text-input.md.
 struct Inputs {
@@ -994,6 +997,80 @@ fn api_slot(app: *mut c_void, slot: usize) -> Option<usize> {
     }
 }
 
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+pub enum ViewRefusal {
+    NotLocated,
+    NoWorkspace,
+    NotHooked,
+    Busy,
+    NotOpen,
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+impl ViewRefusal {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            ViewRefusal::NotLocated => "the modal view functions were not located on this build",
+            ViewRefusal::NoWorkspace => "no workspace yet, open Equicord's Plugins page once first",
+            ViewRefusal::NotHooked => "App::push_effect is not hooked, nothing runs on the main thread",
+            ViewRefusal::Busy => "too many requests are waiting for the main thread",
+            ViewRefusal::NotOpen => "no plugin modal is open",
+        }
+    }
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn queued(refused: crate::api::notifications::AppRefusal) -> ViewRefusal {
+    match refused {
+        crate::api::notifications::AppRefusal::NotHooked => ViewRefusal::NotHooked,
+        crate::api::notifications::AppRefusal::Full => ViewRefusal::Busy,
+    }
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn views_ready() -> Result<(), ViewRefusal> {
+    if VIEWS.get().is_none() || entity_read().is_none() {
+        return Err(ViewRefusal::NotLocated);
+    }
+    match WORKSPACE.load(Ordering::Relaxed) {
+        0 => Err(ViewRefusal::NoWorkspace),
+        _ => Ok(()),
+    }
+}
+
+// Draws our modal again on the main thread, for content that arrived after its last render.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub fn redraw_view() -> Result<(), ViewRefusal> {
+    views_ready()?;
+    if super::DISMISS.get().is_none() {
+        return Err(ViewRefusal::NotLocated);
+    }
+    if !MODAL_OPEN.load(Ordering::Relaxed) || MODAL_VIEW.load(Ordering::Relaxed) == 0 {
+        return Err(ViewRefusal::NotOpen);
+    }
+    crate::api::notifications::on_app(|app| {
+        let (Some(&(_, _, _, notify)), view) = (super::DISMISS.get(), MODAL_VIEW.load(Ordering::Relaxed)) else {
+            return;
+        };
+        // SAFETY: App::notify takes the app and the EntityId's two u32 halves.
+        unsafe {
+            let notify: extern "C" fn(*mut c_void, u32, u32) = transmute(notify);
+            notify(app, view as u32, (view >> 32) as u32);
+        }
+    })
+    .map_err(queued)
+}
+
+pub fn open_view_modal(app: *mut c_void, name: &'static str, content: Content) -> bool {
+    if app.is_null() || VIEWS.get().is_none() || entity_read().is_none() {
+        return false;
+    }
+    *SHOWN.lock().unwrap_or_else(|err| err.into_inner()) = Some((name, content));
+    update_workspace(app, std::ptr::null_mut(), &OPEN_VIEW_CALLBACK);
+    true
+}
+
 unsafe extern "C" fn on_view(action: *const [usize; 3], _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
     // SAFETY: our GPUI closure captures a content builder and the &'static str it is called with.
     unsafe {
@@ -1050,6 +1127,7 @@ unsafe extern "C" fn on_open_view(
             app,
         );
     }
+    MODAL_OPEN.store(true, Ordering::Relaxed);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1084,6 +1162,7 @@ unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_
         // lookup the same way. Reading the entity in render lets its notify redraw the modal.
         unsafe {
             let [generation, slot] = view.cast::<[u32; 2]>().read_unaligned();
+            MODAL_VIEW.store(u64::from(generation) | u64::from(slot) << 32, Ordering::Relaxed);
             let lookup: extern "C" fn(usize, u32, u32) -> *const u8 = transmute(entity.function);
             lookup(_app as usize + entity.entities, generation, slot);
         }
@@ -1166,6 +1245,7 @@ unsafe extern "C" fn on_close_view(
     // SAFETY: the close slot takes the leased api Workspace and the app.
     let close: extern "C" fn(*mut c_void, *mut c_void) = unsafe { transmute(close) };
     close(workspace, app);
+    MODAL_OPEN.store(false, Ordering::Relaxed);
 }
 
 // ASM: the host key thunk is `call reader; mov rcx, rax; add rsp; jmp leaf`, the leaf loads two Workspace fields and jumps to the rax:rdx key helper.
@@ -4030,7 +4110,6 @@ impl Gpui {
             return Err(AvatarOutcome::OutsideRender);
         }
         let basics = BASICS.get().unwrap();
-        let mut div = self.div();
         // SAFETY: the same calls Phoenix's user avatar helper makes, on our buffers. The
         // URL String comes from Phoenix and image_from_string consumes it.
         unsafe {
@@ -4107,10 +4186,11 @@ impl Gpui {
                     [built.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
                 );
             }
+            let mut div = self.div();
             let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
             push(div.0.as_mut_ptr().add(basics.children), element.as_mut_ptr());
+            Ok(div)
         }
-        Ok(div)
     }
 
     // A Mana text input showing value, or placeholder while empty. edited gets the text
@@ -4118,7 +4198,7 @@ impl Gpui {
     // the app and window.
     pub fn text_input(
         &self,
-        mut parent: Div,
+        parent: impl FnOnce() -> Div,
         id: &'static str,
         value: &str,
         placeholder: &str,
@@ -4232,6 +4312,7 @@ impl Gpui {
                 );
             }
             let mut input = InputBuffer([0; 0x400]);
+            let mut parent = parent();
             #[cfg(not(target_arch = "aarch64"))]
             {
                 let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(inputs.input_new);
@@ -4270,7 +4351,13 @@ impl Gpui {
     }
 
     // Shows the user's name as a tooltip and opens their profile on click.
-    pub fn profile_button(&self, mut parent: Div, id: &'static str, text: &'static str, user: u64) -> Option<Div> {
+    pub fn profile_button(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        text: &'static str,
+        user: u64,
+    ) -> Option<Div> {
         let &(tooltip, position) = TOOLTIP.get()?;
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
@@ -4317,6 +4404,7 @@ impl Gpui {
                 [user as usize, 0, 0],
                 &PROFILE_CALLBACK,
             );
+            let mut parent = parent();
             #[cfg(not(target_arch = "aarch64"))]
             {
                 let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
@@ -4342,7 +4430,13 @@ impl Gpui {
     }
 
     // Opens Phoenix's modal with content(name) as its body.
-    pub fn modal_button(&self, mut parent: Div, id: &'static str, name: &'static str, content: Content) -> Option<Div> {
+    pub fn modal_button(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        name: &'static str,
+        content: Content,
+    ) -> Option<Div> {
         VIEWS.get()?;
         entity_read()?;
         let controls = CONTROLS.get().unwrap();
@@ -4379,6 +4473,7 @@ impl Gpui {
                 [content as usize, name.as_ptr() as usize, name.len()],
                 &VIEW_CALLBACK,
             );
+            let mut parent = parent();
             #[cfg(not(target_arch = "aarch64"))]
             {
                 let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
@@ -4408,7 +4503,7 @@ impl Gpui {
     #[allow(clippy::too_many_arguments)]
     pub fn confirm_button(
         &self,
-        parent: Div,
+        parent: impl FnOnce() -> Div,
         label: &'static str,
         variant: u8,
         size: u8,
@@ -4420,7 +4515,7 @@ impl Gpui {
         entity_read()?;
         let action = [ask as *const Ask as usize, 0, 0];
         Some(self.any_button_with(
-            parent,
+            parent(),
             label,
             label,
             variant,
@@ -4435,7 +4530,7 @@ impl Gpui {
 
     pub fn info_button(
         &self,
-        mut parent: Div,
+        parent: impl FnOnce() -> Div,
         id: &'static str,
         name: &'static str,
         content: fn(&'static str) -> (&'static str, &'static str),
@@ -4476,6 +4571,7 @@ impl Gpui {
                 [content as usize, name.as_ptr() as usize, name.len()],
                 &INFO_CALLBACK,
             );
+            let mut parent = parent();
             #[cfg(not(target_arch = "aarch64"))]
             {
                 let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
@@ -4618,7 +4714,7 @@ mod tests {
         });
         modals_without_an_entity_read();
         assert!(Gpui
-            .modal_button(Div([0; 0x88]), "settings", "Plugin", content)
+            .modal_button(|| Div([0; 0x88]), "settings", "Plugin", content)
             .is_none());
     }
 
@@ -4629,7 +4725,7 @@ mod tests {
         }
         CONFIRM.get_or_init(|| Confirm::Records { cancel_drop: 0 });
         modals_without_an_entity_read();
-        assert!(Gpui.info_button(Div([0; 0x88]), "info", "Plugin", content).is_none());
+        assert!(Gpui.info_button(|| Div([0; 0x88]), "info", "Plugin", content).is_none());
     }
 
     fn modals_without_an_entity_read() {

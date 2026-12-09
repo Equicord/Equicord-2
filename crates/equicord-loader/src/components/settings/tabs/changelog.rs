@@ -107,9 +107,12 @@ fn state() -> Value {
 }
 
 fn save(update: impl FnOnce(&mut Value)) {
+    // Held from the read of changelog.json to the end of its write.
+    static FILE: Mutex<()> = Mutex::new(());
+    let _file = FILE.lock().unwrap_or_else(|err| err.into_inner());
     let mut state = state();
     update(&mut state);
-    if let Err(err) = std::fs::write(home().join("settings").join("changelog.json"), state.to_string()) {
+    if let Err(err) = super::store("changelog.json", &state) {
         log(&format!("changelog: changelog.json could not be saved: {err}"));
     }
 }
@@ -470,7 +473,7 @@ pub fn render(g: &Gpui) -> Div {
         };
         controls = g.button_with(controls, label, variant, SMALL, false, None, false, toggle_logs);
         let clear = g
-            .confirm_button(g.div(), "Clear All Logs", DANGER, SMALL, None, false, &CLEAR)
+            .confirm_button(|| g.div(), "Clear All Logs", DANGER, SMALL, None, false, &CLEAR)
             .unwrap_or_else(|| {
                 let label = match ARMED.load(Ordering::Relaxed) {
                     true => "Confirm Clear All",

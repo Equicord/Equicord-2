@@ -454,6 +454,9 @@ definePlugin({
         MESSAGE_UPDATE(data: Record<string, any>) {
             if (transformIncomingMessage(data)) return data;
         },
+        SOUNDBOARD_SOUNDS(data: Record<string, any>) {
+            if (markSoundboardAvailable(data)) return data;
+        },
         SOUNDBOARD_SOUNDS_RECEIVED(data: Record<string, any>) {
             if (markSoundboardAvailable(data)) return data;
         },

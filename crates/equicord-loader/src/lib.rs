@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::utils::image::Image;
 
 const SAVED_ANSWERS_MAX: u64 = 4 << 20;
+const STALE_ANSWERS: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
 const SAVE_ANSWERS_AFTER: [std::time::Duration; 3] = [
     std::time::Duration::ZERO,
     std::time::Duration::from_secs(15),
@@ -56,7 +57,13 @@ fn save_answers(host: &Image, path: &Path) -> Option<String> {
     for other in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = other.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("locate-") && name.ends_with(".bin") && other.path() != path {
+        let stale = other
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > STALE_ANSWERS);
+        if stale && name.starts_with("locate-") && name.ends_with(".bin") && other.path() != path {
             let _ = std::fs::remove_file(other.path());
         }
     }
@@ -73,10 +80,12 @@ fn on_attach() {
     status.extend(answers.iter().map(|(_, restored)| restored.clone()));
     status.extend(host.as_ref().map(bridge::patch_builtins).unwrap_or_default());
     #[cfg(any(windows, target_os = "macos"))]
-    status.push(host.as_ref().map_or_else(
-        || "devtools: host image not found".to_owned(),
-        plugins::devtools::enable,
-    ));
+    if plugins::devtools::PLUGIN.enabled() {
+        status.push(host.as_ref().map_or_else(
+            || "devtools: host image not found".to_owned(),
+            plugins::devtools::enable,
+        ));
+    }
     status.push(
         host.as_ref()
             .map_or_else(|| "gateway: host image not found".to_owned(), patches::gateway::install),
@@ -178,6 +187,12 @@ fn on_attach() {
     // Install the sidebar before Phoenix can open settings.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let settings = host.as_ref().map(components::settings::install);
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let (Some(host), Some(Ok(_))) = (&host, &settings) {
+        status.push(components::artwork::install(host));
+    }
+    #[cfg(target_os = "linux")]
+    status.push(plugins::notrack::install());
     if let (Some(host), true) = (&host, plugins::build_expiry::PLUGIN.enabled()) {
         status.push(plugins::build_expiry::disable(host));
     }
@@ -211,6 +226,7 @@ fn on_attach() {
                 None => {}
             }
         }
+        #[cfg(not(target_os = "linux"))]
         log(&plugins::notrack::install());
         bridge::start();
         #[cfg(target_os = "macos")]
@@ -227,6 +243,10 @@ fn on_attach() {
             if let Err(err) = components::gpui::prepare(host, installed.developer_mode) {
                 log(&format!("settings: GPUI controls unavailable: {err}"));
             }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(host) = &host {
+            api::users::prepare(host);
         }
         if let Some(host) = &host {
             host.release_tables();
@@ -245,6 +265,25 @@ fn on_attach() {
     });
 }
 
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_owned())
+}
+
+fn attach() {
+    if let Err(panic) = std::panic::catch_unwind(on_attach) {
+        let why = panic_text(panic.as_ref());
+        std::thread::spawn(move || {
+            log(&format!(
+                "attach stopped by a panic, what was hooked before it stays hooked: {why}"
+            ));
+        });
+    }
+}
+
 #[cfg(windows)]
 #[no_mangle]
 pub extern "system" fn DllMain(_module: *mut std::ffi::c_void, reason: u32, _reserved: *mut std::ffi::c_void) -> i32 {
@@ -252,7 +291,7 @@ pub extern "system" fn DllMain(_module: *mut std::ffi::c_void, reason: u32, _res
     if reason == DLL_PROCESS_ATTACH {
         if first_loader_in_this_process() {
             patches::relaunch::wait_for_previous();
-            on_attach();
+            attach();
         } else {
             std::thread::spawn(|| log("already loaded into this process, the second copy stays idle"));
         }
@@ -299,7 +338,7 @@ static CTOR: extern "C" fn() = {
         }) {
             return;
         }
-        on_attach();
+        attach();
     }
     ctor
 };
@@ -324,7 +363,7 @@ static CTOR: extern "C" fn() = {
         patches::relaunch::remember_preload();
         std::env::remove_var("DYLD_INSERT_LIBRARIES");
         log("macOS: attaching to the re-exec'd Phoenix image");
-        on_attach();
+        attach();
     }
     ctor
 };
@@ -362,5 +401,18 @@ pub(crate) fn log(message: &str) {
             .as_millis();
         let line = format!("[loader] {message} (pid {}, unix_ms {timestamp})\n", std::process::id());
         let _ = file.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    #[test]
+    fn a_panic_is_named_by_its_message() {
+        let literal = std::panic::catch_unwind(|| panic!("no code section")).unwrap_err();
+        assert_eq!(super::panic_text(literal.as_ref()), "no code section");
+        let formatted = std::panic::catch_unwind(|| panic!("index {} of {}", 7, 3)).unwrap_err();
+        assert_eq!(super::panic_text(formatted.as_ref()), "index 7 of 3");
+        let other = std::panic::catch_unwind(|| std::panic::panic_any(5u8)).unwrap_err();
+        assert_eq!(super::panic_text(other.as_ref()), "no message");
     }
 }

@@ -43,7 +43,6 @@ function formatReplyTimestamp(refDate: Date, baseDate: Date | null): string {
     return safeFormatDateTime(refDate);
 }
 
-let removeDeco: (() => void) | null = null;
 let removeStyle: (() => void) | null = null;
 
 definePlugin({
@@ -57,57 +56,9 @@ definePlugin({
             "vc-reply-timestamp",
             ".vc-reply-timestamp { margin-inline-end: 0.5rem; width: unset !important; }",
         );
-        removeDeco = ui.messageDecorations.add("reply-timestamp", {
-            icon: "icons/Clock.svg",
-            label: "Reply Timestamp",
-            tooltip: "Show timestamp of replied message",
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                const refChannelId = msg?.message_reference?.channel_id
-                    ? String(msg.message_reference.channel_id)
-                    : event.channelId || "";
-                const refId = msg?.referenced_message?.id
-                    ? String(msg.referenced_message.id)
-                    : msg?.message_reference?.message_id
-                        ? String(msg.message_reference.message_id)
-                        : "";
-                const refMsg = msg?.referenced_message
-                    ?? (refChannelId && refId ? stores.message(refChannelId, refId) : undefined);
-                const refDate = refMsg?.timestamp
-                    ? new Date(refMsg.timestamp)
-                    : refId
-                        ? snowflakeToDate(refId)
-                        : null;
-                if (!refDate || Number.isNaN(refDate.getTime())) {
-                    native.showToast?.("ReplyTimestamp: This message has no referenced message.", "warning");
-                    return;
-                }
-                const baseDate = msg?.timestamp
-                    ? new Date(msg.timestamp)
-                    : msg?.id
-                        ? snowflakeToDate(String(msg.id))
-                        : null;
-                const display = formatReplyTimestamp(refDate, baseDate);
-                const unix = Math.floor(refDate.getTime() / 1000);
-                const discordTag = `<t:${unix}:F>`;
-                native.copyToClipboard?.(discordTag);
-                ui.modals.alert(
-                    "Replied Message Timestamp",
-                    [
-                        refId ? `Message ID: ${refId}` : "",
-                        `Reply Preview: [${display}]`,
-                        `Local: ${safeFormatDateTime(refDate)}`,
-                        `UTC: ${refDate.toISOString()}`,
-                        `Discord tag (copied): ${discordTag}`,
-                    ].filter(Boolean).join("\n"),
-                );
-            },
-        });
     },
 
     stop() {
-        removeDeco?.();
-        removeDeco = null;
         removeStyle?.();
         removeStyle = null;
     },

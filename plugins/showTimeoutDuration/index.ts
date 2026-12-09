@@ -19,8 +19,6 @@ const settings = definePluginSettings({
 });
 
 const timeouts = new Map<string, number>(); // guildId:userId -> epoch ms
-let running = false;
-let removeDeco: (() => void) | null = null;
 
 function recordMember(guildId: string, m: Record<string, any>): void {
     const uid = m?.user?.id ?? m?.user_id;
@@ -92,42 +90,10 @@ definePlugin({
     settings,
 
     start() {
-        running = true;
         hydrateFromStores();
-        removeDeco = ui.messageDecorations.add("show-timeout-duration", {
-            icon: "icons/ClockWarning.svg",
-            label: "Timeout Remaining",
-            tooltip: "Check user's remaining timeout duration",
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                if (!running) return;
-                const userId = msg?.author?.id || event.userId;
-                const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
-                if (!userId || !guildId) {
-                    native.showToast?.("ShowTimeoutDuration: no server member context.", "info");
-                    return;
-                }
-                if (msg?.member && typeof msg.member === "object" && "communication_disabled_until" in msg.member) {
-                    recordMember(String(guildId), { ...msg.member, user: msg.author ?? { id: userId } });
-                }
-                const until = timeouts.get(`${guildId}:${userId}`);
-                if (!until || until <= Date.now()) {
-                    timeouts.delete(`${guildId}:${userId}`);
-                    native.showToast?.("This user is not currently timed out.", "info");
-                    return;
-                }
-                const user = stores.user(userId);
-                const name = user?.global_name || user?.username || msg?.author?.username || userId;
-                const rem = formatRemaining(until - Date.now());
-                native.showToast?.(`${name}: ${rem} timeout remaining (ends ${new Date(until).toLocaleString()})`, "warning");
-            },
-        });
     },
 
     stop() {
-        running = false;
-        removeDeco?.();
-        removeDeco = null;
         timeouts.clear();
     },
 

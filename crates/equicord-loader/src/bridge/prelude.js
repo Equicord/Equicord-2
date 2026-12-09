@@ -10,7 +10,6 @@
     const modalConfirmHandlers = new Map();
     let nextModalId = 1;
     let plugin = null;
-    let nextRequest = 1;
 
     const format = value => {
         if (typeof value === "string") return value;
@@ -60,7 +59,7 @@
             .filter(([, value]) => value != null)
             .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
         if (pairs.length) path += (path.includes("?") ? "&" : "?") + pairs.join("&");
-        const id = nextRequest++;
+        const id = host.requestId();
         requests.set(id, { resolve, reject });
         host.request(id, JSON.stringify({ method, path, body, headers }));
     });
@@ -121,7 +120,7 @@
                 throw new TypeError("body must be a string");
             }
         }
-        const id = nextRequest++;
+        const id = host.requestId();
         requests.set(id, { resolve, reject, url });
         host.fetch(id, JSON.stringify({
             method: String(method).toUpperCase(),
@@ -686,7 +685,8 @@
                     if (typeof resolved.reply === "string") {
                         sendBotMessage(message.channelId, { content: resolved.reply });
                     } else if (typeof resolved.content === "string" && message.channelId) {
-                        void request("POST", `/channels/${encodeURIComponent(message.channelId)}/messages`, {
+                        void request("POST")({
+                            url: `/channels/${encodeURIComponent(message.channelId)}/messages`,
                             body: { content: resolved.content },
                         }).catch(err => log.error(String(err)));
                     }
@@ -817,14 +817,14 @@
         files: Object.freeze({
             pickJson() {
                 return new Promise((resolve, reject) => {
-                    const id = nextRequest++;
+                    const id = host.requestId();
                     requests.set(id, { resolve, reject, file: "pick" });
                     host.pickFile(id);
                 });
             },
             saveJson(defaultName, content) {
                 return new Promise((resolve, reject) => {
-                    const id = nextRequest++;
+                    const id = host.requestId();
                     requests.set(id, { resolve, reject, file: "save" });
                     host.saveFile(id, String(defaultName), String(content));
                 });
@@ -1363,6 +1363,12 @@
                 },
                 setVolumeScale(scale) {
                     host.audioOp("setVolumeScale", JSON.stringify({ scale: Number(scale) }));
+                },
+                setSoundVolume(match, scale) {
+                    host.audioOp("setSoundVolume", JSON.stringify({ match: String(match), scale: Number(scale) }));
+                },
+                setSoundRemap(match, target) {
+                    host.audioOp("setSoundRemap", JSON.stringify({ match: String(match), target: String(target) }));
                 },
                 setUrlRewrite(match, url) {
                     const res = JSON.parse(host.audioOp("setUrlRewrite", JSON.stringify({ match: String(match), url: String(url) })));

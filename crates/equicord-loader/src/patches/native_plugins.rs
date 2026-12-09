@@ -350,7 +350,11 @@ pub fn locate_unlimited_accounts(image: &Image) -> Result<usize, String> {
 
 extern "C" fn can_add_account_detour(notice_state: *mut c_void, count: usize) -> u8 {
     if settings_model::get_or("plugins.UnlimitedAccounts.enabled", false) {
-        return 1;
+        let max = settings_model::value("plugins.UnlimitedAccounts.maxAccounts")
+            .and_then(|v| v.as_f64())
+            .map(|n| n.max(0.0).round() as usize)
+            .unwrap_or(0);
+        return if max > 0 { u8::from(count < max) } else { 1 };
     }
     let orig = UNLIMITED_ACC_TRAMP.load(Ordering::Acquire);
     if orig != 0 {
@@ -1609,8 +1613,18 @@ extern "C" fn eq_typing_dots_detour(self_ptr: usize, window: usize, cx: usize, s
 
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
-extern "C" fn eq_should_suppress_typing_anim() -> u32 {
-    u32::from(IN_TYPING_DOTS.with(|c| c.get()))
+extern "C" fn eq_prepare_pulse_config(orig: *const u8, scratch: *mut u8) -> *const u8 {
+    if orig.is_null() || !IN_TYPING_DOTS.with(|c| c.get()) {
+        return orig;
+    }
+    // SAFETY: `orig` may point into read-only `__TEXT,__const`, so we never write to it in place.
+    // `scratch` is an 80-byte 16-byte-aligned buffer on `_eq_pulse_anim_entry`'s stack frame that
+    // remains live across the `blr x16` call into `PULSE_ANIM_TRAMP`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(orig, scratch, 80);
+        std::ptr::write_bytes(scratch, 0, 32);
+    }
+    scratch
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1623,23 +1637,32 @@ core::arch::global_asm!(
     ".globl _eq_pulse_anim_entry",
     ".p2align 2",
     "_eq_pulse_anim_entry:",
-    "    stp x29, x30, [sp, #-48]!",
+    "    stp x29, x30, [sp, #-208]!",
     "    mov x29, sp",
     "    stp x0, x1, [sp, #16]",
     "    stp x2, x3, [sp, #32]",
-    "    bl _eq_should_suppress_typing_anim",
-    "    cbz w0, 1f",
-    "    ldr x1, [sp, #24]",
-    "    cbz x1, 1f",
-    "    stp xzr, xzr, [x1]",
-    "    stp xzr, xzr, [x1, #16]",
-    "1:",
+    "    stp x4, x5, [sp, #48]",
+    "    stp x6, x7, [sp, #64]",
+    "    str x8, [sp, #80]",
+    "    stp d0, d1, [sp, #176]",
+    "    stp d2, d3, [sp, #192]",
+    "    mov x0, x1",
+    "    add x1, sp, #96",
+    "    bl _eq_prepare_pulse_config",
+    "    mov x16, x0",
     "    ldp x2, x3, [sp, #32]",
-    "    ldp x0, x1, [sp, #16]",
-    "    ldp x29, x30, [sp], #48",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x6, x7, [sp, #64]",
+    "    ldr x8, [sp, #80]",
+    "    ldp d0, d1, [sp, #176]",
+    "    ldp d2, d3, [sp, #192]",
+    "    ldr x0, [sp, #16]",
+    "    mov x1, x16",
     "    adrp x16, {pulse_tramp}@PAGE",
     "    ldr x16, [x16, {pulse_tramp}@PAGEOFF]",
-    "    br x16",
+    "    blr x16",
+    "    ldp x29, x30, [sp], #208",
+    "    ret",
     pulse_tramp = sym PULSE_ANIM_TRAMP,
 );
 
@@ -2017,9 +2040,9 @@ fn should_block_middle_click_url(url_ptr: *const u8, url_len: usize) -> bool {
         return false;
     }
     let threshold = settings_model::value("plugins.MiddleClickTweaks.pasteThreshold")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(100)
-        .max(250);
+        .and_then(|v| v.as_f64())
+        .map(|n| n.round().max(1.0) as u64)
+        .unwrap_or(100);
     #[cfg(target_os = "macos")]
     if crate::patches::macos_appkit::ms_since_middle_click() > threshold {
         return false;
@@ -3041,7 +3064,10 @@ extern "C" fn eq_try_collapse_header_div(out: *mut u8) -> u32 {
         return 0;
     }
     // `ChannelHeader` returns a `0x88`-byte `gpui::Div` directly in `x8` (NOT `AnyElement`).
-    unsafe { std::ptr::write(out.cast::<gpui::Div>(), Gpui.div()) };
+    let div = std::mem::ManuallyDrop::new(Gpui.div());
+    unsafe {
+        core::ptr::copy_nonoverlapping((&*div as *const gpui::Div).cast::<u8>(), out, 0x88);
+    }
     1
 }
 
@@ -3068,7 +3094,18 @@ extern "C" fn eq_user_area_post_collapse(
     if settings_model::get_or("plugins.CollapsibleUI.enabled", false)
         && settings_model::get_or("plugins.CollapsibleUI.userAreaCollapsed", false)
     {
-        Gpui.into_any(Gpui.div(), inner_ptr.cast());
+        // Keep `orig_any` inside a 0x0 hidden wrapper so GPUI still drops its ArenaCell/subtree
+        // at frame teardown instead of leaking it every frame.
+        let g = Gpui;
+        let hidden = g.style(g.div(), |style| {
+            style.px::<2>(style.layout.size, 0.0);
+            style.px::<2>(style.layout.max_size, 0.0);
+            style.put(style.layout.overflow, [2u8; 2]);
+            style.put(style.layout.opacity, 1u32);
+            style.put(style.layout.opacity + 4, 0.0f32);
+        });
+        let hidden = g.push_any(hidden, orig_any);
+        g.into_any(hidden, inner_ptr.cast());
         return;
     }
     Gpui::enter_render_guard();
@@ -3527,34 +3564,33 @@ unsafe extern "C" fn play_bundled_core_detour(
     } else {
         None
     };
-    let key = match name {
-        Some(n) => format!("sounds/{n}.mp3"),
-        None => String::new(),
-    };
-    let (resolved_url, scaled_vol) = crate::api::audio::resolve_global(&key, f64::from(volume));
-    let rewritten = !key.is_empty() && resolved_url != key && resolved_url.starts_with("https://");
-    if rewritten {
+    let resolved = crate::api::audio::resolve_bundled(name.unwrap_or(""), f64::from(volume));
+    if let Some(ref custom_url) = resolved.custom_url {
         // Pass route = 2 so Phoenix runs its own `drop_in_place` on `bytes` and `fallback_bytes`
         // without playing the built-in sound; play the custom URL asynchronously via `api::audio`.
         orig(name_ptr, name_len, bytes, 2, id_present, id_val, fallback_bytes, 0.0);
-        if scaled_vol > 0.0 {
-            crate::api::audio::play_oneshot(&resolved_url, scaled_vol);
+        if resolved.volume > 0.0 {
+            crate::api::audio::play_oneshot(custom_url, resolved.volume);
         }
         return;
     }
-    if scaled_vol <= 0.0 {
+    if resolved.volume <= 0.0 {
         orig(name_ptr, name_len, bytes, 2, id_present, id_val, fallback_bytes, 0.0);
         return;
     }
+    let (out_ptr, out_len) = match resolved.remapped_name.as_deref() {
+        Some(mapped) if !mapped.is_empty() => (mapped.as_ptr(), mapped.len()),
+        _ => (name_ptr, name_len),
+    };
     orig(
-        name_ptr,
-        name_len,
+        out_ptr,
+        out_len,
         bytes,
         route,
         id_present,
         id_val,
         fallback_bytes,
-        (scaled_vol as f32).clamp(0.0, 1.0),
+        (resolved.volume as f32).clamp(0.0, 1.0),
     );
 }
 

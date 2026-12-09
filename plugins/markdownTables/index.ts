@@ -12,18 +12,11 @@ interface ParsedTable {
 
 const SEPARATOR_CELL_RE = /^:?-{3,}:?$/;
 
-let removeSlot: (() => void) | null = null;
-
 const settings = definePluginSettings({
     hideToggle: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Hide the Table/Raw toggle and always show rendered tables.",
-        onChange(value: boolean) {
-            if (removeSlot) {
-                ui.messageAccessories.update("markdown-tables", { hideToggle: value });
-            }
-        },
     },
 });
 
@@ -295,41 +288,6 @@ definePlugin({
     tags: ["Chat", "Appearance"],
     authors: [{ name: "kiniyaku", id: "658209494609821699" }],
     settings,
-
-    start() {
-        removeSlot = ui.messageAccessories.add("markdown-tables", {
-            icon: "icons/GridSquare.svg",
-            label: "Markdown Tables",
-            tooltip: "View rendered Markdown table",
-            hideToggle: settings.store.hideToggle,
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                const original = String(msg?.content ?? "");
-                const formatted = extractMarkdownTables(original);
-                if (!formatted) {
-                    native.showToast?.("This message has no Markdown table.", "info");
-                    return;
-                }
-                if (settings.store.hideToggle) {
-                    ui.modals.alert("Markdown Table", formatted);
-                    return;
-                }
-                ui.modals.confirm({
-                    title: "Markdown Table",
-                    body: formatted,
-                    confirmText: "View Raw",
-                    onConfirm: () => {
-                        ui.modals.alert("Raw Markdown", original);
-                    },
-                });
-            },
-        });
-    },
-
-    stop() {
-        removeSlot?.();
-        removeSlot = null;
-    },
 
     commands: [
         {

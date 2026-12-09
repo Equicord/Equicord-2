@@ -17,8 +17,9 @@ use std::sync::Mutex;
 #[cfg(target_arch = "aarch64")]
 use serde_json::json;
 
+use crate::api::extensions;
 #[cfg(target_arch = "aarch64")]
-use crate::api::{extensions, SharedString};
+use crate::api::SharedString;
 #[cfg(target_arch = "aarch64")]
 use crate::bridge;
 #[cfg(target_arch = "aarch64")]
@@ -37,8 +38,7 @@ const SUBMENU_ITEM_OFFSET: usize = 0x30;
 const ITEM_LABEL_OFFSET: usize = 0x90;
 #[cfg(target_arch = "aarch64")]
 const ITEM_SIZE: usize = 0x1e0;
-#[cfg(target_arch = "aarch64")]
-const MAX_INJECTED_ITEMS: usize = 16;
+const MAX_INJECTED_ITEMS: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Targets {
@@ -347,23 +347,66 @@ fn target_matches_menu(menu_target: &str, entry_target: &str) -> bool {
         "message" => matches!(entry_target, "message" | "" | "message-actions"),
         "user-context" => matches!(
             entry_target,
-            "user-context" | "user-profile-actions" | "user-profile-overflow-menu" | "gdm-context"
+            "user-context" | "user-profile-actions" | "user-profile-overflow-menu" | "avatar-edit-context"
         ),
         "channel-category-context" => {
             matches!(entry_target, "channel-category-context" | "channel-context")
         }
         "channel-context" => matches!(
             entry_target,
-            "channel-context" | "channel-category-context" | "gdm-context" | "thread-context"
+            "channel-context" | "channel-mention-context" | "gdm-context" | "thread-context" | "forum-tag"
         ),
         "guild-context" => matches!(entry_target, "guild-context" | "guild-header-popout" | "folder-context"),
-        "image-context" => matches!(entry_target, "image-context" | "attachment-context"),
+        "image-context" => matches!(
+            entry_target,
+            "image-context" | "attachment-context" | "attachment-link-context"
+        ),
         "dev-context" => matches!(
             entry_target,
             "dev-context" | "role-context" | "guild-settings-role-context"
         ),
+        "expression-picker" => matches!(entry_target, "expression-picker" | "forum-tag"),
         other => entry_target == other,
     }
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn entry_label(ext: &extensions::ExtensionEntry) -> &str {
+    ext.meta["label"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ext.id)
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn select_menu_entries(
+    entries: Vec<extensions::ExtensionEntry>,
+    target: &str,
+    limit: usize,
+) -> Vec<extensions::ExtensionEntry> {
+    let mut seen_ids: HashSet<(String, String)> = HashSet::new();
+    let mut seen_labels: HashSet<(String, String)> = HashSet::new();
+    let mut out = Vec::new();
+    for ext in entries {
+        if ext.slot != "context_menu"
+            || !target_matches_menu(target, ext.target.as_str())
+            || ext.hidden
+            || extensions::is_hidden(&ext.slot, &ext.owner, &ext.id)
+        {
+            continue;
+        }
+        let id_key = (ext.owner.clone(), ext.id.clone());
+        let label_key = (ext.owner.clone(), entry_label(&ext).to_ascii_lowercase());
+        if !seen_ids.insert(id_key) || !seen_labels.insert(label_key) {
+            continue;
+        }
+        out.push(ext);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -478,15 +521,7 @@ extern "C" fn eq_menu_from_entries_detour(entries: *mut RawVecMenuEntry, out: *m
             let Some(target) = classify_menu(&labels) else {
                 return;
             };
-            let items: Vec<_> = extensions::all_entries()
-                .into_iter()
-                .filter(|e| {
-                    e.slot == "context_menu"
-                        && target_matches_menu(target, e.target.as_str())
-                        && !extensions::is_hidden(&e.slot, &e.owner, &e.id)
-                })
-                .take(MAX_INJECTED_ITEMS)
-                .collect();
+            let items = select_menu_entries(extensions::all_entries(), target, MAX_INJECTED_ITEMS);
             if items.is_empty() {
                 return;
             }
@@ -497,11 +532,7 @@ extern "C" fn eq_menu_from_entries_detour(entries: *mut RawVecMenuEntry, out: *m
                 unsafe { push_entry(entries, &sep) };
             }
             for ext in items {
-                let label = ext.meta["label"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&ext.id);
+                let label = entry_label(&ext);
                 let label_static = intern_str(label);
                 let color: u8 = if ext.meta["danger"].as_bool() == Some(true)
                     || ext.meta["color"].as_str() == Some("danger")
@@ -1103,18 +1134,19 @@ mod tests {
         assert_eq!(classify_menu(&s(&["Unrelated Option"])), None);
         assert_eq!(classify_menu(&[]), None);
 
-        // Verify all 24 Equicord plugin context-menu targets match at least one classified menu.
+        // Verify all Equicord plugin context-menu targets match at least one classified menu,
+        // without bleeding `gdm-context` into `user-context` or `channel-category-context` into `channel-context`.
         for (menu, expected_targets) in [
             ("message", &["message", "message-actions"][..]),
-            ("user-context", &["user-context", "user-profile-actions", "user-profile-overflow-menu"][..]),
-            ("channel-context", &["channel-context", "channel-category-context", "gdm-context", "thread-context"][..]),
+            ("user-context", &["user-context", "user-profile-actions", "user-profile-overflow-menu", "avatar-edit-context"][..]),
+            ("channel-context", &["channel-context", "channel-mention-context", "gdm-context", "thread-context", "forum-tag"][..]),
             ("channel-category-context", &["channel-category-context", "channel-context"][..]),
-            ("guild-context", &["guild-context", "guild-header-popout"][..]),
-            ("image-context", &["image-context"][..]),
-            ("dev-context", &["dev-context", "guild-settings-role-context"][..]),
+            ("guild-context", &["guild-context", "guild-header-popout", "folder-context"][..]),
+            ("image-context", &["image-context", "attachment-context", "attachment-link-context"][..]),
+            ("dev-context", &["dev-context", "role-context", "guild-settings-role-context"][..]),
             ("stream-context", &["stream-context"][..]),
             ("channel-attach", &["channel-attach"][..]),
-            ("expression-picker", &["expression-picker"][..]),
+            ("expression-picker", &["expression-picker", "forum-tag"][..]),
             ("gif-picker", &["gif-picker"][..]),
             ("quests-entry", &["quests-entry"][..]),
             ("sound-button-context", &["sound-button-context"][..]),
@@ -1128,6 +1160,31 @@ mod tests {
                 assert!(target_matches_menu(menu, entry_target), "{menu} should match {entry_target}");
             }
         }
+        assert!(!target_matches_menu("user-context", "gdm-context"));
+        assert!(!target_matches_menu("channel-context", "channel-category-context"));
+
+        // Verify deduplication by (owner, id) and (owner, label) across aliased targets.
+        let mk = |owner: &str, target: &str, id: &str, label: &str| extensions::ExtensionEntry {
+            slot: "context_menu".to_owned(),
+            target: target.to_owned(),
+            id: id.to_owned(),
+            owner: owner.to_owned(),
+            meta: serde_json::json!({ "label": label }),
+            hidden: false,
+        };
+        let picked = select_menu_entries(
+            vec![
+                mk("ReviewDB", "user-context", "vc-rdb-user-reviews", "View Reviews"),
+                mk("ReviewDB", "user-profile-actions", "vc-rdb-user-reviews", "View Reviews"),
+                mk("ReviewDB", "user-profile-overflow-menu", "vc-rdb-alt-id", "view reviews"),
+                mk("OtherPlugin", "user-context", "vc-rdb-user-reviews", "View Reviews"),
+            ],
+            "user-context",
+            MAX_INJECTED_ITEMS,
+        );
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].owner, "ReviewDB");
+        assert_eq!(picked[1].owner, "OtherPlugin");
     }
 
     #[test]

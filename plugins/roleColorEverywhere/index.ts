@@ -6,11 +6,6 @@ let running = false;
 
 function syncSlotMeta() {
     if (!running) return;
-    ui.messageDecorations.update("role-color-everywhere", {
-        chatMentions: settings.store.chatMentions,
-        colorChatMessages: settings.store.colorChatMessages,
-        messageSaturation: settings.store.messageSaturation,
-    });
     ui.memberList.update("role-color-everywhere", {
         memberList: settings.store.memberList,
         voiceUsers: settings.store.voiceUsers,
@@ -128,29 +123,6 @@ definePlugin({
     start() {
         running = true;
         cleanups.push(
-            ui.messageDecorations.add("role-color-everywhere", {
-                icon: "icons/PaintPalette.svg",
-                label: "Role Colors",
-                tooltip: "Copy author's top role color",
-                chatMentions: settings.store.chatMentions,
-                colorChatMessages: settings.store.colorChatMessages,
-                messageSaturation: settings.store.messageSaturation,
-                async onClick(event) {
-                    const msg = await getContextMessage(event);
-                    const userId = msg?.author?.id || event.userId;
-                    const guildId = event.guildId
-                        || msg?.guild_id
-                        || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
-                    const memberRoles = Array.isArray(msg?.member?.roles) ? msg.member.roles.map(String) : undefined;
-                    const topRole = getTopColoredRole(guildId, userId, memberRoles);
-                    if (topRole) {
-                        native.copyToClipboard?.(topRole.hex);
-                        native.showToast?.(`Top role "${topRole.name}": ${topRole.hex} (copied)`, "success");
-                        return;
-                    }
-                    native.showToast?.("No colored role is available for this message.", "info");
-                },
-            }),
             ui.memberList.add("role-color-everywhere", {
                 icon: "icons/PaintPalette.svg",
                 label: "Role Color Headers",

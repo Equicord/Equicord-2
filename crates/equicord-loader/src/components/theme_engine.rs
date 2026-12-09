@@ -225,10 +225,27 @@ pub fn locate_theme_engine(image: &Image) -> Result<ThemeEngineTargets, String> 
 }
 
 #[cfg(target_arch = "aarch64")]
-fn rebuild_theme(orig: *const ManaTheme) -> *mut ManaTheme {
-    let pal = styles::active_palette();
+fn lerp_rgba_rgb(orig: u32, target_rgb: [f32; 3], t: f32) -> u32 {
+    let r = ((orig >> 24) & 0xff) as f32 / 255.0;
+    let g = ((orig >> 16) & 0xff) as f32 / 255.0;
+    let b = ((orig >> 8) & 0xff) as f32 / 255.0;
+    let a = (orig & 0xff) as u8;
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    rgb_f32_to_rgba_u32(
+        [mix(r, target_rgb[0]), mix(g, target_rgb[1]), mix(b, target_rgb[2])],
+        a,
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+fn rebuild_theme(orig: *const ManaTheme, orig_is_light: bool) -> *mut ManaTheme {
+    let pal = styles::active_palette_for_mode(orig_is_light);
     let has_colors = pal.bg_primary_rgb.is_some()
         || pal.bg_secondary_rgb.is_some()
+        || pal.bg_tertiary_rgb.is_some()
+        || pal.surface_rgb.is_some()
+        || pal.border_rgb.is_some()
+        || pal.header_rgb.is_some()
         || pal.accent_rgb.is_some()
         || pal.text_rgb.is_some()
         || pal.muted_rgb.is_some();
@@ -242,8 +259,16 @@ fn rebuild_theme(orig: *const ManaTheme) -> *mut ManaTheme {
         return core::ptr::null_mut();
     }
 
-    let primary_rgb = pal.bg_primary_rgb.or(pal.bg_secondary_rgb).unwrap_or([0.07, 0.07, 0.10]);
-    let secondary_rgb = pal.bg_secondary_rgb.or(pal.bg_primary_rgb).unwrap_or(primary_rgb);
+    let primary_rgb = pal
+        .bg_primary_rgb
+        .or(pal.bg_secondary_rgb)
+        .or(pal.bg_tertiary_rgb)
+        .unwrap_or(if orig_is_light { [0.95, 0.95, 0.96] } else { [0.07, 0.07, 0.10] });
+    let secondary_rgb = pal
+        .bg_secondary_rgb
+        .or(pal.bg_tertiary_rgb)
+        .or(pal.bg_primary_rgb)
+        .unwrap_or(primary_rgb);
     let luma = 0.2126 * primary_rgb[0] + 0.7152 * primary_rgb[1] + 0.0722 * primary_rgb[2];
     let base_theme: u8 = if luma > 0.52 {
         1 // Light
@@ -252,6 +277,7 @@ fn rebuild_theme(orig: *const ManaTheme) -> *mut ManaTheme {
     } else {
         3 // Darker (default dark)
     };
+    let is_light_base = base_theme == 1;
 
     // SAFETY: `static_theme_for_base` returns a `&'static StaticTheme` (0xc20 bytes) for `0..=3`.
     let static_fn: unsafe extern "C" fn(u8) -> *const StaticTheme = unsafe { core::mem::transmute(static_fn_addr) };
@@ -262,7 +288,7 @@ fn rebuild_theme(orig: *const ManaTheme) -> *mut ManaTheme {
     let mut custom_static = unsafe { *base_static_ptr };
 
     // 1. Run Phoenix's native OKLab `Palette::mix(&base_palette, &mix_spec)` when background colors are provided.
-    if pal.bg_primary_rgb.is_some() || pal.bg_secondary_rgb.is_some() {
+    if pal.bg_primary_rgb.is_some() || pal.bg_secondary_rgb.is_some() || pal.bg_tertiary_rgb.is_some() {
         let (primary_pct, secondary_pct) = if luma < 0.20 {
             (175.0, 195.0)
         } else {
@@ -297,32 +323,95 @@ fn rebuild_theme(orig: *const ManaTheme) -> *mut ManaTheme {
         custom_static.palette = mixed;
     }
 
-    // 2. Shift Blurple brand tokens to theme's `--brand-500` / accent and override default/muted text tokens
-    //    by matching against the unmodified base palette (zero hardcoded token indices!).
+    // 2. Shift Blurple brand tokens to theme's `--brand-500` / accent and remap text, heading,
+    //    muted, border, and elevated surface tokens by matching against the unmodified base palette
+    //    (zero hardcoded token indices!).
     let base_colors = unsafe { &(*base_static_ptr).palette.colors };
     let accent_hsl = pal.accent_rgb.map(|rgb| rgba_u32_to_hsl(rgb_f32_to_rgba_u32(rgb, 255)));
+    let text_rgb = pal.text_rgb;
+    let header_rgb = pal.header_rgb.or(pal.text_rgb);
     for i in 0..749 {
         let orig_c = base_colors[i];
         let orig_a = (orig_c & 0xff) as u8;
         if orig_a == 0 {
             continue;
         }
+        let (bh, bsat, blig, _) = rgba_u32_to_hsl(orig_c);
+        // Brand / accent Blurple tokens.
         if let Some((ah, asat, _, _)) = accent_hsl {
-            let (bh, bsat, blig, _) = rgba_u32_to_hsl(orig_c);
-            if (225.0..=248.0).contains(&bh) && bsat > 0.45 {
-                custom_static.palette.colors[i] = hsl_to_rgba_u32(ah, (bsat * 0.3 + asat * 0.7).clamp(0.0, 1.0), blig, orig_a);
+            if (220.0..=252.0).contains(&bh) && bsat > 0.40 {
+                custom_static.palette.colors[i] =
+                    hsl_to_rgba_u32(ah, (bsat * 0.3 + asat * 0.7).clamp(0.0, 1.0), blig, orig_a);
                 continue;
             }
         }
-        if let Some(txt) = pal.text_rgb {
-            if matches!(orig_c & 0xffff_ff00, 0xf3f3_f400 | 0xf2f3_f500 | 0x2e30_3500) {
-                custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(txt, orig_a);
+        // Semi-transparent neutral border / hairline divider tokens.
+        if let Some(border_rgb) = pal.border_rgb {
+            if (8..=90).contains(&orig_a) && bsat < 0.15 {
+                custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(border_rgb, orig_a);
                 continue;
             }
         }
-        if let Some(mut_c) = pal.muted_rgb {
-            if matches!(orig_c & 0xffff_ff00, 0xabac_b200 | 0x949b_a400 | 0x9d9e_a500) {
-                custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(mut_c, orig_a);
+        // Opaque / high-alpha neutral text, heading, muted, and elevated card surface tokens.
+        if orig_a >= 200 && bsat < 0.14 {
+            if !is_light_base {
+                // Dark base: bright neutral tokens are heading/body text; mid-lightness are muted text;
+                // subtle elevated dark grays are floating/card surfaces.
+                if let Some(hdr) = header_rgb {
+                    if blig >= 0.96 && pal.header_rgb.is_some() {
+                        custom_static.palette.colors[i] = lerp_rgba_rgb(orig_c, hdr, 0.75);
+                        continue;
+                    }
+                }
+                if let Some(txt) = text_rgb {
+                    if (0.82..0.995).contains(&blig)
+                        || matches!(orig_c & 0xffff_ff00, 0xf3f3_f400 | 0xf2f3_f500 | 0xdbde_e100)
+                    {
+                        custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(txt, orig_a);
+                        continue;
+                    }
+                }
+                if let Some(mut_c) = pal.muted_rgb {
+                    if (0.48..0.82).contains(&blig)
+                        || matches!(orig_c & 0xffff_ff00, 0xabac_b200 | 0x949b_a400 | 0x9d9e_a500)
+                    {
+                        custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(mut_c, orig_a);
+                        continue;
+                    }
+                }
+                if let Some(surf_rgb) = pal.surface_rgb {
+                    if orig_a == 255 && (0.14..0.28).contains(&blig) {
+                        custom_static.palette.colors[i] =
+                            lerp_rgba_rgb(custom_static.palette.colors[i], surf_rgb, 0.65);
+                    }
+                }
+            } else {
+                // Light base: dark neutral tokens are heading/body text; mid-dark are muted text;
+                // high-lightness off-whites are floating/card surfaces.
+                if let Some(hdr) = header_rgb {
+                    if blig <= 0.12 {
+                        custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(hdr, orig_a);
+                        continue;
+                    }
+                }
+                if let Some(txt) = text_rgb {
+                    if blig <= 0.28 || matches!(orig_c & 0xffff_ff00, 0x2e30_3500 | 0x3133_3800 | 0x0606_0700) {
+                        custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(txt, orig_a);
+                        continue;
+                    }
+                }
+                if let Some(mut_c) = pal.muted_rgb {
+                    if (0.28..0.58).contains(&blig) {
+                        custom_static.palette.colors[i] = rgb_f32_to_rgba_u32(mut_c, orig_a);
+                        continue;
+                    }
+                }
+                if let Some(surf_rgb) = pal.surface_rgb {
+                    if orig_a == 255 && (0.90..0.985).contains(&blig) {
+                        custom_static.palette.colors[i] =
+                            lerp_rgba_rgb(custom_static.palette.colors[i], surf_rgb, 0.65);
+                    }
+                }
             }
         }
     }
@@ -361,8 +450,10 @@ extern "C" fn mana_theme_current_detour(app: *const c_void) -> *const ManaTheme 
     let orig_fn: extern "C" fn(*const c_void) -> *const ManaTheme =
         unsafe { core::mem::transmute(CURRENT_TRAMP.load(Ordering::Acquire)) };
     let orig = orig_fn(app);
+    let orig_is_light = !orig.is_null() && unsafe { (*orig).base_theme == 1 };
+    styles::set_host_light_mode(orig_is_light);
 
-    let rev = styles::theme_revision();
+    let rev = (styles::theme_revision() << 1) | u64::from(orig_is_light);
     if CACHED_REV.load(Ordering::Acquire) == rev {
         let ptr = CACHED_THEME.load(Ordering::Acquire);
         return if ptr.is_null() { orig } else { ptr };
@@ -374,7 +465,7 @@ extern "C" fn mana_theme_current_detour(app: *const c_void) -> *const ManaTheme 
         return if ptr.is_null() { orig } else { ptr };
     }
 
-    let next = rebuild_theme(orig);
+    let next = rebuild_theme(orig, orig_is_light);
     CACHED_THEME.store(next, Ordering::Release);
     CACHED_REV.store(rev, Ordering::Release);
     if next.is_null() { orig } else { next }

@@ -278,9 +278,9 @@ definePlugin({
 
     commands: [
         {
-            name: "palette",
+            name: "kbpalette",
             description: "Run a KeyboardNavigation command palette action",
-            usage: "/palette <git|github|open|fetch|server|cloud-push|cloud-pull|devtools> [arg]",
+            usage: "/kbpalette <git|github|open|fetch|server|cloud-push|cloud-pull|devtools> [arg]",
             execute(ctx) {
                 const action = (ctx.args[0] || "help").toLowerCase();
                 const arg = ctx.args.slice(1).join(" ");

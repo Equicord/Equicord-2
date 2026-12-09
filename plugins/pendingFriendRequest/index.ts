@@ -4,6 +4,36 @@ const OUTGOING_REQUEST = 4;
 const outgoing = new Map<string, string>(); // userId -> username
 const inFlight = new Set<string>();
 const cleanups: (() => void)[] = [];
+const profileSectionCleanups = new Map<string, () => void>();
+let running = false;
+
+function syncProfileSections(): void {
+    for (const [uid, dispose] of profileSectionCleanups) {
+        if (!running || !outgoing.has(uid)) {
+            dispose();
+            profileSectionCleanups.delete(uid);
+        }
+    }
+    if (!running) return;
+    for (const uid of outgoing.keys()) {
+        if (profileSectionCleanups.has(uid)) continue;
+        const dispose = ui.profileSections.add(
+            `vc-cancel-outgoing-friend-request-${uid}`,
+            {
+                label: "Cancel Outgoing Friend Request",
+                tooltip: "Cancel Outgoing Friend Request",
+                icon: "icons/UserMinus.svg",
+                color: "danger",
+                userId: uid,
+                onClick() {
+                    cancelOutgoingFriendRequest(uid);
+                },
+            },
+            uid,
+        );
+        profileSectionCleanups.set(uid, dispose);
+    }
+}
 
 function isOutgoingFriendRequest(userId: string): boolean {
     return outgoing.has(userId) || stores.relationship(userId)?.type === OUTGOING_REQUEST;
@@ -20,6 +50,7 @@ function cancelOutgoingFriendRequest(userId: string): void {
     RestAPI.del({ url: `/users/@me/relationships/${userId}` })
         .then(() => {
             outgoing.delete(userId);
+            syncProfileSections();
             native.showToast?.(`Cancelled friend request to ${label}.`, "success");
         })
         .catch(() => native.showToast?.("Failed to cancel friend request.", "danger"))
@@ -33,6 +64,7 @@ function updateRelationship(r: { id?: string; type?: number; user?: { username?:
     } else {
         outgoing.delete(r.id);
     }
+    syncProfileSections();
 }
 
 definePlugin({
@@ -42,6 +74,7 @@ definePlugin({
     tags: ["Utility"],
 
     start() {
+        running = true;
         cleanups.splice(0).forEach(fn => fn());
         for (const navId of ["user-profile-overflow-menu", "user-context"] as const) {
             cleanups.push(
@@ -57,22 +90,13 @@ definePlugin({
                 }),
             );
         }
-        cleanups.push(
-            ui.profileSections.add("vc-cancel-outgoing-friend-request-profile", {
-                label: "Cancel Outgoing Friend Request",
-                tooltip: "Cancel Outgoing Friend Request",
-                icon: "icons/UserMinus.svg",
-                color: "danger",
-                onClick(event) {
-                    if (!event.userId) return;
-                    cancelOutgoingFriendRequest(event.userId);
-                },
-            }),
-        );
+        syncProfileSections();
     },
 
     stop() {
+        running = false;
         cleanups.splice(0).forEach(fn => fn());
+        syncProfileSections();
         outgoing.clear();
         inFlight.clear();
     },
@@ -93,6 +117,7 @@ definePlugin({
                     }
                 }
             }
+            syncProfileSections();
         },
         RELATIONSHIP_ADD(r: { id?: string; type?: number; user?: { username?: string } }) {
             updateRelationship(r);
@@ -101,7 +126,10 @@ definePlugin({
             updateRelationship(r);
         },
         RELATIONSHIP_REMOVE(r: { id?: string }) {
-            if (typeof r?.id === "string") outgoing.delete(r.id);
+            if (typeof r?.id === "string") {
+                outgoing.delete(r.id);
+                syncProfileSections();
+            }
         },
     },
 

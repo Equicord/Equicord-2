@@ -178,8 +178,7 @@ function syncUserArea(): void {
         ui.userArea.add(USER_AREA_ID, {
             icon: "icons/Timer.svg",
             label,
-            showLabel: true,
-            tooltip: "Voice call duration — click for channel timers",
+            tooltip: `Call Timer: ${label} — click for channel timers`,
             color: "positive",
             active: true,
             onClick() {
@@ -190,7 +189,7 @@ function syncUserArea(): void {
     } else {
         ui.userArea.update(USER_AREA_ID, {
             label,
-            showLabel: true,
+            tooltip: `Call Timer: ${label} — click for channel timers`,
             color: "positive",
             active: true,
         });

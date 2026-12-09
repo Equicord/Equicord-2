@@ -316,21 +316,39 @@ fn finish_import(imported: Result<(usize, usize), String>) {
     }
 }
 
-fn extra_backup_keys(all: bool) -> Vec<(String, Literal)> {
-    if !all {
-        return Vec::new();
-    }
-    vec![
-        ("enabledThemes".to_owned(), Literal::Custom("[]")),
-        ("themeLinks".to_owned(), Literal::Custom("[]")),
-        ("plugins.favorites".to_owned(), Literal::Custom("[]")),
-        ("notifications.logLimit".to_owned(), Literal::Number(50.0)),
-    ]
+#[derive(Clone, Copy)]
+enum Scope {
+    All,
+    Plugins,
 }
 
-fn import_json(json: serde_json::Value, all: bool) -> Result<(usize, usize), String> {
+fn extra_backup_keys(scope: Scope) -> Vec<(String, Literal)> {
+    match scope {
+        Scope::All => vec![
+            ("enabledThemes".to_owned(), Literal::Custom("[]")),
+            ("themeLinks".to_owned(), Literal::Custom("[]")),
+            ("plugins.favorites".to_owned(), Literal::Custom("[]")),
+            ("notifications.logLimit".to_owned(), Literal::Number(50.0)),
+        ],
+        Scope::Plugins => Vec::new(),
+    }
+}
+
+fn keys(scope: Scope) -> impl Iterator<Item = (String, Literal)> {
+    let toggles = match scope {
+        Scope::All => TOGGLES.as_slice(),
+        Scope::Plugins => &[],
+    };
+    toggles
+        .iter()
+        .map(|t| (t.key.to_owned(), Literal::Bool(t.default)))
+        .chain(extra_backup_keys(scope))
+        .chain(plugins::setting_keys())
+}
+
+fn import_json(json: serde_json::Value, scope: Scope) -> Result<(usize, usize), String> {
     let mut extra = 0usize;
-    if all {
+    if matches!(scope, Scope::All) {
         if let Some(ds) = json.get("dataStore") {
             if let Ok(count) = datastore::import_entries(ds) {
                 extra += count;
@@ -342,23 +360,13 @@ fn import_json(json: serde_json::Value, all: bool) -> Result<(usize, usize), Str
             }
         }
     }
-    let toggles = TOGGLES
-        .iter()
-        .filter(|_| all)
-        .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
-    let keys = toggles.chain(extra_backup_keys(all)).chain(plugins::setting_keys());
-    let count = settings_model::import(&json, keys).map_err(|err| err.to_string())?;
+    let count = settings_model::import(&json, keys(scope)).map_err(|err| err.to_string())?;
     Ok((count, extra))
 }
 
-fn build_export(all: bool) -> String {
-    let toggles = TOGGLES
-        .iter()
-        .filter(|_| all)
-        .map(|t| (t.key.to_owned(), Literal::Bool(t.default)));
-    let keys = toggles.chain(extra_backup_keys(all)).chain(plugins::setting_keys());
-    let mut exported = settings_model::export(keys);
-    if all {
+fn build_export(scope: Scope) -> String {
+    let mut exported = settings_model::export(keys(scope));
+    if matches!(scope, Scope::All) {
         let ds = datastore::export_entries();
         if ds.as_array().is_some_and(|arr| !arr.is_empty()) {
             exported["dataStore"] = ds;
@@ -390,14 +398,18 @@ fn import_clipboard(_: &'static str) {
         }
         let imported = serde_json::from_str::<serde_json::Value>(&text)
             .map_err(|err| err.to_string())
-            .and_then(|json| import_json(json, true));
+            .and_then(|json| import_json(json, Scope::All));
         finish_import(imported);
     });
 }
 
 fn copy_backup_clipboard(_: &'static str) {
     std::thread::spawn(|| {
-        let text = build_export(true);
+        if let Err(unknown) = settings_model::known() {
+            report(unknown.to_owned());
+            return;
+        }
+        let text = build_export(Scope::All);
         let ok = plugins::natives::call("copyToClipboard", &serde_json::json!([text]))
             .ok()
             .and_then(|v| v.as_bool())
@@ -411,13 +423,28 @@ fn copy_backup_clipboard(_: &'static str) {
 }
 
 // Parsed JSON takes many times the file's size in memory.
-const IMPORT_LIMIT: u64 = 8 << 20;
+pub(super) const IMPORT_LIMIT: u64 = 8 << 20;
 
 // The dialogs pump messages, so they run off the GPUI thread.
 // Plugins covers the plugin settings, All adds the top-level toggles.
-fn import_settings(label: &'static str) {
+fn import_all(_: &'static str) {
+    import_settings(Scope::All);
+}
+
+fn import_plugins(_: &'static str) {
+    import_settings(Scope::Plugins);
+}
+
+fn export_all(_: &'static str) {
+    export_settings(Scope::All);
+}
+
+fn export_plugins(_: &'static str) {
+    export_settings(Scope::Plugins);
+}
+
+fn import_settings(scope: Scope) {
     std::thread::spawn(move || {
-        let all = label == "Import All Settings";
         let Some(path) = pick(None) else { return };
         let mut bytes = Vec::new();
         let json = std::fs::File::open(&path)
@@ -427,18 +454,25 @@ fn import_settings(label: &'static str) {
                 true => Err("that file is too large to be a settings backup".to_owned()),
                 false => serde_json::from_slice(&bytes).map_err(|err| err.to_string()),
             });
-        let imported = json.and_then(|json| import_json(json, all));
+        let imported = json.and_then(|json| import_json(json, scope));
         finish_import(imported);
     });
 }
 
-fn export_settings(label: &'static str) {
+fn export_settings(scope: Scope) {
     std::thread::spawn(move || {
-        let all = label == "Export All Settings";
-        let Some(path) = pick(Some(if all { "all" } else { "plugins" })) else {
+        if let Err(unknown) = settings_model::known() {
+            report(unknown.to_owned());
+            return;
+        }
+        let name = match scope {
+            Scope::All => "all",
+            Scope::Plugins => "plugins",
+        };
+        let Some(path) = pick(Some(name)) else {
             return;
         };
-        let text = build_export(all);
+        let text = build_export(scope);
         match std::fs::write(&path, text) {
             Ok(()) => {
                 report(format!("Exported to {}.", path.display()));
@@ -505,9 +539,9 @@ pub fn render(g: &Gpui) -> Div {
         "Import All Settings",
         "Import All Settings",
         SECONDARY,
-        import_settings,
+        import_all,
     );
-    let import = g.button_for(import, "Import Plugins", "Import Plugins", PRIMARY, import_settings);
+    let import = g.button_for(import, "Import Plugins", "Import Plugins", PRIMARY, import_plugins);
     let import = g.button_for(
         import,
         "Restore from Clipboard",
@@ -529,9 +563,9 @@ pub fn render(g: &Gpui) -> Div {
         "Export All Settings",
         "Export All Settings",
         SECONDARY,
-        export_settings,
+        export_all,
     );
-    let export = g.button_for(export, "Export Plugins", "Export Plugins", PRIMARY, export_settings);
+    let export = g.button_for(export, "Export Plugins", "Export Plugins", PRIMARY, export_plugins);
     let export = g.button_for(
         export,
         "Copy Backup to Clipboard",
@@ -544,4 +578,21 @@ pub fn render(g: &Gpui) -> Div {
         page = g.child(page, g.text(status, 14.0, 0.0, MUTED));
     }
     g.center(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_all_scope_holds_the_top_level_toggles() {
+        let all: Vec<String> = keys(Scope::All).map(|(key, _)| key).collect();
+        let plugins: Vec<String> = keys(Scope::Plugins).map(|(key, _)| key).collect();
+        for toggle in &TOGGLES {
+            assert!(all.iter().any(|key| key == toggle.key), "{}", toggle.key);
+        }
+        let extra = extra_backup_keys(Scope::All).len();
+        assert_eq!(all.len(), plugins.len() + TOGGLES.len() + extra);
+        assert_eq!(all[TOGGLES.len() + extra..], plugins[..]);
+    }
 }

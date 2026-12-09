@@ -2,7 +2,6 @@ import { getContextMessage } from "../viewRaw/messageContext";
 
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, native } = equicord;
 
-let removeDeco: (() => void) | null = null;
 let removeMemberList: (() => void) | null = null;
 let running = false;
 
@@ -194,7 +193,6 @@ function syncMemberListSlot() {
 function refreshDecorationMeta() {
     if (!running) return;
     const meta = slotMeta();
-    if (removeDeco) ui.messageDecorations.update("irc-colors", meta);
     if (removeMemberList) ui.memberList.update("irc-colors", meta);
 }
 
@@ -252,28 +250,11 @@ definePlugin({
 
     start() {
         running = true;
-        removeDeco = ui.messageDecorations.add("irc-colors", {
-            icon: "icons/PaintPalette.svg",
-            label: "IRC Username Colors",
-            tooltip: "Copy author's deterministic IRC username color",
-            ...slotMeta(),
-            async onClick(event) {
-                const msg = await getContextMessage(event);
-                const userId = msg?.author?.id || event.userId;
-                if (!userId) {
-                    native.showToast?.("Could not identify the selected message's author.", "info");
-                    return;
-                }
-                copyUserColor(String(userId), event.channelId ?? msg?.channel_id);
-            },
-        });
         syncMemberListSlot();
     },
 
     stop() {
         running = false;
-        removeDeco?.();
-        removeDeco = null;
         removeMemberList?.();
         removeMemberList = null;
     },

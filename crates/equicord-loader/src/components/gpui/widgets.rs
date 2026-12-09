@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::modal::RENDER_WINDOW;
 use super::{
-    CallbackVtable, Div, Gpui, Style, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, HOVER, OVERLAY,
+    CallbackVtable, Div, Gpui, Style, BASICS, BUTTON_FOR_CALLBACK, CONTROLS, DISMISS, DIV_VTABLE, HOVER, OVERLAY,
     STYLE_REFINEMENT_SIZE,
 };
 
@@ -35,6 +35,7 @@ static RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_right_click
 static LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_left_click_event as *const c_void);
 static SEEK_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_seek_click_event as *const c_void);
 static HOVER_MOVE_CALLBACK: CallbackVtable = CallbackVtable::new(on_hover_move_event as *const c_void);
+static HOVER_ID_CALLBACK: CallbackVtable = CallbackVtable::new(on_hover_id_event as *const c_void);
 static OVERLAY_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_overlay_dismiss as *const c_void);
 // The Rc<RefCell<Point<Pixels>>> scroll offset of open lists. It keeps one strong count of
 // its own so gpui never frees it.
@@ -205,6 +206,45 @@ unsafe extern "C" fn on_hover_move_event(
     };
     if flag.swap(inside, Ordering::AcqRel) != inside {
         on_change(inside, app);
+    }
+}
+
+unsafe extern "C" fn on_hover_id_event(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    _window: *mut c_void,
+    app: *mut c_void,
+) {
+    if phase != 0 {
+        return;
+    }
+    // SAFETY: MouseMoveEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
+    let ([x, y], [left, top, width, height]) =
+        unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
+    let inside = width > 0.0
+        && height > 0.0
+        && (left..=left + width).contains(&x)
+        && (top..=top + height).contains(&y);
+    // SAFETY: `listener` holds `[target_id, current_ptr, on_change_fn]`.
+    let (target_id, current, on_change) = unsafe {
+        let [id, cur_ptr, handler] = *listener;
+        (
+            id as u64,
+            &*(cur_ptr as *const AtomicU64),
+            transmute::<usize, fn(u64, bool, *mut c_void)>(handler),
+        )
+    };
+    if inside {
+        if current.swap(target_id, Ordering::AcqRel) != target_id {
+            on_change(target_id, true, app);
+        }
+    } else if current
+        .compare_exchange(target_id, 0, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        on_change(target_id, false, app);
     }
 }
 
@@ -795,6 +835,50 @@ impl Gpui {
         div
     }
 
+    /// Track live pointer enter/leave across a keyed item (such as a `MessageRow`) into a shared
+    /// `AtomicU64` (`current`), setting it to `target_id` on enter and clearing it back to `0` on
+    /// leave only when `current` still equals `target_id`.
+    pub fn attach_hover_id(
+        &self,
+        mut div: Div,
+        target_id: u64,
+        current: &'static AtomicU64,
+        on_change: fn(u64, bool, *mut c_void),
+    ) -> Div {
+        const MOUSE_MOVE_DELTA: usize = 3 * size_of::<[usize; 3]>();
+        let (Some(&(mouse_down, _, _, _)), Some(&(_, interactivity_off))) = (DISMISS.get(), OVERLAY.get()) else {
+            return div;
+        };
+        // SAFETY: a fresh Div has an empty `mouse_move_listeners` Vec (cap, ptr, len), and
+        // `MouseMoveEvent` shares the exact 6-argument listener ABI as `mouse_down_listeners`.
+        unsafe {
+            let allocate: extern "C" fn(usize, usize) -> *mut [usize; 3] =
+                transmute(CONTROLS.get().unwrap().builders.allocate);
+            let listener = allocate(align_of::<usize>(), size_of::<[usize; 3]>());
+            listener.write([
+                target_id as usize,
+                current as *const AtomicU64 as usize,
+                on_change as usize,
+            ]);
+            let boxed = allocate(align_of::<usize>(), size_of::<[usize; 2]>()).cast::<[usize; 2]>();
+            boxed.write([
+                listener as usize,
+                &HOVER_ID_CALLBACK as *const CallbackVtable as usize,
+            ]);
+            let interactivity = div
+                .0
+                .as_mut_ptr()
+                .add(interactivity_off)
+                .cast::<*mut u8>()
+                .read_unaligned();
+            interactivity
+                .add(mouse_down + MOUSE_MOVE_DELTA)
+                .cast::<[usize; 3]>()
+                .write_unaligned([1, boxed as usize, 1]);
+        }
+        div
+    }
+
     /// Add a hover-only background highlight refinement to `div`.
     pub fn hover_background(&self, mut div: Div, color: [f32; 4]) -> Div {
         let (Some(&(default, offset, _, _)), Some(&(_, interactivity_off))) = (HOVER.get(), OVERLAY.get()) else {
@@ -868,12 +952,14 @@ impl Gpui {
     /// Resolve the live `*mut u8` (`*mut gpui::Div`) inside a boxed `Drawable<Div>` `AnyElement`
     /// without wrapping or disturbing its own layout/positioning.
     unsafe fn any_div_ptr(&self, target_any: [u64; 4]) -> Option<*mut u8> {
-        // Host `gpui::Div` is 0x88 bytes (align 8); our wrapper `Div([u8; 0x88])` has `align(16)`,
-        // so `size_of::<Div>()` is 0x90 and MUST NOT be used here.
-        const HOST_DIV_SIZE: usize = 0x88;
+        const HOST_DIV_SIZE: usize = size_of::<Div>();
         let raw = target_any[1] as *mut u8;
         let vt = target_any[2] as *const usize;
         if target_any[0] == 0 || raw.is_null() || vt.is_null() {
+            return None;
+        }
+        let expected_vt = DIV_VTABLE.load(Ordering::Acquire);
+        if expected_vt == 0 || (vt as usize) != expected_vt {
             return None;
         }
         // Vtable slot `+1` (`+8` bytes) is `size_of::<Drawable<Div>>()` (e.g. `0x110`), and
@@ -887,11 +973,11 @@ impl Gpui {
 
     /// Push `child` directly into the `children` Vec of an existing `Drawable<Div>` `AnyElement`
     /// (preserving the original `Div`'s exact native style, size, and positioning).
-    pub fn append_to_any_div(&self, target_any: [u64; 4], child: Div) -> bool {
+    pub fn append_to_any_div(&self, target_any: [u64; 4], child: impl FnOnce() -> Div) -> bool {
         let Some(basics) = BASICS.get() else {
             return false;
         };
-        // SAFETY: `target_any` is a freshly constructed `Drawable<Div>` owned by `UserPanels`;
+        // SAFETY: `target_any` is verified to be a `Drawable<Div>` via `DIV_VTABLE`;
         // we only append an `AnyElement` to its `children` Vec and ensure `overflow` is visible.
         unsafe {
             let Some(div_ptr) = self.any_div_ptr(target_any) else {
@@ -908,7 +994,7 @@ impl Gpui {
             };
             style.put(style.layout.overflow, [0u8; 2]); // Visible so above-dock cards aren't clipped
             let mut elem = [0u64; 4];
-            self.into_any(child, elem.as_mut_ptr().cast());
+            self.into_any(child(), elem.as_mut_ptr().cast());
             let push: extern "C" fn(*mut u8, *mut u64) = transmute(basics.push);
             push(div_ptr.add(basics.children), elem.as_mut_ptr());
             true
@@ -919,7 +1005,7 @@ impl Gpui {
     pub fn append_deferred_overlay_to_any_div(
         &self,
         target_any: [u64; 4],
-        mut layer: Div,
+        layer: impl FnOnce() -> Div,
         dismiss: Option<fn(*mut c_void)>,
     ) -> bool {
         let (Some(&(_, _, behaviour, _)), Some(&(deferred, interactivity_off)), Some(basics)) =
@@ -932,6 +1018,7 @@ impl Gpui {
             let Some(div_ptr) = self.any_div_ptr(target_any) else {
                 return false;
             };
+            let mut layer = layer();
             let interactivity = layer
                 .0
                 .as_mut_ptr()
@@ -1126,7 +1213,8 @@ impl Gpui {
             let notify: extern "C" fn(*mut c_void, u32, u32) = transmute(notify);
             if panels != 0 {
                 notify(app, panels as u32, (panels >> 32) as u32);
-            } else if ws != 0 {
+            }
+            if ws != 0 && ws != panels {
                 notify(app, ws as u32, (ws >> 32) as u32);
             }
             if view != 0 && view != panels && view != ws {

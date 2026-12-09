@@ -5,7 +5,7 @@ pub mod tabs;
 use core::arch::global_asm;
 use core::fmt;
 use core::mem::transmute;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::components::gpui;
 use crate::utils::arguments;
@@ -31,8 +31,12 @@ static PAGE_NAME_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static WRITE_STR: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
 static SETTINGS_SCROLL_TRAMP: AtomicUsize = AtomicUsize::new(0);
-static SETTINGS_SCROLL_RC: AtomicUsize = AtomicUsize::new(0);
-static SETTINGS_SCROLL_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static OUTER_SCROLL_VALID: AtomicBool = AtomicBool::new(false);
+static OUTER_SCROLL_Y: AtomicU32 = AtomicU32::new(0);
+static OUTER_VIEWPORT_H: AtomicU32 = AtomicU32::new(0);
+static OUTER_SCROLL_RESET: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "aarch64")]
+static SETTINGS_SCROLL_LOGGED: AtomicBool = AtomicBool::new(false);
 
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
 const EQ_NAME: &str = "Equicord Settings";
@@ -355,8 +359,9 @@ extern "C" fn eq_capture_settings_scroll(handle_ptr: *const *mut usize) {
     if handle_ptr.is_null() || (handle_ptr as usize) < 0x10000 || (handle_ptr as usize) & 7 != 0 {
         return;
     }
-    // SAFETY: `handle_ptr` is `&gpui::ScrollHandle` passed in `x1` to Phoenix's
-    // `user-settings-content` renderer on the GPUI main thread.
+    // SAFETY: `handle_ptr` is a live `&gpui::ScrollHandle` passed in `x1` to Phoenix's
+    // `user-settings-content` renderer on the GPUI main thread. We inspect it only during
+    // this call without retaining the `Rc` (avoiding any refcount leak or dangling pointer).
     // `ScrollHandle` wraps `Rc<RefCell<ScrollHandleState>>` where:
     //   +0x00: strong: Cell<usize>
     //   +0x08: weak: Cell<usize>
@@ -368,33 +373,39 @@ extern "C" fn eq_capture_settings_scroll(handle_ptr: *const *mut usize) {
         if rc.is_null() || (rc as usize) < 0x10000 || (rc as usize) & 7 != 0 {
             return;
         }
-        let prev = SETTINGS_SCROLL_RC.load(Ordering::Relaxed);
-        if rc as usize == prev {
-            return;
-        }
         let strong = *rc;
         let weak = *rc.add(1);
         let borrow = *(rc.add(2) as *const isize);
         if strong == 0 || strong > 100_000 || weak == 0 || weak > 100_000 || borrow != 0 {
             return;
         }
-        let offset_rc = *rc.add(8) as *const usize;
+        let offset_rc = *rc.add(8) as *mut u8;
         if offset_rc.is_null() || (offset_rc as usize) < 0x10000 || (offset_rc as usize) & 7 != 0 {
             return;
         }
-        let offset_strong = *offset_rc;
+        let offset_strong = *(offset_rc as *const usize);
         if offset_strong == 0 || offset_strong > 100_000 {
             return;
         }
-        // Hold one strong reference so GPUI can never deallocate `rc` while we inspect it.
-        // When Settings closes, GPUI drops its own refs and `strong` drops to 1, which
-        // `outer_scroll()` detects immediately (`strong < 2`).
-        *rc = strong + 1;
-        SETTINGS_SCROLL_RC.store(rc as usize, Ordering::Release);
+        if OUTER_SCROLL_RESET.swap(false, Ordering::AcqRel) {
+            offset_rc.add(0x18).cast::<[f32; 2]>().write([0.0, 0.0]);
+        }
+        let raw_y = offset_rc.add(0x1c).cast::<f32>().read();
+        if !raw_y.is_finite() {
+            return;
+        }
+        let raw_h = (rc as *const u8).add(0x3c).cast::<f32>().read();
+        let viewport_h = if raw_h.is_finite() && (240.0..=4000.0).contains(&raw_h) {
+            raw_h
+        } else {
+            860.0
+        };
+        OUTER_SCROLL_Y.store((-raw_y).max(0.0).to_bits(), Ordering::Relaxed);
+        OUTER_VIEWPORT_H.store(viewport_h.to_bits(), Ordering::Relaxed);
+        OUTER_SCROLL_VALID.store(true, Ordering::Release);
         if !SETTINGS_SCROLL_LOGGED.swap(true, Ordering::Relaxed) {
-            let bounds_h = (rc as *const u8).add(0x3c).cast::<f32>().read();
             crate::log(&format!(
-                "settings: captured live outer ScrollHandle (viewport={bounds_h:.0}px)"
+                "settings: captured live outer ScrollHandle (viewport={viewport_h:.0}px)"
             ));
         }
     }
@@ -433,52 +444,21 @@ global_asm!(
 );
 
 /// Returns `(scroll_y, viewport_height)` from Phoenix's native outer `user-settings-content`
-/// `ScrollHandle` if Settings is open and live on this thread.
+/// `ScrollHandle` captured during the current Settings render pass.
 pub fn outer_scroll() -> Option<(f32, f32)> {
-    let rc = SETTINGS_SCROLL_RC.load(Ordering::Acquire) as *const usize;
-    if rc.is_null() {
+    if !OUTER_SCROLL_VALID.load(Ordering::Acquire) {
         return None;
     }
-    // SAFETY: we hold 1 strong ref on `rc` (`RcBox<RefCell<ScrollHandleState>>`), so `rc`
-    // cannot be freed. `strong >= 2` guarantees GPUI's SettingsView still actively owns it.
-    unsafe {
-        if *rc < 2 {
-            return None;
-        }
-        let offset_rc = *rc.add(8) as *const u8;
-        if offset_rc.is_null() {
-            return None;
-        }
-        let raw_y = offset_rc.add(0x1c).cast::<f32>().read();
-        if !raw_y.is_finite() {
-            return None;
-        }
-        let raw_h = (rc as *const u8).add(0x3c).cast::<f32>().read();
-        let viewport_h = if raw_h.is_finite() && (240.0..=4000.0).contains(&raw_h) {
-            raw_h
-        } else {
-            860.0
-        };
-        Some(((-raw_y).max(0.0), viewport_h))
-    }
+    let y = f32::from_bits(OUTER_SCROLL_Y.load(Ordering::Relaxed));
+    let h = f32::from_bits(OUTER_VIEWPORT_H.load(Ordering::Relaxed));
+    Some((y, h))
 }
 
-/// Resets Phoenix's outer Settings scroll pane back to the top (`y = 0.0`).
+/// Schedules a reset of Phoenix's outer Settings scroll pane back to the top (`y = 0.0`)
+/// on the next `user-settings-content` render pass.
 pub fn reset_outer_scroll() {
-    let rc = SETTINGS_SCROLL_RC.load(Ordering::Acquire) as *const usize;
-    if rc.is_null() {
-        return;
-    }
-    // SAFETY: we hold a strong ref on `rc`; when `strong >= 2` the SettingsView is live on the UI thread.
-    unsafe {
-        if *rc < 2 {
-            return;
-        }
-        let offset_rc = *rc.add(8) as *mut u8;
-        if !offset_rc.is_null() {
-            offset_rc.add(0x18).cast::<[f32; 2]>().write([0.0, 0.0]);
-        }
-    }
+    OUTER_SCROLL_Y.store(0.0f32.to_bits(), Ordering::Relaxed);
+    OUTER_SCROLL_RESET.store(true, Ordering::Release);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -854,6 +834,12 @@ pub fn install(image: &Image) -> Result<Installed, String> {
     IMAGE_BASE.store(image.base, Ordering::Relaxed);
     let developer_mode = gpui::anchor(image, b"set-devmode")?;
     let sidebar = gpui::sidebar(image, developer_mode, &PAGE_LABELS.map(|(_, _, icon)| icon))?;
+    if sidebar.last_native_page >= FIRST_PAGE {
+        return Err(format!(
+            "Phoenix has a settings page {}, and Equicord's pages start at {FIRST_PAGE}",
+            sidebar.last_native_page
+        ));
+    }
     if image.read(sidebar.icon_table, usize::from(FIRST_PAGE) * 2).is_none() {
         return Err("sidebar icon table outside image".to_owned());
     }
@@ -909,7 +895,8 @@ pub fn install(image: &Image) -> Result<Installed, String> {
     unsafe { Hook::install_all(&hooks.map(|(_, target, detour, slot)| (target, detour, slot))) }
         .map_err(|(position, err)| format!("{} {err}", hooks[position].0))?;
 
-    let status = install_section(image, &sidebar)?;
+    let status = install_section(image, &sidebar)
+        .map_err(|err| format!("{err}. The {} page hooks stay installed", hooks.len()))?;
 
     #[cfg(target_arch = "aarch64")]
     match locate_settings_content_scroll(image) {

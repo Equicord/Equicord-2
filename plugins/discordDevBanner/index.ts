@@ -133,7 +133,6 @@ definePlugin({
             icon: "icons/Bug.svg",
             label: rendered.replace(/\n+/g, " | "),
             tooltip: `${rendered}\nClick to copy & inspect build info`,
-            showLabel: true,
             color: "muted",
             onClick() {
                 const info = native.getDebugInfo?.();

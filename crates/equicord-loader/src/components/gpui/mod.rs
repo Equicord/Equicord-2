@@ -14,13 +14,16 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 use locate::{decode_arm64, direct_calls, unwrap_arm64_call};
 pub use locate::{anchor, asset_loader, install, mana_asset_loader, readiness, sidebar, SharedString, Sidebar};
 use locate::{Basics, Builders, RasterArg, Style, BASICS, PREPARED};
-pub use modal::{open_plugin_confirm, open_plugin_info, prepare_modals, remember_workspace, Ask};
+pub use modal::{
+    open_plugin_confirm, open_plugin_info, open_view_modal, prepare_modals, redraw_view, remember_workspace, Ask,
+    ViewRefusal,
+};
 pub use widgets::Choice;
 
-#[repr(C, align(16))]
+#[repr(C, align(8))]
 pub struct Div([u8; 0x88]);
 
-#[repr(C, align(16))]
+#[repr(C, align(8))]
 struct Switch([u8; 0x258]);
 
 #[repr(C, align(16))]
@@ -36,9 +39,11 @@ struct Callback {
     action: [usize; 3],
 }
 
+unsafe extern "C" fn noop_drop(_: *mut c_void) {}
+
 #[repr(C)]
 struct CallbackVtable {
-    drop: usize,
+    drop: unsafe extern "C" fn(*mut c_void),
     size: usize,
     align: usize,
     call_once: *const c_void,
@@ -52,7 +57,7 @@ unsafe impl Sync for CallbackVtable {}
 impl CallbackVtable {
     const fn new(call: *const c_void) -> Self {
         Self {
-            drop: 0,
+            drop: noop_drop,
             size: size_of::<[usize; 3]>(),
             align: align_of::<usize>(),
             call_once: call,
@@ -131,6 +136,7 @@ static ICONS: OnceLock<Vec<(String, u16)>> = OnceLock::new();
 static ICON_SET: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
 static CLICK_APP: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_APP: AtomicUsize = AtomicUsize::new(0);
+static DIV_VTABLE: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_SKIP_LOGGED: OnceLock<()> = OnceLock::new();
 
 pub use modal::with_window;
@@ -908,10 +914,12 @@ fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usi
                         && ins.immediate8() == 0xff
                         && !matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
                 })
-                .map(|ins| ins.memory_displacement64() as usize)
+                .map(|ins| (vtable, ins.memory_displacement64() as usize))
         })
         .next()
         .ok_or("Div element_id missing")?;
+    let (div_vtable, element_id) = element_id;
+    DIV_VTABLE.store(div_vtable, Ordering::Release);
     Ok((mouse_down, element_id, views, notify))
 }
 
@@ -1090,11 +1098,13 @@ fn prepare_dismiss_arm64(image: &Image, into_any: usize) -> Result<(usize, usize
                 else {
                     return None;
                 };
-                (*rn < 29 && *offset > 0 && *crn == *rt).then_some(*offset as usize)
+                (*rn < 29 && *offset > 0 && *crn == *rt).then_some((vtable, *offset as usize))
             })
         })
         .next()
         .ok_or("Div element_id missing")?;
+    let (div_vtable, element_id) = element_id;
+    DIV_VTABLE.store(div_vtable, Ordering::Release);
     Ok((mouse_down, element_id, views, notify))
 }
 
@@ -1333,7 +1343,7 @@ pub fn prepare(image: &Image, developer_mode: usize) -> Result<(), String> {
 fn prepare_controls(image: &Image, developer_mode: usize) -> Result<(), String> {
     let basics = BASICS.get().ok_or("GPUI builders not located")?;
     let controls = controls(image, developer_mode, basics)?;
-    artwork::prepare(image, controls.builders.allocate)?;
+    artwork::ready(controls.builders.allocate);
     match prepare_hover(image, basics.text_block) {
         Ok(hover) => {
             let _ = HOVER.set(hover);
@@ -1377,6 +1387,12 @@ fn prepare_controls(image: &Image, developer_mode: usize) -> Result<(), String> 
             let _ = ICONS.set(icons);
         }
         Err(err) => crate::log(&format!("settings: native icon names unavailable: {err}")),
+    }
+    if let Err(err) = &controls.builders.svg {
+        crate::log(&format!("settings: vector artwork off: {err}"));
+    }
+    if let Err(err) = &controls.builders.raster {
+        crate::log(&format!("settings: images off: {err}"));
     }
     CONTROLS
         .set(controls)
@@ -1978,7 +1994,9 @@ impl Gpui {
     ) -> Div {
         let controls = &CONTROLS.get().unwrap().builders;
         let basics = BASICS.get().unwrap();
-        let svg = &controls.svg;
+        let Ok(svg) = &controls.svg else {
+            return div;
+        };
         let mut initial = Svg([0; 0x600]);
         let mut art = Svg([0; 0x600]);
         let mut element = [0u64; 4];
@@ -2102,7 +2120,9 @@ impl Gpui {
     fn raster(&self, asset: &'static str, size: f32, radius: f32) -> Div {
         let mut layer = self.style(self.div(), |style| style.px::<2>(style.layout.size, size));
         let controls = &CONTROLS.get().unwrap().builders;
-        let raster = &controls.raster;
+        let Ok(raster) = &controls.raster else {
+            return layer;
+        };
         let fourth = match raster.fourth {
             RasterArg::Location => BASICS.get().unwrap().location,
             RasterArg::App => IMAGE_APP.load(Ordering::Relaxed),
@@ -2277,7 +2297,7 @@ impl Gpui {
         let glyph = self.hover_icon(icon, icon_size, color, hover);
         let area = self.style(self.flex(self.div()), |style| {
             style.px::<2>(style.layout.size, box_size);
-            style.put(style.layout.flex_shrink, 0.0f32);
+            style.flex_shrink(0.0);
             style.put(style.layout.align_items, 4u8); // Center
             style.put(style.layout.justify_content, 4u8); // Center
             if radius > 0.0 {
@@ -2287,6 +2307,7 @@ impl Gpui {
                 style.background(bg);
             }
         });
+        let area = self.hover_background(area, [0.0, 0.0, 1.0, 0.10]);
         self.child(self.child(area, button), glyph)
     }
 
@@ -2330,6 +2351,10 @@ impl Gpui {
     }
 
     pub fn text(&self, text: &'static str, size: f32, weight: f32, color: [f32; 4]) -> Div {
+        self.text_shared(&SharedString::new(text), size, weight, color)
+    }
+
+    fn text_shared(&self, text: &SharedString, size: f32, weight: f32, color: [f32; 4]) -> Div {
         let mut line = self.style(self.div(), |style| {
             style.px::<1>(style.layout.font_size, size);
             if weight > 0.0 {
@@ -2340,7 +2365,7 @@ impl Gpui {
             style.put(style.layout.text_color + 4, color);
         });
         let mut out = Div([0; 0x88]);
-        let mut child = SharedString::new(text);
+        let mut child = *text;
         // SAFETY: the native builder appends the borrowed string element and moves the Div to out.
         unsafe {
             #[cfg(not(target_arch = "aarch64"))]
@@ -2549,36 +2574,10 @@ impl Gpui {
 
     pub fn text_block(&self, title: &SharedString, subtitle: &SharedString) -> Div {
         if !cfg!(windows) {
-            let mut parent = self.flex_col(self.flex(self.div()));
-            for text in [title, subtitle] {
-                let mut out = Div([0; 0x88]);
-                let mut text = *text;
-                unsafe {
-                    #[cfg(not(target_arch = "aarch64"))]
-                    {
-                        let add: extern "C" fn(*mut u8, *mut u8, *mut SharedString) =
-                            transmute(BASICS.get().unwrap().div_child_text);
-                        add(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), &mut text);
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    arm64::call_sret(
-                        BASICS.get().unwrap().div_child_text,
-                        out.0.as_mut_ptr(),
-                        [
-                            parent.0.as_mut_ptr() as usize,
-                            &mut text as *mut SharedString as usize,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ],
-                    );
-                }
-                parent = out;
-            }
-            return parent;
+            let mut block = self.stack(4.0);
+            block = self.child(block, self.text_shared(title, 16.0, 700.0, [0.0, 0.0, 1.0, 1.0]));
+            block = self.child(block, self.text_shared(subtitle, 13.0, 0.0, [0.0, 0.0, 0.72, 1.0]));
+            return block;
         }
         let mut out = Div([0u8; 0x88]);
         // SAFETY: text_block(sret, *const SharedString, *const SharedString).
@@ -2662,6 +2661,12 @@ impl Gpui {
                 sret,
                 [d.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
             );
+            if DIV_VTABLE.load(Ordering::Relaxed) == 0 {
+                let vt = sret.cast::<u64>().add(2).read_unaligned() as usize;
+                if vt != 0 {
+                    DIV_VTABLE.store(vt, Ordering::Release);
+                }
+            }
         }
     }
 }

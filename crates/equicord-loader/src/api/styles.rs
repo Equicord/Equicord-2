@@ -99,6 +99,10 @@ pub struct ThemePalette {
     pub bg_rgb: Option<[f32; 3]>,
     pub bg_primary_rgb: Option<[f32; 3]>,
     pub bg_secondary_rgb: Option<[f32; 3]>,
+    pub bg_tertiary_rgb: Option<[f32; 3]>,
+    pub surface_rgb: Option<[f32; 3]>,
+    pub border_rgb: Option<[f32; 3]>,
+    pub header_rgb: Option<[f32; 3]>,
     pub accent_rgb: Option<[f32; 3]>,
     pub text_rgb: Option<[f32; 3]>,
     pub muted_rgb: Option<[f32; 3]>,
@@ -108,6 +112,15 @@ pub struct ThemePalette {
 static PLUGIN_STYLES: RwLock<Vec<PluginStyle>> = RwLock::new(Vec::new());
 static ONLINE_CACHE: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
 static THEME_REV: AtomicU64 = AtomicU64::new(1);
+static HOST_LIGHT_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn host_light_mode() -> bool {
+    HOST_LIGHT_MODE.load(Ordering::Acquire)
+}
+
+pub fn set_host_light_mode(is_light: bool) {
+    HOST_LIGHT_MODE.store(is_light, Ordering::Release);
+}
 
 pub fn theme_revision() -> u64 {
     THEME_REV.load(Ordering::Acquire)
@@ -429,8 +442,45 @@ pub fn active_css() -> String {
     combined
 }
 
-/// Extract `--custom-property: value;` declarations from CSS (skipping block comments).
-pub fn parse_css_variables(css: &str) -> BTreeMap<String, String> {
+fn selector_matches_mode(selector_list: &str, is_light: bool) -> bool {
+    let trimmed = selector_list.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("@media") {
+        let wants_light = lower.contains("prefers-color-scheme") && lower.contains("light");
+        let wants_dark = lower.contains("prefers-color-scheme") && lower.contains("dark");
+        return match (wants_light, wants_dark) {
+            (true, false) => is_light,
+            (false, true) => !is_light,
+            _ => true,
+        };
+    }
+    // Check comma-separated selectors: block applies if ANY selector matches the active mode.
+    for part in lower.split(',') {
+        let part = part.trim();
+        let has_light = part.contains(".theme-light");
+        let has_dark = part.contains(".theme-dark")
+            || part.contains(".theme-darker")
+            || part.contains(".theme-midnight")
+            || part.contains(".theme-onyx")
+            || part.contains(".theme-ash");
+        let matches = match (has_light, has_dark) {
+            (true, false) => is_light,
+            (false, true) => !is_light,
+            _ => true,
+        };
+        if matches {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract `--custom-property: value;` declarations from CSS (skipping block comments)
+/// while respecting `.theme-dark` / `.theme-light` and `@media (prefers-color-scheme: ...)` blocks.
+pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
     let bytes = css.as_bytes();
     let mut cleaned = String::with_capacity(css.len());
@@ -448,20 +498,69 @@ pub fn parse_css_variables(css: &str) -> BTreeMap<String, String> {
             i += ch.len_utf8();
         }
     }
-    for decl in cleaned.split([';', '{', '}']) {
-        let decl = decl.trim();
+
+    let mut stack: Vec<bool> = Vec::new();
+    let mut buf = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+
+    let flush_decl = |raw: &str, active: bool, vars: &mut BTreeMap<String, String>| {
+        if !active {
+            return;
+        }
+        let decl = raw.trim();
         if !decl.starts_with("--") {
-            continue;
+            return;
         }
         let Some((name, val)) = decl.split_once(':') else {
-            continue;
+            return;
         };
         let name = name.trim();
         let val = val.trim().trim_end_matches("!important").trim();
         if !name.is_empty() && !val.is_empty() {
             vars.insert(name.to_owned(), val.to_owned());
         }
+    };
+
+    for ch in cleaned.chars() {
+        if let Some(q) = in_quote {
+            buf.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_quote = Some(ch);
+                buf.push(ch);
+            }
+            '{' => {
+                let parent_active = stack.last().copied().unwrap_or(true);
+                let active = parent_active && selector_matches_mode(&buf, is_light);
+                stack.push(active);
+                buf.clear();
+            }
+            '}' => {
+                let active = stack.last().copied().unwrap_or(true);
+                flush_decl(&buf, active, &mut vars);
+                buf.clear();
+                stack.pop();
+            }
+            ';' => {
+                let active = stack.last().copied().unwrap_or(true);
+                flush_decl(&buf, active, &mut vars);
+                buf.clear();
+            }
+            _ => buf.push(ch),
+        }
     }
+    let active = stack.last().copied().unwrap_or(true);
+    flush_decl(&buf, active, &mut vars);
     vars
 }
 
@@ -609,11 +708,19 @@ pub fn parse_css_color(raw: &str) -> Option<([f32; 4], [f32; 3])> {
 }
 
 pub fn active_palette() -> ThemePalette {
+    active_palette_for_mode(host_light_mode())
+}
+
+pub fn active_palette_for_mode(is_light: bool) -> ThemePalette {
     let css = active_css();
     if css.is_empty() {
         return ThemePalette::default();
     }
-    let vars = parse_css_variables(&css);
+    let vars = parse_css_variables_for_mode(&css, is_light);
+    palette_from_vars(vars)
+}
+
+fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
     let pick = |keys: &[&str]| -> Option<([f32; 4], [f32; 3])> {
         for &k in keys {
             if let Some(val) = vars.get(k) {
@@ -655,11 +762,19 @@ pub fn active_palette() -> ThemePalette {
         Some(([h, s, l, 1.0], hsl_to_rgb(h, s, l)))
     };
     let ct_base = client_theme_hsl();
-    let bg_primary = pick(&["--background-primary", "--bg-base-primary"]).or(ct_base);
+    let bg_primary = pick(&[
+        "--background-primary",
+        "--bg-base-primary",
+        "--background-base-lower",
+        "--bg-overlay-chat",
+    ])
+    .or(ct_base);
     let bg_secondary = pick(&[
         "--background-secondary",
-        "--background-tertiary",
+        "--background-secondary-alt",
         "--bg-base-secondary",
+        "--background-base-low",
+        "--background-tertiary",
         "--bg-base-tertiary",
     ])
     .or_else(|| {
@@ -668,6 +783,25 @@ pub fn active_palette() -> ThemePalette {
             ([h, s, l2, a], hsl_to_rgb(h, s, l2))
         })
     });
+    let bg_tertiary = pick(&[
+        "--background-tertiary",
+        "--bg-base-tertiary",
+        "--background-base-lowest",
+    ]);
+    let surface_card = pick(&[
+        "--background-floating",
+        "--background-surface-high",
+        "--background-surface-higher",
+        "--card-primary-bg",
+        "--modal-background",
+    ]);
+    let border = pick(&[
+        "--background-modifier-accent",
+        "--border-subtle",
+        "--border-normal",
+        "--border-faint",
+        "--border-strong",
+    ]);
     let bg = bg_secondary.or(bg_primary);
     let accent = pick(&[
         "--brand-500",
@@ -682,22 +816,30 @@ pub fn active_palette() -> ThemePalette {
             ([h, s2, l2, a], hsl_to_rgb(h, s2, l2))
         })
     });
-    let text = pick(&["--text-normal", "--header-primary"]);
-    let muted = pick(&["--text-muted", "--channels-default"]);
-    let window_bg = pick(&[
-        "--background-tertiary",
-        "--background-primary",
-        "--bg-base-tertiary",
-    ])
-    .or(bg_secondary);
+    let header = pick(&["--header-primary", "--text-strong", "--interactive-active"]);
+    let text = pick(&["--text-normal", "--text-primary", "--text-default", "--header-primary"]);
+    let muted = pick(&[
+        "--text-muted",
+        "--text-secondary",
+        "--channels-default",
+        "--header-secondary",
+        "--interactive-muted",
+    ]);
+    let window_bg = bg_tertiary.or(bg_primary).or(bg_secondary);
     ThemePalette {
-        surface: bg.map(|(hsla, _)| [hsla[0], hsla[1], hsla[2], hsla[3].min(0.85)]),
+        surface: surface_card
+            .or(bg)
+            .map(|(hsla, _)| [hsla[0], hsla[1], hsla[2], hsla[3].min(0.85)]),
         accent: accent.map(|(hsla, _)| hsla),
         text: text.map(|(hsla, _)| hsla),
         muted: muted.map(|(hsla, _)| hsla),
         bg_rgb: window_bg.map(|(_, rgb)| rgb),
         bg_primary_rgb: bg_primary.map(|(_, rgb)| rgb),
         bg_secondary_rgb: bg_secondary.map(|(_, rgb)| rgb),
+        bg_tertiary_rgb: bg_tertiary.map(|(_, rgb)| rgb),
+        surface_rgb: surface_card.map(|(_, rgb)| rgb),
+        border_rgb: border.map(|(_, rgb)| rgb),
+        header_rgb: header.map(|(_, rgb)| rgb),
         accent_rgb: accent.map(|(_, rgb)| rgb),
         text_rgb: text.map(|(_, rgb)| rgb),
         muted_rgb: muted.map(|(_, rgb)| rgb),
@@ -895,5 +1037,38 @@ mod tests {
             .all(|s| s["owner"] != "StyleTest"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn theme_dark_and_light_selectors_do_not_clobber_each_other() {
+        let css = r#"
+            :root {
+                --brand-500: #cba6f7;
+                --border-subtle: #45475a;
+            }
+            .theme-dark {
+                --background-primary: #1e1e2e;
+                --background-floating: #181825;
+                --text-normal: #cdd6f4;
+            }
+            .theme-light {
+                --background-primary: #eff1f5;
+                --background-floating: #e6e9ef;
+                --text-normal: #4c4f69;
+            }
+        "#;
+        let dark_vars = parse_css_variables_for_mode(css, false);
+        assert_eq!(dark_vars.get("--background-primary").map(String::as_str), Some("#1e1e2e"));
+        assert_eq!(dark_vars.get("--text-normal").map(String::as_str), Some("#cdd6f4"));
+        assert_eq!(dark_vars.get("--brand-500").map(String::as_str), Some("#cba6f7"));
+
+        let light_vars = parse_css_variables_for_mode(css, true);
+        assert_eq!(light_vars.get("--background-primary").map(String::as_str), Some("#eff1f5"));
+        assert_eq!(light_vars.get("--text-normal").map(String::as_str), Some("#4c4f69"));
+        assert_eq!(light_vars.get("--brand-500").map(String::as_str), Some("#cba6f7"));
+
+        let pal = palette_from_vars(dark_vars);
+        assert!(pal.surface_rgb.is_some());
+        assert!(pal.border_rgb.is_some());
     }
 }

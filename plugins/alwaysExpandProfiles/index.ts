@@ -62,15 +62,6 @@ definePlugin({
 
     start() {
         cleanups.push(
-            ui.profileSections.add("always-expand-profiles", {
-                icon: "icons/Maximize.svg",
-                tooltip: "Open Full Profile Modal",
-                label: "Expand Full Profile",
-                color: "brand",
-                onClick(event) {
-                    void openFullProfileModal(event);
-                },
-            }),
             ui.contextMenus.add("user-context", {
                 id: "vc-always-expand-profile",
                 icon: "icons/Maximize.svg",

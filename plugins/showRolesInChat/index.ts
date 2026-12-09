@@ -4,33 +4,18 @@ const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, st
 
 const HIDDEN_ROLES_KEY = "hidden-role-ids";
 
-let running = false;
 const cleanups: (() => void)[] = [];
-
-function syncDecoration(override?: { showBots?: boolean; useRoleColor?: boolean; }): void {
-    if (!running) return;
-    ui.messageDecorations.update("show-roles-in-chat", {
-        useRoleColor: override?.useRoleColor ?? settings.store.useRoleColor,
-        showBots: override?.showBots ?? settings.store.showBots,
-    });
-}
 
 const settings = definePluginSettings({
     showBots: {
         type: OptionType.BOOLEAN,
         description: "Whether to show the highest role on bots.",
         default: false,
-        onChange(value: boolean) {
-            syncDecoration({ showBots: value });
-        },
     },
     useRoleColor: {
         type: OptionType.BOOLEAN,
         description: "Use the role's color for the icon.",
         default: true,
-        onChange(value: boolean) {
-            syncDecoration({ useRoleColor: value });
-        },
     },
     excludedRoles: {
         type: OptionType.CUSTOM,
@@ -144,69 +129,7 @@ definePlugin({
     settings,
 
     start() {
-        running = true;
         cleanups.push(
-            ui.messageDecorations.add("show-roles-in-chat", {
-                icon: "icons/ShieldUser.svg",
-                label: "Highest Role",
-                tooltip: "Show user's highest role",
-                useRoleColor: settings.store.useRoleColor,
-                showBots: settings.store.showBots,
-                async onClick(event) {
-                    const msg = await getContextMessage(event);
-                    if (!running) return;
-                    const userId = msg?.author?.id || event.userId;
-                    const guildId = event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : undefined);
-                    if (!userId || !guildId) {
-                        native.showToast?.("ShowRolesInChat: no server context for this message.", "info");
-                        return;
-                    }
-                    const { guild, roles } = getGuildMemberRoles(userId, String(guildId), msg?.member);
-                    const user = stores.user(userId);
-                    if ((user?.bot || msg?.author?.bot) && !settings.store.showBots) return;
-                    const displayName = user?.global_name || user?.username || msg?.author?.username || userId;
-                    if (!roles.length) {
-                        native.showToast?.(`No cached roles for ${displayName} in ${guild?.name || guildId}.`, "info");
-                        return;
-                    }
-                    const hidden = new Set(getHiddenRoleIds());
-                    const visible = roles.filter(r => !hidden.has(String(r.id)));
-                    const hiddenForUser = roles.filter(r => hidden.has(String(r.id)));
-                    const highest = visible[0];
-                    const lines = roles.map(r => {
-                        const hex = settings.store.useRoleColor && r.color ? ` (#${Number(r.color).toString(16).padStart(6, "0")})` : "";
-                        const tag = hidden.has(String(r.id)) ? " [hidden]" : "";
-                        return `• ${r.name}${hex}${tag}`;
-                    });
-                    if (highest) {
-                        ui.modals.confirm({
-                            title: `Roles — ${displayName}`,
-                            body: `Highest visible: ${highest.name}\n\n${lines.join("\n")}`,
-                            confirmText: `Hide "${highest.name}" in Chat`,
-                            onConfirm() {
-                                toggleRole(String(highest.id));
-                                native.showToast?.(`ShowRolesInChat: hid role "${highest.name}" in chat.`, "info");
-                            },
-                        });
-                    } else if (hiddenForUser.length) {
-                        ui.modals.confirm({
-                            title: `Roles — ${displayName}`,
-                            body: `Highest visible: None\n\n${lines.join("\n")}`,
-                            confirmText: "Unhide User's Roles",
-                            onConfirm() {
-                                const toUnhide = new Set(hiddenForUser.map(r => String(r.id)));
-                                setHiddenRoleIds(getHiddenRoleIds().filter(id => !toUnhide.has(id)));
-                                native.showToast?.(`ShowRolesInChat: unhid ${hiddenForUser.length} role(s) for ${displayName}.`, "success");
-                            },
-                        });
-                    } else {
-                        ui.modals.alert(
-                            `Roles — ${displayName}`,
-                            `Highest visible: None\n\n${lines.join("\n")}`,
-                        );
-                    }
-                },
-            }),
             ui.contextMenus.add("dev-context", {
                 icon: "icons/EyeSlash.svg",
                 id: "vc-toggle-role-chat",
@@ -223,7 +146,6 @@ definePlugin({
     },
 
     stop() {
-        running = false;
         while (cleanups.length) cleanups.pop()?.();
     },
 

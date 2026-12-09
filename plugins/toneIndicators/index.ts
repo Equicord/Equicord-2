@@ -2,7 +2,6 @@ import { getContextMessage } from "../viewRaw/messageContext";
 
 const { OptionType, definePlugin, definePluginSettings, ui, messages, native } = equicord;
 
-const DECO_ID = "tone-indicators";
 const MAX_ACCESSORIES = 200;
 const accessoryDisposers = new Map<string, () => void>();
 
@@ -64,9 +63,6 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "Prefix character(s) for tone indicators.",
         default: "/",
-        onChange(value) {
-            ui.messageDecorations.update(DECO_ID, { prefix: value || "/" });
-        },
     },
     customIndicators: {
         type: OptionType.STRING,
@@ -149,8 +145,6 @@ function extractTonesFromText(text: string): Array<{ code: string; meaning: stri
     return results;
 }
 
-let removeDeco: (() => void) | null = null;
-
 function disposeMessageAccessory(messageId: string): void {
     const dispose = accessoryDisposers.get(messageId);
     if (dispose) {
@@ -199,38 +193,7 @@ definePlugin({
     authors: [{ name: "justjxke", id: "852558183087472640" }],
     settings,
 
-    start() {
-        removeDeco = ui.messageDecorations.add(DECO_ID, {
-            icon: "icons/ChatSmile.svg",
-            label: "Tone Indicators",
-            tooltip: "Inspect tone indicators in this message",
-            prefix: settings.store.prefix || "/",
-            async onClick(event) {
-                const prefix = settings.store.prefix || "/";
-                const msg = await getContextMessage(event);
-                const content = String(msg?.content ?? "");
-                const found = content ? extractTonesFromText(content) : [];
-                if (found.length) {
-                    const lines = found.map(t => `• ${prefix}${t.code} — ${t.meaning}`);
-                    ui.modals.alert("Tone Indicators in Message", lines.join("\n"));
-                    return;
-                }
-                const refLines = Object.entries(BUILTIN_INDICATORS)
-                    .filter(([k]) => !k.startsWith("_"))
-                    .map(([k, v]) => `• ${prefix}${k} — ${v}`);
-                const customRaw = String(settings.store.customIndicators || "").trim();
-                if (customRaw) {
-                    refLines.push("", `Custom: ${customRaw}`);
-                }
-                ui.modals.alert("Tone Indicators Reference", refLines.join("\n"));
-                native.showToast?.("No tone indicators found in this message — opened reference.", "info");
-            },
-        });
-    },
-
     stop() {
-        removeDeco?.();
-        removeDeco = null;
         for (const dispose of accessoryDisposers.values()) {
             dispose();
         }

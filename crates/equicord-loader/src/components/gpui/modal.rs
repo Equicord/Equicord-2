@@ -2375,6 +2375,7 @@ fn tail_jump(image: &Image, function: usize, len: usize) -> Result<usize, String
 
 // ASM: the body is Option<Message> at 0, three Messages, then the variant byte. The wrapper drops a body it cannot open with a tail jump to the body drop, which drops each Message, then tail jumps to the Option drop.
 fn confirm_records(image: &Image, call: &ConfirmCall) -> Result<Confirm, String> {
+    let body_drop = call.body_drop.map_err(BodyDropRefusal::describe)?;
     let (args, _) = abi(image);
     let variant = CONFIRM_RECORDS_BODY - 8;
     let heap = |ins: &Instruction| {
@@ -2435,7 +2436,6 @@ fn confirm_records(image: &Image, call: &ConfirmCall) -> Result<Confirm, String>
     if calls != 4 || !reads_hash {
         return Err("confirm Message maker does not take an intl record".to_owned());
     }
-    let body_drop = call.body_drop.map_err(BodyDropRefusal::describe)?;
     let (_, drop_end) = image
         .function_at(body_drop)
         .ok_or("confirm body drop has no unwind info")?;
@@ -3761,7 +3761,6 @@ mod tests {
     impl FeatureLocators for Located {
         fn confirm_layout(&self, call: &ConfirmCall) -> Result<Confirm, String> {
             self.call(format!("confirm_layout {:#x}", call.builder));
-            call.body_drop.map_err(BodyDropRefusal::describe)?;
             self.layout.clone()
         }
 
@@ -3905,8 +3904,9 @@ mod tests {
     }
 
     #[test]
-    fn a_body_drop_the_dialogs_disagree_on_turns_off_only_the_confirm_modal() {
-        let located = Located::new(Ok(Confirm::Records { cancel_drop: 0x70 }));
+    fn refuses_an_intl_record_body_whose_dialogs_reach_different_body_drops() {
+        let memory = vec![0u8; 0x100];
+        let image = Image::loaded(memory.as_ptr() as usize, memory.len());
         let call = ConfirmCall {
             body_drop: Err(BodyDropRefusal::Disagree {
                 one: "SWITCH_SUBSYSTEM_BODY",
@@ -3914,15 +3914,13 @@ mod tests {
             }),
             ..AGREED
         };
-        let found = features(&located, &Ok(ENTITY), Ok(call));
         assert_eq!(
-            found.confirm.err().as_deref(),
-            Some("confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY reach different body drops")
+            confirm_body(&image, &call),
+            Err(
+                "confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY reach different body drops"
+                    .to_owned()
+            )
         );
-        assert_eq!(found.profile.map(|profile| profile.api), Ok(AppApi(0x2000)));
-        assert_eq!(found.views.map(|views| views.api), Ok(AppApi(0x2000)));
-        assert_eq!(found.scope, Ok(0x10));
-        assert!(found.avatars.is_ok() && found.tooltip.is_ok() && found.inputs.is_ok());
     }
 
     #[test]

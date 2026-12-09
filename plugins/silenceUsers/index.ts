@@ -1,3 +1,6 @@
+import type { MessageUpdate } from "../shared/discord";
+import { ids } from "../shared/text";
+
 const { OptionType, definePlugin, definePluginSettings } = equicord;
 
 const settings = definePluginSettings({
@@ -8,8 +11,8 @@ const settings = definePluginSettings({
     },
 });
 
-function silence(message: { author?: { id: string; }; }) {
-    const muted = settings.store.mutedUserIds.split(",").map(id => id.trim()).filter(Boolean);
+function silence(message: MessageUpdate) {
+    const muted = ids(settings.store.mutedUserIds);
     if (message.author && muted.includes(message.author.id)) return { ...message, mention_everyone: false, mention_roles: [], mentions: [] };
 }
 

@@ -1,3 +1,5 @@
+import { ChannelType, RelationshipType, Route, type GatewayGuild, type GuildDelete, type RecipientChange, type Relationship, type RemovedRelationship, type WireChannel } from "../shared/discord";
+
 const { OptionType, RestAPI, definePlugin, definePluginSettings, log, native, storage, users } = equicord;
 
 const settings = definePluginSettings({
@@ -35,19 +37,6 @@ type Lists = {
     requests: Record<string, string>;
 };
 
-interface Relationship {
-    id: string;
-    type: number;
-    user?: { username: string; };
-}
-
-interface Group {
-    id: string;
-    type: number;
-    name?: string | null;
-    recipients?: { username: string; }[];
-}
-
 let me: string | undefined;
 let lists: Lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
 let checking = false;
@@ -60,7 +49,13 @@ function save() {
     if (me) storage.set(me, lists);
 }
 
-function groupName(group: Group) {
+function gone(old: Record<string, string>, has: (id: string) => boolean, text: (name: string) => string) {
+    for (const [id, name] of Object.entries(old)) {
+        if (!has(id)) notify(text(name));
+    }
+}
+
+function groupName(group: WireChannel) {
     return group.name || (group.recipients ?? []).map(r => r.username).join(", ");
 }
 
@@ -68,8 +63,8 @@ function track({ id, type, user }: Relationship) {
     const name = user?.username ?? lists.friends[id] ?? lists.requests[id] ?? users.get(id)?.username ?? id;
     delete lists.friends[id];
     delete lists.requests[id];
-    if (type === 1) lists.friends[id] = name;
-    if (type === 3) lists.requests[id] = name;
+    if (type === RelationshipType.Friend) lists.friends[id] = name;
+    if (type === RelationshipType.IncomingRequest) lists.requests[id] = name;
 }
 
 function leftGroup(id: string) {
@@ -84,14 +79,17 @@ async function syncAndRunChecks() {
     if (checking) return;
     checking = true;
     try {
-        const [user, guilds, channels, relationships] = await Promise.all(
-            ["/users/@me", "/users/@me/guilds", "/users/@me/channels", "/users/@me/relationships"].map(url => RestAPI.get(url)),
-        );
-        me = user.body.id as string;
+        const [user, guilds, channels, relationships] = await Promise.all([
+            RestAPI.get(Route.CurrentUser),
+            RestAPI.get(Route.CurrentUserGuilds),
+            RestAPI.get(Route.CurrentUserChannels),
+            RestAPI.get(Route.CurrentUserRelationships),
+        ]);
+        me = user.body.id;
         const old = storage.get<Lists | undefined>(me);
         lists = {
-            guilds: Object.fromEntries(guilds.body.map((guild: { id: string; name: string; }) => [guild.id, guild.name])),
-            groups: Object.fromEntries(channels.body.filter((channel: Group) => channel.type === 3).map((group: Group) => [group.id, groupName(group)])),
+            guilds: Object.fromEntries(guilds.body.map(guild => [guild.id, guild.name])),
+            groups: Object.fromEntries(channels.body.filter(channel => channel.type === ChannelType.GroupDm).map(group => [group.id, groupName(group)])),
             friends: {},
             requests: {},
         };
@@ -99,26 +97,12 @@ async function syncAndRunChecks() {
         save();
         if (!old || !settings.store.offlineRemovals) return;
 
-        if (settings.store.groups) {
-            for (const [id, name] of Object.entries(old.groups)) {
-                if (!(id in lists.groups)) notify(`You are no longer in the group ${name}.`);
-            }
-        }
-        if (settings.store.servers) {
-            for (const [id, name] of Object.entries(old.guilds)) {
-                if (!(id in lists.guilds)) notify(`You are no longer in the server ${name}.`);
-            }
-        }
-        if (settings.store.friends) {
-            for (const [id, name] of Object.entries(old.friends)) {
-                if (!(id in lists.friends)) notify(`You are no longer friends with ${name}.`);
-            }
-        }
+        if (settings.store.groups) gone(old.groups, id => id in lists.groups, name => `You are no longer in the group ${name}.`);
+        if (settings.store.servers) gone(old.guilds, id => id in lists.guilds, name => `You are no longer in the server ${name}.`);
+        if (settings.store.friends) gone(old.friends, id => id in lists.friends, name => `You are no longer friends with ${name}.`);
         if (settings.store.friendRequestCancels) {
-            const kept = new Set(relationships.body.filter((r: Relationship) => [1, 2, 3, 4].includes(r.type)).map((r: Relationship) => r.id));
-            for (const [id, name] of Object.entries(old.requests)) {
-                if (!kept.has(id)) notify(`Friend request from ${name} has been revoked.`);
-            }
+            const kept = new Set(relationships.body.filter(r => [RelationshipType.Friend, RelationshipType.Blocked, RelationshipType.IncomingRequest, RelationshipType.OutgoingRequest].includes(r.type)).map(r => r.id));
+            gone(old.requests, id => kept.has(id), name => `Friend request from ${name} has been revoked.`);
         }
     } catch (e) {
         log.warn(`could not load your servers, groups and friends: ${e instanceof Error ? e.message : e}`);
@@ -139,28 +123,28 @@ definePlugin({
     },
     gateway: {
         READY: syncAndRunChecks,
-        GUILD_CREATE(guild: { id: string; name?: string; properties?: { name: string; }; unavailable?: boolean; }) {
+        GUILD_CREATE(guild: GatewayGuild) {
             const name = guild.properties?.name ?? guild.name;
             if (guild.unavailable || !name) return;
             lists.guilds[guild.id] = name;
             save();
         },
-        GUILD_DELETE({ id, unavailable }: { id: string; unavailable?: boolean; }) {
+        GUILD_DELETE({ id, unavailable }: GuildDelete) {
             const name = lists.guilds[id];
             if (unavailable || name == null) return;
             delete lists.guilds[id];
             save();
             if (settings.store.servers) notify(`You were removed from the server ${name}.`);
         },
-        CHANNEL_CREATE(channel: Group) {
-            if (channel.type !== 3) return;
+        CHANNEL_CREATE(channel: WireChannel) {
+            if (channel.type !== ChannelType.GroupDm) return;
             lists.groups[channel.id] = groupName(channel);
             save();
         },
-        CHANNEL_DELETE({ id, type }: Group) {
-            if (type === 3) leftGroup(id);
+        CHANNEL_DELETE({ id, type }: WireChannel) {
+            if (type === ChannelType.GroupDm) leftGroup(id);
         },
-        CHANNEL_RECIPIENT_REMOVE({ channel_id, user }: { channel_id: string; user: { id: string; }; }) {
+        CHANNEL_RECIPIENT_REMOVE({ channel_id, user }: RecipientChange) {
             if (user.id === me) leftGroup(channel_id);
         },
         RELATIONSHIP_ADD(relationship: Relationship) {
@@ -171,14 +155,14 @@ definePlugin({
             track(relationship);
             save();
         },
-        RELATIONSHIP_REMOVE({ id, type }: Relationship) {
+        RELATIONSHIP_REMOVE({ id, type }: RemovedRelationship) {
             const name = lists.friends[id] ?? lists.requests[id] ?? users.get(id)?.username;
             delete lists.friends[id];
             delete lists.requests[id];
             save();
             if (name == null) return;
-            if (type === 1 && settings.store.friends) notify(`${name} removed you as a friend.`);
-            if (type === 3 && settings.store.friendRequestCancels) notify(`A friend request from ${name} has been removed.`);
+            if (type === RelationshipType.Friend && settings.store.friends) notify(`${name} removed you as a friend.`);
+            if (type === RelationshipType.IncomingRequest && settings.store.friendRequestCancels) notify(`A friend request from ${name} has been removed.`);
         },
     },
 });

@@ -1936,7 +1936,7 @@ const CONFIRM_BODIES: &[&str] = &[
     "E2EE_CLEAR_VERIFICATION_CONFIRM_SUBTITLE",
 ];
 
-const CONFIRM_TITLES: &[(&str, &[u8])] = &[("RESET_VOICE_SETTINGS_BODY", b"RESET_VOICE_AND_VIDEO_SETTINGS")];
+const CONFIRM_TITLES: &[(usize, &[u8])] = &[(0, b"RESET_VOICE_AND_VIDEO_SETTINGS")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum WalkRefusal {
@@ -2118,7 +2118,7 @@ fn agree_on_confirm(
 fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, usize)> {
     CONFIRM_TITLES
         .iter()
-        .filter(|&&(dialog, _)| dialog == body_key)
+        .filter(|&&(dialog, _)| CONFIRM_BODIES.get(dialog) == Some(&body_key))
         .flat_map(|&(_, title)| image.string_refs(title))
         .chain(
             image
@@ -4084,6 +4084,21 @@ mod tests {
             }
         );
         assert_eq!(agreed.dialogs, ["SWITCH_SUBSYSTEM_BODY", "RESET_VOICE_SETTINGS_BODY"]);
+    }
+
+    #[test]
+    fn every_confirm_title_names_a_confirm_dialog() {
+        let named: Vec<(Option<&str>, &[u8])> = CONFIRM_TITLES
+            .iter()
+            .map(|&(dialog, title)| (CONFIRM_BODIES.get(dialog).copied(), title))
+            .collect();
+        assert_eq!(
+            named,
+            [(
+                Some("RESET_VOICE_SETTINGS_BODY"),
+                &b"RESET_VOICE_AND_VIDEO_SETTINGS"[..]
+            )]
+        );
     }
 
     #[test]

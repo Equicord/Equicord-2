@@ -1937,7 +1937,7 @@ impl Gpui {
     pub fn center(&self, content: Div) -> Div {
         let content = self.style(content, |style| {
             style.width(1.0);
-            style.px::<1>(style.layout.max_size, if cfg!(windows) { 696.0 } else { 640.0 });
+            style.px::<1>(style.layout.max_size, 696.0);
         });
         let root = self.style(self.stack(0.0), |style| {
             style.width(1.0);
@@ -2093,6 +2093,10 @@ impl Gpui {
 
     pub fn rounded_image(&self, asset: &'static str, size: f32) -> Div {
         self.raster(asset, size, size / 2.0)
+    }
+
+    pub fn rounded_image_with_radius(&self, asset: &'static str, size: f32, radius: f32) -> Div {
+        self.raster(asset, size, radius)
     }
 
     fn raster(&self, asset: &'static str, size: f32, radius: f32) -> Div {
@@ -2284,6 +2288,34 @@ impl Gpui {
             }
         });
         self.child(self.child(area, button), glyph)
+    }
+
+    /// Same as `slot_icon_button`, with an optional diagonal `icons/Slash.svg` overlay drawn on top
+    /// (matches Stable's red slashed game controller when GameActivityToggle is disabled).
+    #[allow(clippy::too_many_arguments)]
+    pub fn slot_icon_button_slashed(
+        &self,
+        arg: &'static str,
+        tooltip: &'static str,
+        icon: &'static str,
+        slashed: bool,
+        box_size: f32,
+        icon_size: f32,
+        radius: f32,
+        color: [f32; 4],
+        hover: [f32; 4],
+        bg: Option<[f32; 4]>,
+        click: fn(&'static str),
+    ) -> Div {
+        let mut area = self.slot_icon_button(arg, tooltip, icon, box_size, icon_size, radius, color, hover, bg, click);
+        if slashed {
+            let slash = self.style(self.hover_icon("icons/Slash.svg", icon_size, color, hover), |style| {
+                style.put(style.layout.position, 1u8);
+                style.px::<4>(style.layout.inset, (box_size - icon_size) * 0.5);
+            });
+            area = self.child(area, slash);
+        }
+        area
     }
 
     pub fn card_text(&self, text: &'static str, size: f32, bold: bool, dark: bool) -> Div {

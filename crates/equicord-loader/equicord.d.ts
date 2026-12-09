@@ -240,6 +240,34 @@ declare namespace Equicord {
         copyToClipboard?(text: string): boolean;
         readClipboard?(): string;
         toggleDevTools?(): boolean;
+        getSpotifyState?(): {
+            service: string;
+            id: string;
+            name: string;
+            artist: string;
+            album?: string;
+            link?: string;
+            isPlaying: boolean;
+            positionMs: number;
+            durationMs: number;
+            shuffling?: boolean;
+            repeating?: boolean;
+        } | null;
+        setMusicLyrics?(data: { trackId: string; line: string } | null): boolean;
+        setExternalMusicState?(data: {
+            service: string;
+            id: string;
+            name: string;
+            artist: string;
+            album?: string;
+            link?: string;
+            isPlaying: boolean;
+            positionMs: number;
+            durationMs: number;
+            shuffling?: boolean;
+            repeating?: boolean;
+        } | null): boolean;
+        setGameActivitySpotifyShare?(enabled: boolean): boolean;
         getDebugInfo?(): {
             equicordVersion: string;
             gitHash: string;
@@ -356,8 +384,12 @@ declare namespace Equicord {
         /** Context-menu danger styling shorthand (equivalent to color: "danger"). */
         danger?: boolean;
         disabled?: boolean;
+        slash?: boolean;
+        contextMenu?: boolean;
         node?: UiNode;
         onClick?: (event: UiClickEvent) => void;
+        onContextMenu?: (event: UiClickEvent) => void;
+        onAction?: (event: UiClickEvent & { action?: string }) => void;
         [k: string]: any;
     }
 

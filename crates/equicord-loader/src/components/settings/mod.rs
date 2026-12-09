@@ -29,6 +29,10 @@ static NORMALIZE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PARENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PAGE_NAME_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static WRITE_STR: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static SETTINGS_SCROLL_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_SCROLL_RC: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_SCROLL_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
 const EQ_NAME: &str = "Equicord Settings";
@@ -307,6 +311,173 @@ fn render_when_ready(g: &gpui::Gpui, title: &'static str, render: fn(&gpui::Gpui
     match gpui::readiness() {
         Ok(()) => render(g),
         Err(message) => g.text_block(&gpui::SharedString::new(title), &gpui::SharedString::new(message)),
+    }
+}
+
+/// Locate Phoenix's native `user-settings-content` outer scroll container renderer (zero hex).
+/// The outer content renderer references `"user-settings-content"` without `"user-settings-content-anchor"`
+/// and receives `x1 = &gpui::ScrollHandle`.
+pub fn locate_settings_content_scroll(image: &Image) -> Result<usize, String> {
+    let mut with_content: Vec<usize> = image
+        .find(b"user-settings-content")
+        .into_iter()
+        .filter(|&at| image.read(at, 22) != Some(b"user-settings-content-"))
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    with_content.sort_unstable();
+    with_content.dedup();
+
+    let mut with_anchor: Vec<usize> = image
+        .find(b"user-settings-content-anchor")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    with_anchor.sort_unstable();
+    with_anchor.dedup();
+
+    let hits: Vec<usize> = with_content
+        .into_iter()
+        .filter(|f| !with_anchor.contains(f))
+        .collect();
+    match hits[..] {
+        [target] => Ok(target),
+        _ => Err(format!(
+            "user-settings-content scroll renderer not unique ({} matches)",
+            hits.len()
+        )),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn eq_capture_settings_scroll(handle_ptr: *const *mut usize) {
+    if handle_ptr.is_null() || (handle_ptr as usize) < 0x10000 || (handle_ptr as usize) & 7 != 0 {
+        return;
+    }
+    // SAFETY: `handle_ptr` is `&gpui::ScrollHandle` passed in `x1` to Phoenix's
+    // `user-settings-content` renderer on the GPUI main thread.
+    // `ScrollHandle` wraps `Rc<RefCell<ScrollHandleState>>` where:
+    //   +0x00: strong: Cell<usize>
+    //   +0x08: weak: Cell<usize>
+    //   +0x10: borrow: Cell<isize>
+    //   +0x30: bounds: Bounds<Pixels> (height at +0x3c)
+    //   +0x40: offset: Rc<RefCell<Point<Pixels>>> (offset.y at +0x1c)
+    unsafe {
+        let rc = *handle_ptr;
+        if rc.is_null() || (rc as usize) < 0x10000 || (rc as usize) & 7 != 0 {
+            return;
+        }
+        let prev = SETTINGS_SCROLL_RC.load(Ordering::Relaxed);
+        if rc as usize == prev {
+            return;
+        }
+        let strong = *rc;
+        let weak = *rc.add(1);
+        let borrow = *(rc.add(2) as *const isize);
+        if strong == 0 || strong > 100_000 || weak == 0 || weak > 100_000 || borrow != 0 {
+            return;
+        }
+        let offset_rc = *rc.add(8) as *const usize;
+        if offset_rc.is_null() || (offset_rc as usize) < 0x10000 || (offset_rc as usize) & 7 != 0 {
+            return;
+        }
+        let offset_strong = *offset_rc;
+        if offset_strong == 0 || offset_strong > 100_000 {
+            return;
+        }
+        // Hold one strong reference so GPUI can never deallocate `rc` while we inspect it.
+        // When Settings closes, GPUI drops its own refs and `strong` drops to 1, which
+        // `outer_scroll()` detects immediately (`strong < 2`).
+        *rc = strong + 1;
+        SETTINGS_SCROLL_RC.store(rc as usize, Ordering::Release);
+        if !SETTINGS_SCROLL_LOGGED.swap(true, Ordering::Relaxed) {
+            let bounds_h = (rc as *const u8).add(0x3c).cast::<f32>().read();
+            crate::log(&format!(
+                "settings: captured live outer ScrollHandle (viewport={bounds_h:.0}px)"
+            ));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn eq_settings_scroll_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+global_asm!(
+    ".globl _eq_settings_scroll_entry",
+    ".p2align 2",
+    "_eq_settings_scroll_entry:",
+    "    stp x29, x30, [sp, #-96]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    stp x6, x7, [sp, #64]",
+    "    str x8, [sp, #80]",
+    "    mov x0, x1",
+    "    bl {capture}",
+    "    ldr x8, [sp, #80]",
+    "    ldp x6, x7, [sp, #64]",
+    "    ldp x4, x5, [sp, #48]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #96",
+    "    adrp x16, {tramp}@PAGE",
+    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    "    br x16",
+    capture = sym eq_capture_settings_scroll,
+    tramp = sym SETTINGS_SCROLL_TRAMP,
+);
+
+/// Returns `(scroll_y, viewport_height)` from Phoenix's native outer `user-settings-content`
+/// `ScrollHandle` if Settings is open and live on this thread.
+pub fn outer_scroll() -> Option<(f32, f32)> {
+    let rc = SETTINGS_SCROLL_RC.load(Ordering::Acquire) as *const usize;
+    if rc.is_null() {
+        return None;
+    }
+    // SAFETY: we hold 1 strong ref on `rc` (`RcBox<RefCell<ScrollHandleState>>`), so `rc`
+    // cannot be freed. `strong >= 2` guarantees GPUI's SettingsView still actively owns it.
+    unsafe {
+        if *rc < 2 {
+            return None;
+        }
+        let offset_rc = *rc.add(8) as *const u8;
+        if offset_rc.is_null() {
+            return None;
+        }
+        let raw_y = offset_rc.add(0x1c).cast::<f32>().read();
+        if !raw_y.is_finite() {
+            return None;
+        }
+        let raw_h = (rc as *const u8).add(0x3c).cast::<f32>().read();
+        let viewport_h = if raw_h.is_finite() && (240.0..=4000.0).contains(&raw_h) {
+            raw_h
+        } else {
+            860.0
+        };
+        Some(((-raw_y).max(0.0), viewport_h))
+    }
+}
+
+/// Resets Phoenix's outer Settings scroll pane back to the top (`y = 0.0`).
+pub fn reset_outer_scroll() {
+    let rc = SETTINGS_SCROLL_RC.load(Ordering::Acquire) as *const usize;
+    if rc.is_null() {
+        return;
+    }
+    // SAFETY: we hold a strong ref on `rc`; when `strong >= 2` the SettingsView is live on the UI thread.
+    unsafe {
+        if *rc < 2 {
+            return;
+        }
+        let offset_rc = *rc.add(8) as *mut u8;
+        if !offset_rc.is_null() {
+            offset_rc.add(0x18).cast::<[f32; 2]>().write([0.0, 0.0]);
+        }
     }
 }
 
@@ -739,6 +910,32 @@ pub fn install(image: &Image) -> Result<Installed, String> {
         .map_err(|(position, err)| format!("{} {err}", hooks[position].0))?;
 
     let status = install_section(image, &sidebar)?;
+
+    #[cfg(target_arch = "aarch64")]
+    match locate_settings_content_scroll(image) {
+        Ok(target) => {
+            // SAFETY: `target` starts with 5 pure `stp` prologue instructions and takes
+            // `&gpui::ScrollHandle` in `x1`; `_eq_settings_scroll_entry` preserves all registers.
+            match unsafe {
+                Hook::install(
+                    target,
+                    eq_settings_scroll_entry as *const () as usize,
+                    &SETTINGS_SCROLL_TRAMP,
+                )
+            } {
+                Ok(hook) => {
+                    std::mem::forget(hook);
+                    crate::log(&format!(
+                        "settings: outer content scroll handle hooked at {:#x}",
+                        target - image.base
+                    ));
+                }
+                Err(err) => crate::log(&format!("settings: outer scroll hook failed: {err}")),
+            }
+        }
+        Err(err) => crate::log(&format!("settings: outer scroll locator: {err}")),
+    }
+
     Ok(Installed { developer_mode, status })
 }
 
@@ -746,6 +943,15 @@ pub fn install(image: &Image) -> Result<Installed, String> {
 mod tests {
     use super::*;
     use crate::utils::pins::Pins;
+
+    #[test]
+    fn locates_settings_content_scroll_hook() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let target = locate_settings_content_scroll(&image).expect("settings content scroll renderer");
+        assert!(target > image.base);
+    }
 
     #[test]
     fn page_icons_are_native() {

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, ui, RestAPI } = equicord;
+const { OptionType, definePlugin, definePluginSettings, gateway, stores, storage, ui, RestAPI, native } = equicord;
 
 const STORAGE_KEY = "showCurrentGame";
 const BUTTON_ID = "game-activity-toggle";
@@ -26,6 +26,8 @@ let removeSlot: (() => void) | undefined;
 let showGameActivity = true;
 let lastPresence: Record<string, any> | undefined;
 let injectedPresence: string | undefined;
+let cachedSpotifyAccountId: string | null = null;
+let cachedSpotifyShare = false;
 
 function filterGames(activities: any[]) {
     return showGameActivity ? activities : activities.filter(activity => activity?.type !== 0);
@@ -48,12 +50,52 @@ function buttonState() {
         icon: settings.store.oldIcon ? "icons/Joystick.svg" : "icons/GameController.svg",
         tooltip: showGameActivity ? "Disable Game Activity" : "Enable Game Activity",
         active: !showGameActivity,
+        slash: !showGameActivity,
+        contextMenu: true,
         color: showGameActivity ? "default" : "danger",
     };
 }
 
 function refreshButton() {
     if (started && removeSlot) currentSlot().update(BUTTON_ID, buttonState());
+}
+
+async function syncSpotifyConnectionState(): Promise<void> {
+    try {
+        const { body } = await RestAPI.get<Connection[]>("/users/@me/connections");
+        if (!started || !Array.isArray(body)) return;
+        const spotify = body.find(c => c.type === "spotify" && !c.revoked);
+        cachedSpotifyAccountId = spotify?.id ?? null;
+        cachedSpotifyShare = Boolean(spotify?.show_activity);
+        native.setGameActivitySpotifyShare?.(cachedSpotifyShare);
+    } catch {
+        // Ignore transient connection fetch errors.
+    }
+}
+
+async function toggleSpotifyFromPopover(desired?: boolean): Promise<void> {
+    try {
+        const { body } = await RestAPI.get<Connection[]>("/users/@me/connections");
+        const connections = Array.isArray(body) ? body : [];
+        const accounts = connections.filter(c => c.type === "spotify" && !c.revoked);
+        if (!accounts.length) {
+            cachedSpotifyAccountId = null;
+            cachedSpotifyShare = false;
+            native.setGameActivitySpotifyShare?.(false);
+            native.showToast?.("No Spotify account is connected to Discord.", "warning");
+            return;
+        }
+        const account = accounts.find(a => a.id === cachedSpotifyAccountId) ?? accounts[0];
+        cachedSpotifyAccountId = account.id;
+        const show = typeof desired === "boolean" ? desired : !account.show_activity;
+        await RestAPI.patch({ url: `/users/@me/connections/spotify/${account.id}`, body: { show_activity: show } });
+        cachedSpotifyShare = show;
+        native.setGameActivitySpotifyShare?.(show);
+        native.showToast?.(show ? "Sharing Spotify activity." : "Spotify activity hidden.", "success");
+    } catch {
+        native.setGameActivitySpotifyShare?.(cachedSpotifyShare);
+        native.showToast?.("Failed to update Spotify activity sharing.", "danger");
+    }
 }
 
 function setGameActivity(enabled: boolean) {
@@ -71,6 +113,15 @@ function registerButton() {
     removeSlot = currentSlot().add(BUTTON_ID, {
         ...buttonState(),
         onClick: () => setGameActivity(!showGameActivity),
+        onContextMenu: () => {
+            void syncSpotifyConnectionState();
+        },
+        onAction: event => {
+            if (event.action === "toggle-spotify") {
+                const desired = event.value === "true" ? true : event.value === "false" ? false : undefined;
+                void toggleSpotifyFromPopover(desired);
+            }
+        },
     });
 }
 
@@ -108,6 +159,7 @@ definePlugin({
         started = true;
         showGameActivity = storage.get<boolean>(STORAGE_KEY, true);
         registerButton();
+        void syncSpotifyConnectionState();
         if (!showGameActivity) applyPresence();
     },
 
@@ -121,6 +173,9 @@ definePlugin({
         }
         lastPresence = undefined;
         injectedPresence = undefined;
+        cachedSpotifyAccountId = null;
+        cachedSpotifyShare = false;
+        native.setGameActivitySpotifyShare?.(false);
     },
 
     gatewaySendBefore: {

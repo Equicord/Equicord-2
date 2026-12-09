@@ -9,7 +9,7 @@
 //     * Replaces the "Discord" window title prefix when `Title` is enabled
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::settings_model;
@@ -40,6 +40,8 @@ static SEL_MODIFIERS: AtomicUsize = AtomicUsize::new(0);
 static SEL_KEY_CODE: AtomicUsize = AtomicUsize::new(0);
 static SEL_BUTTON_NUMBER: AtomicUsize = AtomicUsize::new(0);
 static LAST_MIDDLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_MOUSE_DOWN_BUTTON: AtomicU8 = AtomicU8::new(0);
+static LAST_RIGHT_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 static SEL_UTF8_STRING: AtomicUsize = AtomicUsize::new(0);
 static SEL_STRING_WITH_UTF8: AtomicUsize = AtomicUsize::new(0);
 static SEL_SET_BG_COLOR: AtomicUsize = AtomicUsize::new(0);
@@ -47,6 +49,8 @@ static SEL_COLOR_WITH_SRGB: AtomicUsize = AtomicUsize::new(0);
 static CLS_NSSTRING: AtomicUsize = AtomicUsize::new(0);
 static CLS_NSCOLOR: AtomicUsize = AtomicUsize::new(0);
 
+const NS_EVENT_TYPE_LEFT_MOUSE_DOWN: u64 = 1;
+const NS_EVENT_TYPE_RIGHT_MOUSE_DOWN: u64 = 3;
 const NS_EVENT_TYPE_KEY_DOWN: u64 = 10;
 const NS_EVENT_TYPE_OTHER_MOUSE_DOWN: u64 = 25;
 const NS_EVENT_TYPE_OTHER_MOUSE_UP: u64 = 26;
@@ -72,6 +76,15 @@ pub fn ms_since_middle_click() -> u64 {
         return u64::MAX;
     }
     now_ms().saturating_sub(last)
+}
+
+/// Returns true if the most recent AppKit mouse-down event (within the last 400ms) was a right-click.
+pub fn is_recent_right_click() -> bool {
+    if LAST_MOUSE_DOWN_BUTTON.load(Ordering::Acquire) != 1 {
+        return false;
+    }
+    let last = LAST_RIGHT_CLICK_MS.load(Ordering::Acquire);
+    last != 0 && now_ms().saturating_sub(last) <= 400
 }
 
 #[inline]
@@ -129,7 +142,15 @@ extern "C" fn send_event_detour(this: Id, sel: Sel, event: Id) {
             } else if code == KEY_F1 && settings_model::get_or("plugins.NoF1.enabled", false) {
                 return;
             }
+        } else if ev_type == NS_EVENT_TYPE_LEFT_MOUSE_DOWN {
+            LAST_MOUSE_DOWN_BUTTON.store(0, Ordering::Release);
+        } else if ev_type == NS_EVENT_TYPE_RIGHT_MOUSE_DOWN {
+            LAST_MOUSE_DOWN_BUTTON.store(1, Ordering::Release);
+            LAST_RIGHT_CLICK_MS.store(now_ms(), Ordering::Release);
         } else if ev_type == NS_EVENT_TYPE_OTHER_MOUSE_DOWN || ev_type == NS_EVENT_TYPE_OTHER_MOUSE_UP {
+            if ev_type == NS_EVENT_TYPE_OTHER_MOUSE_DOWN {
+                LAST_MOUSE_DOWN_BUTTON.store(2, Ordering::Release);
+            }
             let sel_btn = SEL_BUTTON_NUMBER.load(Ordering::Relaxed) as Sel;
             if !sel_btn.is_null() && unsafe { msg_send_u64(event, sel_btn) } == 2 {
                 LAST_MIDDLE_CLICK_MS.store(now_ms(), Ordering::Release);

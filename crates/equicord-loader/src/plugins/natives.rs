@@ -613,6 +613,26 @@ fn toggle_devtools(_args: &Value) -> Result<Value, String> {
     Ok(Value::Bool(crate::plugins::devtools::toggle()))
 }
 
+fn get_spotify_state(_args: &Value) -> Result<Value, String> {
+    Ok(crate::components::user_area::spotify_state_json())
+}
+
+fn set_music_lyrics(args: &Value) -> Result<Value, String> {
+    crate::components::user_area::set_music_lyrics(&args[0]);
+    Ok(Value::Bool(true))
+}
+
+fn set_external_music_state(args: &Value) -> Result<Value, String> {
+    crate::components::user_area::set_external_music_state(&args[0]);
+    Ok(Value::Bool(true))
+}
+
+fn set_game_activity_spotify_share(args: &Value) -> Result<Value, String> {
+    let enabled = args[0].as_bool().unwrap_or(false);
+    crate::components::user_area::set_game_activity_spotify_share(enabled);
+    Ok(Value::Bool(true))
+}
+
 pub fn register_os() {
     register("playAudio", play_audio);
     register("speak", speak);
@@ -624,6 +644,10 @@ pub fn register_os() {
     register("readClipboard", read_clipboard);
     register("getDebugInfo", get_debug_info);
     register("resolveTimeZone", resolve_time_zone);
+    register("getSpotifyState", get_spotify_state);
+    register("setMusicLyrics", set_music_lyrics);
+    register("setExternalMusicState", set_external_music_state);
+    register("setGameActivitySpotifyShare", set_game_activity_spotify_share);
     #[cfg(any(windows, target_os = "macos"))]
     register("toggleDevTools", toggle_devtools);
 }

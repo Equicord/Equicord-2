@@ -180,6 +180,42 @@ struct AvatarBuffer([u8; 0x200]);
 static RENDER_APP: AtomicUsize = AtomicUsize::new(0);
 pub(super) static RENDER_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static WORKSPACE: AtomicU64 = AtomicU64::new(0);
+static GPUI_BUSY_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static REDRAW_CALLBACK: CallbackVtable = CallbackVtable::new(on_redraw_workspace as *const c_void);
+
+pub(super) fn workspace_id() -> u64 {
+    WORKSPACE.load(Ordering::Relaxed)
+}
+
+pub(super) fn enter_gpui_busy() {
+    GPUI_BUSY_DEPTH.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(super) fn leave_gpui_busy() {
+    GPUI_BUSY_DEPTH.fetch_sub(1, Ordering::AcqRel);
+}
+
+pub(super) fn is_gpui_busy() -> bool {
+    GPUI_BUSY_DEPTH.load(Ordering::Acquire) != 0
+}
+
+unsafe extern "C" fn on_redraw_workspace(
+    _data: *mut c_void,
+    _workspace: *mut c_void,
+    _vtable: *const c_void,
+    app: *mut c_void,
+) {
+    Gpui::notify_current_view(app);
+}
+
+/// Safely schedule a GPUI redraw of `UserPanels` from a top-level main-queue callback via
+/// `App::update_entity` (which runs `App::flush_effects()` and wakes macOS `CVDisplayLink`).
+pub(super) fn trigger_user_panels_redraw(app: *mut c_void) {
+    if app.is_null() || is_gpui_busy() {
+        return;
+    }
+    update_workspace(app, core::ptr::null_mut(), &REDRAW_CALLBACK);
+}
 static UPDATE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 // Byte copy of the settings view's api Workspace handle, refreshed on every settings render.
 static WEAK: Mutex<[u8; 0x20]> = Mutex::new([0; 0x20]);
@@ -845,6 +881,7 @@ extern "C" fn detour_update_entity(
     }
     let tramp = UPDATE_TRAMP.load(Ordering::Acquire);
     if tramp != 0 {
+        GPUI_BUSY_DEPTH.fetch_add(1, Ordering::AcqRel);
         // SAFETY: `tramp` is the relocated original `App::update_entity` entry point.
         unsafe {
             let orig: extern "C" fn(
@@ -857,6 +894,7 @@ extern "C" fn detour_update_entity(
             ) = transmute(tramp);
             orig(app, entity_id, type_name, type_len, data, vtable);
         }
+        GPUI_BUSY_DEPTH.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

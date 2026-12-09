@@ -3047,28 +3047,39 @@ extern "C" fn eq_try_collapse_header_div(out: *mut u8) -> u32 {
 
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
-extern "C" fn eq_user_area_post_collapse(out: *mut u8) {
+extern "C" fn eq_user_area_post_collapse(
+    out: *mut u8,
+    app: *mut core::ffi::c_void,
+    window: *mut core::ffi::c_void,
+) {
     if out.is_null() || !gpui::is_ready() {
         return;
     }
-    if !settings_model::get_or("plugins.CollapsibleUI.enabled", false)
-        || !settings_model::get_or("plugins.CollapsibleUI.userAreaCollapsed", false)
-    {
+    Gpui::capture_user_panels_view(window);
+    // `UserPanels` returns a `0x88`-byte Mana wrapper whose `[0x00..0x68]` holds its Rc,
+    // `ElementId("user-panels")`, and overlay slot, and whose `[0x68..0x88]` holds the
+    // inner `AnyElement` (`[u64; 4]`). Replacing only the `AnyElement` at `+0x68` preserves
+    // the outer wrapper's `ElementId` and metadata intact.
+    let inner_ptr = unsafe { out.add(0x68).cast::<[u64; 4]>() };
+    let orig_any = unsafe { inner_ptr.read() };
+    if orig_any[0] == 0 {
         return;
     }
-    // `UserPanels` owns `x0` and drops it in its epilogue, so we always run the
-    // trampoline first and then collapse the returned `0x88`-byte `Div` in place.
-    let div = unsafe { std::ptr::read(out.cast::<gpui::Div>()) };
-    let collapsed = Gpui.style(div, |style| {
-        style.px::<2>(style.layout.size, 0.0);
-        style.px::<2>(style.layout.max_size, 0.0);
-        style.px::<2>(style.layout.min_size, 0.0);
-        style.px::<4>(style.layout.padding, 0.0);
-        style.put(style.layout.overflow, [2u8; 2]);
-        style.put(style.layout.opacity, 1u32);
-        style.put(style.layout.opacity + 4, 0.0f32);
-    });
-    unsafe { std::ptr::write(out.cast::<gpui::Div>(), collapsed) };
+    if settings_model::get_or("plugins.CollapsibleUI.enabled", false)
+        && settings_model::get_or("plugins.CollapsibleUI.userAreaCollapsed", false)
+    {
+        Gpui.into_any(Gpui.div(), inner_ptr.cast());
+        return;
+    }
+    Gpui::enter_render_guard();
+    if !app.is_null() {
+        gpui::render_with_app(app, || {
+            crate::components::user_area::attach_user_panels_overlays(orig_any, app);
+        });
+    } else {
+        crate::components::user_area::attach_user_panels_overlays(orig_any, app);
+    }
+    Gpui::leave_render_guard();
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -3139,17 +3150,23 @@ core::arch::global_asm!(
     ".globl _eq_collapse_user_area_entry",
     ".p2align 2",
     "_eq_collapse_user_area_entry:",
-    "    stp x29, x30, [sp, #-32]!",
+    "    stp x29, x30, [sp, #-48]!",
     "    mov x29, sp",
-    "    str x19, [sp, #16]",
+    "    stp x19, x20, [sp, #16]",
+    "    str x21, [sp, #32]",
     "    mov x19, x8",
+    "    mov x20, x3",
+    "    mov x21, x2",
     "    adrp x16, {user_area_tramp}@PAGE",
     "    ldr x16, [x16, {user_area_tramp}@PAGEOFF]",
     "    blr x16",
     "    mov x0, x19",
+    "    mov x1, x20",
+    "    mov x2, x21",
     "    bl _eq_user_area_post_collapse",
-    "    ldr x19, [sp, #16]",
-    "    ldp x29, x30, [sp], #32",
+    "    ldr x21, [sp, #32]",
+    "    ldp x19, x20, [sp, #16]",
+    "    ldp x29, x30, [sp], #48",
     "    ret",
     guild_bar_tramp = sym GUILD_BAR_TRAMP,
     channel_list_tramp = sym CHANNEL_LIST_TRAMP,

@@ -971,14 +971,35 @@
                         prev();
                         extensionHandlers.delete(key);
                     }
+                    const unsubs = [];
                     if (typeof meta?.onClick === "function") {
                         const handler = meta.onClick;
-                        const unsub = listen("after")("equicord:extension-click", payload => {
+                        unsubs.push(listen("after")("equicord:extension-click", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
                             guard(`ui:${slot}:${itemId}`, () => handler(enrichClick(payload)));
+                        }));
+                    }
+                    if (typeof meta?.onContextMenu === "function") {
+                        const handler = meta.onContextMenu;
+                        unsubs.push(listen("after")("equicord:extension-context", payload => {
+                            if (!payload) return;
+                            if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
+                            guard(`ui-ctx:${slot}:${itemId}`, () => handler(enrichClick(payload)));
+                        }));
+                    }
+                    if (typeof meta?.onAction === "function") {
+                        const handler = meta.onAction;
+                        unsubs.push(listen("after")("equicord:extension-action", payload => {
+                            if (!payload) return;
+                            if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
+                            guard(`ui-act:${slot}:${itemId}`, () => handler(enrichClick(payload)));
+                        }));
+                    }
+                    if (unsubs.length > 0) {
+                        extensionHandlers.set(key, () => {
+                            for (const fn of unsubs) fn();
                         });
-                        extensionHandlers.set(key, unsub);
                     }
                     return () => {
                         const unsub = extensionHandlers.get(key);

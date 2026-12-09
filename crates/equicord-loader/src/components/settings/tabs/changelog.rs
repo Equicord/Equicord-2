@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -79,7 +79,6 @@ static CHANGES: Mutex<Changes> = Mutex::new(Changes {
     expanded: BTreeSet::new(),
 });
 static ARMED: AtomicBool = AtomicBool::new(false);
-static NEW_PLUGINS_SCROLL: AtomicUsize = AtomicUsize::new(0);
 static ARMED_LOG: Mutex<Option<&'static str>> = Mutex::new(None);
 
 fn lock() -> MutexGuard<'static, Changes> {
@@ -525,9 +524,10 @@ pub fn render(g: &Gpui) -> Div {
                 "These are the new commits and plugin updates since your last version. You can see what features were added, bugs were fixed, and which plugins received updates.",
             ),
         );
+        let new_set: HashSet<&'static str> = changes.plugins.iter().copied().collect();
         let mut found: Vec<_> = plugins::all()
             .into_iter()
-            .filter(|plugin| changes.plugins.contains(&plugin.name))
+            .filter(|plugin| new_set.contains(plugin.name))
             .collect();
         found.sort_unstable_by_key(|plugin| plugin.name);
         if !found.is_empty() {
@@ -542,10 +542,7 @@ pub fn render(g: &Gpui) -> Div {
                     MUTED,
                 ),
             );
-            section = g.child(
-                section,
-                super::plugins::virtualized_cards(g, &found, &NEW_PLUGINS_SCROLL, 440.0),
-            );
+            section = g.child(section, super::plugins::plugin_cards_grid(g, &found, 360.0));
             page = g.child(page, section);
         }
         if !changes.commits.is_empty() {
@@ -581,7 +578,10 @@ pub fn render(g: &Gpui) -> Div {
             ),
         );
         let now = now();
-        let all = plugins::all();
+        let plugin_by_name: HashMap<&'static str, &'static plugins::Plugin> = plugins::all()
+            .into_iter()
+            .map(|plugin| (plugin.name, plugin))
+            .collect();
         let armed_log = *ARMED_LOG.lock().unwrap_or_else(|err| err.into_inner());
         for log in &changes.history {
             let expanded = changes.expanded.contains(log.id);
@@ -629,7 +629,7 @@ pub fn render(g: &Gpui) -> Div {
             );
             if expanded {
                 for &name in &log.plugins {
-                    let plugin = all.iter().find(|plugin| plugin.name == name);
+                    let plugin = plugin_by_name.get(name).copied();
                     let author = plugin
                         .and_then(|plugin| plugin.authors.first())
                         .map_or("Unknown", |dev| dev.name);

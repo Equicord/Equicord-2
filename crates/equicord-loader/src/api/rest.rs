@@ -1065,6 +1065,7 @@ mod native {
         let mut found = Vec::new();
         for code in functions {
             let copied = copied_slots(code, size);
+            let mut emulated = None;
             for (lea, ins) in code.iter().enumerate() {
                 if !Slot::of(ins).is_some_and(|slot| copied.contains(&slot)) {
                     continue;
@@ -1075,9 +1076,10 @@ mod native {
                     .position(ends_block)
                     .map_or(code.len(), |at| lea + at + 1);
                 let block = &code[start..end];
-                if block.iter().any(Instruction::is_string_instruction) {
+                if emulated == Some(start) || block.iter().any(Instruction::is_string_instruction) {
                     continue;
                 }
+                emulated = Some(start);
                 found.extend(emulate(block, lea - start, size)?);
             }
         }
@@ -2352,6 +2354,13 @@ mod tests {
     #[test]
     fn a_register_that_no_longer_holds_the_options_is_not_a_store() {
         assert_eq!(run(&[LEA_RDX, RELOAD_BASE], 0x290), Ok(None));
+    }
+
+    #[test]
+    fn a_block_that_takes_the_slot_twice_is_one_fill() {
+        let code = decoded(&[JMP_RAX, XOR_EAX, LEA_RDX, TAG, LEA_RDX, TAG, CALL, COPY_290]);
+        let defaults = super::native::default_fill(&[code], 0x290).unwrap();
+        assert_eq!(defaults.stores, 0x1002..0x101a);
     }
 
     #[test]

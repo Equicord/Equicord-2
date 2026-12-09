@@ -2089,6 +2089,14 @@ mod tests {
     const OVERWRITE_BASE: &[u8] = &[0x48, 0x89, 0xda];
     // ASM: lea rbx, [rbp-0x50] then mov qword ptr [rbx], 2
     const FILL_THROUGH_RBX: &[u8] = &[0x48, 0x8d, 0x5d, 0xb0, 0x48, 0xc7, 0x03, 0x02, 0x00, 0x00, 0x00];
+    // ASM: mov al, 1 then mov byte ptr [rdx+0x280], al
+    const PARTIAL_AL: &[u8] = &[0xb0, 0x01, 0x88, 0x82, 0x80, 0x02, 0x00, 0x00];
+    // ASM: mov byte ptr [rdx+0x280], ah
+    const FROM_AH: &[u8] = &[0x88, 0xa2, 0x80, 0x02, 0x00, 0x00];
+    // ASM: mov ecx, -1 then mov qword ptr [rdx+8], rcx
+    const ECX_ALL_ONES: &[u8] = &[0xb9, 0xff, 0xff, 0xff, 0xff, 0x48, 0x89, 0x4a, 0x08];
+    // ASM: mov rdx, qword ptr [rbp] then and qword ptr [rdx], 0
+    const RELOAD_BASE: &[u8] = &[0x48, 0x8b, 0x55, 0x00, 0x48, 0x83, 0x22, 0x00];
     // ASM: jmp rax
     const JMP_RAX: &[u8] = &[0xff, 0xe0];
     // ASM: call +0
@@ -2261,6 +2269,41 @@ mod tests {
             DefaultsError::NotHandedOn { at: 0x100f }.to_string(),
             "request defaults: the run of stores ends at 0x100f without a call that takes the options"
         );
+    }
+
+    #[test]
+    fn a_partly_written_register_is_not_a_known_value() {
+        assert_eq!(
+            run(&[LEA_RDX, XOR_EAX, PARTIAL_AL], 0x290),
+            Err(DefaultsError::UnknownValue { at: 0x1008 })
+        );
+        assert_eq!(
+            run(&[LEA_RDX, XOR_EAX, FROM_AH], 0x290),
+            Err(DefaultsError::UnknownValue { at: 0x1006 })
+        );
+    }
+
+    #[test]
+    fn a_32_bit_move_clears_the_upper_half() {
+        let written: Vec<(usize, u8)> = located(&[LEA_RDX, ECX_ALL_ONES]).written().collect();
+        assert_eq!(
+            written,
+            [
+                (8, 0xff),
+                (9, 0xff),
+                (10, 0xff),
+                (11, 0xff),
+                (12, 0),
+                (13, 0),
+                (14, 0),
+                (15, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_register_that_no_longer_holds_the_options_is_not_a_store() {
+        assert_eq!(run(&[LEA_RDX, RELOAD_BASE], 0x290), Ok(None));
     }
 
     #[test]

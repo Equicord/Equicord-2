@@ -38,7 +38,7 @@ struct Modals {
     api: usize,
     confirm: usize,
     builder: usize,
-    wrapper: usize,
+    body_drop: Option<usize>,
     body: usize,
 }
 
@@ -1870,7 +1870,7 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         .collect();
     let update = choose(updates, Survivors::Agree, Ok).named("settings update_entity")?;
 
-    let (call, wrapper) = confirm_call(image)?;
+    let call = confirm_call(image)?;
     Ok(Modals {
         settings,
         entity,
@@ -1878,7 +1878,7 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         api: call.api,
         confirm: call.confirm,
         builder: call.builder,
-        wrapper,
+        body_drop: call.body_drop,
         body: call.body,
     })
 }
@@ -1889,6 +1889,7 @@ struct ConfirmCall {
     api: usize,
     confirm: usize,
     body: usize,
+    body_drop: Option<usize>,
 }
 
 const CONFIRM_BODIES: [&str; 3] = [
@@ -1897,25 +1898,19 @@ const CONFIRM_BODIES: [&str; 3] = [
     "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
 ];
 
-fn confirm_call(image: &Image) -> Result<(ConfirmCall, usize), String> {
-    let mut wrappers = Vec::new();
+fn confirm_call(image: &Image) -> Result<ConfirmCall, String> {
     let call = choose(
         CONFIRM_BODIES
             .iter()
             .flat_map(|&body_key| confirm_sites(image, body_key)),
         Survivors::Agree,
-        |(body_key, site)| {
-            let (call, wrapper) = confirm_opener(image, site).map_err(|err| format!("{body_key}: {err}"))?;
-            wrappers.push(wrapper);
-            Ok(call)
-        },
+        |(body_key, site)| confirm_opener(image, site).map_err(|err| format!("{body_key}: {err}")),
     )
     .named("confirm modal API")?;
     if call.body > 0x100 || call.confirm > 0x4000 {
         return Err("confirm modal API layout changed".to_owned());
     }
-    let wrapper = *wrappers.first().ok_or("confirm modal API has no wrapper")?;
-    Ok((call, wrapper))
+    Ok(call)
 }
 
 fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, usize)> {
@@ -1929,7 +1924,7 @@ fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, us
         .collect()
 }
 
-fn confirm_opener(image: &Image, site: usize) -> Result<(ConfirmCall, usize), String> {
+fn confirm_opener(image: &Image, site: usize) -> Result<ConfirmCall, String> {
     direct_calls(image, site, 0x100, false)?
         .into_iter()
         .find_map(|opener| {
@@ -1964,15 +1959,13 @@ fn confirm_opener(image: &Image, site: usize) -> Result<(ConfirmCall, usize), St
                     }
                     _ => None,
                 })?;
-            Some((
-                ConfirmCall {
-                    builder: *builder,
-                    api,
-                    confirm,
-                    body,
-                },
-                *wrapper,
-            ))
+            Some(ConfirmCall {
+                builder: *builder,
+                api,
+                confirm,
+                body,
+                body_drop: tail_jump(image, *wrapper, 0x200).ok(),
+            })
         })
         .ok_or_else(|| format!("no confirm wrapper called after {site:#x}"))
 }
@@ -2163,6 +2156,16 @@ fn confirm_labels(image: &Image, modals: &Modals, labels: usize) -> Result<Confi
     Ok(Confirm::Labels { cancel, variant })
 }
 
+fn tail_jump(image: &Image, function: usize, len: usize) -> Result<usize, String> {
+    let (start, end) = image.function_bounds(function).unwrap_or((function, function + len));
+    code(image, function, (end - function).min(len))?
+        .into_iter()
+        .filter(|ins| ins.mnemonic() == Mnemonic::Jmp && ins.op0_kind() == OpKind::NearBranch64)
+        .map(|ins| ins.near_branch_target() as usize)
+        .rfind(|target| !(start..end).contains(target))
+        .ok_or_else(|| format!("no tail jump in {function:#x}"))
+}
+
 // ASM: the body is Option<Message> at 0, three Messages, then the variant byte. The wrapper drops a body it cannot open with a tail jump to the body drop, which drops each Message, then tail jumps to the Option drop.
 fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
     let (args, _) = abi(image);
@@ -2225,20 +2228,13 @@ fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
     if calls != 4 || !reads_hash {
         return Err("confirm Message maker does not take an intl record".to_owned());
     }
-    let tail = |function: usize, len: usize| -> Result<usize, String> {
-        let (start, end) = image.function_bounds(function).unwrap_or((function, function + len));
-        code(image, function, (end - function).min(len))?
-            .into_iter()
-            .filter(|ins| ins.mnemonic() == Mnemonic::Jmp && ins.op0_kind() == OpKind::NearBranch64)
-            .map(|ins| ins.near_branch_target() as usize)
-            .rfind(|target| !(start..end).contains(target))
-            .ok_or_else(|| format!("no tail jump in {function:#x}"))
-    };
-    let body_drop = tail(modals.wrapper, 0x200)?;
+    let body_drop = modals
+        .body_drop
+        .ok_or("confirm wrapper does not tail jump to a body drop")?;
     let (_, drop_end) = image
         .function_at(body_drop)
         .ok_or("confirm body drop has no unwind info")?;
-    let cancel_drop = tail(body_drop, 0x80)?;
+    let cancel_drop = tail_jump(image, body_drop, 0x80)?;
     // Linux keeps the landing pads after the tail jump.
     let drop_code: Vec<_> = code(image, body_drop, drop_end - body_drop)?
         .into_iter()
@@ -2776,7 +2772,7 @@ mod tests {
             api: 0,
             confirm: 0,
             builder: 0,
-            wrapper: 0,
+            body_drop: None,
             body: 0,
         });
         assert_eq!(modals.entity, Err("no entity read".to_owned()));

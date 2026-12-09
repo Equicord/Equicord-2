@@ -25,7 +25,9 @@ const SAVE_ANSWERS_AFTER: [std::time::Duration; 3] = [
 ];
 
 fn restore_answers(host: &Image) -> Option<(PathBuf, String)> {
-    let path = home().join("cache").join(format!("locate-{}.bin", host.build()?));
+    let path = home()
+        .join("cache")
+        .join(format!("locate-{}.bin", host.build()?.cache_name()));
     let saved = std::fs::File::open(&path).and_then(|file| {
         let mut saved = Vec::new();
         file.take(SAVED_ANSWERS_MAX + 1).read_to_end(&mut saved)?;
@@ -324,6 +326,22 @@ pub(crate) fn log(message: &str) {
             .as_millis();
         let line = format!("[loader] {message} (pid {}, unix_ms {timestamp})\n", std::process::id());
         let _ = file.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) struct LogOnce(std::sync::OnceLock<()>);
+
+#[cfg(any(windows, target_os = "linux"))]
+impl LogOnce {
+    pub(crate) const fn new() -> LogOnce {
+        LogOnce(std::sync::OnceLock::new())
+    }
+
+    pub(crate) fn log(&self, message: impl FnOnce() -> String) {
+        if self.0.set(()).is_ok() {
+            log(&message());
+        }
     }
 }
 

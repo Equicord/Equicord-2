@@ -2893,7 +2893,7 @@ impl Gpui {
 mod tests {
     use super::*;
     use crate::utils::image::testing::decoded;
-    use crate::utils::pins::{Offset, Pins, Size};
+    use crate::utils::pins::{Index, Offset, Pins, Size};
 
     fn refused(variable: &str, what: &str, refusal: String) -> ! {
         panic!("{variable}: {what}: {refusal}")
@@ -2938,14 +2938,24 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             return;
         };
-        let call = confirm_call(&image)
-            .unwrap_or_else(|refusal| refused(variable, "confirm", refusal))
-            .call;
+        let agreed = confirm_call(&image).unwrap_or_else(|refusal| refused(variable, "confirm", refusal));
+        let call = agreed.call;
         let mut pins = Pins::open(&image, "modal.functions.confirm");
         pins.address("api", call.api);
         pins.pin("confirm_offset", Offset(call.confirm));
         pins.address("builder", call.builder);
         pins.pin("body_offset", Offset(call.body));
+        pins.list(
+            "agreeing_dialogs",
+            agreed.dialogs.iter().map(|dialog| {
+                Index(
+                    CONFIRM_BODIES
+                        .iter()
+                        .position(|body| body == dialog)
+                        .expect("an agreeing dialog from CONFIRM_BODIES"),
+                )
+            }),
+        );
         let mut pins = Pins::open(&image, "modal.functions.confirm_body");
         match confirm_body(&image, &call).unwrap_or_else(|refusal| refused(variable, "confirm body", refusal)) {
             Confirm::Records { cancel_drop } => pins.address("cancel_drop", cancel_drop),

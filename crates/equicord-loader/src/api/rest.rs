@@ -134,7 +134,6 @@ mod native {
         pub(crate) body: usize,
         pub(crate) headers: usize,
         pub(crate) flags: usize,
-        pub(crate) located: Defaults,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -269,7 +268,6 @@ mod native {
                 body,
                 headers,
                 flags,
-                located: defaults,
             })
         }
     }
@@ -1090,6 +1088,19 @@ mod native {
         }
     }
 
+    pub(super) fn route_functions(image: &Image, routes: &[usize]) -> Vec<Vec<Instruction>> {
+        let mut functions: Vec<(usize, usize)> = routes
+            .iter()
+            .filter_map(|&route| image.function_bounds(route))
+            .collect();
+        functions.sort_unstable();
+        functions.dedup();
+        functions
+            .into_iter()
+            .map(|(start, end)| image.instructions(start, end - start).unwrap_or_default())
+            .collect()
+    }
+
     pub(super) fn resolve(image: &Image) -> Result<Native, String> {
         let code = image.code().ok_or("executable code range missing")?;
 
@@ -1166,16 +1177,7 @@ mod native {
             .read_usize(vtable + 0x18)
             .ok_or_else(|| format!("reply poll unreadable in vtable {vtable:#x}"))?;
         let reply = reply_field(image, poll)?;
-        let mut functions: Vec<(usize, usize)> = routes
-            .iter()
-            .filter_map(|&route| image.function_bounds(route))
-            .collect();
-        functions.sort_unstable();
-        functions.dedup();
-        let functions: Vec<Vec<Instruction>> = functions
-            .into_iter()
-            .map(|(start, end)| image.instructions(start, end - start).unwrap_or_default())
-            .collect();
+        let functions = route_functions(image, &routes);
         let mut sizes: Vec<usize> = functions
             .iter()
             .flat_map(|code| {
@@ -2023,7 +2025,9 @@ mod tests {
         };
         let native = super::native::resolve(&image).unwrap();
         let layout = native.layout().unwrap_or_else(|err| panic!("{err}"));
-        let defaults = &layout.located;
+        let routes = image.string_refs(b"/users/@me/saved-messages");
+        let functions = super::native::route_functions(&image, &routes);
+        let defaults = super::native::default_fill(&functions, layout.size).unwrap_or_else(|err| panic!("{err}"));
         let mut pins = Pins::open(&image, "rest.defaults");
         pins.address("store.start", defaults.stores.start);
         pins.address("store.end", defaults.stores.end);

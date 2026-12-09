@@ -1901,7 +1901,14 @@ struct ConfirmCall {
 
 impl ConfirmCall {
     fn api_fields(&self) -> (usize, usize, usize, usize) {
-        (self.builder, self.api, self.confirm, self.body)
+        let ConfirmCall {
+            builder,
+            api,
+            confirm,
+            body,
+            body_drop: _,
+        } = *self;
+        (builder, api, confirm, body)
     }
 }
 
@@ -4071,6 +4078,75 @@ mod tests {
             }
         );
         assert_eq!(agreed.dialogs, ["SWITCH_SUBSYSTEM_BODY", "RESET_VOICE_SETTINGS_BODY"]);
+    }
+
+    #[test]
+    fn refuses_confirm_dialogs_that_reach_different_builders() {
+        let other = ConfirmCall {
+            builder: 0x1100,
+            ..AGREED
+        };
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: other,
+                    ..walked(0x300)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err(
+                "confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY disagree on the confirm modal API"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn refuses_confirm_dialogs_that_reach_different_getters() {
+        let other = ConfirmCall { api: 0x2100, ..AGREED };
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: other,
+                    ..walked(0x300)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err(
+                "confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY disagree on the confirm modal API"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn refuses_confirm_dialogs_that_reach_different_body_sizes() {
+        let other = ConfirmCall { body: 0x28, ..AGREED };
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: other,
+                    ..walked(0x300)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err(
+                "confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY disagree on the confirm modal API"
+                    .to_owned()
+            )
+        );
     }
 
     #[test]

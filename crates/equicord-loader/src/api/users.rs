@@ -213,6 +213,8 @@ pub fn get(id: UserId) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use crate::utils::pins::{Offset, Pins};
 
     #[test]
@@ -244,18 +246,33 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_store_without_a_users_map() {
-        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let site = Pins::open(&image, "users.without_map").address_by_hand(
-            "store",
-            "It is a load of the discord-desktop-shared/src/media.rs line 24 location in a function that reads \
-             the user store without a users map, one the avatar URL locator passes over.",
-        );
-        assert_eq!(
-            super::store_at(&image, site).err().as_deref(),
-            Some("users map missing")
-        );
+    fn every_media_site_gives_the_store_or_a_named_refusal() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let (builder, located) = super::locate(&image).unwrap();
+            let mut sites = image.column_refs(b"discord-desktop-shared/src/media.rs", 24);
+            sites.sort_unstable();
+            let (mut agree, mut refused) = (Vec::new(), BTreeMap::<String, Vec<usize>>::new());
+            for site in sites {
+                match super::store_at(&image, site) {
+                    Ok(store) => {
+                        assert!(
+                            store == located && image.function_start(site) == Some(builder),
+                            "{variable}: site {:#x} gives a store the avatar URL builder does not.",
+                            site - image.base
+                        );
+                        agree.push(site);
+                    }
+                    Err(reason) => refused.entry(reason.replace(' ', "_")).or_default().push(site),
+                }
+            }
+            let mut pins = Pins::open(&image, "users.media_sites");
+            pins.addresses("store", agree);
+            for (reason, sites) in refused {
+                pins.addresses(&format!("refused.{reason}"), sites);
+            }
+        }
     }
 }

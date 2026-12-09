@@ -3064,6 +3064,18 @@ mod tests {
         assert!(Gpui.info_button(|| Div::EMPTY, "info", "Plugin", content).is_none());
     }
 
+    #[test]
+    fn hides_the_profile_button_without_the_profile_opener() {
+        TOOLTIP.get_or_init(|| Tooltip {
+            text: 0x260,
+            position: 0x329,
+        });
+        assert!(PROFILE.get().is_none());
+        assert!(Gpui
+            .profile_button(|| Div::EMPTY, "author", "prism", UserId::new(390884143749136386))
+            .is_none());
+    }
+
     fn modals_without_an_entity_read() {
         let modals = MODALS.get_or_init(|| Modals {
             settings: 0,

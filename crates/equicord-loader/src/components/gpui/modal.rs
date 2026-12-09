@@ -1901,28 +1901,78 @@ const CONFIRM_BODIES: &[&str] = &[
     "E2EE_CLEAR_VERIFICATION_CONFIRM_SUBTITLE",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WalkRefusal {
+    NoSite,
+    NoOpener { site: usize },
+    Unreadable { at: usize },
+    NoWrapper { opener: usize },
+    NoGetter { wrapper: usize },
+    IndirectGetter { wrapper: usize, call: usize },
+    NoSlot { wrapper: usize, getter: usize },
+    NoBodySize { wrapper: usize },
+}
+
+impl WalkRefusal {
+    fn describe(self) -> String {
+        match self {
+            WalkRefusal::NoSite => "no lea of its intl record".to_owned(),
+            WalkRefusal::NoOpener { site } => format!("no call after the record at {site:#x}"),
+            WalkRefusal::Unreadable { at } => format!("code at {at:#x} lies outside the image"),
+            WalkRefusal::NoWrapper { opener } => {
+                format!("opener {opener:#x} calls fewer than two functions, so no builder and wrapper")
+            }
+            WalkRefusal::NoGetter { wrapper } => format!("wrapper {wrapper:#x} calls no API getter"),
+            WalkRefusal::IndirectGetter { wrapper, call } => {
+                format!("wrapper {wrapper:#x} calls its API getter at {call:#x} through an unresolved slot")
+            }
+            WalkRefusal::NoSlot { wrapper, getter } => {
+                format!("wrapper {wrapper:#x} reads no slot from what getter {getter:#x} returns")
+            }
+            WalkRefusal::NoBodySize { wrapper } => format!("wrapper {wrapper:#x} copies no body of a known size"),
+        }
+    }
+}
+
+const CONFIRM_BODY_MAX: usize = 0x100;
+const APP_API_MAX: usize = 0x4000;
+
 fn confirm_call(image: &Image) -> Result<(ConfirmCall, Vec<&'static str>), String> {
-    let (call, dialogs) = agree_on_confirm(
-        CONFIRM_BODIES
-            .iter()
-            .flat_map(|&body_key| confirm_sites(image, body_key))
-            .map(|(body_key, site)| (body_key, confirm_opener(image, site))),
-    )?;
-    if call.body > 0x100 || call.confirm > 0x4000 {
-        return Err("confirm modal API layout changed".to_owned());
+    let (call, dialogs) = agree_on_confirm(CONFIRM_BODIES.iter().flat_map(|&body_key| {
+        let sites = confirm_sites(image, body_key);
+        let walked: Vec<_> = match sites.is_empty() {
+            true => vec![(body_key, Err(WalkRefusal::NoSite))],
+            false => sites
+                .into_iter()
+                .map(|(body_key, site)| (body_key, confirm_opener(image, site)))
+                .collect(),
+        };
+        walked
+    }))?;
+    if call.confirm > APP_API_MAX {
+        return Err(format!(
+            "confirm slot {:#x} lies past the app API ({APP_API_MAX:#x})",
+            call.confirm
+        ));
+    }
+    if call.body > CONFIRM_BODY_MAX {
+        return Err(format!(
+            "confirm body is {:#x} bytes, more than the {CONFIRM_BODY_MAX:#x} it is built in",
+            call.body
+        ));
     }
     Ok((call, dialogs))
 }
 
 fn agree_on_confirm(
-    found: impl IntoIterator<Item = (&'static str, Result<ConfirmCall, String>)>,
+    found: impl IntoIterator<Item = (&'static str, Result<ConfirmCall, WalkRefusal>)>,
 ) -> Result<(ConfirmCall, Vec<&'static str>), String> {
     let (mut resolved, mut tried, mut last) = (Vec::new(), 0, None);
     for (dialog, call) in found {
         tried += 1;
         match call {
             Ok(call) => resolved.push((dialog, call)),
-            Err(reason) => last = Some(format!("{dialog}: {reason}")),
+            Err(reason) => last = Some(format!("{dialog}: {}", reason.describe())),
         }
     }
     let Some(&(first, call)) = resolved.first() else {
@@ -1952,50 +2002,58 @@ fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, us
         .collect()
 }
 
-fn confirm_opener(image: &Image, site: usize) -> Result<ConfirmCall, String> {
-    direct_calls(image, site, 0x100, false)?
-        .into_iter()
-        .find_map(|opener| {
-            let calls = direct_calls(image, opener, 0x80, false).ok()?;
-            let [builder, wrapper, ..] = calls.as_slice() else {
-                return None;
-            };
-            let wrapper_code = code(image, *wrapper, 0x80).ok()?;
-            let at = wrapper_code.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?;
-            let api = direct_calls(image, wrapper_code[at].ip() as usize, wrapper_code[at].len(), false)
-                .ok()?
-                .pop()?;
-            let rest = &wrapper_code[at + 1..];
-            let confirm = rest
-                .iter()
-                .find(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && ins.op1_kind() == OpKind::Memory
-                        && ins.memory_base() == Register::RAX
-                })?
-                .memory_displacement64() as usize;
-            let body = rest
-                .windows(2)
-                .find_map(|pair| match (pair[0].mnemonic(), pair[1].mnemonic()) {
-                    (Mnemonic::Push, Mnemonic::Pop) if pair[1].op0_register() == Register::RCX => {
-                        Some(pair[0].immediate8to64() as usize)
-                    }
-                    (Mnemonic::Mov, _)
-                        if pair[0].op0_register() == Register::ECX && pair[0].op1_kind() == OpKind::Immediate32 =>
-                    {
-                        Some(pair[0].immediate32() as usize)
-                    }
-                    _ => None,
-                })?;
-            Some(ConfirmCall {
-                builder: *builder,
-                api,
-                confirm,
-                body,
-                body_drop: tail_jump(image, *wrapper, 0x200).ok(),
-            })
+fn confirm_opener(image: &Image, site: usize) -> Result<ConfirmCall, WalkRefusal> {
+    let mut furthest = WalkRefusal::NoOpener { site };
+    for opener in direct_calls(image, site, 0x100, false).map_err(|_| WalkRefusal::Unreadable { at: site })? {
+        match confirm_wrapper(image, opener) {
+            Ok(call) => return Ok(call),
+            Err(refusal) => furthest = furthest.max(refusal),
+        }
+    }
+    Err(furthest)
+}
+
+fn confirm_wrapper(image: &Image, opener: usize) -> Result<ConfirmCall, WalkRefusal> {
+    let calls = direct_calls(image, opener, 0x80, false).map_err(|_| WalkRefusal::Unreadable { at: opener })?;
+    let [builder, wrapper, ..] = calls[..] else {
+        return Err(WalkRefusal::NoWrapper { opener });
+    };
+    let wrapper_code = code(image, wrapper, 0x80).map_err(|_| WalkRefusal::Unreadable { at: wrapper })?;
+    let at = wrapper_code
+        .iter()
+        .position(|ins| ins.mnemonic() == Mnemonic::Call)
+        .ok_or(WalkRefusal::NoGetter { wrapper })?;
+    let call = wrapper_code[at].ip() as usize;
+    let api = call_target(image, &wrapper_code[at]).ok_or(WalkRefusal::IndirectGetter { wrapper, call })?;
+    let rest = &wrapper_code[at + 1..];
+    let confirm = rest
+        .iter()
+        .find(|ins| {
+            ins.mnemonic() == Mnemonic::Mov && ins.op1_kind() == OpKind::Memory && ins.memory_base() == Register::RAX
         })
-        .ok_or_else(|| format!("no confirm wrapper called after {site:#x}"))
+        .ok_or(WalkRefusal::NoSlot { wrapper, getter: api })?
+        .memory_displacement64() as usize;
+    let body = rest
+        .windows(2)
+        .find_map(|pair| match (pair[0].mnemonic(), pair[1].mnemonic()) {
+            (Mnemonic::Push, Mnemonic::Pop) if pair[1].op0_register() == Register::RCX => {
+                Some(pair[0].immediate8to64() as usize)
+            }
+            (Mnemonic::Mov, _)
+                if pair[0].op0_register() == Register::ECX && pair[0].op1_kind() == OpKind::Immediate32 =>
+            {
+                Some(pair[0].immediate32() as usize)
+            }
+            _ => None,
+        })
+        .ok_or(WalkRefusal::NoBodySize { wrapper })?;
+    Ok(ConfirmCall {
+        builder,
+        api,
+        confirm,
+        body,
+        body_drop: tail_jump(image, wrapper, 0x200).ok(),
+    })
 }
 
 fn entity_lookup(image: &Image, read: usize, args: [Register; 4]) -> Result<EntityLookup, String> {
@@ -3388,10 +3446,7 @@ mod tests {
     #[test]
     fn names_the_confirm_dialogs_that_agree() {
         let found = [
-            (
-                "RESET_VOICE_SETTINGS_BODY",
-                Err("no confirm wrapper called after 0x10".to_owned()),
-            ),
+            ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoOpener { site: 0x10 })),
             ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
             ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
             ("USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY", Ok(AGREED)),
@@ -3430,18 +3485,56 @@ mod tests {
     #[test]
     fn names_the_last_refusal_when_no_confirm_dialog_resolves() {
         let found = [
-            (
-                "RESET_VOICE_SETTINGS_BODY",
-                Err("no confirm wrapper called after 0x10".to_owned()),
-            ),
+            ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoOpener { site: 0x10 })),
             (
                 "SWITCH_SUBSYSTEM_BODY",
-                Err("no confirm wrapper called after 0x20".to_owned()),
+                Err(WalkRefusal::NoSlot {
+                    wrapper: 0x20,
+                    getter: 0x30,
+                }),
             ),
         ];
         assert_eq!(
             agree_on_confirm(found),
-            Err("confirm modal API not found (2 candidates, last: SWITCH_SUBSYSTEM_BODY: no confirm wrapper called after 0x20)".to_owned())
+            Err("confirm modal API not found (2 candidates, last: SWITCH_SUBSYSTEM_BODY: wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
+        );
+    }
+
+    #[test]
+    fn names_a_confirm_dialog_whose_record_nothing_loads() {
+        assert_eq!(
+            agree_on_confirm([("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoSite))]),
+            Err(
+                "confirm modal API not found (1 candidates, last: RESET_VOICE_SETTINGS_BODY: no lea of its intl record)"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn reports_the_step_furthest_into_the_confirm_walk() {
+        let steps = [
+            WalkRefusal::NoSite,
+            WalkRefusal::NoOpener { site: 0x50 },
+            WalkRefusal::Unreadable { at: 0x50 },
+            WalkRefusal::NoWrapper { opener: 0x50 },
+            WalkRefusal::NoGetter { wrapper: 0x50 },
+            WalkRefusal::IndirectGetter {
+                wrapper: 0x50,
+                call: 0x50,
+            },
+            WalkRefusal::NoSlot {
+                wrapper: 0x50,
+                getter: 0x50,
+            },
+            WalkRefusal::NoBodySize { wrapper: 0x10 },
+        ];
+        for pair in steps.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} is not before {:?}", pair[0], pair[1]);
+        }
+        assert_eq!(
+            WalkRefusal::NoBodySize { wrapper: 0x10 }.describe(),
+            "wrapper 0x10 copies no body of a known size"
         );
     }
 

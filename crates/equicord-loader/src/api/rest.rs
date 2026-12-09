@@ -781,6 +781,7 @@ mod native {
         PastEnd { at: usize, offset: usize, size: usize },
         TwoBases { at: usize },
         Derived { at: usize },
+        NotHandedOn { at: usize },
     }
 
     impl std::fmt::Display for DefaultsError {
@@ -808,6 +809,10 @@ mod native {
                 DefaultsError::Derived { at } => write!(
                     f,
                     "request defaults: the instruction at {at:#x} makes a pointer from the options that is not followed"
+                ),
+                DefaultsError::NotHandedOn { at } => write!(
+                    f,
+                    "request defaults: the run of stores ends at {at:#x} without a call that takes the options"
                 ),
                 DefaultsError::TwoBases { at } => write!(
                     f,
@@ -907,8 +912,15 @@ mod native {
         let mut written = vec![false; size];
         let mut end = None;
         let mut factory = InstructionInfoFactory::new();
+        let mut handed_on = false;
         for ins in block {
             let at = ins.ip() as usize;
+            if ends_block(ins) {
+                handed_on = ins.flow_control() == FlowControl::Call
+                    && holders.contains(&primary)
+                    && matches!(primary, Register::RCX | Register::RDX | Register::R8 | Register::R9);
+                break;
+            }
             let info = factory.info(ins);
             for memory in info.used_memory().iter().filter(|memory| writes(memory.access())) {
                 let held = holders.contains(&memory.base());
@@ -1001,7 +1013,18 @@ mod native {
                 _ => {}
             }
         }
-        Ok(end.map(|end| Defaults {
+        let Some(end) = end else {
+            return Ok(None);
+        };
+        if !handed_on {
+            let at = block
+                .iter()
+                .find(|ins| ends_block(ins))
+                .or(block.last())
+                .map_or(end, |ins| ins.ip() as usize);
+            return Err(DefaultsError::NotHandedOn { at });
+        }
+        Ok(Some(Defaults {
             stores: first.ip() as usize..end,
             bytes,
             written,
@@ -1023,7 +1046,7 @@ mod native {
                 let end = code[lea..]
                     .iter()
                     .position(ends_block)
-                    .map_or(code.len(), |at| lea + at);
+                    .map_or(code.len(), |at| lea + at + 1);
                 let block = &code[start..end];
                 if block.iter().any(Instruction::is_string_instruction) {
                     continue;
@@ -2045,6 +2068,10 @@ mod tests {
     const XCHG_BASE: &[u8] = &[0x48, 0x92, 0x48, 0x83, 0x20, 0x00];
     // ASM: push rdx then pop rax then and qword ptr [rax], 0
     const PUSH_BASE: &[u8] = &[0x52, 0x58, 0x48, 0x83, 0x20, 0x00];
+    // ASM: mov rdx, rbx
+    const OVERWRITE_BASE: &[u8] = &[0x48, 0x89, 0xda];
+    // ASM: lea rbx, [rbp-0x50] then mov qword ptr [rbx], 2
+    const FILL_THROUGH_RBX: &[u8] = &[0x48, 0x8d, 0x5d, 0xb0, 0x48, 0xc7, 0x03, 0x02, 0x00, 0x00, 0x00];
     // ASM: jmp rax
     const JMP_RAX: &[u8] = &[0xff, 0xe0];
     // ASM: call +0
@@ -2059,6 +2086,12 @@ mod tests {
     }
 
     fn run(code: &[&[u8]], size: usize) -> Result<Option<Defaults>, DefaultsError> {
+        let mut code = code.to_vec();
+        code.push(CALL);
+        run_to_its_end(&code, size)
+    }
+
+    fn run_to_its_end(code: &[&[u8]], size: usize) -> Result<Option<Defaults>, DefaultsError> {
         let block = decoded(code);
         let lea = block
             .iter()
@@ -2181,6 +2214,35 @@ mod tests {
         assert_eq!(
             DefaultsError::Derived { at: 0x1004 }.to_string(),
             "request defaults: the instruction at 0x1004 makes a pointer from the options that is not followed"
+        );
+    }
+
+    #[test]
+    fn a_run_that_is_not_handed_on_in_a_call_refuses() {
+        assert_eq!(
+            run_to_its_end(&[LEA_RDX, TAG, JMP_RAX], 0x290),
+            Err(DefaultsError::NotHandedOn { at: 0x100b })
+        );
+        assert_eq!(
+            run_to_its_end(&[LEA_RDX, TAG], 0x290),
+            Err(DefaultsError::NotHandedOn { at: 0x1004 })
+        );
+        assert_eq!(
+            run(&[LEA_RDX, TAG, OVERWRITE_BASE], 0x290),
+            Err(DefaultsError::NotHandedOn { at: 0x100e })
+        );
+        assert_eq!(
+            run(&[FILL_THROUGH_RBX], 0x290),
+            Err(DefaultsError::NotHandedOn { at: 0x100b })
+        );
+        let jumped = decoded(&[JMP_RAX, XOR_EAX, LEA_RDX, TAG, JMP_RAX, COPY_290]);
+        assert_eq!(
+            super::native::default_fill(&[jumped], 0x290),
+            Err(DefaultsError::NotHandedOn { at: 0x100f })
+        );
+        assert_eq!(
+            DefaultsError::NotHandedOn { at: 0x100f }.to_string(),
+            "request defaults: the run of stores ends at 0x100f without a call that takes the options"
         );
     }
 

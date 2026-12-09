@@ -165,6 +165,13 @@ mod native {
             }
         }
 
+        fn alignment(self) -> usize {
+            match self {
+                Field::ContentType | Field::PartsContentType | Field::Body | Field::Headers => 8,
+                Field::Flags => 1,
+            }
+        }
+
         fn empty_in(self, defaults: &Defaults, at: usize) -> bool {
             match self {
                 Field::ContentType | Field::PartsContentType | Field::Headers => {
@@ -198,6 +205,7 @@ mod native {
         Overlap { first: Field, second: Field },
         NotEmpty { field: Field, offset: usize },
         BodyUnplaced { parts: Option<usize>, expected: usize },
+        Misaligned { field: Field, offset: usize },
     }
 
     impl Layout {
@@ -230,6 +238,9 @@ mod native {
                         size: shape.size,
                     });
                 }
+            }
+            if let Some(&(field, offset)) = fields.iter().find(|&&(field, offset)| offset % field.alignment() != 0) {
+                return Err(LayoutError::Misaligned { field, offset });
             }
             for (at, &(first, one)) in fields.iter().enumerate() {
                 for &(second, other) in &fields[at + 1..] {
@@ -278,6 +289,9 @@ mod native {
                 }
                 LayoutError::Overlap { first, second } => {
                     write!(f, "the {first} and the {second} overlap in the request options")
+                }
+                LayoutError::Misaligned { field, offset } => {
+                    write!(f, "the {field} at {offset:#x} is not on an 8 byte boundary")
                 }
                 LayoutError::BodyUnplaced { parts, expected } => {
                     let parts = parts.map_or_else(|| "none".to_owned(), |at| format!("{at:#x}"));
@@ -2472,6 +2486,28 @@ mod tests {
         assert_eq!(
             refused.unwrap_err().to_string(),
             "the header list and the body parts content type overlap in the request options"
+        );
+    }
+
+    #[test]
+    fn refuses_a_field_off_its_8_byte_boundary() {
+        let refused = Layout::new(
+            Shape {
+                headers: Some(0x1fc),
+                ..shape(0x280)
+            },
+            located(&FILL),
+        );
+        assert_eq!(
+            refused,
+            Err(LayoutError::Misaligned {
+                field: Field::Headers,
+                offset: 0x1fc
+            })
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "the header list at 0x1fc is not on an 8 byte boundary"
         );
     }
 

@@ -187,6 +187,7 @@ rest.native.error_drop = 0xb5af9c7
 rest.native.join_drop = 0xc9002d6
 rest.native.options.content_type_offset = 0x190
 rest.native.options.flags_offset = 0x288
+rest.native.options.headers_offset = 0x210
 rest.native.options.parts_content_type_offset = 0x1c8
 rest.native.options.size = 0x298
 rest.native.reply.bytes_offset = 0x38

@@ -119,6 +119,7 @@ mod native {
     const OPTIONS_WORDS: usize = 0x298 / 8;
     const SPAWN_ARGUMENTS: usize = 6;
     const BYTES_SIZE: usize = 0x20;
+    const HEADER_SIZE: usize = std::mem::size_of::<[usize; 6]>();
     const REPLY_SIZE: usize = 0x80;
     pub type Options = [u64; OPTIONS_WORDS];
 
@@ -209,6 +210,7 @@ mod native {
         pub(crate) parts_content_type: Option<usize>,
         pub(crate) content_type: Option<usize>,
         pub(crate) flags: Option<usize>,
+        pub(crate) headers: Option<usize>,
     }
 
     #[derive(Debug, PartialEq)]
@@ -216,9 +218,11 @@ mod native {
         Size(usize),
         ContentTypeUnread,
         FlagsUnread,
+        HeadersUnread,
         ContentTypeMoved { layout: usize, code: usize },
         PartsContentTypeMoved { layout: Option<usize>, code: Option<usize> },
         FlagsMoved { layout: usize, code: usize },
+        HeadersMoved { layout: usize, code: usize },
     }
 
     impl std::fmt::Display for LayoutError {
@@ -227,6 +231,7 @@ mod native {
                 LayoutError::Size(size) => write!(f, "request options are {size:#x} bytes, no layout has that size"),
                 LayoutError::ContentTypeUnread => write!(f, "the body builder's content type check was not found"),
                 LayoutError::FlagsUnread => write!(f, "the request builder's token flag check was not found"),
+                LayoutError::HeadersUnread => write!(f, "the request builder's header list check was not found"),
                 LayoutError::ContentTypeMoved { layout, code } => {
                     write!(f, "content type is at {code:#x} in Phoenix, the layout has {layout:#x}")
                 }
@@ -243,6 +248,12 @@ mod native {
                     write!(
                         f,
                         "request flags are at {code:#x} in Phoenix, the layout has {layout:#x}"
+                    )
+                }
+                LayoutError::HeadersMoved { layout, code } => {
+                    write!(
+                        f,
+                        "the header list is at {code:#x} in Phoenix, the layout has {layout:#x}"
                     )
                 }
             }
@@ -312,6 +323,7 @@ mod native {
                 parts_content_type,
                 content_type,
                 flags,
+                headers,
             } = self.options;
             let layout = LAYOUTS
                 .into_iter()
@@ -336,6 +348,13 @@ mod native {
                 return Err(LayoutError::FlagsMoved {
                     layout: layout.flags,
                     code: flags,
+                });
+            }
+            let headers = headers.ok_or(LayoutError::HeadersUnread)?;
+            if headers != layout.headers {
+                return Err(LayoutError::HeadersMoved {
+                    layout: layout.headers,
+                    code: headers,
                 });
             }
             Ok(layout)
@@ -643,7 +662,7 @@ mod native {
         }
     }
 
-    fn flags_offset(image: &Image, body: usize) -> Option<usize> {
+    fn request_builder(image: &Image, body: usize) -> Option<usize> {
         let mfa: Vec<usize> = image
             .string_refs(b"x-discord-mfa-authorization")
             .into_iter()
@@ -670,6 +689,10 @@ mod native {
         let [builder] = builders[..] else {
             return None;
         };
+        Some(builder)
+    }
+
+    fn flags_offset(image: &Image, builder: usize) -> Option<usize> {
         let (start, end) = image.function_bounds(builder)?;
         let code = image.instructions(start, (end - start).min(0x80)).unwrap_or_default();
         let options = code.iter().find_map(|ins| {
@@ -686,6 +709,42 @@ mod native {
                     && ins.memory_index() == Register::None
             })
             .map(|ins| ins.memory_displacement64() as usize)
+    }
+
+    // ASM: the request builder tests the header list with `cmp qword ptr [options+headers], -1`, then sizes
+    // it with `imul r, [options+headers+0x10], 0x30`, the size of one header entry.
+    pub(crate) fn header_list(code: &[Instruction]) -> Option<usize> {
+        let mut found: Vec<usize> = code
+            .iter()
+            .enumerate()
+            .filter(|(_, ins)| {
+                ins.code() == Code::Cmp_rm64_imm8
+                    && ins.immediate8to64() == -1
+                    && ins.memory_index() == Register::None
+                    && !ins.is_ip_rel_memory_operand()
+            })
+            .filter(|&(at, cmp)| {
+                code[at + 1..].iter().take(4).any(|ins| {
+                    ins.code() == Code::Imul_r64_rm64_imm8
+                        && ins.immediate8to64() == HEADER_SIZE as i64
+                        && ins.memory_base() == cmp.memory_base()
+                        && ins.memory_index() == Register::None
+                        && ins.memory_displacement64() == cmp.memory_displacement64().wrapping_add(0x10)
+                })
+            })
+            .map(|(_, cmp)| cmp.memory_displacement64() as usize)
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        match found[..] {
+            [headers] => Some(headers),
+            _ => None,
+        }
+    }
+
+    fn headers_offset(image: &Image, builder: usize) -> Option<usize> {
+        let (start, end) = image.function_bounds(builder)?;
+        header_list(&image.instructions(start, end - start)?)
     }
 
     pub(super) fn resolve(image: &Image) -> Result<Native, String> {
@@ -812,6 +871,7 @@ mod native {
         let body = image.string_refs(b"invalid Content-Type");
         let body = function(image, "body builder", body)?;
         let (parts_content_type, content_type) = content_types(image, body);
+        let builder = request_builder(image, body);
         Ok(Native {
             send_bytes,
             join_drop: spawn(image)?[1],
@@ -823,7 +883,8 @@ mod native {
                 size: options,
                 parts_content_type,
                 content_type,
-                flags: flags_offset(image, body),
+                flags: builder.and_then(|builder| flags_offset(image, builder)),
+                headers: builder.and_then(|builder| headers_offset(image, builder)),
             },
             token: token_field(image)?,
             spawn_args: spawn_args(image)?,
@@ -1590,6 +1651,7 @@ mod tests {
         );
         pins.pin("options.content_type_offset", shape.content_type.map(Offset));
         pins.pin("options.flags_offset", shape.flags.map(Offset));
+        pins.pin("options.headers_offset", shape.headers.map(Offset));
         let token = super::native::token_field(&image).unwrap();
         pins.pin("token.client_offset", Offset(token.client));
         pins.pin("token.no_token_offset", Offset(token.no_token));
@@ -1828,11 +1890,18 @@ mod tests {
     }
 
     fn shape(size: usize, content_type: Option<usize>, flags: Option<usize>) -> super::native::Shape {
+        let headers = match (size, content_type) {
+            (0x218, _) => 0x1a0,
+            (0x258, _) => 0x1c0,
+            (0x290, Some(0x178)) => 0x1f8,
+            _ => 0x210,
+        };
         super::native::Shape {
             size,
             parts_content_type: None,
             content_type,
             flags,
+            headers: Some(headers),
         }
     }
 
@@ -1919,6 +1988,58 @@ mod tests {
             native(shape(0x218, Some(0x150), None)).layout(),
             Err(super::native::LayoutError::FlagsUnread)
         );
+        let refused = native(super::native::Shape {
+            headers: None,
+            ..shape(0x258, Some(0x170), Some(0x240))
+        })
+        .layout();
+        assert_eq!(refused, Err(super::native::LayoutError::HeadersUnread));
+    }
+
+    #[test]
+    fn refuses_a_moved_header_list() {
+        let refused = native(super::native::Shape {
+            headers: Some(0x1d8),
+            ..shape(0x258, Some(0x170), Some(0x240))
+        })
+        .layout();
+        assert_eq!(
+            refused,
+            Err(super::native::LayoutError::HeadersMoved {
+                layout: 0x1c0,
+                code: 0x1d8
+            })
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "the header list is at 0x1d8 in Phoenix, the layout has 0x1c0"
+        );
+    }
+
+    fn header_reads(bytes: &[u8]) -> Option<usize> {
+        super::native::header_list(&crate::utils::image::testing::decoded(0x1000, bytes))
+    }
+
+    #[test]
+    fn reads_the_header_list_from_its_entry_size() {
+        // ASM: cmp qword ptr [rdx+0x1f8], -1 then je +0x13 then mov rax, [rdx+0x200] then imul rdi, [rdx+0x208], 0x30
+        let found = [
+            0x48, 0x83, 0xba, 0xf8, 0x01, 0x00, 0x00, 0xff, 0x74, 0x13, 0x48, 0x8b, 0x82, 0x00, 0x02, 0x00, 0x00, 0x48,
+            0x6b, 0xba, 0x08, 0x02, 0x00, 0x00, 0x30,
+        ];
+        assert_eq!(header_reads(&found), Some(0x1f8));
+        // ASM: the same, with a 0x28 byte entry
+        let other_entry = [
+            0x48, 0x83, 0xba, 0xf8, 0x01, 0x00, 0x00, 0xff, 0x74, 0x13, 0x48, 0x8b, 0x82, 0x00, 0x02, 0x00, 0x00, 0x48,
+            0x6b, 0xba, 0x08, 0x02, 0x00, 0x00, 0x28,
+        ];
+        assert_eq!(header_reads(&other_entry), None);
+        // ASM: cmp qword ptr [rdx+0x1e0], -1 then je +0x13 then mov rax, [rdx+0x200] then imul rdi, [rdx+0x208], 0x30
+        let other_list = [
+            0x48, 0x83, 0xba, 0xe0, 0x01, 0x00, 0x00, 0xff, 0x74, 0x13, 0x48, 0x8b, 0x82, 0x00, 0x02, 0x00, 0x00, 0x48,
+            0x6b, 0xba, 0x08, 0x02, 0x00, 0x00, 0x30,
+        ];
+        assert_eq!(header_reads(&other_list), None);
     }
 
     #[test]

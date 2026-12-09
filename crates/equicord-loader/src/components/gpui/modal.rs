@@ -1939,8 +1939,8 @@ impl WalkRefusal {
 const CONFIRM_BODY_MAX: usize = 0x100;
 const APP_API_MAX: usize = 0x4000;
 
-fn confirm_call(image: &Image) -> Result<(ConfirmCall, Vec<&'static str>), String> {
-    let (call, dialogs) = agree_on_confirm(CONFIRM_BODIES.iter().flat_map(|&body_key| {
+fn confirm_call(image: &Image) -> Result<Agreed, String> {
+    let agreed = agree_on_confirm(CONFIRM_BODIES.iter().flat_map(|&body_key| {
         let sites = confirm_sites(image, body_key);
         let walked: Vec<_> = match sites.is_empty() {
             true => vec![(body_key, Err(WalkRefusal::NoSite))],
@@ -1951,6 +1951,7 @@ fn confirm_call(image: &Image) -> Result<(ConfirmCall, Vec<&'static str>), Strin
         };
         walked
     }))?;
+    let call = &agreed.call;
     if call.confirm > APP_API_MAX {
         return Err(format!(
             "confirm slot {:#x} lies past the app API ({APP_API_MAX:#x})",
@@ -1963,25 +1964,64 @@ fn confirm_call(image: &Image) -> Result<(ConfirmCall, Vec<&'static str>), Strin
             call.body
         ));
     }
-    Ok((call, dialogs))
+    Ok(agreed)
+}
+
+#[derive(Debug, PartialEq)]
+struct Agreed {
+    call: ConfirmCall,
+    dialogs: Vec<&'static str>,
+    refused: Vec<(&'static str, WalkRefusal)>,
+}
+
+impl Agreed {
+    fn line(&self) -> String {
+        format!(
+            "confirm modal API agreed by {} of {} confirm dialogs ({}){}",
+            self.dialogs.len(),
+            CONFIRM_BODIES.len(),
+            self.dialogs.join(", "),
+            refused_dialogs(&self.refused)
+        )
+    }
+}
+
+fn refused_dialogs(refused: &[(&'static str, WalkRefusal)]) -> String {
+    match refused {
+        [] => String::new(),
+        refused => {
+            let named: Vec<String> = refused
+                .iter()
+                .map(|(dialog, refusal)| format!("{dialog} ({})", refusal.describe()))
+                .collect();
+            format!(", refused: {}", named.join(", "))
+        }
+    }
 }
 
 fn agree_on_confirm(
     found: impl IntoIterator<Item = (&'static str, Result<ConfirmCall, WalkRefusal>)>,
-) -> Result<(ConfirmCall, Vec<&'static str>), String> {
-    let (mut resolved, mut tried, mut last) = (Vec::new(), 0, None);
+) -> Result<Agreed, String> {
+    let (mut resolved, mut tried, mut refused) = (Vec::new(), 0, Vec::<(&'static str, WalkRefusal)>::new());
     for (dialog, call) in found {
         tried += 1;
         match call {
             Ok(call) => resolved.push((dialog, call)),
-            Err(reason) => last = Some(format!("{dialog}: {}", reason.describe())),
+            Err(reason) => match refused.iter_mut().find(|(other, _)| *other == dialog) {
+                Some((_, furthest)) => *furthest = (*furthest).max(reason),
+                None => refused.push((dialog, reason)),
+            },
         }
     }
+    refused.retain(|(dialog, _)| !resolved.iter().any(|(other, _)| other == dialog));
     let Some(&(first, call)) = resolved.first() else {
-        return Err(last.map_or_else(
-            || "confirm modal API not found (no confirm dialog in the image)".to_owned(),
-            |last| format!("confirm modal API not found ({tried} candidates, last: {last})"),
-        ));
+        return Err(match tried {
+            0 => "confirm modal API not found (no confirm dialog in the image)".to_owned(),
+            tried => format!(
+                "confirm modal API not found ({tried} candidates){}",
+                refused_dialogs(&refused)
+            ),
+        });
     };
     if let Some(&(other, _)) = resolved.iter().find(|(_, other)| *other != call) {
         return Err(format!(
@@ -1991,10 +2031,13 @@ fn agree_on_confirm(
     let mut dialogs: Vec<&'static str> = resolved.iter().map(|&(dialog, _)| dialog).collect();
     dialogs.dedup();
     if let [only] = dialogs[..] {
-        let resolved = format!("only one of {} confirm dialogs resolved ({only})", CONFIRM_BODIES.len());
-        return Err(last.map_or_else(|| resolved.clone(), |last| format!("{resolved}, last refusal: {last}")));
+        return Err(format!(
+            "only one of {} confirm dialogs resolved ({only}){}",
+            CONFIRM_BODIES.len(),
+            refused_dialogs(&refused)
+        ));
     }
-    Ok((call, dialogs))
+    Ok(Agreed { call, dialogs, refused })
 }
 
 fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, usize)> {
@@ -2480,14 +2523,9 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
     if let Err(err) = &modals.entity {
         crate::log(&format!("settings: {err}, so {NEEDS_ENTITY_READ} are off"));
     }
-    let confirm = confirm_call(image).map(|(call, dialogs)| {
-        crate::log(&format!(
-            "settings: confirm modal API agreed by {} of {} confirm dialogs ({})",
-            dialogs.len(),
-            CONFIRM_BODIES.len(),
-            dialogs.join(", ")
-        ));
-        call
+    let confirm = confirm_call(image).map(|agreed| {
+        crate::log(&format!("settings: {}", agreed.line()));
+        agreed.call
     });
     let found = features(&InImage(image), &modals.entity, confirm);
     keep(&CONFIRM, found.confirm, "confirm and info modals unavailable");
@@ -2844,7 +2882,7 @@ mod tests {
 
     fn app_api(variable: &str, what: &str, image: &Image) -> usize {
         confirm_call(image)
-            .map(|(call, _)| call.api)
+            .map(|agreed| agreed.call.api)
             .unwrap_or_else(|refusal| refused(variable, what, format!("{NO_APP_API} ({refusal})")))
     }
 
@@ -2870,7 +2908,9 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             return;
         };
-        let (call, _) = confirm_call(&image).unwrap_or_else(|refusal| refused(variable, "confirm", refusal));
+        let call = confirm_call(&image)
+            .unwrap_or_else(|refusal| refused(variable, "confirm", refusal))
+            .call;
         let mut pins = Pins::open(&image, "modal.functions.confirm");
         pins.address("api", call.api);
         pins.pin("confirm_offset", Offset(call.confirm));
@@ -3803,13 +3843,35 @@ mod tests {
         ];
         assert_eq!(
             agree_on_confirm(found),
-            Ok((
-                AGREED,
-                vec![
+            Ok(Agreed {
+                call: AGREED,
+                dialogs: vec![
                     "SWITCH_SUBSYSTEM_BODY",
                     "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY"
-                ]
-            ))
+                ],
+                refused: vec![("RESET_VOICE_SETTINGS_BODY", WalkRefusal::NoOpener { site: 0x10 })],
+            })
+        );
+    }
+
+    #[test]
+    fn the_agreed_line_names_the_furthest_step_of_each_dialog_that_did_not_resolve() {
+        let found = [
+            ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoOpener { site: 0x10 })),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Err(WalkRefusal::NoSlot {
+                    wrapper: 0x20,
+                    getter: 0x30,
+                }),
+            ),
+            ("SWITCH_SUBSYSTEM_BODY", Err(WalkRefusal::NoWrapper { opener: 0x40 })),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
+            ("USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY", Ok(AGREED)),
+        ];
+        assert_eq!(
+            agree_on_confirm(found).map(|agreed| agreed.line()),
+            Ok("confirm modal API agreed by 2 of 4 confirm dialogs (SWITCH_SUBSYSTEM_BODY, USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY), refused: RESET_VOICE_SETTINGS_BODY (wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
         );
     }
 
@@ -3833,7 +3895,7 @@ mod tests {
     }
 
     #[test]
-    fn names_the_last_refusal_when_no_confirm_dialog_resolves() {
+    fn names_every_refusal_when_no_confirm_dialog_resolves() {
         let found = [
             ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoOpener { site: 0x10 })),
             (
@@ -3846,7 +3908,7 @@ mod tests {
         ];
         assert_eq!(
             agree_on_confirm(found),
-            Err("confirm modal API not found (2 candidates, last: SWITCH_SUBSYSTEM_BODY: wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
+            Err("confirm modal API not found (2 candidates), refused: RESET_VOICE_SETTINGS_BODY (no call after the record at 0x10), SWITCH_SUBSYSTEM_BODY (wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
         );
     }
 
@@ -3863,7 +3925,7 @@ mod tests {
         ];
         assert_eq!(
             agree_on_confirm(found),
-            Err("only one of 4 confirm dialogs resolved (SWITCH_SUBSYSTEM_BODY), last refusal: USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY: wrapper 0x40 copies no body of a known size".to_owned())
+            Err("only one of 4 confirm dialogs resolved (SWITCH_SUBSYSTEM_BODY), refused: RESET_VOICE_SETTINGS_BODY (no lea of its intl record), USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY (wrapper 0x40 copies no body of a known size)".to_owned())
         );
     }
 
@@ -3872,7 +3934,7 @@ mod tests {
         assert_eq!(
             agree_on_confirm([("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoSite))]),
             Err(
-                "confirm modal API not found (1 candidates, last: RESET_VOICE_SETTINGS_BODY: no lea of its intl record)"
+                "confirm modal API not found (1 candidates), refused: RESET_VOICE_SETTINGS_BODY (no lea of its intl record)"
                     .to_owned()
             )
         );

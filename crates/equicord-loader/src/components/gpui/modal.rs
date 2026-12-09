@@ -2498,14 +2498,15 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
             keep(&PLACEHOLDER, placeholder, "input placeholders unavailable");
             let _ = INPUTS.set(inputs);
         }
-        Err(err) => crate::log(&format!("settings: text inputs unavailable: {err}")),
+        Err(err) if modals.entity.is_ok() => crate::log(&format!("settings: text inputs unavailable: {err}")),
+        Err(_) => {}
     }
     keep(&VIEWS, found.views, "view modals unavailable");
     MODALS.set(modals).map_err(|_| "modals already prepared".to_owned())
 }
 
 const NEEDS_ENTITY_READ: &str =
-    "the plugin info and settings modals, with the native avatars, profile opening and text inputs inside them";
+    "the plugin info and settings modals with the native avatars and profile opening inside them, and every text input";
 
 fn entity_read() -> Option<&'static EntityRead> {
     MODALS.get()?.entity.as_ref().ok()

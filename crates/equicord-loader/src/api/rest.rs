@@ -197,6 +197,7 @@ mod native {
         OutOfBounds { field: Field, offset: usize, size: usize },
         Overlap { first: Field, second: Field },
         NotEmpty { field: Field, offset: usize },
+        BodyUnplaced { parts: Option<usize>, expected: usize },
     }
 
     impl Layout {
@@ -205,6 +206,13 @@ mod native {
             let flags = shape.flags.ok_or(LayoutError::FlagsUnread)?;
             let headers = shape.headers.ok_or(LayoutError::HeadersUnread)?;
             let body = content_type.saturating_add(STRING_SIZE);
+            let parts = body.saturating_add(BYTES_SIZE);
+            if shape.parts_content_type != Some(parts) {
+                return Err(LayoutError::BodyUnplaced {
+                    parts: shape.parts_content_type,
+                    expected: parts,
+                });
+            }
             let fields: Vec<(Field, usize)> = [
                 (Field::ContentType, content_type),
                 (Field::Body, body),
@@ -270,6 +278,13 @@ mod native {
                 }
                 LayoutError::Overlap { first, second } => {
                     write!(f, "the {first} and the {second} overlap in the request options")
+                }
+                LayoutError::BodyUnplaced { parts, expected } => {
+                    let parts = parts.map_or_else(|| "none".to_owned(), |at| format!("{at:#x}"));
+                    write!(
+                        f,
+                        "the body is placed between the two content types, but the body parts content type is at {parts}, not {expected:#x}"
+                    )
                 }
                 LayoutError::NotEmpty { field, offset } => {
                     write!(
@@ -2050,6 +2065,8 @@ mod tests {
     const RETRIES: &[u8] = &[0xc6, 0x82, 0x8c, 0x02, 0x00, 0x00, 0x02];
     // ASM: or qword ptr [rdx+0x190], -1
     const BODY_NONE: &[u8] = &[0x48, 0x83, 0x8a, 0x90, 0x01, 0x00, 0x00, 0xff];
+    // ASM: or qword ptr [rdx+0x1b8], -1
+    const PARTS_NONE_1B8: &[u8] = &[0x48, 0x83, 0x8a, 0xb8, 0x01, 0x00, 0x00, 0xff];
     // ASM: add qword ptr [rdx+0xd0], 1
     const ADD: &[u8] = &[0x48, 0x83, 0x82, 0xd0, 0x00, 0x00, 0x00, 0x01];
     // ASM: mov [rdx+0xf0], rcx
@@ -2284,6 +2301,7 @@ mod tests {
         let refused = Layout::new(
             Shape {
                 content_type: Some(0x160),
+                parts_content_type: Some(0x198),
                 ..shape(0x280)
             },
             located(&FILL),
@@ -2299,18 +2317,13 @@ mod tests {
             refused.unwrap_err().to_string(),
             "Phoenix's request defaults do not hold the content type at 0x160 empty"
         );
-        let refused = Layout::new(
-            Shape {
-                parts_content_type: Some(0x1c8),
-                ..shape(0x280)
-            },
-            located(&FILL),
-        );
+        let mut no_parts = FILL.to_vec();
+        no_parts.remove(4);
         assert_eq!(
-            refused,
+            Layout::new(shape(0x280), located(&no_parts)),
             Err(LayoutError::NotEmpty {
                 field: Field::PartsContentType,
-                offset: 0x1c8
+                offset: 0x1b0
             })
         );
     }
@@ -2340,6 +2353,44 @@ mod tests {
             Err(LayoutError::NotEmpty {
                 field: Field::Body,
                 offset: 0x190
+            })
+        );
+    }
+
+    #[test]
+    fn a_parts_content_type_not_right_after_the_body_refuses() {
+        let mut code = FILL.to_vec();
+        code[4] = PARTS_NONE_1B8;
+        let refused = Layout::new(
+            Shape {
+                parts_content_type: Some(0x1b8),
+                ..shape(0x280)
+            },
+            located(&code),
+        );
+        assert_eq!(
+            refused,
+            Err(LayoutError::BodyUnplaced {
+                parts: Some(0x1b8),
+                expected: 0x1b0
+            })
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "the body is placed between the two content types, but the body parts content type is at 0x1b8, not 0x1b0"
+        );
+        let refused = Layout::new(
+            Shape {
+                parts_content_type: None,
+                ..shape(0x280)
+            },
+            located(&FILL),
+        );
+        assert_eq!(
+            refused,
+            Err(LayoutError::BodyUnplaced {
+                parts: None,
+                expected: 0x1b0
             })
         );
     }

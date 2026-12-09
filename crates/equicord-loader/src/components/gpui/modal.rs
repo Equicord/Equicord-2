@@ -2824,88 +2824,153 @@ mod tests {
     use crate::utils::image::testing::decoded;
     use crate::utils::pins::{Offset, Pins, Size};
 
-    fn locates(variable: &str) {
+    fn refused(variable: &str, what: &str, refusal: String) -> ! {
+        panic!("{variable}: {what}: {refusal}")
+    }
+
+    fn section(variable: &str, image: &Image) -> Modals {
+        let settings = image.function_start(anchor(image, b"set-devmode").unwrap()).unwrap();
+        modals(image, settings).unwrap_or_else(|refusal| refused(variable, "settings section", refusal))
+    }
+
+    fn entity(variable: &str, image: &Image) -> EntityRead {
+        section(variable, image)
+            .entity
+            .unwrap_or_else(|refusal| refused(variable, "entity read", refusal))
+    }
+
+    fn app_api(variable: &str, what: &str, image: &Image) -> usize {
+        confirm_call(image)
+            .map(|(call, _)| call.api)
+            .unwrap_or_else(|refusal| refused(variable, what, format!("{NO_APP_API} ({refusal})")))
+    }
+
+    fn locates_the_settings_section_parts(variable: &str) {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             return;
         };
-        let m = modals(
-            &image,
-            image.function_start(anchor(&image, b"set-devmode").unwrap()).unwrap(),
-        )
-        .unwrap();
-        let entity = m.entity.clone().unwrap();
-        let refused = |what: &str, refusal: String| -> ! { panic!("{variable}: {what}: {refusal}") };
-        let (call, _) = confirm_call(&image).unwrap_or_else(|refusal| refused("confirm", refusal));
-        let mut pins = Pins::open(&image, "modal.functions");
+        let m = section(variable, &image);
+        let mut pins = Pins::open(&image, "modal.functions.section");
         pins.pin("settings_offset", Offset(m.settings));
-        pins.address("entity.read", entity.read);
-        pins.address("entity.lookup", entity.lookup.function);
-        pins.pin("entity.entities_offset", Offset(entity.lookup.entities));
-        pins.pin("entity.workspace_offset", Offset(entity.workspace));
         pins.address("update", m.update);
+        let entity = m
+            .entity
+            .unwrap_or_else(|refusal| refused(variable, "entity read", refusal));
+        let mut pins = Pins::open(&image, "modal.functions.entity");
+        pins.address("read", entity.read);
+        pins.address("lookup", entity.lookup.function);
+        pins.pin("entities_offset", Offset(entity.lookup.entities));
+        pins.pin("workspace_offset", Offset(entity.workspace));
+    }
+
+    fn locates_the_confirm_modal(variable: &str) {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            return;
+        };
+        let (call, _) = confirm_call(&image).unwrap_or_else(|refusal| refused(variable, "confirm", refusal));
+        let mut pins = Pins::open(&image, "modal.functions.confirm");
         pins.address("api", call.api);
         pins.pin("confirm_offset", Offset(call.confirm));
         pins.address("builder", call.builder);
         pins.pin("body_offset", Offset(call.body));
-
-        let Tooltip { text, position } = prepare_tooltip(&image).unwrap_or_else(|refusal| refused("tooltip", refusal));
-        pins.pin("tooltip.text_offset", Offset(text));
-        pins.pin("tooltip.position_offset", Offset(position));
-
-        let basics = super::super::locate::basics(&image, anchor(&image, b"set-devmode").unwrap()).unwrap();
-        let api_callers = image.callers(call.api);
-        let v = prepare_views(&image, call.api, &api_callers, basics.into_any)
-            .unwrap_or_else(|refusal| refused("views", refusal));
-        pins.pin("views.open_offset", Offset(v.open));
-        pins.pin("views.close_offset", Offset(v.close));
-        pins.address("views.upgrade", v.upgrade);
-        pins.address("views.modal_new", v.modal_new);
-        pins.address("views.modal_child", v.modal_child);
-        pins.address("views.modal_any", v.modal_any);
-        let (_, modal_size) = modal_into_any(&image, abi(&image).1).unwrap();
-        pins.pin("views.modal_size", Size(modal_size));
-        pins.pin("views.on_close_offset", Offset(v.on_close));
-
-        match confirm_body(&image, &call).unwrap_or_else(|refusal| refused("confirm", refusal)) {
-            Confirm::Records { cancel_drop } => pins.address("confirm_body.cancel_drop", cancel_drop),
+        let mut pins = Pins::open(&image, "modal.functions.confirm_body");
+        match confirm_body(&image, &call).unwrap_or_else(|refusal| refused(variable, "confirm body", refusal)) {
+            Confirm::Records { cancel_drop } => pins.address("cancel_drop", cancel_drop),
             Confirm::Labels { cancel, variant } => {
-                pins.pin("confirm_body.cancel_offset", Offset(cancel));
-                pins.pin("confirm_body.variant_offset", Offset(variant));
+                pins.pin("cancel_offset", Offset(cancel));
+                pins.pin("variant_offset", Offset(variant));
             }
         }
+    }
 
-        let scope = prepare_scope(&image).unwrap_or_else(|refusal| refused("scope", refusal));
-        pins.address("scope", scope);
+    fn locates_the_account_scope(variable: &str) {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            return;
+        };
+        let scope = prepare_scope(&image).unwrap_or_else(|refusal| refused(variable, "scope", refusal));
+        Pins::open(&image, "modal.functions.scope").address("host_key", scope);
+    }
 
-        let a = prepare_avatars(&image).unwrap_or_else(|refusal| refused("avatars", refusal));
-        pins.address("avatars.session", a.session);
-        pins.address("avatars.url", a.url);
-        pins.address("avatars.image", a.image);
-        pins.address("avatars.image_flag", a.image_flag);
-        pins.address("avatars.new", a.new);
-        pins.address("avatars.source", a.source);
-        pins.address("avatars.into_any", a.into_any);
-        pins.pin("avatars.size_index_offset", Offset(a.size));
+    fn locates_the_native_avatars(variable: &str) {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            return;
+        };
+        let a = prepare_avatars(&image).unwrap_or_else(|refusal| refused(variable, "avatars", refusal));
+        let mut pins = Pins::open(&image, "modal.functions.avatars");
+        pins.address("session", a.session);
+        pins.address("url", a.url);
+        pins.address("image", a.image);
+        pins.address("image_flag", a.image_flag);
+        pins.address("new", a.new);
+        pins.address("source", a.source);
+        pins.address("into_any", a.into_any);
+        pins.pin("size_index_offset", Offset(a.size));
+    }
 
-        let p = prepare_profile(&image, call.api, &api_callers).unwrap_or_else(|refusal| refused("profile", refusal));
-        pins.pin("profile.slot_offset", Offset(p.slot));
-        pins.address("profile.context", p.context);
-        pins.pin("profile.flag_offset", Offset(p.flag));
-        pins.address("profile.wrapper", p.wrapper);
-        pins.address("profile.drop", profile_drop(&p).unwrap());
+    fn locates_the_tooltip_fields(variable: &str) {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            return;
+        };
+        let Tooltip { text, position } =
+            prepare_tooltip(&image).unwrap_or_else(|refusal| refused(variable, "tooltip", refusal));
+        let mut pins = Pins::open(&image, "modal.functions.tooltip");
+        pins.pin("text_offset", Offset(text));
+        pins.pin("position_offset", Offset(position));
+    }
 
-        let i = prepare_inputs(&image, entity.lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
-        pins.address("inputs.lookup", i.lookup.function);
-        pins.address("inputs.field_new", i.field_new);
-        pins.address("inputs.field_value", i.field_value);
-        pins.address("inputs.input_new", i.input_new);
-        pins.address("inputs.input_child", i.input_child);
-        pins.pin("inputs.value_offset", Offset(i.value_at));
-        pins.pin("inputs.field_size", Size(i.field_size));
-        pins.pin(
-            "inputs.input_size",
-            Size(text_input_size(&image, i.input_child).unwrap()),
-        );
+    fn locates_the_text_inputs(variable: &str) {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            return;
+        };
+        let lookup = entity(variable, &image).lookup;
+        let i = prepare_inputs(&image, lookup).unwrap_or_else(|refusal| refused(variable, "inputs", refusal));
+        let mut pins = Pins::open(&image, "modal.functions.inputs");
+        pins.address("lookup", i.lookup.function);
+        pins.address("field_new", i.field_new);
+        pins.address("field_value", i.field_value);
+        pins.address("input_new", i.input_new);
+        pins.address("input_child", i.input_child);
+        pins.pin("value_offset", Offset(i.value_at));
+        pins.pin("field_size", Size(i.field_size));
+        pins.pin("input_size", Size(text_input_size(&image, i.input_child).unwrap()));
+        let setter =
+            prepare_placeholder(&image, &i).unwrap_or_else(|refusal| refused(variable, "placeholder", refusal));
+        Pins::open(&image, "modal.placeholder").address("setter", setter);
+    }
+
+    fn locates_the_profile_opener(variable: &str) {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            return;
+        };
+        let api = app_api(variable, "profile", &image);
+        let p = prepare_profile(&image, api, &image.callers(api))
+            .unwrap_or_else(|refusal| refused(variable, "profile", refusal));
+        let mut pins = Pins::open(&image, "modal.functions.profile");
+        pins.pin("slot_offset", Offset(p.slot));
+        pins.address("context", p.context);
+        pins.pin("flag_offset", Offset(p.flag));
+        pins.address("wrapper", p.wrapper);
+        pins.address("drop", profile_drop(&p).unwrap());
+    }
+
+    fn locates_the_view_modal(variable: &str) {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            return;
+        };
+        let api = app_api(variable, "views", &image);
+        let basics = super::super::locate::basics(&image, anchor(&image, b"set-devmode").unwrap()).unwrap();
+        let v = prepare_views(&image, api, &image.callers(api), basics.into_any)
+            .unwrap_or_else(|refusal| refused(variable, "views", refusal));
+        let mut pins = Pins::open(&image, "modal.functions.views");
+        pins.pin("open_offset", Offset(v.open));
+        pins.pin("close_offset", Offset(v.close));
+        pins.address("upgrade", v.upgrade);
+        pins.address("modal_new", v.modal_new);
+        pins.address("modal_child", v.modal_child);
+        pins.address("modal_any", v.modal_any);
+        let (_, modal_size) = modal_into_any(&image, abi(&image).1).unwrap();
+        pins.pin("modal_size", Size(modal_size));
+        pins.pin("on_close_offset", Offset(v.on_close));
     }
 
     #[test]
@@ -3948,13 +4013,83 @@ mod tests {
     }
 
     #[test]
-    fn locates_modal_functions() {
-        locates("EQUICORD_TEST_PE");
+    fn locates_the_windows_settings_section_parts() {
+        locates_the_settings_section_parts("EQUICORD_TEST_PE");
     }
 
     #[test]
-    fn locates_linux_modal_functions() {
-        locates("EQUICORD_TEST_ELF");
+    fn locates_the_linux_settings_section_parts() {
+        locates_the_settings_section_parts("EQUICORD_TEST_ELF");
+    }
+
+    #[test]
+    fn locates_the_windows_confirm_modal() {
+        locates_the_confirm_modal("EQUICORD_TEST_PE");
+    }
+
+    #[test]
+    fn locates_the_linux_confirm_modal() {
+        locates_the_confirm_modal("EQUICORD_TEST_ELF");
+    }
+
+    #[test]
+    fn locates_the_windows_account_scope() {
+        locates_the_account_scope("EQUICORD_TEST_PE");
+    }
+
+    #[test]
+    fn locates_the_linux_account_scope() {
+        locates_the_account_scope("EQUICORD_TEST_ELF");
+    }
+
+    #[test]
+    fn locates_the_windows_native_avatars() {
+        locates_the_native_avatars("EQUICORD_TEST_PE");
+    }
+
+    #[test]
+    fn locates_the_linux_native_avatars() {
+        locates_the_native_avatars("EQUICORD_TEST_ELF");
+    }
+
+    #[test]
+    fn locates_the_windows_tooltip_fields() {
+        locates_the_tooltip_fields("EQUICORD_TEST_PE");
+    }
+
+    #[test]
+    fn locates_the_linux_tooltip_fields() {
+        locates_the_tooltip_fields("EQUICORD_TEST_ELF");
+    }
+
+    #[test]
+    fn locates_the_windows_text_inputs() {
+        locates_the_text_inputs("EQUICORD_TEST_PE");
+    }
+
+    #[test]
+    fn locates_the_linux_text_inputs() {
+        locates_the_text_inputs("EQUICORD_TEST_ELF");
+    }
+
+    #[test]
+    fn locates_the_windows_profile_opener() {
+        locates_the_profile_opener("EQUICORD_TEST_PE");
+    }
+
+    #[test]
+    fn locates_the_linux_profile_opener() {
+        locates_the_profile_opener("EQUICORD_TEST_ELF");
+    }
+
+    #[test]
+    fn locates_the_windows_view_modal() {
+        locates_the_view_modal("EQUICORD_TEST_PE");
+    }
+
+    #[test]
+    fn locates_the_linux_view_modal() {
+        locates_the_view_modal("EQUICORD_TEST_ELF");
     }
 
     #[test]
@@ -3995,23 +4130,6 @@ mod tests {
                 .collect();
             assert!(!refs.is_empty(), "{path}");
             pins.addresses(name, refs.into_iter().map(|at| image.base + at));
-        }
-    }
-
-    #[test]
-    fn locates_the_placeholder_setter() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
-            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
-                continue;
-            };
-            let m = modals(
-                &image,
-                image.function_start(anchor(&image, b"set-devmode").unwrap()).unwrap(),
-            )
-            .unwrap();
-            let inputs = prepare_inputs(&image, m.entity.unwrap().lookup).unwrap();
-            let setter = prepare_placeholder(&image, &inputs).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
-            Pins::open(&image, "modal.placeholder").address("setter", setter);
         }
     }
 }

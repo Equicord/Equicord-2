@@ -498,7 +498,7 @@ fn lock_target(dir: &Path) -> Result<File, ImageError> {
     }
 }
 
-fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<TestRun, String> {
+fn test_command(repo: &Path, images: &[Image], test_args: &[OsString]) -> Command {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let mut command = Command::new(cargo);
     command
@@ -514,9 +514,15 @@ fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<Te
             command.env_remove(name);
         }
     }
+    command.env_remove(ENV_VAR);
     for image in images {
         command.env(image.target.os.test_variable(), &image.binary);
     }
+    command
+}
+
+fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<TestRun, String> {
+    let mut command = test_command(repo, images, test_args);
     let mut child = command.spawn().map_err(|err| format!("could not start cargo: {err}"))?;
     let mut summary: Option<Summary> = None;
     let mut read_error = None;
@@ -924,6 +930,33 @@ mod tests {
                 "Remove-Item Env:EQUICORD_TEST_ELF -ErrorAction SilentlyContinue",
                 "Remove-Item Env:EQUICORD_TEST_MACHO -ErrorAction SilentlyContinue",
             ]
+        );
+    }
+
+    #[test]
+    fn the_loader_tests_do_not_get_the_manifest_address() {
+        let image = Image {
+            target: Target {
+                os: Os::Linux,
+                arch: Arch::X64,
+            },
+            version: read_package(
+                answer("https://packages.invalid/full.distro").as_bytes(),
+                &mut Masker::new(Masking::Off, Vec::new()),
+            )
+            .unwrap()
+            .version,
+            binary: PathBuf::from("/images/discord-phoenix"),
+        };
+        let command = test_command(Path::new("repo"), &[image], &[]);
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = command.get_envs().collect();
+        assert!(
+            envs.contains(&("EQUICORD_IMAGES_MANIFEST_URL".as_ref(), None)),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&("EQUICORD_TEST_ELF".as_ref(), Some("/images/discord-phoenix".as_ref()))),
+            "{envs:?}"
         );
     }
 

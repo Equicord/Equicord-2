@@ -55,6 +55,16 @@ failure.
   Only those lines go to stdout, with an unset line for a target that was not
   fetched. Progress and the summary go to stderr.
 
+## Daily run
+
+`.github/workflows/images.yml` runs the tool every day and on demand, on a
+Windows runner with `dev` checked out and `EQUICORD_SURVEY_PINS=1`, so a build
+that has a pin file is checked against it and a new build is surveyed. The
+address comes from the repository secret `EQUICORD_IMAGES_MANIFEST_URL`, and a
+repository without that secret skips the run with a line that says so. Under
+GitHub Actions the tool registers every address it requests as a secret before
+it uses it, so the public log never shows one. A failed run is the alert.
+
 ## What it checks
 
 Each package goes to `phoenix-images/<platform>-<arch>/` in the repository

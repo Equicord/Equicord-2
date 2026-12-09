@@ -57,13 +57,19 @@ failure.
 
 ## Daily run
 
-`.github/workflows/images.yml` runs the tool every day and on demand, on a
-Windows runner with `dev` checked out and `EQUICORD_SURVEY_PINS=1`, so a build
-that has a pin file is checked against it and a new build is surveyed. The
-address comes from the repository secret `EQUICORD_IMAGES_MANIFEST_URL`, and a
-repository without that secret skips the run with a line that says so. Under
-GitHub Actions the tool registers every address it requests as a secret before
-it uses it, so the public log never shows one. A failed run is the alert.
+`.github/workflows/images.yml` runs the tool every day and on demand. GitHub
+only runs a scheduled or manual workflow that is on the default branch, so it
+starts once the file is on `main`. It uses a Windows runner with `dev` checked
+out and `EQUICORD_SURVEY_PINS=1`, so a build that has a pin file is checked
+against it and a new build is surveyed. A survey fails only where a locator
+breaks or a test needs a by-hand value. An optional locator that comes back
+empty still passes, so read the survey lines of a new build.
+
+The address comes from the repository secret `EQUICORD_IMAGES_MANIFEST_URL`.
+Without it the run fails on Equicord/Equicord-2 and skips with a line that says
+so anywhere else. Under GitHub Actions the tool registers the manifest and
+package addresses as secrets before it requests them, and the loader tests it
+starts do not get the address. A failed run is the alert.
 
 ## What it checks
 

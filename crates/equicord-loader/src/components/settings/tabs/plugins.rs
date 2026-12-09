@@ -1495,7 +1495,12 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
         let short_key = setting.key.rsplit('.').next().unwrap_or(setting.key);
         return match bridge::render_ui(plugin_name, short_key) {
             Some(tree) => render_ui_node(g, plugin_name, short_key, &tree),
-            None => g.div(),
+            None => g.text(
+                intern(format!("Enable {plugin_name} to configure this section.")),
+                13.0,
+                0.0,
+                MUTED,
+            ),
         };
     }
     let value = setting.value();

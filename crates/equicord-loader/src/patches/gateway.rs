@@ -206,8 +206,8 @@ extern "C-unwind" fn push_fg_detour(queue: *mut u8, text: *mut [usize; 3]) {
 
 fn should_intercept_at_encode(bytes: &[u8]) -> bool {
     // Foreground commands already ran through `push_fg_detour`; intercept protocol frames
-    // (HEARTBEAT=1, IDENTIFY=2, RESUME=6) and background queue commands (30, 38) here.
-    matches!(gateway::outbound_op(bytes), Some(1 | 2 | 6 | 30 | 38))
+    // (HEARTBEAT=1, IDENTIFY=2, PRESENCE_UPDATE=3, RESUME=6) and background queue commands (30, 38) here.
+    matches!(gateway::outbound_op(bytes), Some(1 | 2 | 3 | 6 | 30 | 38))
 }
 
 #[cfg(target_arch = "aarch64")]

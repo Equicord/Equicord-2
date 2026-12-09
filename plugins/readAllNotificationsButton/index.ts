@@ -26,10 +26,18 @@ function buildButtonMeta(compact: boolean): Omit<Equicord.UiSlotMeta, "onClick">
         tooltip: "Read All",
         color: "default",
         showLabel: compact,
-        node: compact
-            ? { type: "button", id: "read-all", label: "Read All", size: "small", variant: "secondary", action: "ack" }
-            : undefined,
+        node: null,
     };
+}
+
+function mountButton(compact: boolean): void {
+    removeBtn?.();
+    removeBtn = undefined;
+    if (!running) return;
+    removeBtn = ui.serverList.add("read-all", {
+        ...buildButtonMeta(compact),
+        onClick: readAll,
+    });
 }
 
 const settings = definePluginSettings({
@@ -38,8 +46,8 @@ const settings = definePluginSettings({
         default: false,
         description: "Show a small text button instead of a server list icon",
         onChange(value) {
-            if (removeBtn) {
-                ui.serverList.update("read-all", buildButtonMeta(Boolean(value)));
+            if (running) {
+                mountButton(Boolean(value));
             }
         },
     },
@@ -132,10 +140,7 @@ definePlugin({
     start() {
         running = true;
         removeStyle = styles.register(STYLE_ID, STYLE_CSS);
-        removeBtn = ui.serverList.add("read-all", {
-            ...buildButtonMeta(Boolean(settings.store.compact)),
-            onClick: readAll,
-        });
+        mountButton(Boolean(settings.store.compact));
     },
 
     stop() {

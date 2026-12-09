@@ -38,6 +38,7 @@ static ASSETS: [(&str, &[u8]); 13] = [
 // Images fetched at run time, such as plugin author avatars.
 static RUNTIME: RwLock<Vec<(&str, &[u8])>> = RwLock::new(Vec::new());
 static LOAD: AtomicUsize = AtomicUsize::new(0);
+static MANA_LOAD: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATE: AtomicUsize = AtomicUsize::new(0);
 static LOADED: AtomicBool = AtomicBool::new(false);
 
@@ -58,6 +59,8 @@ fn remap_color_sighted_asset(req: &[u8]) -> Option<&'static [u8]> {
             | b"mana/status-dnd.svg"
             | b"mana/status-offline.svg"
             | b"mana/status-streaming.svg"
+            | b"mana/status-invisible.svg"
+            | b"mana/status-online-mobile.svg"
     ) && settings_model::get_or("plugins.ColorSighted.enabled", false)
     {
         Some(STATUS_ONLINE_SVG)
@@ -182,6 +185,54 @@ unsafe extern "C" fn eq_artwork_load(
     unsafe { crate::utils::arm64::call_sret(tramp, sret.cast(), [path as usize, len, 0, 0, 0, 0, 0, 0]) }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+unsafe extern "C" fn mana_load(sret: *mut Loaded, path: *const u8, len: usize) -> *mut Loaded {
+    // SAFETY: host passes a valid UTF-8 asset path slice.
+    let req = unsafe { std::slice::from_raw_parts(path, len) };
+    let original: unsafe extern "C" fn(*mut Loaded, *const u8, usize) -> *mut Loaded =
+        unsafe { core::mem::transmute(MANA_LOAD.load(Ordering::Acquire)) };
+    if let Some(remapped) = remap_color_sighted_asset(req) {
+        return unsafe { original(sret, remapped.as_ptr(), remapped.len()) };
+    }
+    unsafe { original(sret, path, len) }
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_mana_artwork_entry",
+    "_eq_mana_artwork_entry:",
+    "mov x2, x8",
+    "b _eq_mana_artwork_load",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn eq_mana_artwork_entry();
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+unsafe extern "C" fn eq_mana_artwork_load(
+    path: *const u8,
+    len: usize,
+    sret: *mut Loaded,
+) -> crate::utils::arm64::Pair {
+    // SAFETY: host passes a valid UTF-8 asset path slice.
+    let req = unsafe { std::slice::from_raw_parts(path, len) };
+    let tramp = MANA_LOAD.load(Ordering::Acquire);
+    if let Some(remapped) = remap_color_sighted_asset(req) {
+        return unsafe {
+            crate::utils::arm64::call_sret(
+                tramp,
+                sret.cast(),
+                [remapped.as_ptr() as usize, remapped.len(), 0, 0, 0, 0, 0, 0],
+            )
+        };
+    }
+    // SAFETY: the hook trampoline shares the asset loader's ABI (sret in x8, path/len in x0/x1).
+    unsafe { crate::utils::arm64::call_sret(tramp, sret.cast(), [path as usize, len, 0, 0, 0, 0, 0, 0]) }
+}
+
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn add(path: &'static str, bytes: &'static [u8]) {
     if let Ok(mut runtime) = RUNTIME.write() {
@@ -198,5 +249,22 @@ pub fn prepare(image: &Image, allocator: usize) -> Result<(), String> {
     let entry = eq_artwork_entry as *const () as usize;
     // SAFETY: this is the native asset loader, matched by bundle identity and call shape.
     unsafe { Hook::install(loader, entry, &LOAD) }?;
+    // Also hook the separate `mana` asset bundle (`mana/status-*.svg`) for ColorSighted.
+    if let Ok(mana_loader) = gpui::mana_asset_loader(image) {
+        if mana_loader != loader {
+            #[cfg(not(target_arch = "aarch64"))]
+            let mana_entry = mana_load as *const () as usize;
+            #[cfg(target_arch = "aarch64")]
+            let mana_entry = eq_mana_artwork_entry as *const () as usize;
+            // SAFETY: same GPUI `AssetSource::load` ABI on the `mana` bundle.
+            if let Ok(hook) = unsafe { Hook::install(mana_loader, mana_entry, &MANA_LOAD) } {
+                std::mem::forget(hook);
+                crate::log(&format!(
+                    "artwork: hooked mana asset loader at {:#x} for ColorSighted",
+                    mana_loader - image.base
+                ));
+            }
+        }
+    }
     Ok(())
 }

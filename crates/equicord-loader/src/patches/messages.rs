@@ -376,7 +376,9 @@ extern "C" fn edit(
             if body.is_null() || (!sending && method_code != PATCH) || custom_body {
                 return false;
             }
-            if sending && FLAGGED.lock().map_or(true, |flagged| flagged.is_empty()) {
+            let has_flagged = FLAGGED.lock().is_ok_and(|flagged| !flagged.is_empty());
+            let has_cancelled = CANCELLED.lock().is_ok_and(|cancelled| !cancelled.is_empty());
+            if sending && !has_flagged && !has_cancelled {
                 return false;
             }
         }
@@ -422,9 +424,27 @@ extern "C" fn edit(
 
         let mut dirty = false;
 
-        // Apply any flags queued by onBeforeMessageSend for this POST /channels/<id>/messages.
-        if let (Some((_, None)), Some(ref mut payload)) = (valid_message_route, json.as_mut()) {
+        // Refuse any POST /channels/<id>/messages cancelled by onBeforeMessageSend / commands
+        // and apply any flags queued by onBeforeMessageSend.
+        if let (Some((ch_str, None)), Some(ref mut payload)) = (valid_message_route, json.as_mut()) {
             let nonce = payload["nonce"].as_str().and_then(|nonce| nonce.parse::<u64>().ok());
+            let ch_u64 = ch_str.parse::<u64>().ok();
+            let is_cancelled = CANCELLED.lock().ok().is_some_and(|mut cancelled| {
+                if let Some(at) = cancelled
+                    .iter()
+                    .position(|&(c, n)| Some(n) == nonce && (ch_u64.is_none() || Some(c) == ch_u64))
+                {
+                    cancelled.remove(at);
+                    true
+                } else {
+                    false
+                }
+            });
+            if is_cancelled {
+                log("messages: refused cancelled send at HTTP layer");
+                *out = [1, &REFUSED as *const FutureVtable as usize];
+                return true;
+            }
             let flags = FLAGGED.lock().ok().and_then(|mut flagged| {
                 let at = flagged.iter().position(|&(other, _)| Some(other) == nonce)?;
                 Some(flagged.remove(at).1)

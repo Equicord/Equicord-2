@@ -247,8 +247,8 @@ fn rebuild_theme(orig: *const ManaTheme) -> *mut ManaTheme {
     let luma = 0.2126 * primary_rgb[0] + 0.7152 * primary_rgb[1] + 0.0722 * primary_rgb[2];
     let base_theme: u8 = if luma > 0.52 {
         1 // Light
-    } else if luma < 0.04 {
-        2 // Onyx / AMOLED
+    } else if luma < 0.14 {
+        2 // Onyx / rich dark base so dark themes (e.g. ClientTheme dark red) stay deep, not washed out
     } else {
         3 // Darker (default dark)
     };
@@ -263,13 +263,18 @@ fn rebuild_theme(orig: *const ManaTheme) -> *mut ManaTheme {
 
     // 1. Run Phoenix's native OKLab `Palette::mix(&base_palette, &mix_spec)` when background colors are provided.
     if pal.bg_primary_rgb.is_some() || pal.bg_secondary_rgb.is_some() {
+        let (primary_pct, secondary_pct) = if luma < 0.20 {
+            (175.0, 195.0)
+        } else {
+            (120.0, 140.0)
+        };
         let spec = MixSpec {
             mode: 1,
             strength: 5.0,
             primary_rgb: rgb_f32_to_u24(primary_rgb),
             secondary_rgb: rgb_f32_to_u24(secondary_rgb),
-            primary_pct: 120.0,   // ~55% OKLab blend — vibrant while preserving contrast hierarchy
-            secondary_pct: 140.0, // ~58% OKLab blend
+            primary_pct,
+            secondary_pct,
         };
         let mut mixed = custom_static.palette;
         // SAFETY: `Palette::mix` takes `(x0=&base, x1=&spec, x8=*mut Palette)` and initializes `mixed`.

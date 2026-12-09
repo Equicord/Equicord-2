@@ -4,6 +4,7 @@ const mutedGuilds = new Set<string>();
 const voiceParticipants = new Map<string, Map<string, { channelId: string; streaming: boolean }>>();
 const stageGuilds = new Set<string>();
 let removeSlot: (() => void) | null = null;
+let running = false;
 
 function applyGuildSetting(entry: any): void {
     const guildId = entry?.guild_id;
@@ -51,22 +52,47 @@ function getActiveMutedServers(): Array<{ guildId: string; name: string; voiceCo
     return out.sort((a, b) => b.voiceCount - a.voiceCount || a.name.localeCompare(b.name));
 }
 
-function refreshBadge(): void {
-    if (!removeSlot) return;
+function onBadgeClick(): void {
     const active = getActiveMutedServers();
+    if (!active.length) {
+        native.showToast?.("No muted servers currently have voice or stage activity.", "info");
+        return;
+    }
+    const lines = active.map(g => {
+        const parts: string[] = [];
+        if (g.voiceCount > 0) parts.push(`${g.voiceCount} in VC`);
+        if (g.streams > 0) parts.push(`${g.streams} streaming`);
+        if (g.hasStage) parts.push("Stage live");
+        return `• ${g.name}: ${parts.join(", ")}`;
+    });
+    ui.modals.alert(`Active Muted Servers (${active.length})`, lines.join("\n"));
+}
+
+function refreshBadge(): void {
+    if (!running) return;
+    const active = getActiveMutedServers();
+    if (active.length === 0) {
+        removeSlot?.();
+        removeSlot = null;
+        return;
+    }
     const totalVoice = active.reduce((sum, g) => sum + g.voiceCount, 0);
     const hasStream = active.some(g => g.streams > 0);
-    ui.serverList.update("muted-servers-activity-badge", {
-        label: active.length ? `${active.length}` : "",
-        tooltip: active.length
-            ? `Active muted servers (${active.length}): ${active.slice(0, 3).map(g => `${g.name} (${g.voiceCount})`).join(", ")}`
-            : "No activity in muted servers",
-        active: active.length > 0,
-        color: hasStream ? "brand" : active.length > 0 ? "positive" : "muted",
+    const meta: Equicord.UiSlotMeta = {
+        label: `${active.length}`,
+        tooltip: `Active muted servers (${active.length}): ${active.slice(0, 3).map(g => `${g.name} (${g.voiceCount})`).join(", ")}`,
+        active: true,
+        color: hasStream ? "brand" : "default",
         icon: "icons/VoiceNormal.svg",
-        showLabel: active.length > 0,
+        showLabel: true,
         totalVoice,
-    });
+        onClick: onBadgeClick,
+    };
+    if (!removeSlot) {
+        removeSlot = ui.serverList.add("muted-servers-activity-badge", meta);
+    } else {
+        ui.serverList.update("muted-servers-activity-badge", meta);
+    }
 }
 
 definePlugin({
@@ -76,6 +102,7 @@ definePlugin({
     authors: [{ name: "NiNoX", id: "123435354958200833" }],
 
     start() {
+        running = true;
         mutedGuilds.clear();
         voiceParticipants.clear();
         stageGuilds.clear();
@@ -91,32 +118,11 @@ definePlugin({
             }
         }
 
-        removeSlot = ui.serverList.add("muted-servers-activity-badge", {
-            icon: "icons/VoiceNormal.svg",
-            label: "",
-            tooltip: "No activity in muted servers",
-            active: false,
-            color: "muted",
-            onClick() {
-                const active = getActiveMutedServers();
-                if (!active.length) {
-                    native.showToast?.("No muted servers currently have voice or stage activity.", "info");
-                    return;
-                }
-                const lines = active.map(g => {
-                    const parts: string[] = [];
-                    if (g.voiceCount > 0) parts.push(`${g.voiceCount} in VC`);
-                    if (g.streams > 0) parts.push(`${g.streams} streaming`);
-                    if (g.hasStage) parts.push("Stage live");
-                    return `• ${g.name}: ${parts.join(", ")}`;
-                });
-                ui.modals.alert(`Active Muted Servers (${active.length})`, lines.join("\n"));
-            },
-        });
         refreshBadge();
     },
 
     stop() {
+        running = false;
         removeSlot?.();
         removeSlot = null;
         mutedGuilds.clear();

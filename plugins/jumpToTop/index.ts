@@ -32,8 +32,16 @@ async function jumpToTop(channelId?: string, guildId?: string) {
         // Fallback to Discord's instant top snowflake (channelId) matching upstream
     }
     const targetMessageId = first || channelId;
-    const guild = guildId || ch?.guild_id || "@me";
-    native.openExternal(`discord://-/channels/${guild}/${channelId}/${targetMessageId}`);
+    let guild = guildId || ch?.guild_id;
+    if (!guild) {
+        try {
+            const { body: chData } = await RestAPI.get<{ guild_id?: string | null; }>({ url: `/channels/${channelId}` });
+            if (typeof chData?.guild_id === "string" && chData.guild_id) guild = chData.guild_id;
+        } catch {
+            // DM or unreachable channel
+        }
+    }
+    native.openExternal(`discord://-/channels/${guild || "@me"}/${channelId}/${targetMessageId}`);
 }
 
 function showError(error: unknown) {

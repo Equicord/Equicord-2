@@ -32,6 +32,8 @@ const ENTRY_SIZE: usize = 0x210;
 #[cfg(target_arch = "aarch64")]
 const ITEM_OFFSET: usize = 0x20;
 #[cfg(target_arch = "aarch64")]
+const SUBMENU_ITEM_OFFSET: usize = 0x30;
+#[cfg(target_arch = "aarch64")]
 const ITEM_LABEL_OFFSET: usize = 0x90;
 #[cfg(target_arch = "aarch64")]
 const ITEM_SIZE: usize = 0x1e0;
@@ -199,16 +201,39 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
         labels.iter().any(|l| l.to_ascii_lowercase().contains(&n))
     };
 
-    if has("Copy Message Link") || has("Copy Message ID") || has("Mark Unread") || has("Copy Text") {
+    if has("Copy Message Link")
+        || has("Copy Message ID")
+        || has("Mark Unread")
+        || has("Copy Text")
+        || has("Pin Message")
+        || has("Unpin Message")
+        || has("Delete Message")
+        || has("Edit Message")
+        || has("Add Reaction")
+        || (has("Reply") && has("Forward"))
+    {
         return Some("message");
     }
-    if has("Copy Image") || has("Save Image") || has("Copy Image Link") || has("Open Image") {
+    if has("Copy Image")
+        || has("Save Image")
+        || has("Save Image As")
+        || has("Save Image As...")
+        || has("Copy Image Link")
+        || has("Copy Image Address")
+        || has("Open Image")
+        || (has("Open Link") && has("Copy Link") && !has("Reply"))
+    {
         return Some("image-context");
     }
-    if has("Copy Role ID") || has("Edit Role") || has("Delete Role") {
+    if has("Copy Role ID") || has("Edit Role") || has("Delete Role") || has("View Server as Role") {
         return Some("dev-context");
     }
-    if has("Copy Category ID") || has("Edit Category") || has("Delete Category") {
+    if has("Copy Category ID")
+        || has("Edit Category")
+        || has("Delete Category")
+        || has("Collapse Category")
+        || has("Collapse All Categories")
+    {
         return Some("channel-category-context");
     }
     if has("Copy Channel ID")
@@ -217,6 +242,9 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
         || has("Edit Channel")
         || has("Delete Channel")
         || has("Duplicate Channel")
+        || has("Close DM")
+        || has("Leave Group")
+        || (has("Mark As Read") && (has("Notification Settings") || has("Invite People") || has("Create Invite")) && !has("Server Settings"))
     {
         return Some("channel-context");
     }
@@ -227,6 +255,11 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
         || has("Unmute Server")
         || has("Create Channel")
         || has("Create Category")
+        || has("Hide Muted Channels")
+        || has("Edit Server Profile")
+        || has("Folder Settings")
+        || has("Mark Folder As Read")
+        || has("Collapse Folder")
     {
         return Some("guild-context");
     }
@@ -242,7 +275,8 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
     if has("Copy User ID")
         || has("Remove Friend")
         || has("Add Friend")
-        || (has("Profile") && (has("Message") || has("Mention") || has("Block") || has("Ignore") || has("Call")))
+        || has("Change Nickname")
+        || (has("Profile") && (has("Message") || has("Mention") || has("Block") || has("Ignore") || has("Call") || has("Roles")))
         || has_sub("Copy User ID")
     {
         return Some("user-context");
@@ -270,7 +304,13 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
     if has("Accept Quest") || has("Claim Reward") || has("Copy Quest Link") || has("Hide Quest") {
         return Some("quests-entry");
     }
-    if has("Favorite Sound") || has("Unfavorite Sound") || has("Play Sound") || has("Sound Volume") {
+    if has("Favorite Sound")
+        || has("Unfavorite Sound")
+        || has("Play Sound")
+        || has("Sound Volume")
+        || has("Send Sound")
+        || has("Copy Sound")
+    {
         return Some("sound-button-context");
     }
     if has("Toggle Detection") || has("Remove Game") || has("Toggle Overlay") {
@@ -286,7 +326,11 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
     {
         return Some("account");
     }
-    if has("User Settings") || has("Log Out") || (has("Appearance") && has("Voice & Video")) {
+    if has("User Settings")
+        || has("Log Out")
+        || (has("Appearance") && has("Voice & Video"))
+        || (has("My Account") && has("Profiles"))
+    {
         return Some("user-settings-cog");
     }
     if has("Spellcheck")
@@ -303,7 +347,7 @@ fn target_matches_menu(menu_target: &str, entry_target: &str) -> bool {
         "message" => matches!(entry_target, "message" | "" | "message-actions"),
         "user-context" => matches!(
             entry_target,
-            "user-context" | "user-profile-actions" | "user-profile-overflow-menu"
+            "user-context" | "user-profile-actions" | "user-profile-overflow-menu" | "gdm-context"
         ),
         "channel-category-context" => {
             matches!(entry_target, "channel-category-context" | "channel-context")
@@ -312,7 +356,7 @@ fn target_matches_menu(menu_target: &str, entry_target: &str) -> bool {
             entry_target,
             "channel-context" | "channel-category-context" | "gdm-context" | "thread-context"
         ),
-        "guild-context" => matches!(entry_target, "guild-context" | "guild-header-popout"),
+        "guild-context" => matches!(entry_target, "guild-context" | "guild-header-popout" | "folder-context"),
         "image-context" => matches!(entry_target, "image-context" | "attachment-context"),
         "dev-context" => matches!(
             entry_target,
@@ -360,8 +404,13 @@ unsafe fn read_menu_labels(vec: *const RawVecMenuEntry) -> Vec<String> {
     for i in 0..v.len.min(64) {
         let entry = unsafe { v.ptr.add(i * ENTRY_SIZE) };
         let disc = unsafe { entry.cast::<u64>().read_unaligned() };
-        if disc == 2 {
-            let label_ptr = unsafe { entry.add(ITEM_OFFSET + ITEM_LABEL_OFFSET) };
+        let item_offset = match disc {
+            2 => Some(ITEM_OFFSET),
+            0 | 1 | 3 => Some(SUBMENU_ITEM_OFFSET),
+            _ => None,
+        };
+        if let Some(off) = item_offset {
+            let label_ptr = unsafe { entry.add(off + ITEM_LABEL_OFFSET) };
             if let Some(label) = unsafe { read_shared_string(label_ptr) } {
                 labels.push(label);
             }
@@ -663,6 +712,24 @@ fn locate_menu_from_entries_arm64(image: &Image, menu_from: usize) -> Result<usi
             matches.len()
         ));
     };
+    // `Menu::from_entries` (24 callers) immediately delegates to the universal inner menu
+    // builder (56 callers, including direct message/channel/guild/user/image/role/folder/sound
+    // popup menus) with the exact same `(x0 = &mut Vec<MenuEntry>, x8 = sret)` ABI. Prefer the
+    // inner builder when uniquely identifiable as the first non-helper callee (`>= 0x40` bytes).
+    if let Some((from, to)) = image.function_bounds(menu_from_entries) {
+        let inner = image
+            .calls_in(from, to)
+            .into_iter()
+            .map(|(_, raw)| unwrap_arm64_tail(image, raw))
+            .find(|&callee| {
+                image
+                    .function_bounds(callee)
+                    .is_some_and(|(cf, ct)| cf == callee && ct.saturating_sub(cf) >= 0x40)
+            });
+        if let Some(inner_builder) = inner {
+            return Ok(inner_builder);
+        }
+    }
     Ok(menu_from_entries)
 }
 

@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, messages, stores, ui, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, messages, stores, ui, native, RestAPI } = equicord;
 
 const embedUrlRe = /(?:youtube\.com\/(?:embed\/|shorts\/|watch\?(?:[^#]*&)?v=)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
 
@@ -182,7 +182,21 @@ function prefetchBranding(videoId: string, channelId?: string, messageId?: strin
 }
 
 async function toggleMessageDearrow(channelId: string, messageId: string): Promise<void> {
-    const msg = stores.message(channelId, messageId);
+    let msg = stores.message(channelId, messageId);
+    if (!msg) {
+        try {
+            const res = await RestAPI.get<Record<string, any>[]>({
+                url: `/channels/${channelId}/messages`,
+                query: { around: messageId, limit: 1 },
+            });
+            if (Array.isArray(res.body)) {
+                msg = res.body.find(m => m?.id === messageId);
+            }
+        } catch {
+            // ignore
+        }
+    }
+    if (!active) return;
     if (!msg || !Array.isArray(msg.embeds)) {
         native.showToast?.("No YouTube embed on this message.", "info");
         return;

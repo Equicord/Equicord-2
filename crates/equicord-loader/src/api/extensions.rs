@@ -31,6 +31,12 @@ pub fn record_profile_user(user_id: u64) {
 pub fn record_active_channel(channel_id: u64) {
     if is_snowflake(channel_id) {
         LAST_CHANNEL_ID.store(channel_id, Ordering::Relaxed);
+        if let Some(gid) = crate::api::state::channel_guild_id(channel_id) {
+            if is_snowflake(gid) {
+                LAST_GUILD_ID.store(gid, Ordering::Relaxed);
+            }
+        }
+        crate::api::state::hydrate_channel_async(channel_id);
     }
 }
 
@@ -38,6 +44,7 @@ pub fn record_active_channel(channel_id: u64) {
 pub fn record_active_guild(guild_id: u64) {
     if is_snowflake(guild_id) {
         LAST_GUILD_ID.store(guild_id, Ordering::Relaxed);
+        crate::api::state::hydrate_guild_async(guild_id);
     } else if guild_id == 0 || guild_id == u64::MAX {
         LAST_GUILD_ID.store(0, Ordering::Relaxed);
     }
@@ -54,6 +61,12 @@ pub fn record_hovered_message(message_id: u64, channel_id: u64, guild_id: u64) {
         LAST_GUILD_ID.store(guild_id, Ordering::Relaxed);
     } else if guild_id == u64::MAX {
         LAST_GUILD_ID.store(0, Ordering::Relaxed);
+    } else if is_snowflake(channel_id) {
+        if let Some(gid) = crate::api::state::channel_guild_id(channel_id) {
+            if is_snowflake(gid) {
+                LAST_GUILD_ID.store(gid, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -66,11 +79,21 @@ pub struct LiveUiContext {
 }
 
 pub fn live_context() -> LiveUiContext {
+    let channel_id = LAST_CHANNEL_ID.load(Ordering::Relaxed);
+    let mut guild_id = LAST_GUILD_ID.load(Ordering::Relaxed);
+    if guild_id == 0 && is_snowflake(channel_id) {
+        if let Some(gid) = crate::api::state::channel_guild_id(channel_id) {
+            if is_snowflake(gid) {
+                LAST_GUILD_ID.store(gid, Ordering::Relaxed);
+                guild_id = gid;
+            }
+        }
+    }
     LiveUiContext {
         user_id: LAST_PROFILE_USER_ID.load(Ordering::Relaxed),
         message_id: LAST_MESSAGE_ID.load(Ordering::Relaxed),
-        channel_id: LAST_CHANNEL_ID.load(Ordering::Relaxed),
-        guild_id: LAST_GUILD_ID.load(Ordering::Relaxed),
+        channel_id,
+        guild_id,
     }
 }
 

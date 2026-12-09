@@ -224,14 +224,18 @@ extern "C" fn eq_parent_detour(page: u32) -> u32 {
 }
 
 // The page's Debug impl, which the gear menu formats into each row's element id.
+// Newer Rust toolchains lower fieldless-enum Debug impls to a 4-arg space-delimited
+// helper `(formatter, table_ptr, table_len, offset) -> bool`; passing `0` as the 4th
+// arg works for both the 4-arg helper (writes the full space-free `id`) and the older
+// 3-arg `Formatter::write_str(formatter, ptr, len)` (which ignores the 4th register).
 extern "C" fn eq_page_name_detour(page: *const u8, formatter: usize) -> bool {
     // SAFETY: Phoenix passes a live page and Formatter, and the trampoline and
     // write_str use the host's ABI.
     unsafe {
         if let Some(&(_, id, _)) = PAGE_LABELS.get((*page).wrapping_sub(FIRST_PAGE) as usize) {
-            let write_str: extern "C" fn(usize, *const u8, usize) -> bool =
+            let write_str: extern "C" fn(usize, *const u8, usize, usize) -> bool =
                 transmute(WRITE_STR.load(Ordering::Relaxed));
-            return write_str(formatter, id.as_ptr(), id.len());
+            return write_str(formatter, id.as_ptr(), id.len(), 0);
         }
         let original: extern "C" fn(*const u8, usize) -> bool = transmute(PAGE_NAME_TRAMP.load(Ordering::Relaxed));
         original(page, formatter)

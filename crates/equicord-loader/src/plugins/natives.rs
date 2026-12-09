@@ -195,7 +195,22 @@ fn open_external(args: &Value) -> Result<Value, String> {
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
-            let _ = std::process::Command::new("/usr/bin/open")
+            // Keep discord:// deep links inside the running Phoenix .app bundle instead of
+            // letting LaunchServices route them to Discord Stable.
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            if url.to_ascii_lowercase().starts_with("discord://") {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(app_bundle) = exe
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|p| p.parent())
+                        .filter(|p| p.extension().is_some_and(|e| e == "app"))
+                    {
+                        cmd.arg("-a").arg(app_bundle);
+                    }
+                }
+            }
+            let _ = cmd
                 .arg(&url)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -486,6 +501,113 @@ fn show_item_in_folder(args: &Value) -> Result<Value, String> {
     Ok(Value::Bool(true))
 }
 
+#[cfg(target_os = "macos")]
+fn resolve_time_zone(args: &Value) -> Result<Value, String> {
+    use core::ffi::c_void;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const CF_EPOCH_OFFSET_SECS: f64 = 978_307_200.0; // 2001-01-01T00:00:00Z - 1970-01-01T00:00:00Z
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external: u8,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            s: *const c_void,
+            buf: *mut u8,
+            buf_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFTimeZoneCreateWithName(
+            alloc: *const c_void,
+            name: *const c_void,
+            try_abbrev: u8,
+        ) -> *const c_void;
+        fn CFTimeZoneCopyDefault() -> *const c_void;
+        fn CFTimeZoneGetName(tz: *const c_void) -> *const c_void;
+        fn CFTimeZoneGetSecondsFromGMT(tz: *const c_void, at: f64) -> f64;
+        fn CFTimeZoneCopyAbbreviation(tz: *const c_void, at: f64) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    unsafe fn cf_to_string(cf_str: *const c_void) -> Option<String> {
+        if cf_str.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 128];
+        if CFStringGetCString(cf_str, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) != 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            std::str::from_utf8(&buf[..len]).ok().map(str::to_owned)
+        } else {
+            None
+        }
+    }
+
+    let zone_arg = args[0].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let epoch_ms = args[1].as_f64().unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    });
+    let cf_at = (epoch_ms / 1000.0) - CF_EPOCH_OFFSET_SECS;
+
+    // SAFETY: CoreFoundation functions validate null arguments and return owned CF objects released below.
+    unsafe {
+        let tz = if let Some(name) = zone_arg {
+            let cf_name = CFStringCreateWithBytes(
+                core::ptr::null(),
+                name.as_ptr(),
+                name.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            if cf_name.is_null() {
+                return Ok(serde_json::json!({ "valid": false }));
+            }
+            let tz = CFTimeZoneCreateWithName(core::ptr::null(), cf_name, 1);
+            CFRelease(cf_name);
+            tz
+        } else {
+            CFTimeZoneCopyDefault()
+        };
+        if tz.is_null() {
+            return Ok(serde_json::json!({ "valid": false }));
+        }
+        let offset_secs = CFTimeZoneGetSecondsFromGMT(tz, cf_at);
+        let canonical = cf_to_string(CFTimeZoneGetName(tz)).unwrap_or_else(|| "UTC".to_owned());
+        let cf_abbr = CFTimeZoneCopyAbbreviation(tz, cf_at);
+        let abbr = cf_to_string(cf_abbr).unwrap_or_default();
+        if !cf_abbr.is_null() {
+            CFRelease(cf_abbr);
+        }
+        CFRelease(tz);
+        Ok(serde_json::json!({
+            "valid": true,
+            "timeZone": canonical,
+            "offsetSeconds": offset_secs.round() as i64,
+            "abbreviation": abbr,
+        }))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_time_zone(args: &Value) -> Result<Value, String> {
+    let zone = args[0].as_str().map(str::trim).unwrap_or("UTC");
+    if zone.is_empty() || zone.eq_ignore_ascii_case("UTC") || zone.eq_ignore_ascii_case("GMT") {
+        return Ok(serde_json::json!({
+            "valid": true,
+            "timeZone": "UTC",
+            "offsetSeconds": 0,
+            "abbreviation": "UTC",
+        }));
+    }
+    Ok(serde_json::json!({ "valid": false }))
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn toggle_devtools(_args: &Value) -> Result<Value, String> {
     Ok(Value::Bool(crate::plugins::devtools::toggle()))
@@ -501,6 +623,7 @@ pub fn register_os() {
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);
     register("getDebugInfo", get_debug_info);
+    register("resolveTimeZone", resolve_time_zone);
     #[cfg(any(windows, target_os = "macos"))]
     register("toggleDevTools", toggle_devtools);
 }

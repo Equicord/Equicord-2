@@ -117,13 +117,19 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
     }
 
     let g = Gpui;
+    let percent_100 = (u64::from(1.0f32.to_bits()) << 32) | 2;
+    let some_one_f32 = (u64::from(1.0f32.to_bits()) << 32) | 1;
+    let some_zero_f32 = (u64::from(0.0f32.to_bits()) << 32) | 1;
     let mut outer = g.style(g.flex_col(g.flex(g.div())), |style| {
-        style.width(1.0);
-        style.px::<2>(style.layout.gap, 4.0);
+        style.put(style.layout.size, [percent_100; 2]);
+        style.put(style.layout.flex_grow, some_one_f32);
+        style.px::<2>(style.layout.min_size, 0.0);
+        style.put(style.layout.overflow, [2u8; 2]);
     });
 
     let mut strip = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
+        style.put(style.layout.flex_shrink, some_zero_f32);
         style.put(style.layout.flex_wrap, 1u8);
         style.px::<4>(style.layout.padding, 6.0);
         style.px::<2>(style.layout.gap, 4.0);
@@ -184,8 +190,15 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
     if has_buttons {
         outer = g.child(outer, strip);
     }
-    let outer = g.push_any(outer, orig);
-    // SAFETY: `orig` was moved into `outer`; `into_any` replaces `*out` with the wrapped `AnyElement`.
+    let body = g.style(g.flex_col(g.flex(g.div())), |style| {
+        style.put(style.layout.size, [percent_100; 2]);
+        style.put(style.layout.flex_grow, some_one_f32);
+        style.px::<2>(style.layout.min_size, 0.0);
+        style.put(style.layout.overflow, [2u8; 2]);
+    });
+    let body = g.push_any(body, orig);
+    let outer = g.child(outer, body);
+    // SAFETY: `orig` was moved into `body` -> `outer`; `into_any` replaces `*out` with the wrapped `AnyElement`.
     g.into_any(outer, out.cast());
 }
 

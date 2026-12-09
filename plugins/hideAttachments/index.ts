@@ -109,8 +109,10 @@ async function toggleMedia(channelId: string, messageId: string): Promise<string
             const saved = snapshots.get(messageId);
             const original = saved?.media ?? await getRestMessage(channelId, messageId);
             if (!active) return "HideMedia is disabled.";
-            if (!original) return "Could not load the original media.";
-            messages.updateMessage(channelId, messageId, mediaFields(original));
+            messages.updateMessage(channelId, messageId, {
+                ...(original ? mediaFields(original) : {}),
+                __equicordHideMedia: false,
+            });
             hiddenIds.delete(messageId);
             snapshots.delete(messageId);
             detachHiddenAccessory(messageId);
@@ -124,10 +126,13 @@ async function toggleMedia(channelId: string, messageId: string): Promise<string
 
         rememberMedia(channelId, messageId, message);
         hiddenIds.add(messageId);
-        const cached = messages.updateMessage(channelId, messageId, stripMediaFrom(message));
+        messages.updateMessage(channelId, messageId, {
+            ...stripMediaFrom(message),
+            __equicordHideMedia: true,
+        });
         attachHiddenAccessory(channelId, messageId);
         await persist();
-        return cached ? "Media Hidden." : "Saved the hide preference for this message.";
+        return "Media Hidden.";
     } finally {
         pending.delete(messageId);
     }
@@ -145,17 +150,26 @@ function hideIncomingMedia(data: Record<string, any>): Record<string, any> | und
 
 function applyHiddenToCachedMessages() {
     if (hiddenIds.size === 0) return;
+    const seen = new Set<string>();
     for (const ch of stores.channels()) {
         if (!ch?.id) continue;
         const cid = String(ch.id);
         for (const msg of stores.messages(cid, 100)) {
             const mid = typeof msg?.id === "string" ? msg.id : "";
             if (!mid || !hiddenIds.has(mid)) continue;
+            seen.add(mid);
             if (hasAnyMedia(msg)) {
                 rememberMedia(cid, mid, msg);
-                messages.updateMessage(cid, mid, stripMediaFrom(msg));
+                messages.updateMessage(cid, mid, { ...stripMediaFrom(msg), __equicordHideMedia: true });
+            } else {
+                messages.updateMessage(cid, mid, { __equicordHideMedia: true });
             }
             attachHiddenAccessory(cid, mid);
+        }
+    }
+    for (const mid of hiddenIds) {
+        if (!seen.has(mid)) {
+            messages.updateMessage("0", mid, { __equicordHideMedia: true });
         }
     }
 }

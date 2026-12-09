@@ -1,11 +1,28 @@
-const { definePlugin, stores } = equicord;
+const { definePlugin, stores, gateway } = equicord;
 
 let trackedVoiceChannelId: string | null = null;
+let keepAliveTimer: number | null = null;
 
 function isInVoice(): boolean {
     const me = stores.me();
     if (me?.id && stores.voiceState(me.id)?.channel_id) return true;
     return trackedVoiceChannelId !== null;
+}
+
+function sendActivePresenceKeepAlive(): void {
+    if (!isInVoice()) return;
+    try {
+        const st = stores.status();
+        const curStatus = st?.status === "idle" ? "online" : (st?.status || "online");
+        gateway.send(3, {
+            since: null,
+            activities: Array.isArray(st?.activities) ? st.activities : [],
+            status: curStatus,
+            afk: false,
+        });
+    } catch {
+        // Gateway not ready yet
+    }
 }
 
 definePlugin({
@@ -17,10 +34,16 @@ definePlugin({
     start() {
         const me = stores.me();
         trackedVoiceChannelId = me?.id ? (stores.voiceState(me.id)?.channel_id ?? null) : null;
+        if (keepAliveTimer !== null) clearInterval(keepAliveTimer);
+        keepAliveTimer = setInterval(sendActivePresenceKeepAlive, 180_000);
     },
 
     stop() {
         trackedVoiceChannelId = null;
+        if (keepAliveTimer !== null) {
+            clearInterval(keepAliveTimer);
+            keepAliveTimer = null;
+        }
     },
 
     gateway: {

@@ -57,6 +57,8 @@ static NO_MOSAIC_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static NO_MOSAIC_DEALLOC: AtomicUsize = AtomicUsize::new(0);
 static APP_VISIBLE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static VIDEO_VISIBLE_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static CALLS_VIS_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static VIDEO_POLICY_VIS_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static UPLOAD_BTN_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static TYPING_DOTS_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PULSE_ANIM_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -1197,7 +1199,15 @@ extern "C" fn eq_no_mosaic_detour(ratios: *const f32, len: usize, sret: *mut Raw
             ptr: core::ptr::null_mut(),
             len: 0,
         };
-        unsafe { eq_call_no_mosaic_tramp(tramp, &mut tmp, ratios.add(i), 1, max_width) };
+        // Bound each single-item row's width by its aspect ratio * 350px (matching Discord's
+        // non-mosaic thumbnail sizing) so portrait/square/landscape images keep distinct widths.
+        let ratio = unsafe { *ratios.add(i) };
+        let item_max_width = if ratio.is_finite() && ratio > 0.05 {
+            (ratio * 350.0).min(max_width).max(160.0)
+        } else {
+            max_width
+        };
+        unsafe { eq_call_no_mosaic_tramp(tramp, &mut tmp, ratios.add(i), 1, item_max_width) };
         if tmp.len == 1 && !tmp.ptr.is_null() {
             unsafe {
                 let row = *tmp.ptr;
@@ -1241,6 +1251,8 @@ extern "C" fn eq_no_mosaic_detour(ratios: *const f32, len: usize, sret: *mut Raw
 pub struct NeverPausePreviewsTargets {
     pub set_app_visible: usize,
     pub set_window_visible: usize,
+    pub calls_visibility_update: Option<usize>,
+    pub video_policy_set_app_visible: Option<usize>,
 }
 
 pub fn locate_never_pause_previews(image: &Image) -> Result<NeverPausePreviewsTargets, String> {
@@ -1350,10 +1362,60 @@ pub fn locate_never_pause_previews(image: &Image) -> Result<NeverPausePreviewsTa
         ));
     };
 
+    let calls_visibility_update = {
+        let hits: Vec<usize> = functions_referencing(image, b"video: app visibility for calls changed")
+            .into_iter()
+            .collect();
+        match hits[..] {
+            [only] => Some(only),
+            _ => None,
+        }
+    };
+    let video_policy_set_app_visible = {
+        let hits: Vec<usize> = functions_referencing(image, b"video policy: hidden-app timer started")
+            .into_iter()
+            .collect();
+        match hits[..] {
+            [only] => Some(only),
+            _ => None,
+        }
+    };
+
     Ok(NeverPausePreviewsTargets {
         set_app_visible,
         set_window_visible,
+        calls_visibility_update,
+        video_policy_set_app_visible,
     })
+}
+
+extern "C" fn calls_visibility_update_detour(state: *mut c_void, popouts_visible: usize) {
+    // When `popouts_visible != 0`, `window_visibility` keeps `calls_visible = true`, preventing
+    // both the `"Paused to save resources"` overlay and the downstream media-engine pause.
+    let effective = if settings_model::get_or("plugins.NeverPausePreviews.enabled", false) {
+        popouts_visible.max(1)
+    } else {
+        popouts_visible
+    };
+    let orig = CALLS_VIS_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*mut c_void, usize) = unsafe { std::mem::transmute(orig) };
+    f(state, effective);
+}
+
+extern "C" fn video_policy_set_app_visible_detour(
+    policy: *mut c_void,
+    visible: u8,
+    now_a: u64,
+    now_b: u64,
+) -> u8 {
+    let effective = if settings_model::get_or("plugins.NeverPausePreviews.enabled", false) {
+        1
+    } else {
+        visible
+    };
+    let orig = VIDEO_POLICY_VIS_TRAMP.load(Ordering::Acquire);
+    let f: extern "C" fn(*mut c_void, u8, u64, u64) -> u8 = unsafe { std::mem::transmute(orig) };
+    f(policy, effective, now_a, now_b)
 }
 
 extern "C" fn app_visible_detour(client: *const c_void, visible: u8) {
@@ -2097,17 +2159,22 @@ fn should_blur_active_nsfw_channel() -> bool {
         return false;
     }
     let ctx = crate::api::extensions::live_context();
-    if ctx.channel_id == 0 {
-        return false;
-    }
-    let ch_id = ctx.channel_id.to_string();
-    let ch = crate::api::state::query("channel", &ch_id, "");
+    let ch_id = if ctx.channel_id != 0 {
+        ctx.channel_id.to_string()
+    } else {
+        String::new()
+    };
+    let ch = if !ch_id.is_empty() {
+        crate::api::state::query("channel", &ch_id, "")
+    } else {
+        serde_json::Value::Null
+    };
     let parent_id = ch["parent_id"].as_str().unwrap_or("");
 
     let ignored = settings_model::value("plugins.BlurNSFW.ignoredChannels")
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
-    if !ignored.is_empty() {
+    if !ignored.is_empty() && !ch_id.is_empty() {
         for tok in ignored.split(|c: char| c.is_ascii_whitespace() || c == ',') {
             let t = tok.trim();
             if !t.is_empty() && (t == ch_id || (!parent_id.is_empty() && t == parent_id)) {
@@ -2117,6 +2184,9 @@ fn should_blur_active_nsfw_channel() -> bool {
     }
     if settings_model::get_or("plugins.BlurNSFW.blurAllChannels", false) {
         return true;
+    }
+    if ch_id.is_empty() {
+        return false;
     }
     if ch["nsfw"].as_bool() == Some(true) {
         return true;
@@ -2573,9 +2643,12 @@ extern "C" fn eq_role_header_try_skip(row: *const u8, sret: *mut u8) -> u32 {
     if !settings_model::get_or("plugins.NoRoleHeaders.enabled", false) {
         return 0;
     }
-    // `MemberRow` discriminant: 0 = GroupHeader, 1 = Member, 2 = Placeholder.
+    // `MemberRow` discriminant: 0 = Role/Online GroupHeader, 1 = Member, 2 = Offline GroupHeader.
+    // Skip BOTH header variants (0 and 2) whenever `role_header_height_detour` collapses header
+    // height so the "Offline" label never overlaps the first offline member.
     // SAFETY: `row` is a borrowed `&MemberRow` passed by Phoenix's `MemberList` item builder.
-    if unsafe { *row } != 0 {
+    let disc = unsafe { *row };
+    if disc != 0 && disc != 2 {
         return 0;
     }
     let g = Gpui;
@@ -3654,8 +3727,33 @@ pub fn install(image: &Image) -> Vec<String> {
                 (Ok(ha), Ok(hb)) => {
                     std::mem::forget(ha);
                     std::mem::forget(hb);
+                    let mut extra = String::new();
+                    if let Some(cv) = targets.calls_visibility_update {
+                        if let Ok(hc) = unsafe {
+                            Hook::install(
+                                cv,
+                                calls_visibility_update_detour as *const () as usize,
+                                &CALLS_VIS_TRAMP,
+                            )
+                        } {
+                            std::mem::forget(hc);
+                            extra.push_str(&format!(", calls_vis={:#x}", cv - image.base));
+                        }
+                    }
+                    if let Some(vp) = targets.video_policy_set_app_visible {
+                        if let Ok(hv) = unsafe {
+                            Hook::install(
+                                vp,
+                                video_policy_set_app_visible_detour as *const () as usize,
+                                &VIDEO_POLICY_VIS_TRAMP,
+                            )
+                        } {
+                            std::mem::forget(hv);
+                            extra.push_str(&format!(", video_policy={:#x}", vp - image.base));
+                        }
+                    }
                     lines.push(format!(
-                        "NeverPausePreviews: hooked set_app_visible at {:#x} and set_window_visible at {:#x}",
+                        "NeverPausePreviews: hooked set_app_visible at {:#x} and set_window_visible at {:#x}{extra}",
                         targets.set_app_visible - image.base,
                         targets.set_window_visible - image.base,
                     ));

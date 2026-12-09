@@ -97,25 +97,59 @@ async function translateText(text: string, from: string, to: string): Promise<st
 }
 
 async function googleTranslateWithMeta(text: string, from: string, to: string): Promise<TranslationResult> {
-    const url =
+    const sl = from || "auto";
+    const tl = to || "en";
+    const headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "application/json, text/plain, */*",
+    };
+    const gtxUrl =
         "https://translate.googleapis.com/translate_a/single?" +
         new URLSearchParams({
             client: "gtx",
-            sl: from || "auto",
-            tl: to || "en",
+            sl,
+            tl,
             dt: "t",
             dj: "1",
             source: "input",
             q: text,
         }).toString();
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Google Translate HTTP ${res.status}`);
-    const data = await res.json();
-    const sentences = Array.isArray(data?.sentences) ? data.sentences : [];
-    const translated = sentences.map((s: any) => s?.trans ?? "").join("") || text;
-    const srcCode = typeof data?.src === "string" ? data.src : (from || "auto");
-    const sourceLanguage = (GoogleLanguages as Record<string, string>)[srcCode] ?? srcCode;
-    return { text: translated, sourceLanguage };
+    const res = await fetch(gtxUrl, { headers });
+    if (res.ok) {
+        const data = await res.json();
+        const sentences = Array.isArray(data?.sentences) ? data.sentences : [];
+        const translated = sentences.map((s: any) => s?.trans ?? "").join("") || text;
+        const srcCode = typeof data?.src === "string" ? data.src : sl;
+        const sourceLanguage = (GoogleLanguages as Record<string, string>)[srcCode] ?? srcCode;
+        return { text: translated, sourceLanguage };
+    }
+    if (res.status === 429 || res.status === 403 || res.status >= 500) {
+        const fallbackUrl =
+            "https://clients5.google.com/translate_a/t?" +
+            new URLSearchParams({
+                client: "dict-chrome-ex",
+                sl,
+                tl,
+                q: text,
+            }).toString();
+        const fbRes = await fetch(fallbackUrl, { headers });
+        if (fbRes.ok) {
+            const fbData = await fbRes.json<any>();
+            let translated = text;
+            let srcCode = sl;
+            if (Array.isArray(fbData)) {
+                if (Array.isArray(fbData[0])) {
+                    translated = String(fbData[0][0] ?? text);
+                    if (typeof fbData[0][1] === "string") srcCode = fbData[0][1];
+                } else if (typeof fbData[0] === "string") {
+                    translated = fbData[0];
+                }
+            }
+            const sourceLanguage = (GoogleLanguages as Record<string, string>)[srcCode] ?? srcCode;
+            return { text: translated, sourceLanguage };
+        }
+    }
+    throw new Error(`Google Translate HTTP ${res.status}`);
 }
 
 const settings = definePluginSettings({

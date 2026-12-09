@@ -56,12 +56,12 @@ async function hideMessage(event: { channelId?: string; messageId?: string; }): 
     const { channelId, messageId } = event;
     if (!channelId || !messageId) return "Select a message first.";
     if (hiddenMessages.has(messageId)) return "This message is already hidden.";
-    const original = await getContextMessage(event);
-    if (!original) return "Could not find the selected message.";
+    const original = (await getContextMessage(event)) ?? { id: messageId, channel_id: channelId };
     if (!active) return "HideMessages is disabled.";
     if (hiddenMessages.has(messageId)) return "This message is already hidden.";
     hiddenMessages.set(messageId, { channelId, original });
     messages.updateMessage(channelId, messageId, {
+        __equicordHidden: true,
         content: "[Hidden Message]",
         attachments: [],
         embeds: [],
@@ -113,7 +113,7 @@ const settings = definePluginSettings({
 
 function clearHiddenMessages() {
     for (const [messageId, { channelId, original }] of hiddenMessages) {
-        messages.updateMessage(channelId, messageId, original);
+        messages.updateMessage(channelId, messageId, { ...original, __equicordHidden: false });
     }
     hiddenMessages.clear();
     hiddenChannels.clear();

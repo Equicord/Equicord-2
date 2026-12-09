@@ -2408,13 +2408,12 @@ pub fn icon_names(image: &Image, first: &str) -> Result<Vec<(String, u16)>, Stri
         .collect())
 }
 
-pub fn asset_loader(image: &Image) -> Result<usize, String> {
-    const FIRST_ASSET: &[u8] = b"features_ui/active-developer.svg";
+fn asset_loader_for(image: &Image, first_asset: &[u8], label: &str) -> Result<usize, String> {
     let (args, _) = abi(image);
     let mut loaders = Vec::new();
-    for path in image.find(FIRST_ASSET) {
+    for path in image.find(first_asset) {
         let mut record = Vec::from(path.to_le_bytes());
-        record.extend(FIRST_ASSET.len().to_le_bytes());
+        record.extend(first_asset.len().to_le_bytes());
         record.extend(0usize.to_le_bytes());
         for record in image.find(&record) {
             for bundle in image.find(&record.to_le_bytes()) {
@@ -2442,8 +2441,16 @@ pub fn asset_loader(image: &Image) -> Result<usize, String> {
     loaders.dedup();
     match loaders[..] {
         [loader] => Ok(loader),
-        _ => Err("native artwork asset loader not unique".to_owned()),
+        _ => Err(format!("{label} asset loader not unique ({} matches)", loaders.len())),
     }
+}
+
+pub fn asset_loader(image: &Image) -> Result<usize, String> {
+    asset_loader_for(image, b"features_ui/active-developer.svg", "native artwork")
+}
+
+pub fn mana_asset_loader(image: &Image) -> Result<usize, String> {
+    asset_loader_for(image, b"lottie/OrbsEarnSpend.json", "mana")
 }
 
 pub fn builders(

@@ -12,10 +12,22 @@ function openMessage(guildId: string | null | undefined, channelId: string, mess
     native.openExternal?.(buildMessageUrl(guildId, channelId, messageId).replace("https://discord.com", "discord://-"));
 }
 
-function jumpToFirst(event: Equicord.UiClickEvent) {
+async function resolveGuildId(channelId: string, hint?: string | null): Promise<string | undefined> {
+    const known = stores.channel(channelId)?.guild_id ?? hint ?? undefined;
+    if (known) return known;
+    try {
+        const { body } = await RestAPI.get<{ guild_id?: string | null; }>({ url: `/channels/${channelId}` });
+        if (typeof body?.guild_id === "string" && body.guild_id) return body.guild_id;
+    } catch {
+        // DM or unreachable channel
+    }
+    return undefined;
+}
+
+async function jumpToFirst(event: Equicord.UiClickEvent) {
     const channelId = event.channelId;
     if (!channelId) return;
-    const guildId = stores.channel(channelId)?.guild_id ?? event.guildId;
+    const guildId = await resolveGuildId(channelId, event.guildId);
     openMessage(guildId, channelId, "0");
 }
 
@@ -23,7 +35,7 @@ async function jumpToLast(event: Equicord.UiClickEvent) {
     const channelId = event.channelId;
     if (!channelId) return;
     try {
-        const guildId = stores.channel(channelId)?.guild_id ?? event.guildId;
+        const guildId = await resolveGuildId(channelId, event.guildId);
         const { body } = await RestAPI.get<{ id: string; }[]>({
             url: `/channels/${channelId}/messages`,
             query: { limit: 1 },
@@ -57,7 +69,7 @@ function jumpToDm(event: Equicord.UiClickEvent, jump: (context: Equicord.UiClick
 async function jumpToMessageAuthor(event: Equicord.UiClickEvent, first: boolean) {
     const { channelId, messageId } = event;
     if (!channelId) return;
-    const guildId = stores.channel(channelId)?.guild_id ?? event.guildId;
+    const guildId = await resolveGuildId(channelId, event.guildId);
     const msg = messageId ? (stores.message(channelId, messageId) ?? await getContextMessage(event)) : undefined;
     const authorId = msg?.author?.id ?? event.userId;
     if (!authorId || !guildId) {

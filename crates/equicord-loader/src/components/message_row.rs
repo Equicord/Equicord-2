@@ -168,9 +168,7 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     let all_decorations = crate::api::extensions::visible_for_slot("message_decoration");
     let all_nickname_icons = crate::api::extensions::visible_for_slot("nickname_icon");
     let all_accessories = crate::api::extensions::visible_for_slot("message_accessory");
-    if all_decorations.is_empty() && all_nickname_icons.is_empty() && all_accessories.is_empty() {
-        return;
-    }
+    let all_popovers = crate::api::extensions::visible_for_slot("message_popover");
 
     // Extract this row's own message & channel snowflakes from `MessageRow` (`self + 0x7d0`).
     let mut row_msg_id = 0u64;
@@ -189,6 +187,25 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             }
         }
     }
+
+    let msg_override = crate::api::state::message_override(row_msg_id);
+    if let Some(ref ov) = msg_override {
+        if ov.hidden {
+            let g = Gpui;
+            g.into_any(g.div(), out.cast());
+            return;
+        }
+    }
+
+    if all_decorations.is_empty()
+        && all_nickname_icons.is_empty()
+        && all_accessories.is_empty()
+        && all_popovers.is_empty()
+        && msg_override.is_none()
+    {
+        return;
+    }
+
     let row_msg_str = if row_msg_id != 0 { row_msg_id.to_string() } else { String::new() };
     let row_ch_str = if row_ch_id != 0 { row_ch_id.to_string() } else { String::new() };
     let row_author_str = if row_msg_id != 0 && row_ch_id != 0 {
@@ -214,7 +231,16 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         .into_iter()
         .filter(|e| entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str))
         .collect();
-    if decorations.is_empty() && nickname_icons.is_empty() && accessories.is_empty() {
+    let popovers: Vec<_> = all_popovers
+        .into_iter()
+        .filter(|e| entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str))
+        .collect();
+    if decorations.is_empty()
+        && nickname_icons.is_empty()
+        && accessories.is_empty()
+        && popovers.is_empty()
+        && msg_override.is_none()
+    {
         return;
     }
 
@@ -230,11 +256,19 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     });
 
     if !nickname_icons.is_empty() || !decorations.is_empty() {
+        let right_aligned = nickname_icons.is_empty()
+            && !decorations.is_empty()
+            && decorations.iter().all(|d| d.owner == "PinIcon" || d.meta["align"].as_str() == Some("right"));
         let mut strip = g.style(g.flex(g.div()), |style| {
             style.width(1.0);
             style.put(style.layout.flex_wrap, 1u8);
             style.px::<2>(style.layout.gap, 4.0);
-            style.px::<1>(style.layout.padding + 24, 72.0); // align with message body column
+            if right_aligned {
+                style.px::<1>(style.layout.padding + 8, 12.0);
+                style.put(style.layout.justify_content, 2u8); // FlexEnd (top-right, matching Stable PinIcon)
+            } else {
+                style.px::<1>(style.layout.padding + 24, 72.0); // align with message body column
+            }
             style.put(style.layout.align_items, 4u8);
         });
         for entry in nickname_icons.iter().take(MAX_NICKNAME_ICONS) {
@@ -328,7 +362,102 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         outer = g.child(outer, strip);
     }
 
-    outer = g.push_any(outer, orig);
+    if !popovers.is_empty() {
+        let mut bar = g.style(g.flex(g.div()), |style| {
+            style.width(1.0);
+            style.px::<2>(style.layout.gap, 4.0);
+            style.px::<1>(style.layout.padding + 8, 12.0); // right padding
+            style.put(style.layout.justify_content, 2u8); // FlexEnd (top-right)
+            style.put(style.layout.align_items, 4u8);
+        });
+        for entry in popovers.iter().take(6) {
+            let arg = intern(&format!("message_popover\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id));
+            let icon = g.valid_icon(&entry.meta).map(intern);
+            let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
+            if let (Some(icon_path), false) = (icon, show_label) {
+                let tooltip = intern(&short_label(entry, 32));
+                let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+                let btn = g.slot_icon_button(
+                    arg,
+                    tooltip,
+                    icon_path,
+                    24.0,
+                    16.0,
+                    4.0,
+                    color,
+                    hover,
+                    bg,
+                    on_message_slot_click,
+                );
+                bar = g.child(bar, btn);
+            } else {
+                let label = intern(&short_label(entry, 16));
+                let variant = Gpui::slot_button_variant(&entry.meta);
+                bar = g.button_for_icon(bar, arg, label, variant, 0, icon, on_message_slot_click);
+            }
+        }
+        outer = g.child(outer, bar);
+    }
+
+    if let Some(ref ov) = msg_override {
+        if ov.hide_media {
+            // Render a compact "Media Hidden" replacement card instead of the original media-bearing row.
+            let mut card = g.style(g.flex(g.div()), |style| {
+                style.width(1.0);
+                style.px::<4>(style.layout.padding, 8.0);
+                style.px::<1>(style.layout.padding + 24, 72.0);
+                style.px::<2>(style.layout.gap, 8.0);
+                style.put(style.layout.align_items, 4u8);
+            });
+            let text_card = g.card(2.0, 8.0, [0.64, 0.08, 0.16, 0.72], true);
+            let text_card = g.child(
+                text_card,
+                g.text_block(
+                    &gpui::SharedString::new("Media Hidden"),
+                    &gpui::SharedString::new(
+                        ov.content
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(intern)
+                            .unwrap_or("Attachments and embeds hidden locally by HideMedia."),
+                    ),
+                ),
+            );
+            card = g.child(card, text_card);
+            outer = g.child(outer, card);
+        } else {
+            outer = g.push_any(outer, orig);
+            if ov.content.is_some() || ov.embed_title.is_some() || ov.embed_description.is_some() {
+                let title = ov
+                    .embed_title
+                    .as_deref()
+                    .or(ov.embed_url.as_deref())
+                    .unwrap_or("Updated Message");
+                let body = ov
+                    .embed_description
+                    .as_deref()
+                    .or(ov.content.as_deref())
+                    .unwrap_or("");
+                let mut wrap = g.style(g.flex_col(g.flex(g.div())), |style| {
+                    style.width(1.0);
+                    style.px::<1>(style.layout.padding + 24, 72.0);
+                    style.px::<1>(style.layout.padding + 16, 2.0);
+                });
+                let card = g.card(2.0, 8.0, [0.64, 0.08, 0.16, 0.72], true);
+                let card = g.child(
+                    card,
+                    g.text_block(
+                        &gpui::SharedString::new(intern(title)),
+                        &gpui::SharedString::new(intern(body)),
+                    ),
+                );
+                wrap = g.child(wrap, card);
+                outer = g.child(outer, wrap);
+            }
+        }
+    } else {
+        outer = g.push_any(outer, orig);
+    }
 
     if !accessories.is_empty() {
         let mut strip = g.style(g.flex(g.div()), |style| {

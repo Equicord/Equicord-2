@@ -17,6 +17,8 @@ use crate::utils::image::Image;
 
 #[cfg(target_arch = "aarch64")]
 static POPOVER_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static HOVER_BAR_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 const MAX_POPOVER_BUTTONS: usize = 5;
 
@@ -42,6 +44,30 @@ fn functions_referencing(image: &Image, needle: &[u8]) -> BTreeSet<usize> {
         .collect()
 }
 
+/// Locate Phoenix's real floating chat `MessageHoverBar::render` by finding the unique
+/// `"hover-bar"` ∩ `"MESSAGE_UTILITIES_A11Y_LABEL"` shell builder and picking its full-bar
+/// caller (`>= 0x180` bytes).
+pub fn locate_hover_bar_render(image: &Image) -> Result<usize, String> {
+    let hb = functions_referencing(image, b"hover-bar");
+    let a11y = functions_referencing(image, b"MESSAGE_UTILITIES_A11Y_LABEL");
+    let shells: Vec<usize> = hb.intersection(&a11y).copied().collect();
+    let [shell] = shells[..] else {
+        return Err(format!("hover-bar shell not unique ({} matches)", shells.len()));
+    };
+    let mut callers: Vec<usize> = image
+        .call_refs(shell)
+        .into_iter()
+        .filter_map(|site| image.function_bounds(site))
+        .filter(|&(from, to)| to.saturating_sub(from) >= 0x180)
+        .map(|(from, _)| from)
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    match callers[..] {
+        [target] => Ok(target),
+        _ => Err(format!("MessageHoverBar::render not unique ({} matches)", callers.len())),
+    }
+}
 /// Locate Phoenix's message hover `"..."` popover button builder via `"message-menu"` ∩ `"Message Actions"`.
 pub fn locate_message_popover_render(image: &Image) -> Result<usize, String> {
     let menu = functions_referencing(image, b"message-menu");
@@ -209,8 +235,31 @@ extern "C" fn eq_message_popover_post(out: *mut [u64; 4], msg_ctx: *const u8) {
 }
 
 #[cfg(target_arch = "aarch64")]
+extern "C" fn eq_hover_bar_pre(props: *mut u8) {
+    if props.is_null() || (props as usize) < 0x10000 {
+        return;
+    }
+    if !crate::api::settings_model::get_or("plugins.ShowAllMessageButtons.enabled", false) {
+        return;
+    }
+    // SAFETY: `props` is `&HoverBarProps` passed as `x0` to `MessageHoverBar::render`.
+    // Verified field offsets: +49 = show_quick_reacts, +52 = show_delete, +68 = can_edit.
+    unsafe {
+        if crate::api::settings_model::get_or("plugins.ShowAllMessageButtons.noQuickReacts", true) {
+            *props.add(49) = 0;
+        }
+        if crate::api::settings_model::get_or("plugins.ShowAllMessageButtons.noShiftDelete", true)
+            && *props.add(68) != 0
+        {
+            *props.add(52) = 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 extern "C" {
     fn eq_message_popover_entry();
+    fn eq_hover_bar_entry();
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -232,8 +281,26 @@ core::arch::global_asm!(
     "    ldp x19, x20, [sp, #16]",
     "    ldp x29, x30, [sp], #32",
     "    ret",
+    ".globl _eq_hover_bar_entry",
+    ".p2align 2",
+    "_eq_hover_bar_entry:",
+    "    stp x29, x30, [sp, #-64]!",
+    "    mov x29, sp",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    str x8, [sp, #48]",
+    "    bl {hb_pre}",
+    "    ldr x8, [sp, #48]",
+    "    ldp x2, x3, [sp, #32]",
+    "    ldp x0, x1, [sp, #16]",
+    "    ldp x29, x30, [sp], #64",
+    "    adrp x16, {hb_tramp}@PAGE",
+    "    ldr x16, [x16, {hb_tramp}@PAGEOFF]",
+    "    br x16",
     tramp = sym POPOVER_TRAMP,
     post = sym eq_message_popover_post,
+    hb_pre = sym eq_hover_bar_pre,
+    hb_tramp = sym HOVER_BAR_TRAMP,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -250,10 +317,17 @@ pub fn install(image: &Image) -> String {
         Err(err) => return format!("message_popover: hook install failed at {target:#x}: {err}"),
     };
     std::mem::forget(hook);
-    format!(
+    let mut msg = format!(
         "message_popover: hooked message hover toolbar at {:#x}",
         target - image.base
-    )
+    );
+    if let Ok(hb) = locate_hover_bar_render(image) {
+        if let Ok(h) = unsafe { Hook::install(hb, eq_hover_bar_entry as *const () as usize, &HOVER_BAR_TRAMP) } {
+            std::mem::forget(h);
+            msg.push_str(&format!(" (+ MessageHoverBar at {:#x})", hb - image.base));
+        }
+    }
+    msg
 }
 
 #[cfg(test)]

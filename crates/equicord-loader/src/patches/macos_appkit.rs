@@ -170,14 +170,12 @@ extern "C" fn set_title_detour(this: Id, sel: Sel, title: Id) {
         let raw = unsafe { msg_send_cstr(title, sel_utf8) };
         if !raw.is_null() && !ns_str_cls.is_null() {
             if let Ok(cur) = unsafe { CStr::from_ptr(raw) }.to_str() {
-                let replaced = if let Some(rest) = cur.strip_prefix("Discord Development") {
-                    Some(format!("{prefix}{rest}"))
-                } else if let Some(rest) = cur.strip_prefix("Discord") {
-                    Some(format!("{prefix}{rest}"))
-                } else if cur.contains(" - Discord") {
-                    Some(cur.replace(" - Discord", &format!(" - {prefix}")))
-                } else {
+                let replaced = if cur.starts_with(&prefix) {
                     None
+                } else if cur == "Discord" || cur == "Discord Development" {
+                    Some(prefix.clone())
+                } else {
+                    Some(format!("{prefix} | {cur}"))
                 };
                 if let Some(next) = replaced {
                     if let Ok(cstr) = CString::new(next) {

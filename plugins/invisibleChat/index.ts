@@ -181,6 +181,31 @@ definePlugin({
 
     commands: [
         {
+            name: "encrypt",
+            description: "Send an InvisibleChat encrypted message",
+            usage: "/encrypt <cover text> | <secret message> [| <password>]",
+            execute(ctx) {
+                const raw = ctx.rawArgs;
+                const parts = raw.split("|").map(s => s.trim());
+                if (parts.length < 2 || !parts[1]) {
+                    messages.sendBotMessage(ctx.channelId, "Usage: /encrypt <cover text> | <secret message> [| <password>]");
+                    return { cancel: true };
+                }
+                const cover = parts[0];
+                const secret = parts[1];
+                const defaultPw = settings.store.savedPasswords.split(",")[0]?.trim() || "password";
+                const pw = parts[2] || defaultPw;
+                const hidden = encodeStego(secret, pw);
+                if (!cover) return { content: hidden };
+                const spaceIdx = cover.indexOf(" ");
+                return {
+                    content: spaceIdx !== -1
+                        ? cover.slice(0, spaceIdx) + hidden + cover.slice(spaceIdx)
+                        : cover + hidden,
+                };
+            },
+        },
+        {
             name: "decrypt",
             description: "Decrypt an InvisibleChat message using saved or custom password",
             usage: "/decrypt <encrypted text or messageId> [| <password>]",

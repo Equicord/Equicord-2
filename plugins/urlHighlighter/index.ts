@@ -39,9 +39,12 @@ function highlightSegment(text: string, rules: { re: RegExp; label: string }[]):
             if (r.re.test(url)) {
                 const badge = r.label ? ` \`[${r.label}]\`` : "";
                 if (badge && after.startsWith(badge)) return url;
-                if (before === "**" && after.startsWith("**")) return url;
+                if ((before === "**" && after.startsWith("**")) || (before === "__" && after.startsWith("__"))) {
+                    return url;
+                }
                 const formatted = settings.store.boldUrls ? `**${url}**` : url;
-                return r.label ? `${formatted}${badge}` : `**${url}**`;
+                if (r.label) return `${formatted}${badge}`;
+                return settings.store.boldUrls ? `**${url}**` : `__${url}__`;
             }
         }
         return url;

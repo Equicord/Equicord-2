@@ -1404,6 +1404,122 @@
     defineLazy("atob", () => getCodecApis().atob);
     defineLazy("btoa", () => getCodecApis().btoa);
 
+    // Native-backed Intl.DateTimeFormat polyfill (QuickJS lacks ICU/IANA timezones).
+    const WEEKDAYS_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS_LONG = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+    const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const resolveTz = (zone, ms) => {
+        if (typeof native.resolveTimeZone === "function") {
+            const info = native.resolveTimeZone(zone ?? "", ms);
+            if (info && info.valid) return info;
+            if (zone) throw new RangeError(`Invalid time zone specified: ${zone}`);
+        }
+        const z = (zone ?? "").trim();
+        if (!z || z.toUpperCase() === "UTC" || z.toUpperCase() === "GMT") {
+            return { valid: true, timeZone: "UTC", offsetSeconds: 0, abbreviation: "UTC" };
+        }
+        throw new RangeError(`Invalid time zone specified: ${z}`);
+    };
+    const buildIntl = () => {
+        function DateTimeFormat(locales, options) {
+            if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locales, options);
+            const opts = options && typeof options === "object" ? { ...options } : {};
+            const requestedZone = opts.timeZone != null ? String(opts.timeZone).trim() : "";
+            const probe = resolveTz(requestedZone || null, Date.now());
+            this._locale = Array.isArray(locales) ? (locales[0] || "en-US") : (locales || "en-US");
+            this._zone = requestedZone || probe.timeZone || "UTC";
+            this._resolvedZone = probe.timeZone || this._zone;
+            this._opts = opts;
+        }
+        DateTimeFormat.prototype.resolvedOptions = function () {
+            return {
+                locale: this._locale,
+                calendar: "gregory",
+                numberingSystem: "latn",
+                timeZone: this._resolvedZone,
+                hour12: this._opts.hour12,
+            };
+        };
+        DateTimeFormat.prototype.formatToParts = function (input) {
+            const ms = input instanceof Date ? input.getTime() : (input === undefined ? Date.now() : Number(input));
+            if (!Number.isFinite(ms)) throw new RangeError("Invalid time value");
+            const tz = resolveTz(this._zone, ms);
+            const shifted = new Date(ms + (tz.offsetSeconds || 0) * 1000);
+            const year = shifted.getUTCFullYear();
+            const month = shifted.getUTCMonth();
+            const day = shifted.getUTCDate();
+            const dow = shifted.getUTCDay();
+            const hour24 = shifted.getUTCHours();
+            const minute = shifted.getUTCMinutes();
+            const second = shifted.getUTCSeconds();
+            const opts = this._opts;
+            const hasDate = Boolean(opts.weekday || opts.year || opts.month || opts.day || opts.dateStyle);
+            const hasTime = Boolean(opts.hour || opts.minute || opts.second || opts.timeStyle);
+            const wantDate = hasDate || (!hasTime && !opts.timeZoneName);
+            const wantTime = hasTime;
+            const parts = [];
+            const pad2 = n => (n < 10 ? "0" + n : String(n));
+            if (wantDate) {
+                if (opts.weekday) {
+                    const wd = opts.weekday === "short" ? WEEKDAYS_SHORT[dow] : opts.weekday === "narrow" ? WEEKDAYS_SHORT[dow][0] : WEEKDAYS_LONG[dow];
+                    parts.push({ type: "weekday", value: wd });
+                    if (opts.month || opts.day || opts.year) parts.push({ type: "literal", value: ", " });
+                }
+                if (opts.month === "long" || opts.month === "short") {
+                    parts.push({ type: "month", value: opts.month === "short" ? MONTHS_SHORT[month] : MONTHS_LONG[month] });
+                    if (opts.day) {
+                        parts.push({ type: "literal", value: " " });
+                        parts.push({ type: "day", value: opts.day === "2-digit" ? pad2(day) : String(day) });
+                    }
+                    if (opts.year) {
+                        parts.push({ type: "literal", value: ", " });
+                        parts.push({ type: "year", value: opts.year === "2-digit" ? pad2(year % 100) : String(year) });
+                    }
+                } else if (opts.year || opts.month || opts.day || !hasTime) {
+                    parts.push({ type: "month", value: opts.month === "2-digit" ? pad2(month + 1) : String(month + 1) });
+                    parts.push({ type: "literal", value: "/" });
+                    parts.push({ type: "day", value: opts.day === "2-digit" ? pad2(day) : String(day) });
+                    parts.push({ type: "literal", value: "/" });
+                    parts.push({ type: "year", value: opts.year === "2-digit" ? pad2(year % 100) : String(year) });
+                }
+            }
+            if (wantTime) {
+                if (parts.length) parts.push({ type: "literal", value: opts.weekday ? " at " : ", " });
+                const hour12 = opts.hour12 !== undefined ? Boolean(opts.hour12) : opts.hourCycle !== "h23" && opts.hourCycle !== "h24";
+                const h = hour12 ? (hour24 % 12 || 12) : hour24;
+                if (opts.hour || opts.timeStyle) {
+                    parts.push({ type: "hour", value: opts.hour === "2-digit" ? pad2(h) : String(h) });
+                }
+                if (opts.minute || opts.timeStyle) {
+                    if (opts.hour || opts.timeStyle) parts.push({ type: "literal", value: ":" });
+                    parts.push({ type: "minute", value: pad2(minute) });
+                }
+                if (opts.second) {
+                    parts.push({ type: "literal", value: ":" });
+                    parts.push({ type: "second", value: pad2(second) });
+                }
+                if (hour12 && (opts.hour || opts.timeStyle)) {
+                    parts.push({ type: "literal", value: " " });
+                    parts.push({ type: "dayPeriod", value: hour24 >= 12 ? "PM" : "AM" });
+                }
+            }
+            if (opts.timeZoneName) {
+                if (parts.length) parts.push({ type: "literal", value: " " });
+                parts.push({ type: "timeZoneName", value: tz.abbreviation || this._resolvedZone });
+            }
+            return parts;
+        };
+        DateTimeFormat.prototype.format = function (input) {
+            return this.formatToParts(input).map(p => p.value).join("");
+        };
+        return Object.freeze({ DateTimeFormat });
+    };
+    defineLazy("Intl", buildIntl);
+
     return {
         ready: () => plugin !== null,
         start() {

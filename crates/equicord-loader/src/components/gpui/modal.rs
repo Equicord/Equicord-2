@@ -40,6 +40,7 @@ struct Modals {
     builder: usize,
     body_drop: Option<usize>,
     body: usize,
+    dialogs: Vec<&'static str>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1870,7 +1871,7 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         .collect();
     let update = choose(updates, Survivors::Agree, Ok).named("settings update_entity")?;
 
-    let call = confirm_call(image)?;
+    let (call, dialogs) = confirm_call(image)?;
     Ok(Modals {
         settings,
         entity,
@@ -1880,6 +1881,7 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         builder: call.builder,
         body_drop: call.body_drop,
         body: call.body,
+        dialogs,
     })
 }
 
@@ -1898,19 +1900,44 @@ const CONFIRM_BODIES: [&str; 3] = [
     "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
 ];
 
-fn confirm_call(image: &Image) -> Result<ConfirmCall, String> {
-    let call = choose(
+fn confirm_call(image: &Image) -> Result<(ConfirmCall, Vec<&'static str>), String> {
+    let (call, dialogs) = agree_on_confirm(
         CONFIRM_BODIES
             .iter()
-            .flat_map(|&body_key| confirm_sites(image, body_key)),
-        Survivors::Agree,
-        |(body_key, site)| confirm_opener(image, site).map_err(|err| format!("{body_key}: {err}")),
-    )
-    .named("confirm modal API")?;
+            .flat_map(|&body_key| confirm_sites(image, body_key))
+            .map(|(body_key, site)| (body_key, confirm_opener(image, site))),
+    )?;
     if call.body > 0x100 || call.confirm > 0x4000 {
         return Err("confirm modal API layout changed".to_owned());
     }
-    Ok(call)
+    Ok((call, dialogs))
+}
+
+fn agree_on_confirm(
+    found: impl IntoIterator<Item = (&'static str, Result<ConfirmCall, String>)>,
+) -> Result<(ConfirmCall, Vec<&'static str>), String> {
+    let (mut resolved, mut tried, mut last) = (Vec::new(), 0, None);
+    for (dialog, call) in found {
+        tried += 1;
+        match call {
+            Ok(call) => resolved.push((dialog, call)),
+            Err(reason) => last = Some(format!("{dialog}: {reason}")),
+        }
+    }
+    let Some(&(first, call)) = resolved.first() else {
+        return Err(last.map_or_else(
+            || "confirm modal API not found (no confirm dialog in the image)".to_owned(),
+            |last| format!("confirm modal API not found ({tried} candidates, last: {last})"),
+        ));
+    };
+    if let Some(&(other, _)) = resolved.iter().find(|(_, other)| *other != call) {
+        return Err(format!(
+            "confirm dialogs {first} and {other} disagree on the confirm modal API"
+        ));
+    }
+    let mut dialogs: Vec<&'static str> = resolved.iter().map(|&(dialog, _)| dialog).collect();
+    dialogs.dedup();
+    Ok((call, dialogs))
 }
 
 fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, usize)> {
@@ -2287,6 +2314,12 @@ fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
 
 pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), String> {
     let modals = modals(image, settings_section)?;
+    crate::log(&format!(
+        "settings: confirm modal API agreed by {} of {} confirm dialogs ({})",
+        modals.dialogs.len(),
+        CONFIRM_BODIES.len(),
+        modals.dialogs.join(", ")
+    ));
     let api = modals.api;
     let api_callers = image.callers(api);
     keep(&CONFIRM, confirm_body(image, &modals), "info modals unavailable");
@@ -2773,6 +2806,7 @@ mod tests {
             confirm: 0,
             builder: 0,
             body_drop: None,
+            dialogs: Vec::new(),
             body: 0,
         });
         assert_eq!(modals.entity, Err("no entity read".to_owned()));
@@ -3339,6 +3373,74 @@ mod tests {
                 function: image.base + 0x1025,
                 entities: 0x28
             })
+        );
+    }
+
+    const AGREED: ConfirmCall = ConfirmCall {
+        builder: 0x1000,
+        api: 0x2000,
+        confirm: 0x670,
+        body: 0xf0,
+        body_drop: Some(0x3000),
+    };
+
+    #[test]
+    fn names_the_confirm_dialogs_that_agree() {
+        let found = [
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Err("no confirm wrapper called after 0x10".to_owned()),
+            ),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
+            ("USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY", Ok(AGREED)),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Ok((
+                AGREED,
+                vec![
+                    "SWITCH_SUBSYSTEM_BODY",
+                    "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY"
+                ]
+            ))
+        );
+    }
+
+    #[test]
+    fn refuses_confirm_dialogs_whose_wrappers_reach_different_body_drops() {
+        let other = ConfirmCall {
+            body_drop: Some(0x4000),
+            ..AGREED
+        };
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(AGREED)),
+            ("RESET_VOICE_SETTINGS_BODY", Ok(other)),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err(
+                "confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY disagree on the confirm modal API"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn names_the_last_refusal_when_no_confirm_dialog_resolves() {
+        let found = [
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Err("no confirm wrapper called after 0x10".to_owned()),
+            ),
+            (
+                "SWITCH_SUBSYSTEM_BODY",
+                Err("no confirm wrapper called after 0x20".to_owned()),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err("confirm modal API not found (2 candidates, last: SWITCH_SUBSYSTEM_BODY: no confirm wrapper called after 0x20)".to_owned())
         );
     }
 

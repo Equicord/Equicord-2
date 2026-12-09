@@ -2039,9 +2039,11 @@ struct Walked {
 fn agree_on_confirm(
     found: impl IntoIterator<Item = (&'static str, Result<Walked, WalkRefusal>)>,
 ) -> Result<Agreed, String> {
-    let (mut resolved, mut tried, mut refused) = (Vec::new(), 0, Vec::<(&'static str, WalkRefusal)>::new());
+    let (mut resolved, mut sites, mut refused) = (Vec::new(), 0, Vec::<(&'static str, WalkRefusal)>::new());
     for (dialog, call) in found {
-        tried += 1;
+        if call != Err(WalkRefusal::NoSite) {
+            sites += 1;
+        }
         match call {
             Ok(walked) => resolved.push((dialog, walked)),
             Err(reason) => match refused.iter_mut().find(|(other, _)| *other == dialog) {
@@ -2052,13 +2054,15 @@ fn agree_on_confirm(
     }
     refused.retain(|(dialog, _)| !resolved.iter().any(|(other, _)| other == dialog));
     let Some(&(first, Walked { mut call, .. })) = resolved.first() else {
-        return Err(match tried {
-            0 => "confirm modal API not found (no confirm dialog in the image)".to_owned(),
-            tried => format!(
-                "confirm modal API not found ({tried} candidates){}",
-                refused_dialogs(&refused)
-            ),
-        });
+        let sites = match sites {
+            0 => "no confirm dialog has a site".to_owned(),
+            1 => "1 site".to_owned(),
+            sites => format!("{sites} sites"),
+        };
+        return Err(format!(
+            "confirm modal API not found ({sites}){}",
+            refused_dialogs(&refused)
+        ));
     };
     if let Some(&(other, _)) = resolved
         .iter()
@@ -3854,7 +3858,7 @@ mod tests {
     #[test]
     fn a_failed_confirm_walk_turns_off_only_the_features_that_need_the_app_api() {
         let located = Located::new(Ok(Confirm::Records { cancel_drop: 0x70 }));
-        let walk = "confirm modal API not found (3 candidates, last: SWITCH_SUBSYSTEM_BODY: no lea of its intl record)";
+        let walk = "confirm modal API not found (no confirm dialog has a site), refused: SWITCH_SUBSYSTEM_BODY (no lea of its intl record)";
         let found = features(&located, &Ok(ENTITY), Err(walk.to_owned()));
         assert_eq!(found.confirm.err().as_deref(), Some(walk));
         assert_eq!(
@@ -4110,7 +4114,7 @@ mod tests {
         ];
         assert_eq!(
             agree_on_confirm(found),
-            Err("confirm modal API not found (2 candidates), refused: RESET_VOICE_SETTINGS_BODY (no call after the record at 0x10), SWITCH_SUBSYSTEM_BODY (wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
+            Err("confirm modal API not found (2 sites), refused: RESET_VOICE_SETTINGS_BODY (no call after the record at 0x10), SWITCH_SUBSYSTEM_BODY (wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
         );
     }
 
@@ -4136,9 +4140,21 @@ mod tests {
         assert_eq!(
             agree_on_confirm([("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoSite))]),
             Err(
-                "confirm modal API not found (1 candidates), refused: RESET_VOICE_SETTINGS_BODY (no lea of its intl record)"
+                "confirm modal API not found (no confirm dialog has a site), refused: RESET_VOICE_SETTINGS_BODY (no lea of its intl record)"
                     .to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn counts_only_the_sites_found_when_no_confirm_dialog_resolves() {
+        let found = [
+            ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoSite)),
+            ("SWITCH_SUBSYSTEM_BODY", Err(WalkRefusal::NoOpener { site: 0x10 })),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err("confirm modal API not found (1 site), refused: RESET_VOICE_SETTINGS_BODY (no lea of its intl record), SWITCH_SUBSYSTEM_BODY (no call after the record at 0x10)".to_owned())
         );
     }
 

@@ -607,7 +607,7 @@ extern "C-unwind" fn detour(
 
 /// # Safety
 ///
-/// `field` holds a live Arc<str>, its pointer and its length.
+/// `field` holds the pointer and the length of an Arc<str> that is null or live.
 unsafe fn renamed(field: usize, rendered: &Rendered) -> Option<(usize, usize)> {
     let header: Vec<&str> = rendered
         .decorations

@@ -210,7 +210,8 @@ extern "C-unwind" fn about_detour(out: *mut Div, card: usize, a: usize, b: usize
         // SAFETY: the card the about builder was called with.
         let (user, rendered) = unsafe { answered(card) }?;
         let g = Gpui;
-        // SAFETY: the about builder just wrote its Div to out, which the child call takes over and gives back.
+        // SAFETY: the about builder just wrote its Div to out, which the child call takes over and gives back. cx
+        // is its render Context, whose first field is the App.
         unsafe {
             let about = out.read_unaligned();
             let added = build(&g, read::<usize>(cx), user, &rendered);

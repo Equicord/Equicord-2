@@ -317,7 +317,7 @@ unsafe fn renamed(model: usize, rendered: &channel_list::Rendered, fields: &Fiel
 /// # Safety
 ///
 /// `model` is 0 or the live channel model Phoenix builds a row from, a DM's when `dm` is set, and the caller
-/// runs on the UI thread and gives the name back before it returns.
+/// runs on the UI thread.
 unsafe fn lend(model: usize, dm: bool) -> (Lent, bool) {
     let found = catch_unwind(AssertUnwindSafe(|| {
         let layout = LAYOUT.get()?;
@@ -348,7 +348,10 @@ unsafe fn lend(model: usize, dm: bool) -> (Lent, bool) {
     (lent, hidden)
 }
 
-fn give_back(lent: Lent) {
+/// # Safety
+///
+/// `lent` came from `lend`, and its model still lives.
+unsafe fn give_back(lent: Lent) {
     if let Some((field, own)) = lent {
         // SAFETY: the field lend took the name from, given back its own.
         unsafe { field.write_unaligned(own) };
@@ -358,10 +361,11 @@ fn give_back(lent: Lent) {
 extern "C-unwind" fn props(out: usize, model: usize, a: usize, b: usize, c: usize, d: usize) -> usize {
     // SAFETY: set before the entry is patched.
     let original = unsafe { PROPS.original() };
-    // SAFETY: Phoenix builds the row's props from this model on the UI thread, and the name goes back below.
+    // SAFETY: Phoenix builds the row's props from this model on the UI thread, and the name goes back on return.
     let (lent, hidden) = unsafe { lend(model, false) };
     let out = original(out, model, a, b, c, d);
-    give_back(lent);
+    // SAFETY: what lend took from the model this call was given.
+    unsafe { give_back(lent) };
     HIDE.store(hidden, Ordering::Relaxed);
     out
 }
@@ -388,26 +392,29 @@ extern "C-unwind" fn row(props: usize, a: usize, b: usize, c: usize, d: usize, e
 extern "C-unwind" fn voice(out: *mut [u64; 4], row: usize, a: usize, b: usize) -> *mut [u64; 4] {
     // SAFETY: set before the entry is patched.
     let original = unsafe { VOICE.original() };
-    // SAFETY: the voice row holds its channel model at the located offset, and the name goes back below.
+    // SAFETY: the voice row holds its channel model at the located offset, and the name goes back on return.
     let (lent, hidden) = unsafe { lend(LAYOUT.get().map_or(0, |layout| row + layout.model), false) };
     if hidden && gpui::readiness().is_ok() {
-        give_back(lent);
+        // SAFETY: what lend took from the model this call was given.
+        unsafe { give_back(lent) };
         let g = Gpui;
         g.into_any(g.div(), out.cast());
         return out;
     }
     let out = original(out, row, a, b);
-    give_back(lent);
+    // SAFETY: what lend took from the model this call was given.
+    unsafe { give_back(lent) };
     out
 }
 
 extern "C-unwind" fn dm(out: usize, state: usize, a: usize, b: usize) -> usize {
     // SAFETY: set before the entry is patched.
     let original = unsafe { DM.original() };
-    // SAFETY: the DM row's state holds its channel model at the located offset, and the name goes back below.
+    // SAFETY: the DM row's state holds its channel model at the located offset, and the name goes back on return.
     let (lent, _) = unsafe { lend(LAYOUT.get().map_or(0, |layout| state + layout.dm_model), true) };
     let out = original(out, state, a, b);
-    give_back(lent);
+    // SAFETY: what lend took from the model this call was given.
+    unsafe { give_back(lent) };
     out
 }
 

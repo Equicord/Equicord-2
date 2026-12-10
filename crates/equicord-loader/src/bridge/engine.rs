@@ -847,6 +847,14 @@ impl Engine {
             .position(|loaded| loaded.plugin.name == name && loaded.running)
     }
 
+    #[cfg(test)]
+    pub(super) fn woken_after(&self, event: &str) -> Vec<String> {
+        self.listeners(Kind::After, event)
+            .into_iter()
+            .map(|index| self.loaded[index].plugin.name.to_string())
+            .collect()
+    }
+
     fn listeners(&self, kind: Kind, event: &str) -> Vec<usize> {
         let subscriptions = self.shared.subscriptions.borrow();
         let listed = |event: &str| subscriptions.get(&(kind, event.to_owned())).map(|(_, names)| names);

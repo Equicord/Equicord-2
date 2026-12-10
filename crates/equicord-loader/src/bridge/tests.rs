@@ -934,6 +934,8 @@ fn a_wildcard_listener_gets_no_event_the_loader_makes_up() {
     );
     assert_eq!(crate::api::keybinds::KEY_EVENT, "equicord:key");
     assert!(crate::api::gateway::is_internal(crate::api::keybinds::KEY_EVENT));
+    assert_eq!(rig.engine.woken_after("equicord:key"), ["TestNamed"]);
+    assert_eq!(rig.engine.woken_after("MESSAGE_CREATE"), ["TestWildcard", "TestNamed"]);
     rig.after("equicord:key", r#"{"key":"a"}"#);
     rig.after("equicord:contextMenu", r#"{"content":"private"}"#);
     rig.before("equicord:send", r#"{"content":"private"}"#);

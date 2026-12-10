@@ -243,16 +243,9 @@ fn run(app: *mut c_void) {
 }
 
 fn queue(edit: Edit) -> Result<Value, String> {
-    let mut edits = lock(&EDITS);
-    if edits.len() >= MOST_EDITS {
-        return Err("too many chat input edits are waiting for the main thread".to_owned());
-    }
-    edits.push(edit);
-    notifications::on_app(run).map_err(|refused| match refused {
-        notifications::AppRefusal::NotHooked => {
-            "App::push_effect is not hooked, nothing runs on the main thread".to_owned()
-        }
-        notifications::AppRefusal::Full => "too many tasks are waiting for the main thread".to_owned(),
+    notifications::queue_for_app(&mut lock(&EDITS), MOST_EDITS, edit, run).map_err(|(_, refused)| match refused {
+        notifications::Refused::ListFull => "too many chat input edits are waiting for the main thread".to_owned(),
+        notifications::Refused::App(refusal) => refusal.describe().to_owned(),
     })?;
     Ok(Value::Null)
 }

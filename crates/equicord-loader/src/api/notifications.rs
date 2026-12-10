@@ -249,21 +249,61 @@ pub fn show_desktop(title: &str, body: &str, icon: Option<String>) -> Result<u32
 }
 
 fn queue_desktop(desktop: Desktop) {
-    lock(&DESKTOP_QUEUE).push(desktop);
-    if let Err(refusal) = on_app(show_desktop_queued) {
+    let queued = queue_for_app(&mut lock(&DESKTOP_QUEUE), MOST_DESKTOP, desktop, show_desktop_queued);
+    if let Err((_, refused)) = queued {
         log(&format!(
-            "notifications: a desktop notification was dropped: {refusal:?}"
+            "notifications: a desktop notification was dropped: {refused:?}"
         ));
     }
 }
 
 // Main thread tasks waiting at once, past which on_app refuses.
 const MOST_TASKS: usize = 32;
+const MOST_DESKTOP: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppRefusal {
     NotHooked,
     Full,
+}
+
+impl AppRefusal {
+    pub fn describe(self) -> &'static str {
+        match self {
+            AppRefusal::NotHooked => "App::push_effect is not hooked, nothing runs on the main thread",
+            AppRefusal::Full => "too many tasks are waiting for the main thread",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    ListFull,
+    App(AppRefusal),
+}
+
+/// Adds `item` to the `list` that `task` empties on the main thread, and has `task` run there.
+/// A refused item comes back and is not in the list, so it never runs later.
+pub fn queue_for_app<T>(list: &mut Vec<T>, most: usize, item: T, task: fn(*mut c_void)) -> Result<(), (T, Refused)> {
+    accept(list, most, item, || on_app(task))
+}
+
+fn accept<T>(
+    list: &mut Vec<T>,
+    most: usize,
+    item: T,
+    wake: impl FnOnce() -> Result<(), AppRefusal>,
+) -> Result<(), (T, Refused)> {
+    if list.len() >= most {
+        return Err((item, Refused::ListFull));
+    }
+    match wake() {
+        Ok(()) => {
+            list.push(item);
+            Ok(())
+        }
+        Err(refusal) => Err((item, Refused::App(refusal))),
+    }
 }
 
 pub fn on_app_ready() -> bool {
@@ -413,6 +453,48 @@ mod tests {
     use crate::utils::pins::Pins;
 
     fn nothing(_app: *mut core::ffi::c_void) {}
+
+    #[test]
+    fn a_refused_item_is_handed_back_and_never_left_in_the_list() {
+        use super::{accept, AppRefusal, Refused};
+        let mut list = vec!["kept"];
+        assert_eq!(accept(&mut list, 3, "added", || Ok(())), Ok(()));
+        assert_eq!(list, ["kept", "added"]);
+        for refusal in [AppRefusal::NotHooked, AppRefusal::Full] {
+            assert_eq!(
+                accept(&mut list, 3, "refused", || Err(refusal)),
+                Err(("refused", Refused::App(refusal)))
+            );
+            assert_eq!(list, ["kept", "added"]);
+        }
+        assert_eq!(accept(&mut list, 3, "last", || Ok(())), Ok(()));
+        let full = accept(&mut list, 3, "over", || panic!("a full list wakes nobody"));
+        assert_eq!(full, Err(("over", Refused::ListFull)));
+        assert_eq!(list, ["kept", "added", "last"]);
+    }
+
+    #[test]
+    fn an_unhooked_app_takes_no_item() {
+        let mut list = Vec::new();
+        assert_eq!(
+            super::queue_for_app(&mut list, 4, 7u8, nothing),
+            Err((7, super::Refused::App(super::AppRefusal::NotHooked)))
+        );
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_names_what_stopped_the_task() {
+        use super::AppRefusal;
+        assert_eq!(
+            AppRefusal::NotHooked.describe(),
+            "App::push_effect is not hooked, nothing runs on the main thread"
+        );
+        assert_eq!(
+            AppRefusal::Full.describe(),
+            "too many tasks are waiting for the main thread"
+        );
+    }
 
     #[test]
     fn a_full_queue_refuses_the_next_task_and_keeps_the_rest() {

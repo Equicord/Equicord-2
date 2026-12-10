@@ -21,7 +21,7 @@ type Dispatch = extern "Rust" fn(*mut c_void, *mut u8, *mut c_void) -> (bool, bo
 
 const ARGUMENTS: usize = 3;
 const MOST_NAMES: usize = 32;
-// The instructions after the table load that are decoded with it.
+// The bytes after the table load that are decoded with it.
 const AFTER_LOAD: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +65,8 @@ impl Kinds {
     }
 }
 
-// How dispatch_event turns the event kind into a place in its name table.
+// How dispatch_event turns the event kind into a place in its name table. A kind below the first
+// one gets the place after the names, which names the one event that has no kind of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Indexing {
     first: u32,
@@ -116,7 +117,7 @@ impl KindsRefusal {
                 format!("the first kind {taken:#x} taken off at {at:#x} is not a kind number")
             }
             KindsRefusal::Names { at, last } => {
-                format!("the last kind name set at {at:#x} is place {last}, past {MOST_NAMES} names")
+                format!("the last kind name set at {at:#x} is place {last}, more than {MOST_NAMES} names before it")
             }
             KindsRefusal::Name { table, name, entries } => {
                 format!("the kind names at {table:#x} hold {name} {entries} times, not once")
@@ -283,6 +284,9 @@ fn indexing(code: &[Instruction], abi: Abi) -> Result<Indexing, KindsRefusal> {
     let [before @ .., load, lookup] = code else {
         return Err(KindsRefusal::NotIndexedByKind(0));
     };
+    if let Some(bad) = code.iter().find(|ins| ins.is_invalid()) {
+        return Err(KindsRefusal::Undecodable(bad.ip() as usize));
+    }
     let at_load = load.ip() as usize;
     let event = match abi {
         Abi::Win64 => Register::RDX,
@@ -357,6 +361,7 @@ fn indexing(code: &[Instruction], abi: Abi) -> Result<Indexing, KindsRefusal> {
         && lookup.op1_kind() == OpKind::Memory
         && lookup.memory_base() == load.op0_register()
         && lookup.memory_index() == chosen.register
+        && lookup.memory_displacement64() == 0
         && lookup.memory_index_scale() == size_of::<usize>() as u32;
     if !looked_up {
         return Err(KindsRefusal::NotIndexedByKind(at_load));
@@ -373,12 +378,11 @@ fn indexing(code: &[Instruction], abi: Abi) -> Result<Indexing, KindsRefusal> {
     }
     let names = usize::try_from(chosen.last)
         .ok()
-        .filter(|&last| last < MOST_NAMES)
+        .filter(|&last| last <= MOST_NAMES)
         .ok_or(KindsRefusal::Names {
             at: chosen.at,
             last: chosen.last,
-        })?
-        + 1;
+        })?;
     Ok(Indexing { first, names })
 }
 
@@ -412,9 +416,6 @@ fn kinds(image: &Image, abi: Abi, function: usize, table: usize) -> Result<Kinds
         .ok_or(KindsRefusal::Undecodable(load))?
         + 2;
     let code = code.get(..end).ok_or(KindsRefusal::Undecodable(load))?;
-    if let Some(bad) = code.iter().find(|ins| ins.is_invalid()) {
-        return Err(KindsRefusal::Undecodable(bad.ip() as usize));
-    }
     kinds_of(image, table, indexing(code, abi)?)
 }
 
@@ -478,7 +479,7 @@ mod tests {
     // ASM: call +0
     const CALL: &[u8] = &[0xE8, 0x00, 0x00, 0x00, 0x00];
 
-    const FOUND: Indexing = Indexing { first: 7, names: 14 };
+    const FOUND: Indexing = Indexing { first: 7, names: 13 };
 
     #[test]
     fn the_kind_less_the_first_kind_indexes_the_names() {
@@ -496,7 +497,7 @@ mod tests {
             index(Abi::Win64, &[READ_WIN64, wide, LAST_13, CHOOSE, LOAD, LOOKUP]),
             Ok(Indexing {
                 first: 0x1234,
-                names: 14
+                names: 13
             })
         );
         // ASM: mov rcx, rdx; mov eax, [rcx]; mov r9d, 13; cmovae r9d, eax; mov rdi, [rax+r9*8]
@@ -585,12 +586,15 @@ mod tests {
         let other_scale: &[u8] = &[0x48, 0x8B, 0x3C, 0x88];
         // ASM: mov rdi, [rbx+rcx*8]
         let other_table: &[u8] = &[0x48, 0x8B, 0x3C, 0xCB];
+        // ASM: mov rdi, [rax+rcx*8+8]
+        let next_place: &[u8] = &[0x48, 0x8B, 0x7C, 0xC8, 0x08];
         // ASM: lea ecx, [rax-7]
         let lea: &[u8] = &[0x8D, 0x48, 0xF9];
         for code in [
             [READ_WIN64, SUB_7, LAST_13, CHOOSE, LOAD, other_index],
             [READ_WIN64, SUB_7, LAST_13, CHOOSE, LOAD, other_scale],
             [READ_WIN64, SUB_7, LAST_13, CHOOSE, LOAD, other_table],
+            [READ_WIN64, SUB_7, LAST_13, CHOOSE, LOAD, next_place],
             [READ_WIN64, lea, LAST_13, CHOOSE, LOAD, LOOKUP],
         ] {
             assert_eq!(
@@ -600,6 +604,13 @@ mod tests {
             );
         }
         assert_eq!(index(Abi::Win64, &[LOAD]), Err(KindsRefusal::NotIndexedByKind(0)));
+    }
+
+    #[test]
+    fn bytes_that_are_no_instruction_refuse() {
+        // ASM: 06 is no instruction in 64-bit code
+        let code = [READ_WIN64, SUB_7, &[0x06], LAST_13, CHOOSE, LOAD, LOOKUP];
+        assert_eq!(index(Abi::Win64, &code), Err(KindsRefusal::Undecodable(at(&code, 2))));
     }
 
     #[test]
@@ -639,20 +650,20 @@ mod tests {
 
     #[test]
     fn a_last_place_past_the_most_names_refuses() {
-        // ASM: mov ecx, 32
-        let code = [READ_WIN64, SUB_7, &[0xB9, 0x20, 0x00, 0x00, 0x00], CHOOSE, LOAD, LOOKUP];
+        // ASM: mov ecx, 33
+        let code = [READ_WIN64, SUB_7, &[0xB9, 0x21, 0x00, 0x00, 0x00], CHOOSE, LOAD, LOOKUP];
         assert_eq!(
             index(Abi::Win64, &code),
             Err(KindsRefusal::Names {
                 at: at(&code, 3),
-                last: 32
+                last: 33
             })
         );
-        // ASM: mov ecx, 31
+        // ASM: mov ecx, 32
         assert_eq!(
             index(
                 Abi::Win64,
-                &[READ_WIN64, SUB_7, &[0xB9, 0x1F, 0x00, 0x00, 0x00], CHOOSE, LOAD, LOOKUP]
+                &[READ_WIN64, SUB_7, &[0xB9, 0x20, 0x00, 0x00, 0x00], CHOOSE, LOAD, LOOKUP]
             ),
             Ok(Indexing { first: 7, names: 32 })
         );
@@ -669,8 +680,8 @@ mod tests {
             bytes[text..text + name.len()].copy_from_slice(name.as_bytes());
             text += name.len();
         }
-        for (word, chunk) in memory.iter_mut().zip(bytes.chunks_exact(8)) {
-            *word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        for (word, chunk) in memory.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*chunk);
         }
         (memory, base)
     }
@@ -703,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_past_the_end_of_the_table_is_not_found() {
+    fn a_name_at_the_place_after_the_names_is_not_found() {
         let (memory, base) = table(&NAMES);
         let image = Image::new(base, memory.len() * 8);
         assert_eq!(

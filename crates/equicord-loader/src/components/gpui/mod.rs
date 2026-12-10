@@ -1564,10 +1564,10 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
     if button_scale >= builders.button_size {
         return Err("forum reaction button size outside its buffer".to_owned());
     }
-    // The register page's submit button is a full width Mana button.
-    let mut wide: Vec<usize> = image
-        .find(b"register-submit")
+    // The add payment, invite auth, and register submit buttons are full width Mana buttons.
+    let mut wide: Vec<usize> = [&b"subs-add-payment"[..], b"invite-auth-submit", b"register-submit"]
         .into_iter()
+        .flat_map(|id| image.find(id))
         .flat_map(|at| image.lea_refs(at))
         .filter_map(|site| {
             if image.arm64 {

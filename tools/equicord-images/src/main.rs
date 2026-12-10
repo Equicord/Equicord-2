@@ -3,6 +3,8 @@
 
 mod download;
 mod manifest;
+mod mask;
+mod path_error;
 mod target;
 mod template;
 mod unpack;
@@ -15,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use download::{Client, FetchError};
-use manifest::{parse_update, ManifestError, Sha256, Version};
+use manifest::{parse_phoenix_index, parse_update, ManifestError, Package, Sha256, Version};
+use mask::{Masker, Masking};
+use path_error::PathError;
 use target::{Os, Target, DEFAULT_TARGETS};
 use template::{ManifestTemplate, ENV_VAR, LOCAL_FILE};
 use unpack::UnpackError;
@@ -26,7 +30,7 @@ const LOCK_FILE: &str = ".lock";
 const USAGE: &str = "\
 Usage: equicord-images [--env] [--repo <path>] [<target>...] [-- <test args>...]
 
-Fetches the newest Phoenix image of each target into phoenix-images/, checks every hash and runs
+Fetches the newest Phoenix image of each target into phoenix-images/, validates the archive and runs
 `cargo test -p equicord-loader -- --test-threads=1` with EQUICORD_TEST_PE, EQUICORD_TEST_ELF and
 EQUICORD_TEST_MACHO pointing at them.
 
@@ -80,9 +84,10 @@ enum RunVerdict {
 enum ImageError {
     Manifest(FetchError),
     BadManifest(ManifestError),
+    Mask(io::Error),
     Package(FetchError),
     Unpack(UnpackError),
-    Io { what: PathBuf, err: io::Error },
+    Io(PathError),
     Busy { dir: PathBuf },
     NoBinary { candidates: &'static [&'static str] },
 }
@@ -92,9 +97,13 @@ impl fmt::Display for ImageError {
         match self {
             ImageError::Manifest(err) => write!(f, "no manifest, {err}"),
             ImageError::BadManifest(err) => write!(f, "{err}"),
+            ImageError::Mask(err) => write!(
+                f,
+                "could not hide an address from the GitHub Actions log ({err}), so it was not used"
+            ),
             ImageError::Package(err) => write!(f, "no package, {err}"),
             ImageError::Unpack(err) => write!(f, "could not unpack, {err}"),
-            ImageError::Io { what, err } => write!(f, "{}: {err}", what.display()),
+            ImageError::Io(err) => write!(f, "{err}"),
             ImageError::Busy { dir } => {
                 write!(
                     f,
@@ -106,6 +115,12 @@ impl fmt::Display for ImageError {
                 write!(f, "the package has none of {}", candidates.join(", "))
             }
         }
+    }
+}
+
+impl From<PathError> for ImageError {
+    fn from(err: PathError) -> ImageError {
+        ImageError::Io(err)
     }
 }
 
@@ -130,10 +145,11 @@ fn main() -> ExitCode {
     };
     let images_root = this_repo().join(IMAGES_DIR);
     let client = Client::new();
+    let mut masker = Masker::new(Masking::host(), io::stderr());
     let mut images = Vec::new();
     let mut missing = Vec::new();
     for target in &options.targets {
-        match fetch(&client, &template, &images_root, *target) {
+        match fetch(&client, &template, &mut masker, &images_root, *target) {
             Ok(image) => images.push(image),
             Err(err) => {
                 eprintln!("{target}: not fetched, {err}");
@@ -320,14 +336,44 @@ fn this_repo() -> PathBuf {
     tool_dir().ancestors().nth(2).map_or_else(tool_dir, Path::to_path_buf)
 }
 
-fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Target) -> Result<Image, ImageError> {
-    let answer = client
-        .manifest(&template.address(target))
-        .map_err(ImageError::Manifest)?;
-    let package = parse_update(&answer).map_err(ImageError::BadManifest)?;
+fn manifest_address(
+    template: &ManifestTemplate,
+    masker: &mut Masker<impl Write>,
+    target: Target,
+) -> Result<String, ImageError> {
+    let address = template.address(target);
+    masker.mask(&address).map_err(ImageError::Mask)?;
+    Ok(address)
+}
+
+fn read_package(
+    answer: &[u8],
+    template: &ManifestTemplate,
+    target: Target,
+    masker: &mut Masker<impl Write>,
+) -> Result<Package, ImageError> {
+    let package = match template.kind() {
+        template::Kind::Targeted => parse_update(answer),
+        template::Kind::PhoenixIndex => parse_phoenix_index(answer, target),
+    }
+    .map_err(ImageError::BadManifest)?;
+    masker.mask(&package.url).map_err(ImageError::Mask)?;
+    Ok(package)
+}
+
+fn fetch(
+    client: &Client,
+    template: &ManifestTemplate,
+    masker: &mut Masker<impl Write>,
+    root: &Path,
+    target: Target,
+) -> Result<Image, ImageError> {
+    let address = manifest_address(template, masker, target)?;
+    let answer = client.manifest(&address).map_err(ImageError::Manifest)?;
+    let package = read_package(&answer, template, target, masker)?;
     let version = package.version.to_string();
     let dir = root.join(target.to_string());
-    fs::create_dir_all(&dir).map_err(|err| ImageError::Io { what: dir.clone(), err })?;
+    fs::create_dir_all(&dir).map_err(PathError::at(&dir))?;
     let _lock = lock_target(&dir)?;
     let tree = dir.join(&version);
     let file = dir.join(format!("{version}.distro"));
@@ -347,34 +393,42 @@ fn fetch(client: &Client, template: &ManifestTemplate, root: &Path, target: Targ
                 eprintln!("{target}: {version} is not a finished install, fetching it again");
                 remove_tree(&tree)?;
             }
-            if download::file_matches(&file, package.size, package.sha256).map_err(ImageError::Package)? {
-                eprintln!("{target}: {version} is already downloaded");
-            } else {
-                eprintln!(
-                    "{target}: downloading {version} ({} MiB)",
-                    package.size.div_ceil(1 << 20)
-                );
-                client
-                    .package(&package, &dir.join(format!("{version}.part")), &file)
-                    .map_err(ImageError::Package)?;
+            let integrity = match (package.size, package.sha256) {
+                (Some(size), Some(sha256))
+                    if download::file_matches(&file, size, sha256).map_err(ImageError::Package)? =>
+                {
+                    eprintln!("{target}: {version} is already downloaded");
+                    download::DownloadInfo { size, sha256 }
+                }
+                _ => {
+                    remove_file_if_present(&file)?;
+                    if let Some(size) = package.size {
+                        eprintln!("{target}: downloading {version} ({} MiB)", size.div_ceil(1 << 20));
+                    } else {
+                        eprintln!("{target}: downloading {version}");
+                    }
+                    client
+                        .package(&package, &dir.join(format!("{version}.part")), &file)
+                        .map_err(ImageError::Package)?
+                }
+            };
+            if package.size.is_none() {
+                eprintln!("{target}: downloaded {} bytes", integrity.size);
             }
             eprintln!("{target}: unpacking {version}");
-            let reader = File::open(&file).map_err(|err| ImageError::Io {
-                what: file.clone(),
-                err,
-            })?;
+            let reader = File::open(&file).map_err(PathError::at(&file))?;
             let tar = brotli_decompressor::Decompressor::new(BufReader::new(reader), 64 * 1024);
             let staging = dir.join(format!("{version}.unpacking"));
-            let manifest = unpack::install(tar, &staging, &tree, package.sha256).map_err(ImageError::Unpack)?;
+            let manifest = unpack::install(tar, &staging, &tree, integrity.sha256).map_err(ImageError::Unpack)?;
             eprintln!(
-                "{target}: {version} has {} files, every hash matches",
+                "{target}: {version} has {} files, every file hash matches",
                 manifest.files.len()
             );
             remove_file_if_present(&file)?;
             find_binary(&tree, target.os).ok_or(ImageError::NoBinary { candidates })?
         }
     };
-    let binary = std::path::absolute(&binary).map_err(|err| ImageError::Io { what: binary, err })?;
+    let binary = std::path::absolute(&binary).map_err(PathError::at(&binary))?;
     Ok(Image {
         target,
         version: package.version,
@@ -390,20 +444,18 @@ enum Cached {
     Ready(PathBuf),
 }
 
-fn cached(tree: &Path, sha256: Sha256, os: Os) -> Result<Cached, ImageError> {
+fn cached(tree: &Path, sha256: Option<Sha256>, os: Os) -> Result<Cached, ImageError> {
     let path = tree.join(unpack::MARKER);
-    let io_err = |err| ImageError::Io {
-        what: path.clone(),
-        err,
-    };
+    let io_err = PathError::at(&path);
     let file = match File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Cached::NoMarker),
-        Err(err) => return Err(io_err(err)),
+        Err(err) => return Err(io_err(err).into()),
     };
     let mut marker = Vec::new();
     file.take(128).read_to_end(&mut marker).map_err(io_err)?;
-    if Sha256::parse_hex(String::from_utf8_lossy(&marker).trim()) != Some(sha256) {
+    let marker = Sha256::parse_hex(String::from_utf8_lossy(&marker).trim());
+    if marker.is_none() || sha256.is_some_and(|sha256| marker != Some(sha256)) {
         return Ok(Cached::OtherPackage);
     }
     Ok(find_binary(tree, os).map_or(Cached::NoBinary, Cached::Ready))
@@ -411,13 +463,7 @@ fn cached(tree: &Path, sha256: Sha256, os: Os) -> Result<Cached, ImageError> {
 
 fn remove_tree(tree: &Path) -> Result<(), ImageError> {
     remove_file_if_present(&tree.join(unpack::MARKER))?;
-    match fs::remove_dir_all(tree) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(ImageError::Io {
-            what: tree.to_path_buf(),
-            err,
-        }),
-        _ => Ok(()),
-    }
+    Ok(PathError::unless_missing(tree, fs::remove_dir_all(tree))?)
 }
 
 fn find_binary(tree: &Path, os: Os) -> Option<PathBuf> {
@@ -432,13 +478,7 @@ fn find_binary(tree: &Path, os: Os) -> Option<PathBuf> {
 }
 
 fn remove_file_if_present(path: &Path) -> Result<(), ImageError> {
-    match fs::remove_file(path) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(ImageError::Io {
-            what: path.to_path_buf(),
-            err,
-        }),
-        _ => Ok(()),
-    }
+    Ok(PathError::unless_missing(path, fs::remove_file(path))?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,18 +511,15 @@ fn lock_target(dir: &Path) -> Result<File, ImageError> {
         .truncate(false)
         .write(true)
         .open(&path)
-        .map_err(|err| ImageError::Io {
-            what: path.clone(),
-            err,
-        })?;
+        .map_err(PathError::at(&path))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(ImageError::Busy { dir: dir.to_path_buf() }),
-        Err(TryLockError::Error(err)) => Err(ImageError::Io { what: path, err }),
+        Err(TryLockError::Error(err)) => Err(PathError::at(&path)(err).into()),
     }
 }
 
-fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<TestRun, String> {
+fn test_command(repo: &Path, images: &[Image], test_args: &[OsString]) -> Command {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let mut command = Command::new(cargo);
     command
@@ -498,9 +535,15 @@ fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<Te
             command.env_remove(name);
         }
     }
+    command.env_remove(ENV_VAR);
     for image in images {
         command.env(image.target.os.test_variable(), &image.binary);
     }
+    command
+}
+
+fn run_tests(repo: &Path, images: &[Image], test_args: &[OsString]) -> Result<TestRun, String> {
+    let mut command = test_command(repo, images, test_args);
     let mut child = command.spawn().map_err(|err| format!("could not start cargo: {err}"))?;
     let mut summary: Option<Summary> = None;
     let mut read_error = None;
@@ -731,25 +774,25 @@ mod tests {
         let other = Sha256::parse_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap();
         let tree = std::env::temp_dir().join(format!("equicord-images-cached-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tree);
-        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::NoMarker)));
+        assert!(matches!(cached(&tree, Some(abc), Os::Linux), Ok(Cached::NoMarker)));
         let bin = tree.join("files").join("bin");
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("DiscordDevelopment"), b"elf").unwrap();
-        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::NoMarker)));
+        assert!(matches!(cached(&tree, Some(abc), Os::Linux), Ok(Cached::NoMarker)));
         fs::write(tree.join(unpack::MARKER), other.to_string()).unwrap();
-        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::OtherPackage)));
+        assert!(matches!(cached(&tree, Some(abc), Os::Linux), Ok(Cached::OtherPackage)));
         fs::write(tree.join(unpack::MARKER), [0xff, 0xfe, 0x20, 0x6e]).unwrap();
-        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::OtherPackage)));
+        assert!(matches!(cached(&tree, Some(abc), Os::Linux), Ok(Cached::OtherPackage)));
         fs::write(tree.join(unpack::MARKER), abc.to_string()).unwrap();
         assert!(
-            matches!(cached(&tree, abc, Os::Linux), Ok(Cached::Ready(path)) if path == bin.join("DiscordDevelopment"))
+            matches!(cached(&tree, Some(abc), Os::Linux), Ok(Cached::Ready(path)) if path == bin.join("DiscordDevelopment"))
         );
-        assert!(matches!(cached(&tree, abc, Os::Windows), Ok(Cached::NoBinary)));
+        assert!(matches!(cached(&tree, Some(abc), Os::Windows), Ok(Cached::NoBinary)));
         fs::remove_file(bin.join("DiscordDevelopment")).unwrap();
-        assert!(matches!(cached(&tree, abc, Os::Linux), Ok(Cached::NoBinary)));
+        assert!(matches!(cached(&tree, Some(abc), Os::Linux), Ok(Cached::NoBinary)));
         fs::remove_file(tree.join(unpack::MARKER)).unwrap();
         fs::create_dir(tree.join(unpack::MARKER)).unwrap();
-        assert!(matches!(cached(&tree, abc, Os::Linux), Err(ImageError::Io { .. })));
+        assert!(matches!(cached(&tree, Some(abc), Os::Linux), Err(ImageError::Io(_))));
         assert!(tree.join("files").is_dir());
         fs::remove_dir_all(tree).unwrap();
     }
@@ -912,11 +955,155 @@ mod tests {
     }
 
     #[test]
+    fn the_loader_tests_do_not_get_the_manifest_address() {
+        let image = Image {
+            target: Target {
+                os: Os::Linux,
+                arch: Arch::X64,
+            },
+            version: read_package(
+                answer("https://packages.invalid/full.distro").as_bytes(),
+                &mask_template(),
+                Target {
+                    os: Os::Linux,
+                    arch: crate::target::Arch::X64,
+                },
+                &mut Masker::new(Masking::Off, Vec::new()),
+            )
+            .unwrap()
+            .version,
+            binary: PathBuf::from("/images/discord-phoenix"),
+        };
+        let command = test_command(Path::new("repo"), &[image], &[]);
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = command.get_envs().collect();
+        assert!(
+            envs.contains(&("EQUICORD_IMAGES_MANIFEST_URL".as_ref(), None)),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&("EQUICORD_TEST_ELF".as_ref(), Some("/images/discord-phoenix".as_ref()))),
+            "{envs:?}"
+        );
+    }
+
+    #[test]
     fn unsets_a_variable_for_each_shell() {
         assert_eq!(
             unset(Shell::PowerShell, "EQUICORD_TEST_ELF"),
             "Remove-Item Env:EQUICORD_TEST_ELF -ErrorAction SilentlyContinue"
         );
         assert_eq!(unset(Shell::Sh, "EQUICORD_TEST_ELF"), "unset EQUICORD_TEST_ELF");
+    }
+    const MASK_TEMPLATE: &str = "https://example.invalid/{channel}/{platform}-{arch}.json";
+
+    fn mask_template() -> ManifestTemplate {
+        ManifestTemplate::load(Path::new("no-such-file"), Some(OsString::from(MASK_TEMPLATE))).unwrap()
+    }
+
+    fn answer(url: &str) -> String {
+        format!(
+            r#"{{"full":{{"host_version":[2,0,7],"package_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","package_size":1,"url":"{url}"}}}}"#
+        )
+    }
+
+    fn mask_every_default_target(masking: Masking) -> (Vec<String>, Vec<String>, String) {
+        let template = mask_template();
+        let mut masker = Masker::new(masking, Vec::new());
+        let mut addresses = Vec::new();
+        let mut packages = Vec::new();
+        for target in DEFAULT_TARGETS {
+            addresses.push(manifest_address(&template, &mut masker, target).unwrap());
+            let url = format!("https://packages.invalid/{target}/full.distro");
+            packages.push(
+                read_package(answer(&url).as_bytes(), &template, target, &mut masker)
+                    .unwrap()
+                    .url,
+            );
+        }
+        (addresses, packages, String::from_utf8(masker.into_inner()).unwrap())
+    }
+
+    #[test]
+    fn under_actions_every_address_is_masked_before_it_is_used() {
+        let (addresses, packages, written) = mask_every_default_target(Masking::Runner);
+        assert_eq!(
+            addresses,
+            [
+                "https://example.invalid/development/win-x64.json",
+                "https://example.invalid/development/linux-x64.json",
+                "https://example.invalid/development/osx-arm64.json",
+            ]
+        );
+        assert_eq!(
+            packages,
+            [
+                "https://packages.invalid/win-x64/full.distro",
+                "https://packages.invalid/linux-x64/full.distro",
+                "https://packages.invalid/osx-arm64/full.distro",
+            ]
+        );
+        assert_eq!(
+            written,
+            "::add-mask::https://example.invalid/development/win-x64.json\n\
+             ::add-mask::https://packages.invalid/win-x64/full.distro\n\
+             ::add-mask::https://example.invalid/development/linux-x64.json\n\
+             ::add-mask::https://packages.invalid/linux-x64/full.distro\n\
+             ::add-mask::https://example.invalid/development/osx-arm64.json\n\
+             ::add-mask::https://packages.invalid/osx-arm64/full.distro\n"
+        );
+    }
+
+    #[test]
+    fn outside_actions_nothing_is_written() {
+        let (addresses, packages, written) = mask_every_default_target(Masking::Off);
+        assert_eq!(addresses.len(), 3);
+        assert_eq!(packages.len(), 3);
+        assert_eq!(written, "");
+    }
+
+    #[test]
+    fn a_refused_manifest_answer_masks_nothing() {
+        let mut masker = Masker::new(Masking::Runner, Vec::new());
+        let template = mask_template();
+        let target = DEFAULT_TARGETS[0];
+        let err = read_package(
+            answer("http://packages.invalid/full.distro").as_bytes(),
+            &template,
+            target,
+            &mut masker,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ImageError::BadManifest(ManifestError::NotHttps)),
+            "{err:?}"
+        );
+        assert!(read_package(b"{}", &template, target, &mut masker).is_err());
+        assert!(masker.into_inner().is_empty());
+    }
+
+    #[test]
+    fn an_address_that_cannot_be_masked_is_not_used() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut masker = Masker::new(Masking::Runner, Closed);
+        let target = DEFAULT_TARGETS[0];
+        let err = manifest_address(&mask_template(), &mut masker, target).unwrap_err();
+        assert!(matches!(err, ImageError::Mask(_)), "{err:?}");
+        assert!(!err.to_string().contains("example.invalid"), "{err}");
+        let err = read_package(
+            answer("https://packages.invalid/full.distro").as_bytes(),
+            &mask_template(),
+            target,
+            &mut masker,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ImageError::Mask(_)), "{err:?}");
     }
 }

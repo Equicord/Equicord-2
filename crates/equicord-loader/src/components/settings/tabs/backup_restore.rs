@@ -327,6 +327,7 @@ fn extra_backup_keys(scope: Scope) -> Vec<(String, Literal)> {
         Scope::All => vec![
             ("enabledThemes".to_owned(), Literal::Custom("[]")),
             ("themeLinks".to_owned(), Literal::Custom("[]")),
+            ("enabledThemeLinks".to_owned(), Literal::Custom("[]")),
             ("plugins.favorites".to_owned(), Literal::Custom("[]")),
             ("notifications.logLimit".to_owned(), Literal::Number(50.0)),
         ],

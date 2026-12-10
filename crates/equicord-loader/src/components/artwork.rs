@@ -19,8 +19,10 @@ pub const EQUICORD_BADGE: &str = "equicord/settings/equicord-badge.png";
 pub const MODIFIED_BADGE: &str = "equicord/settings/modified-badge.png";
 pub const USERPLUGIN_BADGE: &str = "equicord/settings/userplugin-badge.png";
 pub const CHEVRON_RIGHT: &str = "equicord/settings/chevron-right.svg";
+#[allow(dead_code)]
+pub const PAINTBRUSH: &str = "equicord/settings/paintbrush.svg";
 // Equicord SpecialCard artwork from sticker 1311070116305436712, wrapped for GPUI.
-static ASSETS: [(&str, &[u8]); 13] = [
+static ASSETS: [(&str, &[u8]); 14] = [
     (DONATIONS, include_bytes!("../assets/donation-pattern.svg")),
     (CONTRIBUTIONS, include_bytes!("../assets/contribution-pattern.svg")),
     (DONOR_EMOJI, include_bytes!("../assets/donor-emoji.png")),
@@ -34,6 +36,7 @@ static ASSETS: [(&str, &[u8]); 13] = [
     (MODIFIED_BADGE, include_bytes!("../assets/modified-badge.png")),
     (USERPLUGIN_BADGE, include_bytes!("../assets/userplugin-badge.png")),
     (CHEVRON_RIGHT, include_bytes!("../assets/chevron-right.svg")),
+    (PAINTBRUSH, include_bytes!("../assets/paintbrush-icon.svg")),
 ];
 // Images fetched at run time, such as plugin author avatars.
 static RUNTIME: RwLock<Vec<(&str, &[u8])>> = RwLock::new(Vec::new());

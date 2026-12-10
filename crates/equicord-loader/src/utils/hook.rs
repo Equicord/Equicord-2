@@ -143,7 +143,7 @@ mod sealed {
 }
 
 pub trait HookFn: Copy + sealed::Sealed {
-    /// How many arguments the function takes.
+    /// How many arguments the function takes, floats included.
     const ARITY: usize;
 }
 
@@ -484,18 +484,18 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     use super::{Planned, Trampoline};
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_hooked_function_type_knows_how_many_arguments_it_takes() {
-        use super::{HookFn, Trampoline};
+        use super::HookFn;
         assert_eq!(<extern "C-unwind" fn() as HookFn>::ARITY, 0);
         assert_eq!(<extern "C-unwind" fn(usize, *mut u8, f32) -> usize as HookFn>::ARITY, 3);
         assert_eq!(<unsafe extern "C" fn(u64) as HookFn>::ARITY, 1);
-        static SLOT: Trampoline<extern "system" fn(usize, usize, usize, usize, usize, usize, usize) -> u8> =
+        static SLOT: super::Trampoline<extern "system" fn(usize, usize, usize, usize, usize, usize, usize) -> u8> =
             Trampoline::new();
         assert_eq!(SLOT.arity(), 7);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn refuses_an_entry_its_own_loop_jumps_back_into() {
         extern "sysv64" fn detour() -> u32 {

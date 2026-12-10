@@ -903,12 +903,11 @@ extern "C-unwind" fn on_guild_click(closure: usize, a: usize, b: usize, c: usize
 fn hook<F: crate::utils::hook::HookFn>(
     image: &Image,
     found: &Result<usize, String>,
-    arguments: usize,
     slot: &Trampoline<F>,
     detour: F,
 ) -> Result<usize, String> {
     let target = found.clone()?;
-    arguments::forwards(image, target, arguments).map_err(|refusal| refusal.describe("the builder"))?;
+    arguments::forwards(image, target, slot.arity()).map_err(|refusal| refusal.describe("the builder"))?;
     // SAFETY: target starts the function the anchor names, and the detour forwards every argument it reads.
     unsafe { Hook::install(target, slot, detour) }.map(|_| target)
 }
@@ -960,17 +959,15 @@ pub fn install(image: &Image) -> String {
     let message = mana
         .clone()
         .and(fields.clone())
-        .and_then(|()| hook(image, &targets.message, 8, &MESSAGE, on_message));
-    let user = mana
-        .clone()
-        .and_then(|()| hook(image, &targets.user, 7, &USER, on_user));
+        .and_then(|()| hook(image, &targets.message, &MESSAGE, on_message));
+    let user = mana.clone().and_then(|()| hook(image, &targets.user, &USER, on_user));
     let channel = mana
         .clone()
-        .and_then(|()| hook(image, &targets.channel, 4, &CHANNEL, on_channel));
-    let group_dm = mana.and_then(|()| hook(image, &targets.group_dm, 3, &GROUP_DM, on_group_dm));
+        .and_then(|()| hook(image, &targets.channel, &CHANNEL, on_channel));
+    let group_dm = mana.and_then(|()| hook(image, &targets.group_dm, &GROUP_DM, on_group_dm));
     let guild = leyline
-        .and_then(|()| hook(image, &targets.guild_click, 4, &GUILD_CLICK, on_guild_click))
-        .and_then(|_| hook(image, &targets.guild, 5, &GUILD, on_guild));
+        .and_then(|()| hook(image, &targets.guild_click, &GUILD_CLICK, on_guild_click))
+        .and_then(|_| hook(image, &targets.guild, &GUILD, on_guild));
     let mut off = Vec::new();
     if MANA.get().is_some_and(|mana| mana.danger.is_none()) {
         off.push("red rows off in mana menus".to_owned());

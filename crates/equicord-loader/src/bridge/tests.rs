@@ -474,6 +474,40 @@ fn settings_have_types_defaults_and_change_handlers() {
 }
 
 #[test]
+fn a_setting_that_is_not_saved_throws_and_says_why() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestRefused",
+        r#"
+        const T = equicord.OptionType;
+        const settings = equicord.definePluginSettings({
+            mode: { type: T.SELECT, options: [{ label: "A", value: "a", default: true }, { label: "B", value: "b" }] },
+            words: { type: T.LIST, default: ["a"] },
+        });
+        equicord.definePlugin({ settings, start() {
+            const errors = [];
+            const attempt = change => { try { change() } catch (error) { errors.push(`${error.name}: ${error.message}`) } };
+            attempt(() => { settings.store.mode = "c" });
+            attempt(() => settings.store.words.push(7));
+            attempt(() => settings.store.words.push("b"));
+            equicord.storage.set("out", { errors, after: { ...settings.store } });
+        } });
+        "#,
+    );
+    let why = "the value does not fit the setting's type, options or size limit";
+    assert_eq!(
+        rig.storage("TestRefused")["out"],
+        json!({
+            "errors": [
+                format!("TypeError: setting mode was not saved: {why}"),
+                format!("TypeError: setting words was not saved: {why}"),
+            ],
+            "after": { "mode": "a", "words": ["a", "b"] },
+        })
+    );
+}
+
+#[test]
 fn a_plugin_reads_and_writes_only_values_its_setting_accepts() {
     let mut rig = Rig::new();
     settings_model::put("plugins.TestValid.flag", json!(0));

@@ -153,6 +153,22 @@ fn settings(name: &str, defined: &Value) -> &'static [Setting] {
 
 // Whether a plugin may read or store this value under this key. A key the
 // plugin has not declared, or not yet, takes any scalar.
+// Why a plugin's setting was not saved. The plugin gets the text as an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingRefusal {
+    NotJson,
+    DoesNotFit,
+}
+
+impl SettingRefusal {
+    fn describe(self) -> &'static str {
+        match self {
+            SettingRefusal::NotJson => "the value is not JSON",
+            SettingRefusal::DoesNotFit => "the value does not fit the setting's type, options or size limit",
+        }
+    }
+}
+
 fn fits(owner: &str, key: &str, value: &Value) -> bool {
     let declared = plugins::named(owner).and_then(|plugin| plugin.settings.iter().find(|setting| setting.key == key));
     match (declared, value) {
@@ -229,14 +245,14 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     let owner = name.to_owned();
     set!("setSetting", move |key: String, json: String| {
         let Ok(value) = serde_json::from_str(&json) else {
-            return false;
+            return Some(SettingRefusal::NotJson.describe());
         };
         let key = plugins::setting_key(&owner, &key);
         if !fits(&owner, &key, &value) {
-            return false;
+            return Some(SettingRefusal::DoesNotFit.describe());
         }
         settings_model::put(&key, value);
-        true
+        None
     });
     let (owner, state) = (name.to_owned(), shared.clone());
     set!("defineSettings", move |json: String| {

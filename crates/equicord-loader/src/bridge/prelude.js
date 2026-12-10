@@ -507,6 +507,12 @@
         })
         : value;
 
+    const saveSetting = (key, value) => {
+        const refused = host.setSetting(key, JSON.stringify(value));
+        if (refused !== undefined) throw new TypeError(`setting ${key} was not saved: ${refused}`);
+        return true;
+    };
+
     const definePluginSettings = def => {
         for (const [key, option] of Object.entries(def)) {
             if (!/^[A-Za-z_]\w*$/.test(key) || key === "enabled") throw new TypeError(`invalid setting name ${key}`);
@@ -520,10 +526,10 @@
                 const stored = host.getSetting(key);
                 const value = stored === undefined ? fallback(def[key]) : JSON.parse(stored);
                 if (def[key].type === OptionType.BIGINT) return BigInt(value);
-                return deep(value, () => host.setSetting(key, JSON.stringify(value)));
+                return deep(value, () => saveSetting(key, value));
             },
             set: (_, key, value) => Object.hasOwn(def, key)
-                && host.setSetting(key, JSON.stringify(def[key].type === OptionType.BIGINT ? String(value) : value)),
+                && saveSetting(key, def[key].type === OptionType.BIGINT ? String(value) : value),
             has: (_, key) => Object.hasOwn(def, key),
             ownKeys: () => Reflect.ownKeys(def),
             getOwnPropertyDescriptor: (_, key) => Object.hasOwn(def, key)

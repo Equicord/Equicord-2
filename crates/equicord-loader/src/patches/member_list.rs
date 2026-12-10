@@ -13,7 +13,6 @@ use crate::utils::arguments;
 use crate::utils::hook::{Hook, Trampoline};
 use crate::utils::image::{unique, Arch, Image};
 
-const ARGUMENTS: usize = 6;
 const KEPT_NAMES: usize = 4096;
 // SharedString tags: below STATIC the text is inline with the tag as its length.
 const STATIC: u8 = 0x18;
@@ -116,7 +115,7 @@ pub fn install(image: &Image) -> String {
         Ok(at) => at,
         Err(err) => return err,
     };
-    if let Err(refusal) = arguments::forwards(image, at, ARGUMENTS) {
+    if let Err(refusal) = arguments::forwards(image, at, NAME.arity()) {
         return refusal.describe("member list: name builder");
     }
     // SAFETY: at starts the name builder found by its element id, and the detour forwards all six arguments.
@@ -153,6 +152,6 @@ mod tests {
             return;
         };
         let at = super::locate(&image).unwrap();
-        assert_eq!(crate::utils::arguments::count(&image, at), Ok(super::ARGUMENTS));
+        assert_eq!(crate::utils::arguments::count(&image, at), Ok(6));
     }
 }

@@ -13,8 +13,6 @@ use crate::utils::arguments;
 use crate::utils::hook::{Hook, Planned, Trampoline};
 use crate::utils::image::{unique, Arch, Image};
 
-const ABOUT_ARGUMENTS: usize = 5;
-const POPOUT_ARGUMENTS: usize = 5;
 const ICON: [f32; 4] = [0.0, 0.0, 0.6, 1.0];
 
 static ABOUT: Trampoline<About> = Trampoline::new();
@@ -229,10 +227,10 @@ pub fn install(image: &Image) -> String {
         Ok(layout) => layout,
         Err(err) => return err,
     };
-    if let Err(refusal) = arguments::forwards(image, layout.popout, POPOUT_ARGUMENTS) {
+    if let Err(refusal) = arguments::forwards(image, layout.popout, POPOUT.arity()) {
         return refusal.describe("profiles: popout body");
     }
-    if let Err(refusal) = arguments::forwards(image, layout.about, ABOUT_ARGUMENTS) {
+    if let Err(refusal) = arguments::forwards(image, layout.about, ABOUT.arity()) {
         return refusal.describe("profiles: about section");
     }
     let _ = LAYOUT.set(layout);
@@ -284,13 +282,7 @@ mod tests {
             return;
         };
         let layout = super::locate(&image).unwrap();
-        assert_eq!(
-            crate::utils::arguments::count(&image, layout.popout),
-            Ok(super::POPOUT_ARGUMENTS)
-        );
-        assert_eq!(
-            crate::utils::arguments::count(&image, layout.about),
-            Ok(super::ABOUT_ARGUMENTS)
-        );
+        assert_eq!(crate::utils::arguments::count(&image, layout.popout), Ok(5));
+        assert_eq!(crate::utils::arguments::count(&image, layout.about), Ok(5));
     }
 }

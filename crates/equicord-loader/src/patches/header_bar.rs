@@ -12,7 +12,6 @@ use crate::utils::image::{unique, Image};
 
 const SHOW: &[u8] = b"Show Member List";
 const HIDE: &[u8] = b"Hide Member List";
-const ARGUMENTS: usize = 4;
 
 static TRAMPOLINE: Trampoline<Members> = Trampoline::new();
 
@@ -60,7 +59,7 @@ pub fn install(image: &Image) -> String {
         Ok(at) => at,
         Err(err) => return err,
     };
-    if let Err(refusal) = arguments::forwards(image, at, ARGUMENTS) {
+    if let Err(refusal) = arguments::forwards(image, at, TRAMPOLINE.arity()) {
         return refusal.describe("header bar: member list button");
     }
     // SAFETY: at starts the member list button's builder, the only function that loads both of its labels, and
@@ -93,6 +92,6 @@ mod tests {
             return;
         };
         let at = super::locate(&image).unwrap();
-        assert_eq!(crate::utils::arguments::forwards(&image, at, super::ARGUMENTS), Ok(()));
+        assert_eq!(crate::utils::arguments::forwards(&image, at, 4), Ok(()));
     }
 }

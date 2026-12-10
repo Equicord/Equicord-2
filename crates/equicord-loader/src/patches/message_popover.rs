@@ -295,7 +295,10 @@ pub fn install(image: &Image) -> String {
         Ok(layout) => layout,
         Err(err) => return err,
     };
-    for (name, at, count) in [("More button", layout.more, 4), ("dispatch", layout.handler, 4)] {
+    for (name, at, count) in [
+        ("More button", layout.more, MORE.arity()),
+        ("dispatch", layout.handler, HANDLER.arity()),
+    ] {
         if let Err(refusal) = arguments::forwards(image, at, count) {
             return refusal.describe(&format!("message popover: {name}"));
         }

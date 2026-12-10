@@ -142,14 +142,21 @@ mod sealed {
     pub trait Sealed {}
 }
 
-pub trait HookFn: Copy + sealed::Sealed {}
+pub trait HookFn: Copy + sealed::Sealed {
+    /// How many arguments the function takes.
+    const ARITY: usize;
+}
 
 macro_rules! hook_fn {
     (@abi $abi:literal $($arg:ident)*) => {
         impl<R, $($arg),*> sealed::Sealed for extern $abi fn($($arg),*) -> R {}
-        impl<R, $($arg),*> HookFn for extern $abi fn($($arg),*) -> R {}
+        impl<R, $($arg),*> HookFn for extern $abi fn($($arg),*) -> R {
+            const ARITY: usize = <[&str]>::len(&[$(stringify!($arg)),*]);
+        }
         impl<R, $($arg),*> sealed::Sealed for unsafe extern $abi fn($($arg),*) -> R {}
-        impl<R, $($arg),*> HookFn for unsafe extern $abi fn($($arg),*) -> R {}
+        impl<R, $($arg),*> HookFn for unsafe extern $abi fn($($arg),*) -> R {
+            const ARITY: usize = <[&str]>::len(&[$(stringify!($arg)),*]);
+        }
     };
     () => {
         hook_fn!(@abi "Rust");
@@ -184,6 +191,12 @@ impl<F: HookFn> Trampoline<F> {
     pub const fn new() -> Trampoline<F> {
         let () = Self::POINTER_SIZED;
         Trampoline(AtomicUsize::new(0), PhantomData)
+    }
+
+    /// How many arguments the hooked function takes, as its detour type has them.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub const fn arity(&self) -> usize {
+        F::ARITY
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -472,6 +485,17 @@ mod tests {
     use super::{Planned, Trampoline};
 
     #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_hooked_function_type_knows_how_many_arguments_it_takes() {
+        use super::{HookFn, Trampoline};
+        assert_eq!(<extern "C-unwind" fn() as HookFn>::ARITY, 0);
+        assert_eq!(<extern "C-unwind" fn(usize, *mut u8, f32) -> usize as HookFn>::ARITY, 3);
+        assert_eq!(<unsafe extern "C" fn(u64) as HookFn>::ARITY, 1);
+        static SLOT: Trampoline<extern "system" fn(usize, usize, usize, usize, usize, usize, usize) -> u8> =
+            Trampoline::new();
+        assert_eq!(SLOT.arity(), 7);
+    }
+
     #[test]
     fn refuses_an_entry_its_own_loop_jumps_back_into() {
         extern "sysv64" fn detour() -> u32 {

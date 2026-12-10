@@ -11,7 +11,6 @@ use crate::utils::hook::{Hook, Trampoline};
 use crate::utils::image::{unique, Image};
 
 const STICKER_LABEL: &[u8] = b"Open sticker pickerSTICKER_BUTTON_LABEL";
-const ARGUMENTS: usize = 4;
 
 static TRAMPOLINE: Trampoline<Sticker> = Trampoline::new();
 
@@ -62,7 +61,7 @@ pub fn install(image: &Image) -> String {
         Ok(at) => at,
         Err(err) => return err,
     };
-    if let Err(refusal) = arguments::forwards(image, at, ARGUMENTS) {
+    if let Err(refusal) = arguments::forwards(image, at, TRAMPOLINE.arity()) {
         return refusal.describe("chat bar: sticker button");
     }
     // SAFETY: at starts the sticker button builder, the only function that loads its label, and the detour
@@ -95,6 +94,6 @@ mod tests {
             return;
         };
         let at = super::locate(&image).unwrap();
-        assert_eq!(crate::utils::arguments::count(&image, at), Ok(super::ARGUMENTS));
+        assert_eq!(crate::utils::arguments::count(&image, at), Ok(4));
     }
 }

@@ -17,8 +17,6 @@ use crate::utils::image::{unique, Image};
 
 const HOME: &[u8] = b"rail-home";
 const GUILD: &[u8] = b"rail-guild";
-const ITEM_ARGUMENTS: usize = 8;
-const TILE_ARGUMENTS: usize = 11;
 // The guild list the tile searches holds Arcs, whose data starts 0x10 in.
 const ARC_DATA: usize = 0x10;
 
@@ -276,8 +274,8 @@ pub fn install(image: &Image) -> String {
         Err(err) => return err,
     };
     for (at, count, name) in [
-        (layout.item, ITEM_ARGUMENTS, "server list: item renderer"),
-        (layout.tile, TILE_ARGUMENTS, "server list: guild tile"),
+        (layout.item, ITEM.arity(), "server list: item renderer"),
+        (layout.tile, TILE.arity(), "server list: guild tile"),
     ] {
         if let Err(refusal) = arguments::forwards(image, at, count) {
             return refusal.describe(name);
@@ -332,7 +330,7 @@ mod tests {
             return;
         };
         let (item, tile) = super::functions(&image).unwrap();
-        assert_eq!(crate::utils::arguments::count(&image, item), Ok(super::ITEM_ARGUMENTS));
-        assert_eq!(crate::utils::arguments::count(&image, tile), Ok(super::TILE_ARGUMENTS));
+        assert_eq!(crate::utils::arguments::count(&image, item), Ok(8));
+        assert_eq!(crate::utils::arguments::count(&image, tile), Ok(11));
     }
 }

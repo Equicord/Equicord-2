@@ -17,7 +17,6 @@ use crate::utils::image::{unique, Image};
 type Handle = extern "C-unwind" fn(*mut u8, *mut u8, *const [usize; 2], *const usize, u64, *mut u8) -> *mut u8;
 type Tick = extern "C-unwind" fn(*mut u8, *mut u8, u64) -> *mut u8;
 type Deadline = fn(*mut u8) -> Option<u64>;
-const ARGUMENTS: usize = 6;
 const LOCAL_WAKE: u64 = 500;
 
 static TRAMPOLINE: Trampoline<Handle> = Trampoline::new();
@@ -153,7 +152,8 @@ fn frame(image: &Image) -> Result<usize, String> {
         .map(|(from, _)| from)
         .collect();
     let target = unique(found, "gateway: frame handler")?;
-    arguments::forwards(image, target, ARGUMENTS).map_err(|refusal| refusal.describe("gateway: frame handler"))?;
+    arguments::forwards(image, target, TRAMPOLINE.arity())
+        .map_err(|refusal| refusal.describe("gateway: frame handler"))?;
     Ok(target)
 }
 
@@ -268,7 +268,7 @@ fn wake(image: &Image, frame: usize) -> Result<Wake, String> {
     let tick = tick_of(image, frame, session_loop)?;
     let deadline = deadline_of(image, session_loop, tick)?;
     // The deadline indexes its own stack, which the argument reader cannot follow. It is a leaf of the session only.
-    arguments::forwards(image, tick, 3).map_err(|refusal| refusal.describe("gateway: tick"))?;
+    arguments::forwards(image, tick, TICK.arity()).map_err(|refusal| refusal.describe("gateway: tick"))?;
     Ok(Wake { tick, deadline })
 }
 

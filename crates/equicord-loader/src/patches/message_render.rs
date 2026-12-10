@@ -21,10 +21,7 @@ use crate::utils::image::{unique, Arch, Image};
 const GUTTER: f32 = 65.0;
 // An Arc's data follows its two counts.
 const ARC_DATA: usize = 0x10;
-const ARGUMENTS: usize = 11;
 
-const PREPARE_ARGUMENTS: usize = 9;
-const LOOKUP_ARGUMENTS: usize = 7;
 // Phoenix clones and drops our texts like its own Arc<str>, so they start with a count it never brings to zero.
 const IMMORTAL: usize = 1 << 40;
 const KEPT_TEXTS: usize = 4096;
@@ -619,7 +616,7 @@ pub fn install(image: &Image) -> String {
         Ok(layout) => layout,
         Err(err) => return err,
     };
-    if let Err(refusal) = arguments::forwards(image, layout.row_body, ARGUMENTS) {
+    if let Err(refusal) = arguments::forwards(image, layout.row_body, TRAMPOLINE.arity()) {
         return refusal.describe("message render: row body");
     }
     let _ = LAYOUT.set(layout);
@@ -637,8 +634,8 @@ pub fn install(image: &Image) -> String {
         return format!("message render: hook failed: {err}");
     }
     let content = match preparer(image).and_then(|found| {
-        arguments::forwards(image, found.prepare, PREPARE_ARGUMENTS)
-            .and_then(|()| arguments::forwards(image, found.lookup, LOOKUP_ARGUMENTS))
+        arguments::forwards(image, found.prepare, PREPARE.arity())
+            .and_then(|()| arguments::forwards(image, found.lookup, LOOKUP.arity()))
             .map_err(|refusal| refusal.describe("message render: prepare"))?;
         Ok(found)
     }) {
@@ -704,18 +701,9 @@ mod tests {
             return;
         };
         let layout = super::locate(&image).unwrap();
-        assert_eq!(
-            crate::utils::arguments::count(&image, layout.row_body),
-            Ok(super::ARGUMENTS)
-        );
+        assert_eq!(crate::utils::arguments::count(&image, layout.row_body), Ok(11));
         let preparer = super::preparer(&image).unwrap();
-        assert_eq!(
-            crate::utils::arguments::count(&image, preparer.prepare),
-            Ok(super::PREPARE_ARGUMENTS)
-        );
-        assert_eq!(
-            crate::utils::arguments::count(&image, preparer.lookup),
-            Ok(super::LOOKUP_ARGUMENTS)
-        );
+        assert_eq!(crate::utils::arguments::count(&image, preparer.prepare), Ok(9));
+        assert_eq!(crate::utils::arguments::count(&image, preparer.lookup), Ok(7));
     }
 }

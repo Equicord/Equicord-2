@@ -13,7 +13,6 @@ use crate::utils::hook::{Hook, Trampoline};
 use crate::utils::image::{unique, Image};
 
 const HOST: &[u8] = b"user-panels-host";
-const ARGUMENTS: usize = 3;
 
 static TRAMPOLINE: Trampoline<LastChild> = Trampoline::new();
 
@@ -66,7 +65,7 @@ pub fn install(image: &Image) -> String {
         Ok(at) => at,
         Err(err) => return err,
     };
-    if let Err(refusal) = arguments::forwards(image, at, ARGUMENTS) {
+    if let Err(refusal) = arguments::forwards(image, at, TRAMPOLINE.arity()) {
         return refusal.describe("user area: last child");
     }
     // SAFETY: at is the function with one caller that adds the user area host's last child. It takes the host
@@ -99,6 +98,6 @@ mod tests {
             return;
         };
         let at = super::locate(&image).unwrap();
-        assert_eq!(crate::utils::arguments::forwards(&image, at, super::ARGUMENTS), Ok(()));
+        assert_eq!(crate::utils::arguments::forwards(&image, at, 3), Ok(()));
     }
 }

@@ -20,10 +20,6 @@ const TEXT_ROW: &[u8] = b"sidebar-channel";
 const VOICE_ROW: &[u8] = b"ch-outer";
 const DM_ROW: &[u8] = b"dm-row-frame";
 const STYLE_TAKEN: &[u8] = b"internal error: entered unreachable code: a style taken is held once";
-const PROPS_ARGUMENTS: usize = 6;
-const ROW_ARGUMENTS: usize = 7;
-const VOICE_ARGUMENTS: usize = 4;
-const DM_ARGUMENTS: usize = 4;
 // An Arc's data follows its two counts.
 const ARC_DATA: usize = 0x10;
 // taffy's Display::None.
@@ -398,10 +394,10 @@ pub fn install(image: &Image) -> String {
         Err(err) => return err,
     };
     for (at, count, name) in [
-        (layout.props, PROPS_ARGUMENTS, "channel list: props builder"),
-        (layout.row, ROW_ARGUMENTS, "channel list: text row builder"),
-        (layout.voice, VOICE_ARGUMENTS, "channel list: voice row builder"),
-        (layout.dm, DM_ARGUMENTS, "channel list: DM row view"),
+        (layout.props, PROPS.arity(), "channel list: props builder"),
+        (layout.row, ROW.arity(), "channel list: text row builder"),
+        (layout.voice, VOICE.arity(), "channel list: voice row builder"),
+        (layout.dm, DM.arity(), "channel list: DM row view"),
     ] {
         if let Err(refusal) = arguments::forwards(image, at, count) {
             return refusal.describe(name);
@@ -468,12 +464,7 @@ mod tests {
             return;
         };
         let layout = super::locate(&image).unwrap();
-        for (at, count) in [
-            (layout.props, super::PROPS_ARGUMENTS),
-            (layout.row, super::ROW_ARGUMENTS),
-            (layout.voice, super::VOICE_ARGUMENTS),
-            (layout.dm, super::DM_ARGUMENTS),
-        ] {
+        for (at, count) in [(layout.props, 6), (layout.row, 7), (layout.voice, 4), (layout.dm, 4)] {
             assert_eq!(crate::utils::arguments::count(&image, at), Ok(count));
         }
     }

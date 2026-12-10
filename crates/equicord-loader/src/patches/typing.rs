@@ -24,8 +24,6 @@ extern "C-unwind" fn detour(handle: usize, arg1: usize, arg2: usize, arg3: usize
     original(handle, arg1, arg2, arg3, arg4, arg5);
 }
 
-const ARGUMENTS: usize = 6;
-
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     NotUnique(usize),
@@ -59,7 +57,7 @@ fn locate(image: &Image) -> Result<(usize, usize), Refusal> {
 
 fn entry(image: &Image) -> Result<usize, Refusal> {
     let (start, _) = locate(image)?;
-    arguments::forwards(image, start, ARGUMENTS).map_err(Refusal::Arguments)?;
+    arguments::forwards(image, start, TRAMPOLINE.arity()).map_err(Refusal::Arguments)?;
     Ok(start)
 }
 

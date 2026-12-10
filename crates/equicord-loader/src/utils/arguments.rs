@@ -20,6 +20,14 @@ pub enum Abi {
 }
 
 impl Abi {
+    /// The registers of the first four integer arguments, in order.
+    pub fn arguments(self) -> [Register; 4] {
+        match self {
+            Abi::Win64 => [Register::RCX, Register::RDX, Register::R8, Register::R9],
+            Abi::SysV => [Register::RDI, Register::RSI, Register::RDX, Register::RCX],
+        }
+    }
+
     fn registers(self) -> usize {
         match self {
             Abi::Win64 => 4,
@@ -794,6 +802,18 @@ mod tests {
             holding.step(&ins);
         }
         holding
+    }
+
+    #[test]
+    fn the_argument_registers_follow_each_calling_convention() {
+        assert_eq!(
+            Abi::Win64.arguments(),
+            [Register::RCX, Register::RDX, Register::R8, Register::R9]
+        );
+        assert_eq!(
+            Abi::SysV.arguments(),
+            [Register::RDI, Register::RSI, Register::RDX, Register::RCX]
+        );
     }
 
     #[test]

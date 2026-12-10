@@ -90,13 +90,6 @@ impl Refusal {
     }
 }
 
-fn registers(abi: Abi) -> [Register; 3] {
-    match abi {
-        Abi::Win64 => [Register::RCX, Register::RDX, Register::R8],
-        Abi::SysV => [Register::RDI, Register::RSI, Register::RDX],
-    }
-}
-
 fn target(image: &Image, ins: &Instruction) -> Option<usize> {
     if !matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp) {
         return None;
@@ -206,7 +199,7 @@ pub fn table(image: &Image, getter: (usize, usize), wrapper: usize) -> Result<(u
             let at = code[..call]
                 .iter()
                 .rev()
-                .find(|ins| ins.code() == Code::Lea_r64_m && ins.op0_register() == registers(abi)[0])
+                .find(|ins| ins.code() == Code::Lea_r64_m && ins.op0_register() == abi.arguments()[0])
                 .filter(|ins| ins.is_ip_rel_memory_operand())
                 .map(|ins| ins.ip_rel_memory_address() as usize)
                 .ok_or(Refusal::TableStatic(getter.0))?;
@@ -390,7 +383,7 @@ fn signature_x64(
     update: usize,
     target: impl Fn(&Instruction) -> Option<usize>,
 ) -> Result<(), Refusal> {
-    let [first, second, third] = registers(abi);
+    let [first, second, third, _] = abi.arguments();
     let (mut id, mut cx) = (Holding::new(first, abi), Holding::new(second, abi));
     let mut theme: Option<Holding> = None;
     let mut zeroed = false;
@@ -496,7 +489,7 @@ pub fn current(image: &Image, update: usize) -> Result<Current, Refusal> {
         Arch::X64 => arguments::abi(image).map_err(|_| Refusal::NotX64)?,
         Arch::Arm64 => return Err(Refusal::NotX64),
     };
-    let first = registers(abi)[0];
+    let [first, ..] = abi.arguments();
     let end = image
         .function_bounds(update)
         .map_or(update + CURRENT_SPAN, |(_, end)| end.min(update + CURRENT_SPAN));

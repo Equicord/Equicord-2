@@ -62,14 +62,6 @@ fn plain_memory(ins: &Instruction) -> bool {
     ins.memory_index() == Register::None && !matches!(ins.memory_base(), Register::RIP | Register::RSP | Register::RBP)
 }
 
-// The second and third integer arguments.
-fn arguments(abi: Abi) -> (Register, Register) {
-    match abi {
-        Abi::Win64 => (Register::RDX, Register::R8),
-        Abi::SysV => (Register::RSI, Register::RDX),
-    }
-}
-
 fn function(image: &Image, anchor: &[u8], name: &str) -> Result<usize, String> {
     unique(
         image
@@ -90,7 +82,7 @@ fn functions(image: &Image) -> Result<(usize, usize), String> {
 
 // The renderer first checks the index against the item count: cmp index, [state + count].
 fn count(image: &Image, item: usize, abi: Abi) -> Option<usize> {
-    let (state, index) = arguments(abi);
+    let [_, state, index, _] = abi.arguments();
     let probe = arguments::stack_probe(image, abi);
     let (mut states, mut indexes) = (Holding::new(state, abi), Holding::new(index, abi));
     for ins in code(image, item).iter().take(48) {
@@ -113,7 +105,7 @@ fn count(image: &Image, item: usize, abi: Abi) -> Option<usize> {
 // The tile's first load through the guild is its id, which it then looks up in the list of guild Arcs:
 // mov id, [guild + offset] and later cmp [arc + 0x10 + offset], id.
 fn guild_id(image: &Image, tile: usize, abi: Abi) -> Option<usize> {
-    let (_, guild) = arguments(abi);
+    let [_, _, guild, _] = abi.arguments();
     let probe = arguments::stack_probe(image, abi);
     let code = code(image, tile);
     let mut holding = Holding::new(guild, abi);

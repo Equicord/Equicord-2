@@ -75,14 +75,6 @@ fn plain_memory(ins: &Instruction) -> bool {
     ins.memory_index() == Register::None && !matches!(ins.memory_base(), Register::RIP | Register::RSP | Register::RBP)
 }
 
-// The first and second integer arguments.
-fn arguments(abi: Abi) -> (Register, Register) {
-    match abi {
-        Abi::Win64 => (Register::RCX, Register::RDX),
-        Abi::SysV => (Register::RDI, Register::RSI),
-    }
-}
-
 fn functions(image: &Image, anchor: &[u8]) -> Vec<usize> {
     let mut found: Vec<_> = image
         .string_refs(anchor)
@@ -121,7 +113,7 @@ fn only_caller(image: &Image, target: usize, name: &str) -> Result<usize, String
 // A function that takes a channel model second: its first load through the model is the id, and
 // the first Arc it clones from the model (lea first argument, [model + name], then a call) the name.
 fn fields(image: &Image, start: usize, abi: Abi) -> Option<Fields> {
-    let (first, second) = arguments(abi);
+    let [first, second, ..] = abi.arguments();
     let code = code(image, start);
     let mut holding = Holding::new(second, abi);
     let (mut id, mut name) = (None, None);
@@ -148,7 +140,7 @@ fn fields(image: &Image, start: usize, abi: Abi) -> Option<Fields> {
 
 // The row closure builds the props into a frame slot, then hands that slot to the row builder.
 fn props_builder(image: &Image, closure: usize, row: usize, abi: Abi) -> Result<usize, String> {
-    let (first, _) = arguments(abi);
+    let [first, ..] = abi.arguments();
     let mut slot = None;
     let mut calls = Vec::new();
     for ins in code(image, closure) {
@@ -174,7 +166,7 @@ fn props_builder(image: &Image, closure: usize, row: usize, abi: Abi) -> Result<
 // A builder that points its second argument at a model inside its own second argument (add or lea)
 // and clones the model, whose id and name the clone reads.
 fn model_in(image: &Image, builder: usize, abi: Abi) -> Option<(usize, Fields)> {
-    let (_, second) = arguments(abi);
+    let [_, second, ..] = abi.arguments();
     let probe = arguments::stack_probe(image, abi);
     let mut holding = Holding::new(second, abi);
     let mut derived: Vec<(Register, usize)> = Vec::new();

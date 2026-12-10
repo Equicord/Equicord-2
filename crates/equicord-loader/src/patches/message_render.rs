@@ -146,10 +146,7 @@ fn plain_memory(ins: &Instruction) -> bool {
 
 // The first field the function loads through its second argument, and the instruction that loads it.
 fn argument_load(image: &Image, bounds: (usize, usize), abi: arguments::Abi) -> Option<(usize, Register)> {
-    let second = match abi {
-        arguments::Abi::Win64 => Register::RDX,
-        arguments::Abi::SysV => Register::RSI,
-    };
+    let [_, second, ..] = abi.arguments();
     let probe = arguments::stack_probe(image, abi);
     let mut holding = Holding::new(second, abi);
     for ins in code(image, bounds) {
@@ -231,10 +228,7 @@ fn locate(image: &Image) -> Result<Layout, String> {
 // The row keeps the author's display name right after its message, and row_body clones that Arc.
 fn author_name(image: &Image, row_body: usize, row_message: usize) -> Result<usize, String> {
     let abi = arguments::abi(image).map_err(|refusal| refusal.describe("message render"))?;
-    let first = match abi {
-        arguments::Abi::Win64 => Register::RCX,
-        arguments::Abi::SysV => Register::RDI,
-    };
+    let [first, ..] = abi.arguments();
     // Past a frame pointer prologue on macOS.
     let clones = |target: usize| {
         let code = image.instructions(target, 0x18).unwrap_or_default();

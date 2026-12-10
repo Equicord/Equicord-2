@@ -855,8 +855,9 @@ impl Engine {
             .enumerate()
             .filter(|(_, loaded)| {
                 loaded.running
-                    && [event, "*"]
+                    && [Some(event), (!gateway::is_internal(event)).then_some("*")]
                         .into_iter()
+                        .flatten()
                         .filter_map(listed)
                         .flatten()
                         .any(|name| name == loaded.plugin.name)

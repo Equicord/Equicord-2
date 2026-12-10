@@ -2,6 +2,7 @@
     "use strict";
 
     const handlers = { before: new Map(), after: new Map() };
+    const wildcard = (listed, event) => event.startsWith("equicord:") ? [] : listed.get("*") ?? [];
     const timers = new Map();
     const requests = new Map();
     const rendered = new Map();
@@ -1324,8 +1325,7 @@
         before(event, json) {
             let value = JSON.parse(json);
             let changed = false;
-            const wildcard = event.startsWith("equicord:") ? [] : handlers.before.get("*") ?? [];
-            for (const entry of [...handlers.before.get(event) ?? [], ...wildcard]) {
+            for (const entry of [...handlers.before.get(event) ?? [], ...wildcard(handlers.before, event)]) {
                 const result = guard(event, () => entry.handler(value, event));
                 if (result === false) return false;
                 if (result instanceof Promise) {
@@ -1339,7 +1339,7 @@
             return changed ? JSON.stringify(value) : undefined;
         },
         after(event, json) {
-            const listed = [...handlers.after.get(event) ?? [], ...handlers.after.get("*") ?? []];
+            const listed = [...handlers.after.get(event) ?? [], ...wildcard(handlers.after, event)];
             for (const { handler } of listed) guard(event, () => handler(JSON.parse(json), event));
         },
         timer(id) {

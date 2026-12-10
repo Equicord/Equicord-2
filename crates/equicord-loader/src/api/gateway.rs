@@ -83,6 +83,12 @@ pub fn registered(event: &str) -> usize {
         .map_or(0, |entries| entries.iter().filter(|entry| entry.event == event).count())
 }
 
+/// Whether the event is one the loader makes up. Such an event only goes to who asked for it by
+/// name, never to a `*` listener, which is promised gateway payloads.
+pub fn is_internal(event: &str) -> bool {
+    event.starts_with("equicord:")
+}
+
 fn handlers(event: &str) -> Vec<Handler> {
     ENTRIES
         .read()
@@ -90,7 +96,7 @@ fn handlers(event: &str) -> Vec<Handler> {
             let named = |entry: &&Entry| entry.event == event;
             let wildcard = |entry: &&Entry| {
                 entry.event == "*"
-                    && !event.starts_with("equicord:")
+                    && !is_internal(event)
                     && !entries.iter().filter(named).any(|other| {
                         other.owner == entry.owner
                             && matches!(

@@ -916,6 +916,31 @@ fn after_handlers_see_every_event_they_asked_for() {
 }
 
 #[test]
+fn a_wildcard_listener_gets_no_event_the_loader_makes_up() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestWildcard",
+        r#"const seen = [];
+        const see = (d, event) => { seen.push(event); equicord.storage.set("seen", seen) };
+        equicord.definePlugin({ gateway: { "*": see }, gatewayBefore: { "*": see } })"#,
+    );
+    rig.load(
+        "TestNamed",
+        r#"equicord.definePlugin({ gateway: { "equicord:key"(d) { equicord.storage.set("key", d.key) } } })"#,
+    );
+    rig.after("equicord:key", r#"{"key":"a"}"#);
+    rig.after("equicord:contextMenu", r#"{"content":"private"}"#);
+    rig.before("equicord:send", r#"{"content":"private"}"#);
+    rig.after("MESSAGE_CREATE", "{}");
+    rig.before("TYPING_START", "{}");
+    assert_eq!(
+        rig.storage("TestWildcard"),
+        json!({ "seen": ["MESSAGE_CREATE", "TYPING_START"] })
+    );
+    assert_eq!(rig.storage("TestNamed"), json!({ "key": "a" }));
+}
+
+#[test]
 fn menu_rows_reach_their_plugin_on_click_and_leave_when_it_stops() {
     use crate::api::context_menu::{self, Menu};
     let mut rig = Rig::new();

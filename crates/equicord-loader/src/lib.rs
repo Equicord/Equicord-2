@@ -347,32 +347,42 @@ pub(crate) fn phoenix_dir() -> Option<PathBuf> {
 struct OpenLog {
     home: PathBuf,
     file: std::sync::Arc<std::fs::File>,
-    seen: std::time::Instant,
+    opened: std::time::Instant,
 }
 
 // How long a log file somebody deleted or moved away may keep taking lines.
-const LOG_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+const LOG_REOPEN: std::time::Duration = std::time::Duration::from_secs(1);
 
-// The log file of this home. It stays open, so a line costs one write and not an open.
+// The log file of this home. It stays open for a while, so a line costs one write and not an
+// open. The file is opened outside the lock.
 fn log_file(home: &Path) -> Option<std::sync::Arc<std::fs::File>> {
     static OPEN: std::sync::Mutex<Option<OpenLog>> = std::sync::Mutex::new(None);
-    let path = home.join("equicord.log");
-    let mut open = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(log) = open.as_mut().filter(|log| log.home == home) {
-        if log.seen.elapsed() < LOG_RECHECK || path.exists() {
-            if log.seen.elapsed() >= LOG_RECHECK {
-                log.seen = std::time::Instant::now();
+    let open = || OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let last = {
+        let mut open = open();
+        let log = open.as_mut().filter(|log| log.home == home);
+        match log {
+            Some(log) if log.opened.elapsed() < LOG_REOPEN => return Some(log.file.clone()),
+            Some(log) => {
+                log.opened = std::time::Instant::now();
+                Some(log.file.clone())
             }
-            return Some(log.file.clone());
+            None => None,
         }
-    }
+    };
     let _ = std::fs::create_dir_all(home);
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("equicord.log"));
+    let Ok(file) = file else {
+        return last;
+    };
     let file = std::sync::Arc::new(file);
-    *open = Some(OpenLog {
+    *open() = Some(OpenLog {
         home: home.to_owned(),
         file: file.clone(),
-        seen: std::time::Instant::now(),
+        opened: std::time::Instant::now(),
     });
     Some(file)
 }
@@ -424,34 +434,65 @@ mod panic_tests {
 
 #[cfg(test)]
 mod log_tests {
-    #[test]
-    fn lines_follow_the_home_and_are_appended_whole() {
-        let first = crate::api::settings_model::tests::Home::new("log");
-        let lines = |home: &std::path::Path| {
-            let text = std::fs::read_to_string(home.join("equicord.log")).unwrap_or_default();
-            text.lines()
-                .map(|line| line.split(" (pid ").next().unwrap_or_default().to_owned())
-                .collect::<Vec<_>>()
-        };
-        super::log("one");
-        super::log("two");
-        let second = first.join("second");
-        std::env::set_var("EQUICORD_HOME", &second);
-        super::log("three");
-        std::env::set_var("EQUICORD_HOME", &*first);
-        super::log("four");
-        assert_eq!(lines(&first), ["[loader] one", "[loader] two", "[loader] four"]);
-        assert_eq!(lines(&second), ["[loader] three"]);
+    use crate::api::settings_model::tests::Home;
+
+    // Other tests may log into the same home meanwhile, so only these lines are compared.
+    fn lines(home: &std::path::Path) -> Vec<String> {
+        let text = std::fs::read_to_string(home.join("equicord.log")).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| line.strip_prefix("[loader] log test ")?.split(" (pid ").next())
+            .map(str::to_owned)
+            .collect()
     }
 
     #[test]
-    fn a_deleted_log_file_is_made_again_after_the_recheck_time() {
-        let home = crate::api::settings_model::tests::Home::new("log-deleted");
-        super::log("one");
+    fn lines_go_to_the_log_of_the_home_set_when_they_are_written() {
+        let first = Home::new("log");
+        super::log("log test one");
+        super::log("log test two");
+        let second = first.join("second");
+        std::env::set_var("EQUICORD_HOME", &second);
+        super::log("log test three");
+        std::env::set_var("EQUICORD_HOME", &*first);
+        super::log("log test four");
+        assert_eq!(lines(&first), ["one", "two", "four"]);
+        assert_eq!(lines(&second), ["three"]);
+    }
+
+    #[test]
+    fn a_log_file_deleted_or_moved_away_is_made_again_after_the_reopen_time() {
+        let home = Home::new("log-deleted");
+        let wait = super::LOG_REOPEN + std::time::Duration::from_millis(200);
+        super::log("log test one");
         std::fs::remove_file(home.join("equicord.log")).unwrap();
-        std::thread::sleep(super::LOG_RECHECK);
-        super::log("two");
-        let text = std::fs::read_to_string(home.join("equicord.log")).unwrap();
-        assert!(text.starts_with("[loader] two (pid "), "{text}");
+        std::thread::sleep(wait);
+        super::log("log test two");
+        assert_eq!(lines(&home), ["two"]);
+        std::fs::rename(home.join("equicord.log"), home.join("moved.log")).unwrap();
+        std::fs::write(home.join("equicord.log"), "").unwrap();
+        std::thread::sleep(wait);
+        super::log("log test three");
+        assert_eq!(lines(&home), ["three"]);
+    }
+
+    #[test]
+    fn lines_written_by_several_threads_at_once_stay_whole() {
+        let home = Home::new("log-threads");
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                scope.spawn(move || {
+                    for line in 0..50 {
+                        super::log(&format!("log test {thread}-{line}"));
+                    }
+                });
+            }
+        });
+        let mut written = lines(&home);
+        written.sort();
+        let mut expected: Vec<String> = (0..4)
+            .flat_map(|thread| (0..50).map(move |line| format!("{thread}-{line}")))
+            .collect();
+        expected.sort();
+        assert_eq!(written, expected);
     }
 }

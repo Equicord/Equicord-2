@@ -506,7 +506,9 @@ pub(crate) mod tests {
     impl Home {
         pub(crate) fn new(tag: &str) -> Home {
             let lock = lock(&LOCK);
-            let path = std::env::temp_dir().join(format!("eq-{tag}-test-{}", std::process::id()));
+            static HOMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let home = HOMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("eq-{tag}-test-{}-{home}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             std::env::set_var("EQUICORD_HOME", &path);
             Home { path, _lock: lock }

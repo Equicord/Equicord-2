@@ -79,6 +79,7 @@ enum Query {
     Call(Rva),
     Column(u32, Vec<u8>),
     Through(Rva),
+    FewCalls(Rva),
 }
 
 struct Answer {
@@ -111,6 +112,8 @@ const SEARCH_RULES: u32 = {
     hash
 };
 const ANSWER_HITS_MAX: usize = 1 << 16;
+// Enough call sites to tell no caller, one caller and several apart.
+const FEW: usize = 2;
 
 static INDEXES: Mutex<Vec<(usize, usize, Weak<Index>)>> = Mutex::new(Vec::new());
 
@@ -374,6 +377,7 @@ impl Image {
                 4 => Query::Code(bytes(&mut rest)?),
                 5 => Query::Column(int(&mut rest)?, bytes(&mut rest)?),
                 6 => Query::Through(rva(int(&mut rest)?)?),
+                7 => Query::FewCalls(rva(int(&mut rest)?)?),
                 _ => return Err(MalformedAnswers),
             };
             let count = int(&mut rest)? as usize;
@@ -427,6 +431,7 @@ impl Image {
                 Query::Code(needle) => (4, None, Some(needle)),
                 Query::Column(col, file) => (5, Some(*col), Some(file)),
                 Query::Through(target) => (6, Some(target.0), None),
+                Query::FewCalls(target) => (7, Some(target.0), None),
             };
             saved.push(tag);
             saved.extend(number.iter().flat_map(|number| number.to_le_bytes()));
@@ -462,7 +467,7 @@ impl Image {
             Query::Pointed(_, rest) => within(&self.literals, 8 + rest.len()),
             Query::Code(needle) => within(&code, needle.len()),
             Query::Lea(_) => within(&code, 7),
-            Query::Call(_) => within(&code, 5),
+            Query::Call(_) | Query::FewCalls(_) => within(&code, 5),
             Query::Through(_) => within(&code, 6),
             Query::Column(..) => within(&self.literals, 24),
         } {
@@ -479,7 +484,7 @@ impl Image {
                     && code[2] & 0xC7 == 0x05
                     && reaches(at + 7, &code[3..], *target)
             }),
-            Query::Call(target) => self
+            Query::Call(target) | Query::FewCalls(target) => self
                 .read(at, 5)
                 .is_some_and(|code| matches!(code[0], 0xE8 | 0xE9) && reaches(at + 5, &code[1..], *target)),
             Query::Through(target) => self.read(at, 6).is_some_and(|code| {
@@ -511,7 +516,7 @@ impl Image {
             Query::Find(needle) | Query::Code(needle) | Query::Pointed(_, needle) | Query::Column(_, needle) => {
                 needle.len()
             }
-            Query::Lea(_) | Query::Call(_) | Query::Through(_) => 0,
+            Query::Lea(_) | Query::Call(_) | Query::Through(_) | Query::FewCalls(_) => 0,
         };
         if self.build.is_none()
             || hits.len() > ANSWER_HITS_MAX
@@ -794,6 +799,29 @@ impl Image {
     pub fn callers(&self, target: usize) -> Vec<usize> {
         let mut callers = self.call_refs(target);
         callers.extend(self.refs(Refs::Through, target));
+        callers
+    }
+
+    // The first callers of the target, one more than a sole caller has. A target with very many
+    // call sites answers from the saved few and never needs the whole call table again.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn few_callers(&self, target: usize) -> Vec<usize> {
+        let query = self.rva(target).filter(|_| self.code.is_some()).map(Query::FewCalls);
+        let mut callers = match query.as_ref().and_then(|query| self.recall(query)) {
+            Some(saved) => saved,
+            None => {
+                let mut direct = self.call_refs(target);
+                direct.truncate(FEW);
+                if let Some(query) = query {
+                    self.remember(query, &direct);
+                }
+                direct
+            }
+        };
+        if callers.len() < FEW {
+            callers.extend(self.refs(Refs::Through, target));
+            callers.truncate(FEW);
+        }
         callers
     }
 
@@ -1500,17 +1528,37 @@ mod tests {
     }
 
     #[test]
+    fn few_callers_tell_none_one_and_several_apart() {
+        for (direct, through, few) in [
+            (&[][..], &[][..], &[][..]),
+            (&[0x1200], &[], &[0x1200]),
+            (&[], &[0x1220], &[0x1220]),
+            (&[0x1200], &[0x1220], &[0x1200, 0x1220]),
+            (&[0x1200, 0x1210], &[], &[0x1200, 0x1210]),
+            (&[0x1200, 0x1210, 0x1230], &[0x1220], &[0x1200, 0x1210]),
+            (&[], &[0x1220, 0x1240, 0x1250], &[0x1220, 0x1240]),
+        ] {
+            let mut memory = calling_image(direct, through);
+            let image = loaded(&mut memory);
+            let few: Vec<usize> = few.iter().map(|site| image.base + site).collect();
+            assert_eq!(image.few_callers(image.base + CALLED), few, "{direct:x?} {through:x?}");
+        }
+    }
+
+    #[test]
     fn saved_callers_answer_without_the_call_tables() {
         let mut first = calling_image(&[0x1200, 0x1210, 0x1230], &[0x1220]);
         let image = loaded(&mut first);
-        let callers = |image: &super::Image| (image.callers(image.base + CALLED), image.callers(image.base + OTHER));
+        let callers = |image: &super::Image| {
+            (
+                image.few_callers(image.base + CALLED),
+                image.callers(image.base + OTHER),
+            )
+        };
         let at = |image: &super::Image, sites: &[usize]| sites.iter().map(|site| image.base + site).collect::<Vec<_>>();
         assert_eq!(
             callers(&image),
-            (
-                at(&image, &[0x1200, 0x1210, 0x1230, 0x1220]),
-                at(&image, &[0x1400, 0x1410])
-            )
+            (at(&image, &[0x1200, 0x1210]), at(&image, &[0x1400, 0x1410]))
         );
         assert!(image.index.calls.get().is_some());
         assert!(image.index.through.get().is_some());
@@ -1521,10 +1569,7 @@ mod tests {
         image.restore(&saved).unwrap();
         assert_eq!(
             callers(&image),
-            (
-                at(&image, &[0x1200, 0x1210, 0x1230, 0x1220]),
-                at(&image, &[0x1400, 0x1410])
-            )
+            (at(&image, &[0x1200, 0x1210]), at(&image, &[0x1400, 0x1410]))
         );
         assert!(image.index.calls.get().is_none());
         assert!(image.index.through.get().is_none());
@@ -1534,10 +1579,7 @@ mod tests {
         call(&mut moved, 0x1200, OTHER);
         let image = loaded(&mut moved);
         image.restore(&saved).unwrap();
-        assert_eq!(
-            callers(&image),
-            (at(&image, &[0x1210, 0x1230, 0x1220]), at(&image, &[0x1400]))
-        );
+        assert_eq!(callers(&image), (at(&image, &[0x1210, 0x1230]), at(&image, &[0x1400])));
     }
 
     #[test]

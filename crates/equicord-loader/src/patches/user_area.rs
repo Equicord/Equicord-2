@@ -28,7 +28,7 @@ fn locate(image: &Image) -> Result<usize, String> {
         .calls_in(site, end)
         .into_iter()
         .rev()
-        .find(|&(call, target)| image.callers(target) == [call])
+        .find(|&(call, target)| image.few_callers(target) == [call])
         .map(|(_, target)| target)
         .ok_or_else(|| "user area: no call after the host id has a caller of its own".to_owned())
 }

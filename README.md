@@ -1,34 +1,79 @@
-# [<img src="https://equicord.org/assets/favicon.png" width="40" align="left" alt="Equicord">](https://github.com/Equicord/Equicord)&nbsp;Equicord
+# [<img src="https://equicord.org/assets/favicon.png" width="40" align="left" alt="Equicord">](https://github.com/Equicord/Equicord) Equicord
 
-Equicord but for Discord's Phoenix Client
+[![Equicord](https://img.shields.io/badge/Equicord-grey?style=flat)](https://github.com/Equicord/Equicord)
+[![Tests](https://github.com/Equicord/Equicord/actions/workflows/test.yml/badge.svg?branch=dev)](https://github.com/Equicord/Equicord/actions/workflows/test.yml)
+[![Discord](https://img.shields.io/discord/1173279886065029291.svg?color=768AD4&label=Discord&logo=discord&logoColor=white)](https://equicord.org/discord)
 
-# THIS IS NOT PRODUCTION READY AT ALL
+Equicord for Discord Phoenix, Discord's native desktop client.
 
 You can join our [Discord server](https://equicord.org/discord) for commits, changes, chatting, or even support.
 
-## Building
+> :exclamation: **This is not production ready.** There are no releases yet, and a Discord update can break a feature until it is fixed.
 
-You need [Rust](https://rustup.rs), [Node.js](https://nodejs.org) and [pnpm](https://pnpm.io).
+## Platforms
 
-```sh
-cd plugins
-pnpm install
-pnpm run bundle
-cd ..
-cargo build --release
+| Platform | State |
+| --- | --- |
+| Windows | The furthest along. Every feature is built here first. |
+| Linux | Plugins, gateway events and the settings pages work. Message hooks, REST, toasts, the typing hook and devtools are not ported yet. |
+| macOS | The loader attaches. Plugins and the settings pages are not ported yet. |
+
+## Installing Equicord Devbuild
+
+### Dependencies
+
+[Git](https://git-scm.com/download), [Rust](https://rustup.rs), [just](https://just.systems), [Node.JS](https://nodejs.org) 22.18 or newer and [pnpm](https://pnpm.io) are required.
+
+Clone Equicord:
+
+```shell
+git clone https://github.com/Equicord/Equicord
+cd Equicord
 ```
 
-The plugins have to be bundled before the Rust build, which embeds them. The output in `target/release` is `equicord-inject` and the loader: `equicord.dll` on Windows, `libequicord.so` on Linux, `libequicord.dylib` on macOS.
+Install dependencies:
 
-## Running
+```shell
+just setup
+```
 
-Keep the loader next to `equicord-inject`.
+Build Equicord:
 
-- Windows: `equicord-inject --install` installs Equicord into Discord Phoenix, `--uninstall` removes it. Close Phoenix first. Running it with no arguments starts Phoenix with Equicord loaded once.
-- Linux: `equicord-inject /path/to/discord-phoenix`, or start Phoenix with `LD_PRELOAD=/path/to/libequicord.so`.
-- macOS: `equicord-inject`, or `equicord-inject "/path/to/Discord Phoenix.app"`. It copies Phoenix to `~/Applications/Equicord Phoenix.app`, signs the copy and starts it with Equicord loaded.
+```shell
+just build
+```
+
+### Running
+
+Windows
+
+```shell
+just inject
+```
+
+Close Discord Phoenix first. `just uninject` removes it, and `just launch` starts Phoenix with Equicord loaded once.
+
+Linux
+
+```shell
+just launch /path/to/discord-phoenix
+```
+
+Or start Phoenix with `LD_PRELOAD=/path/to/libequicord.so`.
+
+MacOS
+
+```shell
+just launch "/path/to/Discord Phoenix.app"
+```
+
+It copies Phoenix to `~/Applications/Equicord Phoenix.app`, signs the copy and starts it with Equicord loaded.
 
 The log is in `~/.local/share/equicord/equicord.log` on Linux and macOS.
+
+## Contributing
+
+Start with [CONTRIBUTING.md](CONTRIBUTING.md). Run `just` to list the build, lint and test recipes.
 
 ## Disclaimer
 
@@ -46,3 +91,7 @@ Regardless, if your account is essential to you and getting disabled would be a 
 Additionally, make sure not to post screenshots with Equicord in a server where you might get banned for it.
 
 </details>
+
+## License
+
+Equicord is free software under the GNU General Public License, version 3 or any later version. The full text is in [LICENSE](LICENSE).

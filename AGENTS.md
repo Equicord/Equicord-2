@@ -1,5 +1,7 @@
 # Agent notes
 
+The rules for people are the rules for agents: [CONTRIBUTING.md](CONTRIBUTING.md) for checks, commits and pull requests, [docs/style.md](docs/style.md) for code, [docs/architecture.md](docs/architecture.md) for how the loader is built. Read them before planning or writing anything. These notes add what is easy to get wrong.
+
 ## Locating Phoenix code: avoid hex patterns
 
 Don't rely on hex byte signatures when anything else works. Find targets through string literals, panic `Location`s, `lea_refs`, the call graph and `.rdata` vtable slots. Don't use hex instruction patterns (prologues like `55 41 57 ... 48 C7 85 .. FE FF FF FF`) when another way exists. Hex is only for the last step, reading an offset or immediate out of one instruction, or when nothing else reaches the target. `components/gpui/locate.rs` shows the style.
@@ -18,7 +20,9 @@ The locator tests load real Phoenix binaries from disk and skip when the env var
 EQUICORD_TEST_PE=<PE> EQUICORD_TEST_ELF=<ELF> EQUICORD_TEST_MACHO=<Mach-O> cargo test -q -p equicord-loader -- --test-threads=1
 ```
 
-What the locators find on one build is kept in `crates/equicord-loader/tests/pins/<platform>-<build>.txt`. After a Discord update, point the vars at the new binaries and run the same command with `EQUICORD_UPDATE_PINS=1`. It writes the new build's file and prints every pin it adds, changes or drops, so review the diff before you commit it. Lines that end in `# by hand` are inputs no test can locate. A test that needs one fails by name and says how to find it. A broken locator fails by name.
+What the locators find on one build is kept in `crates/equicord-loader/tests/pins/<platform>-<build>.txt`. After a Discord update, point the vars at the new binaries and run the same command with `EQUICORD_UPDATE_PINS=1`. It writes the new build's file and prints every pin it adds, changes or drops, so review the diff before you commit it. When it writes a file for a new build, it deletes that platform's files beyond the two newest by their `First written` line and prints which. Values that are not addresses (offsets, sizes, counts, indexes, ids, bytes) also get a `review` line when they changed or no other build of that platform pins them, look at each of those first. Another build means any build of that platform with a file in `tests/pins`, so a value that falls back to `none` or to an older build's value gets no `review` line, and a run without `review` lines does not prove the values right. Lines that end in `# by hand` are inputs no test can locate. A test that needs one fails by name and says how to find it. A broken locator fails by name.
+
+To see what the locators find on a build that has no pin file without writing anything, set `EQUICORD_SURVEY_PINS=1` instead. A build that has a file is checked as usual, one without a file prints a `survey` line per value, and a broken locator or a test that needs a `# by hand` value still fails by name. It is allowed in CI, `EQUICORD_UPDATE_PINS` is not, and setting both is refused.
 
 `tools/equicord-images` fetches the newest Windows, Linux and macOS images and runs these tests against all three in one go, see its README.
 

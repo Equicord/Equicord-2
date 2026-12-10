@@ -10,7 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{json, Value};
 
 use crate::api::gateway::Verdict;
+use crate::api::guild_badges;
+use crate::api::message_render::{self, Click, Shown};
 use crate::api::settings_model;
+use crate::api::{plugin_ui, profiles};
 use crate::patches::declared;
 use crate::plugins::{self, Dev};
 use crate::utils::image::Image;
@@ -40,6 +43,25 @@ pub enum Task {
         id: u32,
         json: String,
     },
+    // Asks the plugins that render messages about one message Phoenix shows.
+    Render {
+        shown: Shown,
+        generation: u64,
+        stamp: u64,
+    },
+    Click(Click),
+    // Asks the plugins that render profiles or member rows about one user Phoenix shows.
+    Profile {
+        shown: profiles::Shown,
+        generation: u64,
+    },
+    ProfileClick(profiles::Click),
+    // Asks the plugins that badge the server list about one guild.
+    Badge {
+        guild: u64,
+        generation: u64,
+    },
+    Ui(plugin_ui::Ask),
     // Unloads the plugin with this name, then loads the source if there is one.
     Reload {
         name: String,
@@ -335,6 +357,32 @@ pub fn start() {
     if let Ok(mut slot) = TASKS.lock() {
         *slot = Some(sender);
     }
+    message_render::connect(
+        |shown, generation, stamp| {
+            send(Task::Render {
+                shown,
+                generation,
+                stamp,
+            });
+        },
+        |click| {
+            send(Task::Click(click));
+        },
+    );
+    profiles::connect(
+        |shown, generation| {
+            send(Task::Profile { shown, generation });
+        },
+        |click| {
+            send(Task::ProfileClick(click));
+        },
+    );
+    guild_badges::connect(|guild, generation| {
+        send(Task::Badge { guild, generation });
+    });
+    plugin_ui::connect(|ask| {
+        send(Task::Ui(ask));
+    });
     settings_model::on_change(|key| {
         if key.starts_with("plugins.") {
             send(Task::Setting(key.to_owned()));

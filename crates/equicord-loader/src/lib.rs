@@ -93,15 +93,45 @@ fn on_attach() {
         status.push(on_host(host.as_ref(), "devtools", plugins::devtools::enable));
     }
     #[cfg(any(windows, target_os = "linux"))]
+    status.push(api::stores::install());
+    #[cfg(any(windows, target_os = "linux"))]
     status.push(on_host(host.as_ref(), "gateway", patches::gateway::install));
+    #[cfg(any(windows, target_os = "linux"))]
+    status.push(on_host(host.as_ref(), "input", patches::input::install));
     #[cfg(windows)]
     status.push(on_host(host.as_ref(), "rest", api::rest::install));
     #[cfg(windows)]
     status.push(on_host(host.as_ref(), "typing", patches::typing::install));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     status.push(on_host(host.as_ref(), "notifications", api::notifications::install));
     #[cfg(windows)]
     status.push(on_host(host.as_ref(), "messages", patches::messages::install));
+    #[cfg(windows)]
+    status.push(on_host(host.as_ref(), "context menus", patches::context_menus::install));
+    #[cfg(windows)]
+    status.push(on_host(host.as_ref(), "chat bar", patches::chat_bar::install));
+    #[cfg(windows)]
+    status.push(on_host(
+        host.as_ref(),
+        "message popover",
+        patches::message_popover::install,
+    ));
+    #[cfg(windows)]
+    status.push(on_host(
+        host.as_ref(),
+        "message render",
+        patches::message_render::install,
+    ));
+    #[cfg(windows)]
+    status.push(on_host(host.as_ref(), "profiles", patches::profiles::install));
+    #[cfg(windows)]
+    status.push(on_host(host.as_ref(), "member list", patches::member_list::install));
+    #[cfg(windows)]
+    status.push(on_host(host.as_ref(), "header bar", patches::header_bar::install));
+    #[cfg(windows)]
+    status.push(on_host(host.as_ref(), "user area", patches::user_area::install));
+    #[cfg(windows)]
+    status.push(on_host(host.as_ref(), "server list", patches::server_list::install));
     #[cfg(any(windows, target_os = "linux"))]
     status.push(on_host(host.as_ref(), "notrack", plugins::notrack::events::install));
     // Install the sidebar before Phoenix can open settings.
@@ -150,6 +180,7 @@ fn on_attach() {
         #[cfg(windows)]
         {
             log(&patches::krisp::install());
+            log(&on_host(host.as_ref(), "actions", api::actions::install));
             patches::ctrl_q::install();
         }
         #[cfg(any(windows, target_os = "linux"))]

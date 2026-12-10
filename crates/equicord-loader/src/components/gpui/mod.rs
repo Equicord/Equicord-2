@@ -13,9 +13,9 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 use locate::direct_calls;
 pub use locate::{abi, anchor, asset_loader, call_target, install, readiness, sidebar, SharedString, Sidebar};
 use locate::{Basics, Builders, RasterArg, Style, BASICS, PREPARED};
-pub use modal::{prepare_modals, remember_workspace, Ask};
 #[cfg(windows)]
-pub use modal::{redraw_view, ViewRefusal};
+pub use modal::{close_panel, open_panel, redraw_all, redraw_view, set_panel, ViewRefusal};
+pub use modal::{prepare_modals, remember_workspace, Ask};
 pub use widgets::Choice;
 
 #[repr(C, align(16))]
@@ -71,6 +71,8 @@ pub enum Variant {
     Danger = 2,
     DangerSecondary = 3,
     Positive = 4,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    IconOnly = 8,
 }
 
 #[repr(u8)]
@@ -82,6 +84,7 @@ pub enum Size {
 #[repr(u8)]
 pub enum AlignItems {
     Center = 4,
+    Stretch = 6,
 }
 
 #[repr(u8)]
@@ -181,6 +184,8 @@ static CLIPBOARD: OnceLock<Clipboard> = OnceLock::new();
 // and every IconName path with its id.
 static BUTTON_FIELDS: OnceLock<ButtonFields> = OnceLock::new();
 static SWITCH_DISABLED: OnceLock<usize> = OnceLock::new();
+// Mana Button tooltip text (Option<SharedString>) and position (Option<u8>) offsets.
+static TOOLTIP_FIELDS: OnceLock<(usize, usize)> = OnceLock::new();
 struct Hover {
     default: usize,
     style: usize,
@@ -226,6 +231,35 @@ fn scoped<R>(values: &[(&AtomicUsize, usize)], run: impl FnOnce() -> R) -> R {
     }
     let _clear = Clear(values);
     run()
+}
+
+pub fn read_clipboard(app: *mut c_void) -> Option<String> {
+    let clipboard = CLIPBOARD.get()?;
+    let (mut item, mut string) = ([0usize; 3], [0usize; 3]);
+    // SAFETY: the calls Phoenix's text input pastes with. Both write an Option whose
+    // None is a first word of usize::MAX. Phoenix's own drops free the item and text,
+    // since only Phoenix's allocator can.
+    unsafe {
+        let read: extern "C" fn(*mut [usize; 3], usize) = transmute(clipboard.read);
+        read(&mut item, app as usize);
+        if item[0] == usize::MAX {
+            return None;
+        }
+        let text: extern "C" fn(*mut [usize; 3], *const [usize; 3]) = transmute(clipboard.text);
+        text(&mut string, &item);
+        let pasted = (string[0] != usize::MAX).then(|| {
+            let pasted =
+                String::from_utf8_lossy(std::slice::from_raw_parts(string[1] as *const u8, string[2])).into_owned();
+            for drop in clipboard.text_drops {
+                transmute::<usize, extern "C" fn(*mut [usize; 3])>(drop)(&mut string);
+            }
+            pasted
+        });
+        for drop in clipboard.item_drops {
+            transmute::<usize, extern "C" fn(*mut [usize; 3])>(drop)(&mut item);
+        }
+        pasted
+    }
 }
 
 // Native text borrows its string for as long as Phoenix keeps the element.
@@ -742,6 +776,40 @@ fn prepare_button_fields(image: &Image, button_size: usize) -> Result<ButtonFiel
     Ok(ButtonFields { icon, disabled })
 }
 
+// Discord gives the devtools "Already subscribed" button a tooltip with tooltip_text then tooltip,
+// whose stores give the field offsets.
+fn prepare_tooltip_fields(image: &Image, button_size: usize) -> Result<(usize, usize), String> {
+    let (args, _) = locate::abi(image);
+    let site = anchor(image, b"DESKTOP_DEVTOOLS_PAYMENT_FLOW_ALREADY_SUBSCRIBED")?;
+    let [_, text, position, ..] = direct_calls(image, site, 0x70, false)?[..] else {
+        return Err("tooltip setters missing".to_owned());
+    };
+    let text = image
+        .instructions(text, 0x40)
+        .ok_or("tooltip text setter outside image")?
+        .iter()
+        .find(|ins| ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == args[1])
+        .ok_or("tooltip text field missing")?
+        .memory_displacement64() as usize;
+    let position = image
+        .instructions(position, 0x60)
+        .ok_or("tooltip setter outside image")?
+        .iter()
+        .find(|ins| {
+            ins.mnemonic() == Mnemonic::Mov
+                && ins.op0_kind() == OpKind::Memory
+                && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
+                && ins.op1_kind() == OpKind::Immediate8
+                && ins.immediate8() == 0
+        })
+        .ok_or("tooltip position field missing")?
+        .memory_displacement64() as usize;
+    if text + size_of::<SharedString>() > button_size || position >= button_size {
+        return Err("tooltip fields outside the button".to_owned());
+    }
+    Ok((text, position))
+}
+
 // Switch::new clears the two flags after the checked byte with one word store; disabled is the first.
 fn prepare_switch_disabled(image: &Image, switch_new: usize, switch_size: usize) -> Result<usize, String> {
     let disabled = image
@@ -807,6 +875,11 @@ fn prepare_controls(image: &Image, developer_mode: usize) -> Result<(), String> 
         &BUTTON_FIELDS,
         prepare_button_fields(image, controls.builders.button_size),
         "button icons and disabled buttons off",
+    );
+    keep(
+        &TOOLTIP_FIELDS,
+        prepare_tooltip_fields(image, controls.builders.button_size),
+        "button tooltips unavailable",
     );
     keep(
         &SWITCH_DISABLED,
@@ -887,10 +960,10 @@ fn controls(image: &Image, developer_mode: usize, basics: &Basics) -> Result<Con
     if button_scale >= builders.button_size {
         return Err("forum reaction button size outside its buffer".to_owned());
     }
-    // The register page's submit button is a full width Mana button.
-    let mut wide: Vec<usize> = image
-        .string_refs(b"register-submit")
+    // The add payment and invite auth submit buttons are full width Mana buttons.
+    let mut wide: Vec<usize> = [&b"subs-add-payment"[..], b"invite-auth-submit"]
         .into_iter()
+        .flat_map(|id| image.string_refs(id))
         .filter_map(|site| {
             image
                 .decoder(site, 0x40)?
@@ -946,6 +1019,16 @@ unsafe fn allocate<T>(align: usize, size: usize) -> *mut T {
     allocate(align, size)
 }
 
+// The IconName id of a path such as "icons/Bell.svg".
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn icon(path: &str) -> Option<u16> {
+    ICONS.get()?.iter().find(|(name, _)| name == path).map(|&(_, id)| id)
+}
+
+pub fn allocator() -> Option<usize> {
+    CONTROLS.get().map(|controls| controls.builders.allocate)
+}
+
 pub struct Gpui;
 
 impl Gpui {
@@ -988,41 +1071,78 @@ impl Gpui {
         self.any_button(parent, arg, label, variant, action, &BUTTON_FOR_CALLBACK)
     }
 
+    // Like button_for, with Phoenix's tooltip when this build has its fields. No click leaves it inert.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn tooltip_button(
+        &self,
+        parent: Div,
+        arg: &'static str,
+        label: &'static str,
+        variant: Variant,
+        tooltip: &'static str,
+        click: Option<fn(&'static str)>,
+    ) -> Div {
+        let click = click.map(|click| (StrAction::words(click as usize, arg), &BUTTON_FOR_CALLBACK));
+        self.native_button(parent, arg, label, variant, Size::Sm, click, |button| {
+            if let Some(&(text, position)) = TOOLTIP_FIELDS.get() {
+                // SAFETY: on a fresh button both tooltip fields are None, so writing them drops nothing.
+                // The offsets were checked against the button size.
+                unsafe {
+                    button
+                        .0
+                        .as_mut_ptr()
+                        .add(text)
+                        .cast::<SharedString>()
+                        .write_unaligned(SharedString::new(tooltip));
+                }
+                button.0[position] = 0;
+            }
+        })
+    }
+
+    // An icon-only Mana button that shows its label as a tooltip, or nothing when the icon is unknown.
+    // arg doubles as the element ID, so it must be unique on the page.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn icon_button(
+        &self,
+        parent: Div,
+        arg: &'static str,
+        icon: &str,
+        label: &'static str,
+        active: bool,
+        click: fn(&'static str),
+    ) -> Div {
+        let (Some(fields), Some(icon)) = (BUTTON_FIELDS.get(), self::icon(icon)) else {
+            return parent;
+        };
+        let variant = if active { Variant::Primary } else { Variant::IconOnly };
+        let action = StrAction::words(click as usize, arg);
+        self.native_button(
+            parent,
+            arg,
+            label,
+            variant,
+            Size::Sm,
+            Some((action, &BUTTON_FOR_CALLBACK)),
+            |button| {
+                button.0[fields.icon..fields.icon + 2].copy_from_slice(&icon.to_le_bytes());
+                button.0[fields.icon + 2] = 1;
+                if let Some(&(_, position)) = TOOLTIP_FIELDS.get() {
+                    button.0[position] = 0;
+                }
+            },
+        )
+    }
+
     pub fn can_paste(&self) -> bool {
         CLIPBOARD.get().is_some()
     }
 
     // Only inside a button_for click, which provides the app.
     pub fn clipboard_text(&self) -> Option<String> {
-        let clipboard = CLIPBOARD.get()?;
-        let app = CLICK_APP.load(Ordering::Relaxed);
-        if app == 0 {
-            return None;
-        }
-        let (mut item, mut string) = ([0usize; 3], [0usize; 3]);
-        // SAFETY: the calls Phoenix's text input pastes with. Both write an Option whose
-        // None is a first word of usize::MAX. Phoenix's own drops free the item and text,
-        // since only Phoenix's allocator can.
-        unsafe {
-            let read: extern "C" fn(*mut [usize; 3], usize) = transmute(clipboard.read);
-            read(&mut item, app);
-            if item[0] == usize::MAX {
-                return None;
-            }
-            let text: extern "C" fn(*mut [usize; 3], *const [usize; 3]) = transmute(clipboard.text);
-            text(&mut string, &item);
-            let pasted = (string[0] != usize::MAX).then(|| {
-                let pasted =
-                    String::from_utf8_lossy(std::slice::from_raw_parts(string[1] as *const u8, string[2])).into_owned();
-                for drop in clipboard.text_drops {
-                    transmute::<usize, extern "C" fn(*mut [usize; 3])>(drop)(&mut string);
-                }
-                pasted
-            });
-            for drop in clipboard.item_drops {
-                transmute::<usize, extern "C" fn(*mut [usize; 3])>(drop)(&mut item);
-            }
-            pasted
+        match CLICK_APP.load(Ordering::Relaxed) {
+            0 => None,
+            app => read_clipboard(app as *mut c_void),
         }
     }
 
@@ -1394,6 +1514,26 @@ impl Gpui {
         out
     }
 
+    // Without a color the text takes its parent's.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn inline_text(&self, text: &'static str, size: f32, color: Option<[f32; 4]>) -> Div {
+        let mut line = self.style(self.div(), |style| {
+            style.px::<1>(style.layout.font_size, size);
+            if let Some(color) = color {
+                style.some(style.layout.text_color, color);
+            }
+        });
+        let mut out = Div::EMPTY;
+        let mut child = SharedString::new(text);
+        // SAFETY: the native builder appends the borrowed string element and moves the Div to out.
+        unsafe {
+            let add: extern "C" fn(*mut u8, *mut u8, *mut SharedString) =
+                transmute(BASICS.get().unwrap().div_child_text);
+            add(out.0.as_mut_ptr(), line.0.as_mut_ptr(), &mut child);
+        }
+        out
+    }
+
     pub fn action_row(&self, equal_width: bool, backplate: Option<[f32; 4]>, actions: &[Action]) -> Div {
         let mut row = self.style(self.flex(self.div()), |style| {
             if cfg!(windows) {
@@ -1572,6 +1712,14 @@ impl Gpui {
         out
     }
 
+    // element holds an AnyElement Phoenix built, which the Div takes over.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn push_any(&self, mut div: Div, element: &mut [u64; 4]) -> Div {
+        // SAFETY: the caller passes an AnyElement that Phoenix's into_any built and nothing else owns.
+        unsafe { self.push_element(&mut div, element) };
+        div
+    }
+
     #[allow(clippy::wrong_self_convention)]
     pub fn into_any(&self, mut d: Div, sret: *mut u8) {
         // SAFETY: sret points at the 32-byte AnyElement slot handed to the hook.
@@ -1622,6 +1770,20 @@ mod tests {
             pins.pin("style_offset", Offset(hover.style));
             pins.pin("behaviour_offset", Offset(hover.behaviour));
             pins.pin("scroll_offset", hover.scroll.map(Offset));
+        }
+    }
+
+    #[test]
+    fn locates_the_button_tooltip_fields() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let (text, position) =
+                prepare_tooltip_fields(&image, size_of::<Button>()).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            let mut pins = Pins::open(&image, "gpui.tooltip");
+            pins.pin("text_offset", Offset(text));
+            pins.pin("position_offset", Offset(position));
         }
     }
 

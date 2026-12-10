@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -10,9 +10,15 @@ use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Persistent, Runti
 use serde_json::{json, Value};
 
 use super::{Source, Task};
+use crate::api::chrome::{self, Bar};
 use crate::api::gateway::{self, Verdict};
+use crate::api::guild_badges;
+use crate::api::message_render::{self, Rendered};
+use crate::api::profiles::{self, Surface};
 use crate::api::settings_model::{Choice, Choices, Literal, Setting};
-use crate::api::{rest, settings_model};
+use crate::api::{
+    chat_bar, context_menu, keybinds, message_popover, notifications, plugin_ui, rest, settings_model, stores,
+};
 use crate::patches::declared;
 use crate::plugins::{self, Plugin};
 use crate::utils::files;
@@ -58,6 +64,10 @@ struct Shared {
     timers: RefCell<BTreeMap<(Instant, u32), String>>,
     subscriptions: RefCell<Subscriptions>,
     settings: RefCell<HashMap<String, Value>>,
+    renderers: RefCell<HashSet<String>>,
+    profile_renderers: RefCell<HashSet<String>>,
+    member_renderers: RefCell<HashSet<String>>,
+    badgers: RefCell<HashSet<String>>,
 }
 
 struct Loaded {
@@ -85,7 +95,7 @@ fn literal(value: &Value) -> Option<Literal> {
         Value::Bool(value) => Some(Literal::Bool(*value)),
         Value::Number(value) => value.as_f64().map(Literal::Number),
         Value::String(value) => Some(Literal::Text(leak(value))),
-        _ => None,
+        Value::Null | Value::Array(_) | Value::Object(_) => Some(Literal::Json(Box::leak(Box::new(value.clone())))),
     }
 }
 
@@ -95,6 +105,17 @@ fn settings(name: &str, defined: &Value) -> &'static [Setting] {
         let (Some(key), Some(default)) = (def["key"].as_str(), literal(&def["default"])) else {
             log(&format!("{name}: setting {} has no usable default", def["key"]));
             continue;
+        };
+        let kind = match plugin_ui::kind(def) {
+            Ok(kind) => kind,
+            Err(err) => {
+                log(&format!("{name}: setting {key} has an {err}"));
+                continue;
+            }
+        };
+        let default = match kind {
+            settings_model::Kind::Custom => Literal::Json(Box::leak(Box::new(def["default"].clone()))),
+            _ => default,
         };
         let list: Vec<Choice> = def["choices"]
             .as_array()
@@ -114,13 +135,16 @@ fn settings(name: &str, defined: &Value) -> &'static [Setting] {
         };
         out.push(Setting {
             key: leak(&plugins::setting_key(name, key)),
-            label: leak(def["label"].as_str().unwrap_or(key)),
+            label: leak(def["title"].as_str().unwrap_or(key)),
             description: leak(def["description"].as_str().unwrap_or("")),
             default,
             choices,
             restart_needed: def["restartNeeded"] == true,
             hidden: def["hidden"] == true,
             requires: None,
+            kind,
+            placeholder: leak(def["placeholder"].as_str().unwrap_or("")),
+            validated: def["validated"] == true,
         });
     }
     Vec::leak(out)
@@ -218,6 +242,29 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         let defined = serde_json::from_str(&json).unwrap_or_default();
         state.settings.borrow_mut().insert(owner.clone(), defined);
     });
+    let owner = name.to_owned();
+    set!("settingFlags", move |json: String| {
+        plugin_ui::set_flags(&owner, &serde_json::from_str(&json).unwrap_or_default());
+    });
+    let owner = name.to_owned();
+    set!("settingError", move |key: String, error: Option<String>| {
+        plugin_ui::set_error(&plugins::setting_key(&owner, &key), error);
+    });
+    let owner = name.to_owned();
+    set!("openModal", move |json: String| {
+        let spec = serde_json::from_str(&json).unwrap_or_default();
+        match plugin_ui::open(&owner, &spec) {
+            Ok(id) => json!({ "value": id }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let owner = name.to_owned();
+    set!("updateModal", move |id: u32, json: String| {
+        plugin_ui::update(&owner, id, &serde_json::from_str(&json).unwrap_or_default()).err()
+    });
+    let owner = name.to_owned();
+    set!("closeModal", move |id: u32| plugin_ui::close(&owner, id));
     let (owner, state) = (name.to_owned(), shared.clone());
     set!("subscribe", move |kind: String, event: String| {
         let Some(kind) = Kind::from_js(&kind) else {
@@ -288,18 +335,184 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         }
     });
     set!("getUser", |id: String| {
+        let id = discord_types::shared::ids::UserId::new(id.parse().ok()?);
         #[cfg(windows)]
-        return id
-            .parse()
-            .ok()
-            .map(discord_types::shared::ids::UserId::new)
-            .and_then(crate::api::users::get)
-            .map(|user| user.to_string());
-        #[cfg(not(windows))]
-        return {
-            let _ = id;
-            None::<String>
+        if let Some(user) = crate::api::users::get(id) {
+            return Some(user.to_string());
+        }
+        let user = stores::user(id)?;
+        Some(json!({ "id": user["id"], "username": user["username"], "globalName": user["global_name"], "avatar": user["avatar"] }).to_string())
+    });
+    set!("dispatch", |event: String, data: String| gateway::dispatch_local(
+        &event, &data
+    )
+    .err());
+    set!("queryStore", |method: String, args: String| {
+        let args: Vec<Value> = serde_json::from_str(&args).unwrap_or_default();
+        match stores::query(&method, &args) {
+            Ok(value) => json!({ "value": value }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let owner = name.to_owned();
+    set!("addMenuItem", move |menu: String, spec: String| {
+        let added = context_menu::Menu::parse(&menu)
+            .ok_or_else(|| format!("unknown menu {menu}"))
+            .and_then(|menu| {
+                let spec = serde_json::from_str(&spec).map_err(|err| err.to_string())?;
+                context_menu::add(&owner, menu, &spec)
+            });
+        match added {
+            Ok(ids) => json!({ "value": ids }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let owner = name.to_owned();
+    set!("removeMenuItem", move |id: u32| context_menu::remove(&owner, id));
+    let owner = name.to_owned();
+    set!("provideMenu", move |menu: String, on: bool| {
+        context_menu::Menu::parse(&menu)
+            .map(|menu| context_menu::provide(&owner, menu, on))
+            .ok_or_else(|| format!("unknown menu {menu}"))
+            .err()
+    });
+    let owner = name.to_owned();
+    set!("answerMenu", move |serial: f64, rows: String| {
+        let answered = serde_json::from_str(&rows)
+            .map_err(|err| err.to_string())
+            .and_then(|rows| context_menu::answer(&owner, serial as usize, &rows));
+        match answered {
+            Ok(ids) => json!({ "value": ids }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let owner = name.to_owned();
+    set!("addChatBarButton", move |icon: String, tooltip: String| {
+        match chat_bar::add(&owner, &icon, &tooltip) {
+            Ok(id) => json!({ "value": id }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let owner = name.to_owned();
+    set!("setChatBarActive", move |id: u32, active: bool| chat_bar::set_active(
+        &owner, id, active
+    ));
+    let owner = name.to_owned();
+    set!("removeChatBarButton", move |id: u32| chat_bar::remove(&owner, id));
+    let owner = name.to_owned();
+    set!("addPopoverButton", move |icon: String, label: String| {
+        match message_popover::add(&owner, &icon, &label) {
+            Ok(id) => json!({ "value": id }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let owner = name.to_owned();
+    set!("removePopoverButton", move |id: u32| message_popover::remove(
+        &owner, id
+    ));
+    let owner = name.to_owned();
+    set!("addChromeItem", move |bar: String,
+                                icon: Option<String>,
+                                text: Option<String>,
+                                tooltip: String| {
+        let added = Bar::parse(&bar)
+            .ok_or_else(|| format!("unknown bar {bar}"))
+            .and_then(|bar| chrome::add(&owner, bar, icon.as_deref(), text.as_deref(), &tooltip));
+        match added {
+            Ok(id) => json!({ "value": id }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let owner = name.to_owned();
+    set!("setChromeActive", move |id: u32, active: bool| chrome::set_active(
+        &owner, id, active
+    ));
+    let owner = name.to_owned();
+    set!("removeChromeItem", move |id: u32| chrome::remove(&owner, id));
+    let (owner, state) = (name.to_owned(), shared.clone());
+    set!("badges", move |badges: bool| {
+        let mut badgers = state.badgers.borrow_mut();
+        if badges {
+            badgers.insert(owner.clone());
+        } else {
+            badgers.remove(&owner);
+        }
+        guild_badges::set_renderers(badgers.len());
+    });
+    set!("rebadge", |guild: Option<String>| {
+        match guild.map(|guild| guild.parse()) {
+            Some(Ok(guild)) => guild_badges::refresh(Some(guild)),
+            Some(Err(_)) => {}
+            None => guild_badges::refresh(None),
+        }
+    });
+    let owner = name.to_owned();
+    set!("addKeybind", move |keys: String, prevent: bool| {
+        match keybinds::add(&owner, &keys, prevent) {
+            Ok(id) => json!({ "value": id }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let owner = name.to_owned();
+    set!("removeKeybind", move |id: u32| keybinds::remove(&owner, id));
+    set!("keyModifiers", || {
+        let held = keybinds::modifiers();
+        json!({ "ctrl": held.ctrl, "alt": held.alt, "shift": held.shift, "meta": held.meta }).to_string()
+    });
+    set!("showNotification", |title: String,
+                              body: String,
+                              icon: Option<String>| {
+        match notifications::show_desktop(&title, &body, icon) {
+            Ok(id) => json!({ "value": id }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let (owner, state) = (name.to_owned(), shared.clone());
+    set!("renders", move |renders: bool| {
+        let mut renderers = state.renderers.borrow_mut();
+        if renders {
+            renderers.insert(owner.clone());
+        } else {
+            renderers.remove(&owner);
+        }
+        message_render::set_renderers(renderers.len());
+    });
+    let (owner, state) = (name.to_owned(), shared.clone());
+    set!("profileRenders", move |surface: String, renders: bool| {
+        let (surface, renderers) = match surface.as_str() {
+            "profile" => (Surface::Profile, &state.profile_renderers),
+            "member" => (Surface::Member, &state.member_renderers),
+            _ => return,
         };
+        let mut renderers = renderers.borrow_mut();
+        if renders {
+            renderers.insert(owner.clone());
+        } else {
+            renderers.remove(&owner);
+        }
+        profiles::set_renderers(surface, renderers.len());
+    });
+    set!("rerenderProfiles", |user: Option<String>| {
+        match user.map(|user| user.parse()) {
+            Some(Ok(user)) => profiles::refresh(Some(user)),
+            Some(Err(_)) => {}
+            None => profiles::refresh(None),
+        }
+    });
+    set!("rerender", |message: Option<String>| {
+        match message.map(|message| message.parse()) {
+            Some(Ok(message)) => message_render::refresh(Some(message)),
+            Some(Err(_)) => {}
+            None => message_render::refresh(None),
+        }
     });
     set!("natives", plugins::natives::names);
     set!("callNative", |name: String, args: String| {
@@ -309,6 +522,44 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             Err(error) => json!({ "error": error }),
         }
         .to_string()
+    });
+    set!("action", |name: String, args: String| {
+        let args: Value = serde_json::from_str(&args).unwrap_or_default();
+        #[cfg(windows)]
+        let result = crate::api::actions::call(&name, &args);
+        #[cfg(not(windows))]
+        let result: Result<Value, String> = {
+            drop(args);
+            Err(format!("{name} is not available on this platform"))
+        };
+        match result {
+            Ok(value) => json!({ "value": value }),
+            Err(error) => json!({ "error": error }),
+        }
+        .to_string()
+    });
+    let owner = name.to_owned();
+    set!("actionLater", move |id: u32, name: String, args: String| {
+        let args: Value = serde_json::from_str(&args).unwrap_or_default();
+        let plugin = owner.clone();
+        let done = move |result: Result<Value, String>| {
+            let json = match result {
+                Ok(value) => json!({ "value": value }),
+                Err(error) => json!({ "error": error }),
+            };
+            super::send(Task::Settled {
+                plugin,
+                id,
+                json: json.to_string(),
+            });
+        };
+        #[cfg(windows)]
+        crate::api::actions::call_async(&name, &args, done);
+        #[cfg(not(windows))]
+        {
+            drop(args);
+            done(Err(format!("{name} is not available on this platform")));
+        }
     });
     Ok(host)
 }
@@ -509,6 +760,29 @@ impl Engine {
             unsubscribe(&self.shared, name, kind, &event);
         }
         self.shared.timers.borrow_mut().retain(|_, owner| owner != name);
+        context_menu::release(name);
+        plugin_ui::release(name);
+        chat_bar::release(name);
+        keybinds::release(name);
+        message_popover::release(name);
+        chrome::release(name);
+        let mut renderers = self.shared.renderers.borrow_mut();
+        if renderers.remove(name) {
+            message_render::set_renderers(renderers.len());
+        }
+        for (surface, renderers) in [
+            (Surface::Profile, &self.shared.profile_renderers),
+            (Surface::Member, &self.shared.member_renderers),
+        ] {
+            let mut renderers = renderers.borrow_mut();
+            if renderers.remove(name) {
+                profiles::set_renderers(surface, renderers.len());
+            }
+        }
+        let mut badgers = self.shared.badgers.borrow_mut();
+        if badgers.remove(name) {
+            guild_badges::set_renderers(badgers.len());
+        }
     }
 
     fn stop(&mut self, index: usize) {
@@ -613,11 +887,12 @@ impl Engine {
                         self.sync(index);
                     } else if let Some(setting) = plugin.settings.iter().find(|setting| setting.key == key) {
                         let name = setting.key.rsplit('.').next().unwrap_or_default();
-                        if self.loaded[index].running {
-                            self.call(index, TASK_LIMIT, |_, bridge| {
-                                bridge.get::<_, Function>("settingChanged")?.call::<_, ()>((name,))
-                            });
-                        }
+                        let running = self.loaded[index].running;
+                        self.call(index, TASK_LIMIT, |_, bridge| {
+                            bridge
+                                .get::<_, Function>("settingChanged")?
+                                .call::<_, ()>((name, running))
+                        });
                     }
                 }
             }
@@ -649,6 +924,102 @@ impl Engine {
                         log(&format!("plugins: reloaded {name}"));
                     }
                     None => log(&format!("plugins: unloaded {name}")),
+                }
+            }
+            Task::Render {
+                shown,
+                generation,
+                stamp,
+            } => {
+                let context = message_render::context(&shown).to_string();
+                let mut rendered = Rendered::default();
+                for index in 0..self.loaded.len() {
+                    let name = self.loaded[index].plugin.name;
+                    if !self.loaded[index].running || !self.shared.renderers.borrow().contains(name) {
+                        continue;
+                    }
+                    let answer = self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge
+                            .get::<_, Function>("render")?
+                            .call::<_, Option<String>>((context.as_str(),))
+                    });
+                    if let Some(answer) = answer.flatten().and_then(|json| serde_json::from_str(&json).ok()) {
+                        message_render::parse(name, shown.message, &answer, &mut rendered);
+                    }
+                }
+                message_render::answer(shown.message, generation, stamp, rendered);
+            }
+            Task::Profile { shown, generation } => {
+                let context = profiles::context(&shown).to_string();
+                let mut rendered = profiles::Rendered::default();
+                let shared = self.shared.clone();
+                let renderers = match shown.surface {
+                    Surface::Profile => &shared.profile_renderers,
+                    Surface::Member => &shared.member_renderers,
+                };
+                for index in 0..self.loaded.len() {
+                    let name = self.loaded[index].plugin.name;
+                    if !self.loaded[index].running || !renderers.borrow().contains(name) {
+                        continue;
+                    }
+                    let answer = self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge
+                            .get::<_, Function>("renderProfile")?
+                            .call::<_, Option<String>>((context.as_str(),))
+                    });
+                    if let Some(answer) = answer.flatten().and_then(|json| serde_json::from_str(&json).ok()) {
+                        profiles::parse(name, &shown, &answer, &mut rendered);
+                    }
+                }
+                profiles::answer(shown, generation, rendered);
+            }
+            Task::ProfileClick(click) => {
+                if let Some(index) = self.running(&click.plugin) {
+                    self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge.get::<_, Function>("profileClick")?.call::<_, ()>((
+                            click.surface.name(),
+                            click.user.to_string(),
+                            click.key.as_str(),
+                        ))
+                    });
+                }
+            }
+            Task::Badge { guild, generation } => {
+                let (context, known) = guild_badges::context(guild);
+                let context = context.to_string();
+                let mut badge = None;
+                for index in 0..self.loaded.len() {
+                    let name = self.loaded[index].plugin.name;
+                    if badge.is_some() || !self.loaded[index].running || !self.shared.badgers.borrow().contains(name) {
+                        continue;
+                    }
+                    let found = self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge
+                            .get::<_, Function>("badge")?
+                            .call::<_, Option<String>>((context.as_str(),))
+                    });
+                    badge = found
+                        .flatten()
+                        .and_then(|json| serde_json::from_str(&json).ok())
+                        .and_then(|found| guild_badges::parse(&found));
+                }
+                guild_badges::answer(guild, generation, badge, known);
+            }
+            Task::Click(click) => {
+                if let Some(index) = self.running(&click.plugin) {
+                    self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge
+                            .get::<_, Function>("click")?
+                            .call::<_, ()>((click.message.to_string(), click.key.as_str()))
+                    });
+                }
+            }
+            Task::Ui(ask) => {
+                let json = ask.json().to_string();
+                if let Some(index) = self.loaded.iter().position(|loaded| loaded.plugin.name == ask.plugin()) {
+                    self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge.get::<_, Function>("ui")?.call::<_, ()>((json.as_str(),))
+                    });
                 }
             }
             Task::Settled { plugin, id, json } => {

@@ -1,12 +1,34 @@
+#[cfg(windows)]
+pub mod actions;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod chat_bar;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod chrome;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod context_menu;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod gateway;
 #[cfg(any(windows, target_os = "linux"))]
+pub mod guild_badges;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod keybinds;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod message_popover;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod message_render;
+#[cfg(any(windows, target_os = "linux"))]
 pub mod notifications;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod plugin_ui;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod profiles;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod recognition;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod rest;
 pub mod settings_model;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod stores;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod users;
 

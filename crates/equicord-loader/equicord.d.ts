@@ -220,7 +220,7 @@ declare namespace Equicord {
         settings?: Settings<any>;
         start?(): void | Promise<void>;
         stop?(): void;
-        /** Runs after Discord has handled the event. "*" matches every event. */
+        /** Runs after Discord has handled the event. "*" matches every gateway event, not the "equicord:" events the loader makes up. */
         gateway?: Listeners;
         /** Runs before Discord sees the event. Keep it fast, it holds the event for at most 100 ms. */
         gatewayBefore?: Interceptors;

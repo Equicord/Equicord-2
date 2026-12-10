@@ -926,8 +926,14 @@ fn a_wildcard_listener_gets_no_event_the_loader_makes_up() {
     );
     rig.load(
         "TestNamed",
-        r#"equicord.definePlugin({ gateway: { "equicord:key"(d) { equicord.storage.set("key", d.key) } } })"#,
+        r#"const seen = [];
+        equicord.definePlugin({ gateway: {
+            "equicord:key"(d) { equicord.storage.set("key", d.key) },
+            "*"(d, event) { seen.push(event); equicord.storage.set("seen", seen) },
+        } })"#,
     );
+    assert_eq!(crate::api::keybinds::KEY_EVENT, "equicord:key");
+    assert!(crate::api::gateway::is_internal(crate::api::keybinds::KEY_EVENT));
     rig.after("equicord:key", r#"{"key":"a"}"#);
     rig.after("equicord:contextMenu", r#"{"content":"private"}"#);
     rig.before("equicord:send", r#"{"content":"private"}"#);
@@ -937,7 +943,10 @@ fn a_wildcard_listener_gets_no_event_the_loader_makes_up() {
         rig.storage("TestWildcard"),
         json!({ "seen": ["MESSAGE_CREATE", "TYPING_START"] })
     );
-    assert_eq!(rig.storage("TestNamed"), json!({ "key": "a" }));
+    assert_eq!(
+        rig.storage("TestNamed"),
+        json!({ "key": "a", "seen": ["MESSAGE_CREATE"] })
+    );
 }
 
 #[test]

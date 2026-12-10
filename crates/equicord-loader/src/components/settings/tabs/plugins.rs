@@ -103,17 +103,19 @@ static TAGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 // Native text borrows its string for as long as Phoenix keeps the element.
 pub(super) fn intern(text: String) -> &'static str {
+    const MAX_INTERNED: usize = 8192;
     static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
     let mut texts = TEXTS.lock().unwrap_or_else(|err| err.into_inner());
     let texts = texts.get_or_insert_default();
-    match texts.get(text.as_str()) {
-        Some(text) => text,
-        None => {
-            let text: &'static str = Box::leak(text.into_boxed_str());
-            texts.insert(text);
-            text
-        }
+    if let Some(&existing) = texts.get(text.as_str()) {
+        return existing;
     }
+    if texts.len() >= MAX_INTERNED {
+        return "";
+    }
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    texts.insert(leaked);
+    leaked
 }
 
 // Users whose profile Discord refuses, so Phoenix's profile view would show only the ID.
@@ -317,7 +319,12 @@ fn change(key: &str, value: impl FnOnce(&Setting) -> Option<Value>) {
         return;
     };
     if let Some(value) = value(setting).filter(|value| setting.accepts(value)) {
-        if setting.value() == value {
+        let current = setting.value();
+        let unchanged = match (current.as_f64(), value.as_f64()) {
+            (Some(a), Some(b)) => a == b,
+            _ => current == value,
+        };
+        if unchanged {
             return;
         }
         settings_model::put(key, value);
@@ -1194,6 +1201,8 @@ fn ext_node_switch(token: &'static str, checked: bool) {
     }
 }
 
+const MAX_UI_NODE_DEPTH: usize = 32;
+
 /// Render a declarative `Equicord.UiNode` tree inline inside any live GPUI extension slot
 /// (`profile_sections`, `member_list`, `message_row`, `user_area`, `header_bar`, `server_list`, `chat_bar`).
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -1204,13 +1213,28 @@ pub(crate) fn render_extension_node(
     id: &'static str,
     node: &Value,
 ) -> Div {
+    render_extension_node_at(g, slot, owner, id, node, 0)
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn render_extension_node_at(
+    g: &Gpui,
+    slot: &'static str,
+    owner: &'static str,
+    id: &'static str,
+    node: &Value,
+    depth: usize,
+) -> Div {
+    if depth >= MAX_UI_NODE_DEPTH {
+        return g.div();
+    }
     let kind = node["type"].as_str().unwrap_or_default();
     match kind {
         "stack" => {
             let gap = node["gap"].as_f64().unwrap_or(6.0) as f32;
             let mut stack = g.stack(gap);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_extension_node(g, slot, owner, id, child));
+                stack = g.child(stack, render_extension_node_at(g, slot, owner, id, child, depth + 1));
             }
             stack
         }
@@ -1227,7 +1251,10 @@ pub(crate) fn render_extension_node(
                 container = g.style(container, |style| style.put(style.layout.flex_wrap, 1u8));
             }
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_extension_node(g, slot, owner, id, child));
+                container = g.child(
+                    container,
+                    render_extension_node_at(g, slot, owner, id, child, depth + 1),
+                );
             }
             container
         }
@@ -1237,7 +1264,10 @@ pub(crate) fn render_extension_node(
             let bordered = node["bordered"].as_bool().unwrap_or(true);
             let mut container = g.card(gap, padding, SURFACE, bordered);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_extension_node(g, slot, owner, id, child));
+                container = g.child(
+                    container,
+                    render_extension_node_at(g, slot, owner, id, child, depth + 1),
+                );
             }
             container
         }
@@ -1328,14 +1358,17 @@ pub(crate) fn render_extension_node(
     }
 }
 
-fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Value) -> Div {
+fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Value, depth: usize) -> Div {
+    if depth >= MAX_UI_NODE_DEPTH {
+        return g.div();
+    }
     let kind = node["type"].as_str().unwrap_or_default();
     match kind {
         "stack" => {
             let gap = node["gap"].as_f64().unwrap_or(8.0) as f32;
             let mut stack = g.stack(gap);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_ui_node(g, plugin, key, child));
+                stack = g.child(stack, render_ui_node(g, plugin, key, child, depth + 1));
             }
             stack
         }
@@ -1352,7 +1385,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 container = g.style(container, |style| style.put(style.layout.flex_wrap, 1u8));
             }
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_ui_node(g, plugin, key, child));
+                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1));
             }
             container
         }
@@ -1362,7 +1395,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             let bordered = node["bordered"].as_bool().unwrap_or(true);
             let mut container = g.card(gap, padding, SURFACE, bordered);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_ui_node(g, plugin, key, child));
+                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1));
             }
             container
         }
@@ -1537,7 +1570,7 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
     if matches!(setting.default, Literal::Component) {
         let short_key = setting.key.rsplit('.').next().unwrap_or(setting.key);
         return match bridge::render_ui(plugin_name, short_key) {
-            Some(tree) => render_ui_node(g, plugin_name, short_key, &tree),
+            Some(tree) => render_ui_node(g, plugin_name, short_key, &tree, 0),
             None => g.text(
                 intern(format!("Enable {plugin_name} to configure this section.")),
                 13.0,

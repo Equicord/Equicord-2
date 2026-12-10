@@ -39,12 +39,14 @@ function confirmBackOnline(): void {
         remainNoticeId = null;
     }
     const current = equicord.stores.status();
-    gateway.send(3, {
-        status: "online",
-        since: null,
-        activities: Array.isArray(current?.activities) ? current.activities : [],
-        afk: false,
-    });
+    try {
+        gateway.send(3, {
+            status: "online",
+            since: null,
+            activities: Array.isArray(current?.activities) ? current.activities : [],
+            afk: false,
+        });
+    } catch {}
     native.showToast?.("CustomIdle: returned to Online");
 }
 

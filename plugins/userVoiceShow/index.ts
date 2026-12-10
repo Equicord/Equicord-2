@@ -84,7 +84,89 @@ async function handleVoiceIndicatorClick(event: Equicord.UiClickEvent): Promise<
     });
 }
 
-const cleanups: (() => void)[] = [];
+const MAX_TRACKED_USERS = 200;
+
+let running = false;
+const userDisposers = new Map<string, (() => void)[]>();
+
+function clearUserVoice(userId: string): void {
+    const disposers = userDisposers.get(userId);
+    if (!disposers) return;
+    for (const dispose of disposers) dispose();
+    userDisposers.delete(userId);
+}
+
+function clearAllUserVoice(): void {
+    for (const disposers of userDisposers.values()) {
+        for (const dispose of disposers) dispose();
+    }
+    userDisposers.clear();
+}
+
+function syncUserVoice(userId: string, channelId: string | null | undefined): void {
+    clearUserVoice(userId);
+    if (!running || !userId || !channelId) return;
+    if (!settings.store.showInMessages && !settings.store.showInUserProfileModal) return;
+
+    while (userDisposers.size >= MAX_TRACKED_USERS) {
+        const oldest = userDisposers.keys().next().value;
+        if (!oldest) break;
+        clearUserVoice(oldest);
+    }
+
+    const ch = stores.channel(channelId);
+    const chName = ch?.name ? `#${ch.name}` : "a voice channel";
+    const meta: Equicord.UiSlotMeta = {
+        icon: "icons/VoiceNormal.svg",
+        label: "Voice Channel",
+        tooltip: `In voice: ${chName}`,
+        iconOnly: true,
+        userId,
+        authorId: userId,
+        onClick(event) {
+            void handleVoiceIndicatorClick({ ...event, userId: event.userId || userId });
+        },
+    };
+
+    const disposers: (() => void)[] = [];
+    if (settings.store.showInMessages) {
+        disposers.push(ui.messageDecorations.add(`user-voice-show-${userId}`, meta, userId));
+    }
+    if (settings.store.showInUserProfileModal) {
+        disposers.push(ui.nicknameIcons.add(`user-voice-show-${userId}`, meta, userId));
+    }
+    if (disposers.length) {
+        userDisposers.set(userId, disposers);
+    }
+}
+
+function hydrateGuildVoiceStates(guild: Record<string, any> | undefined): void {
+    if (!running || !guild || !Array.isArray(guild.voice_states)) return;
+    for (const vs of guild.voice_states) {
+        if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string" && vs.channel_id) {
+            syncUserVoice(vs.user_id, vs.channel_id);
+        }
+    }
+}
+
+function hydrateAllVoiceStates(): void {
+    clearAllUserVoice();
+    if (!running) return;
+    for (const g of stores.guilds()) {
+        hydrateGuildVoiceStates(g);
+    }
+    for (const ch of stores.channels()) {
+        if (typeof ch?.id !== "string") continue;
+        const t = Number(ch.type);
+        if (t !== 2 && t !== 13) continue;
+        for (const vs of stores.voiceChannelUsers(ch.id)) {
+            const uid = String(vs?.user_id ?? vs?.id ?? "");
+            if (uid && !userDisposers.has(uid)) {
+                syncUserVoice(uid, ch.id);
+            }
+        }
+    }
+}
 
 definePlugin({
     name: "UserVoiceShow",
@@ -98,26 +180,30 @@ definePlugin({
     settings,
 
     start() {
-        const meta: Equicord.UiSlotMeta = {
-            icon: "icons/VoiceNormal.svg",
-            label: "Voice Channel",
-            tooltip: "View or join user's Voice Channel",
-            iconOnly: true,
-            onClick: handleVoiceIndicatorClick,
-        };
-        if (settings.store.showInMessages) {
-            cleanups.push(ui.messageDecorations.add("user-voice-show", meta));
-        }
-        if (settings.store.showInMemberList) {
-            cleanups.push(ui.memberList.add("user-voice-show", meta));
-        }
-        if (settings.store.showInUserProfileModal) {
-            cleanups.push(ui.nicknameIcons.add("user-voice-show", meta));
-        }
+        running = true;
+        hydrateAllVoiceStates();
     },
 
     stop() {
-        while (cleanups.length) cleanups.pop()?.();
+        running = false;
+        clearAllUserVoice();
+    },
+
+    gateway: {
+        READY(data: { guilds?: Record<string, any>[] }) {
+            clearAllUserVoice();
+            if (Array.isArray(data?.guilds)) {
+                for (const g of data.guilds) hydrateGuildVoiceStates(g);
+            }
+            for (const g of stores.guilds()) hydrateGuildVoiceStates(g);
+        },
+        GUILD_CREATE(guild: Record<string, any>) {
+            hydrateGuildVoiceStates(guild);
+        },
+        VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null }) {
+            if (typeof vs?.user_id !== "string") return;
+            syncUserVoice(vs.user_id, typeof vs.channel_id === "string" ? vs.channel_id : null);
+        },
     },
 
     commands: [

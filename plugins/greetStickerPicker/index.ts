@@ -52,8 +52,9 @@ function sendStickers(channelId: string, stickerIds: string[], replyId?: string)
         );
         return;
     }
+    const isReplyGreet = !normalMessage && Boolean(replyId);
     const guildId = stores.channel(channelId)?.guild_id;
-    const messageReference = replyId
+    const messageReference = replyId && normalMessage
         ? {
             type: 0,
             channel_id: channelId,
@@ -61,13 +62,20 @@ function sendStickers(channelId: string, stickerIds: string[], replyId?: string)
             ...(guildId ? { guild_id: guildId } : {}),
         }
         : undefined;
-    const body = {
-        ...(normalMessage ? { content: "", tts: false } : {}),
-        sticker_ids: ids,
-        ...(messageReference ? { message_reference: messageReference, allowed_mentions: { parse: [], replied_user: true } } : {}),
-    };
+    const url = normalMessage
+        ? `/channels/${channelId}/messages`
+        : isReplyGreet
+            ? `/channels/${channelId}/messages/${replyId}/greet`
+            : `/channels/${channelId}/greet`;
+    const body = isReplyGreet
+        ? { sticker_ids: ids }
+        : {
+            ...(normalMessage ? { content: "", tts: false } : {}),
+            sticker_ids: ids,
+            ...(messageReference ? { message_reference: messageReference, allowed_mentions: { parse: [], replied_user: true } } : {}),
+        };
     void RestAPI.post({
-        url: `/channels/${channelId}/${normalMessage ? "messages" : "greet"}`,
+        url,
         body,
     }).catch(() => {
         if (active) native.showToast?.("Discord could not send the selected greet sticker.", "warning");

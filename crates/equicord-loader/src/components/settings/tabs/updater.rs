@@ -50,6 +50,7 @@ struct Commit {
 
 type Commits = Vec<Commit>;
 
+#[derive(Clone)]
 enum State {
     Idle,
     Checking,
@@ -159,6 +160,11 @@ fn replace(live: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut staged = live.as_os_str().to_owned();
     staged.push(".new");
     fs::write(&staged, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
+    }
     let moved = aside(live).ok();
     fs::rename(&staged, live).inspect_err(|_| {
         let _ = fs::remove_file(&staged);
@@ -294,11 +300,16 @@ fn check() {
     });
     rest::external(&request, |result| {
         let release: Value = match result {
-            Ok(response) if response.status == 200 => serde_json::from_str(&response.text).unwrap_or_default(),
+            Ok(response) if response.status == 200 => match serde_json::from_str(&response.text) {
+                Ok(val) => val,
+                Err(_) => return finish(State::Failed("GitHub returned unreadable release data.")),
+            },
             Ok(response) if response.status == 404 => return finish(State::Failed("No release found on GitHub.")),
             other => return finish(failure(other)),
         };
-        let tag = release["tag_name"].as_str().unwrap_or_default();
+        let Some(tag) = release["tag_name"].as_str().filter(|s| !s.is_empty()) else {
+            return finish(State::Failed("GitHub release is missing a tag name."));
+        };
         let download = release["assets"]
             .as_array()
             .into_iter()
@@ -320,29 +331,32 @@ fn check() {
         });
         rest::external(&request, move |result| {
             finish(match result {
-                Ok(response) if response.status == 200 => {
-                    let json: Value = serde_json::from_str(&response.text).unwrap_or_default();
-                    let commits = json["commits"].as_array().into_iter().flatten().rev().map(|commit| {
-                        let message = commit["commit"]["message"].as_str().unwrap_or_default();
-                        let sha = commit["sha"].as_str().unwrap_or_default();
-                        let author = commit["author"]["login"]
-                            .as_str()
-                            .or(commit["commit"]["author"]["name"].as_str())
-                            .unwrap_or("Unknown");
-                        Commit {
-                            short: intern(sha.get(..7).unwrap_or(sha).to_owned()),
-                            url: intern(format!("https://github.com/{REPO}/commit/{sha}")),
-                            by: intern(format!("by {author}")),
-                            message: intern(message.lines().next().unwrap_or_default().to_owned()),
+                Ok(response) if response.status == 200 => match serde_json::from_str::<Value>(&response.text) {
+                    Ok(json) => {
+                        let commits = json["commits"].as_array().into_iter().flatten().rev().map(|commit| {
+                            let message = commit["commit"]["message"].as_str().unwrap_or_default();
+                            let sha = commit["sha"].as_str().unwrap_or_default();
+                            let author = commit["author"]["login"]
+                                .as_str()
+                                .or(commit["commit"]["author"]["name"].as_str())
+                                .unwrap_or("Unknown");
+                            Commit {
+                                short: intern(sha.get(..7).unwrap_or(sha).to_owned()),
+                                url: intern(format!("https://github.com/{REPO}/commit/{sha}")),
+                                by: intern(format!("by {author}")),
+                                message: intern(message.lines().next().unwrap_or_default().to_owned()),
+                            }
+                        });
+                        let list: Vec<Commit> = commits.collect();
+                        match (json["ahead_by"].as_u64(), download) {
+                            (Some(0), _) => State::UpToDate,
+                            (None, _) => State::Failed("GitHub returned incomplete comparison data."),
+                            (_, None) => State::Failed(intern(format!("The latest release has no {ASSET}."))),
+                            (_, download) => outdated(list, download),
                         }
-                    });
-                    let list: Vec<Commit> = commits.collect();
-                    match (json["ahead_by"].as_u64(), list.is_empty(), download) {
-                        (Some(0), _, _) | (None, true, _) => State::UpToDate,
-                        (_, _, None) => State::Failed(intern(format!("The latest release has no {ASSET}."))),
-                        (_, _, download) => outdated(list, download),
                     }
-                }
+                    Err(_) => State::Failed("GitHub returned unreadable comparison data."),
+                },
                 Ok(response) if response.status == 404 => State::Failed("This build's commit is not on GitHub."),
                 other => failure(other),
             });
@@ -589,8 +603,8 @@ pub fn render(g: &Gpui) -> Div {
     };
     let page = g.child(page, g.rich_text(&[source, (hash, Some(commit))], 14.0, LINK, open_url));
     let page = g.child(page, g.divider());
-    let state = STATE.lock().unwrap_or_else(|err| err.into_inner());
-    let status = match &*state {
+    let state = STATE.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    let status = match &state {
         State::Idle | State::Checking => "Checking for updates...",
         State::UpToDate => "You're running the latest version of Equicord.",
         State::Newer(_) => "Your local copy has more recent commits than the remote repository. This usually happens when you've made local changes. Please stash or reset them before updating.",
@@ -603,14 +617,14 @@ pub fn render(g: &Gpui) -> Div {
         page,
         g.text_block(&SharedString::new("Updates"), &SharedString::new(status)),
     );
-    let page = if let State::Failed(message) = &*state {
+    let page = if let State::Failed(message) = &state {
         let notice = g.rich_text(&[(message, None)], 14.0, RED, open_url);
         g.child(page, g.notice("icons/Warning.svg", RED, notice))
     } else {
         page
     };
     let row = g.style(g.flex(g.div()), |style| style.px::<2>(style.layout.gap, 8.0));
-    let page = match &*state {
+    let page = match &state {
         State::Idle | State::Checking => g.child(
             page,
             g.button_with(row, "Checking...", PRIMARY, SMALL, false, None, true, check),
@@ -638,7 +652,7 @@ pub fn render(g: &Gpui) -> Div {
             g.button_with(row, "Check for Updates", PRIMARY, SMALL, false, None, false, check),
         ),
     };
-    let page = match &*state {
+    let page = match &state {
         State::Newer(commits) | State::Outdated(_, commits, _) => {
             let list = commits.iter().fold(g.stack(8.0), |list, entry| {
                 let target = intern(format!("commit\x1f{}", entry.url));

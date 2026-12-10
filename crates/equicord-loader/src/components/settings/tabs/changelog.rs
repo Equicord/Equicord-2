@@ -47,6 +47,7 @@ struct Commit {
     message: &'static str,
 }
 
+#[derive(Clone)]
 struct Log {
     id: &'static str,
     timestamp: u64,
@@ -55,6 +56,7 @@ struct Log {
     plugins: Vec<&'static str>,
 }
 
+#[derive(Clone)]
 struct Changes {
     started: bool,
     loading: bool,
@@ -428,7 +430,7 @@ pub fn render(g: &Gpui) -> Div {
     if !lock().started {
         start();
     }
-    let changes = lock();
+    let changes = lock().clone();
     let heading = |title, text| g.text_block(&SharedString::new(title), &SharedString::new(text));
     let row = |justify: u8| {
         g.style(g.flex(g.div()), |style| {
@@ -497,14 +499,6 @@ pub fn render(g: &Gpui) -> Div {
         page = g.child(page, g.notice("icons/Warning.svg", RED, content));
     }
 
-    static BUILD: OnceLock<[&'static str; 2]> = OnceLock::new();
-    let [hash, url] = *BUILD.get_or_init(|| {
-        [
-            format!("({})", short(HASH)),
-            format!("https://github.com/{REPO}/commit/{HASH}"),
-        ]
-        .map(intern)
-    });
     page = g.child(page, g.divider());
     page = g.child(
         page,
@@ -513,10 +507,22 @@ pub fn render(g: &Gpui) -> Div {
             "This is the GitHub repository where Equicord fetches updates from.",
         ),
     );
-    page = g.child(
-        page,
-        g.rich_text(&[(REPO, Some(REPO_URL)), (hash, Some(url))], 14.0, LINK, link),
-    );
+    if HASH.is_empty() {
+        page = g.child(page, g.rich_text(&[(REPO, Some(REPO_URL))], 14.0, LINK, link));
+    } else {
+        static BUILD: OnceLock<[&'static str; 2]> = OnceLock::new();
+        let [hash, url] = *BUILD.get_or_init(|| {
+            [
+                format!("({})", short(HASH)),
+                format!("https://github.com/{REPO}/commit/{HASH}"),
+            ]
+            .map(intern)
+        });
+        page = g.child(
+            page,
+            g.rich_text(&[(REPO, Some(REPO_URL)), (hash, Some(url))], 14.0, LINK, link),
+        );
+    }
 
     if !changes.commits.is_empty() || !changes.plugins.is_empty() {
         page = g.child(page, g.divider());

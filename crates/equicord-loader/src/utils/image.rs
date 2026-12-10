@@ -189,12 +189,15 @@ impl Image {
                 int(0x36, 2).unwrap_or(0),
                 int(0x38, 2).unwrap_or(0),
             );
-            for header in (0..phnum).map(|i| phoff + i * phentsize) {
+            for i in 0..phnum {
+                let Some(header) = i.checked_mul(phentsize).and_then(|off| phoff.checked_add(off)) else {
+                    break;
+                };
                 let (Some(kind), Some(flags), Some(vaddr), Some(memsz)) = (
                     int(header, 4),
-                    int(header + 4, 4),
-                    int(header + 0x10, 8),
-                    int(header + 0x28, 8),
+                    header.checked_add(4).and_then(|o| int(o, 4)),
+                    header.checked_add(0x10).and_then(|o| int(o, 8)),
+                    header.checked_add(0x28).and_then(|o| int(o, 8)),
                 ) else {
                     continue;
                 };
@@ -204,13 +207,26 @@ impl Image {
                 if kind != PT_LOAD {
                     continue;
                 }
-                let (start, end) = (vaddr & !0xfff, ((vaddr + memsz + 0xfff) & !0xfff).min(size));
-                match mapped.last_mut() {
-                    Some((_, last)) if *last >= start => *last = end.max(*last),
-                    _ => mapped.push((start, end)),
+                let start = vaddr & !0xfff;
+                let Some(end) = vaddr
+                    .checked_add(memsz)
+                    .and_then(|v| v.checked_add(0xfff))
+                    .map(|v| (v & !0xfff).min(size))
+                else {
+                    continue;
+                };
+                if start < end {
+                    match mapped.last_mut() {
+                        Some((_, last)) if *last >= start => *last = end.max(*last),
+                        _ => mapped.push((start, end)),
+                    }
                 }
                 if flags & PF_X != 0 && code.is_none() {
-                    code = Some((vaddr, vaddr + memsz));
+                    if let Some(code_end) = vaddr.checked_add(memsz).map(|v| v.min(size)) {
+                        if vaddr < code_end {
+                            code = Some((vaddr, code_end));
+                        }
+                    }
                 }
             }
             sections.clone_from(&mapped);
@@ -220,13 +236,28 @@ impl Image {
             const LC_FUNCTION_STARTS: usize = 0x26;
             mapped.clear();
             arm64 = int(4, 4) == Some(0x0100000c);
-            let (mut text, mut files, mut starts, mut header) = (None, Vec::new(), None, 0x20);
-            for _ in 0..int(0x10, 4).unwrap_or(0) {
+            let ncmds = int(0x10, 4).unwrap_or(0);
+            let sizeofcmds = int(0x14, 4).unwrap_or(0);
+            let cmds_end = 0x20usize
+                .checked_add(sizeofcmds)
+                .map(|e| e.min(size))
+                .unwrap_or(0x20);
+            let (mut text, mut files, mut starts, mut header) = (None, Vec::new(), None, 0x20usize);
+            for _ in 0..ncmds {
+                if cmds_end.saturating_sub(header) < 8 {
+                    break;
+                }
                 let (Some(kind), Some(len)) = (int(header, 4), int(header + 4, 4)) else {
                     break;
                 };
-                if kind == LC_UUID {
-                    if let Some(uuid) = whole.read(base + header + 8, 16) {
+                let Some(next_header) = header.checked_add(len) else {
+                    break;
+                };
+                if len < 8 || next_header > cmds_end {
+                    break;
+                }
+                if kind == LC_UUID && len >= 24 {
+                    if let Some(uuid) = base.checked_add(header + 8).and_then(|a| whole.read(a, 16)) {
                         let word = |i: usize| u32::from_le_bytes(uuid[i..i + 4].try_into().unwrap());
                         build = Some(Build {
                             stamp: word(0) ^ word(12),
@@ -235,10 +266,14 @@ impl Image {
                         });
                     }
                 }
-                if kind == LC_FUNCTION_STARTS {
+                if kind == LC_FUNCTION_STARTS && len >= 16 {
                     starts = int(header + 8, 4).zip(int(header + 12, 4));
                 }
-                if kind == LC_SEGMENT_64 && whole.read(base + header + 8, 16) != Some(b"__PAGEZERO\0\0\0\0\0\0") {
+                if kind == LC_SEGMENT_64
+                    && len >= 0x48
+                    && base.checked_add(header + 8).and_then(|a| whole.read(a, 16))
+                        != Some(b"__PAGEZERO\0\0\0\0\0\0")
+                {
                     let (Some(vaddr), Some(memsz), Some(offset), Some(filesz), Some(sections)) = (
                         int(header + 0x18, 8),
                         int(header + 0x20, 8),
@@ -248,28 +283,54 @@ impl Image {
                     ) else {
                         break;
                     };
-                    let rva = vaddr - *text.get_or_insert(vaddr);
-                    let end = (rva + memsz).min(size);
-                    match mapped.last_mut() {
-                        Some((_, last)) if *last >= rva => *last = end.max(*last),
-                        _ => mapped.push((rva, end)),
+                    let Some(rva) = vaddr.checked_sub(*text.get_or_insert(vaddr)) else {
+                        break;
+                    };
+                    let Some(end) = rva.checked_add(memsz).map(|v| v.min(size)) else {
+                        break;
+                    };
+                    if rva < end {
+                        match mapped.last_mut() {
+                            Some((_, last)) if *last >= rva => *last = end.max(*last),
+                            _ => mapped.push((rva, end)),
+                        }
                     }
                     files.push((offset, filesz, rva));
-                    for section in (0..sections).map(|i| header + 0x48 + i * 0x50) {
-                        if rva == 0 && whole.read(base + section, 16) == Some(b"__text\0\0\0\0\0\0\0\0\0\0") {
+                    for i in 0..sections {
+                        let Some(section) = i
+                            .checked_mul(0x50)
+                            .and_then(|off| header.checked_add(0x48)?.checked_add(off))
+                        else {
+                            break;
+                        };
+                        if section.checked_add(0x50).is_none_or(|sec_end| sec_end > next_header) {
+                            break;
+                        }
+                        if rva == 0
+                            && base.checked_add(section).and_then(|a| whole.read(a, 16))
+                                == Some(b"__text\0\0\0\0\0\0\0\0\0\0")
+                        {
                             code = int(section + 0x20, 8)
                                 .zip(int(section + 0x28, 8))
-                                .map(|(at, len)| (at - vaddr, at - vaddr + len));
+                                .and_then(|(at, slen)| {
+                                    let start = at.checked_sub(vaddr)?;
+                                    let sec_end = start.checked_add(slen)?.min(size);
+                                    (start < sec_end).then_some((start, sec_end))
+                                });
                         }
                     }
                 }
-                header += len;
+                header = next_header;
             }
             unwind = starts.and_then(|(at, len)| {
                 files
                     .iter()
-                    .find(|&&(offset, filesz, _)| (offset..offset + filesz).contains(&at))
-                    .map(|&(offset, _, rva)| (rva + at - offset, len))
+                    .find(|&&(offset, filesz, _)| {
+                        offset
+                            .checked_add(filesz)
+                            .is_some_and(|end| (offset..end).contains(&at))
+                    })
+                    .and_then(|&(offset, _, rva)| Some((rva.checked_add(at.checked_sub(offset)?)?, len)))
             });
         }
         let literals = if sections.is_empty() {
@@ -916,16 +977,25 @@ impl Image {
             Some(usize::from_le_bytes(raw))
         };
         let ncmds = int(0x10, 4)?;
-        let mut header = 0x20;
+        let sizeofcmds = int(0x14, 4)?;
+        let cmds_end = 0x20usize.checked_add(sizeofcmds)?.min(self.size);
+        let mut header = 0x20usize;
         let mut text_vm: Option<usize> = None;
         let mut files: Vec<(usize, usize, usize)> = Vec::new();
         let mut got_sections: Vec<(usize, usize, usize)> = Vec::new();
         let mut symtab: Option<(usize, usize, usize, usize)> = None;
         let mut indirect: Option<(usize, usize)> = None;
         for _ in 0..ncmds {
+            if cmds_end.saturating_sub(header) < 8 {
+                break;
+            }
             let (kind, len) = (int(header, 4)?, int(header + 4, 4)?);
+            let next_header = header.checked_add(len)?;
+            if len < 8 || next_header > cmds_end {
+                break;
+            }
             match kind {
-                LC_SYMTAB => {
+                LC_SYMTAB if len >= 24 => {
                     symtab = Some((
                         int(header + 8, 4)?,
                         int(header + 12, 4)?,
@@ -933,10 +1003,17 @@ impl Image {
                         int(header + 20, 4)?,
                     ));
                 }
-                LC_DYSYMTAB => {
+                LC_DYSYMTAB if len >= 0x40 => {
                     indirect = Some((int(header + 0x38, 4)?, int(header + 0x3c, 4)?));
                 }
-                LC_SEGMENT_64 if self.read(self.base + header + 8, 16) != Some(b"__PAGEZERO\0\0\0\0\0\0") => {
+                LC_SEGMENT_64
+                    if len >= 0x48
+                        && self
+                            .base
+                            .checked_add(header + 8)
+                            .and_then(|a| self.read(a, 16))
+                            != Some(b"__PAGEZERO\0\0\0\0\0\0") =>
+                {
                     let (vaddr, offset, filesz, nsects) = (
                         int(header + 0x18, 8)?,
                         int(header + 0x28, 8)?,
@@ -945,7 +1022,16 @@ impl Image {
                     );
                     let rva = vaddr.checked_sub(*text_vm.get_or_insert(vaddr))?;
                     files.push((offset, filesz, rva));
-                    for section in (0..nsects).map(|i| header + 0x48 + i * 0x50) {
+                    for i in 0..nsects {
+                        let Some(section) = i
+                            .checked_mul(0x50)
+                            .and_then(|off| header.checked_add(0x48)?.checked_add(off))
+                        else {
+                            break;
+                        };
+                        if section.checked_add(0x50).is_none_or(|end| end > next_header) {
+                            break;
+                        }
                         let flags = int(section + 0x40, 4)?;
                         if flags & 0xff == S_NON_LAZY_SYMBOL_POINTERS {
                             let (addr, size, reserved1) = (
@@ -961,15 +1047,22 @@ impl Image {
                 }
                 _ => {}
             }
-            header += len;
+            header = next_header;
         }
         let (symoff, nsyms, stroff, strsize) = symtab?;
         let (indoff, nind) = indirect?;
         let file_to_va = |file_off: usize| -> Option<usize> {
             files
                 .iter()
-                .find(|&&(off, filesz, _)| (off..off + filesz).contains(&file_off))
-                .map(|&(off, _, rva)| self.base + rva + (file_off - off))
+                .find(|&&(off, filesz, _)| {
+                    off.checked_add(filesz)
+                        .is_some_and(|end| (off..end).contains(&file_off))
+                })
+                .and_then(|&(off, _, rva)| {
+                    self.base
+                        .checked_add(rva)?
+                        .checked_add(file_off.checked_sub(off)?)
+                })
         };
         let sym_base = file_to_va(symoff)?;
         let str_base = file_to_va(stroff)?;
@@ -980,18 +1073,28 @@ impl Image {
                 if idx_pos >= nind {
                     break;
                 }
-                let sym_idx = u32::from_le_bytes(self.read(ind_base + idx_pos * 4, 4)?.try_into().ok()?) as usize;
+                let ind_addr = idx_pos.checked_mul(4).and_then(|o| ind_base.checked_add(o))?;
+                let sym_idx = u32::from_le_bytes(self.read(ind_addr, 4)?.try_into().ok()?) as usize;
                 if sym_idx >= nsyms {
                     continue;
                 }
-                let strx = u32::from_le_bytes(self.read(sym_base + sym_idx * 16, 4)?.try_into().ok()?) as usize;
-                if strx + symbol.len() >= strsize {
+                let sym_addr = sym_idx.checked_mul(16).and_then(|o| sym_base.checked_add(o))?;
+                let strx = u32::from_le_bytes(self.read(sym_addr, 4)?.try_into().ok()?) as usize;
+                let Some(str_end) = strx.checked_add(symbol.len()) else {
+                    continue;
+                };
+                if str_end >= strsize {
                     continue;
                 }
-                if self.read(str_base + strx, symbol.len() + 1)
+                let str_addr = str_base.checked_add(strx)?;
+                if self
+                    .read(str_addr, symbol.len().checked_add(1)?)
                     .is_some_and(|bytes| &bytes[..symbol.len()] == symbol && bytes[symbol.len()] == 0)
                 {
-                    return Some(self.base + sec_rva + i * 8);
+                    return i
+                        .checked_mul(8)
+                        .and_then(|o| sec_rva.checked_add(o))
+                        .and_then(|o| self.base.checked_add(o));
                 }
             }
         }
@@ -1011,16 +1114,28 @@ impl Image {
                     existing.clone()
                 } else {
                     drop(guard);
-                    let (mut out, mut function, mut delta, mut shift) = (Vec::new(), 0, 0, 0);
+                    let (mut out, mut function, mut delta, mut shift) = (Vec::new(), 0usize, 0usize, 0u32);
                     for &byte in self.read(self.base + start, len).unwrap_or_default() {
-                        delta |= (byte as usize & 0x7f) << shift;
+                        if shift >= 64 {
+                            break;
+                        }
+                        let Some(part) = ((byte & 0x7f) as usize).checked_shl(shift) else {
+                            break;
+                        };
+                        delta |= part;
                         shift += 7;
                         if byte & 0x80 == 0 {
                             if delta == 0 {
                                 break;
                             }
-                            function += delta;
-                            out.push(function as u32);
+                            let Some(next) = function.checked_add(delta) else {
+                                break;
+                            };
+                            function = next;
+                            let Ok(off) = u32::try_from(function) else {
+                                break;
+                            };
+                            out.push(off);
                             (delta, shift) = (0, 0);
                         }
                     }

@@ -207,11 +207,15 @@ definePlugin({
                 label: "Toggle Emoji Whitelist",
                 icon: "icons/ExperimentalCreateEmoji.svg",
                 onClick(event) {
-                    const key = (event.value || event.target || "").trim();
-                    if (!key) {
-                        notifyToast("Select an emoji or add it in WhitelistedEmojis settings.", "info");
+                    const raw = typeof event.value === "string" ? event.value.trim() : "";
+                    const isSnowflake = /^\d+$/.test(raw);
+                    const isCustomTag = /^<a?:[a-zA-Z0-9_]+:\d+>$/.test(raw);
+                    const isUnicodeEmoji = /^\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*$/u.test(raw);
+                    if (!raw || (!isSnowflake && !isCustomTag && !isUnicodeEmoji)) {
+                        notifyToast("No emoji ID or Unicode emoji was supplied. Add emojis in WhitelistedEmojis settings.", "info");
                         return;
                     }
+                    const key = raw;
                     const current = loadWhitelist();
                     if (current.includes(key)) {
                         saveWhitelist(current.filter(e => e !== key));

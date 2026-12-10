@@ -123,7 +123,9 @@ function subscribeToAllGuilds(): void {
         }
     }
     if (Object.keys(subscriptions).length > 0) {
-        gateway.send(37, { subscriptions });
+        try {
+            gateway.send(37, { subscriptions });
+        } catch {}
     }
 }
 

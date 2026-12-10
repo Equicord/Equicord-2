@@ -19,13 +19,13 @@ let removeStyle: (() => void) | undefined;
 let pending = false;
 let running = false;
 
-function buildButtonMeta(_compact: boolean): Omit<Equicord.UiSlotMeta, "onClick"> {
+function buildButtonMeta(compact: boolean): Omit<Equicord.UiSlotMeta, "onClick"> {
     return {
-        icon: "icons/DoubleCheckmark.svg",
+        icon: compact ? undefined : "icons/DoubleCheckmark.svg",
         label: "Read All",
         tooltip: "Read All",
+        showLabel: compact,
         color: "default",
-        node: null,
     };
 }
 

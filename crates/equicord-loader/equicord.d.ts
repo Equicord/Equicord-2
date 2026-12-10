@@ -42,7 +42,7 @@ declare namespace Equicord {
     interface OptionBase<T> {
         description?: string;
         restartNeeded?: boolean;
-        hidden?: boolean;
+        hidden?: boolean | (() => boolean);
         onChange?(value: T): void;
     }
 
@@ -54,6 +54,11 @@ declare namespace Equicord {
     interface NumberOption extends OptionBase<number> {
         type: "number";
         default?: number;
+    }
+
+    interface BigIntOption extends OptionBase<string> {
+        type: "bigint";
+        default?: string | bigint;
     }
 
     interface BooleanOption extends OptionBase<boolean> {
@@ -162,11 +167,11 @@ declare namespace Equicord {
         onAction?(action: string, value?: string): void;
     }
 
-    type Option = StringOption | NumberOption | BooleanOption | SelectOption | SliderOption | CustomOption | ComponentOption;
+    type Option = StringOption | NumberOption | BigIntOption | BooleanOption | SelectOption | SliderOption | CustomOption | ComponentOption;
     type Options = Record<string, Option>;
 
     type OptionValue<O extends Option> =
-        O extends StringOption ? string :
+        O extends StringOption | BigIntOption ? string :
         O extends NumberOption | SliderOption ? number :
         O extends BooleanOption ? boolean :
         O extends CustomOption<infer T> ? T :
@@ -220,7 +225,7 @@ declare namespace Equicord {
         readonly name: string;
         readonly description?: string;
         readonly usage?: string;
-        execute(ctx: CommandContext): CommandResult;
+        execute(ctx: CommandContext): CommandResult | Promise<CommandResult | void>;
     }
 
     interface CommandInfo {
@@ -304,6 +309,12 @@ declare namespace Equicord {
         copyToClipboard?(text: string): boolean;
         readClipboard?(): string;
         toggleDevTools?(): boolean;
+        resolveTimeZone?(zone?: string, ms?: number): {
+            valid: boolean;
+            timeZone?: string;
+            offsetSeconds?: number;
+            abbreviation?: string;
+        };
         getSpotifyState?(): {
             service: string;
             id: string;
@@ -486,6 +497,7 @@ declare const equicord: {
     readonly OptionType: {
         readonly STRING: "string";
         readonly NUMBER: "number";
+        readonly BIGINT: "bigint";
         readonly BOOLEAN: "boolean";
         readonly SELECT: "select";
         readonly SLIDER: "slider";
@@ -721,6 +733,10 @@ declare const equicord: {
         list(): Array<{ id: number; owner: string; url: string; volume: number; speed: number; loop: boolean; playing: boolean; }>;
         /** Apply a cross-plugin global volume multiplier (0.0..2.0) for all Equicord audio playback. */
         setVolumeScale(scale: number): void;
+        /** Apply a volume multiplier (0.0..2.0) to bundled Discord sounds matching `match`. */
+        setSoundVolume(match: string, scale: number): void;
+        /** Remap bundled Discord sounds matching `match` to `target`. */
+        setSoundRemap(match: string, target: string): void;
         /** Register a cross-plugin URL rewrite rule (matching substring -> https:// replacement URL). */
         setUrlRewrite(match: string, url: string): void;
         /** Clear all cross-plugin volume scales and URL rewrites registered by this plugin. */

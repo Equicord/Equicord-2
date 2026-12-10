@@ -94,7 +94,9 @@ mod imp {
     #[cfg(target_os = "macos")]
     const MAP_JIT: c_int = 0x800;
     #[cfg(not(target_os = "macos"))]
-    const PAGE: usize = 0x1000;
+    const _SC_PAGESIZE: c_int = 30;
+
+    static WRITE_CODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(not(target_os = "macos"))]
     #[repr(C)]
@@ -127,8 +129,52 @@ mod imp {
     extern "C" {
         #[cfg(not(target_os = "macos"))]
         fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+        #[cfg(not(target_os = "macos"))]
+        fn sysconf(name: c_int) -> std::ffi::c_long;
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn page_size() -> usize {
+        static PAGE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let cached = PAGE_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        // SAFETY: sysconf(_SC_PAGESIZE) is a standard POSIX query with no side effects.
+        let raw = unsafe { sysconf(_SC_PAGESIZE) };
+        let size = if raw > 0 && (raw as usize).is_power_of_two() {
+            raw as usize
+        } else {
+            0x1000
+        };
+        PAGE_SIZE.store(size, std::sync::atomic::Ordering::Relaxed);
+        size
+    }
+
+    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    unsafe fn flush_icache(addr: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let ctr: u64;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        let dmin = 4usize << ((ctr >> 16) & 0xf);
+        let imin = 4usize << (ctr & 0xf);
+        let end = addr.saturating_add(len);
+        let mut p = addr & !(dmin - 1);
+        while p < end {
+            core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack, preserves_flags));
+            p += dmin;
+        }
+        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        let mut p = addr & !(imin - 1);
+        while p < end {
+            core::arch::asm!("ic ivau, {}", in(reg) p, options(nostack, preserves_flags));
+            p += imin;
+        }
+        core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -233,15 +279,30 @@ mod imp {
                 Some((header, _dyld_get_image_vmaddr_slide(index) as usize))
             })?;
             let ncmds = (*header).ncmds;
-            let mut cmd = (header as *const u8).add(std::mem::size_of::<MachHeader64>());
+            let sizeofcmds = (*header).sizeofcmds as usize;
+            let cmds_start = (header as *const u8).add(std::mem::size_of::<MachHeader64>());
+            let mut offset = 0usize;
             let (mut lo, mut hi) = (usize::MAX, 0usize);
             for _ in 0..ncmds {
-                let seg = &*(cmd as *const SegmentCommand64);
-                if seg.cmd == LC_SEGMENT_64 && !seg.segname.starts_with(b"__PAGEZERO") {
-                    lo = lo.min(seg.vmaddr as usize);
-                    hi = hi.max((seg.vmaddr + seg.vmsize) as usize);
+                if sizeofcmds.saturating_sub(offset) < 8 {
+                    break;
                 }
-                cmd = cmd.add(seg.cmdsize as usize);
+                let cmd_ptr = cmds_start.add(offset);
+                let [cmd, cmdsize_u32] = std::ptr::read_unaligned(cmd_ptr as *const [u32; 2]);
+                let cmdsize = cmdsize_u32 as usize;
+                if cmdsize < 8 || cmdsize > sizeofcmds - offset {
+                    break;
+                }
+                if cmd == LC_SEGMENT_64 && cmdsize >= std::mem::size_of::<SegmentCommand64>() {
+                    let seg = &*(cmd_ptr as *const SegmentCommand64);
+                    if !seg.segname.starts_with(b"__PAGEZERO") {
+                        lo = lo.min(seg.vmaddr as usize);
+                        if let Some(end) = (seg.vmaddr as usize).checked_add(seg.vmsize as usize) {
+                            hi = hi.max(end);
+                        }
+                    }
+                }
+                offset += cmdsize;
             }
             (hi > lo).then(|| (lo.wrapping_add(slide), hi - lo))
         }
@@ -402,20 +463,26 @@ mod imp {
         alloc_exec(size)
     }
 
-    // x86 keeps I/D caches coherent, so no explicit flush after the write.
+    // x86 keeps I/D caches coherent; aarch64 requires an explicit I/D cache flush after the write.
     /// # Safety
     ///
     /// `addr..addr + bytes.len()` must be mapped code.
     #[cfg(not(target_os = "macos"))]
     pub unsafe fn write_code(addr: usize, bytes: &[u8]) -> bool {
-        let start = addr & !(PAGE - 1);
-        let len = (addr + bytes.len() - start).div_ceil(PAGE) * PAGE;
+        let _guard = WRITE_CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let page = page_size();
+        let start = addr & !(page - 1);
+        let Some(end) = addr.checked_add(bytes.len()) else {
+            return false;
+        };
+        let len = (end - start).div_ceil(page) * page;
         if mprotect(start as *mut c_void, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
             return false;
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
-        mprotect(start as *mut c_void, len, PROT_READ | PROT_EXEC);
-        true
+        #[cfg(target_arch = "aarch64")]
+        flush_icache(addr, bytes.len());
+        mprotect(start as *mut c_void, len, PROT_READ | PROT_EXEC) == 0
     }
 
     // No W+X outside MAP_JIT: VM_PROT_COPY maps a private RW copy, executable again after the restore.
@@ -428,26 +495,30 @@ mod imp {
         const VM_PROT_WRITE: c_int = 0x2;
         const VM_PROT_EXECUTE: c_int = 0x4;
         const VM_PROT_COPY: c_int = 0x10;
-        let end = addr + bytes.len();
+        let _guard = WRITE_CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(end) = addr.checked_add(bytes.len()) else {
+            return false;
+        };
         let jit = JIT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|&(lo, hi)| lo <= addr && end <= hi);
-        if jit {
+        let ok = if jit {
             pthread_jit_write_protect_np(0);
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
             pthread_jit_write_protect_np(1);
+            true
         } else {
             let (task, len) = (mach_task_self_, bytes.len() as u64);
             if mach_vm_protect(task, addr as u64, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != 0 {
                 return false;
             }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
-            mach_vm_protect(task, addr as u64, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
-        }
+            mach_vm_protect(task, addr as u64, len, 0, VM_PROT_READ | VM_PROT_EXECUTE) == 0
+        };
         sys_icache_invalidate(addr as *mut c_void, bytes.len());
-        true
+        ok
     }
 }
 

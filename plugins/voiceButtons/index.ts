@@ -65,6 +65,7 @@ definePlugin({
         }
         if (!buttons.length) return;
         removeSlot = ui.memberList.add("voice-buttons", {
+            header: true,
             icon: "icons/Microphone.svg",
             label: "Voice Actions",
             tooltip: "Quickly DM, mute, or deafen voice participants",

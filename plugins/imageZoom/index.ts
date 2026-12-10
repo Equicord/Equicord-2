@@ -9,6 +9,16 @@ const SPEED_MARKERS = [0.1, 0.5, 1, 2, 3, 4, 5] as const;
 const cleanups: Array<() => void> = [];
 let unregisterStyle: (() => void) | null = null;
 let running = false;
+let sessionZoom: number | null = null;
+let sessionSize: number | null = null;
+
+function getCurrentZoom(): number {
+    return sessionZoom ?? (Number(settings.store.zoom) || 2);
+}
+
+function getCurrentSize(): number {
+    return sessionSize ?? (Number(settings.store.size) || 100);
+}
 
 function nextMarker(current: number, markers: readonly number[]): number {
     for (const m of markers) {
@@ -32,8 +42,8 @@ function normalizeZoomImageUrl(src: string): string {
 }
 
 function buildLensCss(): string {
-    const size = Math.max(50, Math.min(1000, Number(settings.store.size) || 100));
-    const zoom = Math.max(1, Math.min(50, Number(settings.store.zoom) || 2));
+    const size = Math.max(50, Math.min(1000, getCurrentSize()));
+    const zoom = Math.max(1, Math.min(50, getCurrentZoom()));
     return `:root {
     --vc-imgzoom-size: ${size}px;
     --vc-imgzoom-zoom: ${zoom};
@@ -89,10 +99,10 @@ function refreshMenuLabels() {
         label: `Nearest Neighbour (${settings.store.nearestNeighbour ? "On" : "Off"})`,
     });
     ui.contextMenus.update("image-context", "vc-zoom", {
-        label: `Zoom (${Number(settings.store.zoom).toFixed(1)}x)`,
+        label: `Zoom (${getCurrentZoom().toFixed(1)}x)`,
     });
     ui.contextMenus.update("image-context", "vc-size", {
-        label: `Lens Size (${Math.round(Number(settings.store.size))}px)`,
+        label: `Lens Size (${Math.round(getCurrentSize())}px)`,
     });
     ui.contextMenus.update("image-context", "vc-zoom-speed", {
         label: `Zoom Speed (${Number(settings.store.zoomSpeed).toFixed(1)}x)`,
@@ -128,14 +138,20 @@ const settings = definePluginSettings({
         type: OptionType.SLIDER,
         markers: ZOOM_MARKERS,
         default: 2,
-        onChange: refreshMenuLabels,
+        onChange() {
+            sessionZoom = null;
+            refreshMenuLabels();
+        },
     },
     size: {
         description: "Radius / Size of the lens",
         type: OptionType.SLIDER,
         markers: SIZE_MARKERS,
         default: 100,
-        onChange: refreshMenuLabels,
+        onChange() {
+            sessionSize = null;
+            refreshMenuLabels();
+        },
     },
     zoomSpeed: {
         description: "How fast the zoom / lens size changes",
@@ -200,10 +216,15 @@ definePlugin({
             ui.contextMenus.add("image-context", {
                 icon: "icons/MagnifyingGlassPlus.svg",
                 id: "vc-zoom",
-                label: `Zoom (${Number(settings.store.zoom).toFixed(1)}x)`,
+                label: `Zoom (${getCurrentZoom().toFixed(1)}x)`,
                 onClick() {
-                    const next = nextMarker(Number(settings.store.zoom) || 2, ZOOM_MARKERS);
-                    if (settings.store.saveZoomValues) settings.store.zoom = next;
+                    const next = nextMarker(getCurrentZoom(), ZOOM_MARKERS);
+                    if (settings.store.saveZoomValues) {
+                        sessionZoom = null;
+                        settings.store.zoom = next;
+                    } else {
+                        sessionZoom = next;
+                    }
                     refreshMenuLabels();
                     native.showToast?.(`ImageZoom: Zoom set to ${next}x`, "info");
                 },
@@ -211,10 +232,15 @@ definePlugin({
             ui.contextMenus.add("image-context", {
                 icon: "icons/Maximize.svg",
                 id: "vc-size",
-                label: `Lens Size (${Math.round(Number(settings.store.size))}px)`,
+                label: `Lens Size (${Math.round(getCurrentSize())}px)`,
                 onClick() {
-                    const next = nextMarker(Number(settings.store.size) || 100, SIZE_MARKERS);
-                    if (settings.store.saveZoomValues) settings.store.size = next;
+                    const next = nextMarker(getCurrentSize(), SIZE_MARKERS);
+                    if (settings.store.saveZoomValues) {
+                        sessionSize = null;
+                        settings.store.size = next;
+                    } else {
+                        sessionSize = next;
+                    }
                     refreshMenuLabels();
                     native.showToast?.(`ImageZoom: Lens Size set to ${next}px`, "info");
                 },
@@ -249,8 +275,8 @@ definePlugin({
                 label: "ImageZoom Settings",
                 onClick() {
                     const body = [
-                        `Zoom: ${settings.store.zoom}x (speed: ${settings.store.zoomSpeed}x)`,
-                        `Lens Size: ${settings.store.size}px (${settings.store.square ? "square" : "circle"})`,
+                        `Zoom: ${getCurrentZoom()}x (speed: ${settings.store.zoomSpeed}x)`,
+                        `Lens Size: ${getCurrentSize()}px (${settings.store.square ? "square" : "circle"})`,
                         `Interpolation: ${settings.store.nearestNeighbour ? "Nearest Neighbour" : "Smooth"}`,
                         `Invert Scroll: ${settings.store.invertScroll ? "ON" : "OFF"} | Save Values: ${settings.store.saveZoomValues ? "ON" : "OFF"}`,
                     ].join("\n");
@@ -259,6 +285,8 @@ definePlugin({
                         body,
                         confirmText: "Reset Zoom Defaults",
                         onConfirm() {
+                            sessionZoom = null;
+                            sessionSize = null;
                             settings.store.zoom = 2;
                             settings.store.size = 100;
                             settings.store.zoomSpeed = 0.5;
@@ -275,6 +303,8 @@ definePlugin({
 
     stop() {
         running = false;
+        sessionZoom = null;
+        sessionSize = null;
         unregisterStyle?.();
         unregisterStyle = null;
         for (const off of cleanups.splice(0)) off();

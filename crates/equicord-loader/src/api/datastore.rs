@@ -2,7 +2,7 @@
 // Default store lives at home()/settings/datastore.json; custom stores created via
 // createStore(dbName, storeName) live at home()/settings/stores/<sanitized>.json.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,10 +15,21 @@ use crate::{home, log};
 const MAX_STORE_BYTES: usize = 16 << 20;
 
 static CACHE: OnceLock<RwLock<HashMap<PathBuf, BTreeMap<String, Value>>>> = OnceLock::new();
+static KEPT_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static WRITER: Mutex<()> = Mutex::new(());
 
 fn cache() -> &'static RwLock<HashMap<PathBuf, BTreeMap<String, Value>>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn kept_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    KEPT_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn bad_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bad");
+    PathBuf::from(os)
 }
 
 fn sanitize_store_name(name: &str) -> String {
@@ -54,18 +65,53 @@ fn load_from_disk(path: &Path) -> BTreeMap<String, Value> {
             Ok(map) => map,
             Err(err) => {
                 log(&format!("datastore: {} could not be read: {err}", path.display()));
+                let bad = bad_path(path);
+                if let Err(backup_err) = fs::write(&bad, &bytes) {
+                    log(&format!(
+                        "datastore: no copy of the unreadable {} could be kept at {}, so it will not be overwritten: {backup_err}",
+                        path.display(),
+                        bad.display()
+                    ));
+                    kept_paths()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(path.to_path_buf());
+                } else {
+                    log(&format!(
+                        "datastore: preserved unreadable {} at {}",
+                        path.display(),
+                        bad.display()
+                    ));
+                }
                 BTreeMap::new()
             }
         },
         Err(err) if err.kind() == ErrorKind::NotFound => BTreeMap::new(),
         Err(err) => {
-            log(&format!("datastore: {} could not be read: {err}", path.display()));
+            log(&format!(
+                "datastore: {} could not be read, so it will not be overwritten: {err}",
+                path.display()
+            ));
+            kept_paths()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.to_path_buf());
             BTreeMap::new()
         }
     }
 }
 
 fn save_to_disk(path: &Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
+    if kept_paths()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(path)
+    {
+        return Err(format!(
+            "datastore {} could not be backed up when read, so it is not replaced",
+            path.display()
+        ));
+    }
     let text = serde_json::to_string(map).map_err(|err| err.to_string())?;
     if text.len() > MAX_STORE_BYTES {
         return Err("datastore entry exceeds size limit".to_owned());
@@ -202,6 +248,18 @@ pub fn export_entries() -> Value {
     Value::Array(pairs)
 }
 
+pub fn replace_all(store: Option<&str>, entries: Vec<(String, Value)>) -> Result<(), String> {
+    mutate_store(store, |map| {
+        let next: BTreeMap<String, Value> = entries.into_iter().collect();
+        if *map == next {
+            (false, ())
+        } else {
+            *map = next;
+            (true, ())
+        }
+    })
+}
+
 pub fn import_entries(value: &Value) -> Result<usize, String> {
     let Some(list) = value.as_array() else {
         return Err("dataStore backup must be an array of [key, value] pairs".to_owned());
@@ -217,7 +275,7 @@ pub fn import_entries(value: &Value) -> Result<usize, String> {
         }
     }
     let count = pairs.len();
-    set_many(None, pairs)?;
+    replace_all(None, pairs)?;
     Ok(count)
 }
 

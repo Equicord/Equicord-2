@@ -70,8 +70,9 @@ extern "C" fn bitfield_detour(settings: *mut c_void) -> u64 {
         if resolve_addr != 0 {
             let resolve: extern "C" fn(*mut c_void) -> *mut u8 = unsafe { std::mem::transmute(resolve_addr) };
             let mut record = resolve(settings);
+            let mut cached_ret = None;
             if record.is_null() {
-                let _ = orig(settings);
+                cached_ret = Some(orig(settings));
                 record = resolve(settings);
             }
             if !record.is_null() {
@@ -80,6 +81,9 @@ extern "C" fn bitfield_detour(settings: *mut c_void) -> u64 {
                 unsafe { *record.add(5) ^= 1 };
             } else {
                 PENDING.store(true, Ordering::Relaxed);
+                if let Some(ret) = cached_ret {
+                    return ret;
+                }
             }
         }
     }

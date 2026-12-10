@@ -38,7 +38,9 @@ function applyPresence() {
     const presence = lastPresence ?? { status: cached?.status || "online", since: null, activities: cached?.activities ?? [], afk: false };
     const data = { ...presence, activities: filterGames(presence.activities) };
     injectedPresence = JSON.stringify(data);
-    gateway.send(3, data);
+    try {
+        gateway.send(3, data);
+    } catch {}
 }
 
 function currentSlot() {

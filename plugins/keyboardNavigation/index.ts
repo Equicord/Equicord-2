@@ -80,7 +80,7 @@ function runPaletteAction(action: string, arg = ""): string {
             const url = normalizeUrl(arg);
             if (!url) {
                 native.showToast?.("Invalid URL", "danger");
-                return "Invalid URL. Usage: /palette open <url>";
+                return "Invalid URL. Usage: /kbpalette open <url>";
             }
             native.openExternal?.(url);
             return `Opened ${url}`;
@@ -89,7 +89,7 @@ function runPaletteAction(action: string, arg = ""): string {
             const url = normalizeUrl(arg);
             if (!url || !url.startsWith("https://")) {
                 native.showToast?.("Invalid HTTPS URL", "danger");
-                return "Invalid HTTPS URL. Usage: /palette fetch <https://...>";
+                return "Invalid HTTPS URL. Usage: /kbpalette fetch <https://...>";
             }
             void fetch(url)
                 .then(res => res.text())
@@ -131,7 +131,7 @@ function runPaletteAction(action: string, arg = ""): string {
         }
         case "server": {
             const query = arg.trim().toLowerCase();
-            if (!query) return "Usage: /palette server <name or ID>";
+            if (!query) return "Usage: /kbpalette server <name or ID>";
             const guild = stores.guilds().find(
                 g => String(g?.id) === arg.trim() || String(g?.name ?? "").toLowerCase().includes(query),
             );
@@ -142,15 +142,15 @@ function runPaletteAction(action: string, arg = ""): string {
         default:
             return [
                 `KeyboardNavigation Command Palette (hotkey: ${formatHotkey()})`,
-                "Available /palette actions:",
-                "• /palette git — Copy version & git hash",
-                "• /palette github — Open Equicord on GitHub",
-                "• /palette open <url> — Open URL in browser",
-                "• /palette fetch <https-url> — Quick GET & copy response",
-                "• /palette server <name|id> — Navigate to a server",
-                "• /palette quickcss | themes | plugins | commands — Inspect Equicord state",
-                "• /palette cloud | cloud-push | cloud-pull — View or sync cloud settings",
-                "• /palette devtools — Toggle DevTools",
+                "Available /kbpalette actions:",
+                "• /kbpalette git — Copy version & git hash",
+                "• /kbpalette github — Open Equicord on GitHub",
+                "• /kbpalette open <url> — Open URL in browser",
+                "• /kbpalette fetch <https-url> — Quick GET & copy response",
+                "• /kbpalette server <name|id> — Navigate to a server",
+                "• /kbpalette quickcss | themes | plugins | commands — Inspect Equicord state",
+                "• /kbpalette cloud | cloud-push | cloud-pull — View or sync cloud settings",
+                "• /kbpalette devtools — Toggle DevTools",
             ].join("\n");
     }
 }

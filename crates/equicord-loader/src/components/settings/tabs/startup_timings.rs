@@ -256,6 +256,9 @@ fn columns(trace: &Trace, first: u64) -> [String; 4] {
         let delta = event
             .delta
             .or_else(|| {
+                if measured.is_empty() {
+                    return None;
+                }
                 trace
                     .summary
                     .split(" | ")
@@ -300,6 +303,9 @@ fn build_rows(trace: &Trace, first: u64) -> Vec<Row> {
         let delta = event
             .delta
             .or_else(|| {
+                if measured.is_empty() {
+                    return None;
+                }
                 trace
                     .summary
                     .split(" | ")

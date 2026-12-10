@@ -234,4 +234,3 @@ users.avatar_url.store.lookup = 0xbb605c0
 users.avatar_url.store.read = 0xaadfff0
 users.avatar_url.store.release = 0x3350
 users.avatar_url.store.users_offset = 0x3420
-users.without_map.store = 0x877e044 # by hand

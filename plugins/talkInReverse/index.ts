@@ -39,7 +39,7 @@ definePlugin({
 
     onBeforeMessageSend(_, message) {
         if (enabled && message.content) {
-            message.content = message.content.split("").reverse().join("");
+            message.content = [...message.content].reverse().join("");
         }
     },
 });

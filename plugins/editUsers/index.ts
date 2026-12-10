@@ -61,6 +61,8 @@ const TAG_OPTIONS: readonly { label: string; value: UserTag; }[] = [
 
 let overrides: Record<string, UserOverride> = {};
 let editorUserId = "";
+let active = false;
+let currentRunId = 0;
 const cleanups: (() => void)[] = [];
 
 function hasFlag(flags: OverrideFlags | undefined, flag: OverrideFlags): boolean {
@@ -455,7 +457,10 @@ definePlugin({
     settings,
 
     async start() {
+        active = true;
+        const runId = ++currentRunId;
         const saved = await dataStore.get<Record<string, UserOverride>>(STORE_KEY);
+        if (!active || runId !== currentRunId) return;
         if (saved && typeof saved === "object") overrides = { ...saved };
 
         const menuItem = {
@@ -471,6 +476,8 @@ definePlugin({
     },
 
     stop() {
+        active = false;
+        currentRunId++;
         while (cleanups.length) cleanups.pop()?.();
         overrides = {};
         editorUserId = "";

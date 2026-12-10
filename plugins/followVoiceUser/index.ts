@@ -96,22 +96,26 @@ definePlugin({
             if (vs.channel_id && vs.channel_id !== followed.lastChannelId) {
                 followed.lastChannelId = vs.channel_id;
                 if (vs.channel_id === myState?.channel_id) return;
-                gateway.send(4, {
-                    guild_id: vs.guild_id ?? null,
-                    channel_id: vs.channel_id,
-                    self_mute: Boolean(myState?.self_mute),
-                    self_deaf: Boolean(myState?.self_deaf),
-                });
-                native.showToast?.(`FollowVoiceUser: following into <#${vs.channel_id}>`);
+                try {
+                    gateway.send(4, {
+                        guild_id: vs.guild_id ?? null,
+                        channel_id: vs.channel_id,
+                        self_mute: Boolean(myState?.self_mute),
+                        self_deaf: Boolean(myState?.self_deaf),
+                    });
+                    native.showToast?.(`FollowVoiceUser: following into <#${vs.channel_id}>`);
+                } catch {}
             } else if (!vs.channel_id) {
                 followed.lastChannelId = null;
                 if (!settings.store.leaveWhenUserLeaves || !myState?.channel_id) return;
-                gateway.send(4, {
-                    guild_id: myState.guild_id ?? null,
-                    channel_id: null,
-                    self_mute: Boolean(myState.self_mute),
-                    self_deaf: Boolean(myState.self_deaf),
-                });
+                try {
+                    gateway.send(4, {
+                        guild_id: myState.guild_id ?? null,
+                        channel_id: null,
+                        self_mute: Boolean(myState.self_mute),
+                        self_deaf: Boolean(myState.self_deaf),
+                    });
+                } catch {}
             }
         },
         RELATIONSHIP_REMOVE(data: { id?: string | number }) {

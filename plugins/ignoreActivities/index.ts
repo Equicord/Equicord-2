@@ -102,11 +102,110 @@ function recalculateActivities(): void {
     const st = stores.status();
     const status = st?.status || "online";
     const filtered = (Array.isArray(st?.activities) ? st.activities : []).filter(a => !isActivityIgnored(a));
-    gateway.send(3, {
-        status,
-        since: status === "idle" ? Date.now() : null,
-        activities: filtered,
-        afk: status === "idle",
+    try {
+        gateway.send(3, {
+            status,
+            since: status === "idle" ? Date.now() : null,
+            activities: filtered,
+            afk: status === "idle",
+        });
+    } catch {
+        // Gateway may not be connected yet.
+    }
+}
+
+function collectActivityCandidates(): IgnoredActivity[] {
+    const map = new Map<string, IgnoredActivity>();
+    const live = stores.status()?.activities;
+    if (Array.isArray(live)) {
+        for (const act of live) {
+            if (!act || act.type === 4) continue;
+            const id = typeof act.application_id === "string" && act.application_id.trim()
+                ? act.application_id.trim()
+                : (typeof act.name === "string" ? act.name.trim() : "");
+            const name = typeof act.name === "string" && act.name.trim() ? act.name.trim() : id;
+            if (!id) continue;
+            if (!map.has(id)) {
+                map.set(id, {
+                    id,
+                    name,
+                    type: typeof act.type === "number" ? act.type : ActivitiesTypes.Game,
+                });
+            }
+        }
+    }
+    for (const act of getIgnoredActivities()) {
+        if (act?.id && !map.has(act.id)) {
+            map.set(act.id, { id: act.id, name: act.name || act.id, type: act.type ?? ActivitiesTypes.Game });
+        }
+    }
+    return Array.from(map.values());
+}
+
+function openActivityPickerModal(): void {
+    const buildBody = (): Equicord.UiNode => {
+        const candidates = collectActivityCandidates();
+        const ignoredIds = new Set(getIgnoredActivities().map(a => a.id));
+        const children: Equicord.UiNode[] = candidates.length > 0
+            ? candidates.map(act => {
+                const isIgnored = ignoredIds.has(act.id);
+                return {
+                    type: "row",
+                    align: "center",
+                    justify: "between",
+                    gap: 8,
+                    paddingX: 10,
+                    paddingY: 6,
+                    radius: 6,
+                    hover: true,
+                    action: `toggle:${act.id}`,
+                    children: [
+                        {
+                            type: "stack",
+                            gap: 1,
+                            flexGrow: 1,
+                            children: [
+                                { type: "text", text: act.name, size: 14, weight: 600, color: "text" },
+                                { type: "text", text: act.id, size: 12, color: "muted" },
+                            ],
+                        },
+                        {
+                            type: "badge",
+                            text: isIgnored ? "Ignored" : "Visible",
+                            color: isIgnored ? "danger" : "positive",
+                        },
+                    ],
+                };
+            })
+            : [{
+                type: "text",
+                text: "No active or ignored activities found.",
+                size: 14,
+                color: "muted",
+            }];
+        return {
+            type: "scroll",
+            id: "ignore-activities-picker",
+            maxHeight: 360,
+            gap: 4,
+            paddingY: 4,
+            children,
+        };
+    };
+
+    const modal = ui.modals.open({
+        title: "Enable / Ignore Activity",
+        size: "md",
+        body: buildBody(),
+        onAction(action) {
+            if (!action.startsWith("toggle:")) return;
+            const targetId = action.slice("toggle:".length);
+            const found = collectActivityCandidates().find(a => a.id === targetId);
+            if (!found) return;
+            const ignored = toggleIgnoredActivity(found);
+            native.showToast?.(ignored ? `Ignored activity ${found.name}.` : `Enabled activity ${found.name}.`, "info");
+            modal.update({ body: buildBody() });
+        },
     });
 }
 
@@ -275,14 +374,27 @@ definePlugin({
             label: "Enable / Ignore Activity",
             icon: "icons/GameController.svg",
             onClick(event) {
-                const id = (event.value || event.target || "").trim();
-                const name = (event.label || id).trim();
-                if (!id) {
-                    native.showToast?.("No activity ID in context.", "warning");
+                const rawVal = typeof event.value === "string" ? event.value.trim() : "";
+                if (rawVal && rawVal !== "registered-game-overflow-menu") {
+                    const candidates = collectActivityCandidates();
+                    const match = candidates.find(a => a.id === rawVal || a.name === rawVal);
+                    const target: IgnoredActivity = match ?? { id: rawVal, name: rawVal, type: ActivitiesTypes.Game };
+                    const ignored = toggleIgnoredActivity(target);
+                    native.showToast?.(ignored ? `Ignored activity ${target.name}.` : `Enabled activity ${target.name}.`, "info");
                     return;
                 }
-                const ignored = toggleIgnoredActivity({ id, name, type: ActivitiesTypes.Game });
-                native.showToast?.(ignored ? `Ignored activity ${name}.` : `Enabled activity ${name}.`, "info");
+                const candidates = collectActivityCandidates();
+                if (candidates.length === 0) {
+                    native.showToast?.("No active or ignored activities found.", "warning");
+                    return;
+                }
+                if (candidates.length === 1) {
+                    const only = candidates[0];
+                    const ignored = toggleIgnoredActivity(only);
+                    native.showToast?.(ignored ? `Ignored activity ${only.name}.` : `Enabled activity ${only.name}.`, "info");
+                    return;
+                }
+                openActivityPickerModal();
             },
         });
     },

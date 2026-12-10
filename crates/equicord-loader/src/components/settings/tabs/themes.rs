@@ -523,9 +523,8 @@ pub fn render(g: &Gpui) -> Div {
     online_card = g.child(online_card, add_row);
 
     for url in &links {
-        let cached = styles::cached_online_theme(url);
-        let status = match cached {
-            Some(ref css) => format!("Cached ({} B)", css.len()),
+        let status = match styles::cached_online_theme_mem_len(url) {
+            Some(len) => format!("Cached ({len} B)"),
             None => "Pending sync".to_owned(),
         };
         let rm_id = intern(format!("th-rm-link\x1f{url}"));

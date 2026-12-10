@@ -100,7 +100,7 @@ function syncMessageAccessory(msg: Record<string, any> | undefined): void {
         : `ZIP: ${firstName} +${archives.length - 1} more`;
 
     const dispose = ui.messageAccessories.add(
-        "zip-preview",
+        `zip-preview-${msg.id}`,
         {
             icon: "icons/Folder.svg",
             label: "Preview ZIP",

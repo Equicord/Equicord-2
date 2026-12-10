@@ -494,8 +494,8 @@ definePlugin({
             },
         },
         {
-            name: "tenor",
-            usage: "/tenor <search term>",
+            name: "gif-tenor",
+            usage: "/gif-tenor <search term>",
             description: "Search Tenor for GIFs",
             execute(ctx) {
                 query = ctx.rawArgs.trim();
@@ -504,8 +504,8 @@ definePlugin({
             },
         },
         {
-            name: "giphy",
-            usage: "/giphy <search term>",
+            name: "gif-giphy",
+            usage: "/gif-giphy <search term>",
             description: "Search Giphy for GIFs",
             execute(ctx) {
                 query = ctx.rawArgs.trim();

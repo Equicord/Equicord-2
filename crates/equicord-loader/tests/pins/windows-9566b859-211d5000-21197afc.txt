@@ -240,4 +240,3 @@ users.avatar_url.store.lookup = 0xba26d30
 users.avatar_url.store.read = 0xaab9e60
 users.avatar_url.store.release = 0x3360
 users.avatar_url.store.users_offset = 0x3420
-users.without_map.store = 0x8741b54 # by hand

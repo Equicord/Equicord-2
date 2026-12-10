@@ -6,7 +6,15 @@ let waitingChannelId: string | null = null;
 let waitingChannelMeta: Record<string, any> | null = null;
 let activeNoticeId: string | null = null;
 let removeMenu: (() => void) | null = null;
+let notifPlayer: ReturnType<typeof audio.createPlayer> | null = null;
 let running = false;
+
+function disposeNotifPlayer(): void {
+    if (!notifPlayer) return;
+    try { notifPlayer.stop(); } catch {}
+    try { notifPlayer.delete(); } catch {}
+    notifPlayer = null;
+}
 
 function isGuildVoiceChannel(ch: Record<string, any> | null | undefined): boolean {
     if (!ch || !ch.guild_id) return false;
@@ -65,10 +73,12 @@ function checkWaitingChannel(): void {
     const targetId = waitingChannelId;
     setWaitingChannel(null);
     if (settings.store.notificationSound) {
+        disposeNotifPlayer();
         try {
-            const player = audio.createPlayer(NOTIFICATION_AUDIO_URL, { volume: 1.0 });
-            player.play();
+            notifPlayer = audio.createPlayer(NOTIFICATION_AUDIO_URL, { volume: 1.0 });
+            notifPlayer.play();
         } catch {
+            disposeNotifPlayer();
             native.playAudio?.(NOTIFICATION_AUDIO_URL);
         }
     }
@@ -196,6 +206,7 @@ definePlugin({
 
     stop() {
         running = false;
+        disposeNotifPlayer();
         if (activeNoticeId) {
             notices.dismiss(activeNoticeId);
             activeNoticeId = null;

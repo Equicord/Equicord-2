@@ -1,6 +1,7 @@
 import { DeeplLanguages, GoogleLanguages, KagiLanguages, deeplLanguageToGoogleLanguage } from "./languages";
+import { getContextMessage } from "../viewRaw/messageContext";
 
-const { OptionType, definePlugin, definePluginSettings, RestAPI, native, stores, ui } = equicord;
+const { OptionType, definePlugin, definePluginSettings, RestAPI, native, ui } = equicord;
 
 const BUTTON_ID = "translate";
 const ICON = "icons/Language.svg";
@@ -306,11 +307,15 @@ function showTranslationError(error: unknown) {
     native.showToast?.(`Translate failed: ${error instanceof Error ? error.message : String(error)}`, "danger");
 }
 
-async function translateMessage({ channelId, messageId }: Equicord.UiClickEvent) {
+async function translateMessage(event: Equicord.UiClickEvent) {
+    const { channelId, messageId } = event;
     if (!channelId || !messageId) return;
     try {
-        const message = stores.message(channelId, messageId)
-            ?? (await RestAPI.get(`/channels/${channelId}/messages/${messageId}`)).body;
+        const message = await getContextMessage(event);
+        if (!message) {
+            native.showToast?.("Could not load that message.", "danger");
+            return;
+        }
         const text = message.content || message.message_snapshots?.[0]?.message?.content
             || message.embeds?.find((embed: { type: string }) => embed.type === "auto_moderation_message")?.description;
         if (!text?.trim()) {

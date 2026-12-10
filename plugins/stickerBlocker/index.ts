@@ -207,8 +207,14 @@ definePlugin({
                 icon: "icons/StickerMinus.svg",
                 label: "Block / Unblock Sticker",
                 onClick(ev) {
-                    const id = ev.value || ev.target;
-                    if (!id) return;
+                    const id = typeof ev.value === "string" ? ev.value.trim() : "";
+                    if (!/^\d+$/.test(id)) {
+                        native.showToast?.(
+                            "StickerBlocker: no sticker ID supplied. Right-click a message with a sticker or edit Blocked Stickers in settings.",
+                            "info",
+                        );
+                        return;
+                    }
                     const nowBlocked = toggleBlock(id);
                     native.showToast?.(
                         `${nowBlocked ? "Blocked" : "Unblocked"} sticker ${id}.`,

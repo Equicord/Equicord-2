@@ -104,6 +104,7 @@ definePlugin({
     tags: ["Chat"],
     settings,
     onBeforeMessageSend(_, message) {
+        if (message.content.trim().startsWith("/")) return;
         const store = settings.store;
         if (store.quickDisable) return;
 

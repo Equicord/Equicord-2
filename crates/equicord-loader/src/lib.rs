@@ -197,23 +197,23 @@ fn on_attach() {
         status.push(plugins::build_expiry::disable(host));
     }
     std::thread::spawn(move || {
-        log(&format!(
-            "loaded into {}",
-            std::env::current_exe().map_or_else(|_| "the host".into(), |p| p.display().to_string())
-        ));
-        log(&format!(
-            "Equicord {} on {} {}",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
-        for line in status {
-            log(&line);
-        }
-        log(&utils::hook::self_test());
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        {
-            match &settings {
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            log(&format!(
+                "loaded into {}",
+                std::env::current_exe().map_or_else(|_| "the host".into(), |p| p.display().to_string())
+            ));
+            log(&format!(
+                "Equicord {} on {} {}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
+            for line in status {
+                log(&line);
+            }
+            run_startup_step("hook::self_test", || log(&utils::hook::self_test()));
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            run_startup_step("settings", || match &settings {
                 Some(Ok(installed)) => {
                     log(&installed.status);
                     api::recognition::start();
@@ -224,45 +224,59 @@ fn on_attach() {
                 }
                 Some(Err(err)) => log(&format!("settings: {err}")),
                 None => {}
+            });
+            #[cfg(not(target_os = "linux"))]
+            run_startup_step("notrack", || log(&plugins::notrack::install()));
+            #[cfg(target_os = "macos")]
+            run_startup_step("macos_appkit", || log(&patches::macos_appkit::install()));
+            #[cfg(windows)]
+            run_startup_step("windows_patches", || {
+                log(&patches::krisp::install());
+                patches::ctrl_q::install();
+            });
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if let (Some(host), Some(Ok(installed))) = (&host, &settings) {
+                run_startup_step("gpui::prepare", || {
+                    if let Err(err) = components::gpui::prepare(host, installed.developer_mode) {
+                        log(&format!("settings: GPUI controls unavailable: {err}"));
+                    }
+                });
             }
-        }
-        #[cfg(not(target_os = "linux"))]
-        log(&plugins::notrack::install());
-        bridge::start();
-        #[cfg(target_os = "macos")]
-        {
-            log(&patches::macos_appkit::install());
-        }
-        #[cfg(windows)]
-        {
-            log(&patches::krisp::install());
-            patches::ctrl_q::install();
-        }
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        if let (Some(host), Some(Ok(installed))) = (&host, settings) {
-            if let Err(err) = components::gpui::prepare(host, installed.developer_mode) {
-                log(&format!("settings: GPUI controls unavailable: {err}"));
+            #[cfg(any(windows, target_os = "macos"))]
+            if let Some(host) = &host {
+                run_startup_step("users::prepare", || api::users::prepare(host));
             }
-        }
-        #[cfg(any(windows, target_os = "macos"))]
-        if let Some(host) = &host {
-            api::users::prepare(host);
-        }
-        if let Some(host) = &host {
-            host.release_tables();
-            utils::sys::release_memory_pressure();
-        }
-        if let (Some(host), Some((path, _))) = (&host, &answers) {
-            for wait in SAVE_ANSWERS_AFTER {
-                std::thread::sleep(wait);
-                if let Some(saved) = save_answers(host, path) {
-                    log(&saved);
+            run_startup_step("bridge::start", bridge::start);
+            if let Some(host) = &host {
+                run_startup_step("release_tables", || {
+                    host.release_tables();
+                    utils::sys::release_memory_pressure();
+                });
+            }
+            if let (Some(host), Some((path, _))) = (&host, &answers) {
+                for wait in SAVE_ANSWERS_AFTER {
+                    std::thread::sleep(wait);
+                    run_startup_step("save_answers", || {
+                        if let Some(saved) = save_answers(host, path) {
+                            log(&saved);
+                        }
+                        host.release_tables();
+                        utils::sys::release_memory_pressure();
+                    });
                 }
-                host.release_tables();
-                utils::sys::release_memory_pressure();
             }
+        })) {
+            let why = panic_text(panic.as_ref());
+            log(&format!("startup thread stopped by a panic: {why}"));
         }
     });
+}
+
+fn run_startup_step(name: &str, f: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        let why = panic_text(panic.as_ref());
+        log(&format!("startup step `{name}` panicked: {why}"));
+    }
 }
 
 fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {

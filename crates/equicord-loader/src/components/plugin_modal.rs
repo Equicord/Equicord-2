@@ -186,11 +186,11 @@ fn dispatch_modal_action(action: &str, value: Option<&str>) {
         }
         ModalMode::ScrollableConfirm { id, owner } => {
             if action == "__eq_confirm__" {
-                let _ = close_view_modal();
                 crate::bridge::dispatch_event(
                     "equicord:modal-confirm",
                     json!({ "id": id, "owner": owner }),
                 );
+                let _ = close_view_modal();
             } else if action == "__eq_close__" {
                 let _ = close_view_modal();
             }
@@ -283,6 +283,24 @@ pub fn close_custom(id: u64, owner: &str) -> bool {
         return false;
     }
     close_view_modal()
+}
+
+pub fn clear_owner(owner: &str) {
+    let should_close = {
+        let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+        let owned = matches!(
+            guard.as_ref().map(|m| &m.mode),
+            Some(ModalMode::Custom { owner: aowner, .. } | ModalMode::ScrollableConfirm { owner: aowner, .. })
+                if aowner == owner
+        );
+        if owned {
+            guard.take();
+        }
+        owned
+    };
+    if should_close {
+        let _ = close_view_modal();
+    }
 }
 
 pub fn open_scrollable_alert(title: String, message: String) -> bool {
@@ -378,7 +396,7 @@ pub fn open_scrollable_confirm(
 pub fn on_closed() {
     let closed = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(ActivePluginModal {
-        mode: ModalMode::Custom { id, owner },
+        mode: ModalMode::Custom { id, owner } | ModalMode::ScrollableConfirm { id, owner },
         ..
     }) = closed
     {

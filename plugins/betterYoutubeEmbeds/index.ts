@@ -107,10 +107,11 @@ function syncYoutubeDescription(msg: Record<string, any>): void {
 
     const description = String(videoEmbed.rawDescription ?? videoEmbed.description);
     const messageId = msg.id;
+    const accessoryId = `better-youtube-description-${messageId}`;
     const existing = descriptionAccessories.get(messageId);
     if (existing) {
         existing.description = description;
-        ui.messageAccessories.update("better-youtube-description", {
+        ui.messageAccessories.update(accessoryId, {
             label: formatDescriptionLabel(description, existing.expanded),
             tooltip: description.length > 20 ? "Click to toggle YouTube description" : "YouTube video description",
         }, messageId);
@@ -130,7 +131,7 @@ function syncYoutubeDescription(msg: Record<string, any>): void {
         expanded: false,
         remove: () => {},
     };
-    entry.remove = ui.messageAccessories.add("better-youtube-description", {
+    entry.remove = ui.messageAccessories.add(accessoryId, {
         icon: "icons/YoutubeNeutral.svg",
         label: formatDescriptionLabel(description, false),
         tooltip: description.length > 20 ? "Click to toggle YouTube description" : "YouTube video description",
@@ -138,7 +139,7 @@ function syncYoutubeDescription(msg: Record<string, any>): void {
         onClick() {
             if (entry.description.length <= 20) return;
             entry.expanded = !entry.expanded;
-            ui.messageAccessories.update("better-youtube-description", {
+            ui.messageAccessories.update(accessoryId, {
                 label: formatDescriptionLabel(entry.description, entry.expanded),
                 color: entry.expanded ? "default" : "muted",
             }, messageId);

@@ -18,7 +18,7 @@ function syncUi(): void {
     });
     ui.contextMenus.update("account", MENU_PRIORITIZE_ID, {
         label: `Prioritize Server Profile: ${prioritize ? "On" : "Off"}`,
-        active: prioritize,
+        checked: prioritize,
     });
 }
 
@@ -139,6 +139,7 @@ definePlugin({
                 icon: "icons/Settings.svg",
                 id: MENU_PRIORITIZE_ID,
                 label: `Prioritize Server Profile: ${prioritize ? "On" : "Off"}`,
+                checked: prioritize,
                 onClick() {
                     settings.store.prioritizeServerProfile = !settings.store.prioritizeServerProfile;
                     syncUi();

@@ -83,7 +83,6 @@ definePlugin({
             icon: "icons/Image.svg",
             label: "USRBG Banner",
             tooltip: "Look up user's USRBG banner",
-            userId: "__scoped__",
             nitroFirst: settings.store.nitroFirst,
             voiceBackground: settings.store.voiceBackground,
             onClick(event) {

@@ -19,6 +19,8 @@ const DELETE_DURATION_OPTIONS = [
 ] as const;
 
 let customReasons: BanReason[] = [];
+let active = false;
+let currentRunId = 0;
 
 function normalizeReason(entry: unknown): BanReason | null {
     if (typeof entry === "string") {
@@ -170,7 +172,10 @@ definePlugin({
     settings,
 
     async start() {
+        active = true;
+        const runId = ++currentRunId;
         const saved = await dataStore.get<unknown[]>(REASONS_KEY);
+        if (!active || runId !== currentRunId) return;
         if (Array.isArray(saved)) {
             customReasons = saved
                 .map(normalizeReason)
@@ -179,6 +184,8 @@ definePlugin({
     },
 
     stop() {
+        active = false;
+        currentRunId++;
         customReasons = [];
     },
 

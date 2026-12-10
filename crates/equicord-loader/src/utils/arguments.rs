@@ -1143,11 +1143,7 @@ impl Arm64Reader<'_, '_> {
                 mode: Addressing::PreIndex,
                 ..
             } => {
-                if offset < 0 {
-                    after = -offset;
-                } else {
-                    self.frame.depth -= offset;
-                }
+                after = -offset;
             }
             Ins::Load {
                 rn: 31,

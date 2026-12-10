@@ -291,18 +291,10 @@ definePlugin({
                 icon: "icons/Drag.svg",
                 onClick(event) {
                     if (!event.channelId) return;
-                    const text = formatChannelOutput(event.channelId, event.guildId);
-                    native.copyToClipboard?.(text);
-                    native.showToast?.(`Copied ${text}`, "success");
-                },
-            }),
-            ui.contextMenus.add("gdm-context", {
-                id: "dragify-copy-gdm",
-                label: "Dragify: Copy Group DM Link",
-                icon: "icons/Drag.svg",
-                onClick(event) {
-                    if (!event.channelId) return;
-                    const text = `https://discord.com/channels/@me/${event.channelId}`;
+                    const ch = stores.channel(event.channelId);
+                    const text = Number(ch?.type) === 3
+                        ? `https://discord.com/channels/@me/${event.channelId}`
+                        : formatChannelOutput(event.channelId, event.guildId);
                     native.copyToClipboard?.(text);
                     native.showToast?.(`Copied ${text}`, "success");
                 },

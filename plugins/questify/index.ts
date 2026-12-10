@@ -51,6 +51,7 @@ let searchQuery = "";
 let removeBtn: (() => void) | null = null;
 const cleanups: (() => void)[] = [];
 let fetchTimer: number | null = null;
+let alertPlayer: ReturnType<typeof audio.createPlayer> | null = null;
 const knownQuestIds = new Set<string>();
 const notifiedCompletedQuests = new Set<string>();
 const questCache = new Map<string, any>();
@@ -251,15 +252,33 @@ function sortAndGroupQuests(quests: any[], ignored: Set<string>): any[] {
     return out;
 }
 
+function stopAlertPlayer(): void {
+    if (!alertPlayer) return;
+    try { alertPlayer.stop(); } catch {}
+    try { alertPlayer.delete(); } catch {}
+    alertPlayer = null;
+}
+
+function isValidHttpsAudioUrl(raw: string): boolean {
+    try {
+        return new URL(raw).protocol === "https:";
+    } catch {
+        return false;
+    }
+}
+
 function playAlertSound(soundName: unknown, volumeRaw: unknown): void {
-    if (typeof soundName !== "string" || !soundName.trim()) return;
+    if (typeof soundName !== "string") return;
+    const url = soundName.trim();
+    if (!url || !isValidHttpsAudioUrl(url)) return;
     const vol = Math.max(0, Math.min(1, (Number(volumeRaw) || 100) / 100));
-    if (soundName.startsWith("https://")) {
-        try {
-            audio.createPlayer(soundName, { volume: vol }).play();
-        } catch {
-            native.playAudio?.(soundName, vol);
-        }
+    stopAlertPlayer();
+    try {
+        alertPlayer = audio.createPlayer(url, { volume: vol });
+        alertPlayer.play();
+    } catch {
+        stopAlertPlayer();
+        native.playAudio?.(url, vol);
     }
 }
 
@@ -612,10 +631,10 @@ const settings = definePluginSettings({
     notifyOnQuestComplete: { type: OptionType.BOOLEAN, description: "Show a notification when a Quest is completed.", default: true, hidden: true },
     notifyOnNewQuests: { type: OptionType.BOOLEAN, description: "Show a notification when new Quests are detected.", default: true, hidden: true },
     notifyOnNewExcludedQuests: { type: OptionType.BOOLEAN, description: "Show a notification when new excluded Quests are detected.", default: false, hidden: true },
-    questCompletedAlertSound: { type: OptionType.CUSTOM, description: "The sound to play when a Quest is completed.", default: "bop_message1", hidden: true },
+    questCompletedAlertSound: { type: OptionType.CUSTOM, description: "Optional https:// audio URL to play when a Quest is completed.", default: "", hidden: true },
     questCompletedAlertVolume: { type: OptionType.NUMBER, description: "The volume for the Quest completed alert sound.", default: 100, hidden: true },
     questFetchInterval: { type: OptionType.NUMBER, description: "The interval in seconds to fetch Quests from Discord.", default: 2700, hidden: true },
-    newQuestAlertSound: { type: OptionType.CUSTOM, description: "The sound to play when new Quests are detected.", default: "discodo", hidden: true },
+    newQuestAlertSound: { type: OptionType.CUSTOM, description: "Optional https:// audio URL to play when new Quests are detected.", default: "", hidden: true },
     newQuestAlertVolume: { type: OptionType.NUMBER, description: "The volume for the new Quest alert sound.", default: 100, hidden: true },
     newExcludedQuestAlertSound: { type: OptionType.CUSTOM, description: "The sound to play when new excluded Quests are detected.", default: null, hidden: true },
     newExcludedQuestAlertVolume: { type: OptionType.NUMBER, description: "The volume for the new excluded Quest alert sound.", default: 100, hidden: true },
@@ -819,6 +838,117 @@ async function fetchQuestsAndRenderModal(): Promise<void> {
     }
 }
 
+const QUEST_SNOWFLAKE_RE = /^\d{17,20}$/;
+
+function extractQuestId(event: Equicord.UiClickEvent): string | null {
+    for (const candidate of [event.value, event.target]) {
+        if (typeof candidate === "string" && QUEST_SNOWFLAKE_RE.test(candidate.trim())) {
+            return candidate.trim();
+        }
+    }
+    return null;
+}
+
+async function runQuestContextAction(action: "enroll" | "ignore" | "copy", qid: string): Promise<void> {
+    if (action === "enroll") {
+        const ok = await enrollInQuest(qid);
+        native.showToast?.(ok ? `Enrolled in Quest ${qid}.` : `Failed to enroll in Quest ${qid}.`, ok ? "success" : "danger");
+    } else if (action === "ignore") {
+        addIgnoredId(qid);
+        native.showToast?.(`Ignored Quest ${qid}.`, "info");
+    } else if (native.copyToClipboard?.(qid)) {
+        native.showToast?.(`Copied Quest ID ${qid}`, "success");
+    }
+}
+
+async function openQuestPickerModal(action: "enroll" | "ignore" | "copy"): Promise<void> {
+    if (questCache.size === 0) {
+        try {
+            const res = await RestAPI.get<any>("/quests/@me");
+            if (!running) return;
+            const raw: any[] = Array.isArray(res.body?.quests) ? res.body.quests : [];
+            formatQuestsList(raw, false);
+        } catch {
+            // Fall through to empty-cache guidance
+        }
+    }
+    if (!running) return;
+
+    const quests = Array.from(questCache.values());
+    if (!quests.length) {
+        native.showToast?.("Questify: no active quests loaded. Use /quests to view or manage quests.", "info");
+        return;
+    }
+
+    const actionLabels = {
+        enroll: { title: "Enroll in Quest", btn: "Enroll", variant: "primary" as const },
+        ignore: { title: "Mark Quest as Ignored", btn: "Ignore", variant: "danger_secondary" as const },
+        copy: { title: "Copy Quest ID", btn: "Copy ID", variant: "secondary" as const },
+    }[action];
+
+    const rows: Equicord.UiNode[] = quests.slice(0, 30).map((q: any) => {
+        const qid = String(q?.id ?? "");
+        const name = normalizeQuestName(q);
+        return {
+            type: "row",
+            gap: 8,
+            align: "center",
+            justify: "between",
+            paddingX: 8,
+            paddingY: 6,
+            radius: 6,
+            hover: true,
+            children: [
+                {
+                    type: "stack",
+                    gap: 2,
+                    flexGrow: 1,
+                    children: [
+                        { type: "text", text: name, size: 13, weight: 600, color: "text" },
+                        { type: "text", text: qid, size: 11, color: "muted" },
+                    ],
+                },
+                {
+                    type: "button",
+                    id: `quest-pick-${action}-${qid}`,
+                    label: actionLabels.btn,
+                    variant: actionLabels.variant,
+                    size: "small",
+                    action: `pick:${qid}`,
+                },
+            ],
+        };
+    });
+
+    const modal = ui.modals.open({
+        title: actionLabels.title,
+        size: "md",
+        body: {
+            type: "scroll",
+            id: "questify-picker-scroll",
+            height: 320,
+            gap: 4,
+            paddingY: 4,
+            children: rows,
+        },
+        footer: [
+            {
+                id: "questify-picker-close",
+                label: "Close",
+                variant: "secondary",
+                action: "__eq_close__",
+            },
+        ],
+        onAction(act) {
+            if (!act.startsWith("pick:")) return;
+            const pickedId = act.slice("pick:".length);
+            if (!QUEST_SNOWFLAKE_RE.test(pickedId)) return;
+            modal.close();
+            void runQuestContextAction(action, pickedId);
+        },
+    });
+}
+
 definePlugin({
     name: "Questify",
     description: "Enhance specific Quest features, disable annoyances, or completely remove Quests.",
@@ -836,10 +966,12 @@ definePlugin({
                 label: "Enroll in Quest",
                 icon: "icons/Quests.svg",
                 async onClick(event) {
-                    const qid = event.target || event.id;
-                    if (!qid) return;
-                    const ok = await enrollInQuest(qid);
-                    native.showToast?.(ok ? `Enrolled in Quest ${qid}.` : `Failed to enroll in Quest ${qid}.`, ok ? "success" : "danger");
+                    const qid = extractQuestId(event);
+                    if (!qid) {
+                        await openQuestPickerModal("enroll");
+                        return;
+                    }
+                    await runQuestContextAction("enroll", qid);
                 },
             }),
             ui.contextMenus.add("quests-entry", {
@@ -847,10 +979,12 @@ definePlugin({
                 label: "Mark as Ignored",
                 icon: "icons/EyeSlash.svg",
                 onClick(event) {
-                    const qid = event.target || event.id;
-                    if (!qid) return;
-                    addIgnoredId(qid);
-                    native.showToast?.(`Ignored Quest ${qid}.`, "info");
+                    const qid = extractQuestId(event);
+                    if (!qid) {
+                        void openQuestPickerModal("ignore");
+                        return;
+                    }
+                    void runQuestContextAction("ignore", qid);
                 },
             }),
             ui.contextMenus.add("quests-entry", {
@@ -858,10 +992,12 @@ definePlugin({
                 label: "Copy Quest ID",
                 icon: "icons/Copy.svg",
                 onClick(event) {
-                    const qid = event.target || event.id;
-                    if (qid && native.copyToClipboard?.(qid)) {
-                        native.showToast?.(`Copied Quest ID ${qid}`, "success");
+                    const qid = extractQuestId(event);
+                    if (!qid) {
+                        void openQuestPickerModal("copy");
+                        return;
                     }
+                    void runQuestContextAction("copy", qid);
                 },
             }),
         );
@@ -903,6 +1039,7 @@ definePlugin({
 
     stop() {
         running = false;
+        stopAlertPlayer();
         stopAllAutoCompletes(true);
         while (cleanups.length) cleanups.pop()?.();
         removeBtn?.();

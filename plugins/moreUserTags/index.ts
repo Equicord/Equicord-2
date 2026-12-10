@@ -312,6 +312,7 @@ definePlugin({
     start() {
         cleanups.push(
             ui.memberList.add("more-user-tags", {
+                header: true,
                 icon: "icons/Tag.svg",
                 label: "Role Tags",
                 tooltip: "Inspect moderation & staff role tags",

@@ -7,6 +7,8 @@ const ALIAS_NAME_RE = /^[a-z0-9_]{2,32}$/;
 let aliasMap: Record<string, string> = {};
 let draftAlias = "";
 let draftEmoji = "";
+let active = false;
+let currentRunId = 0;
 const cleanups: (() => void)[] = [];
 
 function normalizeAlias(input: string): string {
@@ -265,11 +267,15 @@ definePlugin({
     settings,
 
     async start() {
+        active = true;
+        const runId = ++currentRunId;
         const saved = await dataStore.get<Record<string, string>>(ALIAS_KEY);
+        if (!active || runId !== currentRunId) return;
         if (saved && typeof saved === "object") {
             aliasMap = { ...saved };
         } else {
             const legacy = await dataStore.get<Record<string, any>>(UPSTREAM_ALIAS_KEY);
+            if (!active || runId !== currentRunId) return;
             if (legacy && typeof legacy === "object") {
                 for (const [k, v] of Object.entries(legacy)) {
                     if (!ALIAS_NAME_RE.test(k)) continue;
@@ -301,6 +307,8 @@ definePlugin({
     },
 
     stop() {
+        active = false;
+        currentRunId++;
         while (cleanups.length) cleanups.pop()?.();
         aliasMap = {};
         draftAlias = "";

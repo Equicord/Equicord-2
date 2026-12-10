@@ -91,7 +91,7 @@ definePlugin({
                     const label = actionable
                         ? `${isEnabled ? "Disable" : "Enable"} ${actualName}`
                         : `${actualName} is already ${isEnabled ? "enabled" : "disabled"}`;
-                    registerMessageAccessory(msg.id, `vc-plugin-toggle-${actualName.toLowerCase()}`, {
+                    registerMessageAccessory(msg.id, `vc-plugin-toggle-${msg.id}-${actualName.toLowerCase()}`, {
                         icon: isEnabled ? "icons/PuzzlePieceMinus.svg" : "icons/PuzzlePiecePlus.svg",
                         label,
                         disabled: !actionable,
@@ -112,7 +112,7 @@ definePlugin({
 
             for (const plugin of links) {
                 const isEnabled = enabledSet.has(plugin.name.toLowerCase());
-                registerMessageAccessory(msg.id, `equicord-plugin-card-${plugin.name.toLowerCase()}`, {
+                registerMessageAccessory(msg.id, `equicord-plugin-card-${msg.id}-${plugin.name.toLowerCase()}`, {
                     icon: "icons/PuzzlePiece.svg",
                     label: `${plugin.name}${debug ? (isEnabled ? " (Enabled)" : " (Disabled)") : ""}`,
                     tooltip: plugin.description || `Open ${plugin.name} on docs`,

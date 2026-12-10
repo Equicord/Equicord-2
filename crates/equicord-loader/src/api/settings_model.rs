@@ -390,8 +390,19 @@ pub fn export<K: AsRef<str>>(keys: impl IntoIterator<Item = (K, Literal)>) -> Va
 
 #[allow(dead_code)]
 pub fn toggle(key: &str) -> bool {
-    let now = !get(key);
-    set(key, now);
+    let default = TOGGLES.iter().find(|t| t.key == key).is_some_and(|t| t.default);
+    let writer = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ok(mut values) = store().write() else {
+        return !default;
+    };
+    let current = values.get(key).and_then(Value::as_bool).unwrap_or(default);
+    let now = !current;
+    values.insert(key.to_owned(), Value::Bool(now));
+    let text = text_of(&values);
+    drop(values);
+    save_logged(&text);
+    drop(writer);
+    notify(key);
     now
 }
 

@@ -102,6 +102,7 @@ impl Rig {
         self.engine.handle(Task::RenderUi {
             plugin: plugin.to_owned(),
             key: key.to_owned(),
+            deadline: std::time::Instant::now() + BEFORE_LIMIT,
             reply,
         });
         rx.recv()
@@ -243,7 +244,8 @@ equicord.gateway.before('TEST_OFF', () => false); equicord.definePlugin({})";
     rig.pump();
     assert!(matches!(rig.before("TEST_OFF", "{}"), Some(Verdict::Pass)));
 
-    assert_eq!(crate::api::gateway::registered("TEST_OFF"), 1);
+    // Disabled plugin ephemeral probe must release its Rust gateway subscription immediately.
+    assert_eq!(crate::api::gateway::registered("TEST_OFF"), 0);
     rig.engine.handle(Task::Reload {
         name: "TestOff".to_owned(),
         source: None,
@@ -1596,6 +1598,7 @@ fn text_replace_applies_string_regex_scopes_and_exempt_channels() {
     rig.engine.handle(Task::RenderUi {
         plugin: "TextReplace".to_owned(),
         key: "replace".to_owned(),
+        deadline: std::time::Instant::now() + BEFORE_LIMIT,
         reply,
     });
     let tree_json = rx.recv().unwrap().expect("rendered UI tree");
@@ -2429,8 +2432,8 @@ fn anonymise_file_names_and_fix_file_extensions_rewrite_uploads() {
         .to_owned();
     assert!(name.ends_with(".pdf") && name.len() == 8 + 4, "got {name}");
 
-    // /spoiler toggles spoilerMessages on subsequent uploads
-    let toggle_cmd = json!({ "channelId": "1", "content": "/spoiler true", "nonce": "1" }).to_string();
+    // /anonspoiler toggles spoilerMessages on subsequent uploads
+    let toggle_cmd = json!({ "channelId": "1", "content": "/anonspoiler true", "nonce": "1" }).to_string();
     assert!(matches!(rig.before("equicord:send", &toggle_cmd), Some(Verdict::Drop)));
     let upload3 = json!({
         "method": "POST",
@@ -2971,13 +2974,15 @@ fn moyai_vc_narrator_exit_sounds_and_hop_on_drive_os_natives() {
     assert!(PLAYED.lock().unwrap().iter().any(|u| u.ends_with("/55555")));
     plugins::unregister("ExitSounds");
 
-    // HopOn: matching message calls openExternal, self message ignored
+    // HopOn: matching message in active channel calls openExternal; other channels & self ignored
     settings_model::put("plugins.HopOn.regex", json!("hop on (?:val|fn)"));
     settings_model::put("plugins.HopOn.url", json!("https://example.com/launch"));
     rig.builtin("HopOn");
     rig.after("READY", r#"{"user":{"id":"100"}}"#);
-    rig.after("MESSAGE_CREATE", r#"{"author":{"id":"100"},"content":"hop on fn"}"#);
-    rig.after("MESSAGE_CREATE", r#"{"author":{"id":"200"},"content":"yo hop on fn!"}"#);
+    rig.after("CHANNEL_SELECT", r#"{"channel_id":"c1"}"#);
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"other","author":{"id":"200"},"content":"yo hop on fn!"}"#);
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"c1","author":{"id":"100"},"content":"hop on fn"}"#);
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"c1","author":{"id":"200"},"content":"yo hop on fn!"}"#);
     assert_eq!(OPENED.lock().unwrap().as_slice(), ["https://example.com/launch"]);
     settings_model::put("plugins.HopOn.regex", json!("hop on (?:fortnite|fn)"));
     plugins::unregister("HopOn");
@@ -3074,10 +3079,16 @@ fn streaks_message_fetch_timer_in_role_save_favorite_gifs_and_song_link() {
     plugins::unregister("Streaks");
 
     // MessageFetchTimer
+    let _fetch_rest = rig.record_rest();
     rig.builtin("MessageFetchTimer");
     let _ = rig.before("equicord:rest-before", r#"{"method":"GET","url":"/channels/12345/messages?limit=50","body":null}"#);
-    rig.after("MESSAGE_CREATE", r#"{"channel_id":"12345"}"#);
+    rig.after(
+        "equicord:extension-click",
+        r#"{"slot":"chat_button","owner":"MessageFetchTimer","id":"message-fetch-timer","channelId":"12345"}"#,
+    );
+    rig.pump();
     assert!(rig.storage("MessageFetchTimer")["timings"]["12345"].is_number());
+    crate::api::rest::set_test_mock(None::<fn(&Value) -> Result<crate::api::rest::Response, String>>);
     plugins::unregister("MessageFetchTimer");
 
     // InRole
@@ -5648,8 +5659,9 @@ fn batch15_animalese_client_theme_font_loader_keyboard_sounds_and_media_plugins(
         assert_valid_ui_node(&rig.render_ui(plugin, key).unwrap(), &format!("{plugin}.{key}"));
     }
 
-    // ClientTheme + FontLoader style registration
-    rig.ui_action("FontLoader", "fontSearch", "set-font", Some("Inter"));
+    // ClientTheme + FontLoader style registration (typing draft doesn't apply until Apply)
+    rig.ui_action("FontLoader", "fontSearch", "set-query", Some("Inter"));
+    rig.ui_action("FontLoader", "fontSearch", "apply-draft", None);
     let styles_list = crate::api::styles::list_styles();
     let arr = styles_list.as_array().unwrap();
     assert!(arr.iter().any(|s| s["owner"] == "ClientTheme"), "ClientTheme should register style");
@@ -5672,7 +5684,13 @@ fn batch15_animalese_client_theme_font_loader_keyboard_sounds_and_media_plugins(
             .any(|e| e["owner"] == "MicLoopbackTester")
     );
 
-    // Animalese plays wav on incoming message; KeyboardSounds plays click on outgoing message
+    // Animalese plays wav on incoming message in the active channel; KeyboardSounds plays click on outgoing message
+    let _ = rig.before(
+        "equicord:rest-before",
+        r#"{"method":"GET","url":"/channels/c1/messages?limit=50","body":null}"#,
+    );
+    rig.after("MESSAGE_CREATE", r#"{"id":"m0","channel_id":"other","author":{"id":"200","bot":false},"content":"ignored"}"#);
+    assert!(PLAYED.lock().unwrap().is_empty());
     rig.after("MESSAGE_CREATE", r#"{"id":"m1","channel_id":"c1","author":{"id":"200","bot":false},"content":"hello"}"#);
     assert_eq!(rig.send("typing test"), "typing test");
     let played = PLAYED.lock().unwrap().clone();
@@ -6199,14 +6217,15 @@ equicord.definePlugin({
         Some(json!(""))
     );
 
-    // Matching modal id fires onConfirm.
+    // Without a live GPUI window, `ui.modals.confirm` returns `{ native: false }`
+    // and immediately cleans up its confirm listener so it never leaks.
     rig.after(
         "equicord:modal-confirm",
         &json!({ "id": 1, "owner": "ModalBadgeTest" }).to_string(),
     );
     assert_eq!(
         settings_model::value("plugins.ModalBadgeTest.confirmed"),
-        Some(json!("ModalBadgeTest#1"))
+        Some(json!(""))
     );
 
     // Native badge resolver preserves START before END and filters by user_id.

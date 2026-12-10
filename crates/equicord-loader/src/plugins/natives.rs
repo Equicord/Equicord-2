@@ -1,6 +1,7 @@
 // Rust functions TS plugins can call through equicord.native.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use serde_json::Value;
@@ -8,6 +9,13 @@ use serde_json::Value;
 type Native = fn(&Value) -> Result<Value, String>;
 
 static NATIVES: RwLock<BTreeMap<&'static str, Native>> = RwLock::new(BTreeMap::new());
+static AUDIO_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn clean_cmd(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.env_remove("DYLD_INSERT_LIBRARIES").env_remove("LD_PRELOAD");
+    cmd
+}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn register(name: &'static str, native: Native) {
@@ -68,13 +76,31 @@ fn play_audio(args: &Value) -> Result<Value, String> {
             let Some(bytes) = crate::api::rest::download_https(&url) else {
                 return;
             };
-            if bytes.is_empty() || std::fs::write(&path, bytes).is_err() {
+            if bytes.is_empty() {
                 return;
+            }
+            let seq = AUDIO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(
+                "{:016x}.{}.tmp.{}.{}",
+                hash_url(&url),
+                audio_ext(&url),
+                std::process::id(),
+                seq,
+            ));
+            if std::fs::write(&tmp, bytes).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                if !path.exists() {
+                    return;
+                }
             }
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = std::process::Command::new("/usr/bin/afplay")
+            let _ = clean_cmd("/usr/bin/afplay")
                 .arg("-v")
                 .arg(format!("{volume:.2}"))
                 .arg(&path)
@@ -85,8 +111,10 @@ fn play_audio(args: &Value) -> Result<Value, String> {
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = std::process::Command::new("ffplay")
-                .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+            let ff_vol = (volume * 100.0).round().clamp(0.0, 100.0) as u32;
+            let _ = clean_cmd("ffplay")
+                .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-volume"])
+                .arg(ff_vol.to_string())
                 .arg(&path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -95,7 +123,7 @@ fn play_audio(args: &Value) -> Result<Value, String> {
         }
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("powershell.exe")
+            let _ = clean_cmd("powershell.exe")
                 .args([
                     "-NoProfile",
                     "-WindowStyle",
@@ -125,12 +153,17 @@ fn speak(args: &Value) -> Result<Value, String> {
         return Ok(Value::Null);
     }
     let rate = args[1].as_f64().unwrap_or(1.0).clamp(0.25, 4.0);
+    let volume = args[2].as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
+    if volume <= 0.0 {
+        return Ok(Value::Null);
+    }
     let voice = args[3].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
+            let _ = volume;
             let wpm = (rate * 180.0).round().clamp(60.0, 500.0) as u32;
-            let mut cmd = std::process::Command::new("/usr/bin/say");
+            let mut cmd = clean_cmd("/usr/bin/say");
             cmd.arg("-r").arg(wpm.to_string());
             if let Some(v) = voice {
                 cmd.arg("-v").arg(v);
@@ -146,7 +179,9 @@ fn speak(args: &Value) -> Result<Value, String> {
         #[cfg(target_os = "linux")]
         {
             let _ = (rate, voice);
-            let _ = std::process::Command::new("spd-say")
+            let spd_vol = (volume * 200.0 - 100.0).round().clamp(-100.0, 100.0) as i32;
+            let _ = clean_cmd("spd-say")
+                .arg(format!("--volume={spd_vol}"))
                 .arg("--")
                 .arg(&text)
                 .stdin(std::process::Stdio::null())
@@ -157,16 +192,18 @@ fn speak(args: &Value) -> Result<Value, String> {
         #[cfg(windows)]
         {
             let sapi_rate = ((rate - 1.0) * 5.0).round().clamp(-10.0, 10.0) as i32;
-            let _ = std::process::Command::new("powershell.exe")
+            let sapi_vol = (volume * 100.0).round().clamp(0.0, 100.0) as u32;
+            let _ = clean_cmd("powershell.exe")
                 .args([
                     "-NoProfile",
                     "-WindowStyle",
                     "Hidden",
                     "-Command",
-                    "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = [int]$env:EQ_TTS_RATE; if ($env:EQ_TTS_VOICE) { try { $s.SelectVoice($env:EQ_TTS_VOICE) } catch {} }; $s.Speak($env:EQ_TTS_TEXT)",
+                    "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = [int]$env:EQ_TTS_RATE; $s.Volume = [int]$env:EQ_TTS_VOL; if ($env:EQ_TTS_VOICE) { try { $s.SelectVoice($env:EQ_TTS_VOICE) } catch {} }; $s.Speak($env:EQ_TTS_TEXT)",
                 ])
                 .env("EQ_TTS_TEXT", &text)
                 .env("EQ_TTS_RATE", sapi_rate.to_string())
+                .env("EQ_TTS_VOL", sapi_vol.to_string())
                 .env("EQ_TTS_VOICE", voice.unwrap_or_default())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -179,25 +216,34 @@ fn speak(args: &Value) -> Result<Value, String> {
 
 fn open_external(args: &Value) -> Result<Value, String> {
     let url = args[0].as_str().ok_or("openExternal expects a URL string")?.trim().to_owned();
-    let valid_scheme = url
-        .split_once("://")
-        .is_some_and(|(scheme, rest)| {
-            !scheme.is_empty()
-                && !rest.is_empty()
-                && !scheme.eq_ignore_ascii_case("file")
-                && scheme
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        });
+    if url.is_empty() || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("openExternal URL contains invalid characters".to_owned());
+    }
+    let valid_scheme = if let Some((scheme, rest)) = url.split_once("://") {
+        !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && !rest.is_empty()
+            && matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "http" | "https" | "discord" | "steam" | "tidal" | "mpv-handler" | "spotify" | "mailto"
+            )
+    } else if let Some((scheme, rest)) = url.split_once(':') {
+        !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && !rest.is_empty()
+            && scheme.eq_ignore_ascii_case("mailto")
+    } else {
+        false
+    };
     if !valid_scheme {
-        return Err("openExternal requires a valid non-file URL".to_owned());
+        return Err("openExternal requires a URL with an allowed scheme".to_owned());
     }
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
             // Keep discord:// deep links inside the running Phoenix .app bundle instead of
             // letting LaunchServices route them to Discord Stable.
-            let mut cmd = std::process::Command::new("/usr/bin/open");
+            let mut cmd = clean_cmd("/usr/bin/open");
             if url.to_ascii_lowercase().starts_with("discord://") {
                 if let Ok(exe) = std::env::current_exe() {
                     if let Some(app_bundle) = exe
@@ -219,7 +265,7 @@ fn open_external(args: &Value) -> Result<Value, String> {
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = std::process::Command::new("xdg-open")
+            let _ = clean_cmd("xdg-open")
                 .arg(&url)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -228,7 +274,7 @@ fn open_external(args: &Value) -> Result<Value, String> {
         }
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("rundll32.exe")
+            let _ = clean_cmd("rundll32.exe")
                 .args(["url.dll,FileProtocolHandler", &url])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -244,7 +290,7 @@ fn copy_to_clipboard(args: &Value) -> Result<Value, String> {
     let text = args[0].as_str().ok_or("copyToClipboard expects a string")?;
 
     let try_pipe = |program: &str, cmd_args: &[&str]| -> bool {
-        let Ok(mut child) = std::process::Command::new(program)
+        let Ok(mut child) = clean_cmd(program)
             .args(cmd_args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
@@ -276,7 +322,7 @@ fn copy_to_clipboard(args: &Value) -> Result<Value, String> {
 
 fn read_clipboard(_args: &Value) -> Result<Value, String> {
     let try_read = |program: &str, cmd_args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new(program)
+        let out = clean_cmd(program)
             .args(cmd_args)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -367,14 +413,17 @@ fn spawn_mpv(args: &Value) -> Result<Value, String> {
         if bin.starts_with('/') && !std::path::Path::new(bin).exists() {
             continue;
         }
-        let spawned = std::process::Command::new(bin)
+        if let Ok(mut child) = clean_cmd(bin)
             .arg("--")
             .arg(&url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
-        if spawned.is_ok() {
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return Ok(Value::Bool(true));
         }
     }
@@ -459,17 +508,23 @@ fn show_item_in_folder(args: &Value) -> Result<Value, String> {
     if !path.is_absolute() || !path.exists() {
         return Ok(Value::Bool(false));
     }
+    let Ok(path) = std::fs::canonicalize(&path) else {
+        return Ok(Value::Bool(false));
+    };
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from));
-    let allowed = home.as_ref().is_some_and(|h| path.starts_with(h)) || path.starts_with(crate::home());
+        .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+        .and_then(|h| std::fs::canonicalize(h).ok());
+    let equicord_home = std::fs::canonicalize(crate::home()).ok();
+    let allowed = home.as_ref().is_some_and(|h| path.starts_with(h))
+        || equicord_home.as_ref().is_some_and(|h| path.starts_with(h));
     if !allowed {
         return Err("showItemInFolder only allows paths inside your home directory".to_owned());
     }
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
-            let _ = std::process::Command::new("/usr/bin/open")
+            let _ = clean_cmd("/usr/bin/open")
                 .arg("-R")
                 .arg(&path)
                 .stdin(std::process::Stdio::null())
@@ -479,7 +534,7 @@ fn show_item_in_folder(args: &Value) -> Result<Value, String> {
         }
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("explorer.exe")
+            let _ = clean_cmd("explorer.exe")
                 .arg(format!("/select,{}", path.display()))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -489,7 +544,7 @@ fn show_item_in_folder(args: &Value) -> Result<Value, String> {
         #[cfg(target_os = "linux")]
         {
             if let Some(parent) = path.parent() {
-                let _ = std::process::Command::new("xdg-open")
+                let _ = clean_cmd("xdg-open")
                     .arg(parent)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())

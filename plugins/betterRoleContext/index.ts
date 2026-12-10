@@ -14,19 +14,101 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
-function findRole(event: Equicord.UiClickEvent) {
+interface RoleTarget {
+    guild: Record<string, any>;
+    guildId: string;
+    role: Record<string, any>;
+}
+
+function withRoleTarget(
+    event: Equicord.UiClickEvent,
+    actionTitle: string,
+    onRole: (target: RoleTarget) => void | Promise<void>,
+): void {
     const guildId = event.guildId || (event.channelId && stores.channel(event.channelId)?.guild_id);
-    if (!guildId || !event.value || !/^\d+$/.test(event.value)) {
-        native.showToast?.("No role ID was provided. Use /roleinfo <roleNameOrId> to select a role.", "info");
+    if (!guildId) {
+        native.showToast?.("Open a server first to select a role.", "info");
         return;
     }
     const guild = stores.guild(String(guildId));
-    const role = guild?.roles?.find((item: Record<string, any>) => String(item.id) === event.value);
-    if (!guild || !role) {
-        native.showToast?.("Could not find the selected role.", "warning");
+    if (!guild) {
+        native.showToast?.("Could not load server roles.", "warning");
         return;
     }
-    return { guild, guildId: String(guildId), role };
+    const roles: Record<string, any>[] = Array.isArray(guild.roles)
+        ? [...guild.roles]
+            .filter(r => r && r.id != null)
+            .sort((a, b) => Number(b?.position ?? 0) - Number(a?.position ?? 0))
+        : [];
+    if (event.value && /^\d+$/.test(event.value)) {
+        const role = roles.find(item => String(item.id) === event.value);
+        if (!role) {
+            native.showToast?.("Could not find the selected role.", "warning");
+            return;
+        }
+        void onRole({ guild, guildId: String(guildId), role });
+        return;
+    }
+
+    if (!roles.length) {
+        native.showToast?.("No roles cached for this server.", "warning");
+        return;
+    }
+
+    const options = roles.map(r => {
+        const hex = formatRoleColor(r);
+        return {
+            label: `${String(r.name || r.id)}${hex ? ` (${hex})` : ""}`,
+            value: String(r.id),
+        };
+    });
+    let selectedRoleId = options[0].value;
+    const renderBody = (): Equicord.UiNode => ({
+        type: "stack",
+        gap: 8,
+        children: [
+            {
+                type: "text",
+                text: `Select a role in ${guild.name || guildId}:`,
+                color: "muted",
+            },
+            {
+                type: "select",
+                id: "brc-role-select",
+                value: selectedRoleId,
+                options,
+                action: "select-role",
+            },
+        ],
+    });
+
+    const modal = ui.modals.open({
+        title: actionTitle,
+        size: "sm",
+        body: renderBody(),
+        footer: [
+            { id: "brc-cancel", label: "Cancel", variant: "secondary", action: "cancel" },
+            { id: "brc-confirm", label: actionTitle, variant: "primary", action: "confirm" },
+        ],
+        onAction(action, value) {
+            if (action === "select-role" && typeof value === "string" && value) {
+                selectedRoleId = value;
+                modal.update({ body: renderBody() });
+                return;
+            }
+            if (action === "cancel") {
+                modal.close();
+                return;
+            }
+            if (action === "confirm") {
+                const role = roles.find(r => String(r.id) === selectedRoleId);
+                modal.close();
+                if (role) {
+                    void onRole({ guild, guildId: String(guildId), role });
+                }
+            }
+        },
+    });
 }
 
 function formatRoleColor(role: Record<string, any>): string | null {
@@ -53,9 +135,9 @@ definePlugin({
                 id: "vc-edit-role",
                 label: "Edit Role",
                 onClick(event) {
-                    const target = findRole(event);
-                    if (!target) return;
-                    native.openExternal?.(`discord://-/guilds/${target.guildId}/roles/${target.role.id}`);
+                    withRoleTarget(event, "Edit Role", target => {
+                        native.openExternal?.(`discord://-/guilds/${target.guildId}/roles/${target.role.id}`);
+                    });
                 },
             }),
             ui.contextMenus.add("dev-context", {
@@ -63,17 +145,17 @@ definePlugin({
                 id: "vc-copy-role-color",
                 label: "Copy Role Color",
                 onClick(event) {
-                    const target = findRole(event);
-                    if (!target) return;
-                    const { role } = target;
-                    const hex = formatRoleColor(role);
-                    if (!hex) {
-                        native.showToast?.("This role has no custom color.", "info");
-                        return;
-                    }
-                    if (native.copyToClipboard?.(hex)) {
-                        native.showToast?.(`Copied role color ${hex} (${role.name}).`, "success");
-                    }
+                    withRoleTarget(event, "Copy Role Color", target => {
+                        const { role } = target;
+                        const hex = formatRoleColor(role);
+                        if (!hex) {
+                            native.showToast?.("This role has no custom color.", "info");
+                            return;
+                        }
+                        if (native.copyToClipboard?.(hex)) {
+                            native.showToast?.(`Copied role color ${hex} (${role.name}).`, "success");
+                        }
+                    });
                 },
             }),
             ui.contextMenus.add("dev-context", {
@@ -81,24 +163,24 @@ definePlugin({
                 id: "vc-view-role-icon",
                 label: "View Role Icon",
                 onClick(event) {
-                    const target = findRole(event);
-                    if (!target) return;
-                    const { role: withIcon } = target;
-                    if (!withIcon.icon) {
-                        native.showToast?.("This role has no icon.", "info");
-                        return;
-                    }
-                    const fmt = settings.store.roleIconFileFormat || "png";
-                    const iconUrl = `https://cdn.discordapp.com/role-icons/${withIcon.id}/${withIcon.icon}.${fmt}?size=512`;
-                    native.copyToClipboard?.(iconUrl);
-                    native.showToast?.(`Copied icon URL for role ${withIcon.name || withIcon.id}.`, "success");
-                    ui.modals.confirm({
-                        title: `Role Icon — ${withIcon.name || withIcon.id}`,
-                        body: `Role icon URL (${fmt}) copied to clipboard:\n${iconUrl}`,
-                        confirmText: "Open in Browser",
-                        onConfirm() {
-                            native.openExternal?.(iconUrl);
-                        },
+                    withRoleTarget(event, "View Role Icon", target => {
+                        const { role: withIcon } = target;
+                        if (!withIcon.icon) {
+                            native.showToast?.("This role has no icon.", "info");
+                            return;
+                        }
+                        const fmt = settings.store.roleIconFileFormat || "png";
+                        const iconUrl = `https://cdn.discordapp.com/role-icons/${withIcon.id}/${withIcon.icon}.${fmt}?size=512`;
+                        native.copyToClipboard?.(iconUrl);
+                        native.showToast?.(`Copied icon URL for role ${withIcon.name || withIcon.id}.`, "success");
+                        ui.modals.confirm({
+                            title: `Role Icon — ${withIcon.name || withIcon.id}`,
+                            body: `Role icon URL (${fmt}) copied to clipboard:\n${iconUrl}`,
+                            confirmText: "Open in Browser",
+                            onConfirm() {
+                                native.openExternal?.(iconUrl);
+                            },
+                        });
                     });
                 },
             }),
@@ -106,56 +188,44 @@ definePlugin({
                 icon: "icons/User.svg",
                 id: "vc-view-role-members",
                 label: "View Role Members",
-                async onClick(event) {
-                    const target = findRole(event);
-                    if (!target) return;
-                    const members: Record<string, any>[] = Array.isArray(target.guild.members) ? target.guild.members : [];
-                    const cachedById = new Map<string, string>();
-                    for (const m of members) {
-                        const uid = String(m?.user?.id ?? m?.user_id ?? "");
-                        if (!uid) continue;
-                        const label = m.nick || m.user?.global_name || m.user?.username || uid;
-                        if (String(target.role.id) === target.guildId || (Array.isArray(m.roles) && m.roles.map(String).includes(String(target.role.id)))) {
-                            cachedById.set(uid, label);
-                        }
-                    }
-
-                    try {
-                        const res = await RestAPI.get<string[]>({
-                            url: `/guilds/${target.guildId}/roles/${target.role.id}/member-ids`,
-                        });
-                        if (res.ok && Array.isArray(res.body)) {
-                            for (const rawId of res.body) {
-                                const uid = String(rawId);
-                                if (!cachedById.has(uid)) {
-                                    const u = stores.user(uid);
-                                    cachedById.set(uid, u?.global_name || u?.username || uid);
-                                }
+                onClick(event) {
+                    withRoleTarget(event, "View Role Members", async target => {
+                        const members: Record<string, any>[] = Array.isArray(target.guild.members) ? target.guild.members : [];
+                        const cachedById = new Map<string, string>();
+                        for (const m of members) {
+                            const uid = String(m?.user?.id ?? m?.user_id ?? "");
+                            if (!uid) continue;
+                            const label = m.nick || m.user?.global_name || m.user?.username || uid;
+                            if (String(target.role.id) === target.guildId || (Array.isArray(m.roles) && m.roles.map(String).includes(String(target.role.id)))) {
+                                cachedById.set(uid, label);
                             }
                         }
-                    } catch {
-                        // Fall back to locally cached guild members.
-                    }
 
-                    const names = [...cachedById.values()].sort((a, b) => a.localeCompare(b));
-                    const shown = names.slice(0, 100);
-                    const suffix = names.length > 100 ? `\n...and ${names.length - 100} more` : "";
-                    ui.modals.alert(
-                        `Role Members — ${target.role.name} (${names.length})`,
-                        shown.length ? `${shown.join("\n")}${suffix}` : "No members found for this role.",
-                    );
-                },
-            }),
-            ui.contextMenus.add("dev-context", {
-                icon: "icons/Copy.svg",
-                id: "vc-better-role-context-copy-role-id",
-                label: "Copy Role ID",
-                onClick(event) {
-                    const target = findRole(event);
-                    if (!target) return;
-                    if (native.copyToClipboard?.(String(target.role.id))) {
-                        native.showToast?.(`Copied role ID ${target.role.id} (${target.role.name}).`, "success");
-                    }
+                        try {
+                            const res = await RestAPI.get<string[]>({
+                                url: `/guilds/${target.guildId}/roles/${target.role.id}/member-ids`,
+                            });
+                            if (res.ok && Array.isArray(res.body)) {
+                                for (const rawId of res.body) {
+                                    const uid = String(rawId);
+                                    if (!cachedById.has(uid)) {
+                                        const u = stores.user(uid);
+                                        cachedById.set(uid, u?.global_name || u?.username || uid);
+                                    }
+                                }
+                            }
+                        } catch {
+                            // Fall back to locally cached guild members.
+                        }
+
+                        const names = [...cachedById.values()].sort((a, b) => a.localeCompare(b));
+                        const shown = names.slice(0, 100);
+                        const suffix = names.length > 100 ? `\n...and ${names.length - 100} more` : "";
+                        ui.modals.alert(
+                            `Role Members — ${target.role.name} (${names.length})`,
+                            shown.length ? `${shown.join("\n")}${suffix}` : "No members found for this role.",
+                        );
+                    });
                 },
             }),
         );

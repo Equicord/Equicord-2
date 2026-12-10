@@ -238,7 +238,7 @@ definePlugin({
             const existing = latestByChannel.get(cid);
             if (existing && existing.messageId === deletedId) {
                 latestByChannel.delete(cid);
-                const fallback = stores.messages(cid, 5).find(m => m?.id && String(m.id) !== deletedId);
+                const fallback = [...stores.messages(cid, 5)].reverse().find(m => m?.id && String(m.id) !== deletedId);
                 if (fallback) recordMessage(cid, fallback);
             }
         },

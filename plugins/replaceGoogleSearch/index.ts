@@ -34,13 +34,25 @@ function resolveActiveEngine(): { name: string; url: string; } {
     return { name: "Google", url: DefaultEngines.Google };
 }
 
+function isValidHttpUrl(raw: string): boolean {
+    try {
+        const parsed = new URL(raw);
+        return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch {
+        return false;
+    }
+}
+
 function menuLabel(): string {
-    const { customEngineName, customEngineURL, replacementEngine } = settings.store;
-    const hasCustom = Boolean(customEngineName.trim() && customEngineURL.trim());
-    const hasValidReplacement = replacementEngine !== "off" && !(replacementEngine === "custom" && !hasCustom);
-    if (hasValidReplacement) {
-        const name = replacementEngine === "custom" ? customEngineName.trim() : replacementEngine;
-        return `Search with ${name}`;
+    const choice = settings.store.replacementEngine;
+    if (choice === "off") return "Search Text";
+    if (choice === "custom") {
+        const customUrl = settings.store.customEngineURL.trim();
+        if (!customUrl) return "Search Text";
+        return `Search with ${settings.store.customEngineName.trim() || "Custom Engine"}`;
+    }
+    if (DefaultEngines[choice]) {
+        return `Search with ${choice}`;
     }
     return "Search Text";
 }
@@ -58,8 +70,17 @@ function updateMenuLabel() {
 function runSearch(query: string, engineUrl?: string) {
     const trimmed = query.trim();
     if (!trimmed) return;
-    const base = engineUrl ?? resolveActiveEngine().url;
-    native.openExternal?.(`${base}${encodeURIComponent(trimmed)}`);
+    const base = (engineUrl ?? resolveActiveEngine().url).trim();
+    const targetUrl = `${base}${encodeURIComponent(trimmed)}`;
+    if (!isValidHttpUrl(targetUrl)) {
+        native.showToast?.("ReplaceGoogleSearch: search engine URL must use https:// or http://.", "danger");
+        return;
+    }
+    try {
+        native.openExternal?.(targetUrl);
+    } catch {
+        native.showToast?.("ReplaceGoogleSearch: failed to open external browser.", "danger");
+    }
 }
 
 const settings = definePluginSettings({
@@ -128,13 +149,17 @@ definePlugin({
         const raw = typeof message.content === "string" ? message.content.trim() : "";
         if (!/^\/search(?:\s|$)/i.test(raw)) return;
         if (commands.list().some(c => c.name === "search")) return;
-        const query = raw.slice("/search".length).trim();
-        if (!query) {
-            const active = resolveActiveEngine();
-            messages.sendBotMessage(channelId, `Usage: /websearch <query> (active engine: ${active.name})`);
-            return { cancel: true };
+        try {
+            const query = raw.slice("/search".length).trim();
+            if (!query) {
+                const active = resolveActiveEngine();
+                messages.sendBotMessage(channelId, `Usage: /websearch <query> (active engine: ${active.name})`);
+                return { cancel: true };
+            }
+            runSearch(query);
+        } catch {
+            native.showToast?.("ReplaceGoogleSearch: failed to run search.", "danger");
         }
-        runSearch(query);
         return { cancel: true };
     },
 

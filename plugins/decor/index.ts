@@ -447,13 +447,14 @@ const settings = definePluginSettings({
             } else if (action === "remove") {
                 void equipDecoration(null);
             } else if (action === "delete-selected" && selectedHash) {
-                const target = findDecorationByHash(selectedHash)?.decoration;
+                const targetHash = selectedHash;
+                const target = findDecorationByHash(targetHash)?.decoration;
                 ui.modals.confirm({
                     title: "Delete Decoration",
-                    body: `Are you sure you want to delete ${target?.alt || selectedHash}?`,
+                    body: `Are you sure you want to delete ${target?.alt || targetHash}?`,
                     confirmText: "Delete",
                     onConfirm() {
-                        void deleteOwnDecoration(selectedHash);
+                        void deleteOwnDecoration(targetHash);
                     },
                 });
             } else if (action === "copy-current" && meId && userDecorations[meId]) {
@@ -616,7 +617,7 @@ definePlugin({
                 const sub = (ctx.args[0] || "").toLowerCase();
                 if (sub === "presets") {
                     void loadPresets().then(() => {
-                        const summary = presets.slice(0, 12).map(p => `• ${p.name} (${p.decorations.length})`).join("\n");
+                        const summary = presets.slice(0, 12).map(p => `• ${p.name} (${(p.decorations ?? []).length})`).join("\n");
                         messages.sendBotMessage(ctx.channelId, presets.length ? `Decor presets (${presets.length}):\n${summary}` : "No Decor presets loaded.");
                     });
                     return { cancel: true };

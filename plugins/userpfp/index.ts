@@ -160,7 +160,6 @@ definePlugin({
             icon: "icons/UserCircle.svg",
             label: "UserPFP Avatar",
             tooltip: "View or set local UserPFP avatar",
-            userId: "__scoped__",
             overrideServerAvatars: settings.store.overrideServerAvatars,
             preferNitro: settings.store.preferNitro,
             onClick(event) {

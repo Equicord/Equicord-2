@@ -72,7 +72,7 @@ function showMutualGroups(event: Equicord.UiClickEvent): void {
         body: lines.join("\n"),
         confirmText: "Open Most Recent Group",
         onConfirm() {
-            native.openExternal?.(`https://discord.com/channels/@me/${gdms[0].id}`);
+            native.openExternal?.(`discord://-/channels/@me/${gdms[0].id}`);
         },
     });
 }

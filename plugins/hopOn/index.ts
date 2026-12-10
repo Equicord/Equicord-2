@@ -14,6 +14,7 @@ const settings = definePluginSettings({
 });
 
 let selfId: string | null = null;
+let activeChannelId: string | null = null;
 
 function isBlockedUser(userId?: string): boolean {
     if (!userId) return false;
@@ -36,14 +37,38 @@ definePlugin({
 
     stop() {
         selfId = null;
+        activeChannelId = null;
+    },
+
+    onBeforeMessageSend(channelId) {
+        if (channelId) activeChannelId = channelId;
+    },
+
+    onBeforeRestRequest(req) {
+        if (req.method === "GET") {
+            const m = req.url.match(/^\/channels\/(\d+)\/messages(?:\?|$)/);
+            if (m && !/[?&]limit=1(?:&|$)/.test(req.url)) activeChannelId = m[1];
+        } else if (req.method === "POST") {
+            const m = req.url.match(/^\/channels\/(\d+)\/(?:messages\/\d+\/ack|typing)(?:\?|$)/);
+            if (m) activeChannelId = m[1];
+        }
     },
 
     gateway: {
         READY(data: { user?: { id?: string; }; }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
         },
-        MESSAGE_CREATE(msg: { author?: { id?: string; bot?: boolean; }; content?: string; }) {
+        CHANNEL_SELECT(data: { channelId?: string; channel_id?: string; }) {
+            const cid = data?.channelId ?? data?.channel_id;
+            if (typeof cid === "string" && cid) activeChannelId = cid;
+        },
+        CHANNEL_DELETE(data: { id?: string; }) {
+            if (data?.id && String(data.id) === activeChannelId) activeChannelId = null;
+        },
+        MESSAGE_CREATE(msg: { channel_id?: string; author?: { id?: string; bot?: boolean; }; content?: string; }) {
             if (!msg?.content || typeof msg.content !== "string") return;
+            const channelId = msg.channel_id ? String(msg.channel_id) : "";
+            if (!channelId || !activeChannelId || channelId !== activeChannelId) return;
             const authorId = msg.author?.id ? String(msg.author.id) : "";
             const myId = selfId || (stores.me()?.id ? String(stores.me()?.id) : "");
             if (msg.author?.bot || (myId && authorId === myId)) return;

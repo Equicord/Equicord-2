@@ -142,16 +142,18 @@ definePlugin({
                 id: "vc-hidemessages-dm",
                 label: "Hide DM",
                 onClick(event) {
+                    const isUserDm = (candidate: Record<string, any> | undefined, uid: string): boolean =>
+                        Boolean(
+                            candidate?.type === 1
+                            && (candidate.recipient_ids?.includes(uid)
+                                || candidate.recipients?.some((user: { id: string; }) => String(user.id) === uid)),
+                        );
                     const channel = event.channelId ? stores.channel(event.channelId) : undefined;
-                    const dm = channel?.type === 1
-                        ? channel
-                        : event.userId
-                            ? stores.channels().find(candidate =>
-                                candidate.type === 1
-                                && (candidate.recipient_ids?.includes(event.userId)
-                                    || candidate.recipients?.some((user: { id: string; }) => user.id === event.userId))
-                            )
-                            : undefined;
+                    const dm = event.userId
+                        ? (isUserDm(channel, event.userId)
+                            ? channel
+                            : stores.channels().find(candidate => isUserDm(candidate, event.userId!)))
+                        : (channel?.type === 1 ? channel : undefined);
                     if (!dm) {
                         native.showToast?.("No direct message channel in context.", "warning");
                         return;
@@ -252,16 +254,15 @@ definePlugin({
                     channelId: ctx.channelId,
                     original: cached ? { ...cached } : { id: arg, channel_id: ctx.channelId },
                 });
-                if (cached) {
-                    messages.updateMessage(ctx.channelId, arg, {
-                        content: "[Hidden Message]",
-                        attachments: [],
-                        embeds: [],
-                        components: [],
-                        sticker_items: [],
-                        message_snapshots: [],
-                    });
-                }
+                messages.updateMessage(ctx.channelId, arg, {
+                    __equicordHidden: true,
+                    content: "[Hidden Message]",
+                    attachments: [],
+                    embeds: [],
+                    components: [],
+                    sticker_items: [],
+                    message_snapshots: [],
+                });
                 messages.sendBotMessage(ctx.channelId, "Temporarily hid message until restart.");
                 return { cancel: true };
             },

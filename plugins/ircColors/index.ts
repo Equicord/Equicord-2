@@ -171,12 +171,16 @@ function syncMemberListSlot() {
     if (!running) return;
     if (settings.store.memberListColors && !removeMemberList) {
         removeMemberList = ui.memberList.add("irc-colors", {
+            header: true,
             icon: "icons/PaintPalette.svg",
             label: "IRC Member Colors",
             tooltip: "Copy member's deterministic IRC color",
             ...slotMeta(),
             onClick(event) {
-                if (!event.userId) return;
+                if (!event.userId) {
+                    native.showToast?.("IrcColors: open a user profile or run /irccolor <userId>.", "info");
+                    return;
+                }
                 if (settings.store.applyColorOnlyInDms && event.guildId) {
                     native.showToast?.("IrcColors: Apply Color Only In DMs is enabled.", "info");
                     return;

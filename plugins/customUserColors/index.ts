@@ -122,17 +122,6 @@ definePlugin({
                     editColor(id, user?.global_name || user?.username || id);
                 },
             }),
-            ui.contextMenus.add("gdm-context", {
-                icon: "icons/EyeDropper.svg",
-                id: "set-color",
-                label: "Set Color",
-                onClick(event) {
-                    const id = event.channelId;
-                    if (!id) return;
-                    const channel = stores.channel(id);
-                    editColor(id, channel?.name || "Group DM");
-                },
-            }),
             ui.contextMenus.add("channel-context", {
                 icon: "icons/EyeDropper.svg",
                 id: "vc-custom-group-dm-color",
@@ -141,7 +130,11 @@ definePlugin({
                     const id = event.channelId;
                     if (!id) return;
                     const channel = stores.channel(id);
-                    if (Number(channel?.type) === 3) editColor(id, channel?.name || "Group DM");
+                    if (Number(channel?.type) === 3) {
+                        editColor(id, channel?.name || "Group DM");
+                    } else {
+                        native.showToast?.("CustomUserColors: right-click a Group DM or user to set a custom color.", "info");
+                    }
                 },
             }),
         );

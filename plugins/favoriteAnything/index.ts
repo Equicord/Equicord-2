@@ -59,6 +59,8 @@ interface FavoriteEntry {
 }
 
 let favorites: FavoriteEntry[] = [];
+let active = false;
+let currentRunId = 0;
 const cleanups: (() => void)[] = [];
 
 const settings = definePluginSettings({
@@ -72,7 +74,12 @@ const settings = definePluginSettings({
 function filenameFromUrl(url: string): string {
     const parsed = URL.parse(url);
     const segment = parsed?.pathname.split("/").filter(Boolean).pop();
-    return segment ? decodeURIComponent(segment) : url;
+    if (!segment) return url;
+    try {
+        return decodeURIComponent(segment);
+    } catch {
+        return segment;
+    }
 }
 
 function normalizeSearch(str: string): string {
@@ -194,7 +201,10 @@ definePlugin({
     settings,
 
     async start() {
+        active = true;
+        const runId = ++currentRunId;
         const saved = await dataStore.get<unknown[]>(STORE_KEY);
+        if (!active || runId !== currentRunId) return;
         if (Array.isArray(saved)) {
             favorites = saved
                 .map((item): FavoriteEntry | null => {
@@ -238,6 +248,8 @@ definePlugin({
     },
 
     stop() {
+        active = false;
+        currentRunId++;
         while (cleanups.length) cleanups.pop()?.();
         favorites = [];
     },

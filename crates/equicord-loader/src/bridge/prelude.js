@@ -8,6 +8,8 @@
     const contextMenuHandlers = new Map();
     const extensionHandlers = new Map();
     const modalConfirmHandlers = new Map();
+    const noticeCallbacks = new Map();
+    const audioProcessors = new Map();
     let nextModalId = 1;
     let plugin = null;
 
@@ -105,17 +107,21 @@
         const url = String(input);
         if (!isAllowedFetchUrl(url)) throw new TypeError("fetch only reaches https:// or localhost http:// URLs");
         const { method = "GET", headers = {}, body } = init;
+        const reqHeaders = headers && typeof headers === "object" ? { ...headers } : {};
+        const hasContentType = Object.keys(reqHeaders).some(k => k.toLowerCase() === "content-type");
         let payloadBody = null;
         let bodyBase64 = null;
         if (body != null) {
             if (typeof body === "string") {
                 payloadBody = body;
+                if (!hasContentType) reqHeaders["Content-Type"] = "text/plain;charset=UTF-8";
             } else if (body instanceof ArrayBuffer) {
                 bodyBase64 = bytesToBase64(new Uint8Array(body));
             } else if (ArrayBuffer.isView(body)) {
                 bodyBase64 = bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
             } else if (typeof body.append === "function" && typeof body.entries === "function" && typeof body.toString === "function") {
                 payloadBody = body.toString();
+                if (!hasContentType) reqHeaders["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
             } else {
                 throw new TypeError("body must be a string");
             }
@@ -125,7 +131,7 @@
         host.fetch(id, JSON.stringify({
             method: String(method).toUpperCase(),
             path: url,
-            headers,
+            headers: reqHeaders,
             body: payloadBody,
             ...(bodyBase64 !== null ? { bodyBase64 } : {}),
         }));
@@ -535,7 +541,18 @@
     };
 
     let data = null;
-    const loadData = () => data ??= JSON.parse(host.readStorage() ?? "{}");
+    const loadData = () => {
+        if (data !== null) return data;
+        const raw = host.readStorage();
+        if (!raw) return data = {};
+        try {
+            const parsed = JSON.parse(raw);
+            data = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+        } catch {
+            data = {};
+        }
+        return data;
+    };
     const storage = Object.freeze({
         get(key, fallback) {
             const values = loadData();
@@ -576,7 +593,18 @@
                 const value = host.getSetting(key);
                 return value === undefined ? fallback(def[key]) : JSON.parse(value);
             },
-            set: (_, key, value) => Object.hasOwn(def, key) && host.setSetting(key, JSON.stringify(value)),
+            set: (_, key, value) => {
+                if (!Object.hasOwn(def, key)) return false;
+                const normalized = typeof value === "bigint" ? String(value) : value;
+                let encoded;
+                try {
+                    encoded = JSON.stringify(normalized);
+                } catch {
+                    return false;
+                }
+                if (encoded === undefined) return false;
+                return host.setSetting(key, encoded);
+            },
             has: (_, key) => Object.hasOwn(def, key),
             ownKeys: () => Reflect.ownKeys(def),
             getOwnPropertyDescriptor: (_, key) => Object.hasOwn(def, key)
@@ -658,6 +686,7 @@
         }
         const key = cmd.name.trim().replace(/^\/+/, "").toLowerCase();
         if (!key) throw new TypeError("command name must not be empty");
+        registeredCommands.get(key)?.();
         const desc = typeof cmd.description === "string" ? cmd.description : "";
         const usage = typeof cmd.usage === "string" ? cmd.usage : `/${key}`;
         host.registerCommand(key, desc, usage);
@@ -709,8 +738,10 @@
 
         const cleanup = () => {
             unsub();
-            registeredCommands.delete(key);
-            host.unregisterCommand(key);
+            if (registeredCommands.get(key) === cleanup) {
+                registeredCommands.delete(key);
+                host.unregisterCommand(key);
+            }
         };
         registeredCommands.set(key, cleanup);
         return cleanup;
@@ -977,6 +1008,7 @@
                         unsubs.push(listen("after")("equicord:extension-click", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
+                            if (tgt && payload.target && payload.target !== tgt) return;
                             guard(`ui:${slot}:${itemId}`, () => handler(enrichClick(payload)));
                         }));
                     }
@@ -985,6 +1017,7 @@
                         unsubs.push(listen("after")("equicord:extension-context", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
+                            if (tgt && payload.target && payload.target !== tgt) return;
                             guard(`ui-ctx:${slot}:${itemId}`, () => handler(enrichClick(payload)));
                         }));
                     }
@@ -993,6 +1026,7 @@
                         unsubs.push(listen("after")("equicord:extension-action", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
+                            if (tgt && payload.target && payload.target !== tgt) return;
                             guard(`ui-act:${slot}:${itemId}`, () => handler(enrichClick(payload)));
                         }));
                     }
@@ -1041,6 +1075,30 @@
                     return JSON.parse(host.extensionOp("list", JSON.stringify({ slot, target: String(target ?? "") })));
                 },
             });
+            const bindContextMenu = (key, target, itemId, parentHandler, childHandlers) => {
+                const prev = contextMenuHandlers.get(key);
+                if (prev?.unsub) prev.unsub();
+                let unsub = null;
+                if (parentHandler || childHandlers.size > 0) {
+                    unsub = listen("after")("equicord:context-menu-click", payload => {
+                        if (!payload || payload.owner !== manifest.name) return;
+                        if (target && payload.target && payload.target !== target) return;
+                        if (payload.id === itemId && parentHandler) {
+                            guard(`contextMenu:${itemId}`, () => parentHandler(enrichClick(payload)));
+                            return;
+                        }
+                        const childFn = childHandlers.get(payload.id);
+                        if (childFn) {
+                            guard(`contextMenu:${payload.id}`, () => childFn(enrichClick(payload)));
+                        }
+                    });
+                }
+                if (unsub || parentHandler || childHandlers.size > 0) {
+                    contextMenuHandlers.set(key, { parentHandler, childHandlers, unsub });
+                } else {
+                    contextMenuHandlers.delete(key);
+                }
+            };
             return Object.freeze({
                 contextMenus: Object.freeze({
                     add(navId, item) {
@@ -1073,32 +1131,12 @@
                             meta: sanitizeItem(item),
                         })));
                         if (res.error !== undefined) throw new Error(res.error);
-                        const prevUnsub = contextMenuHandlers.get(key);
-                        if (prevUnsub) {
-                            prevUnsub();
-                            contextMenuHandlers.delete(key);
-                        }
-                        if (typeof item?.onClick === "function" || childHandlers.size > 0) {
-                            const handler = typeof item?.onClick === "function" ? item.onClick : null;
-                            const unsub = listen("after")("equicord:context-menu-click", payload => {
-                                if (!payload) return;
-                                if (payload.owner !== manifest.name) return;
-                                if (target && payload.target && payload.target !== target) return;
-                                if (payload.id === id && handler) {
-                                    guard(`contextMenu:${id}`, () => handler(enrichClick(payload)));
-                                    return;
-                                }
-                                const childFn = childHandlers.get(payload.id);
-                                if (childFn) {
-                                    guard(`contextMenu:${payload.id}`, () => childFn(enrichClick(payload)));
-                                }
-                            });
-                            contextMenuHandlers.set(key, unsub);
-                        }
+                        const parentHandler = typeof item?.onClick === "function" ? item.onClick : null;
+                        bindContextMenu(key, target, id, parentHandler, childHandlers);
                         return () => {
-                            const unsub = contextMenuHandlers.get(key);
-                            if (unsub) {
-                                unsub();
+                            const entry = contextMenuHandlers.get(key);
+                            if (entry) {
+                                entry.unsub?.();
                                 contextMenuHandlers.delete(key);
                             }
                             host.extensionOp("unregister", JSON.stringify({ slot: "context_menu", target, id }));
@@ -1107,11 +1145,19 @@
                     update(navId, id, patch = {}) {
                         const target = String(navId);
                         const itemId = String(id);
+                        const key = `${target}\0${itemId}`;
                         const clean = patch && typeof patch === "object" ? { ...patch } : {};
+                        const prev = contextMenuHandlers.get(key);
+                        let parentHandler = prev?.parentHandler ?? null;
+                        let childHandlers = prev?.childHandlers ?? new Map();
+                        let rebind = false;
+                        if (patch && typeof patch === "object" && Object.hasOwn(patch, "onClick")) {
+                            parentHandler = typeof patch.onClick === "function" ? patch.onClick : null;
+                            rebind = true;
+                        }
                         delete clean.onClick;
                         if (Array.isArray(clean.children)) {
-                            const key = `${target}\0${itemId}`;
-                            const childHandlers = new Map();
+                            childHandlers = new Map();
                             clean.children = clean.children.map(ch => {
                                 if (!ch || typeof ch !== "object") return ch;
                                 const copy = { ...ch };
@@ -1122,19 +1168,7 @@
                                 delete copy.onClick;
                                 return copy;
                             });
-                            if (childHandlers.size > 0) {
-                                const prevUnsub = contextMenuHandlers.get(key);
-                                if (prevUnsub) prevUnsub();
-                                const unsub = listen("after")("equicord:context-menu-click", payload => {
-                                    if (!payload || payload.owner !== manifest.name) return;
-                                    if (target && payload.target && payload.target !== target) return;
-                                    const childFn = childHandlers.get(payload.id);
-                                    if (childFn) {
-                                        guard(`contextMenu:${payload.id}`, () => childFn(enrichClick(payload)));
-                                    }
-                                });
-                                contextMenuHandlers.set(key, unsub);
-                            }
+                            rebind = true;
                         }
                         const res = JSON.parse(host.extensionOp("update", JSON.stringify({
                             slot: "context_menu",
@@ -1142,15 +1176,18 @@
                             id: itemId,
                             patch: clean,
                         })));
+                        if (res.ok && rebind) {
+                            bindContextMenu(key, target, itemId, parentHandler, childHandlers);
+                        }
                         return Boolean(res.ok);
                     },
                     remove(navId, id) {
                         const target = String(navId);
                         const itemId = String(id);
                         const key = `${target}\0${itemId}`;
-                        const unsub = contextMenuHandlers.get(key);
-                        if (unsub) {
-                            unsub();
+                        const entry = contextMenuHandlers.get(key);
+                        if (entry) {
+                            entry.unsub?.();
                             contextMenuHandlers.delete(key);
                         }
                         const res = JSON.parse(host.extensionOp("unregister", JSON.stringify({
@@ -1189,15 +1226,28 @@
                     confirm(opts) {
                         const o = typeof opts === "string" ? { title: manifest.name, body: opts } : (opts ?? {});
                         const id = nextModalId++;
+                        let cleanup = null;
                         if (typeof o.onConfirm === "function") {
                             const handler = o.onConfirm;
-                            const unsub = listen("after")("equicord:modal-confirm", payload => {
-                                if (!payload || payload.owner !== manifest.name || payload.id !== id) return;
-                                unsub();
+                            let unsubConfirm = null;
+                            let unsubClose = null;
+                            cleanup = () => {
+                                unsubConfirm?.();
+                                unsubClose?.();
+                                unsubConfirm = null;
+                                unsubClose = null;
                                 modalConfirmHandlers.delete(id);
+                            };
+                            unsubConfirm = listen("after")("equicord:modal-confirm", payload => {
+                                if (!payload || payload.owner !== manifest.name || payload.id !== id) return;
+                                cleanup();
                                 guard(`modal:${id}`, () => handler(payload));
                             });
-                            modalConfirmHandlers.set(id, unsub);
+                            unsubClose = listen("after")("equicord:modal-close", payload => {
+                                if (!payload || payload.owner !== manifest.name || payload.id !== id) return;
+                                cleanup();
+                            });
+                            modalConfirmHandlers.set(id, cleanup);
                         }
                         const res = JSON.parse(host.modalOp("confirm", JSON.stringify({
                             id,
@@ -1205,7 +1255,8 @@
                             body: String(o.body ?? o.message ?? ""),
                             confirmText: o.confirmText ? String(o.confirmText) : "Confirm",
                         })));
-                        return { id, native: Boolean(res.native) };
+                        if (!res?.native) cleanup?.();
+                        return { id, native: Boolean(res?.native) };
                     },
                     open(opts) {
                         const o = typeof opts === "string" ? { title: manifest.name, body: opts } : (opts ?? {});
@@ -1242,9 +1293,10 @@
                                 body: o.body,
                                 footer: Array.isArray(o.footer) ? o.footer : [],
                             })));
+                            if (!res?.native) cleanup();
                             return Object.freeze({
                                 id,
-                                native: Boolean(res.native),
+                                native: Boolean(res?.native),
                                 update(next = {}) {
                                     const upd = JSON.parse(host.modalOp("updateCustom", JSON.stringify({
                                         id,
@@ -1286,7 +1338,6 @@
             });
         })(),
         notices: (() => {
-            const noticeCallbacks = new Map();
             return Object.freeze({
                 show(def) {
                     const raw = typeof def === "string" ? { message: def } : (def ?? {});
@@ -1298,13 +1349,25 @@
                     if (res.error !== undefined) throw new Error(res.error);
                     if (onOkClick && res.id) {
                         const id = String(res.id);
-                        const unsub = listen("after")("equicord:notice-action", event => {
-                            if (!event || String(event.id) !== id) return;
-                            unsub();
+                        let unsubAction = null;
+                        let unsubDismiss = null;
+                        const cleanup = () => {
+                            unsubAction?.();
+                            unsubDismiss?.();
+                            unsubAction = null;
+                            unsubDismiss = null;
                             noticeCallbacks.delete(id);
+                        };
+                        unsubAction = listen("after")("equicord:notice-action", event => {
+                            if (!event || String(event.id) !== id) return;
+                            cleanup();
                             guard(`notice:${id}`, () => onOkClick(event));
                         });
-                        noticeCallbacks.set(id, unsub);
+                        unsubDismiss = listen("after")("equicord:notice-dismiss", event => {
+                            if (!event || String(event.id) !== id) return;
+                            cleanup();
+                        });
+                        noticeCallbacks.set(id, cleanup);
                     }
                     return res.id;
                 },
@@ -1404,10 +1467,9 @@
             },
         }),
         audio: (() => {
-            const processors = new Map();
             const resolveAudio = (url, opts = {}) => {
                 let state = { url: String(url), volume: Number(opts?.volume ?? 1), speed: Number(opts?.speed ?? 1) };
-                for (const fn of processors.values()) {
+                for (const fn of audioProcessors.values()) {
                     try {
                         const next = fn(state);
                         if (typeof next === "string" && next) state = { ...state, url: next };
@@ -1419,11 +1481,11 @@
             return Object.freeze({
                 registerProcessor(id, fn) {
                     const key = String(id);
-                    processors.set(key, fn);
-                    return () => { processors.delete(key); };
+                    audioProcessors.set(key, fn);
+                    return () => { audioProcessors.delete(key); };
                 },
                 unregisterProcessor(id) {
-                    return processors.delete(String(id));
+                    return audioProcessors.delete(String(id));
                 },
                 resolve: resolveAudio,
                 createPlayer(url, opts = {}) {
@@ -1646,7 +1708,20 @@
             }
             if (opts.timeZoneName) {
                 if (parts.length) parts.push({ type: "literal", value: " " });
-                parts.push({ type: "timeZoneName", value: tz.abbreviation || this._resolvedZone });
+                let tzValue = tz.abbreviation || this._resolvedZone;
+                if (opts.timeZoneName === "longOffset" || opts.timeZoneName === "shortOffset") {
+                    const offsetSec = Number(tz.offsetSeconds) || 0;
+                    const sign = offsetSec < 0 ? "-" : "+";
+                    const absMin = Math.round(Math.abs(offsetSec) / 60);
+                    const oh = Math.floor(absMin / 60);
+                    const om = absMin % 60;
+                    if (opts.timeZoneName === "longOffset") {
+                        tzValue = `GMT${sign}${pad2(oh)}:${pad2(om)}`;
+                    } else {
+                        tzValue = absMin === 0 ? "GMT" : (om === 0 ? `GMT${sign}${oh}` : `GMT${sign}${oh}:${pad2(om)}`);
+                    }
+                }
+                parts.push({ type: "timeZoneName", value: tzValue });
             }
             return parts;
         };
@@ -1696,6 +1771,8 @@
             contextMenuHandlers.clear();
             extensionHandlers.clear();
             modalConfirmHandlers.clear();
+            noticeCallbacks.clear();
+            audioProcessors.clear();
         },
         before(event, json) {
             let value = JSON.parse(json);

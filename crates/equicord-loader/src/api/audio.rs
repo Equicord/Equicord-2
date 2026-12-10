@@ -603,16 +603,21 @@ pub fn play(owner: &str, id: u64, override_url: Option<&str>, override_volume: O
                     return;
                 }
                 let done = match child_slot.lock() {
-                    Ok(mut g) => match g.as_mut() {
-                        Some(c) => match c.try_wait() {
-                            Ok(Some(_)) | Err(_) => {
-                                *g = None;
-                                true
-                            }
-                            Ok(None) => false,
-                        },
-                        None => return, // killed externally via stop() / delete()
-                    },
+                    Ok(mut g) => {
+                        if gen_counter.load(Ordering::Acquire) != play_gen {
+                            return;
+                        }
+                        match g.as_mut() {
+                            Some(c) => match c.try_wait() {
+                                Ok(Some(_)) | Err(_) => {
+                                    *g = None;
+                                    true
+                                }
+                                Ok(None) => false,
+                            },
+                            None => return, // killed externally via stop() / delete()
+                        }
+                    }
                     Err(_) => true,
                 };
                 if done {

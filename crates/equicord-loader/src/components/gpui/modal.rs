@@ -1165,11 +1165,38 @@ unsafe fn synthesize_weak_workspace(app: *mut c_void) -> Option<[u8; 0x20]> {
     if strong == 0 || strong > 1_000_000 || weak_cnt == 0 || weak_cnt > 1_000_000 {
         return None;
     }
-    // Check parking_lot::RwLock writer bit at +0x10 before reading the Vec header at +0x20/+0x28.
-    let rwlock_state = unsafe { (&*ptr.add(2).cast::<AtomicUsize>()).load(Ordering::Acquire) };
-    if (rwlock_state & 0x8) != 0 {
+    // CAS-acquire a shared reader count (+0x10, bit 4) on parking_lot::RwLock at +0x10 before
+    // reading the Vec header at +0x20/+0x28, and release it via an RAII guard afterwards.
+    const WRITER_BIT: usize = 0x8;
+    const ONE_READER: usize = 0x10;
+    struct RwReadGuard<'a>(&'a AtomicUsize);
+    impl Drop for RwReadGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(ONE_READER, Ordering::Release);
+        }
+    }
+    let rwlock = unsafe { &*ptr.add(2).cast::<AtomicUsize>() };
+    let mut state = rwlock.load(Ordering::Relaxed);
+    let mut acquired = false;
+    for _ in 0..8 {
+        if (state & WRITER_BIT) != 0 {
+            return None;
+        }
+        let Some(next) = state.checked_add(ONE_READER) else {
+            return None;
+        };
+        match rwlock.compare_exchange_weak(state, next, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => {
+                acquired = true;
+                break;
+            }
+            Err(actual) => state = actual,
+        }
+    }
+    if !acquired {
         return None;
     }
+    let _read_guard = RwReadGuard(rwlock);
     let vec_ptr = unsafe { ptr.add(4).read_unaligned() };
     let vec_len = unsafe { ptr.add(5).read_unaligned() };
     if vec_ptr < 0x1000_0000 || (vec_ptr & 7) != 0 || vec_len <= slot || vec_len > 10_000_000 {

@@ -874,7 +874,35 @@ definePlugin({
         selfId = typeof me?.id === "string" ? me.id : null;
         applyDeleteStyle();
 
-        const onClearChannel = (event: Equicord.UiClickEvent) => {
+        const onClearChannel = (event: Equicord.UiClickEvent, forceUserContext = false) => {
+            const isUserContext = forceUserContext || event.target === "user-context";
+            if (isUserContext) {
+                if (!event.userId) return;
+                const dmChannelIds = new Set<string>();
+                for (const ch of stores.channels()) {
+                    if (
+                        ch?.type === 1
+                        && ch?.id
+                        && (ch.recipient_ids?.includes(event.userId)
+                            || ch.recipients?.some((u: any) => String(u?.id ?? "") === event.userId))
+                    ) {
+                        dmChannelIds.add(String(ch.id));
+                    }
+                }
+                let cleared = 0;
+                for (const entry of [...cache.values()]) {
+                    const matchesUser = entry.authorId === event.userId || dmChannelIds.has(entry.channelId);
+                    if (matchesUser && doesHaveHistory(entry)) {
+                        clearMessageHistory(entry);
+                        cleared++;
+                    }
+                }
+                native.showToast?.(
+                    cleared > 0 ? `Cleared message log for ${cleared} message(s).` : "No logged message history for this user.",
+                    "info",
+                );
+                return;
+            }
             if (!event.channelId && !event.userId) return;
             let cleared = 0;
             for (const entry of [...cache.values()]) {
@@ -967,7 +995,9 @@ definePlugin({
                 label: "Clear Message Log",
                 danger: true,
                 after: ["Mark as Read", "Mark As Read"],
-                onClick: onClearChannel,
+                onClick(event) {
+                    onClearChannel(event, true);
+                },
             }),
             ui.contextMenus.add("gdm-context", {
                 id: "vc-ml-clear-gdm",
@@ -1122,10 +1152,6 @@ definePlugin({
         "equicord:local-message-delete"(data: { id?: string; channelId?: string }) {
             if (!data || typeof data.id !== "string" || typeof data.channelId !== "string") return;
             const prev = getOrHydrateCached(data.channelId, data.id);
-            if (!prev.authorId) {
-                const myId = getSelfId();
-                if (myId) prev.authorId = myId;
-            }
             if (handleMessageDelete(data.channelId, data.id, prev.guildId)) {
                 return false;
             }

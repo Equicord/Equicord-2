@@ -41,7 +41,7 @@ let selfId: string | null = null;
 let disposeStyle: (() => void) | null = null;
 const dmRecipients = new Map<string, string>(); // channelId -> other userId
 const userNames = new Map<string, string>();
-const memberDecorators = new Map<string, () => void>();
+let removeMemberListSummary: (() => void) | null = null;
 const messageDecorators = new Map<string, { targetUserId: string; dispose: () => void }>();
 
 function dayKey(ts = Date.now()): string {
@@ -89,28 +89,43 @@ function isStreakActiveToday(rec: StreakRecord, today = dayKey()): boolean {
     return rec.lastDay === today || (rec.activityDay === today && rec.selfSentToday && rec.otherSentToday);
 }
 
-function syncMemberBadge(userId: string, rec?: StreakRecord) {
-    const existing = memberDecorators.get(userId);
-    if (!isStreakValid(rec) || !rec) {
-        if (existing) {
-            existing();
-            memberDecorators.delete(userId);
-        }
+function syncMemberListSummary(map: Record<string, StreakRecord> = loadStreaks()) {
+    const valid = Object.values(map)
+        .filter(r => isStreakValid(r))
+        .sort((a, b) => b.count - a.count);
+
+    if (valid.length === 0) {
+        removeMemberListSummary?.();
+        removeMemberListSummary = null;
         return;
     }
 
-    const active = isStreakActiveToday(rec);
+    const top = valid[0];
     const meta = {
+        header: true,
         icon: "icons/Fire.svg",
-        label: String(rec.count),
-        tooltip: `${rec.count} day streak`,
-        color: active ? colorFor(rec.count) : "muted",
+        label: `${valid.length} Streak${valid.length === 1 ? "" : "s"}`,
+        tooltip: valid.slice(0, 5).map(r => `${r.username}: ${r.count}d`).join(" · "),
+        color: isStreakActiveToday(top) ? colorFor(top.count) : "muted",
     };
 
-    if (existing) {
-        ui.memberList.update(`streak-${userId}`, meta, userId);
+    if (removeMemberListSummary) {
+        ui.memberList.update("streaks-summary", meta);
     } else {
-        memberDecorators.set(userId, ui.memberList.add(`streak-${userId}`, meta, userId));
+        removeMemberListSummary = ui.memberList.add("streaks-summary", {
+            ...meta,
+            onClick() {
+                const current = Object.values(loadStreaks())
+                    .filter(r => isStreakValid(r))
+                    .sort((a, b) => b.count - a.count);
+                ui.modals.alert(
+                    `Active DM Streaks (${current.length})`,
+                    current.length
+                        ? current.map(r => `• ${r.username}: ${r.count} day${r.count === 1 ? "" : "s"}${isStreakActiveToday(r) ? " (active today)" : ""}`).join("\n")
+                        : "No active DM streaks.",
+                );
+            },
+        });
     }
 }
 
@@ -136,15 +151,13 @@ function syncMessageDecorationsFor(userId?: string) {
 
 function syncAllMemberBadges() {
     const map = loadStreaks();
-    for (const [uid, rec] of Object.entries(map)) {
-        syncMemberBadge(uid, rec);
-    }
+    syncMemberListSummary(map);
     syncMessageDecorationsFor();
 }
 
 function clearAllDecorations() {
-    for (const dispose of memberDecorators.values()) dispose();
-    memberDecorators.clear();
+    removeMemberListSummary?.();
+    removeMemberListSummary = null;
     for (const entry of messageDecorators.values()) entry.dispose();
     messageDecorators.clear();
 }
@@ -228,7 +241,7 @@ function recordDmExchange(otherId: string, fromSelf: boolean, now = Date.now()):
 
     map[otherId] = rec;
     saveStreaks(map);
-    syncMemberBadge(otherId, rec);
+    syncMemberListSummary(map);
     syncMessageDecorationsFor(otherId);
 }
 

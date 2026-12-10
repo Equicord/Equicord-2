@@ -1,9 +1,9 @@
 const { OptionType, definePlugin, definePluginSettings, storage, ui, RestAPI, native } = equicord;
 
 const STORAGE_KEY = "timings";
-const pendingFetches = new Map<string, number>();
 const channelTimings = new Map<string, { time: number; timestamp: number }>();
 
+let running = false;
 let currentChannelId: string | null = null;
 let removeChatButton: (() => void) | null = null;
 
@@ -41,7 +41,7 @@ function recordTiming(channelId: string, ms: number): void {
 }
 
 function refreshChatButton(): void {
-    if (!removeChatButton) return;
+    if (!running || !removeChatButton) return;
     const entry = currentChannelId ? channelTimings.get(currentChannelId) : undefined;
     if (!entry) {
         ui.chatButtons.update("message-fetch-timer", {
@@ -66,6 +66,7 @@ function refreshChatButton(): void {
 }
 
 function syncChatButton(): void {
+    if (!running) return;
     if (settings.store.showIcon && !removeChatButton) {
         removeChatButton = ui.chatButtons.add("message-fetch-timer", {
             icon: "icons/Clock.svg",
@@ -131,13 +132,14 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         syncChatButton();
     },
 
     stop() {
+        running = false;
         removeChatButton?.();
         removeChatButton = null;
-        pendingFetches.clear();
         channelTimings.clear();
         currentChannelId = null;
     },
@@ -147,21 +149,7 @@ definePlugin({
         const m = req.url.match(/^\/channels\/(\d+)\/messages(?:\?|$)/);
         if (m) {
             currentChannelId = m[1];
-            if (!pendingFetches.has(m[1])) {
-                pendingFetches.set(m[1], Date.now());
-            }
             refreshChatButton();
         }
-    },
-
-    gateway: {
-        MESSAGE_CREATE(msg: { channel_id?: string }) {
-            if (typeof msg?.channel_id !== "string") return;
-            const started = pendingFetches.get(msg.channel_id);
-            if (started !== undefined) {
-                pendingFetches.delete(msg.channel_id);
-                recordTiming(msg.channel_id, Date.now() - started);
-            }
-        },
     },
 });

@@ -143,6 +143,135 @@ const settings = definePluginSettings({
     },
 });
 
+function openExitSoundModal(initialGuildId: string): void {
+    let draftGuildId = initialGuildId || storage.get<string>(GUILD_KEY, "").trim();
+    let draftSoundId = storage.get<string>(SOUND_KEY, "").trim();
+
+    const buildBody = (): Equicord.UiNode => {
+        const guilds = stores.guilds();
+        const options = [
+            { label: "Default / None", value: "" },
+            ...guilds
+                .filter(g => typeof g?.id === "string")
+                .map(g => ({ label: String(g.name || g.id), value: String(g.id) }))
+                .sort((a, b) => a.label.localeCompare(b.label)),
+        ];
+        if (draftGuildId && !options.some(o => o.value === draftGuildId)) {
+            options.push({ label: `Server (${draftGuildId})`, value: draftGuildId });
+        }
+        return {
+            type: "stack",
+            gap: 8,
+            children: [
+                {
+                    type: "text",
+                    text: "Configure the soundboard sound played when you disconnect from voice.",
+                    color: "muted",
+                },
+                ...(guilds.length > 0
+                    ? [{
+                        type: "row" as const,
+                        gap: 8,
+                        children: [
+                            { type: "text" as const, text: "Sound Server", size: 13, weight: 600, color: "muted" as const, width: 120 },
+                            {
+                                type: "select" as const,
+                                id: "exit-modal-guild-select",
+                                value: draftGuildId,
+                                grow: true,
+                                options,
+                                action: "set-guild",
+                            },
+                        ],
+                    }]
+                    : []),
+                {
+                    type: "row",
+                    gap: 8,
+                    children: [
+                        { type: "text", text: "Sound Guild ID", size: 13, weight: 600, color: "muted", width: 120 },
+                        {
+                            type: "input",
+                            id: "exit-modal-guild-id",
+                            value: draftGuildId,
+                            placeholder: "Server ID (optional for default sounds)",
+                            action: "set-guild",
+                        },
+                    ],
+                },
+                {
+                    type: "row",
+                    gap: 8,
+                    children: [
+                        { type: "text", text: "Soundboard ID", size: 13, weight: 600, color: "muted", width: 120 },
+                        {
+                            type: "input",
+                            id: "exit-modal-sound-id",
+                            value: draftSoundId,
+                            placeholder: "Enter soundboard sound ID...",
+                            action: "set-sound",
+                        },
+                        {
+                            type: "button",
+                            id: "exit-modal-preview",
+                            label: "Preview",
+                            icon: "icons/Play.svg",
+                            variant: "secondary",
+                            size: "small",
+                            disabled: !draftSoundId.trim(),
+                            action: "preview",
+                        },
+                    ],
+                },
+            ],
+        };
+    };
+
+    const modal = ui.modals.open({
+        title: "Configure Global Exit Sound",
+        size: "md",
+        body: buildBody(),
+        footer: [
+            { id: "exit-modal-cancel", label: "Cancel", variant: "secondary", action: "cancel" },
+            { id: "exit-modal-save", label: "Save", variant: "primary", action: "save" },
+        ],
+        onAction(action, value) {
+            if (action === "set-guild") {
+                draftGuildId = (value ?? "").trim();
+                modal.update({ body: buildBody() });
+                return;
+            }
+            if (action === "set-sound") {
+                draftSoundId = (value ?? "").trim();
+                modal.update({ body: buildBody() });
+                return;
+            }
+            if (action === "preview") {
+                const id = draftSoundId.trim();
+                if (!id) return;
+                const resolved = audio.resolve(`https://cdn.discordapp.com/soundboard-sounds/${id}`, { volume: 0.5 });
+                native.playAudio?.(resolved.url, resolved.volume);
+                return;
+            }
+            if (action === "cancel") {
+                modal.close();
+                return;
+            }
+            if (action === "save") {
+                const id = draftSoundId.trim();
+                if (!id) {
+                    native.showToast?.("ExitSounds: enter a soundboard sound ID to save.", "warning");
+                    return;
+                }
+                storage.set(SOUND_KEY, id);
+                storage.set(GUILD_KEY, draftGuildId.trim());
+                modal.close();
+                native.showToast?.(`ExitSounds: set global exit sound to ${id}.`, "success");
+            }
+        },
+    });
+}
+
 definePlugin({
     name: "ExitSounds",
     description: "Play soundboard sounds when you disconnect from voice.",
@@ -167,7 +296,7 @@ definePlugin({
                 const soundId = (event.value || "").trim();
                 const guildId = (event.guildId || "").trim();
                 if (!soundId) {
-                    native.showToast?.("ExitSounds: no sound ID in context.", "warning");
+                    openExitSoundModal(guildId);
                     return;
                 }
                 storage.set(SOUND_KEY, soundId);

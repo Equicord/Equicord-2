@@ -81,6 +81,7 @@ definePlugin({
     start() {
         started = true;
         removeSlot = ui.memberList.add("force-owner-crown", {
+            header: true,
             icon: "icons/Crown.svg",
             label: "Owner Crown",
             tooltip: "Show or copy the current server owner",

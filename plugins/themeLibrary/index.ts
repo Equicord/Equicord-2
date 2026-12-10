@@ -104,6 +104,28 @@ function decodeBase64(b64?: string): string {
     }
 }
 
+function openSafeExternalUrl(raw: string): void {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    let validUrl: string;
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+            native.showToast?.("ThemeLibrary: blocked non-HTTP(S) external URL.", "warning");
+            return;
+        }
+        validUrl = parsed.toString();
+    } catch {
+        native.showToast?.("ThemeLibrary: invalid external URL.", "warning");
+        return;
+    }
+    try {
+        native.openExternal?.(validUrl);
+    } catch {
+        native.showToast?.("ThemeLibrary: failed to open external URL.", "danger");
+    }
+}
+
 function parseThemeMetadata(theme: ThemeEntry): {
     source: string;
     donate: string;
@@ -112,7 +134,7 @@ function parseThemeMetadata(theme: ThemeEntry): {
     rawCss: string;
 } {
     const rawCss = decodeBase64(theme.content);
-    const metadata = rawCss.match(/\/\*\*([^*]|[\r\n]|(\*+([^*/]|[\r\n])))*\*+\//g)?.[0] ?? "";
+    const metadata = rawCss.match(/\/\*\*[\s\S]*?\*\//g)?.[0] ?? "";
     const source = metadata.match(/@source\s+(.+)/)?.[1]?.trim() ?? "";
     const donate = metadata.match(/@donate\s+(.+)/)?.[1]?.trim() ?? "";
     const version = metadata.match(/@version\s+(.+)/)?.[1]?.trim() ?? (theme.version ?? "");
@@ -273,7 +295,7 @@ function getLikeState(theme: ThemeEntry): { count: number; hasLiked: boolean; } 
 async function toggleLike(theme: ThemeEntry): Promise<string> {
     const auth = await getAuthorization();
     if (!auth) {
-        native.openExternal?.(OAUTH_URL);
+        openSafeExternalUrl(OAUTH_URL);
         native.showToast?.("Authorize with ThemeLibrary first to like themes.", "warning");
         return "Not authorized with ThemeLibrary.";
     }
@@ -362,7 +384,7 @@ function removeInstalledTheme(theme: ThemeEntry): boolean {
 
 function openThemeSource(theme: ThemeEntry): void {
     const { source } = parseThemeMetadata(theme);
-    native.openExternal?.(source || `${API_URL}/${theme.id}`);
+    openSafeExternalUrl(source || `${API_URL}/${theme.id}`);
 }
 
 function getFilteredThemes(installedSet: Set<string>): ThemeEntry[] {
@@ -696,13 +718,13 @@ const settings = definePluginSettings({
         },
         onAction(action: string, value?: string) {
             if (action === "authorize") {
-                native.openExternal?.(OAUTH_URL);
+                openSafeExternalUrl(OAUTH_URL);
             } else if (action === "copy-token") {
                 void copyToken();
             } else if (action === "deauth") {
                 void deauthorizeUser();
             } else if (action === "request-removal") {
-                native.openExternal?.(REMOVAL_URL);
+                openSafeExternalUrl(REMOVAL_URL);
             } else if (action === "hide-warning") {
                 settings.store.hideWarningCard = true;
             } else if (action === "token-input") {
@@ -742,11 +764,11 @@ const settings = definePluginSettings({
                     }
                 } else if (verb === "donate") {
                     const { donate } = parseThemeMetadata(theme);
-                    if (donate) native.openExternal?.(donate);
+                    if (donate) openSafeExternalUrl(donate);
                 } else if (verb === "invite") {
                     const { invite } = parseThemeMetadata(theme);
                     const url = theme.guild?.invite_link || (invite ? `https://discord.gg/${invite}` : "");
-                    if (url) native.openExternal?.(url);
+                    if (url) openSafeExternalUrl(url);
                 }
             }
         },

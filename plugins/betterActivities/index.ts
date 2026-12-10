@@ -153,6 +153,7 @@ function syncSlots(): void {
 
     if (settings.store.memberList) {
         removeMemberSlot = ui.memberList.add(SLOT_ID, {
+            header: true,
             icon: "icons/Activities.svg",
             tooltip: "Show Activity Icons",
             label: "Activity Icons",

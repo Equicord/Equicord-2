@@ -144,14 +144,31 @@ fn origin(url: &str) -> Option<&str> {
         return None;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if host.is_empty() || host.contains(char::is_whitespace) {
+    if host.is_empty() || host.contains(char::is_whitespace) || host.contains('@') {
+        return None;
+    }
+    let hostname = if let Some(bracketed) = host.strip_prefix('[') {
+        let (addr, after) = bracketed.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        addr
+    } else {
+        if host.contains('[') || host.contains(']') {
+            return None;
+        }
+        host.split(':').next().unwrap_or_default()
+    };
+    if hostname.is_empty() {
         return None;
     }
     if is_http {
-        let hostname = host
-            .strip_prefix('[')
-            .and_then(|s| s.split(']').next())
-            .unwrap_or_else(|| host.split(':').next().unwrap_or_default());
         let loopback = hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1" || hostname == "::1";
         if !loopback {
             return None;
@@ -488,50 +505,56 @@ fn connect(setup: usize) {
 
 fn authorize() {
     let setup = SETUP.load(Ordering::Acquire);
-    me(move |id| {
-        let base = base();
-        if state()["secrets"][format!("{base}:{id}")].is_string() {
-            return connect(setup);
-        }
-        let request = json!({ "method": "GET", "path": format!("{base}/v1/oauth/settings") });
-        rest::external(&request, move |result| {
-            let config = result
-                .ok()
-                .filter(|response| response.status == 200)
-                .map(|response| json(&response));
-            let config = config.unwrap_or_default();
-            let (Some(client), Some(redirect)) = (config["clientId"].as_str(), config["redirectUri"].as_str()) else {
-                settings_model::set(AUTHENTICATED, false);
-                return report("Setup failed, couldn't get the OAuth configuration.".to_owned());
+    me(move |id| authorize_for(setup, id));
+}
+
+fn authorize_for(setup: usize, id: String) {
+    let base = base();
+    if state()["secrets"][format!("{base}:{id}")].is_string() {
+        return connect(setup);
+    }
+    let request = json!({ "method": "GET", "path": format!("{base}/v1/oauth/settings") });
+    rest::external(&request, move |result| {
+        let config = result
+            .ok()
+            .filter(|response| response.status == 200)
+            .map(|response| json(&response));
+        let config = config.unwrap_or_default();
+        let (Some(client), Some(redirect)) = (config["clientId"].as_str(), config["redirectUri"].as_str()) else {
+            settings_model::set(AUTHENTICATED, false);
+            return report("Setup failed, couldn't get the OAuth configuration.".to_owned());
+        };
+        let path = format!(
+            "/oauth2/authorize?client_id={}&response_type=code&redirect_uri={}&scope=identify",
+            escape(client),
+            escape(redirect)
+        );
+        let body = json!({ "permissions": "0", "authorize": true, "integration_type": 0 });
+        let request = json!({ "method": "POST", "path": path, "body": body });
+        rest::send(&request.to_string(), move |result| {
+            let location = match result {
+                Ok(response) if response.status == 200 => json(&response)["location"].as_str().map(str::to_owned),
+                Ok(response) => return report(format!("Discord refused the authorization ({}).", response.status)),
+                Err(err) => return report(format!("Setup failed: {err}")),
             };
-            let path = format!(
-                "/oauth2/authorize?client_id={}&response_type=code&redirect_uri={}&scope=identify",
-                escape(client),
-                escape(redirect)
-            );
-            let body = json!({ "permissions": "0", "authorize": true, "integration_type": 0 });
-            let request = json!({ "method": "POST", "path": path, "body": body });
-            rest::send(&request.to_string(), move |result| {
-                let location = match result {
-                    Ok(response) if response.status == 200 => json(&response)["location"].as_str().map(str::to_owned),
-                    Ok(response) => return report(format!("Discord refused the authorization ({}).", response.status)),
-                    Err(err) => return report(format!("Setup failed: {err}")),
+            let Some(location) = location else {
+                return report("Discord returned no authorization.".to_owned());
+            };
+            if origin(&location) != Some(base.as_str()) {
+                settings_model::set(AUTHENTICATED, false);
+                return report("Authorization redirect did not match the configured cloud backend.".to_owned());
+            }
+            let request = json!({ "method": "GET", "path": location, "headers": { "Accept": "application/json" } });
+            rest::external(&request, move |result| {
+                let data = result.map(|response| json(&response)).unwrap_or_default();
+                let Some(secret) = data["secret"].as_str() else {
+                    let reason = brief(data["error"].as_str().unwrap_or("no secret returned"));
+                    return report(format!("Setup failed: {reason}."));
                 };
-                let Some(location) = location else {
-                    return report("Discord returned no authorization.".to_owned());
-                };
-                let request = json!({ "method": "GET", "path": location, "headers": { "Accept": "application/json" } });
-                rest::external(&request, move |result| {
-                    let data = result.map(|response| json(&response)).unwrap_or_default();
-                    let Some(secret) = data["secret"].as_str() else {
-                        let reason = brief(data["error"].as_str().unwrap_or("no secret returned"));
-                        return report(format!("Setup failed: {reason}."));
-                    };
-                    if !save(|state| state["secrets"][format!("{base}:{id}")] = Value::from(secret)) {
-                        return report("Setup failed, the cloud secret could not be saved.".to_owned());
-                    }
-                    connect(setup);
-                });
+                if !save(|state| state["secrets"][format!("{base}:{id}")] = Value::from(secret)) {
+                    return report("Setup failed, the cloud secret could not be saved.".to_owned());
+                }
+                connect(setup);
             });
         });
     });
@@ -563,10 +586,11 @@ fn enable(_: &'static str, on: bool) {
 
 fn reauthorize() {
     if begin() {
-        me(|id| {
+        let setup = SETUP.load(Ordering::Acquire);
+        me(move |id| {
             forget(&id);
             settings_model::set(AUTHENTICATED, false);
-            authorize();
+            authorize_for(setup, id);
         });
     }
 }
@@ -592,12 +616,29 @@ fn choose_backend(url: &'static str) {
         return;
     }
     INVALID.store(false, Ordering::Relaxed);
-    if origin(url).as_deref() == Some(base().as_str()) && settings_model::get(AUTHENTICATED) {
+    if origin(url) == Some(base().as_str()) && settings_model::get(AUTHENTICATED) {
         return;
     }
-    change_url(url);
+    let url_changed = url != self::url();
+    if url_changed {
+        SETUP.fetch_add(1, Ordering::AcqRel);
+        settings_model::put(URL, Value::from(url));
+        settings_model::set(AUTHENTICATED, false);
+    }
     if begin() {
-        authorize();
+        let setup = SETUP.load(Ordering::Acquire);
+        me(move |id| {
+            if url_changed {
+                forget(&id);
+            }
+            authorize_for(setup, id);
+        });
+    } else if url_changed {
+        let user = USER.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        match user {
+            Some(id) => forget(&id),
+            None => me(|id| forget(&id)),
+        }
     }
 }
 
@@ -761,16 +802,25 @@ fn pull_v2(base: String, auth: String) {
             return report(failure);
         }
         APPLYING_PULL.store(true, Ordering::Release);
-        let outcome = downloaded(&response);
-        let ds_count = apply_datastore_downloads(&response);
-        let message = match outcome {
+        let message = match downloaded(&response) {
             Download::Unreadable => "The cloud sent settings that could not be read.".to_owned(),
-            Download::Missing if ds_count > 0 => format!("Imported {ds_count} DataStore entries from the cloud."),
-            Download::Missing => "There are no settings in the cloud.".to_owned(),
-            Download::Settings(settings) => match (settings_model::import(&settings, keys()), ds_count) {
-                (Ok(count), 0) => format!("Imported {count} settings from the cloud."),
-                (Ok(count), ds) => format!("Imported {count} settings and {ds} DataStore entries from the cloud."),
-                (Err(err), _) => format!("Import failed: {err}."),
+            Download::Missing => {
+                let ds_count = apply_datastore_downloads(&response);
+                if ds_count > 0 {
+                    format!("Imported {ds_count} DataStore entries from the cloud.")
+                } else {
+                    "There are no settings in the cloud.".to_owned()
+                }
+            }
+            Download::Settings(settings) => match settings_model::import(&settings, keys()) {
+                Ok(count) => {
+                    let ds_count = apply_datastore_downloads(&response);
+                    match ds_count {
+                        0 => format!("Imported {count} settings from the cloud."),
+                        ds => format!("Imported {count} settings and {ds} DataStore entries from the cloud."),
+                    }
+                }
+                Err(err) => format!("Import failed: {err}."),
             },
         };
         APPLYING_PULL.store(false, Ordering::Release);
@@ -797,11 +847,11 @@ fn pull_v1(base: String, auth: String) {
             }
             APPLYING_PULL.store(true, Ordering::Release);
             let res = settings_model::import(&settings, keys());
-            if let Some(ds) = settings.get("dataStore") {
-                let _ = datastore::import_entries(ds);
-            }
-            if let Some(css) = settings.get("quickCss").and_then(Value::as_str) {
-                if !css.is_empty() {
+            if res.is_ok() {
+                if let Some(ds) = settings.get("dataStore") {
+                    let _ = datastore::import_entries(ds);
+                }
+                if let Some(css) = settings.get("quickCss").and_then(Value::as_str) {
                     let _ = styles::set_quick_css(css);
                 }
             }
@@ -919,19 +969,50 @@ fn delete_settings() {
                     return report("Settings deleted from the cloud.".to_owned());
                 }
                 let left = Arc::new(AtomicUsize::new(keys.len()));
+                let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                let auth_failed = Arc::new(AtomicBool::new(false));
                 for key in keys {
                     let left = left.clone();
-                    call(
-                        "DELETE",
-                        format!("{base}/v2/data/{}", escape(&key)),
-                        auth.clone(),
-                        None,
-                        move |_| {
-                            if left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                report("Settings deleted from the cloud.".to_owned());
+                    let first_err = first_err.clone();
+                    let auth_failed = auth_failed.clone();
+                    let req = json!({
+                        "method": "DELETE",
+                        "path": format!("{base}/v2/data/{}", escape(&key)),
+                        "headers": { "Authorization": auth.clone() },
+                    });
+                    rest::external(&req, move |result| {
+                        match result {
+                            Ok(response) if response.status == 401 => {
+                                auth_failed.store(true, Ordering::Release);
+                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(
+                                        "Cloud sync was disabled because this account isn't connected.".to_owned(),
+                                    );
+                                }
                             }
-                        },
-                    );
+                            Ok(response) if (200..300).contains(&response.status) => {}
+                            Ok(response) => {
+                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(format!("The cloud returned status {}.", response.status));
+                                }
+                            }
+                            Err(err) => {
+                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(format!("Could not reach the cloud: {err}"));
+                                }
+                            }
+                        }
+                        if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            if auth_failed.load(Ordering::Acquire) {
+                                settings_model::set(AUTHENTICATED, false);
+                            }
+                            let err = first_err.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            report(err.unwrap_or_else(|| "Settings deleted from the cloud.".to_owned()));
+                        }
+                    });
                 }
             }),
         });

@@ -82,18 +82,33 @@ function intercept(call: Call) {
     };
 }
 
-function dmChannelOrUser(event: Equicord.UiClickEvent): string | undefined {
+function isUserDmChannel(channel: Record<string, any> | undefined, userId: string): boolean {
+    return Boolean(
+        channel?.type === 1 && (
+            channel.recipient_ids?.includes(userId)
+            || channel.recipients?.some((user: { id: string; }) => String(user.id) === userId)
+        ),
+    );
+}
+
+function dmChannelOrUser(event: Equicord.UiClickEvent, navId?: "user-context" | "gdm-context"): string | undefined {
+    const isUserContext = navId === "user-context" || event.target === "user-context";
+    if (isUserContext) {
+        if (!event.userId) return undefined;
+        if (event.channelId) {
+            const channel = stores.channel(event.channelId);
+            if (isUserDmChannel(channel, event.userId)) return event.channelId;
+        }
+        const direct = stores.channels().find(channel => isUserDmChannel(channel, event.userId!));
+        if (direct?.id) return String(direct.id);
+        return String(event.userId);
+    }
     if (event.channelId) {
         const channel = stores.channel(event.channelId);
         if (channel?.type === 1 || channel?.type === 3) return event.channelId;
     }
     if (event.userId) {
-        const direct = stores.channels().find(channel =>
-            channel.type === 1 && (
-                channel.recipient_ids?.includes(event.userId)
-                || channel.recipients?.some((user: { id: string; }) => user.id === event.userId)
-            ),
-        );
+        const direct = stores.channels().find(channel => isUserDmChannel(channel, event.userId!));
         if (direct?.id) return String(direct.id);
         return String(event.userId);
     }
@@ -123,7 +138,7 @@ definePlugin({
                     label: item.label,
                     icon: "icons/HeadphonesSlash.svg",
                     onClick(event) {
-                        const id = dmChannelOrUser(event);
+                        const id = dmChannelOrUser(event, navId);
                         if (!id) {
                             native.showToast?.("No DM or group DM channel found.", "warning");
                             return;

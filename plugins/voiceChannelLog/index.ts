@@ -39,6 +39,14 @@ let selfId: string | null = null;
 let callStartTime: number | null = null;
 let unregHeaderBar: (() => void) | null = null;
 let unregContextMenu: (() => void) | null = null;
+let previewPlayer: ReturnType<typeof audio.createPlayer> | null = null;
+
+function disposePreviewPlayer(): void {
+    if (!previewPlayer) return;
+    try { previewPlayer.stop(); } catch {}
+    try { previewPlayer.delete(); } catch {}
+    previewPlayer = null;
+}
 
 function getEntries(): VoiceLogEntry[] {
     const raw = storage.get<unknown>(STORAGE_KEY, []);
@@ -382,6 +390,7 @@ definePlugin({
 
     stop() {
         active = false;
+        disposePreviewPlayer();
         unregHeaderBar?.();
         unregHeaderBar = null;
         unregContextMenu?.();
@@ -607,19 +616,35 @@ definePlugin({
                     return { cancel: true };
                 }
                 if (arg0 === "play" && ctx.args[1]) {
+                    const soundId = ctx.args[1].trim();
+                    if (!/^\d+$/.test(soundId)) {
+                        messages.sendBotMessage(ctx.channelId, "Invalid soundboard sound ID (expected a numeric ID).");
+                        return { cancel: true };
+                    }
                     const vol = Number(settings.store.soundboardVolume) || 0;
                     if (vol <= 0) {
                         messages.sendBotMessage(ctx.channelId, "Soundboard preview volume is 0 (disabled).");
                     } else {
-                        const url = `https://cdn.discordapp.com/soundboard-sounds/${ctx.args[1]}`;
-                        const player = audio.createPlayer(url, { volume: vol });
-                        player.play();
-                        messages.sendBotMessage(ctx.channelId, `Previewing soundboard sound ${ctx.args[1]}.`);
+                        const url = `https://cdn.discordapp.com/soundboard-sounds/${soundId}`;
+                        disposePreviewPlayer();
+                        try {
+                            previewPlayer = audio.createPlayer(url, { volume: vol });
+                            previewPlayer.play();
+                        } catch {
+                            disposePreviewPlayer();
+                            native.playAudio?.(url, vol);
+                        }
+                        messages.sendBotMessage(ctx.channelId, `Previewing soundboard sound ${soundId}.`);
                     }
                     return { cancel: true };
                 }
                 if (arg0 === "download" && ctx.args[1]) {
-                    const url = `https://cdn.discordapp.com/soundboard-sounds/${ctx.args[1]}`;
+                    const soundId = ctx.args[1].trim();
+                    if (!/^\d+$/.test(soundId)) {
+                        messages.sendBotMessage(ctx.channelId, "Invalid soundboard sound ID (expected a numeric ID).");
+                        return { cancel: true };
+                    }
+                    const url = `https://cdn.discordapp.com/soundboard-sounds/${soundId}`;
                     native.openExternal?.(url);
                     native.copyToClipboard?.(url);
                     messages.sendBotMessage(ctx.channelId, `Soundboard URL (${settings.store.soundboardFileType}): ${url}`);

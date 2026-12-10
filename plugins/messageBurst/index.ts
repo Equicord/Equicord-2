@@ -154,6 +154,7 @@ definePlugin({
     },
 
     onBeforeMessageSend(channelId, message) {
+        if (message.content.trim().startsWith("/")) return;
         const meId = selfId ?? (typeof stores.me()?.id === "string" ? stores.me()!.id : null);
         if (!meId || !message.content) return;
         if ((message as Record<string, any>).message_reference) return;

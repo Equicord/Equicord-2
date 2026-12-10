@@ -19,10 +19,17 @@ const MODEL_SIZES: Record<string, { quantized: string; full: string; gpu: string
     "onnx-community/whisper-large-v3-turbo": { quantized: "~1.1 GB", full: "~3.2 GB", gpu: "~1.6 GB" },
 };
 
+const MAX_TRACKED_ACCESSORIES = 200;
+
 let running = false;
 let unregPopover: (() => void) | null = null;
 let unregMenu: (() => void) | null = null;
-const accessoryCleanups: (() => void)[] = [];
+const accessoryCleanups = new Map<string, () => void>();
+
+function clearAccessoryCleanups(): void {
+    for (const dispose of accessoryCleanups.values()) dispose();
+    accessoryCleanups.clear();
+}
 
 function getCache(): Record<string, string> {
     const raw = storage.get<unknown>(CACHE_KEY, {});
@@ -51,6 +58,17 @@ function saveTranscript(key: string, text: string): void {
 
 function attachEmbeddedAccessory(messageId: string, text: string): void {
     if (!settings.store.embed || !messageId) return;
+    const prev = accessoryCleanups.get(messageId);
+    if (prev) {
+        prev();
+        accessoryCleanups.delete(messageId);
+    }
+    while (accessoryCleanups.size >= MAX_TRACKED_ACCESSORIES) {
+        const oldest = accessoryCleanups.keys().next().value;
+        if (!oldest) break;
+        accessoryCleanups.get(oldest)?.();
+        accessoryCleanups.delete(oldest);
+    }
     const preview = text.length > 200 ? `${text.slice(0, 197)}...` : text;
     const cleanup = ui.messageAccessories.add(
         `vmt-transcript-${messageId}`,
@@ -67,7 +85,7 @@ function attachEmbeddedAccessory(messageId: string, text: string): void {
         },
         messageId,
     );
-    accessoryCleanups.push(cleanup);
+    accessoryCleanups.set(messageId, cleanup);
 }
 
 function findVoiceAttachment(msg?: Record<string, any>): Record<string, any> | undefined {
@@ -157,7 +175,7 @@ const settings = definePluginSettings({
         onAction(action: string) {
             if (action === "clear") {
                 storage.set(CACHE_KEY, {});
-                while (accessoryCleanups.length) accessoryCleanups.pop()?.();
+                clearAccessoryCleanups();
                 native.showToast?.("Cleared cached Whisper transcription files.", "success");
             }
         },
@@ -245,7 +263,7 @@ definePlugin({
         unregPopover = null;
         unregMenu?.();
         unregMenu = null;
-        while (accessoryCleanups.length) accessoryCleanups.pop()?.();
+        clearAccessoryCleanups();
     },
 
     gateway: {
@@ -256,6 +274,25 @@ definePlugin({
             const cache = getCache();
             const cached = cache[String(att.url)] || cache[String(msg.id)];
             if (cached) attachEmbeddedAccessory(String(msg.id), cached);
+        },
+        MESSAGE_DELETE(data: { id?: string }) {
+            if (typeof data?.id !== "string") return;
+            const dispose = accessoryCleanups.get(data.id);
+            if (dispose) {
+                dispose();
+                accessoryCleanups.delete(data.id);
+            }
+        },
+        MESSAGE_DELETE_BULK(data: { ids?: string[] }) {
+            if (!Array.isArray(data?.ids)) return;
+            for (const id of data.ids) {
+                if (typeof id !== "string") continue;
+                const dispose = accessoryCleanups.get(id);
+                if (dispose) {
+                    dispose();
+                    accessoryCleanups.delete(id);
+                }
+            }
         },
     },
 
@@ -268,7 +305,7 @@ definePlugin({
                 const sub = (ctx.args[0] ?? "").toLowerCase();
                 if (sub === "clear") {
                     storage.set(CACHE_KEY, {});
-                    while (accessoryCleanups.length) accessoryCleanups.pop()?.();
+                    clearAccessoryCleanups();
                     messages.sendBotMessage(ctx.channelId, "VoiceMessageTranscriber: cleared cached transcriptions.");
                     return { cancel: true };
                 }

@@ -93,7 +93,12 @@ function resolveUserName(userId: string, guild: Record<string, any>): string {
 }
 
 async function inspectRoles(event: Equicord.UiClickEvent): Promise<void> {
-    const guildId = String(event.guildId || (event.channelId ? stores.channel(event.channelId)?.guild_id : "") || "");
+    const channel = event.channelId ? stores.channel(event.channelId) : undefined;
+    if (channel && (Number(channel.type) === 1 || Number(channel.type) === 3 || !channel.guild_id)) {
+        native.showToast?.("ClickableRoles is only available in servers.", "info");
+        return;
+    }
+    const guildId = String(channel?.guild_id || event.guildId || "");
     const guild = guildId ? stores.guild(guildId) : undefined;
     if (!guild) {
         native.showToast?.("Open a server to inspect role members.", "info");
@@ -150,11 +155,19 @@ definePlugin({
                 icon: "icons/Shield.svg",
                 label: "Clickable Roles",
                 tooltip: "Inspect members for each role on this profile",
+                requires: "guild",
                 onClick(event) {
+                    const ch = event.channelId ? stores.channel(event.channelId) : undefined;
+                    const gid = ch ? String(ch.guild_id || "") : String(event.guildId || "");
+                    if (!gid || !stores.guild(gid)) {
+                        native.showToast?.("ClickableRoles is only available in servers.", "info");
+                        return;
+                    }
                     void inspectRoles(event);
                 },
             }),
             ui.memberList.add("clickable-roles", {
+                header: true,
                 icon: "icons/Shield.svg",
                 label: "Clickable Roles",
                 tooltip: "Inspect members for roles in this server",

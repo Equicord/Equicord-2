@@ -59,6 +59,7 @@ pub enum Task {
     RenderUi {
         plugin: String,
         key: String,
+        deadline: Instant,
         reply: SyncSender<Option<String>>,
     },
     UiAction {
@@ -175,10 +176,15 @@ fn ask(event: &str, data: &str) -> Verdict {
 }
 
 pub fn render_ui(plugin: &str, key: &str) -> Option<Value> {
+    if STALLED.load(Ordering::Relaxed) {
+        return None;
+    }
     let (reply, answer) = sync_channel(1);
+    let deadline = Instant::now() + BEFORE_LIMIT;
     if !send(Task::RenderUi {
         plugin: plugin.to_owned(),
         key: key.to_owned(),
+        deadline,
         reply,
     }) {
         return None;
@@ -285,7 +291,7 @@ fn builtin_fingerprint() -> u64 {
         }
         h ^= code.len() as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
-        for &b in code.as_bytes().iter().step_by(64) {
+        for &b in code.as_bytes() {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0100_0000_01b3);
         }

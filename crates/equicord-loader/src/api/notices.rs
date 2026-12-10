@@ -1,8 +1,8 @@
 // Global top-of-app notice banner queue matching Equicord's @api/Notices.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use serde_json::{json, Value};
 
@@ -18,6 +18,30 @@ pub struct Notice {
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
 static QUEUE: RwLock<VecDeque<Notice>> = RwLock::new(VecDeque::new());
+
+fn intern_toast(mut text: String) -> &'static str {
+    const MAX_TOAST_BYTES: usize = 512;
+    const MAX_INTERNED: usize = 256;
+    static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    if text.len() > MAX_TOAST_BYTES {
+        let mut end = MAX_TOAST_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if let Some(&existing) = set.get(text.as_str()) {
+        return existing;
+    }
+    if set.len() >= MAX_INTERNED {
+        return "New Equicord notice";
+    }
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
 
 pub fn show(owner: &str, def: &Value) -> Result<String, String> {
     let message = def["message"]
@@ -49,7 +73,7 @@ pub fn show(owner: &str, def: &Value) -> Result<String, String> {
     });
     QUEUE_LEN.store(q.len(), Ordering::Release);
     drop(q);
-    crate::api::notifications::show_with_kind(Box::leak(live_text.into_boxed_str()), toast_kind);
+    crate::api::notifications::show_with_kind(intern_toast(live_text), toast_kind);
     Ok(id)
 }
 

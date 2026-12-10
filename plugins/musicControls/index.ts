@@ -312,8 +312,12 @@ function connectTidalWs(): void {
 
 function sendTidalAction(payload: Record<string, any>): boolean {
     if (!tidalWs || !tidalConnected) return false;
-    tidalWs.send(payload);
-    return true;
+    try {
+        tidalWs.send(payload);
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 const settings = definePluginSettings({
@@ -444,7 +448,7 @@ const settings = definePluginSettings({
         onChange() { syncTidalConnection(); syncFallbackSlot(); },
     },
     showTidalLyrics: {
-        description: "Show Tidal Controls",
+        description: "Show Tidal Lyrics",
         type: OptionType.BOOLEAN,
         default: false,
         onChange() { syncTidalConnection(); syncLyricsLoop(); syncFallbackSlot(); },
@@ -623,10 +627,15 @@ function parseSeekSeconds(arg: string): number {
 
 function currentTrackPositionSec(track: ActiveTrack): number {
     const elapsed = track.isPlaying ? (Date.now() - track.updatedAt) : 0;
-    return (track.positionMs + elapsed + (Number(settings.store.lyricDelay) || 0)) / 1000;
+    return Math.max(0, (track.positionMs + elapsed) / 1000);
+}
+
+function currentLyricPositionSec(track: ActiveTrack): number {
+    return currentTrackPositionSec(track) + (Number(settings.store.lyricDelay) || 0) / 1000;
 }
 
 function syncExternalPlayerState(): void {
+    if (tidalDestroyed) return;
     const ext = tidalTrack ?? getPresenceTrack();
     if (ext) {
         native.setExternalMusicState?.({
@@ -680,7 +689,7 @@ function tickLyricsSync(): void {
         native.setMusicLyrics?.(null);
         return;
     }
-    const posSec = currentTrackPositionSec(track);
+    const posSec = currentLyricPositionSec(track);
     let activeIdx = -1;
     for (let i = 0; i < loadedLyricsLines.length; i++) {
         if (loadedLyricsLines[i].time <= posSec) activeIdx = i;
@@ -815,9 +824,9 @@ definePlugin({
         loadedLyricsTrackId = null;
         loadedLyricsLines = null;
         fetchingLyricsTrackId = null;
+        disconnectTidalWs();
         native.setMusicLyrics?.(null);
         native.setExternalMusicState?.(null);
-        disconnectTidalWs();
         removeSlot?.();
         removeSlot = null;
         removeHoverStyle?.();
@@ -892,7 +901,7 @@ definePlugin({
                             );
                             return;
                         }
-                        const posSec = currentTrackPositionSec(track);
+                        const posSec = currentLyricPositionSec(track);
                         const activeIdx = Math.max(0, lines.findIndex((l, i) => l.time <= posSec && (i === lines.length - 1 || lines[i + 1].time > posSec)));
                         if (sub === "copy") {
                             const curr = lines[activeIdx]?.text;

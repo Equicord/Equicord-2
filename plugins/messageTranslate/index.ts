@@ -232,7 +232,7 @@ function attachTranslationAccessory(messageId: string, entry: CachedTranslation)
         : `${entry.translated}${indicator}`;
 
     const remove = ui.messageAccessories.add(
-        "message-translate",
+        `message-translate-${messageId}`,
         {
             icon: "icons/Language.svg",
             text,

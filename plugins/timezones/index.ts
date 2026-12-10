@@ -398,8 +398,12 @@ definePlugin({
 
     async start() {
         started = true;
-        const saved = (await dataStore.get<Record<string, string>>(STORE_KEY))
-            ?? (await dataStore.get<Record<string, string>>(UPSTREAM_STORE_KEY));
+        let saved = await dataStore.get<Record<string, string>>(STORE_KEY);
+        if (!started) return;
+        if (!saved) {
+            saved = await dataStore.get<Record<string, string>>(UPSTREAM_STORE_KEY);
+            if (!started) return;
+        }
         if (saved && typeof saved === "object") localZones = { ...saved };
 
         if (settings.store.useDatabase) {
@@ -414,6 +418,7 @@ definePlugin({
             }
         }
 
+        disposeUserContext?.();
         disposeUserContext = ui.contextMenus.add("user-context", {
             icon: "icons/Clock.svg",
             id: "set-timezone",

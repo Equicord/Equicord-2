@@ -11,7 +11,25 @@ interface ParsedArg {
 }
 
 const ArgumentRegex = /\{\{(.+?)\}\}/g;
+const COMMAND_NAME_RE = /^[a-z0-9-]{1,32}$/;
+const RESERVED_COMMAND_NAMES = new Set([
+    "tags",
+    "giphy", "tenor", "me", "nick", "shrug", "spoiler",
+    "tableflip", "unflip", "tts", "msg", "thread",
+    "kick", "ban", "timeout", "leave", "mute", "apps",
+]);
 const registeredCommands = new Map<string, () => void>();
+
+function validateCommandName(name: string): string | null {
+    if (!name) return "Command name is required.";
+    if (!COMMAND_NAME_RE.test(name)) {
+        return "Command name must be 1-32 characters using only lowercase letters, numbers, and hyphens.";
+    }
+    if (RESERVED_COMMAND_NAMES.has(name)) {
+        return `The command name "/${name}" is reserved and cannot be used.`;
+    }
+    return null;
+}
 
 let draftName = "";
 let draftMessage = "";
@@ -122,6 +140,7 @@ function unregisterTagCommand(name: string): void {
 
 function registerTagCommand(tag: Tag): void {
     if (!pluginRunning) return;
+    if (validateCommandName(tag.name)) return;
     unregisterTagCommand(tag.name);
 
     const parsed = parseTagArguments(tag.message);
@@ -168,9 +187,10 @@ function renderTagManager(): Equicord.UiNode {
     const map = getTagsMap();
     const tags = Object.values(map);
     const normalizedName = draftName.trim().toLowerCase().replace(/^\/+/, "");
+    const nameError = normalizedName ? validateCommandName(normalizedName) : null;
     const detectedArgs = parseTagArguments(draftMessage);
     const hasReservedEphemeral = detectedArgs.some(arg => arg.name === "ephemeral");
-    const nameExists = Boolean(normalizedName && normalizedName !== editingOriginalName && map[normalizedName]);
+    const nameExists = Boolean(normalizedName && !nameError && normalizedName !== editingOriginalName && map[normalizedName]);
 
     const children: Equicord.UiNode[] = [
         {
@@ -180,7 +200,14 @@ function renderTagManager(): Equicord.UiNode {
         },
     ];
 
-    if (hasReservedEphemeral) {
+    if (nameError) {
+        children.push({
+            type: "notice",
+            icon: "icons/Warning.svg",
+            color: "danger",
+            text: nameError,
+        });
+    } else if (hasReservedEphemeral) {
         children.push({
             type: "notice",
             icon: "icons/Warning.svg",
@@ -238,7 +265,7 @@ function renderTagManager(): Equicord.UiNode {
             icon: editingOriginalName ? "icons/Save.svg" : "icons/PlusSmall.svg",
             variant: "primary",
             size: "small",
-            disabled: !normalizedName || !draftMessage.trim() || hasReservedEphemeral,
+            disabled: !normalizedName || Boolean(nameError) || !draftMessage.trim() || hasReservedEphemeral,
             action: "add",
         },
     ];
@@ -329,6 +356,11 @@ const settings = definePluginSettings({
                 const name = draftName.trim().toLowerCase().replace(/^\/+/, "");
                 const msg = draftMessage.trim();
                 if (!name || !msg) return;
+                const nameErr = validateCommandName(name);
+                if (nameErr) {
+                    native.showToast?.(nameErr, "danger");
+                    return;
+                }
                 if (parseTagArguments(msg).some(a => a.name === "ephemeral")) {
                     native.showToast?.('The argument name "ephemeral" is reserved and cannot be used.', "danger");
                     return;
@@ -416,6 +448,11 @@ definePlugin({
                     }
                     const name = match[1].toLowerCase().replace(/^\/+/, "");
                     const body = match[2].trim();
+                    const nameErr = validateCommandName(name);
+                    if (nameErr) {
+                        messages.sendBotMessage(ctx.channelId, nameErr);
+                        return { cancel: true };
+                    }
                     if (parseTagArguments(body).some(a => a.name === "ephemeral")) {
                         messages.sendBotMessage(ctx.channelId, 'The argument name "ephemeral" is reserved and cannot be used.');
                         return { cancel: true };

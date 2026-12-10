@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use serde_json::{json, Value};
@@ -112,17 +112,37 @@ pub struct ThemePalette {
 static PLUGIN_STYLES: RwLock<Vec<PluginStyle>> = RwLock::new(Vec::new());
 static ONLINE_CACHE: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
 static THEME_REV: AtomicU64 = AtomicU64::new(1);
-static HOST_LIGHT_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_LIGHT_MODE: AtomicBool = AtomicBool::new(false);
+static ONLINE_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+static SETTINGS_LISTENER_REGISTERED: AtomicBool = AtomicBool::new(false);
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn on_style_setting_change(key: &str) {
+    if key == "useQuickCss" || key == ENABLED_THEMES_KEY || key == THEME_LINKS_KEY {
+        bump_theme_revision();
+    }
+}
+
+fn ensure_settings_listener() {
+    if !SETTINGS_LISTENER_REGISTERED.load(Ordering::Acquire)
+        && !SETTINGS_LISTENER_REGISTERED.swap(true, Ordering::AcqRel)
+    {
+        settings_model::on_change(on_style_setting_change);
+    }
+}
 
 pub fn host_light_mode() -> bool {
     HOST_LIGHT_MODE.load(Ordering::Acquire)
 }
 
 pub fn set_host_light_mode(is_light: bool) {
-    HOST_LIGHT_MODE.store(is_light, Ordering::Release);
+    if HOST_LIGHT_MODE.swap(is_light, Ordering::AcqRel) != is_light {
+        bump_theme_revision();
+    }
 }
 
 pub fn theme_revision() -> u64 {
+    ensure_settings_listener();
     THEME_REV.load(Ordering::Acquire)
 }
 
@@ -380,13 +400,45 @@ pub fn cached_online_theme(url: &str) -> Option<String> {
     Some(css)
 }
 
+/// Check only the in-memory online theme cache without performing disk I/O (safe for UI render frames).
+pub fn cached_online_theme_mem_len(url: &str) -> Option<usize> {
+    ONLINE_CACHE
+        .read()
+        .ok()
+        .and_then(|cache| cache.get(url).map(String::len))
+}
+
+fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{pid}.{seq}"));
+    let tmp = PathBuf::from(tmp_os);
+    fs::write(&tmp, contents)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Download all configured HTTPS `themeLinks` in a background thread and cache them on disk.
 pub fn sync_online_themes_async() {
     let links = theme_links();
     if links.is_empty() {
         return;
     }
+    if ONLINE_SYNC_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
     std::thread::spawn(move || {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                ONLINE_SYNC_RUNNING.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard;
         let _ = fs::create_dir_all(online_cache_dir());
         for url in links {
             if !url.starts_with("https://") {
@@ -399,7 +451,13 @@ pub fn sync_online_themes_async() {
             if let Some(bytes) = bytes {
                 if bytes.len() <= MAX_CSS_BYTES {
                     if let Ok(css) = String::from_utf8(bytes) {
-                        let _ = fs::write(url_cache_file(&url), &css);
+                        if !theme_links().iter().any(|l| l == &url) {
+                            continue;
+                        }
+                        let _ = write_atomic(&url_cache_file(&url), &css);
+                        if !theme_links().iter().any(|l| l == &url) {
+                            continue;
+                        }
                         if let Ok(mut cache) = ONLINE_CACHE.write() {
                             cache.insert(url, css);
                         }
@@ -516,7 +574,7 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
             return;
         };
         let name = name.trim();
-        let val = val.trim().trim_end_matches("!important").trim();
+        let val = strip_important(val);
         if !name.is_empty() && !val.is_empty() {
             vars.insert(name.to_owned(), val.to_owned());
         }
@@ -610,14 +668,53 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     [hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0)]
 }
 
-fn resolve_css_vars(vars: &BTreeMap<String, String>, raw: &str, depth: u8) -> String {
-    if depth == 0 || !raw.contains("var(") {
-        return raw.to_owned();
+const MAX_RESOLVED_VAR_LEN: usize = 64 << 10;
+
+fn strip_important(mut val: &str) -> &str {
+    loop {
+        let trimmed = val.trim();
+        if let Some(prefix_len) = trimmed.len().checked_sub(10) {
+            if trimmed.is_char_boundary(prefix_len) && trimmed[prefix_len..].eq_ignore_ascii_case("!important") {
+                val = &trimmed[..prefix_len];
+                continue;
+            }
+        }
+        return trimmed;
     }
-    let mut out = String::with_capacity(raw.len());
+}
+
+fn push_capped(out: &mut String, s: &str) -> bool {
+    let rem = MAX_RESOLVED_VAR_LEN.saturating_sub(out.len());
+    if rem == 0 {
+        return false;
+    }
+    if s.len() <= rem {
+        out.push_str(s);
+        true
+    } else {
+        let mut end = rem;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&s[..end]);
+        false
+    }
+}
+
+fn resolve_css_vars_into(vars: &BTreeMap<String, String>, raw: &str, depth: u8, out: &mut String) {
+    let raw = strip_important(raw);
+    if out.len() >= MAX_RESOLVED_VAR_LEN {
+        return;
+    }
+    if depth == 0 || !raw.contains("var(") {
+        let _ = push_capped(out, raw);
+        return;
+    }
     let mut rest = raw;
     while let Some(idx) = rest.find("var(") {
-        out.push_str(&rest[..idx]);
+        if !push_capped(out, &rest[..idx]) {
+            return;
+        }
         let after = &rest[idx + 4..];
         let mut parens = 1usize;
         let mut end = None;
@@ -635,8 +732,8 @@ fn resolve_css_vars(vars: &BTreeMap<String, String>, raw: &str, depth: u8) -> St
             }
         }
         let Some(end_idx) = end else {
-            out.push_str(&rest[idx..]);
-            return out;
+            let _ = push_capped(out, &rest[idx..]);
+            return;
         };
         let inside = after[..end_idx].trim();
         let (var_name, fallback) = match inside.split_once(',') {
@@ -644,24 +741,39 @@ fn resolve_css_vars(vars: &BTreeMap<String, String>, raw: &str, depth: u8) -> St
             None => (inside, None),
         };
         if let Some(target) = vars.get(var_name) {
-            out.push_str(&resolve_css_vars(vars, target, depth - 1));
+            resolve_css_vars_into(vars, target, depth - 1, out);
         } else if let Some(fb) = fallback {
-            out.push_str(&resolve_css_vars(vars, fb, depth - 1));
+            resolve_css_vars_into(vars, fb, depth - 1, out);
+        }
+        if out.len() >= MAX_RESOLVED_VAR_LEN {
+            return;
         }
         rest = &after[end_idx + 1..];
     }
-    out.push_str(rest);
+    let _ = push_capped(out, rest);
+}
+
+fn resolve_css_vars(vars: &BTreeMap<String, String>, raw: &str, depth: u8) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_RESOLVED_VAR_LEN));
+    resolve_css_vars_into(vars, raw, depth, &mut out);
     out
 }
 
-/// Parse `#RGB`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)` into `(HSLA, RGB)`.
+/// Parse `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)` into `(HSLA, RGB)`.
 pub fn parse_css_color(raw: &str) -> Option<([f32; 4], [f32; 3])> {
-    let s = raw.trim();
+    let s = strip_important(raw);
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         let (r, g, b, a) = match hex.len() {
             3 => {
                 let d = |i| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| (v * 17) as f32 / 255.0);
                 (d(0)?, d(1)?, d(2)?, 1.0)
+            }
+            4 => {
+                let d = |i| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| (v * 17) as f32 / 255.0);
+                (d(0)?, d(1)?, d(2)?, d(3)?)
             }
             6 => {
                 let d = |i| u8::from_str_radix(&hex[i..i + 2], 16).ok().map(|v| v as f32 / 255.0);
@@ -886,6 +998,7 @@ fn styles_disk_fingerprint() -> (Option<(u64, u128)>, Vec<(String, u64, u128)>) 
 /// Watch `quickCss.css` and `themes/*.css` in a lightweight background thread
 /// so external editor edits live-reload `ManaTheme` and the Themes UI automatically.
 pub fn start_watcher() {
+    ensure_settings_listener();
     if WATCHER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }

@@ -122,6 +122,7 @@ async function resolveExternalAsset(appId: string, rawKey: string): Promise<void
             url: `/applications/${encodeURIComponent(appId)}/external-assets`,
             body: { urls: [rawKey] },
         });
+        if (!active) return;
         const path = Array.isArray(res.body) ? res.body[0]?.external_asset_path : undefined;
         if (path) {
             resolvedAssetCache.set(cacheKey, path.startsWith("mp:") ? path : `mp:${path}`);
@@ -267,12 +268,14 @@ function pushPresence(disable = !settings.store.enablePresence): void {
         ? { name: act.name, appId: String(act.application_id ?? "0"), type: act.type }
         : null;
     const activities = act ? [...existing, act] : existing;
-    gateway.send(3, {
-        status: st?.status || "online",
-        since: null,
-        activities,
-        afk: false,
-    });
+    try {
+        gateway.send(3, {
+            status: st?.status || "online",
+            since: null,
+            activities,
+            afk: false,
+        });
+    } catch {}
 }
 
 function updateActiveProfile(patch: Partial<RpcProfile>): void {
@@ -731,6 +734,8 @@ definePlugin({
                 const setRaw = raw.replace(/^set\s+/i, "");
                 const [appName, details, state] = setRaw.split("|").map(s => s.trim());
                 if (!appName) return { reply: "Usage: /rpc set <name> | [details] | [state]" };
+                const existingProfiles = getProfiles();
+                const existingIdx = existingProfiles.findIndex(p => p.id === "default");
                 const profile: RpcProfile = {
                     id: "default",
                     label: appName,
@@ -740,8 +745,11 @@ definePlugin({
                     type: ActivityType.PLAYING,
                     timestampMode: TimestampMode.NONE,
                 };
-                saveProfiles([profile]);
-                storage.set("selectedProfileId", "default");
+                const nextProfiles = existingIdx >= 0
+                    ? existingProfiles.map((p, i) => (i === existingIdx ? profile : p))
+                    : [...existingProfiles, profile];
+                saveProfiles(nextProfiles);
+                storage.set("selectedProfileId", profile.id);
                 startTimestampLoop();
                 pushPresence();
                 return { reply: `CustomRPC updated: ${appName}${details ? ` — ${details}` : ""}` };

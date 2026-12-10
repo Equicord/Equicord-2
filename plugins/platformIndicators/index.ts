@@ -41,19 +41,137 @@ const STATUS_PRIORITY: Record<string, number> = {
     offline: 0,
 };
 
+const MAX_NICKNAME_ICONS = 200;
+const MAX_MESSAGE_DECOS = 200;
+
 let removeMemberList: (() => void) | undefined;
-let removeNicknameIcon: (() => void) | undefined;
-let removeMessageDeco: (() => void) | undefined;
+const nicknameIconCleanups = new Map<string, () => void>();
+const messageDecoCleanups = new Map<string, () => void>();
 let removeStyle: (() => void) | undefined;
 let running = false;
 
 const platforms = new Map<string, Record<string, string>>(); // userId -> { desktop: "online", ... }
 
+function statusColor(status: string | undefined): string {
+    if (!settings.store.colorMobileIndicator) return "default";
+    switch (status) {
+        case "online": return "positive";
+        case "dnd": return "danger";
+        case "idle": return "#f0b232";
+        default: return "default";
+    }
+}
+
+function removeNicknameIconFor(userId: string): void {
+    const remove = nicknameIconCleanups.get(userId);
+    if (remove) {
+        remove();
+        nicknameIconCleanups.delete(userId);
+    }
+}
+
+function clearNicknameIcons(): void {
+    for (const remove of nicknameIconCleanups.values()) remove();
+    nicknameIconCleanups.clear();
+}
+
+function removeMessageDecoFor(messageId: string): void {
+    const remove = messageDecoCleanups.get(messageId);
+    if (remove) {
+        remove();
+        messageDecoCleanups.delete(messageId);
+    }
+}
+
+function clearMessageDecos(): void {
+    for (const remove of messageDecoCleanups.values()) remove();
+    messageDecoCleanups.clear();
+}
+
+function syncAuthorNicknameIcon(userId: string): void {
+    if (!running || !settings.store.profiles) {
+        removeNicknameIconFor(userId);
+        return;
+    }
+    const user = stores.user(userId);
+    if (!settings.store.showBots && user?.bot) {
+        removeNicknameIconFor(userId);
+        return;
+    }
+    const cs = platforms.get(userId);
+    if (!cs) {
+        removeNicknameIconFor(userId);
+        return;
+    }
+    const keys = Object.keys(cs);
+    if (keys.length === 0) {
+        removeNicknameIconFor(userId);
+        return;
+    }
+    const primary = keys[0];
+    const displayName = String(user?.global_name || user?.username || userId);
+    const id = `platform-indicators-${userId}`;
+    const iconMeta = {
+        icon: PLATFORM_ICONS[primary] ?? "icons/UserPlatform.svg",
+        tooltip: `${displayName}: ${formatPlatformTooltip(cs)}`,
+        color: statusColor(cs[primary]),
+        iconOnly: true,
+        authorId: userId,
+        consoleIcon: settings.store.ConsoleIcon,
+    };
+    const existing = nicknameIconCleanups.get(userId);
+    if (existing) {
+        ui.nicknameIcons.update(id, iconMeta, userId);
+        nicknameIconCleanups.delete(userId);
+        nicknameIconCleanups.set(userId, existing);
+        return;
+    }
+    if (nicknameIconCleanups.size >= MAX_NICKNAME_ICONS) {
+        const oldest = nicknameIconCleanups.keys().next().value;
+        if (oldest !== undefined) removeNicknameIconFor(oldest);
+    }
+    const remove = ui.nicknameIcons.add(id, iconMeta, userId);
+    nicknameIconCleanups.set(userId, remove);
+}
+
+function registerMessageDecoration(
+    messageId: string,
+    authorId: string,
+    displayName: string,
+    cs: Record<string, string>,
+): void {
+    if (!running || !settings.store.messages) return;
+    const keys = Object.keys(cs);
+    if (keys.length === 0) return;
+    removeMessageDecoFor(messageId);
+    if (messageDecoCleanups.size >= MAX_MESSAGE_DECOS) {
+        const oldest = messageDecoCleanups.keys().next().value;
+        if (oldest !== undefined) removeMessageDecoFor(oldest);
+    }
+    const primary = keys[0];
+    const id = `platform-indicators-msg-${messageId}`;
+    const remove = ui.messageDecorations.add(
+        id,
+        {
+            icon: PLATFORM_ICONS[primary] ?? "icons/UserPlatform.svg",
+            tooltip: `${displayName}: ${formatPlatformTooltip(cs)}`,
+            color: statusColor(cs[primary]),
+            iconOnly: true,
+            messageId,
+            authorId,
+            consoleIcon: settings.store.ConsoleIcon,
+        },
+        messageId,
+    );
+    messageDecoCleanups.set(messageId, remove);
+}
+
 function syncSlots(): void {
     if (!running) return;
     const meta = {
+        header: true,
         icon: "icons/UserPlatform.svg",
-        tooltip: "Platform Indicators",
+        tooltip: `Platform Indicators (${platforms.size} tracked)`,
         color: "default" as const,
         showBots: settings.store.showBots,
         colorMobileIndicator: settings.store.colorMobileIndicator,
@@ -63,7 +181,25 @@ function syncSlots(): void {
 
     if (settings.store.list) {
         if (!removeMemberList) {
-            removeMemberList = ui.memberList.add("platform-indicators", { ...meta, iconOnly: true });
+            removeMemberList = ui.memberList.add("platform-indicators", {
+                ...meta,
+                iconOnly: true,
+                onClick() {
+                    const counts: Record<string, number> = {};
+                    for (const cs of platforms.values()) {
+                        for (const p of Object.keys(cs)) {
+                            counts[p] = (counts[p] ?? 0) + 1;
+                        }
+                    }
+                    const lines = Object.entries(counts)
+                        .sort((a, b) => b[1] - a[1])
+                        .map(([p, n]) => `${PLATFORM_LABELS[p] ?? p}: ${n}`);
+                    ui.modals.alert(
+                        `Platform Indicators (${platforms.size} tracked)`,
+                        lines.length ? lines.join("\n") : "No active user platforms tracked yet.",
+                    );
+                },
+            });
         } else {
             ui.memberList.update("platform-indicators", { ...meta, iconOnly: true });
         }
@@ -73,25 +209,21 @@ function syncSlots(): void {
     }
 
     if (settings.store.profiles) {
-        if (!removeNicknameIcon) {
-            removeNicknameIcon = ui.nicknameIcons.add("platform-indicators", { ...meta, iconOnly: true });
-        } else {
-            ui.nicknameIcons.update("platform-indicators", { ...meta, iconOnly: true });
+        for (const uid of [...nicknameIconCleanups.keys()]) {
+            if (!platforms.has(uid)) removeNicknameIconFor(uid);
         }
-    } else if (removeNicknameIcon) {
-        removeNicknameIcon();
-        removeNicknameIcon = undefined;
+        let synced = 0;
+        for (const uid of platforms.keys()) {
+            if (synced >= MAX_NICKNAME_ICONS) break;
+            syncAuthorNicknameIcon(uid);
+            if (nicknameIconCleanups.has(uid)) synced++;
+        }
+    } else {
+        clearNicknameIcons();
     }
 
-    if (settings.store.messages) {
-        if (!removeMessageDeco) {
-            removeMessageDeco = ui.messageDecorations.add("platform-indicators", { ...meta, iconOnly: true });
-        } else {
-            ui.messageDecorations.update("platform-indicators", { ...meta, iconOnly: true });
-        }
-    } else if (removeMessageDeco) {
-        removeMessageDeco();
-        removeMessageDeco = undefined;
+    if (!settings.store.messages) {
+        clearMessageDecos();
     }
 }
 
@@ -224,10 +356,8 @@ definePlugin({
         removeStyle = undefined;
         removeMemberList?.();
         removeMemberList = undefined;
-        removeNicknameIcon?.();
-        removeNicknameIcon = undefined;
-        removeMessageDeco?.();
-        removeMessageDeco = undefined;
+        clearNicknameIcons();
+        clearMessageDecos();
         platforms.clear();
     },
 
@@ -269,36 +399,41 @@ definePlugin({
         },
         PRESENCE_UPDATE(p: { user?: { id?: string }; client_status?: Record<string, unknown> }) {
             recordClientStatus(p?.user?.id, p?.client_status);
+            if (typeof p?.user?.id === "string") syncAuthorNicknameIcon(p.user.id);
         },
         PRESENCES_REPLACE(presences: { user?: { id?: string }; client_status?: Record<string, unknown> }[]) {
             if (!Array.isArray(presences)) return;
             for (const p of presences) recordClientStatus(p?.user?.id, p?.client_status);
+            syncSlots();
         },
         SESSIONS_REPLACE(sessions: unknown[]) {
             recordOwnSessions(sessions);
             syncSlots();
         },
+        MESSAGE_DELETE(data: { id?: string }) {
+            if (typeof data?.id === "string") removeMessageDecoFor(data.id);
+        },
     },
 
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
-            if (!settings.store.messages || !msg?.author?.id) return;
+            if (!msg?.author?.id) return;
             if (!settings.store.showBots && msg.author.bot) return;
-            const cs = getClientStatus(msg.author.id);
+            const authorId = String(msg.author.id);
+            const cs = getClientStatus(authorId);
             if (!cs) return;
             const keys = Object.keys(cs);
             if (keys.length === 0) return;
+            if (settings.store.profiles) {
+                syncAuthorNicknameIcon(authorId);
+            }
+            if (!settings.store.messages) return;
+            if (typeof msg.id === "string" && msg.id) {
+                const displayName = String(msg.author.global_name || msg.author.username || authorId);
+                registerMessageDecoration(msg.id, authorId, displayName, cs);
+            }
             const badges = platformBadges(keys);
             if (!badges) return;
-            // Update message decoration tooltip with latest observed author platforms
-            if (removeMessageDeco) {
-                const primary = keys[0];
-                ui.messageDecorations.update("platform-indicators", {
-                    icon: PLATFORM_ICONS[primary] ?? "icons/UserPlatform.svg",
-                    tooltip: `${msg.author.global_name || msg.author.username}: ${formatPlatformTooltip(cs)}`,
-                    iconOnly: true,
-                });
-            }
             if (msg.member && typeof msg.member === "object") {
                 const base = msg.member.nick || msg.author.global_name || msg.author.username || "";
                 if (base && !base.includes(badges)) {

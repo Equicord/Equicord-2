@@ -62,6 +62,8 @@ let activeKind: Kind = "AVATAR";
 let activeGroup: Group = "cropped";
 let searchFilter = "";
 let applyingFromLibrary = false;
+let active = false;
+let currentRunId = 0;
 
 function queued<T>(work: () => Promise<T>): Promise<T> {
     const result = turn.then(work);
@@ -144,7 +146,11 @@ function decodeDataUrlInfo(dataUrl: string): { mime: string; bytes: Uint8Array; 
             return null;
         }
     }
-    return { mime, bytes: new TextEncoder().encode(decodeURIComponent(raw)) };
+    try {
+        return { mime, bytes: new TextEncoder().encode(decodeURIComponent(raw)) };
+    } catch {
+        return null;
+    }
 }
 
 function signatureForDataUrl(dataUrl: string): { mime: string; sig: string; } | null {
@@ -764,16 +770,23 @@ definePlugin({
     settings,
 
     async start() {
-        await readIndex();
+        active = true;
+        const runId = ++currentRunId;
+        const entries = await libraryStore.get<Entry[]>(INDEX);
+        if (!active || runId !== currentRunId) return;
+        cachedIndex = Array.isArray(entries) ? entries : [];
         const [avatarHist, bannerHist] = await Promise.all([
             libraryStore.get<(string | null)[]>(historyKey("AVATAR")),
             libraryStore.get<(string | null)[]>(historyKey("BANNER")),
         ]);
+        if (!active || runId !== currentRunId) return;
         if (Array.isArray(avatarHist)) appliedHistory.AVATAR = avatarHist;
         if (Array.isArray(bannerHist)) appliedHistory.BANNER = bannerHist;
     },
 
     stop() {
+        active = false;
+        currentRunId++;
         cachedIndex = [];
         appliedHistory = {};
         searchFilter = "";

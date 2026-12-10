@@ -30,7 +30,7 @@
 // Zero hex byte patterns: every target is anchored by unique string literals,
 // panic `Location`s, ADRP+ADD xrefs, vtable slots, and deterministic call-graph hops.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
@@ -3688,8 +3688,27 @@ pub fn locate_native_audio(image: &Image) -> Result<NativeAudioTargets, String> 
     })
 }
 
-thread_local! {
-    static LAST_REMAPPED_SOUND: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+static REMAPPED_SOUNDS: Mutex<VecDeque<(usize, usize, String, String)>> = Mutex::new(VecDeque::new());
+const REMAPPED_SOUNDS_CAP: usize = 64;
+
+unsafe fn read_cow_bytes_id(cow_ptr: *const u8) -> Option<(usize, usize)> {
+    if cow_ptr.is_null() {
+        return None;
+    }
+    let words = cow_ptr as *const usize;
+    let tag_or_cap = words.read_unaligned();
+    // `Option<Cow<[u8]>>` encodes `None` with discriminant `-2` (`!1usize`) at `+0x00`;
+    // both `Cow::Borrowed(&[u8])` (`-1`) and `Cow::Owned(Vec<u8>)` (`cap`) store
+    // `(data_ptr, byte_len)` at `+0x08` and `+0x10`.
+    if tag_or_cap == !1usize {
+        return None;
+    }
+    let data_ptr = words.add(1).read_unaligned();
+    let byte_len = words.add(2).read_unaligned();
+    if data_ptr == 0 || byte_len == 0 {
+        return None;
+    }
+    Some((data_ptr, byte_len))
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -3708,7 +3727,7 @@ core::arch::global_asm!(
 );
 
 #[cfg(target_arch = "aarch64")]
-extern "C" {
+extern "C-unwind" {
     fn eq_load_bundled_sound_entry();
     fn eq_call_load_bundled_tramp(
         name_ptr: *const u8,
@@ -3720,13 +3739,12 @@ extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
-unsafe extern "C" fn eq_load_bundled_sound_detour(
+unsafe extern "C-unwind" fn eq_load_bundled_sound_detour(
     name_ptr: *const u8,
     name_len: usize,
     sret: *mut c_void,
 ) {
     let tramp = LOAD_BUNDLED_SOUND_TRAMP.load(Ordering::Acquire);
-    LAST_REMAPPED_SOUND.with(|slot| *slot.borrow_mut() = None);
     let name = if !name_ptr.is_null() && name_len > 0 && name_len <= 128 {
         std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len)).ok()
     } else {
@@ -3737,9 +3755,13 @@ unsafe extern "C" fn eq_load_bundled_sound_detour(
             eq_call_load_bundled_tramp(mapped.as_ptr(), mapped.len(), sret, tramp);
             // `Option<Cow<[u8]>>` encodes `None` with discriminant `-2` (`!1usize`) at `[sret + 0]`.
             if !sret.is_null() && *(sret as *const usize) != !1usize {
-                LAST_REMAPPED_SOUND.with(|slot| {
-                    *slot.borrow_mut() = Some((orig_name.to_owned(), mapped));
-                });
+                if let Some((data_ptr, byte_len)) = read_cow_bytes_id(sret.cast::<u8>().cast_const()) {
+                    let mut q = REMAPPED_SOUNDS.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.len() >= REMAPPED_SOUNDS_CAP {
+                        q.pop_front();
+                    }
+                    q.push_back((data_ptr, byte_len, orig_name.to_owned(), mapped));
+                }
                 return;
             }
         }
@@ -3759,16 +3781,26 @@ unsafe extern "C" fn play_bundled_core_detour(
 ) {
     let orig: unsafe extern "C" fn(*const u8, usize, *mut u8, u8, u64, u64, *mut u8, f32) =
         std::mem::transmute(NATIVE_AUDIO_TRAMP.load(Ordering::Acquire));
-    let loaded_remap = LAST_REMAPPED_SOUND.with(|slot| slot.borrow_mut().take());
-    if route == 2 {
-        orig(name_ptr, name_len, bytes, route, id_present, id_val, fallback_bytes, volume);
-        return;
-    }
     let name = if !name_ptr.is_null() && name_len > 0 && name_len <= 128 {
         std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len)).ok()
     } else {
         None
     };
+    // Match and pop by both the `Cow<[u8]>` buffer identity `(data_ptr, byte_len)` and
+    // `orig_name == name` so cross-thread async callers match accurately and non-`play_bundled_core`
+    // callers never poison unrelated plays.
+    let matched_remap = read_cow_bytes_id(bytes.cast_const()).and_then(|(data_ptr, byte_len)| {
+        let orig_name = name?;
+        let mut q = REMAPPED_SOUNDS.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = q
+            .iter()
+            .rposition(|(p, l, o, _)| *p == data_ptr && *l == byte_len && o == orig_name)?;
+        q.remove(pos).map(|(_, _, _, mapped)| mapped)
+    });
+    if route == 2 {
+        orig(name_ptr, name_len, bytes, route, id_present, id_val, fallback_bytes, volume);
+        return;
+    }
     let resolved = crate::api::audio::resolve_bundled(name.unwrap_or(""), f64::from(volume));
     if let Some(ref custom_url) = resolved.custom_url {
         // Pass route = 2 so Phoenix runs its own `drop_in_place` on `bytes` and `fallback_bytes`
@@ -3785,10 +3817,7 @@ unsafe extern "C" fn play_bundled_core_detour(
     }
     // Only substitute the cache-key `name` when `load_bundled_sound` actually loaded the matching
     // remapped MP3 bytes; never substitute `name` without matching bytes (which poisons the cache).
-    let matched_remap = loaded_remap
-        .as_ref()
-        .and_then(|(orig_name, mapped)| (Some(orig_name.as_str()) == name).then_some(mapped.as_str()));
-    let (out_ptr, out_len) = match matched_remap {
+    let (out_ptr, out_len) = match matched_remap.as_deref() {
         Some(mapped) if !mapped.is_empty() => (mapped.as_ptr(), mapped.len()),
         _ => (name_ptr, name_len),
     };

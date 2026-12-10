@@ -200,7 +200,9 @@ async function sendChannelText(channelId: string, content: string): Promise<void
     });
 }
 
-const kaomojiCommands: Equicord.SlashCommand[] = Object.entries(kaomoji).map(([name, face]) => ({
+const kaomojiCommands: Equicord.SlashCommand[] = Object.entries(kaomoji)
+    .filter(([name]) => name !== "shrug")
+    .map(([name, face]) => ({
     name,
     description: name === "lenny" ? "Sends a lenny face" : face,
     usage: `/${name} [message]`,
@@ -528,7 +530,7 @@ const coreCommands: Equicord.SlashCommand[] = [
                     const saved = storage.get<string[]>(FAVORITE_GIFS_KEY, []);
                     if (Array.isArray(saved) && saved.length) {
                         const chosen = saved[Math.floor(Math.random() * saved.length)];
-                        void sendChannelText(ctx.channelId, chosen);
+                        void sendChannelText(ctx.channelId, chosen).catch(() => {});
                     } else {
                         messages.sendBotMessage(ctx.channelId, "No favorite GIFs found.");
                     }
@@ -650,6 +652,7 @@ definePlugin({
     },
 
     onBeforeMessageSend(_channelId, message) {
+        if (message.content.trim().startsWith("/")) return;
         if (settings.store.uwuEveryMessage && message.content?.trim()) {
             message.content = uwuify(message.content);
         }

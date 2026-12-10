@@ -168,6 +168,7 @@ definePlugin({
         running = true;
         removeStyle = styles.register(STYLE_ID, MEMBER_LIST_CSS);
         removeSlot = ui.memberList.add(SLOT_ID, {
+            header: true,
             icon: "icons/Image.svg",
             tooltip: settings.store.animate ? "Member List Banners (Animated)" : "Member List Banners",
             label: "Member List Banners",

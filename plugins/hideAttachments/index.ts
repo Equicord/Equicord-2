@@ -219,7 +219,12 @@ definePlugin({
         for (const remove of accessoryRemovers.values()) remove();
         accessoryRemovers.clear();
         for (const [messageId, { channelId, media }] of snapshots) {
-            messages.updateMessage(channelId, messageId, media);
+            messages.updateMessage(channelId, messageId, { ...media, __equicordHideMedia: false });
+        }
+        for (const messageId of hiddenIds) {
+            if (!snapshots.has(messageId)) {
+                messages.updateMessage("0", messageId, { __equicordHideMedia: false });
+            }
         }
         snapshots.clear();
         hiddenIds.clear();
@@ -244,13 +249,15 @@ definePlugin({
                         hiddenIds.delete(messageId);
                         snapshots.delete(messageId);
                         detachHiddenAccessory(messageId);
+                        messages.updateMessage(ctx.channelId, messageId, { __equicordHideMedia: false });
                         void persist();
                         messages.sendBotMessage(ctx.channelId, "Restored message media.");
                     } else {
                         hiddenIds.add(messageId);
                         attachHiddenAccessory(ctx.channelId, messageId);
+                        messages.updateMessage(ctx.channelId, messageId, { __equicordHideMedia: true });
                         void persist();
-                        messages.sendBotMessage(ctx.channelId, "Saved the hide preference for this message.");
+                        messages.sendBotMessage(ctx.channelId, "Media Hidden.");
                     }
                     return { cancel: true };
                 }

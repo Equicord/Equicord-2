@@ -112,9 +112,19 @@ const settings = definePluginSettings({
                         {
                             type: "input",
                             id: "font-loader-input",
-                            value: searchQuery || current,
+                            value: searchQuery,
                             placeholder: "Search fonts (e.g. Inter, JetBrains Mono)",
-                            action: "set-font",
+                            action: "set-query",
+                        },
+                        {
+                            type: "button",
+                            id: "font-loader-apply-draft",
+                            label: "Apply",
+                            icon: "icons/Letters.svg",
+                            variant: "secondary",
+                            size: "small",
+                            disabled: !sanitizeFamily(searchQuery),
+                            action: "apply-draft",
                         },
                         {
                             type: "button",
@@ -182,13 +192,17 @@ const settings = definePluginSettings({
             return { type: "stack", gap: 8, children };
         },
         onAction(action: string, value?: string) {
-            if (action === "set-font" && typeof value === "string") {
-                const clean = sanitizeFamily(value);
+            if (action === "set-query" && typeof value === "string") {
+                searchQuery = value;
+            } else if (action === "apply-draft") {
+                const clean = sanitizeFamily(searchQuery);
+                if (!clean) return;
                 searchQuery = clean;
                 settings.store.selectedFont = clean;
                 applyFont(clean);
+                native.showToast?.(`FontLoader: applied "${clean}"`, "success");
             } else if (action === "search-google") {
-                const q = (value ?? searchQuery ?? settings.store.selectedFont).trim();
+                const q = (value ?? searchQuery).trim();
                 searchQuery = q;
                 if (!q) {
                     searchResults = [];

@@ -273,7 +273,8 @@ extern "C" fn eq_message_row_theme_detour(theme_rc_ptr: *const *mut u8, flag1: u
         let pal_raw = unsafe { orig_rc.add(pal_off + 8).cast::<usize>().read_unaligned() };
         let src_palette_addr = match pal_tag {
             0 => pal_raw,
-            1 => pal_raw.wrapping_add(0x10),
+            1 => pal_raw.wrapping_add(0x40),
+            2 => pal_raw.wrapping_add(0x10),
             _ => return orig(theme_rc_ptr, flag1, flag2),
         };
         if !is_plausible_ptr(src_palette_addr) {

@@ -169,9 +169,9 @@ definePlugin({
 
     commands: [
         {
-            name: "spoiler",
+            name: "anonspoiler",
             description: "Toggle your spoiler",
-            usage: "/spoiler [true|false]",
+            usage: "/anonspoiler [true|false]",
             execute(ctx) {
                 const raw = ctx.args[0]?.toLowerCase();
                 if (raw === "true" || raw === "on" || raw === "1") {

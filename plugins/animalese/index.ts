@@ -39,12 +39,13 @@ const settings = definePluginSettings({
             { label: "High", value: "high", default: true },
             { label: "Medium", value: "med" },
             { label: "Low", value: "low" },
-            { label: "Lowest", value: "low" },
+            { label: "Lowest", value: "lowest" },
         ],
     },
 });
 
 const pendingTimers = new Set<number>();
+let activeChannelId: string | null = null;
 
 function clearPendingPlayback(): void {
     for (const id of pendingTimers) clearTimeout(id);
@@ -88,12 +89,37 @@ definePlugin({
     ],
     settings,
 
+    start() {
+        activeChannelId = null;
+    },
+
     stop() {
+        activeChannelId = null;
         clearPendingPlayback();
+    },
+
+    onBeforeMessageSend(channelId) {
+        if (channelId) activeChannelId = channelId;
+    },
+
+    onBeforeMessageEdit(channelId) {
+        if (channelId) activeChannelId = channelId;
+    },
+
+    onBeforeRestRequest(req) {
+        if (req.method === "GET" || req.method === "POST") {
+            const match = req.url.match(/\/channels\/([^/?#]+)\/(?:messages(?:\/[^/?#]+\/ack)?|typing)(?:\?|$)/);
+            if (match?.[1]) activeChannelId = match[1];
+        }
     },
 
     gateway: {
         MESSAGE_CREATE(data: Record<string, any>) {
+            const channelId = typeof data?.channel_id === "string" ? data.channel_id : "";
+            const currentChannelId =
+                (stores as { activeChannelId?: () => string | null | undefined }).activeChannelId?.() || activeChannelId;
+            if (!channelId || !currentChannelId || channelId !== currentChannelId) return;
+
             const content = typeof data?.content === "string" ? data.content : "";
             if (!content || data?.author?.bot) return;
             if (URL_PATTERN.test(content)) return;

@@ -424,7 +424,7 @@ function openLogsModal(filterOrQuery?: string | { channelId?: string; userId?: s
             for (let i = 0; i < visible.length; i++) {
                 const entry = visible[i];
                 const groupStart = isGroupStart(entry, visible[i - 1]);
-                const where = formatWhereFrom(entry);
+                const where = settings.store.ShowWhereMessageIsFrom ? formatWhereFrom(entry) : "";
                 const isDeleted = entry.kind === "deleted" || Boolean(entry.ghostPing);
                 const contentNodes: Equicord.UiNode[] = [];
 
@@ -912,6 +912,7 @@ const settings = definePluginSettings({
                     onConfirm() {
                         storage.set(LOGS_KEY, []);
                         recentCache.clear();
+                        loggedDeletedIds.clear();
                         native.showToast?.("Cleared MessageLoggerEnhanced logs.", "success");
                     },
                 });
@@ -1115,9 +1116,19 @@ definePlugin({
                         requires: "message",
                         onClick(event) {
                             if (!event.messageId) return;
-                            const removed = removePermanentLog(event.messageId);
+                            const mid = String(event.messageId);
+                            const loggedEntry = getLogs().find(e => e.id === mid);
+                            const cid = event.channelId ? String(event.channelId) : loggedEntry?.channelId;
+                            const removed = removePermanentLog(mid);
+                            loggedDeletedIds.delete(mid);
+                            if (cid) {
+                                messages.updateMessage(cid, mid, {
+                                    __equicordHidden: true,
+                                    __equicordClearMessageLogger: true,
+                                });
+                            }
                             native.showToast?.(
-                                removed > 0 ? `Permanently removed ${removed} log entry(ies).` : "No saved log entry found for this message.",
+                                removed > 0 ? `Permanently removed ${removed} log entry(ies).` : "Removed message from chat.",
                                 removed > 0 ? "success" : "info",
                             );
                         },
@@ -1206,6 +1217,19 @@ definePlugin({
     },
 
     gatewayBefore: {
+        MESSAGE_UPDATE(data: Record<string, any>) {
+            const id = data?.id ? String(data.id) : "";
+            if (!id || recentCache.has(id) || typeof data?.channel_id !== "string") return;
+            const fromStore = stores.message(data.channel_id, id);
+            if (fromStore) {
+                recentCache.set(id, extractCachedFromRaw(fromStore));
+                const maxCache = Number(settings.store.cacheLimit) || 0;
+                if (maxCache > 0 && recentCache.size > maxCache) {
+                    const firstKey = recentCache.keys().next().value;
+                    if (firstKey) recentCache.delete(firstKey);
+                }
+            }
+        },
         MESSAGE_DELETE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";
             const channelId = typeof data?.channel_id === "string" ? data.channel_id : undefined;

@@ -88,8 +88,13 @@ definePlugin({
                 let msg = stores.message(event.channelId, event.messageId);
                 if (!msg?.poll) {
                     try {
-                        const res = await RestAPI.get({ url: `/channels/${event.channelId}/messages/${event.messageId}` });
-                        if (res.ok) msg = res.body;
+                        const res = await RestAPI.get<Record<string, any>[]>({
+                            url: `/channels/${event.channelId}/messages`,
+                            query: { around: event.messageId, limit: 1 },
+                        });
+                        if (res.ok && Array.isArray(res.body)) {
+                            msg = res.body.find(m => m?.id === event.messageId);
+                        }
                     } catch { }
                 }
                 const poll = msg?.poll;

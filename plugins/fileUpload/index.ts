@@ -193,6 +193,10 @@ async function tryUploadUrlViaService(service: string, sourceUrl: string): Promi
         return resolved;
     }
 
+    if (service !== "catbox" && service !== "litterbox") {
+        throw new Error(`${getServiceLabel(service)} URL re-hosting is not implemented`);
+    }
+
     const useLitterbox = service === "litterbox";
     const endpoint = useLitterbox
         ? "https://litterbox.catbox.moe/resources/internals/api.php"
@@ -227,21 +231,25 @@ async function uploadRemoteUrl(sourceUrl: string): Promise<string | null> {
         return null;
     }
 
-    const selected = String(settings.store.serviceType || "catbox");
-    const candidates: string[] = [];
-    if (selected === "catbox" || selected === "litterbox" || selected === "sharex") {
-        candidates.push(selected);
+    const selected = String(settings.store.serviceType || "zipline");
+    const isImplemented = selected === "catbox" || selected === "litterbox" || selected === "sharex";
+    if (!isImplemented) {
+        native.showToast?.(
+            `FileUpload: ${getServiceLabel(selected)} is not implemented for URL uploads. Select Catbox, Litterbox, or ShareX instead.`,
+            "critical",
+        );
+        return null;
     }
-    if (!settings.store.disableFallbacks) {
+
+    const candidates: string[] = [selected];
+    if (!settings.store.disableFallbacks && selected !== "sharex") {
         const order = (settings.store.fallbackOrder || DEFAULT_FALLBACK_ORDER)
             .split(/[\n,]/)
             .map(s => s.trim())
             .filter(s => s === "catbox" || s === "litterbox");
-        for (const svc of order.length ? order : ["catbox", "litterbox"]) {
+        for (const svc of order) {
             if (!candidates.includes(svc)) candidates.push(svc);
         }
-    } else if (candidates.length === 0) {
-        candidates.push("catbox");
     }
 
     let lastError = "unknown error";
@@ -691,7 +699,9 @@ function handleChatButtonClick(): void {
             ? `Litterbox (${settings.store.litterboxExpiry})`
             : settings.store.serviceType === "sharex"
                 ? "ShareX Custom Uploader"
-                : "Catbox";
+                : settings.store.serviceType === "catbox"
+                    ? "Catbox"
+                    : serviceLabel;
         ui.modals.confirm({
             title: "FileUpload — Re-host Clipboard URL",
             body: `Upload this URL via ${hostNote}?\n\n${clip}\n\nSelected service: ${serviceLabel}${settings.store.serviceUrl ? ` (${settings.store.serviceUrl})` : ""}`,

@@ -268,7 +268,7 @@ fn pick(save: Option<&str>) -> Option<PathBuf> {
     {
         format!(
             "POSIX path of (choose file of type {{\"public.json\"}} default location POSIX file \"{}\")",
-            dir.display().to_string().replace('\"', "\\\"")
+            dir.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
         )
     } else {
         "POSIX path of (choose file of type {\"public.json\"})".to_owned()
@@ -348,20 +348,24 @@ fn keys(scope: Scope) -> impl Iterator<Item = (String, Literal)> {
 }
 
 fn import_json(json: serde_json::Value, scope: Scope) -> Result<(usize, usize), String> {
-    let mut extra = 0usize;
     if matches!(scope, Scope::All) {
         if let Some(ds) = json.get("dataStore") {
-            if let Ok(count) = datastore::import_entries(ds) {
-                extra += count;
-            }
-        }
-        if let Some(css) = json.get("quickCss").and_then(|v| v.as_str()) {
-            if !css.is_empty() && styles::set_quick_css(css).is_ok() {
-                extra += 1;
+            if !ds.is_array() {
+                return Err("dataStore backup must be an array of [key, value] pairs".to_owned());
             }
         }
     }
     let count = settings_model::import(&json, keys(scope)).map_err(|err| err.to_string())?;
+    let mut extra = 0usize;
+    if matches!(scope, Scope::All) {
+        if let Some(ds) = json.get("dataStore") {
+            extra += datastore::import_entries(ds)?;
+        }
+        if let Some(css) = json.get("quickCss").and_then(|v| v.as_str()) {
+            styles::set_quick_css(css)?;
+            extra += 1;
+        }
+    }
     Ok((count, extra))
 }
 
@@ -407,7 +411,7 @@ fn import_clipboard(_: &'static str) {
 fn copy_backup_clipboard(_: &'static str) {
     std::thread::spawn(|| {
         if let Err(unknown) = settings_model::known() {
-            report(unknown.to_owned());
+            notifications::show_with_kind(report(unknown.to_owned()), 3);
             return;
         }
         let text = build_export(Scope::All);
@@ -463,7 +467,7 @@ fn import_settings(scope: Scope) {
 fn export_settings(scope: Scope) {
     std::thread::spawn(move || {
         if let Err(unknown) = settings_model::known() {
-            report(unknown.to_owned());
+            notifications::show_with_kind(report(unknown.to_owned()), 3);
             return;
         }
         let name = match scope {

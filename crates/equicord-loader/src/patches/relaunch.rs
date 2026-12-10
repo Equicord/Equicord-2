@@ -98,10 +98,20 @@ pub fn request() {
     if REQUESTED.swap(true, Ordering::Relaxed) {
         return;
     }
+    let ld_preload = std::env::var_os("LD_PRELOAD");
     let mut command = std::process::Command::new("/bin/sh");
     command
-        .args(["-c", "while kill -0 \"$0\" 2>/dev/null; do sleep 0.1; done; exec \"$@\""])
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .env_remove("LD_PRELOAD")
+        .env_remove("EQUICORD_RELAUNCH_LD_PRELOAD")
+        .args([
+            "-c",
+            "i=0; while [ \"$i\" -lt 150 ] && kill -0 \"$0\" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; v=\"$EQUICORD_RELAUNCH_LD_PRELOAD\"; unset EQUICORD_RELAUNCH_LD_PRELOAD; if [ -n \"$v\" ]; then LD_PRELOAD=\"$v\" exec \"$@\"; else exec \"$@\"; fi",
+        ])
         .arg(std::process::id().to_string());
+    if let Some(preload) = ld_preload {
+        command.env("EQUICORD_RELAUNCH_LD_PRELOAD", preload);
+    }
     match (std::env::var_os("APPIMAGE"), std::env::current_exe()) {
         (Some(appimage), _) => command.arg(appimage).arg("--appimage-extract-and-run"),
         (None, Ok(exe)) => command.arg(exe),
@@ -140,13 +150,19 @@ pub fn request() {
     };
     let mut command = std::process::Command::new("/bin/sh");
     command
-        .args(["-c", "while kill -0 \"$0\" 2>/dev/null; do sleep 0.1; done; exec \"$@\""])
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .env_remove("LD_PRELOAD")
+        .env_remove("EQUICORD_RELAUNCH_DYLD")
+        .args([
+            "-c",
+            "i=0; while [ \"$i\" -lt 150 ] && kill -0 \"$0\" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; v=\"$EQUICORD_RELAUNCH_DYLD\"; unset EQUICORD_RELAUNCH_DYLD; if [ -n \"$v\" ]; then DYLD_INSERT_LIBRARIES=\"$v\" exec \"$@\"; else exec \"$@\"; fi",
+        ])
         .arg(std::process::id().to_string())
         .arg(exe)
         .args(std::env::args_os().skip(1))
         .env("DISCORD_DESKTOP_MALLOC_REEXEC", "1");
     if let Some(preload) = PRELOAD.get() {
-        command.env("DYLD_INSERT_LIBRARIES", preload);
+        command.env("EQUICORD_RELAUNCH_DYLD", preload);
     }
     match command.process_group(0).spawn() {
         // SAFETY: Phoenix quits normally on SIGTERM.

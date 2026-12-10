@@ -124,6 +124,7 @@ definePlugin({
         running = true;
         cleanups.push(
             ui.memberList.add("role-color-everywhere", {
+                header: true,
                 icon: "icons/PaintPalette.svg",
                 label: "Role Color Headers",
                 tooltip: "View or copy server role colors",

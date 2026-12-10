@@ -92,7 +92,7 @@ function updateHeaderButton(): void {
             ...meta,
             onClick: () => {
                 const switched = switchTheme("next");
-                if (!switched) {
+                if (!switched && !themeList.length) {
                     native.showToast?.("QuickThemeSwitcher: no themes found.", "info");
                 }
             },
@@ -106,30 +106,40 @@ function clearActiveStyle(): void {
     activeThemeId = null;
 }
 
-function applyTheme(theme: ThemeItem | null): void {
+function applyTheme(theme: ThemeItem | null): boolean {
     const seq = ++applySeq;
     clearActiveStyle();
     if (!theme) {
         updateHeaderButton();
-        return;
+        return true;
     }
 
     if (theme.type === "local") {
-        const css = styles.readTheme(theme.id);
-        if (css) {
-            removeActiveStyle = styles.register(ACTIVE_STYLE_ID, css);
-            activeThemeId = theme.id;
-            recordThemeRecent(theme.id);
+        let css = "";
+        try {
+            css = styles.readTheme(theme.id);
+        } catch {
+            updateHeaderButton();
+            native.showToast?.(`QuickThemeSwitcher: failed to read "${theme.name}".`, "danger");
+            return false;
         }
+        if (!css) {
+            updateHeaderButton();
+            native.showToast?.(`QuickThemeSwitcher: theme "${theme.name}" is empty or unreadable.`, "warning");
+            return false;
+        }
+        removeActiveStyle = styles.register(ACTIVE_STYLE_ID, css);
+        activeThemeId = theme.id;
+        recordThemeRecent(theme.id);
         updateHeaderButton();
-        return;
+        return true;
     }
 
     const cleanUrl = theme.id.replace(/^@(?:light|dark)\s+/, "");
     if (!cleanUrl.startsWith("https://")) {
         native.showToast?.(`QuickThemeSwitcher: online theme must use https://`, "warning");
         updateHeaderButton();
-        return;
+        return false;
     }
 
     activeThemeId = theme.id;
@@ -156,6 +166,7 @@ function applyTheme(theme: ThemeItem | null): void {
             updateHeaderButton();
             native.showToast?.(`QuickThemeSwitcher: failed to load "${theme.name}".`, "danger");
         });
+    return true;
 }
 
 function refreshThemeList(silent = false): void {
@@ -191,7 +202,7 @@ function switchTheme(direction: "next" | "prev"): ThemeItem | null {
                 : (currentIndex - 1 + themeList.length) % themeList.length;
     }
     const target = themeList[currentIndex];
-    applyTheme(target);
+    if (!applyTheme(target)) return null;
     native.showToast?.(`Switched theme: ${target.name}`, "success");
     return target;
 }
@@ -309,7 +320,11 @@ definePlugin({
                     const switched = switchTheme(arg);
                     messages.sendBotMessage(
                         ctx.channelId,
-                        switched ? `Applied theme "${switched.name}".` : "No themes found.",
+                        switched
+                            ? `Applied theme "${switched.name}".`
+                            : themeList.length
+                                ? "Failed to apply theme."
+                                : "No themes found.",
                     );
                 } else if (arg === "off" || arg === "disable") {
                     applyTheme(null);
@@ -318,8 +333,11 @@ definePlugin({
                     refreshThemeList(true);
                     const target = themeList[Math.max(0, currentIndex)];
                     if (target) {
-                        applyTheme(target);
-                        messages.sendBotMessage(ctx.channelId, `Enabled theme "${target.name}".`);
+                        const ok = applyTheme(target);
+                        messages.sendBotMessage(
+                            ctx.channelId,
+                            ok ? `Enabled theme "${target.name}".` : `Failed to enable theme "${target.name}".`,
+                        );
                     } else {
                         messages.sendBotMessage(ctx.channelId, "No themes found.");
                     }
@@ -355,8 +373,11 @@ definePlugin({
                         messages.sendBotMessage(ctx.channelId, `Theme "${ctx.rawArgs.trim()}" not found.`);
                     } else {
                         currentIndex = idx;
-                        applyTheme(themeList[idx]);
-                        messages.sendBotMessage(ctx.channelId, `Applied theme "${themeList[idx].name}".`);
+                        const ok = applyTheme(themeList[idx]);
+                        messages.sendBotMessage(
+                            ctx.channelId,
+                            ok ? `Applied theme "${themeList[idx].name}".` : `Failed to apply theme "${themeList[idx].name}".`,
+                        );
                     }
                 }
                 return { cancel: true };

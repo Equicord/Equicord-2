@@ -400,7 +400,10 @@ async function getAppAssetId(name: string): Promise<string | undefined> {
                 appAssetMap = map;
                 return map;
             })
-            .catch(() => new Map<string, string>());
+            .catch(() => {
+                appAssetLoadPromise = null;
+                return new Map<string, string>();
+            });
         const loaded = await appAssetLoadPromise;
         return loaded.get(name) ?? name;
     }
@@ -521,18 +524,22 @@ async function buildActivity(track: TrackData): Promise<Record<string, any>> {
 function pushPresence(activity: Record<string, any> | null, force = false): void {
     const sig = JSON.stringify(activity);
     if (!force && sig === lastSentSignature) return;
-    lastSentSignature = sig;
 
     const st = stores.status();
     const existing = Array.isArray(st?.activities)
         ? st.activities.filter(a => a?.application_id !== DISCORD_APP_ID)
         : [];
-    gateway.send(3, {
-        status: st?.status || "online",
-        since: null,
-        activities: activity ? [...existing, activity] : existing,
-        afk: false,
-    });
+    try {
+        gateway.send(3, {
+            status: st?.status || "online",
+            since: null,
+            activities: activity ? [...existing, activity] : existing,
+            afk: false,
+        });
+        lastSentSignature = sig;
+    } catch {
+        // Gateway may not be connected yet; retry on next poll.
+    }
 }
 
 async function updatePresence(): Promise<void> {

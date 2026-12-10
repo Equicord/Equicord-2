@@ -87,20 +87,32 @@ function getChannelLabel(channelId: string): string {
 function syncPhantomAccessory(): void {
     removeAccessory?.();
     removeAccessory = null;
-    if (!running || !settings.store.showPhantomMessages) return;
+    if (!running) return;
     const queue = loadQueue();
-    if (!queue.length) return;
     const next = queue[0];
+    ui.headerBar.update("scheduled-messages-view", {
+        label: queue.length ? `Scheduled (${queue.length})` : "View Scheduled Messages",
+        tooltip: next
+            ? `Scheduled (${queue.length}) · Next: ${safeFormatTime(next.sendAt)}${formatRemaining(next.sendAt)}`
+            : "View Scheduled Messages",
+        active: queue.length > 0,
+        color: queue.length > 0 ? "brand" : "default",
+    });
+    if (!settings.store.showPhantomMessages || !next) return;
+    const recent = stores.messages(next.channelId, 1);
+    const latestMsg = recent[recent.length - 1];
+    const latestId = typeof latestMsg?.id === "string" ? latestMsg.id : "";
+    if (!latestId) return;
     removeAccessory = ui.messageAccessories.add(
-        "scheduled-messages-phantom",
+        `scheduled-messages-phantom-${latestId}`,
         {
             icon: "icons/PaperClock.svg",
             label: `Scheduled (${queue.length}) · Next: ${safeFormatTime(next.sendAt)}${formatRemaining(next.sendAt)}`,
             tooltip: "Click to view scheduled messages",
-            channelId: next.channelId,
+            messageId: latestId,
             onClick: openViewScheduledModal,
         },
-        next.channelId,
+        latestId,
     );
 }
 
@@ -369,6 +381,23 @@ definePlugin({
         removeAccessory?.();
         removeAccessory = null;
         while (cleanups.length) cleanups.pop()?.();
+    },
+
+    gateway: {
+        MESSAGE_CREATE(msg: { channel_id?: string }) {
+            if (!settings.store.showPhantomMessages || !msg?.channel_id) return;
+            const next = loadQueue()[0];
+            if (next && next.channelId === msg.channel_id) {
+                syncPhantomAccessory();
+            }
+        },
+        MESSAGE_DELETE(data: { channel_id?: string }) {
+            if (!settings.store.showPhantomMessages || !data?.channel_id) return;
+            const next = loadQueue()[0];
+            if (next && next.channelId === data.channel_id) {
+                syncPhantomAccessory();
+            }
+        },
     },
 
     onBeforeMessageSend(channelId, message) {

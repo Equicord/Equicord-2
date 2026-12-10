@@ -31,10 +31,9 @@ pub fn record_profile_user(user_id: u64) {
 pub fn record_active_channel(channel_id: u64) {
     if is_snowflake(channel_id) {
         LAST_CHANNEL_ID.store(channel_id, Ordering::Relaxed);
-        if let Some(gid) = crate::api::state::channel_guild_id(channel_id) {
-            if is_snowflake(gid) {
-                LAST_GUILD_ID.store(gid, Ordering::Relaxed);
-            }
+        match crate::api::state::channel_guild_id(channel_id) {
+            Some(gid) if is_snowflake(gid) => LAST_GUILD_ID.store(gid, Ordering::Relaxed),
+            _ => LAST_GUILD_ID.store(0, Ordering::Relaxed),
         }
         crate::api::state::hydrate_channel_async(channel_id);
     }
@@ -62,11 +61,13 @@ pub fn record_hovered_message(message_id: u64, channel_id: u64, guild_id: u64) {
     } else if guild_id == u64::MAX {
         LAST_GUILD_ID.store(0, Ordering::Relaxed);
     } else if is_snowflake(channel_id) {
-        if let Some(gid) = crate::api::state::channel_guild_id(channel_id) {
-            if is_snowflake(gid) {
-                LAST_GUILD_ID.store(gid, Ordering::Relaxed);
-            }
+        match crate::api::state::channel_guild_id(channel_id) {
+            Some(gid) if is_snowflake(gid) => LAST_GUILD_ID.store(gid, Ordering::Relaxed),
+            _ if guild_id == 0 => LAST_GUILD_ID.store(0, Ordering::Relaxed),
+            _ => {}
         }
+    } else if guild_id == 0 {
+        LAST_GUILD_ID.store(0, Ordering::Relaxed);
     }
 }
 
@@ -321,7 +322,7 @@ pub fn list(slot: Option<&str>, target: Option<&str>) -> Value {
                 "id": e.id,
                 "owner": e.owner,
                 "meta": e.meta,
-                "hidden": is_hidden(&e.slot, &e.owner, &e.id),
+                "hidden": e.hidden,
             })
         })
         .collect();

@@ -176,6 +176,47 @@ function showRoleMembers(guildId: string, roleId: string, useModal: boolean): vo
     native.showToast?.(`Members in @${roleName} (${found.length}): ${preview}`);
 }
 
+function openRolePickerModal(guildId: string): void {
+    const roles = Array.from(getRolesMap(guildId).entries());
+    if (roles.length === 0) {
+        native.showToast?.("InRole: no cached roles found for this server.", "warning");
+        return;
+    }
+    const roleRows: Equicord.UiNode[] = roles.map(([roleId, roleName]) => ({
+        type: "row",
+        align: "center",
+        justify: "between",
+        gap: 8,
+        paddingX: 10,
+        paddingY: 6,
+        radius: 6,
+        hover: true,
+        action: `role:${roleId}`,
+        children: [
+            { type: "text", text: `@${roleName}`, size: 14, weight: 600, color: "text" },
+            { type: "text", text: roleId, size: 12, color: "muted" },
+        ],
+    }));
+    const modal = ui.modals.open({
+        title: `Select a Role (${roles.length})`,
+        size: "md",
+        body: {
+            type: "scroll",
+            id: "inrole-role-picker",
+            maxHeight: 400,
+            gap: 4,
+            paddingY: 4,
+            children: roleRows,
+        },
+        onAction(action) {
+            if (!action.startsWith("role:")) return;
+            const roleId = action.slice(5);
+            modal.close();
+            showRoleMembers(guildId, roleId, true);
+        },
+    });
+}
+
 definePlugin({
     name: "InRole",
     description: "Know who is in a role with the role context menu or /inrole command (read plugin info!)",
@@ -192,12 +233,16 @@ definePlugin({
                 icon: "icons/CircleInformation.svg",
                 onClick(event) {
                     const guildId = resolveGuildId(event.channelId, event.guildId);
-                    const roleId = event.target || event.value;
-                    if (!guildId || !roleId) {
+                    if (!guildId) {
                         native.showToast?.("InRole: select a role inside a server.", "warning");
                         return;
                     }
-                    showRoleMembers(guildId, String(roleId), true);
+                    const rawRoleId = typeof event.value === "string" ? event.value.trim() : "";
+                    if (/^\d{17,20}$/.test(rawRoleId)) {
+                        showRoleMembers(guildId, rawRoleId, true);
+                        return;
+                    }
+                    openRolePickerModal(guildId);
                 },
             }),
             ui.contextMenus.add("message", {

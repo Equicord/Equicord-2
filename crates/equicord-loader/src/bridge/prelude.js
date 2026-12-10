@@ -502,15 +502,20 @@
         } catch (error) {
             if (Array.isArray(target)) target.length = 0;
             else for (const key of Object.keys(target)) delete target[key];
-            Object.assign(target, before);
+            for (const [key, value] of Object.entries(before)) {
+                Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+            }
             throw error;
         }
     };
     const deep = (value, save) => value !== null && typeof value === "object"
         ? new Proxy(value, {
             // An array method changes several items, and only the array it leaves is saved.
-            get: (target, key) => Array.isArray(target) && ARRAY_CHANGERS.has(key)
-                ? (...args) => saved(target, () => target[key](...args), save)
+            get: (target, key, proxy) => Array.isArray(target) && ARRAY_CHANGERS.has(key)
+                ? (...args) => {
+                    const result = saved(target, () => target[key](...args), save);
+                    return result === target ? proxy : result;
+                }
                 : deep(target[key], save),
             set: (target, key, next) => saved(target, () => { target[key] = next; return true; }, save),
             deleteProperty: (target, key) => saved(target, () => delete target[key], save),

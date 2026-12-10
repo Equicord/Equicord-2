@@ -474,6 +474,59 @@ fn settings_have_types_defaults_and_change_handlers() {
 }
 
 #[test]
+fn a_value_stored_before_the_plugin_is_defined_is_refused_by_its_size_or_its_shape() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestEarly",
+        r#"
+        const T = equicord.OptionType;
+        const settings = equicord.definePluginSettings({ note: { type: T.STRING, default: "n" } });
+        const errors = [];
+        const attempt = change => { try { change() } catch (error) { errors.push(error.message) } };
+        attempt(() => { settings.store.note = "x".repeat(65537) });
+        attempt(() => { settings.store.note = "\ud800" });
+        attempt(() => { settings.store.note = "kept" });
+        equicord.definePlugin({ settings, start() { equicord.storage.set("out", { errors, note: settings.store.note }) } });
+        "#,
+    );
+    assert_eq!(
+        rig.storage("TestEarly")["out"],
+        json!({
+            "errors": [
+                "setting note was not saved: the text is over the size limit",
+                "setting note was not saved: the value could not be read as JSON",
+            ],
+            "note": "kept",
+        })
+    );
+}
+
+#[test]
+fn a_refused_change_leaves_every_key_of_a_stored_object_as_it_was() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestRestore",
+        r#"
+        const T = equicord.OptionType;
+        const settings = equicord.definePluginSettings({
+            data: { type: T.CUSTOM, default: JSON.parse('{"__proto__":{"x":1},"a":1}') },
+        });
+        equicord.definePlugin({ settings, start() {
+            const data = settings.store.data;
+            let refused = 0;
+            try { data.big = "x".repeat(70000) } catch { refused++ }
+            data.a = 2;
+            equicord.storage.set("out", { refused, json: JSON.stringify(settings.store.data) });
+        } });
+        "#,
+    );
+    assert_eq!(
+        rig.storage("TestRestore")["out"],
+        json!({ "refused": 1, "json": r#"{"__proto__":{"x":1},"a":2}"# })
+    );
+}
+
+#[test]
 fn a_setting_that_is_not_saved_throws_and_says_why() {
     let mut rig = Rig::new();
     rig.load(
@@ -502,6 +555,7 @@ fn a_setting_that_is_not_saved_throws_and_says_why() {
             attempt(() => settings.store.pairs.push(["only"]));
             attempt(() => { delete settings.store.data.n });
             attempt(() => settings.store.data.seen.push(2));
+            settings.store.data.seen.reverse().push("z");
             const found = settings.store.words.includes("a");
             equicord.storage.set("out", { errors, kept: [...kept], popped, found, after: { ...settings.store } });
         } });
@@ -526,7 +580,7 @@ fn a_setting_that_is_not_saved_throws_and_says_why() {
                 "mode": "a",
                 "words": ["y", "a"],
                 "pairs": [["k", "v"]],
-                "data": { "seen": ["s", 2] },
+                "data": { "seen": [2, "s", "z"] },
             },
         })
     );

@@ -253,7 +253,10 @@ fn visible_profile_sections() -> Vec<crate::api::extensions::ExtensionEntry> {
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_profile_popout_post(out: *mut u8) {
+extern "C" fn eq_profile_popout_post(out: *mut u8, user_id: u64) {
+    if crate::api::extensions::is_snowflake(user_id) {
+        crate::api::extensions::record_profile_user(user_id);
+    }
     if out.is_null() || !gpui::is_ready() {
         return;
     }
@@ -281,7 +284,10 @@ extern "C" fn eq_profile_popout_post(out: *mut u8) {
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_profile_modal_post(out: *mut [u64; 4]) {
+extern "C" fn eq_profile_modal_post(out: *mut [u64; 4], user_id: u64) {
+    if crate::api::extensions::is_snowflake(user_id) {
+        crate::api::extensions::record_profile_user(user_id);
+    }
     if out.is_null() || !gpui::is_ready() {
         return;
     }
@@ -321,14 +327,21 @@ core::arch::global_asm!(
     "_eq_profile_popout_entry:",
     "    stp x29, x30, [sp, #-32]!",
     "    mov x29, sp",
-    "    str x19, [sp, #16]",
+    "    stp x19, x20, [sp, #16]",
     "    mov x19, x8",
+    "    mov x20, #0",
+    "    cbz x0, 1f",
+    "    cmp x0, #0x10000",
+    "    b.lo 1f",
+    "    ldr x20, [x0, #0x2658]",
+    "1:",
     "    adrp x16, {pop_tramp}@PAGE",
     "    ldr x16, [x16, {pop_tramp}@PAGEOFF]",
     "    blr x16",
     "    mov x0, x19",
+    "    mov x1, x20",
     "    bl {pop_post}",
-    "    ldr x19, [sp, #16]",
+    "    ldp x19, x20, [sp, #16]",
     "    ldp x29, x30, [sp], #32",
     "    ret",
     ".globl _eq_profile_modal_entry",
@@ -336,14 +349,21 @@ core::arch::global_asm!(
     "_eq_profile_modal_entry:",
     "    stp x29, x30, [sp, #-32]!",
     "    mov x29, sp",
-    "    str x19, [sp, #16]",
+    "    stp x19, x20, [sp, #16]",
     "    mov x19, x8",
+    "    mov x20, #0",
+    "    cbz x0, 2f",
+    "    cmp x0, #0x10000",
+    "    b.lo 2f",
+    "    ldr x20, [x0, #0x2658]",
+    "2:",
     "    adrp x16, {mod_tramp}@PAGE",
     "    ldr x16, [x16, {mod_tramp}@PAGEOFF]",
     "    blr x16",
     "    mov x0, x19",
+    "    mov x1, x20",
     "    bl {mod_post}",
-    "    ldr x19, [sp, #16]",
+    "    ldp x19, x20, [sp, #16]",
     "    ldp x29, x30, [sp], #32",
     "    ret",
     pop_tramp = sym POPOUT_TRAMP,

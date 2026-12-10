@@ -103,8 +103,11 @@ fn short_label(entry: &crate::api::extensions::ExtensionEntry, max_chars: usize)
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_server_list_post(out: *mut [u64; 4]) {
-    if out.is_null() || !gpui::is_ready() {
+extern "C" fn eq_server_list_post(out: *mut [u64; 4], kind: u32) {
+    // Phoenix's special rail item renderer switches on `*(u32*)x2`:
+    //   0xc = "rail-add", 0xd = "rail-discover", 0xe = "rail-download".
+    // Only inject `server_list` extensions once on "rail-add" (0xc).
+    if kind != 0xc || out.is_null() || !gpui::is_ready() {
         return;
     }
     // SAFETY: `out` holds the initialized 32-byte `AnyElement` written by the guild rail button renderer.
@@ -181,14 +184,21 @@ core::arch::global_asm!(
     "_eq_server_list_entry:",
     "    stp x29, x30, [sp, #-32]!",
     "    mov x29, sp",
-    "    str x19, [sp, #16]",
+    "    stp x19, x20, [sp, #16]",
     "    mov x19, x8",
+    "    mov w20, #0",
+    "    cbz x2, 1f",
+    "    cmp x2, #0x10000",
+    "    b.lo 1f",
+    "    ldr w20, [x2]",
+    "1:",
     "    adrp x16, {tramp}@PAGE",
     "    ldr x16, [x16, {tramp}@PAGEOFF]",
     "    blr x16",
     "    mov x0, x19",
+    "    mov w1, w20",
     "    bl {post}",
-    "    ldr x19, [sp, #16]",
+    "    ldp x19, x20, [sp, #16]",
     "    ldp x29, x30, [sp], #32",
     "    ret",
     tramp = sym SERVER_LIST_TRAMP,

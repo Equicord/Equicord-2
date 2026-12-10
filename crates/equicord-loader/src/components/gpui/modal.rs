@@ -238,7 +238,7 @@ static VIEW_CLOSE_CALLBACK: CallbackVtable = CallbackVtable::new(on_view_close a
 static CLOSE_VIEW_CALLBACK: CallbackVtable = CallbackVtable::new(on_close_view as *const c_void);
 static PROFILE_CALLBACK: CallbackVtable = CallbackVtable::new(on_profile as *const c_void);
 
-unsafe extern "C" fn on_info(action: *const [usize; 3], _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
+unsafe extern "C-unwind" fn on_info(action: *const [usize; 3], _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
     // SAFETY: our GPUI closure captures a content handler and the &'static str it is called with.
     let (title, message) = unsafe {
         let [content, id, len] = *action;
@@ -262,8 +262,14 @@ unsafe extern "C" fn on_info(action: *const [usize; 3], _event: *const c_void, _
     };
     // SAFETY: update_entity leases the workspace and calls our closure with it and the app.
     unsafe {
-        let update: extern "C" fn(*mut c_void, *const u64, *const u8, usize, *mut &'static str, *const CallbackVtable) =
-            transmute(target);
+        let update: extern "C-unwind" fn(
+            *mut c_void,
+            *const u64,
+            *const u8,
+            usize,
+            *mut &'static str,
+            *const CallbackVtable,
+        ) = transmute(target);
         update(
             app,
             &id,
@@ -880,7 +886,7 @@ fn code_from(image: &Image, start: usize, end: usize) -> Option<Vec<Instruction>
     )
 }
 
-extern "C" fn detour_update_entity(
+extern "C-unwind" fn detour_update_entity(
     app: *mut c_void,
     entity_id: *const u64,
     type_name: *const u8,
@@ -906,10 +912,17 @@ extern "C" fn detour_update_entity(
     }
     let tramp = UPDATE_TRAMP.load(Ordering::Acquire);
     if tramp != 0 {
+        struct BusyGuard;
+        impl Drop for BusyGuard {
+            fn drop(&mut self) {
+                GPUI_BUSY_DEPTH.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         GPUI_BUSY_DEPTH.fetch_add(1, Ordering::AcqRel);
+        let _busy = BusyGuard;
         // SAFETY: `tramp` is the relocated original `App::update_entity` entry point.
         unsafe {
-            let orig: extern "C" fn(
+            let orig: extern "C-unwind" fn(
                 *mut c_void,
                 *const u64,
                 *const u8,
@@ -919,7 +932,6 @@ extern "C" fn detour_update_entity(
             ) = transmute(tramp);
             orig(app, entity_id, type_name, type_len, data, vtable);
         }
-        GPUI_BUSY_DEPTH.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -936,8 +948,14 @@ fn update_workspace(app: *mut c_void, data: *mut c_void, vtable: &'static Callba
     };
     // SAFETY: update_entity leases the workspace and calls the closure with it and the app.
     unsafe {
-        let update: extern "C" fn(*mut c_void, *const u64, *const u8, usize, *mut c_void, *const CallbackVtable) =
-            transmute(target);
+        let update: extern "C-unwind" fn(
+            *mut c_void,
+            *const u64,
+            *const u8,
+            usize,
+            *mut c_void,
+            *const CallbackVtable,
+        ) = transmute(target);
         update(app, &id, WORKSPACE_TYPE.as_ptr(), WORKSPACE_TYPE.len(), data, vtable);
     }
 }
@@ -1147,6 +1165,11 @@ unsafe fn synthesize_weak_workspace(app: *mut c_void) -> Option<[u8; 0x20]> {
     if strong == 0 || strong > 1_000_000 || weak_cnt == 0 || weak_cnt > 1_000_000 {
         return None;
     }
+    // Check parking_lot::RwLock writer bit at +0x10 before reading the Vec header at +0x20/+0x28.
+    let rwlock_state = unsafe { (&*ptr.add(2).cast::<AtomicUsize>()).load(Ordering::Acquire) };
+    if (rwlock_state & 0x8) != 0 {
+        return None;
+    }
     let vec_ptr = unsafe { ptr.add(4).read_unaligned() };
     let vec_len = unsafe { ptr.add(5).read_unaligned() };
     if vec_ptr < 0x1000_0000 || (vec_ptr & 7) != 0 || vec_len <= slot || vec_len > 10_000_000 {
@@ -1185,8 +1208,9 @@ unsafe extern "C" fn on_open_view(
     let Some(open) = api_slot(app, views.open) else { return };
     let mut weak = *WEAK.lock().unwrap_or_else(|err| err.into_inner());
     if weak[..16].iter().all(|&b| b == 0) {
+        // Use a transient synthesized handle without clobbering `WEAK`, so the real
+        // Settings-captured handle (with valid `TypeId`) always wins once visited.
         if let Some(synth) = unsafe { synthesize_weak_workspace(app) } {
-            *WEAK.lock().unwrap_or_else(|err| err.into_inner()) = synth;
             weak = synth;
         } else {
             return;

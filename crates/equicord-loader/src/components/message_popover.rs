@@ -67,24 +67,15 @@ pub fn locate_message_popover_render(image: &Image) -> Result<usize, String> {
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_message_popover_post(_out: *mut [u64; 4], msg_ctx: *const u8) {
-    // Passively capture live Discord snowflakes (guild_id@0x00, channel_id@0x70, message_id@0x80)
-    // so message context menus always have channel/guild/message context. When a specific row is
-    // actively hovered in `message_row`, preserve its exact hovered `message_id` instead of
-    // overwriting it with whichever row rendered last.
-    if !msg_ctx.is_null() && (msg_ctx as usize) >= 0x10000 {
-        // SAFETY: `msg_ctx` is Phoenix's 192-byte MessageActionContext passed as `x0`.
-        unsafe {
-            let guild_id = msg_ctx.cast::<u64>().read_unaligned();
-            let channel_id = msg_ctx.add(0x70).cast::<u64>().read_unaligned();
-            let message_id = if crate::components::message_row::hovered_message_id() == 0 {
-                msg_ctx.add(0x80).cast::<u64>().read_unaligned()
-            } else {
-                0
-            };
-            crate::api::extensions::record_hovered_message(message_id, channel_id, guild_id);
-        }
-    }
+extern "C" fn eq_message_popover_post(_out: *mut u8, ch_id: u64, msg_id: u64) {
+    // Passively capture live Discord snowflakes (channel_id@0x80, message_id@0x88) loaded
+    // before Phoenix moves `MessageActionContext` by value. When a specific row is actively
+    // hovered in `message_row`, preserve its exact hovered `message_id` instead of
+    // overwriting it with whichever row rendered last. Pass `guild_id = 0` so
+    // `record_hovered_message` resolves guild cleanly via `state::channel_guild_id(ch_id)`.
+    let hovered = crate::components::message_row::hovered_message_id();
+    let message_id = if hovered != 0 { hovered } else { msg_id };
+    crate::api::extensions::record_hovered_message(message_id, ch_id, 0);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -121,19 +112,28 @@ core::arch::global_asm!(
     ".globl _eq_message_popover_entry",
     ".p2align 2",
     "_eq_message_popover_entry:",
-    "    stp x29, x30, [sp, #-32]!",
+    "    stp x29, x30, [sp, #-48]!",
     "    mov x29, sp",
     "    stp x19, x20, [sp, #16]",
+    "    str x21, [sp, #32]",
     "    mov x19, x8",
-    "    mov x20, x0",
+    "    mov x20, #0",
+    "    mov x21, #0",
+    "    cbz x0, 1f",
+    "    cmp x0, #0x10000",
+    "    b.lo 1f",
+    "    ldp x20, x21, [x0, #0x80]",
+    "1:",
     "    adrp x16, {tramp}@PAGE",
     "    ldr x16, [x16, {tramp}@PAGEOFF]",
     "    blr x16",
     "    mov x0, x19",
     "    mov x1, x20",
+    "    mov x2, x21",
     "    bl {post}",
+    "    ldr x21, [sp, #32]",
     "    ldp x19, x20, [sp, #16]",
-    "    ldp x29, x30, [sp], #32",
+    "    ldp x29, x30, [sp], #48",
     "    ret",
     ".globl _eq_hover_bar_entry",
     ".p2align 2",

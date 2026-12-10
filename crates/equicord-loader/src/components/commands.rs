@@ -26,7 +26,7 @@ const COMMAND_SIZE: usize = 0x238;
 #[cfg(target_arch = "aarch64")]
 const FIRST_EQUICORD_ID: u8 = 32;
 #[cfg(target_arch = "aarch64")]
-const MAX_EQUICORD_COMMANDS: usize = 512;
+const MAX_EQUICORD_COMMANDS: usize = 220;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Targets {
@@ -211,7 +211,7 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
         };
         let desc = intern_str(&desc_text);
         let opts = option_for_usage(&cmd.usage);
-        let cmd_id = FIRST_EQUICORD_ID + (added % 220) as u8;
+        let cmd_id = FIRST_EQUICORD_ID + (added % MAX_EQUICORD_COMMANDS) as u8;
         combined.push(BuiltInCommand {
             gate_lo: 0,
             gate_hi: 0,

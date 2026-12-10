@@ -1869,14 +1869,14 @@ mod native {
         }
         let tag = out[0];
         let status = match tag {
-            0 | 1 => Some(*words.cast::<u8>().add(0x70).cast::<u16>()),
+            0 | 1 | 3 => Some(*words.cast::<u8>().add(0x70).cast::<u16>()),
             4 | 5 => Some(400),
             6 | 8 => Some(401),
             7 => Some(429),
             _ => None,
         };
         let mut text = String::new();
-        if tag <= 1 {
+        if matches!(tag, 0 | 1 | 3) {
             let mut body = [0u64; 13];
             let options = defaults(layout);
             #[cfg(target_arch = "aarch64")]

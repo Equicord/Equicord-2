@@ -234,12 +234,13 @@ pub fn locate_message_row_theme_resolve(image: &Image, row_render: usize) -> Res
 
 #[cfg(target_arch = "aarch64")]
 fn hash_row_theme_non_palette(orig_rc: *const u8, pal_off: usize, sec_off: usize, flag1_off: usize) -> u64 {
+    const ROW_THEME_RCBOX_SIZE: usize = 0x178;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |start: usize, end: usize| {
         if end <= start {
             return;
         }
-        // SAFETY: `orig_rc` is a live `RcBox<MessageRowTheme>` with fields up to `flag1_off + 2`.
+        // SAFETY: `orig_rc` is a live `RcBox<MessageRowTheme>` of size `0x178`.
         let slice = unsafe { core::slice::from_raw_parts(orig_rc.add(start), end - start) };
         for &b in slice {
             h ^= u64::from(b);
@@ -248,6 +249,7 @@ fn hash_row_theme_non_palette(orig_rc: *const u8, pal_off: usize, sec_off: usize
     };
     feed(0x10, pal_off);
     feed(sec_off + 0x10, flag1_off);
+    feed(flag1_off + 2, ROW_THEME_RCBOX_SIZE);
     h
 }
 

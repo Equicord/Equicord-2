@@ -68,12 +68,12 @@ static EQ_SECTION_PAGEIDS: [u8; PAGE_LABELS.len()] = {
 };
 
 #[cfg(target_arch = "x86_64")]
-extern "C" {
+extern "C-unwind" {
     fn eq_section_detour(out: usize, view: *mut u8, a: usize, b: usize, c: usize, d: usize) -> usize;
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" {
+extern "C-unwind" {
     fn eq_section_detour(view: *mut u8, a: usize, b: usize, c: usize, d: usize) -> usize;
 }
 
@@ -195,19 +195,31 @@ extern "C" fn eq_label_detour_arm64(page: u8, sret: *mut u8) -> crate::utils::ar
 
 // Run custom pages through the original's shared dev-page arm, then restore the
 // active page so each Equicord tab keeps its own identity.
-extern "C" fn eq_nav_detour(view: *mut u8, context: usize) {
+extern "C-unwind" fn eq_nav_detour(view: *mut u8, context: usize) {
     // SAFETY: the trampoline runs the original nav bridge with the same ABI, and
     // the settings locator found the active-page field it reads.
     unsafe {
-        let original: extern "C" fn(*mut u8, usize) = transmute(NAV_TRAMP.load(Ordering::Relaxed));
+        let original: extern "C-unwind" fn(*mut u8, usize) = transmute(NAV_TRAMP.load(Ordering::Relaxed));
         let active = view.add(PAGE_AT.load(Ordering::Relaxed));
         let page = *active;
         if !(FIRST_PAGE..END_PAGE).contains(&page) {
             return original(view, context);
         }
+        struct RestorePage {
+            active: *mut u8,
+            page: u8,
+        }
+        impl Drop for RestorePage {
+            fn drop(&mut self) {
+                // SAFETY: `active` remains valid for the duration of `eq_nav_detour`.
+                unsafe {
+                    *self.active = self.page;
+                }
+            }
+        }
         *active = 24;
+        let _restore = RestorePage { active, page };
         original(view, context);
-        *active = page;
     }
 }
 
@@ -251,7 +263,7 @@ extern "C" fn eq_page_name_detour(page: *const u8, formatter: usize) -> bool {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-extern "C" fn eq_section_render(
+extern "C-unwind" fn eq_section_render(
     sret: *mut u8,
     view: *mut u8,
     _a: usize,
@@ -264,7 +276,7 @@ extern "C" fn eq_section_render(
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_section_render(
+extern "C-unwind" fn eq_section_render(
     view: *mut u8,
     _a: usize,
     _b: usize,
@@ -366,8 +378,8 @@ extern "C" fn eq_capture_settings_scroll(handle_ptr: *const *mut usize) {
     //   +0x00: strong: Cell<usize>
     //   +0x08: weak: Cell<usize>
     //   +0x10: borrow: Cell<isize>
-    //   +0x30: bounds: Bounds<Pixels> (height at +0x3c)
-    //   +0x40: offset: Rc<RefCell<Point<Pixels>>> (offset.y at +0x1c)
+    //   +0x40: offset: Rc<RefCell<Point<Pixels>>> (borrow at +0x10, offset.y at +0x1c)
+    //   +0x50: bounds: Bounds<Pixels> (bounds.size.height at +0x5c)
     unsafe {
         let rc = *handle_ptr;
         if rc.is_null() || (rc as usize) < 0x10000 || (rc as usize) & 7 != 0 {
@@ -387,14 +399,18 @@ extern "C" fn eq_capture_settings_scroll(handle_ptr: *const *mut usize) {
         if offset_strong == 0 || offset_strong > 100_000 {
             return;
         }
-        if OUTER_SCROLL_RESET.swap(false, Ordering::AcqRel) {
+        let offset_borrow = *(offset_rc.add(0x10) as *const isize);
+        if offset_borrow == 0 && OUTER_SCROLL_RESET.swap(false, Ordering::AcqRel) {
             offset_rc.add(0x18).cast::<[f32; 2]>().write([0.0, 0.0]);
+        }
+        if offset_borrow < 0 {
+            return;
         }
         let raw_y = offset_rc.add(0x1c).cast::<f32>().read();
         if !raw_y.is_finite() {
             return;
         }
-        let raw_h = (rc as *const u8).add(0x3c).cast::<f32>().read();
+        let raw_h = (rc as *const u8).add(0x5c).cast::<f32>().read();
         let viewport_h = if raw_h.is_finite() && (240.0..=4000.0).contains(&raw_h) {
             raw_h
         } else {
@@ -721,14 +737,20 @@ fn arm64_section_plan(
                 rn,
                 imm,
                 flags: true,
-            } if imm < 0 => arm64::encode_cmp_imm(rn, ((-imm) as usize + s.entry) as u16, wide),
+            } if imm < 0 => u16::try_from((-imm) as usize + s.entry)
+                .ok()
+                .and_then(|next| arm64::encode_cmp_imm(rn, next, wide)),
             Ins::Add {
                 rd,
                 rn,
                 imm,
                 flags: false,
-            } if imm >= 0 => arm64::encode_add_imm(rd, rn, (imm as usize + s.entry) as u16),
-            Ins::Mov { rd, imm } => arm64::encode_movz(rd, (imm as usize + s.entry) as u16, wide),
+            } if imm >= 0 => u16::try_from(imm as usize + s.entry)
+                .ok()
+                .and_then(|next| arm64::encode_add_imm(rd, rn, next)),
+            Ins::Mov { rd, imm } => u16::try_from(imm as usize + s.entry)
+                .ok()
+                .and_then(|next| arm64::encode_movz(rd, next, wide)),
             _ => None,
         }
         .ok_or_else(|| format!("unsupported arm64 bound instruction at {at:#x}"))?;
@@ -1261,6 +1283,56 @@ mod tests {
             };
             assert_eq!(rn, rd);
             assert_eq!(page.wrapping_add(imm as usize), reloc);
+        }
+        let bound_writes: Vec<_> = plan
+            .iter()
+            .filter(|w| matches!(w.site, super::Site::Bound))
+            .collect();
+        assert_eq!(bound_writes.len(), sidebar.bounds.len());
+        for w in bound_writes {
+            let orig = arm64::decode(u32::from_le_bytes(w.original.as_slice().try_into().unwrap()), w.at);
+            let next = arm64::decode(u32::from_le_bytes(w.value.as_slice().try_into().unwrap()), w.at);
+            match (orig, next) {
+                (
+                    Ins::Add {
+                        rd: 31,
+                        rn: r0,
+                        imm: i0,
+                        flags: true,
+                    },
+                    Ins::Add {
+                        rd: 31,
+                        rn: r1,
+                        imm: i1,
+                        flags: true,
+                    },
+                ) => {
+                    assert_eq!(r0, r1);
+                    assert_eq!((-i1) as usize, (-i0) as usize + sidebar.entry);
+                }
+                (
+                    Ins::Add {
+                        rd: d0,
+                        rn: r0,
+                        imm: i0,
+                        flags: false,
+                    },
+                    Ins::Add {
+                        rd: d1,
+                        rn: r1,
+                        imm: i1,
+                        flags: false,
+                    },
+                ) => {
+                    assert_eq!((d0, r0), (d1, r1));
+                    assert_eq!(i1 as usize, i0 as usize + sidebar.entry);
+                }
+                (Ins::Mov { rd: d0, imm: i0 }, Ins::Mov { rd: d1, imm: i1 }) => {
+                    assert_eq!(d0, d1);
+                    assert_eq!(i1 as usize, i0 as usize + sidebar.entry);
+                }
+                other => panic!("unexpected arm64 bound rewrite at {:#x}: {other:?}", w.at),
+            }
         }
         let tests: Vec<_> = plan
             .iter()

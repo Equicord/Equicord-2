@@ -46,9 +46,9 @@ pub struct MixSpec {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ManaTheme {
-    pub base_tag: u64, // 0 = &'static StaticTheme (Clone/Drop no-op)
+    pub base_tag: u64, // 0 = &'static StaticTheme, 1 = Arc<StaticTheme> (+0x10)
     pub base_static_theme: *const StaticTheme,
-    pub palette_tag: u64, // 0 = &'static Palette (Clone/Drop no-op)
+    pub palette_tag: u64, // 0 = &'static Palette, 1 = Arc<StaticTheme> (+0x40), 2 = Arc<Palette> (+0x10)
     pub palette_ptr: *const Palette,
     pub secondary_tag: usize, // usize::MAX (-1) = None (Clone/Drop no-op)
     pub secondary_ptr: usize,
@@ -558,14 +558,18 @@ fn build_deleted_text_theme(active: *const ManaTheme) -> *mut ManaTheme {
         return core::ptr::null_mut();
     }
     let is_light = src.base_theme == 1;
-    let mut custom_static = unsafe { *src.base_static_theme };
-    let actual_palette_ptr = if src.palette_tag == 0 {
-        src.palette_ptr
-    } else if src.palette_tag == 1 {
-        unsafe { src.palette_ptr.cast::<u8>().add(0x10).cast::<Palette>() }
-    } else {
-        return core::ptr::null_mut();
+    let actual_base_ptr = match src.base_tag {
+        0 => src.base_static_theme,
+        1 => unsafe { src.base_static_theme.cast::<u8>().add(0x10).cast::<StaticTheme>() },
+        _ => return core::ptr::null_mut(),
     };
+    let actual_palette_ptr = match src.palette_tag {
+        0 => src.palette_ptr,
+        1 => unsafe { src.palette_ptr.cast::<u8>().add(0x40).cast::<Palette>() },
+        2 => unsafe { src.palette_ptr.cast::<u8>().add(0x10).cast::<Palette>() },
+        _ => return core::ptr::null_mut(),
+    };
+    let mut custom_static = unsafe { *actual_base_ptr };
     let src_palette = unsafe { *actual_palette_ptr };
     custom_static.palette = build_deleted_text_palette(src_palette, is_light);
 
@@ -607,8 +611,8 @@ fn deleted_text_theme(active: *const ManaTheme, rev_key: u64) -> *const ManaThem
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn mana_theme_current_detour(app: *const c_void) -> *const ManaTheme {
-    let orig_fn: extern "C" fn(*const c_void) -> *const ManaTheme =
+extern "C-unwind" fn mana_theme_current_detour(app: *const c_void) -> *const ManaTheme {
+    let orig_fn: extern "C-unwind" fn(*const c_void) -> *const ManaTheme =
         unsafe { core::mem::transmute(CURRENT_TRAMP.load(Ordering::Acquire)) };
     let orig = orig_fn(app);
     let orig_is_light = !orig.is_null() && unsafe { (*orig).base_theme == 1 };

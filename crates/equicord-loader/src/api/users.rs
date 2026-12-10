@@ -488,7 +488,7 @@ pub fn get(id: u64) -> Option<Value> {
         let base = guard[0];
         let lookup: extern "C" fn(usize, *const u64) -> usize = std::mem::transmute(store.lookup);
         let mut record = lookup(base + store.users, &id);
-        if record == 0 && ((base + store.current) as *const u32).read_unaligned() != 2 {
+        if record == 0 && ((base + store.current) as *const u64).read_unaligned() != 2 {
             record = base + store.current;
         }
         let user = (record != 0 && ((record + ID) as *const u64).read_unaligned() == id).then(|| {

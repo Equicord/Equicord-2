@@ -64,19 +64,25 @@ pub fn toggle() -> bool {
 }
 
 extern "C" fn bitfield_detour(settings: *mut c_void) -> u64 {
+    let orig: extern "C" fn(*mut c_void) -> u64 = unsafe { std::mem::transmute(BITS_TRAMP.load(Ordering::Acquire)) };
     if PENDING.swap(false, Ordering::Relaxed) {
         let resolve_addr = RESOLVE.load(Ordering::Relaxed);
         if resolve_addr != 0 {
             let resolve: extern "C" fn(*mut c_void) -> *mut u8 = unsafe { std::mem::transmute(resolve_addr) };
-            let record = resolve(settings);
+            let mut record = resolve(settings);
+            if record.is_null() {
+                let _ = orig(settings);
+                record = resolve(settings);
+            }
             if !record.is_null() {
                 // SAFETY: byte 5 of the settings record holds the devtools flag in bit 0;
                 // the resolver returned a valid record, so the field is mapped.
                 unsafe { *record.add(5) ^= 1 };
+            } else {
+                PENDING.store(true, Ordering::Relaxed);
             }
         }
     }
-    let orig: extern "C" fn(*mut c_void) -> u64 = unsafe { std::mem::transmute(BITS_TRAMP.load(Ordering::Acquire)) };
     orig(settings)
 }
 

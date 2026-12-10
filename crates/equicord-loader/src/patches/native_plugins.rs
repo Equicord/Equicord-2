@@ -30,10 +30,10 @@
 // Zero hex byte patterns: every target is anchored by unique string literals,
 // panic `Location`s, ADRP+ADD xrefs, vtable slots, and deterministic call-graph hops.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::api::settings_model;
@@ -87,15 +87,17 @@ static HEADER_BAR_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static USER_AREA_PANEL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static RESOLVE_FONT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_AUDIO_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static LOAD_BUNDLED_SOUND_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static FONT_LOADER_ENABLED: AtomicBool = AtomicBool::new(false);
 static FONT_LOADER_CODE: AtomicBool = AtomicBool::new(false);
-static FONT_LOADER_FAMILY_PTR: AtomicUsize = AtomicUsize::new(0);
-static FONT_LOADER_FAMILY_LEN: AtomicUsize = AtomicUsize::new(0);
-static FONT_INTERNED: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
+static FONT_LOADER_FAMILY: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
+static FONT_INTERNED: Mutex<Option<HashMap<String, &'static &'static str>>> = Mutex::new(None);
 static FONT_REGISTERED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-// Live-patchable `mov w8, #0x43480000` (200.0f32) addresses for VolumeBooster.
-static VOL_CLAMP_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+// Live-patchable `mov w8, #0x43480000` (200.0f32) addresses for VolumeBooster:
+// UI sliders operate in perceptual %, while backend voice setters clamp linear amplitude %.
+static VOL_PERCEPTUAL_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static VOL_AMPLITUDE_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 // Live-patchable `fmov s1, #2.0` (`0x1e201001`) addresses for UnlockedAvatarZoom.
 static ZOOM_CLAMP_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 // Live-patchable `(addr, orig_word, enabled_word)` for CleanerChannelGroups.
@@ -660,7 +662,8 @@ extern "C" fn no_rpc_poll_detour(fut: *mut c_void, cx: *mut c_void) -> u8 {
 pub struct VolumeBoosterTargets {
     pub amp_to_perceptual_f32: usize,
     pub amp_to_perceptual_inner: usize,
-    pub clamp_mov_sites: Vec<usize>,
+    pub perceptual_sites: Vec<usize>,
+    pub amplitude_sites: Vec<usize>,
 }
 
 pub fn locate_volume_booster(image: &Image) -> Result<VolumeBoosterTargets, String> {
@@ -673,7 +676,8 @@ pub fn locate_volume_booster(image: &Image) -> Result<VolumeBoosterTargets, Stri
 
     let mut amp_f32 = None;
     let mut amp_inner = None;
-    let mut clamp_sites = Vec::new();
+    let mut perceptual_sites = Vec::new();
+    let mut amplitude_sites = Vec::new();
 
     for slider_for in slider_fns {
         let Some((s_start, s_end)) = image.function_bounds(slider_for) else {
@@ -681,7 +685,7 @@ pub fn locate_volume_booster(image: &Image) -> Result<VolumeBoosterTargets, Stri
         };
         // Also check direct `mov w8, #0x43480000` (200.0f32) inside the popover/slider itself.
         if let Some(mov_pc) = find_mov_w8_200f(image, s_start, s_end) {
-            clamp_sites.push(mov_pc);
+            perceptual_sites.push(mov_pc);
         }
         for (_, callee) in image.calls_in(s_start, s_end) {
             let Some((cs, ce)) = image.function_bounds(callee) else {
@@ -689,7 +693,7 @@ pub fn locate_volume_booster(image: &Image) -> Result<VolumeBoosterTargets, Stri
             };
             // Layer 1: UI slider builder containing `mov w8, #0x43480000` (200.0f32).
             if let Some(mov_pc) = find_mov_w8_200f(image, cs, ce) {
-                clamp_sites.push(mov_pc);
+                perceptual_sites.push(mov_pc);
             }
             // Layer 2: `amplitude_to_perceptual_f32` (tiny 9-insn wrapper with `mov x8, #0x4069000000000000` + 1 `bl`).
             if ce - cs <= 0x30 {
@@ -715,7 +719,72 @@ pub fn locate_volume_booster(image: &Image) -> Result<VolumeBoosterTargets, Stri
         }
     }
 
-    // Layer 3: direct 1-hop anchors to `set_local_volume` and `set_stream_volume` backend clamps.
+    let (Some(amp_to_perceptual_f32), Some(amp_to_perceptual_inner)) = (amp_f32, amp_inner) else {
+        return Err("amplitude_to_perceptual_f32 not found from USER_VOLUME".to_owned());
+    };
+
+    // Layer 2b: `stream-volume-slider` perceptual 200.0f32 UI sites (render, drag setter, keyboard handler),
+    // excluding the global Output Volume slider (which calls neither `perceptual_to_amplitude_f32` nor
+    // references `"stream-volume-slider"`).
+    for stream_render in functions_referencing(image, b"stream-volume-slider") {
+        if let Some((ss, se)) = image.function_bounds(stream_render) {
+            if let Some(mov_pc) = find_mov_w8_200f(image, ss, se) {
+                perceptual_sites.push(mov_pc);
+            }
+        }
+    }
+
+    let is_perc_to_amp_wrapper = |cand: usize| -> bool {
+        if cand == amp_to_perceptual_f32 {
+            return false;
+        }
+        let Some((cs, ce)) = image.function_bounds(cand) else {
+            return false;
+        };
+        if ce - cs > 0x30 {
+            return false;
+        }
+        let calls = image.calls_in(cs, ce);
+        calls.len() == 1 && calls[0].1.abs_diff(amp_to_perceptual_inner) <= 0x1000
+    };
+
+    let sb_callees: HashSet<usize> = functions_referencing(image, b"soundboard_volume_setting")
+        .into_iter()
+        .flat_map(|f| external_callees_of(image, f))
+        .collect();
+    let sm_callees: HashSet<usize> = functions_referencing(image, b"soundmoji_volume_setting")
+        .into_iter()
+        .flat_map(|f| external_callees_of(image, f))
+        .collect();
+    let mut perc_to_amp = sb_callees
+        .intersection(&sm_callees)
+        .copied()
+        .find(|&f| is_perc_to_amp_wrapper(f));
+    if perc_to_amp.is_none() {
+        if let Some((_, ae)) = image.function_bounds(amp_to_perceptual_f32) {
+            if is_perc_to_amp_wrapper(ae) {
+                perc_to_amp = Some(ae);
+            }
+        }
+    }
+    if let Some(p2a) = perc_to_amp {
+        let mut callers: Vec<usize> = image
+            .call_refs(p2a)
+            .into_iter()
+            .filter_map(|site| image.function_start(site))
+            .collect();
+        callers.sort_unstable();
+        callers.dedup();
+        for caller in callers {
+            if let Some((cs, ce)) = image.function_bounds(caller) {
+                if let Some(mov_pc) = find_mov_w8_200f(image, cs, ce) {
+                    perceptual_sites.push(mov_pc);
+                }
+            }
+        }
+    }
+
+    // Layer 3: direct 1-hop anchors to `set_local_volume` and `set_stream_volume` backend amplitude clamps.
     for anchor in [
         b"discord_desktop_voice::voice::user_volume::slider_for::{{closure}}::{{closure}}".as_slice(),
         b"discord_desktop_voice::voice::stream_volume::send_pending::{{closure}}".as_slice(),
@@ -735,7 +804,7 @@ pub fn locate_volume_booster(image: &Image) -> Result<VolumeBoosterTargets, Stri
                     for (_, set_vol) in image.calls_in(ps, pe) {
                         if let Some((vs, ve)) = image.function_bounds(set_vol) {
                             if let Some(mov_pc) = find_mov_w8_200f(image, vs, ve) {
-                                clamp_sites.push(mov_pc);
+                                amplitude_sites.push(mov_pc);
                             }
                         }
                     }
@@ -744,21 +813,22 @@ pub fn locate_volume_booster(image: &Image) -> Result<VolumeBoosterTargets, Stri
         }
     }
 
-    clamp_sites.sort_unstable();
-    clamp_sites.dedup();
-    let (Some(amp_to_perceptual_f32), Some(amp_to_perceptual_inner)) = (amp_f32, amp_inner) else {
-        return Err("amplitude_to_perceptual_f32 not found from USER_VOLUME".to_owned());
-    };
-    if clamp_sites.len() < 3 {
+    perceptual_sites.sort_unstable();
+    perceptual_sites.dedup();
+    amplitude_sites.sort_unstable();
+    amplitude_sites.dedup();
+    if perceptual_sites.len() < 4 || amplitude_sites.len() < 2 {
         return Err(format!(
-            "expected >=3 VolumeBooster 200.0f32 clamp sites (UI + local + stream), found {}",
-            clamp_sites.len()
+            "expected >=4 perceptual and >=2 amplitude VolumeBooster clamp sites, found {} perceptual and {} amplitude",
+            perceptual_sites.len(),
+            amplitude_sites.len(),
         ));
     }
     Ok(VolumeBoosterTargets {
         amp_to_perceptual_f32,
         amp_to_perceptual_inner,
-        clamp_mov_sites: clamp_sites,
+        perceptual_sites,
+        amplitude_sites,
     })
 }
 
@@ -775,6 +845,17 @@ fn volume_boost_max_percent() -> f32 {
     ((200.0 * mult / 100.0).round() as f32 * 100.0).clamp(200.0, 1000.0)
 }
 
+/// Convert a perceptual volume ceiling (`200..=1000%`) into the matching linear amplitude ceiling
+/// encoded as the upper 16 bits of an IEEE-754 `f32` for `movz w8, #hi16, lsl #16` (rounded up so
+/// the backend never under-clamps the slider max; `0x4348` = `200.0f32` when disabled).
+fn volume_boost_amplitude_hi16(enabled: bool, max_pct: f32) -> u32 {
+    if !enabled {
+        return 0x4348;
+    }
+    let amp = (100.0 * 10f64.powf((f64::from(max_pct) / 100.0 - 1.0) * 6.0 / 20.0)) as f32;
+    (amp.to_bits().saturating_add(0xffff) >> 16).min(0x7f7f)
+}
+
 extern "C" fn amp_to_perceptual_detour(amp: f32) -> f32 {
     let inner = AMP_TO_PERC_INNER.load(Ordering::Relaxed);
     if inner != 0 && settings_model::get_or("plugins.VolumeBooster.enabled", false) {
@@ -788,14 +869,23 @@ extern "C" fn amp_to_perceptual_detour(amp: f32) -> f32 {
 }
 
 fn apply_volume_clamps() {
+    let enabled = settings_model::get_or("plugins.VolumeBooster.enabled", false);
     let max_f32 = volume_boost_max_percent();
-    let hi16 = (max_f32.to_bits() >> 16) as u32;
-    let insn = 0x52a0_0008u32 | (hi16 << 5); // movz w8, #hi16, lsl #16
-    let bytes = insn.to_le_bytes();
-    let sites = VOL_CLAMP_SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for addr in sites {
+
+    let perc_hi16 = (max_f32.to_bits() >> 16) as u32;
+    let perc_bytes = (0x52a0_0008u32 | (perc_hi16 << 5)).to_le_bytes(); // movz w8, #hi16, lsl #16
+    let perc_sites = VOL_PERCEPTUAL_SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for addr in perc_sites {
         // SAFETY: each site is a verified `movz w8, #hi16, lsl #16` immediate load in host __TEXT.
-        let _ = unsafe { crate::utils::sys::write_code(addr, &bytes) };
+        let _ = unsafe { crate::utils::sys::write_code(addr, &perc_bytes) };
+    }
+
+    let amp_hi16 = volume_boost_amplitude_hi16(enabled, max_f32);
+    let amp_bytes = (0x52a0_0008u32 | (amp_hi16 << 5)).to_le_bytes(); // movz w8, #hi16, lsl #16
+    let amp_sites = VOL_AMPLITUDE_SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for addr in amp_sites {
+        // SAFETY: each site is a verified `movz w8, #hi16, lsl #16` immediate load in host __TEXT.
+        let _ = unsafe { crate::utils::sys::write_code(addr, &amp_bytes) };
     }
 }
 
@@ -2074,13 +2164,18 @@ extern "C" fn mac_open_url_detour(platform: *const c_void, url_ptr: *const u8, u
     f(platform, url_ptr, url_len);
 }
 
-extern "C" fn platform_open_url_detour(url_ptr: *const u8, url_len: usize) -> *mut c_void {
+extern "C" fn platform_open_url_detour(
+    this: *const c_void,
+    url_ptr: *const u8,
+    url_len: usize,
+) -> *mut c_void {
     if should_block_middle_click_url(url_ptr, url_len) {
         return std::ptr::null_mut();
     }
     let orig = PLATFORM_OPEN_URL_TRAMP.load(Ordering::Acquire);
-    let f: extern "C" fn(*const u8, usize) -> *mut c_void = unsafe { std::mem::transmute(orig) };
-    f(url_ptr, url_len)
+    let f: extern "C" fn(*const c_void, *const u8, usize) -> *mut c_void =
+        unsafe { std::mem::transmute(orig) };
+    f(this, url_ptr, url_len)
 }
 
 // ---------------------------------------------------------------------------
@@ -3032,7 +3127,24 @@ pub fn locate_collapsible_ui(image: &Image) -> Result<CollapsibleUiTargets, Stri
 
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
-extern "C" fn eq_try_collapse_any(out: *mut u8, panel_kind: u32) -> u32 {
+extern "C" fn eq_try_collapse_any(out: *mut u8) -> u32 {
+    if out.is_null() || !gpui::is_ready() {
+        return 0;
+    }
+    if !settings_model::get_or("plugins.CollapsibleUI.enabled", false)
+        || !settings_model::get_or("plugins.CollapsibleUI.channelListCollapsed", false)
+    {
+        return 0;
+    }
+    // `SidebarNav` returns a `0x20`-byte `AnyElement` in `x8`.
+    let g = Gpui;
+    g.into_any(g.div(), out);
+    1
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_try_collapse_div(out: *mut u8, panel_kind: u32) -> u32 {
     if out.is_null() || !gpui::is_ready() {
         return 0;
     }
@@ -3041,29 +3153,13 @@ extern "C" fn eq_try_collapse_any(out: *mut u8, panel_kind: u32) -> u32 {
     }
     let key = match panel_kind {
         0 => "plugins.CollapsibleUI.guildBarCollapsed",
-        1 => "plugins.CollapsibleUI.channelListCollapsed",
+        1 => "plugins.CollapsibleUI.headerBarCollapsed",
         _ => return 0,
     };
     if !settings_model::get_or(key, false) {
         return 0;
     }
-    let g = Gpui;
-    g.into_any(g.div(), out);
-    1
-}
-
-#[cfg(target_arch = "aarch64")]
-#[no_mangle]
-extern "C" fn eq_try_collapse_header_div(out: *mut u8) -> u32 {
-    if out.is_null() || !gpui::is_ready() {
-        return 0;
-    }
-    if !settings_model::get_or("plugins.CollapsibleUI.enabled", false)
-        || !settings_model::get_or("plugins.CollapsibleUI.headerBarCollapsed", false)
-    {
-        return 0;
-    }
-    // `ChannelHeader` returns a `0x88`-byte `gpui::Div` directly in `x8` (NOT `AnyElement`).
+    // Both `GuildRail::render` and `ChannelHeader` return a `0x88`-byte `gpui::Div` directly in `x8`.
     let div = std::mem::ManuallyDrop::new(Gpui.div());
     unsafe {
         core::ptr::copy_nonoverlapping((&*div as *const gpui::Div).cast::<u8>(), out, 0x88);
@@ -3130,7 +3226,7 @@ core::arch::global_asm!(
     "    stp x2, x8, [sp, #32]",
     "    mov x0, x8",
     "    mov w1, #0",
-    "    bl _eq_try_collapse_any",
+    "    bl _eq_try_collapse_div",
     "    cbnz w0, 1f",
     "    ldp x2, x8, [sp, #32]",
     "    ldp x0, x1, [sp, #16]",
@@ -3149,7 +3245,6 @@ core::arch::global_asm!(
     "    stp x0, x1, [sp, #16]",
     "    stp x2, x8, [sp, #32]",
     "    mov x0, x8",
-    "    mov w1, #1",
     "    bl _eq_try_collapse_any",
     "    cbnz w0, 1f",
     "    ldp x2, x8, [sp, #32]",
@@ -3171,7 +3266,8 @@ core::arch::global_asm!(
     "    stp x4, x5, [sp, #48]",
     "    str x8, [sp, #64]",
     "    mov x0, x8",
-    "    bl _eq_try_collapse_header_div",
+    "    mov w1, #1",
+    "    bl _eq_try_collapse_div",
     "    cbnz w0, 1f",
     "    ldr x8, [sp, #64]",
     "    ldp x4, x5, [sp, #48]",
@@ -3274,15 +3370,16 @@ mod coretext_fonts {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn intern_font_family(family: &str) -> &'static str {
+fn intern_font_family(family: &str) -> &'static &'static str {
     let mut guard = FONT_INTERNED.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if let Some(&s) = map.get(family) {
         return s;
     }
-    let leaked: &'static str = Box::leak(family.to_owned().into_boxed_str());
-    map.insert(family.to_owned(), leaked);
-    leaked
+    let leaked_str: &'static str = Box::leak(family.to_owned().into_boxed_str());
+    let leaked_ref: &'static &'static str = Box::leak(Box::new(leaked_str));
+    map.insert(family.to_owned(), leaked_ref);
+    leaked_ref
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -3388,12 +3485,12 @@ fn sync_font_loader_state() {
     FONT_LOADER_CODE.store(code, Ordering::Relaxed);
     if enabled && !family.is_empty() {
         let interned = intern_font_family(&family);
-        FONT_LOADER_FAMILY_PTR.store(interned.as_ptr() as usize, Ordering::Release);
-        FONT_LOADER_FAMILY_LEN.store(interned.len(), Ordering::Release);
+        FONT_LOADER_FAMILY.store((interned as *const &'static str).cast_mut(), Ordering::Release);
         FONT_LOADER_ENABLED.store(true, Ordering::Release);
         ensure_google_font_registered(family);
     } else {
         FONT_LOADER_ENABLED.store(false, Ordering::Release);
+        FONT_LOADER_FAMILY.store(std::ptr::null_mut(), Ordering::Release);
     }
 }
 
@@ -3429,24 +3526,29 @@ extern "C" fn resolve_font_detour(text_system: *const c_void, font: *const [u8; 
     let orig = RESOLVE_FONT_TRAMP.load(Ordering::Acquire);
     let f: extern "C" fn(*const c_void, *const [u8; 48]) -> usize = unsafe { std::mem::transmute(orig) };
     if FONT_LOADER_ENABLED.load(Ordering::Acquire) && !font.is_null() {
-        let ptr = FONT_LOADER_FAMILY_PTR.load(Ordering::Acquire);
-        let len = FONT_LOADER_FAMILY_LEN.load(Ordering::Acquire);
-        if ptr != 0 && len > 0 {
-            let bytes = unsafe { *font };
-            let family_bytes: [u8; 24] = bytes[0..24].try_into().unwrap();
-            if let Some(fam) = read_gpui_shared_str(&family_bytes) {
-                let is_ui_font = fam.eq_ignore_ascii_case("gg sans");
-                let is_code_font = FONT_LOADER_CODE.load(Ordering::Relaxed)
-                    && (fam.eq_ignore_ascii_case("gg sans mono") || fam.eq_ignore_ascii_case("monospace"));
-                if is_ui_font || is_code_font {
-                    // Stack-local bitwise copy of `Font` with `SharedString::Static` family.
-                    // Never dropped here so borrowed `Arc`s at +0x18/+0x20 keep exact refcounts.
-                    let mut patched = bytes;
-                    patched[0..8].fill(0);
-                    patched[0] = 24; // SharedString::Static
-                    patched[8..16].copy_from_slice(&ptr.to_le_bytes());
-                    patched[16..24].copy_from_slice(&len.to_le_bytes());
-                    return f(text_system, &patched);
+        let fam_slot = FONT_LOADER_FAMILY.load(Ordering::Acquire);
+        if !fam_slot.is_null() {
+            // SAFETY: `fam_slot` points to an immutable leaked `&'static str` published with Release.
+            let target_family: &'static str = unsafe { *fam_slot };
+            let ptr = target_family.as_ptr() as usize;
+            let len = target_family.len();
+            if ptr != 0 && len > 0 {
+                let bytes = unsafe { *font };
+                let family_bytes: [u8; 24] = bytes[0..24].try_into().unwrap();
+                if let Some(fam) = read_gpui_shared_str(&family_bytes) {
+                    let is_ui_font = fam.eq_ignore_ascii_case("gg sans");
+                    let is_code_font = FONT_LOADER_CODE.load(Ordering::Relaxed)
+                        && (fam.eq_ignore_ascii_case("gg sans mono") || fam.eq_ignore_ascii_case("monospace"));
+                    if is_ui_font || is_code_font {
+                        // Stack-local bitwise copy of `Font` with `SharedString::Static` family.
+                        // Never dropped here so borrowed `Arc`s at +0x18/+0x20 keep exact refcounts.
+                        let mut patched = bytes;
+                        patched[0..8].fill(0);
+                        patched[0] = 24; // SharedString::Static
+                        patched[8..16].copy_from_slice(&ptr.to_le_bytes());
+                        patched[16..24].copy_from_slice(&len.to_le_bytes());
+                        return f(text_system, &patched);
+                    }
                 }
             }
         }
@@ -3460,7 +3562,13 @@ extern "C" fn resolve_font_detour(text_system: *const c_void, font: *const [u8; 
 //      `api::audio` for `CustomSounds` URL rewrites and `NotificationVolume` scaling)
 // ---------------------------------------------------------------------------
 
-pub fn locate_native_audio(image: &Image) -> Result<usize, String> {
+#[derive(Debug, Clone, Copy)]
+pub struct NativeAudioTargets {
+    pub play_bundled_core: usize,
+    pub load_bundled_sound: usize,
+}
+
+pub fn locate_native_audio(image: &Image) -> Result<NativeAudioTargets, String> {
     let voice_fns = functions_referencing(image, b"voice sound: off");
     if voice_fns.len() != 1 {
         return Err(format!("play_voice_sound not unique ({} matches)", voice_fns.len()));
@@ -3537,10 +3645,106 @@ pub fn locate_native_audio(image: &Image) -> Result<usize, String> {
     }
     hits.sort_unstable();
     hits.dedup();
-    match hits[..] {
-        [target] => Ok(target),
-        _ => Err(format!("play_bundled_core not unique ({} matches)", hits.len())),
+    let [play_bundled_core] = hits[..] else {
+        return Err(format!("play_bundled_core not unique ({} matches)", hits.len()));
+    };
+
+    // Locate `load_bundled_sound` structurally: shared direct callee of `play_voice_sound`,
+    // `play_notification_sound`, and the callers of `play_bundled_core` that formats `sounds/{}.mp3`.
+    let mut core_caller_callees = HashSet::new();
+    for site in image.call_refs(play_bundled_core) {
+        if let Some(caller) = image.function_start(site) {
+            for c in external_callees_of(image, caller) {
+                core_caller_callees.insert(c);
+            }
+        }
     }
+    let mut load_hits = Vec::new();
+    for f in s0.into_iter().filter(|f| core_caller_callees.contains(f)) {
+        let Some((fs, fe)) = image.function_bounds(f) else {
+            continue;
+        };
+        let formats_bundled_mp3 = adrp_add_targets(image, fs, fe).into_iter().any(|(_, target)| {
+            image.read(target, 32).is_some_and(|raw| {
+                raw.windows(7).any(|w| w == b"sounds/") && raw.windows(4).any(|w| w == b".mp3")
+            })
+        });
+        if formats_bundled_mp3 {
+            load_hits.push(f);
+        }
+    }
+    load_hits.sort_unstable();
+    load_hits.dedup();
+    let [load_bundled_sound] = load_hits[..] else {
+        return Err(format!(
+            "load_bundled_sound not unique ({} matches)",
+            load_hits.len()
+        ));
+    };
+
+    Ok(NativeAudioTargets {
+        play_bundled_core,
+        load_bundled_sound,
+    })
+}
+
+thread_local! {
+    static LAST_REMAPPED_SOUND: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _eq_load_bundled_sound_entry",
+    ".p2align 2",
+    "_eq_load_bundled_sound_entry:",
+    "    mov x2, x8",
+    "    b _eq_load_bundled_sound_detour",
+    ".globl _eq_call_load_bundled_tramp",
+    ".p2align 2",
+    "_eq_call_load_bundled_tramp:",
+    "    mov x16, x3",
+    "    mov x8, x2",
+    "    br x16",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn eq_load_bundled_sound_entry();
+    fn eq_call_load_bundled_tramp(
+        name_ptr: *const u8,
+        name_len: usize,
+        sret: *mut c_void,
+        tramp: usize,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+unsafe extern "C" fn eq_load_bundled_sound_detour(
+    name_ptr: *const u8,
+    name_len: usize,
+    sret: *mut c_void,
+) {
+    let tramp = LOAD_BUNDLED_SOUND_TRAMP.load(Ordering::Acquire);
+    LAST_REMAPPED_SOUND.with(|slot| *slot.borrow_mut() = None);
+    let name = if !name_ptr.is_null() && name_len > 0 && name_len <= 128 {
+        std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len)).ok()
+    } else {
+        None
+    };
+    if let Some(orig_name) = name {
+        if let Some(mapped) = crate::api::audio::resolve_bundled_remap(orig_name) {
+            eq_call_load_bundled_tramp(mapped.as_ptr(), mapped.len(), sret, tramp);
+            // `Option<Cow<[u8]>>` encodes `None` with discriminant `-2` (`!1usize`) at `[sret + 0]`.
+            if !sret.is_null() && *(sret as *const usize) != !1usize {
+                LAST_REMAPPED_SOUND.with(|slot| {
+                    *slot.borrow_mut() = Some((orig_name.to_owned(), mapped));
+                });
+                return;
+            }
+        }
+    }
+    eq_call_load_bundled_tramp(name_ptr, name_len, sret, tramp);
 }
 
 unsafe extern "C" fn play_bundled_core_detour(
@@ -3555,6 +3759,7 @@ unsafe extern "C" fn play_bundled_core_detour(
 ) {
     let orig: unsafe extern "C" fn(*const u8, usize, *mut u8, u8, u64, u64, *mut u8, f32) =
         std::mem::transmute(NATIVE_AUDIO_TRAMP.load(Ordering::Acquire));
+    let loaded_remap = LAST_REMAPPED_SOUND.with(|slot| slot.borrow_mut().take());
     if route == 2 {
         orig(name_ptr, name_len, bytes, route, id_present, id_val, fallback_bytes, volume);
         return;
@@ -3578,7 +3783,12 @@ unsafe extern "C" fn play_bundled_core_detour(
         orig(name_ptr, name_len, bytes, 2, id_present, id_val, fallback_bytes, 0.0);
         return;
     }
-    let (out_ptr, out_len) = match resolved.remapped_name.as_deref() {
+    // Only substitute the cache-key `name` when `load_bundled_sound` actually loaded the matching
+    // remapped MP3 bytes; never substitute `name` without matching bytes (which poisons the cache).
+    let matched_remap = loaded_remap
+        .as_ref()
+        .and_then(|(orig_name, mapped)| (Some(orig_name.as_str()) == name).then_some(mapped.as_str()));
+    let (out_ptr, out_len) = match matched_remap {
         Some(mapped) if !mapped.is_empty() => (mapped.as_ptr(), mapped.len()),
         _ => (name_ptr, name_len),
     };
@@ -3590,7 +3800,7 @@ unsafe extern "C" fn play_bundled_core_detour(
         id_present,
         id_val,
         fallback_bytes,
-        (resolved.volume as f32).clamp(0.0, 1.0),
+        (resolved.volume as f32).clamp(0.0, 2.0),
     );
 }
 
@@ -3701,13 +3911,17 @@ pub fn install(image: &Image) -> Vec<String> {
             } {
                 Ok(h) => {
                     std::mem::forget(h);
-                    *VOL_CLAMP_SITES.lock().unwrap_or_else(|e| e.into_inner()) = targets.clamp_mov_sites.clone();
+                    *VOL_PERCEPTUAL_SITES.lock().unwrap_or_else(|e| e.into_inner()) =
+                        targets.perceptual_sites.clone();
+                    *VOL_AMPLITUDE_SITES.lock().unwrap_or_else(|e| e.into_inner()) =
+                        targets.amplitude_sites.clone();
                     apply_volume_clamps();
                     settings_model::on_change(on_volume_setting_change);
                     lines.push(format!(
-                        "VolumeBooster: hooked amp_to_perceptual at {:#x} ({} clamp sites)",
+                        "VolumeBooster: hooked amp_to_perceptual at {:#x} ({} perceptual + {} amplitude clamp sites)",
                         targets.amp_to_perceptual_f32 - image.base,
-                        targets.clamp_mov_sites.len(),
+                        targets.perceptual_sites.len(),
+                        targets.amplitude_sites.len(),
                     ));
                 }
                 Err(e) => lines.push(format!("VolumeBooster: hook failed: {e}")),
@@ -4196,21 +4410,28 @@ pub fn install(image: &Image) -> Vec<String> {
     }
 
     match locate_native_audio(image) {
-        Ok(target) => match unsafe {
-            Hook::install(
-                target,
-                play_bundled_core_detour as *const () as usize,
-                &NATIVE_AUDIO_TRAMP,
-            )
+        Ok(targets) => match unsafe {
+            Hook::install_all(&[
+                (
+                    targets.load_bundled_sound,
+                    eq_load_bundled_sound_entry as *const () as usize,
+                    &LOAD_BUNDLED_SOUND_TRAMP,
+                ),
+                (
+                    targets.play_bundled_core,
+                    play_bundled_core_detour as *const () as usize,
+                    &NATIVE_AUDIO_TRAMP,
+                ),
+            ])
         } {
-            Ok(h) => {
-                std::mem::forget(h);
+            Ok(()) => {
                 lines.push(format!(
-                    "NativeAudio: hooked play_bundled_core at {:#x} (CustomSounds + NotificationVolume)",
-                    target - image.base
+                    "NativeAudio: hooked load_bundled_sound at {:#x} and play_bundled_core at {:#x} (CustomSounds + NotificationVolume)",
+                    targets.load_bundled_sound - image.base,
+                    targets.play_bundled_core - image.base,
                 ));
             }
-            Err(e) => lines.push(format!("NativeAudio: hook failed: {e}")),
+            Err((idx, e)) => lines.push(format!("NativeAudio: hook {idx} failed: {e}")),
         },
         Err(e) => lines.push(format!("NativeAudio: {e}")),
     }
@@ -4263,7 +4484,8 @@ mod tests {
         assert!(rpc > image.base);
         assert!(vol.amp_to_perceptual_f32 > image.base);
         assert!(vol.amp_to_perceptual_inner > image.base);
-        assert!(vol.clamp_mov_sites.len() >= 3);
+        assert!(vol.perceptual_sites.len() >= 4);
+        assert!(vol.amplitude_sites.len() >= 2);
         assert!(krisp > image.base);
         assert!(zoom.slider_max_site > image.base && zoom.set_zoom_max_site > image.base);
         assert_ne!(zoom.slider_max_site, zoom.set_zoom_max_site);
@@ -4294,7 +4516,20 @@ mod tests {
         assert!(collapse.header_bar > image.base);
         assert!(collapse.user_area > image.base);
         assert!(font_loader > image.base);
-        assert!(native_audio > image.base);
+        assert!(native_audio.play_bundled_core > image.base);
+        assert!(native_audio.load_bundled_sound > image.base);
+        assert_ne!(native_audio.play_bundled_core, native_audio.load_bundled_sound);
+    }
+
+    #[test]
+    fn encodes_volume_booster_amplitude_clamps() {
+        assert_eq!(volume_boost_amplitude_hi16(false, 200.0), 0x4348);
+        assert_eq!(volume_boost_amplitude_hi16(false, 1000.0), 0x4348);
+        assert_eq!(volume_boost_amplitude_hi16(true, 200.0), 0x4348);
+        let amp_400 = f32::from_bits(volume_boost_amplitude_hi16(true, 400.0) << 16);
+        assert!(amp_400 >= 794.0 && amp_400 <= 800.0, "400% -> {amp_400}");
+        let amp_1000 = f32::from_bits(volume_boost_amplitude_hi16(true, 1000.0) << 16);
+        assert!(amp_1000 >= 50_118.0 && amp_1000 <= 50_500.0, "1000% -> {amp_1000}");
     }
 
     #[test]

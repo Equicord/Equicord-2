@@ -19,9 +19,11 @@ struct PlayerEntry {
     speed: f64,
     looping: bool,
     child: Arc<Mutex<Option<Child>>>,
+    generation: Arc<AtomicU64>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static PLAYERS: Mutex<Option<HashMap<u64, PlayerEntry>>> = Mutex::new(None);
 static VOLUME_SCALES: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
 static URL_REWRITES: Mutex<Option<Vec<(String, String, String)>>> = Mutex::new(None);
@@ -335,6 +337,18 @@ pub fn resolve_bundled(name: &str, volume: f64) -> BundledResolution {
     resolve_bundled_with(name, volume, soundpack.as_deref(), override_entry.as_ref())
 }
 
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn resolve_bundled_remap(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let resolved = resolve_bundled(name, 1.0);
+    if resolved.custom_url.is_some() || resolved.volume <= 0.0 {
+        return None;
+    }
+    resolved.remapped_name.filter(|mapped| !mapped.is_empty() && mapped != name)
+}
+
 pub fn resolve_global(url: &str, volume: f64) -> (String, f64) {
     let mut resolved_url = url.to_owned();
     if let Ok(g) = URL_REWRITES.lock() {
@@ -358,6 +372,33 @@ pub fn resolve_global(url: &str, volume: f64) -> (String, f64) {
     (resolved_url, resolved_vol.clamp(0.0, 2.0))
 }
 
+fn ensure_cached_audio(url: &str) -> Option<std::path::PathBuf> {
+    let dir = crate::home().join("cache").join("audio");
+    let _ = std::fs::create_dir_all(&dir);
+    let hash = hash_url(url);
+    let ext = audio_ext(url);
+    let path = dir.join(format!("{hash:016x}.{ext}"));
+    if !path.exists() {
+        let bytes = crate::api::rest::download_https(url)?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{hash:016x}.{ext}.{}.{seq}.tmp", std::process::id()));
+        if std::fs::write(&tmp, bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if !path.exists() {
+                return None;
+            }
+        }
+    }
+    Some(path)
+}
+
 /// Non-blocking one-shot playback of a cached `https://` audio URL at `volume`
 /// (used by the native Phoenix sound-player hook when `CustomSounds` rewrites a built-in sound).
 pub fn play_oneshot(url: &str, volume: f64) {
@@ -367,17 +408,9 @@ pub fn play_oneshot(url: &str, volume: f64) {
     }
     let vol = volume.clamp(0.0, 2.0);
     std::thread::spawn(move || {
-        let dir = crate::home().join("cache").join("audio");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("{:016x}.{}", hash_url(&url), audio_ext(&url)));
-        if !path.exists() {
-            let Some(bytes) = crate::api::rest::download_https(&url) else {
-                return;
-            };
-            if bytes.is_empty() || std::fs::write(&path, bytes).is_err() {
-                return;
-            }
-        }
+        let Some(path) = ensure_cached_audio(&url) else {
+            return;
+        };
         if let Ok(mut child) = spawn_os_player(&path, vol, 1.0) {
             let _ = child.wait();
         }
@@ -453,6 +486,7 @@ pub fn create(owner: &str, url: &str, volume: f64, speed: f64, looping: bool) ->
         speed: speed.clamp(0.25, 4.0),
         looping,
         child: Arc::new(Mutex::new(None)),
+        generation: Arc::new(AtomicU64::new(0)),
     };
     with_players(|m| {
         m.insert(id, entry);
@@ -507,6 +541,7 @@ pub fn play(owner: &str, id: u64, override_url: Option<&str>, override_volume: O
     let speed = override_speed.unwrap_or(snapshot.speed).clamp(0.25, 4.0);
     let looping = snapshot.looping;
 
+    let play_gen = snapshot.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     kill_child(&snapshot.child);
 
     #[cfg(test)]
@@ -531,38 +566,42 @@ pub fn play(owner: &str, id: u64, override_url: Option<&str>, override_volume: O
     }
 
     let child_slot = snapshot.child.clone();
+    let gen_counter = snapshot.generation.clone();
     std::thread::spawn(move || {
-        let dir = crate::home().join("cache").join("audio");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("{:016x}.{}", hash_url(&url), audio_ext(&url)));
-        if !path.exists() {
-            let Some(bytes) = crate::api::rest::download_https(&url) else {
-                return;
-            };
-            if bytes.is_empty() || std::fs::write(&path, bytes).is_err() {
-                return;
-            }
-        }
+        let Some(path) = ensure_cached_audio(&url) else {
+            return;
+        };
 
         loop {
-            let spawned = spawn_os_player(&path, volume, speed);
-            let Ok(child) = spawned else {
+            if gen_counter.load(Ordering::Acquire) != play_gen {
+                break;
+            }
+            let Ok(mut child) = spawn_os_player(&path, volume, speed) else {
                 break;
             };
-            let pid_stored = {
-                if let Ok(mut g) = child_slot.lock() {
-                    *g = Some(child);
+            let stored = match child_slot.lock() {
+                Ok(mut g) if gen_counter.load(Ordering::Acquire) == play_gen => {
+                    if let Some(mut old) = g.replace(child) {
+                        let _ = old.kill();
+                        let _ = old.wait();
+                    }
                     true
-                } else {
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
                     false
                 }
             };
-            if !pid_stored {
+            if !stored {
                 break;
             }
             // Wait for playback completion without holding the lock across the whole wait.
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
+                if gen_counter.load(Ordering::Acquire) != play_gen {
+                    return;
+                }
                 let done = match child_slot.lock() {
                     Ok(mut g) => match g.as_mut() {
                         Some(c) => match c.try_wait() {
@@ -635,10 +674,13 @@ fn spawn_os_player(path: &std::path::Path, volume: f64, speed: f64) -> std::io::
 }
 
 pub fn stop(owner: &str, id: u64) -> bool {
-    let slot = with_players(|m| {
-        m.get(&id).filter(|p| p.owner == owner).map(|p| p.child.clone())
+    let target = with_players(|m| {
+        m.get(&id)
+            .filter(|p| p.owner == owner)
+            .map(|p| (p.child.clone(), p.generation.clone()))
     });
-    if let Some(slot) = slot {
+    if let Some((slot, generation)) = target {
+        generation.fetch_add(1, Ordering::AcqRel);
         kill_child(&slot);
         true
     } else {
@@ -655,6 +697,7 @@ pub fn delete(owner: &str, id: u64) -> bool {
         }
     });
     if let Some(entry) = removed {
+        entry.generation.fetch_add(1, Ordering::AcqRel);
         kill_child(&entry.child);
         true
     } else {
@@ -691,16 +734,17 @@ pub fn list() -> Value {
 
 pub fn clear_owner(owner: &str) {
     clear_rules(owner);
-    let to_kill: Vec<Arc<Mutex<Option<Child>>>> = with_players(|m| {
+    let to_kill: Vec<(Arc<Mutex<Option<Child>>>, Arc<AtomicU64>)> = with_players(|m| {
         let ids: Vec<u64> = m
             .iter()
             .filter_map(|(id, p)| (p.owner == owner).then_some(*id))
             .collect();
         ids.into_iter()
-            .filter_map(|id| m.remove(&id).map(|p| p.child))
+            .filter_map(|id| m.remove(&id).map(|p| (p.child, p.generation)))
             .collect()
     });
-    for slot in to_kill {
+    for (slot, generation) in to_kill {
+        generation.fetch_add(1, Ordering::AcqRel);
         kill_child(&slot);
     }
 }

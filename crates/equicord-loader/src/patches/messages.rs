@@ -447,7 +447,7 @@ extern "C" fn edit(
             });
             if is_cancelled {
                 log("messages: refused cancelled send at HTTP layer");
-                *out = [1, &REFUSED as *const FutureVtable as usize];
+                out.write([&REFUSED as *const FutureVtable as usize; 2]);
                 return true;
             }
             let flags = FLAGGED.lock().ok().and_then(|mut flagged| {

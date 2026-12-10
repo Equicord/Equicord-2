@@ -748,7 +748,7 @@ extern "C" fn eq_submenu_call_detour(action: *const SubmenuAction, out: *mut Raw
     // SAFETY: `out` is Phoenix's sret buffer for `Vec<MenuEntry>`.
     unsafe {
         (*out).cap = 0;
-        (*out).ptr = core::ptr::null_mut();
+        (*out).ptr = core::ptr::NonNull::<MenuEntry>::dangling().as_ptr().cast();
         (*out).len = 0;
     }
     let item_new = MENU_ITEM_NEW.load(Ordering::Relaxed);
@@ -1567,14 +1567,23 @@ extern "C" fn record_channel_menu_id(channel_id: u64) {
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn record_user_menu_ids(user_id: u64, _a1: usize, _a2: usize, opts_ptr: *const u64) {
+extern "C" fn record_user_menu_ids(user_id: u64, a1: usize, a2: usize, opts_ptr: *const u64) {
     extensions::record_profile_user(user_id);
+    if a1 == 1 && extensions::is_snowflake(a2 as u64) {
+        extensions::record_active_guild(a2 as u64);
+    }
     if !opts_ptr.is_null() && (opts_ptr as usize) > 0x10000 {
-        // SAFETY: `opts_ptr` is `&UserContextMenuOptions`; `*(opts_ptr) == 1` => `Some(channel_id)` at `+8`.
-        let tag = unsafe { *opts_ptr };
-        if tag == 1 {
-            let ch_id = unsafe { *opts_ptr.add(1) };
-            extensions::record_active_channel(ch_id);
+        // SAFETY: `opts_ptr` is `&UserContextMenuOptions`, holding 5 cascaded
+        // `Option<ChannelId>` `(tag, id)` qword pairs at `+0x00, +0x10, +0x20, +0x30, +0x40`.
+        for idx in [0usize, 2, 4, 6, 8] {
+            let tag = unsafe { *opts_ptr.add(idx) };
+            if tag == 1 {
+                let ch_id = unsafe { *opts_ptr.add(idx + 1) };
+                if extensions::is_snowflake(ch_id) {
+                    extensions::record_active_channel(ch_id);
+                    break;
+                }
+            }
         }
     }
 }

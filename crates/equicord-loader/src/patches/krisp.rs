@@ -184,12 +184,17 @@ extern "system" fn map_view_detour(
         )
     };
     if status >= 0 && covers && !base.is_null() {
+        let start = if section_offset.is_null() {
+            0
+        } else {
+            (unsafe { *section_offset }) as u64
+        };
         let size = if view_size.is_null() {
             0
         } else {
             (unsafe { *view_size }) as u64
         };
-        if off + 2 <= start + size {
+        if start <= off && off + 2 <= start.saturating_add(size) {
             let addr = unsafe { *base } as usize + (off - start) as usize;
             let bytes = (ORIGINAL_FLAGS.load(Ordering::Relaxed) as u16).to_le_bytes();
             // SAFETY: the view is copy-on-write, so this restores the original flags
@@ -221,12 +226,15 @@ pub fn install() -> String {
         return "krisp: section calls not found".to_owned();
     }
     // SAFETY: both have relocatable syscall-stub prologues; detours match their ABI.
-    let cs = unsafe { Hook::install(create, create_section_detour as *const () as usize, &CS_TRAMP) };
-    let mv = unsafe { Hook::install(map, map_view_detour as *const () as usize, &MV_TRAMP) };
-    match (cs, mv) {
-        (Ok(_), Ok(_)) => {
+    match unsafe {
+        Hook::install_all(&[
+            (create, create_section_detour as *const () as usize, &CS_TRAMP),
+            (map, map_view_detour as *const () as usize, &MV_TRAMP),
+        ])
+    } {
+        Ok(()) => {
             format!("krisp: section-hash spoof installed (flags {orig:#06x} at {off:#x})")
         }
-        (c, m) => format!("krisp: hook failed (create={:?} map={:?})", c.err(), m.err()),
+        Err((idx, err)) => format!("krisp: hook {idx} failed: {err}"),
     }
 }

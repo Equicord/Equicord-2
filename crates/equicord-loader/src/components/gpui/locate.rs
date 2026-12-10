@@ -1996,6 +1996,8 @@ fn sidebar_arm64(image: &Image, developer_mode: usize, icons: &[&str]) -> Result
                 continue;
             }
 
+            let mut matched = false;
+
             // End-offset pattern: `adrp xDst; add xDst, xDst, #off; add xEnd, xDst, #0x180`.
             if let [(_, Ins::Adrp { rd, .. }), (_, Ins::Add {
                 rd: base,
@@ -2010,13 +2012,12 @@ fn sidebar_arm64(image: &Image, developer_mode: usize, icons: &[&str]) -> Result
             }), ..] = after_site.as_slice()
             {
                 if *rn == *rd && *end_rn == *base && *imm as usize == SECTIONS * ENTRY {
-                    table_starts.push(site);
                     bounds.push(Bound { at: *end_pc, limit: (SECTIONS * ENTRY) as u32 });
-                    continue;
+                    matched = true;
                 }
             }
 
-            // Gear menu countdown pattern: `mov wCnt, #0x180` + `mov wFF, #0xff` + `subs xCnt, xCnt, #0x40`.
+            // Countdown pattern: `mov wCnt, #0x180` + `mov wFF, #0xff` + `sub[s] xCnt, xCnt, #0x40`.
             let countdown = after_site.iter().find_map(|&(pc, ins)| match ins {
                 Ins::Mov { rd, imm } if imm as usize == SECTIONS * ENTRY => Some((pc, rd)),
                 _ => None,
@@ -2030,18 +2031,21 @@ fn sidebar_arm64(image: &Image, developer_mode: usize, icons: &[&str]) -> Result
                             rd,
                             rn,
                             imm,
-                            flags: true
+                            flags: _
                         } if rd == cnt_reg && rn == cnt_reg && (-imm) as usize == ENTRY
                     )
                 });
                 if has_ff && has_step {
-                    table_starts.push(site);
                     bounds.push(Bound { at: cnt_pc, limit: (SECTIONS * ENTRY) as u32 });
-                    continue;
+                    matched = true;
                 }
             }
 
-            native_starts.push(site);
+            if matched {
+                table_starts.push(site);
+            } else {
+                native_starts.push(site);
+            }
         }
     }
 

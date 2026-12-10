@@ -391,7 +391,7 @@ const GRAN: usize = 0x10000;
 fn candidates_near(near: usize, taken: Option<(usize, usize)>) -> impl Iterator<Item = usize> {
     let (below, above) = match taken {
         Some((base, size)) if (base..base.saturating_add(size)).contains(&near) => {
-            (base.saturating_sub(GRAN), base.saturating_add(size))
+            (base.saturating_sub(1), base.saturating_add(size))
         }
         Some(_) | None => (near, near),
     };
@@ -461,18 +461,43 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn memory_near_an_address_is_within_reach_and_never_handed_out_twice() {
-        use super::{alloc_exec_near, REACH};
-        let near = super::alloc_exec(64);
-        assert_ne!(near, 0);
+    fn near_candidates_start_at_the_first_boundaries_outside_the_image() {
+        use super::candidates_near;
+        let first = |near, image| candidates_near(near, Some(image)).take(2).collect::<Vec<_>>();
+        assert_eq!(
+            first(0x1_4000_8010, (0x1_4000_8000, 0x1000)),
+            [0x1_4000_0000, 0x1_4001_0000]
+        );
+        assert_eq!(
+            first(0x1_4000_0000, (0x1_4000_0000, 0x2_0000)),
+            [0x1_3fff_0000, 0x1_4002_0000]
+        );
+        assert_eq!(
+            first(0x1_4001_ffff, (0x1_4000_0000, 0x2_0000)),
+            [0x1_3fff_0000, 0x1_4002_0000]
+        );
+        assert_eq!(
+            first(0x1_4002_0000, (0x1_4000_0000, 0x2_0000)),
+            [0x1_4002_0000, 0x1_4002_0000]
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn memory_near_code_of_the_image_is_outside_it_within_reach_and_its_own() {
+        use super::{alloc_exec_near, host_image, REACH};
+        let (base, size) = host_image().unwrap();
+        let near = base + size / 2;
         let (first, second) = (alloc_exec_near(near, 0x210), alloc_exec_near(near, 128));
-        assert!(first != 0 && second != 0);
-        assert!(first.abs_diff(near) <= REACH && second.abs_diff(near) <= REACH);
+        for at in [first, second] {
+            assert!(at != 0 && (at < base || at >= base + size), "{at:#x}");
+            assert!(at.abs_diff(near) <= REACH, "{at:#x}");
+        }
         assert!(first.abs_diff(second) >= 0x1000);
-        // SAFETY: both are fresh writable mappings of at least these sizes.
+        // SAFETY: the first is a fresh mapping of 128 bytes and more, the second of 0x210.
         unsafe {
+            assert!(super::write_code(second, &[0x90; 128]));
             std::ptr::write_bytes(first as *mut u8, 0xCC, 0x210);
-            std::ptr::write_bytes(second as *mut u8, 0x90, 128);
             assert_eq!((*(first as *const u8), *(second as *const u8)), (0xCC, 0x90));
         }
     }

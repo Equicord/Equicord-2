@@ -10,7 +10,7 @@ use crate::api::chrome::{self, Bar};
 use crate::components::gpui::{self, Align, AlignItems, Div, Gpui};
 use crate::utils::arguments;
 use crate::utils::hook::{Hook, Trampoline};
-use crate::utils::image::{unique, Image};
+use crate::utils::image::{unique, Callers, Image};
 
 const HOST: &[u8] = b"user-panels-host";
 const ARGUMENTS: usize = 3;
@@ -28,7 +28,7 @@ fn locate(image: &Image) -> Result<usize, String> {
         .calls_in(site, end)
         .into_iter()
         .rev()
-        .find(|&(call, target)| image.few_callers(target) == [call])
+        .find(|&(call, target)| image.sole_caller(target) == Callers::Sole(call))
         .map(|(_, target)| target)
         .ok_or_else(|| "user area: no call after the host id has a caller of its own".to_owned())
 }

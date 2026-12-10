@@ -112,8 +112,17 @@ const SEARCH_RULES: u32 = {
     hash
 };
 const ANSWER_HITS_MAX: usize = 1 << 16;
-// Enough call sites to tell no caller, one caller and several apart.
+// The call sites that tell no caller, one caller and several apart.
+#[cfg_attr(not(windows), allow(dead_code))]
 const FEW: usize = 2;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Callers {
+    None,
+    Sole(usize),
+    Several,
+}
 
 static INDEXES: Mutex<Vec<(usize, usize, Weak<Index>)>> = Mutex::new(Vec::new());
 
@@ -381,7 +390,17 @@ impl Image {
                 _ => return Err(MalformedAnswers),
             };
             let count = int(&mut rest)? as usize;
-            if count > ANSWER_HITS_MAX || known.len() == ANSWERS_MAX {
+            let most = match query {
+                Query::FewCalls(_) => FEW,
+                Query::Find(_)
+                | Query::Pointed(..)
+                | Query::Code(_)
+                | Query::Lea(_)
+                | Query::Call(_)
+                | Query::Column(..)
+                | Query::Through(_) => ANSWER_HITS_MAX,
+            };
+            if count > most || known.len() == ANSWERS_MAX {
                 return Err(MalformedAnswers);
             }
             let hits: Vec<Rva> = take(&mut rest, count * 4)?
@@ -489,8 +508,7 @@ impl Image {
                 .is_some_and(|code| matches!(code[0], 0xE8 | 0xE9) && reaches(at + 5, &code[1..], *target)),
             Query::Through(target) => self.read(at, 6).is_some_and(|code| {
                 let rel = i32::from_le_bytes([code[2], code[3], code[4], code[5]]);
-                code[..2] == CALL_THROUGH
-                    && self.read_usize((at + 6).wrapping_add(rel as usize)) == Some(self.at(*target))
+                code[..2] == CALL_THROUGH && self.slot((at + 6).wrapping_add(rel as usize)) == Some(self.at(*target))
             }),
             Query::Column(col, file) => self.is_location(at, file, *col),
         }
@@ -723,7 +741,7 @@ impl Image {
                             }
                             let rel = i32::from_le_bytes([h[i + 2], h[i + 3], h[i + 4], h[i + 5]]);
                             let slot = (base + i).wrapping_add(6).wrapping_add(rel as usize);
-                            if let Some(target) = self.read_usize(slot) {
+                            if let Some(target) = self.slot(slot) {
                                 found(base + i, target);
                             }
                         }
@@ -733,8 +751,54 @@ impl Image {
         }
     }
 
+    // What an aligned pointer slot in the literal sections holds. Code calls through no other.
+    fn slot(&self, at: usize) -> Option<usize> {
+        let inside = |ranges: &[(usize, usize)]| {
+            ranges
+                .iter()
+                .any(|&(start, end)| self.base + start <= at && at + size_of::<usize>() <= self.base + end)
+        };
+        let code = self.code.map_or([(0, 0)], |code| [code]);
+        (at.is_multiple_of(size_of::<usize>()) && inside(&self.literals) && !inside(&code))
+            .then(|| self.read_usize(at))
+            .flatten()
+    }
+
+    fn table(&self, refs: Refs) -> &[u64] {
+        let table = match refs {
+            Refs::Calls => &self.index.calls,
+            Refs::Loads => &self.index.loads,
+            Refs::Through => &self.index.through,
+        };
+        table.get_or_init(|| {
+            let mut table = Vec::new();
+            self.scan(refs, |site, to| {
+                if let Some(to) = self.rva(to) {
+                    table.push(u64::from(to.0) << 32 | (site - self.base) as u64);
+                }
+            });
+            table.sort_unstable();
+            table.dedup();
+            table.shrink_to_fit();
+            table
+        })
+    }
+
+    fn indexed(&self, refs: Refs, target: Rva) -> impl Iterator<Item = usize> + '_ {
+        let table = self.table(refs);
+        let from = table.partition_point(|&entry| entry >> 32 < u64::from(target.0));
+        table[from..]
+            .iter()
+            .take_while(move |&&entry| entry >> 32 == u64::from(target.0))
+            .map(|&entry| self.at(Rva(entry as u32)))
+    }
+
     fn refs(&self, refs: Refs, target: usize) -> Vec<usize> {
         let mut out = Vec::new();
+        match (refs, self.arch) {
+            (Refs::Through, Arch::Arm64) => return out,
+            (Refs::Through, Arch::X64) | (Refs::Calls | Refs::Loads, Arch::X64 | Arch::Arm64) => {}
+        }
         if self.code.is_none() {
             self.scan(refs, |site, to| {
                 if to == target {
@@ -746,33 +810,15 @@ impl Image {
         let Some(rva) = self.rva(target) else {
             return out;
         };
-        let (query, table) = match refs {
-            Refs::Calls => (Query::Call(rva), &self.index.calls),
-            Refs::Loads => (Query::Lea(rva), &self.index.loads),
-            Refs::Through => (Query::Through(rva), &self.index.through),
+        let query = match refs {
+            Refs::Calls => Query::Call(rva),
+            Refs::Loads => Query::Lea(rva),
+            Refs::Through => Query::Through(rva),
         };
         if let Some(hits) = self.recall(&query) {
             return hits;
         }
-        let table = table.get_or_init(|| {
-            let mut table = Vec::new();
-            self.scan(refs, |site, to| {
-                if let Some(to) = self.rva(to) {
-                    table.push(u64::from(to.0) << 32 | (site - self.base) as u64);
-                }
-            });
-            table.sort_unstable();
-            table.dedup();
-            table.shrink_to_fit();
-            table
-        });
-        let from = table.partition_point(|&entry| entry >> 32 < u64::from(rva.0));
-        out.extend(
-            table[from..]
-                .iter()
-                .take_while(|&&entry| entry >> 32 == u64::from(rva.0))
-                .map(|&entry| self.at(Rva(entry as u32))),
-        );
+        out.extend(self.indexed(refs, rva));
         self.remember(query, &out);
         out
     }
@@ -793,8 +839,8 @@ impl Image {
         self.refs(Refs::Calls, target)
     }
 
-    // The direct calls and jumps to the target, then on x86-64 every `call [rip + disp]` through a
-    // slot of the image that holds it.
+    // The direct calls and jumps to a target inside the image, then on x86-64 every
+    // `call [rip + disp]` through a pointer slot that holds it.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn callers(&self, target: usize) -> Vec<usize> {
         let mut callers = self.call_refs(target);
@@ -802,27 +848,30 @@ impl Image {
         callers
     }
 
-    // The first callers of the target, one more than a sole caller has. A target with very many
-    // call sites answers from the saved few and never needs the whole call table again.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub fn few_callers(&self, target: usize) -> Vec<usize> {
-        let query = self.rva(target).filter(|_| self.code.is_some()).map(Query::FewCalls);
-        let mut callers = match query.as_ref().and_then(|query| self.recall(query)) {
-            Some(saved) => saved,
-            None => {
-                let mut direct = self.call_refs(target);
-                direct.truncate(FEW);
-                if let Some(query) = query {
-                    self.remember(query, &direct);
-                }
-                direct
+    // Whether a target inside the image has no caller, one or several. Only the first direct
+    // call sites are saved, so a target with more of them than an answer may hold is still
+    // answered from the saved ones.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn sole_caller(&self, target: usize) -> Callers {
+        let mut sites = match self.rva(target).filter(|_| self.code.is_some()) {
+            Some(rva) => {
+                let query = Query::FewCalls(rva);
+                self.recall(&query).unwrap_or_else(|| {
+                    let few: Vec<usize> = self.indexed(Refs::Calls, rva).take(FEW).collect();
+                    self.remember(query, &few);
+                    few
+                })
             }
+            None => self.call_refs(target),
         };
-        if callers.len() < FEW {
-            callers.extend(self.refs(Refs::Through, target));
-            callers.truncate(FEW);
+        if sites.len() < FEW {
+            sites.extend(self.refs(Refs::Through, target));
         }
-        callers
+        match sites[..] {
+            [] => Callers::None,
+            [site] => Callers::Sole(site),
+            [_, _, ..] => Callers::Several,
+        }
     }
 
     pub fn calls_in(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
@@ -1528,58 +1577,130 @@ mod tests {
     }
 
     #[test]
-    fn few_callers_tell_none_one_and_several_apart() {
-        for (direct, through, few) in [
-            (&[][..], &[][..], &[][..]),
-            (&[0x1200], &[], &[0x1200]),
-            (&[], &[0x1220], &[0x1220]),
-            (&[0x1200], &[0x1220], &[0x1200, 0x1220]),
-            (&[0x1200, 0x1210], &[], &[0x1200, 0x1210]),
-            (&[0x1200, 0x1210, 0x1230], &[0x1220], &[0x1200, 0x1210]),
-            (&[], &[0x1220, 0x1240, 0x1250], &[0x1220, 0x1240]),
+    fn a_sole_caller_is_told_from_none_and_from_several() {
+        use super::Callers;
+        for (direct, through, callers) in [
+            (&[][..], &[][..], None),
+            (&[0x1200], &[], Some(Some(0x1200))),
+            (&[], &[0x1220], Some(Some(0x1220))),
+            (&[0x1200], &[0x1220], Some(None)),
+            (&[0x1200, 0x1210], &[], Some(None)),
+            (&[0x1200, 0x1210, 0x1230], &[0x1220], Some(None)),
+            (&[], &[0x1220, 0x1240, 0x1250], Some(None)),
         ] {
             let mut memory = calling_image(direct, through);
             let image = loaded(&mut memory);
-            let few: Vec<usize> = few.iter().map(|site| image.base + site).collect();
-            assert_eq!(image.few_callers(image.base + CALLED), few, "{direct:x?} {through:x?}");
+            let callers = match callers {
+                None => Callers::None,
+                Some(Some(site)) => Callers::Sole(image.base + site),
+                Some(None) => Callers::Several,
+            };
+            assert_eq!(
+                image.sole_caller(image.base + CALLED),
+                callers,
+                "{direct:x?} {through:x?}"
+            );
         }
     }
 
     #[test]
+    fn a_call_through_memory_that_is_no_pointer_slot_is_no_caller() {
+        let mut memory = calling_image(&[], &[]);
+        slot(&mut memory, 0x2314, CALLED);
+        slot(&mut memory, 0x1500, CALLED);
+        call_through(&mut memory, 0x1260, 0x2314);
+        call_through(&mut memory, 0x1270, 0x1500);
+        let image = loaded(&mut memory);
+        assert!(image.callers(image.base + CALLED).is_empty());
+        assert_eq!(image.sole_caller(image.base + CALLED), super::Callers::None);
+    }
+
+    fn few_saved(sites: &[u32]) -> Vec<u8> {
+        let mut saved = super::ANSWERS_MAGIC.to_vec();
+        saved.push(7);
+        saved.extend((CALLED as u32).to_le_bytes());
+        saved.extend((sites.len() as u32).to_le_bytes());
+        saved.extend(sites.iter().flat_map(|site| site.to_le_bytes()));
+        saved
+    }
+
+    #[test]
+    fn a_saved_answer_with_more_than_the_few_calls_is_refused() {
+        let mut memory = calling_image(&[0x1200, 0x1210, 0x1230], &[]);
+        let image = loaded(&mut memory);
+        assert_eq!(image.restore(&few_saved(&[0x1200, 0x1210])), Ok(1));
+        assert!(image.restore(&few_saved(&[0x1200, 0x1210, 0x1230])).is_err());
+    }
+
+    #[test]
+    fn the_saved_few_calls_alone_answer_without_the_call_table() {
+        use super::Callers;
+        let mut memory = calling_image(&[0x1200, 0x1210, 0x1230], &[]);
+        let image = loaded(&mut memory);
+        assert_eq!(image.restore(&few_saved(&[0x1200, 0x1210])), Ok(1));
+        assert_eq!(image.sole_caller(image.base + CALLED), Callers::Several);
+        assert!(image.index.calls.get().is_none());
+        assert!(image.index.through.get().is_none());
+
+        let mut memory = calling_image(&[0x1200], &[0x1220]);
+        let image = loaded(&mut memory);
+        assert_eq!(image.restore(&few_saved(&[0x1200])), Ok(1));
+        assert_eq!(image.sole_caller(image.base + CALLED), Callers::Several);
+        assert!(image.index.calls.get().is_none());
+
+        let mut memory = calling_image(&[0x1200], &[]);
+        let image = loaded(&mut memory);
+        assert_eq!(image.restore(&few_saved(&[0x1200])), Ok(1));
+        assert_eq!(
+            image.sole_caller(image.base + CALLED),
+            Callers::Sole(image.base + 0x1200)
+        );
+        assert!(image.index.calls.get().is_none());
+
+        let mut memory = calling_image(&[0x1210], &[]);
+        let image = loaded(&mut memory);
+        assert_eq!(image.restore(&few_saved(&[0x1200])), Ok(1));
+        assert_eq!(
+            image.sole_caller(image.base + CALLED),
+            Callers::Sole(image.base + 0x1210)
+        );
+        assert!(image.index.calls.get().is_some());
+    }
+
+    #[test]
     fn saved_callers_answer_without_the_call_tables() {
+        use super::Callers;
         let mut first = calling_image(&[0x1200, 0x1210, 0x1230], &[0x1220]);
         let image = loaded(&mut first);
         let callers = |image: &super::Image| {
             (
-                image.few_callers(image.base + CALLED),
+                image.sole_caller(image.base + CALLED),
                 image.callers(image.base + OTHER),
             )
         };
         let at = |image: &super::Image, sites: &[usize]| sites.iter().map(|site| image.base + site).collect::<Vec<_>>();
-        assert_eq!(
-            callers(&image),
-            (at(&image, &[0x1200, 0x1210]), at(&image, &[0x1400, 0x1410]))
-        );
+        assert_eq!(callers(&image), (Callers::Several, at(&image, &[0x1400, 0x1410])));
         assert!(image.index.calls.get().is_some());
         assert!(image.index.through.get().is_some());
         let saved = image.snapshot().unwrap();
+        let few = [7u8, 0x00, 0x11, 0, 0, 2, 0, 0, 0, 0x00, 0x12, 0, 0, 0x10, 0x12, 0, 0];
+        assert!(saved.windows(few.len()).any(|bytes| bytes == few));
+        let all = [2u8, 0x00, 0x11, 0, 0, 3, 0, 0, 0];
+        assert!(!saved.windows(all.len()).any(|bytes| bytes == all));
 
         let mut same = calling_image(&[0x1200, 0x1210, 0x1230], &[0x1220]);
         let image = loaded(&mut same);
         image.restore(&saved).unwrap();
-        assert_eq!(
-            callers(&image),
-            (at(&image, &[0x1200, 0x1210]), at(&image, &[0x1400, 0x1410]))
-        );
+        assert_eq!(callers(&image), (Callers::Several, at(&image, &[0x1400, 0x1410])));
         assert!(image.index.calls.get().is_none());
         assert!(image.index.through.get().is_none());
 
         let mut moved = calling_image(&[0x1200, 0x1210, 0x1230], &[0x1220]);
         slot(&mut moved, OTHER_SLOT, CALLED);
-        call(&mut moved, 0x1200, OTHER);
         let image = loaded(&mut moved);
         image.restore(&saved).unwrap();
-        assert_eq!(callers(&image), (at(&image, &[0x1210, 0x1230]), at(&image, &[0x1400])));
+        assert_eq!(callers(&image), (Callers::Several, at(&image, &[0x1400])));
+        assert!(image.index.through.get().is_some());
     }
 
     #[test]

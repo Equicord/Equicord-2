@@ -284,17 +284,26 @@ fn locate(image: &Image) -> Result<Layout, String> {
     })
 }
 
-fn read<T: Copy>(at: usize) -> T {
-    // SAFETY: callers pass a field of a live channel model, located in the code that reads it.
+/// # Safety
+///
+/// `at` holds a readable `T`.
+unsafe fn read<T: Copy>(at: usize) -> T {
+    // SAFETY: the caller's promise.
     unsafe { (at as *const T).read_unaligned() }
 }
 
 // The model's name with what plugins answered, as an Arc<str> Phoenix may clone and drop.
-fn renamed(model: usize, rendered: &channel_list::Rendered, fields: &Fields) -> Option<(usize, usize)> {
-    let (arc, len) = (
-        read::<usize>(model + fields.name),
-        read::<usize>(model + fields.name + 8),
-    );
+/// # Safety
+///
+/// `model` is a live channel model laid out as `fields` says.
+unsafe fn renamed(model: usize, rendered: &channel_list::Rendered, fields: &Fields) -> Option<(usize, usize)> {
+    // SAFETY: the name is two words of the caller's model.
+    let (arc, len) = unsafe {
+        (
+            read::<usize>(model + fields.name),
+            read::<usize>(model + fields.name + 8),
+        )
+    };
     if arc == 0 || len > 1 << 10 {
         return None;
     }
@@ -305,16 +314,23 @@ fn renamed(model: usize, rendered: &channel_list::Rendered, fields: &Fields) -> 
 }
 
 // Gives the model the name plugins answered until the returned field is put back, and says whether they hid it.
-fn lend(model: usize, dm: bool) -> (Lent, bool) {
+/// # Safety
+///
+/// `model` is 0 or the live channel model Phoenix builds a row from, a DM's when `dm` is set, and the caller
+/// runs on the UI thread and gives the name back before it returns.
+unsafe fn lend(model: usize, dm: bool) -> (Lent, bool) {
     let found = catch_unwind(AssertUnwindSafe(|| {
         let layout = LAYOUT.get()?;
         let fields = if dm { layout.dm_fields } else { layout.fields };
         if !channel_list::active(dm) || model == 0 {
             return None;
         }
-        let rendered = channel_list::rendered(read::<u64>(model + fields.id), dm)?;
+        // SAFETY: the caller's model is live and not 0 here, and fields is the layout of its kind.
+        let id = unsafe { read::<u64>(model + fields.id) };
+        let rendered = channel_list::rendered(id, dm)?;
         Some((
-            renamed(model, &rendered, &fields).map(|name| (name, fields.name)),
+            // SAFETY: as above.
+            unsafe { renamed(model, &rendered, &fields) }.map(|name| (name, fields.name)),
             rendered.hidden,
         ))
     }))
@@ -342,7 +358,8 @@ fn give_back(lent: Lent) {
 extern "C-unwind" fn props(out: usize, model: usize, a: usize, b: usize, c: usize, d: usize) -> usize {
     // SAFETY: set before the entry is patched.
     let original = unsafe { PROPS.original() };
-    let (lent, hidden) = lend(model, false);
+    // SAFETY: Phoenix builds the row's props from this model on the UI thread, and the name goes back below.
+    let (lent, hidden) = unsafe { lend(model, false) };
     let out = original(out, model, a, b, c, d);
     give_back(lent);
     HIDE.store(hidden, Ordering::Relaxed);
@@ -371,7 +388,8 @@ extern "C-unwind" fn row(props: usize, a: usize, b: usize, c: usize, d: usize, e
 extern "C-unwind" fn voice(out: *mut [u64; 4], row: usize, a: usize, b: usize) -> *mut [u64; 4] {
     // SAFETY: set before the entry is patched.
     let original = unsafe { VOICE.original() };
-    let (lent, hidden) = lend(LAYOUT.get().map_or(0, |layout| row + layout.model), false);
+    // SAFETY: the voice row holds its channel model at the located offset, and the name goes back below.
+    let (lent, hidden) = unsafe { lend(LAYOUT.get().map_or(0, |layout| row + layout.model), false) };
     if hidden && gpui::readiness().is_ok() {
         give_back(lent);
         let g = Gpui;
@@ -386,7 +404,8 @@ extern "C-unwind" fn voice(out: *mut [u64; 4], row: usize, a: usize, b: usize) -
 extern "C-unwind" fn dm(out: usize, state: usize, a: usize, b: usize) -> usize {
     // SAFETY: set before the entry is patched.
     let original = unsafe { DM.original() };
-    let (lent, _) = lend(LAYOUT.get().map_or(0, |layout| state + layout.dm_model), true);
+    // SAFETY: the DM row's state holds its channel model at the located offset, and the name goes back below.
+    let (lent, _) = unsafe { lend(LAYOUT.get().map_or(0, |layout| state + layout.dm_model), true) };
     let out = original(out, state, a, b);
     give_back(lent);
     out

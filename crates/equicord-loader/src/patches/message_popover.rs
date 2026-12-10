@@ -225,17 +225,27 @@ fn locate(image: &Image) -> Result<Layout, String> {
     })
 }
 
-fn read<T: Copy>(at: usize) -> T {
-    // SAFETY: the callers only read fields the locator found in a MessagesMsg Phoenix handed over.
+/// # Safety
+///
+/// `at` holds a readable `T`.
+unsafe fn read<T: Copy>(at: usize) -> T {
+    // SAFETY: the caller's promise.
     unsafe { (at as *const T).read_unaligned() }
 }
 
-fn ours(msg: usize, shape: &Shape) -> Option<u8> {
-    let action = read::<u8>(msg + shape.action).wrapping_sub(FIRST_ACTION);
-    (read::<u64>(msg + shape.outer.0) == shape.outer.1
-        && read::<u64>(msg + shape.tag.0) == shape.tag.1
-        && action < SLOTS)
-        .then_some(action)
+/// # Safety
+///
+/// `msg` is a live MessagesMsg, readable through every offset of `shape`.
+unsafe fn ours(msg: usize, shape: &Shape) -> Option<u8> {
+    // SAFETY: the caller's promise.
+    let (action, outer, tag) = unsafe {
+        (
+            read::<u8>(msg + shape.action).wrapping_sub(FIRST_ACTION),
+            read::<u64>(msg + shape.outer.0),
+            read::<u64>(msg + shape.tag.0),
+        )
+    };
+    (outer == shape.outer.1 && tag == shape.tag.1 && action < SLOTS).then_some(action)
 }
 
 extern "C-unwind" fn more_detour(row: usize, shown: usize, context: usize, fourth: usize) -> usize {
@@ -278,12 +288,15 @@ extern "C-unwind" fn handler_detour(window: usize, app: usize, handler: usize, m
     let taken = LAYOUT.get().is_some_and(|layout| {
         // SAFETY: the downcast the handler adapter starts with, on the message the dispatch hands it.
         let msg = unsafe { std::mem::transmute::<usize, Downcast>(layout.downcast) }(msg);
-        if let Some(slot) = ours(msg, &layout.click) {
-            let message = read::<u64>(msg + layout.click.message);
+        // SAFETY: the downcast gave the MessagesMsg, and both shapes were read out of the code that builds one.
+        let (click, hover) = unsafe { (ours(msg, &layout.click), ours(msg, &layout.hover)) };
+        if let Some(slot) = click {
+            // SAFETY: a click message holds its message id at the located offset.
+            let message = unsafe { read::<u64>(msg + layout.click.message) };
             let _ = catch_unwind(|| message_popover::clicked(slot, message));
             return true;
         }
-        ours(msg, &layout.hover).is_some()
+        hover.is_some()
     });
     if !taken {
         original(window, app, handler, msg);

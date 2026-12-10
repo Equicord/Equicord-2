@@ -307,8 +307,11 @@ fn preparer(image: &Image) -> Result<Preparer, String> {
     Ok(Preparer { prepare, lookup })
 }
 
-fn read<T: Copy>(at: usize) -> T {
-    // SAFETY: the callers only read fields the locator found in the record Phoenix is rendering.
+/// # Safety
+///
+/// `at` holds a readable `T`.
+unsafe fn read<T: Copy>(at: usize) -> T {
+    // SAFETY: the caller's promise.
     unsafe { (at as *const T).read_unaligned() }
 }
 
@@ -317,23 +320,32 @@ fn snowflake(id: u64) -> bool {
 }
 
 // The record's id, a stamp that changes with its text, and how to read the rest.
-fn message(record: usize, fields: &Fields) -> Option<(u64, u64, impl FnOnce() -> Shown)> {
-    let (id, channel) = (read::<u64>(record + fields.id), read::<u64>(record + fields.channel));
+/// # Safety
+///
+/// `record` is a message record laid out as `fields` says, and it lives until the returned reader has run.
+unsafe fn message(record: usize, fields: &Fields) -> Option<(u64, u64, impl FnOnce() -> Shown)> {
+    // SAFETY: the caller's promise.
+    let (id, channel) = unsafe { (read::<u64>(record + fields.id), read::<u64>(record + fields.channel)) };
     if !snowflake(id) || !snowflake(channel) {
         return None;
     }
-    let (text, len) = (
-        read::<usize>(record + fields.content),
-        read::<usize>(record + fields.content + 8),
-    );
+    // SAFETY: the text is two words of the caller's record.
+    let (text, len) = unsafe {
+        (
+            read::<usize>(record + fields.content),
+            read::<usize>(record + fields.content + 8),
+        )
+    };
     let stamp = (text as u64).rotate_left(16) ^ len as u64;
     let fields = *fields;
     Some((id, stamp, move || Shown {
         message: id,
         channel,
-        author: match read::<usize>(record + fields.author) {
+        // SAFETY: the record still lives, and its author is null or a user that holds its id.
+        author: match unsafe { read::<usize>(record + fields.author) } {
             0 => 0,
-            user => read::<u64>(user + fields.author_id),
+            // SAFETY: as above.
+            user => unsafe { read::<u64>(user + fields.author_id) },
         },
         content: if len < 1 << 16 {
             // SAFETY: Phoenix keeps the message text as an Arc<str> of len bytes for as long as the row lives.
@@ -363,8 +375,12 @@ pub fn immortal(text: &str) -> Option<usize> {
     Some(arc)
 }
 
-fn replacement(record: usize, fields: &Fields) -> Option<(Option<(usize, usize)>, bool)> {
-    let (id, stamp, shown) = message(record, fields)?;
+/// # Safety
+///
+/// `record` is a live message record laid out as `fields` says.
+unsafe fn replacement(record: usize, fields: &Fields) -> Option<(Option<(usize, usize)>, bool)> {
+    // SAFETY: the caller's promise, and the reader runs before this returns.
+    let (id, stamp, shown) = unsafe { message(record, fields) }?;
     let content = message_render::rendered(id, stamp, shown).and_then(|rendered| rendered.content.clone());
     let swap = content.as_deref().and_then(|text| Some((immortal(text)?, text.len())));
     let hash = content.map_or(0, |text| {
@@ -403,7 +419,8 @@ extern "C-unwind" fn prepare_detour(
         if !message_render::active() || record == 0 {
             return None;
         }
-        Some((replacement(record, &fields)?, fields.content))
+        // SAFETY: Phoenix hands the record it prepares, checked against 0 above.
+        Some((unsafe { replacement(record, &fields) }?, fields.content))
     }))
     .ok()
     .flatten();
@@ -544,8 +561,10 @@ extern "C-unwind" fn detour(
         if !message_render::active() || gpui::readiness().is_err() {
             return None;
         }
-        let record = read::<usize>(row + fields.row_message).checked_add(ARC_DATA)?;
-        let (id, stamp, shown) = message(record, &fields)?;
+        // SAFETY: the row Phoenix renders holds an Arc of its message record, which outlives this call.
+        let record = unsafe { read::<usize>(row + fields.row_message) }.checked_add(ARC_DATA)?;
+        // SAFETY: as above, and the reader runs inside rendered below.
+        let (id, stamp, shown) = unsafe { message(record, &fields) }?;
         Some((id, message_render::rendered(id, stamp, shown)?))
     }))
     .ok()
@@ -555,7 +574,8 @@ extern "C-unwind" fn detour(
     };
     let name = catch_unwind(AssertUnwindSafe(|| {
         let &at = NAME.get()?;
-        Some((at, renamed(row + at, &rendered)?))
+        // SAFETY: at is the row's Arc<str> display name, located where row_body clones it.
+        Some((at, unsafe { renamed(row + at, &rendered) }?))
     }))
     .ok()
     .flatten();
@@ -585,7 +605,10 @@ extern "C-unwind" fn detour(
     out
 }
 
-fn renamed(field: usize, rendered: &Rendered) -> Option<(usize, usize)> {
+/// # Safety
+///
+/// `field` holds a live Arc<str>, its pointer and its length.
+unsafe fn renamed(field: usize, rendered: &Rendered) -> Option<(usize, usize)> {
     let header: Vec<&str> = rendered
         .decorations
         .iter()
@@ -598,7 +621,8 @@ fn renamed(field: usize, rendered: &Rendered) -> Option<(usize, usize)> {
     let mut name = match &rendered.author_name {
         Some(name) => name.clone(),
         None => {
-            let (text, len) = (read::<usize>(field), read::<usize>(field + 8));
+            // SAFETY: the caller's promise.
+            let (text, len) = unsafe { (read::<usize>(field), read::<usize>(field + 8)) };
             if text == 0 || len > 1 << 10 {
                 return None;
             }

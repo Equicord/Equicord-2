@@ -92,8 +92,11 @@ fn locate(image: &Image) -> Result<Layout, String> {
     })
 }
 
-fn read<T: Copy>(at: usize) -> T {
-    // SAFETY: the callers only read fields the locator found in the card Phoenix is rendering.
+/// # Safety
+///
+/// `at` holds a readable `T`.
+unsafe fn read<T: Copy>(at: usize) -> T {
+    // SAFETY: the caller's promise.
     unsafe { (at as *const T).read_unaligned() }
 }
 
@@ -172,15 +175,23 @@ fn build(g: &Gpui, app: usize, user: u64, rendered: &Rendered) -> Div {
 }
 
 // The user the card shows and what plugins answered for it, once they have.
-fn answered(card: usize) -> Option<(u64, std::sync::Arc<Rendered>)> {
+/// # Safety
+///
+/// `card` is 0 or the live profile card a builder was called with.
+unsafe fn answered(card: usize) -> Option<(u64, std::sync::Arc<Rendered>)> {
     let layout = LAYOUT.get()?;
     if !profiles::active(Surface::Profile) || gpui::readiness().is_err() || card == 0 {
         return None;
     }
-    let user = read::<u64>(card + layout.user);
-    let guild = match read::<u64>(card) {
-        1 => read::<u64>(card + 8),
-        _ => 0,
+    // SAFETY: the caller's card, not 0 here. It starts with its Option of a guild id and holds the user's id.
+    let (user, guild) = unsafe {
+        (
+            read::<u64>(card + layout.user),
+            match read::<u64>(card) {
+                1 => read::<u64>(card + 8),
+                _ => 0,
+            },
+        )
     };
     let rendered = profiles::rendered(Shown {
         surface: Surface::Profile,
@@ -196,7 +207,8 @@ extern "C-unwind" fn about_detour(out: *mut Div, card: usize, a: usize, b: usize
     let original = unsafe { ABOUT.original() };
     let result = original(out, card, a, b, cx);
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let (user, rendered) = answered(card)?;
+        // SAFETY: the card the about builder was called with.
+        let (user, rendered) = unsafe { answered(card) }?;
         let g = Gpui;
         // SAFETY: the about builder just wrote its Div to out, which the child call takes over and gives back.
         unsafe {
@@ -212,14 +224,17 @@ extern "C-unwind" fn about_detour(out: *mut Div, card: usize, a: usize, b: usize
 extern "C-unwind" fn popout_detour(out: *mut [u64; 4], card: usize, a: usize, b: usize, cx: usize) -> *mut [u64; 4] {
     // SAFETY: set before the entry is patched.
     let original = unsafe { POPOUT.original() };
-    let Some((user, rendered)) = catch_unwind(AssertUnwindSafe(|| answered(card))).ok().flatten() else {
+    // SAFETY: the card the popout builder was called with.
+    let answer = catch_unwind(AssertUnwindSafe(|| unsafe { answered(card) }));
+    let Some((user, rendered)) = answer.ok().flatten() else {
         return original(out, card, a, b, cx);
     };
     let mut element = [0u64; 4];
     original(&mut element, card, a, b, cx);
     let g = Gpui;
     let column = g.push_any(g.flex_col(g.flex(g.div())), &mut element);
-    let added = build(&g, read::<usize>(cx), user, &rendered);
+    // SAFETY: the builder's render Context, whose first field is the App.
+    let added = build(&g, unsafe { read::<usize>(cx) }, user, &rendered);
     g.into_any(g.child(column, added), out.cast());
     out
 }

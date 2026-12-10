@@ -483,26 +483,51 @@ fn a_setting_that_is_not_saved_throws_and_says_why() {
         const settings = equicord.definePluginSettings({
             mode: { type: T.SELECT, options: [{ label: "A", value: "a", default: true }, { label: "B", value: "b" }] },
             words: { type: T.LIST, default: ["a"] },
+            pairs: { type: T.KEYVALUE, default: [["k", "v"], ["l", "w"]] },
+            data: { type: T.CUSTOM, default: { seen: ["s"], n: 1 } },
         });
+        const errors = [];
+        const attempt = change => { try { change() } catch (error) { errors.push(`${error.name}: ${error.message}`) } };
+        attempt(() => settings.store.words.push("early"));
         equicord.definePlugin({ settings, start() {
-            const errors = [];
-            const attempt = change => { try { change() } catch (error) { errors.push(`${error.name}: ${error.message}`) } };
             attempt(() => { settings.store.mode = "c" });
-            attempt(() => settings.store.words.push(7));
-            attempt(() => settings.store.words.push("b"));
-            equicord.storage.set("out", { errors, after: { ...settings.store } });
+            const kept = settings.store.words;
+            attempt(() => kept.push(7));
+            attempt(() => kept.push("b"));
+            attempt(() => { kept[0] = 7 });
+            attempt(() => settings.store.words.unshift("x", "y"));
+            const popped = settings.store.words.pop();
+            attempt(() => settings.store.words.splice(0, 1));
+            attempt(() => settings.store.pairs.pop());
+            attempt(() => settings.store.pairs.push(["only"]));
+            attempt(() => { delete settings.store.data.n });
+            attempt(() => settings.store.data.seen.push(2));
+            const found = settings.store.words.includes("a");
+            equicord.storage.set("out", { errors, kept: [...kept], popped, found, after: { ...settings.store } });
         } });
         "#,
     );
     let why = "the value does not fit the setting's type, options or size limit";
+    let early = "only a text, a number or a boolean is stored under a name the plugin's loaded settings do not declare";
     assert_eq!(
         rig.storage("TestRefused")["out"],
         json!({
             "errors": [
+                format!("TypeError: setting words was not saved: {early}"),
                 format!("TypeError: setting mode was not saved: {why}"),
                 format!("TypeError: setting words was not saved: {why}"),
+                format!("TypeError: setting words was not saved: {why}"),
+                format!("TypeError: setting pairs was not saved: {why}"),
             ],
-            "after": { "mode": "a", "words": ["a", "b"] },
+            "kept": ["a", "b"],
+            "popped": "b",
+            "found": true,
+            "after": {
+                "mode": "a",
+                "words": ["y", "a"],
+                "pairs": [["k", "v"]],
+                "data": { "seen": ["s", 2] },
+            },
         })
     );
 }

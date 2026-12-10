@@ -138,7 +138,7 @@ There are no Flux stores to read, so the loader keeps its own copy of the client
 | `BUTTON` | none | a button with `label`, which calls `onClick` |
 | `INFO` | none | the `description`, in `color` when given |
 
-Changes inside a stored object or array, like `settings.store.words.push("x")`, are saved.
+Changes inside a stored object or array, like `settings.store.words.push("x")`, are saved. A change the setting does not accept throws a `TypeError` that says why, and the stored value stays as it was.
 
 Phoenix has no React, so `COMPONENT` does not exist. Most components in Equicord plugins are one of these:
 

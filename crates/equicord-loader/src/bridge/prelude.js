@@ -491,19 +491,29 @@
             string: "", number: 0, bigint: 0n, boolean: false, slider: 0, textarea: "", color: "", keybind: "", list: [], keyvalue: [],
         }[def.type];
     const kindOf = def => def.type === OptionType.STRING && def.multiline ? OptionType.TEXTAREA : def.type;
+    const ARRAY_CHANGERS = new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]);
+    // A change that is not saved is undone, so the object never holds what the store refused.
+    const saved = (target, change, save) => {
+        const before = Array.isArray(target) ? [...target] : { ...target };
+        try {
+            const result = change();
+            save();
+            return result;
+        } catch (error) {
+            if (Array.isArray(target)) target.length = 0;
+            else for (const key of Object.keys(target)) delete target[key];
+            Object.assign(target, before);
+            throw error;
+        }
+    };
     const deep = (value, save) => value !== null && typeof value === "object"
         ? new Proxy(value, {
-            get: (target, key) => deep(target[key], save),
-            set: (target, key, next) => {
-                target[key] = next;
-                save();
-                return true;
-            },
-            deleteProperty: (target, key) => {
-                delete target[key];
-                save();
-                return true;
-            },
+            // An array method changes several items, and only the array it leaves is saved.
+            get: (target, key) => Array.isArray(target) && ARRAY_CHANGERS.has(key)
+                ? (...args) => saved(target, () => target[key](...args), save)
+                : deep(target[key], save),
+            set: (target, key, next) => saved(target, () => { target[key] = next; return true; }, save),
+            deleteProperty: (target, key) => saved(target, () => delete target[key], save),
         })
         : value;
 

@@ -151,32 +151,39 @@ fn settings(name: &str, defined: &Value) -> &'static [Setting] {
     Vec::leak(out)
 }
 
-// Whether a plugin may read or store this value under this key. A key the
-// plugin has not declared, or not yet, takes any scalar.
 // Why a plugin's setting was not saved. The plugin gets the text as an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingRefusal {
-    NotJson,
+    Unreadable,
     DoesNotFit,
+    NotDeclared,
+    TooLong,
 }
 
 impl SettingRefusal {
     fn describe(self) -> &'static str {
         match self {
-            SettingRefusal::NotJson => "the value is not JSON",
+            SettingRefusal::Unreadable => "the value could not be read as JSON",
             SettingRefusal::DoesNotFit => "the value does not fit the setting's type, options or size limit",
+            SettingRefusal::NotDeclared => {
+                "only a text, a number or a boolean is stored under a name the plugin's loaded settings do not declare"
+            }
+            SettingRefusal::TooLong => "the text is over the size limit",
         }
     }
 }
 
-fn fits(owner: &str, key: &str, value: &Value) -> bool {
+// Why a plugin may not read or store this value under this key, if anything. A key the
+// plugin has not declared, or not yet, takes any scalar.
+fn refused(owner: &str, key: &str, value: &Value) -> Option<SettingRefusal> {
     let declared = plugins::named(owner).and_then(|plugin| plugin.settings.iter().find(|setting| setting.key == key));
-    match (declared, value) {
-        (Some(setting), _) => setting.accepts(value),
-        (None, Value::Bool(_) | Value::Number(_)) => true,
+    let fits = match (declared, value) {
+        (Some(setting), _) => return (!setting.accepts(value)).then_some(SettingRefusal::DoesNotFit),
+        (None, Value::Bool(_) | Value::Number(_)) => return None,
         (None, Value::String(text)) => text.len() <= settings_model::TEXT_LIMIT,
-        (None, Value::Null | Value::Array(_) | Value::Object(_)) => false,
-    }
+        (None, Value::Null | Value::Array(_) | Value::Object(_)) => return Some(SettingRefusal::NotDeclared),
+    };
+    (!fits).then_some(SettingRefusal::TooLong)
 }
 
 fn storage_path(name: &str) -> PathBuf {
@@ -239,17 +246,17 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     set!("getSetting", move |key: String| {
         let key = plugins::setting_key(&owner, &key);
         settings_model::value(&key)
-            .filter(|value| fits(&owner, &key, value))
+            .filter(|value| refused(&owner, &key, value).is_none())
             .map(|value| value.to_string())
     });
     let owner = name.to_owned();
     set!("setSetting", move |key: String, json: String| {
         let Ok(value) = serde_json::from_str(&json) else {
-            return Some(SettingRefusal::NotJson.describe());
+            return Some(SettingRefusal::Unreadable.describe());
         };
         let key = plugins::setting_key(&owner, &key);
-        if !fits(&owner, &key, &value) {
-            return Some(SettingRefusal::DoesNotFit.describe());
+        if let Some(refusal) = refused(&owner, &key, &value) {
+            return Some(refusal.describe());
         }
         settings_model::put(&key, value);
         None

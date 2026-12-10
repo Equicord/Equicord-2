@@ -201,6 +201,7 @@ declare namespace Equicord {
 
     interface Settings<D extends Options = Options> {
         readonly def: D;
+        /** A write the setting does not accept throws a TypeError that says why, and nothing is saved. */
         readonly store: { -readonly [K in keyof D]: OptionValue<D[K]>; };
     }
 

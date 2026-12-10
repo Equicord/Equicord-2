@@ -203,6 +203,18 @@ let lyricsSyncTimer: number | undefined;
 let loadedLyricsTrackId: string | null = null;
 let loadedLyricsLines: SyncedLyric[] | null = null;
 let fetchingLyricsTrackId: string | null = null;
+let lyricsLoadGen = 0;
+
+function invalidateLoadedLyrics(triggerReload = true): void {
+    lyricsLoadGen++;
+    loadedLyricsTrackId = null;
+    loadedLyricsLines = null;
+    fetchingLyricsTrackId = null;
+    native.setMusicLyrics?.(null);
+    if (triggerReload && !tidalDestroyed && (settings.store.showSpotifyLyrics || settings.store.showTidalLyrics)) {
+        tickLyricsSync();
+    }
+}
 
 function syncTidalConnection(): void {
     const wantTidal = settings.store.showTidalControls || settings.store.showTidalLyrics;
@@ -272,8 +284,9 @@ function connectTidalWs(): void {
                             tidalTrack.positionMs = Math.round(Number(msg.value || 0) * 1000);
                             tidalTrack.updatedAt = Date.now();
                         } else if (msg.field === "playing" && tidalTrack) {
-                            tidalTrack.isPlaying = Boolean(msg.value);
+                            tidalTrack.positionMs = Math.round(currentTrackPositionSec(tidalTrack) * 1000);
                             tidalTrack.updatedAt = Date.now();
+                            tidalTrack.isPlaying = Boolean(msg.value);
                         } else if (msg.field === "repeatMode") {
                             tidalRepeat = msg.value;
                         } else if (msg.field === "shuffle") {
@@ -347,7 +360,9 @@ const settings = definePluginSettings({
         type: OptionType.SELECT,
         options: LANGUAGES,
         onChange() {
+            invalidateLoadedLyrics(false);
             void removeTranslations().then(() => {
+                invalidateLoadedLyrics();
                 native.showToast?.("Translations cleared", "success");
             });
         },
@@ -360,6 +375,9 @@ const settings = definePluginSettings({
             { value: "Translated", label: "Translate" },
             { value: "Romanized", label: "Romanize" },
         ],
+        onChange() {
+            invalidateLoadedLyrics();
+        },
     },
     showFailedToasts: {
         description: "Hide toasts when lyrics fail to fetch",
@@ -388,6 +406,7 @@ const settings = definePluginSettings({
         onAction(action: string) {
             if (action === "purge") {
                 void clearLyricsCache().then(() => {
+                    invalidateLoadedLyrics();
                     native.showToast?.("Lyrics cache purged", "success");
                 });
             }
@@ -535,28 +554,37 @@ async function fetchLyrica(artist: string, song: string): Promise<SyncedLyric[] 
 
 async function convertLyrics(lyrics: SyncedLyric[], targetLang: string, romanize: boolean): Promise<SyncedLyric[] | null> {
     const unique = [...new Set(lyrics.map(l => l.text).filter((t): t is string => Boolean(t)))];
+    if (!unique.length) return null;
     const mapped = new Map<string, string>();
-    await Promise.all(unique.slice(0, 80).map(async line => {
-        const q = new URLSearchParams({
-            client: "gtx",
-            sl: "auto",
-            tl: romanize ? "" : (targetLang || "en"),
-            dt: romanize ? "rm" : "t",
-            dj: "1",
-            source: "input",
-            q: line,
-        });
-        try {
-            const res = await fetch(`https://translate.googleapis.com/translate_a/single?${q}`);
-            if (!res.ok) return;
-            const json = await res.json<{ sentences?: Array<{ trans?: string; src_translit?: string }> }>();
-            const sentences = Array.isArray(json?.sentences) ? json.sentences : [];
-            const out = sentences.map(s => (romanize ? s?.src_translit : s?.trans) ?? "").join("").trim();
-            if (out) mapped.set(line, out);
-        } catch {
-            // Leave untranslated line intact on error.
+    const CONCURRENCY = 4;
+    let cursor = 0;
+
+    async function worker(): Promise<void> {
+        while (!tidalDestroyed && cursor < unique.length) {
+            const line = unique[cursor++];
+            const q = new URLSearchParams({
+                client: "gtx",
+                sl: "auto",
+                tl: romanize ? "" : (targetLang || "en"),
+                dt: romanize ? "rm" : "t",
+                dj: "1",
+                source: "input",
+                q: line,
+            });
+            try {
+                const res = await fetch(`https://translate.googleapis.com/translate_a/single?${q}`);
+                if (!res.ok) continue;
+                const json = await res.json<{ sentences?: Array<{ trans?: string; src_translit?: string }> }>();
+                const sentences = Array.isArray(json?.sentences) ? json.sentences : [];
+                const out = sentences.map(s => (romanize ? s?.src_translit : s?.trans) ?? "").join("").trim();
+                if (out) mapped.set(line, out);
+            } catch {
+                // Leave untranslated line intact on error.
+            }
         }
-    }));
+    }
+
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, unique.length) }, () => worker()));
     if (!mapped.size) return null;
     return lyrics.map(l => ({ ...l, text: l.text ? (mapped.get(l.text) ?? l.text) : null }));
 }
@@ -671,17 +699,18 @@ function tickLyricsSync(): void {
         return;
     }
     if (loadedLyricsTrackId !== track.id && fetchingLyricsTrackId !== track.id) {
+        const gen = ++lyricsLoadGen;
         fetchingLyricsTrackId = track.id;
         loadedLyricsTrackId = track.id;
         loadedLyricsLines = null;
         native.setMusicLyrics?.(null);
         void getTrackLyrics(track)
             .then(lines => {
-                if (tidalDestroyed || loadedLyricsTrackId !== track.id) return;
+                if (tidalDestroyed || gen !== lyricsLoadGen || loadedLyricsTrackId !== track.id) return;
                 loadedLyricsLines = lines;
             })
             .finally(() => {
-                if (fetchingLyricsTrackId === track.id) fetchingLyricsTrackId = null;
+                if (gen === lyricsLoadGen && fetchingLyricsTrackId === track.id) fetchingLyricsTrackId = null;
             });
         return;
     }
@@ -824,6 +853,7 @@ definePlugin({
         loadedLyricsTrackId = null;
         loadedLyricsLines = null;
         fetchingLyricsTrackId = null;
+        lyricsLoadGen++;
         disconnectTidalWs();
         native.setMusicLyrics?.(null);
         native.setExternalMusicState?.(null);
@@ -883,6 +913,7 @@ definePlugin({
                     else if (next === "translated" || next === "translate") overrideProvider = "Translated";
                     else if (next === "romanized" || next === "romanize") overrideProvider = "Romanized";
                     else return { reply: "Usage: /lyrics provider <lyrica|translated|romanized>" };
+                    invalidateLoadedLyrics();
                     return { reply: `Lyrics provider set to ${overrideProvider}.` };
                 }
                 const track = getActiveTrack();

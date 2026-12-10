@@ -18,6 +18,7 @@ let removeBtn: (() => void) | undefined;
 let removeStyle: (() => void) | undefined;
 let pending = false;
 let running = false;
+let hydratedFromReady = false;
 
 function buildButtonMeta(compact: boolean): Omit<Equicord.UiSlotMeta, "onClick"> {
     return {
@@ -87,6 +88,10 @@ function rememberChannel(channel: Record<string, any>, guildId?: string): void {
 
 async function readAll(): Promise<void> {
     if (pending) return;
+    if (!hydratedFromReady) {
+        native.showToast?.("Read states are not synced yet. Reconnect or reload Discord after enabling ReadAllNotificationsButton.", "warning");
+        return;
+    }
     for (const channel of stores.channels()) {
         if (channel.guild_id && stores.guild(channel.guild_id)) rememberChannel(channel, channel.guild_id);
     }
@@ -144,6 +149,7 @@ definePlugin({
 
     stop() {
         running = false;
+        hydratedFromReady = false;
         removeStyle?.();
         removeStyle = undefined;
         removeBtn?.();
@@ -157,6 +163,7 @@ definePlugin({
 
     gateway: {
         READY(data) {
+            hydratedFromReady = true;
             latest.clear();
             acknowledged.clear();
             joinedThreads.clear();

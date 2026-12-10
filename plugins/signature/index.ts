@@ -124,6 +124,7 @@ definePlugin({
         },
     }],
     onBeforeMessageSend(_, message) {
+        if (message.content.trim().startsWith("/")) return;
         const { isEnabled, textHeader, name } = settings.store;
         if (isEnabled) message.content += `\n${textHeader ? textHeader + " " : ""}${name}`;
     },

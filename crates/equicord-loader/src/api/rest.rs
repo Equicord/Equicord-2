@@ -119,6 +119,8 @@ pub fn download_https(url: &str) -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
         let out = std::process::Command::new("curl")
+            .env_remove("DYLD_INSERT_LIBRARIES")
+            .env_remove("LD_PRELOAD")
             .args([
                 "-fsSL",
                 "--max-time",
@@ -178,9 +180,15 @@ mod macos_http {
     const CURLOPT_WRITEFUNCTION: c_int = 20011;
     const CURLOPT_HEADERFUNCTION: c_int = 20079;
     const CURLOPT_TIMEOUT: c_int = 13;
+    const CURLOPT_NOBODY: c_int = 44;
     const CURLOPT_FOLLOWLOCATION: c_int = 52;
+    const CURLOPT_MAXREDIRS: c_int = 68;
     const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
     const CURLOPT_NOSIGNAL: c_int = 99;
+    const CURLOPT_PROTOCOLS: c_int = 181;
+    const CURLOPT_REDIR_PROTOCOLS: c_int = 182;
+    const CURLPROTO_HTTP: c_long = 1;
+    const CURLPROTO_HTTPS: c_long = 2;
     const CURLINFO_EFFECTIVE_URL: c_int = 0x10_0001;
     const CURLINFO_RESPONSE_CODE: c_int = 0x20_0002;
     const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -234,8 +242,28 @@ mod macos_http {
                 curl_global_init(CURL_GLOBAL_DEFAULT);
             }
         });
+        if !super::is_allowed_external_url(url) {
+            return Err("url must start with https://".to_owned());
+        }
         let url_c = CString::new(url).map_err(|_| "url contains NUL byte".to_owned())?;
+        if method.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0') {
+            return Err("invalid request method".to_owned());
+        }
         let method_c = CString::new(method).map_err(|_| "method contains NUL byte".to_owned())?;
+        for (k, v) in req_headers {
+            if k.is_empty()
+                || k.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0' || b == b':')
+                || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+            {
+                return Err("invalid request header".to_owned());
+            }
+        }
+        let is_head = method.eq_ignore_ascii_case("HEAD");
+        let allowed_proto = if url.starts_with("https://") {
+            CURLPROTO_HTTPS
+        } else {
+            CURLPROTO_HTTP
+        };
         // SAFETY: libcurl easy handle lifecycle is confined to this function.
         unsafe {
             let curl = curl_easy_init();
@@ -264,7 +292,14 @@ mod macos_http {
             }
 
             curl_easy_setopt(curl, CURLOPT_URL, url_c.as_ptr());
-            curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method_c.as_ptr());
+            curl_easy_setopt(curl, CURLOPT_PROTOCOLS, allowed_proto);
+            curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+            curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5 as c_long);
+            if is_head {
+                curl_easy_setopt(curl, CURLOPT_NOBODY, 1 as c_long);
+            } else {
+                curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method_c.as_ptr());
+            }
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1 as c_long);
             curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1 as c_long);
             curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30 as c_long);
@@ -279,7 +314,7 @@ mod macos_http {
             if !slist.is_null() {
                 curl_easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
             }
-            let body_buf = body.map(|(bytes, _)| bytes);
+            let body_buf = (!is_head).then(|| body.map(|(bytes, _)| bytes)).flatten();
             if let Some(bytes) = &body_buf {
                 curl_easy_setopt(curl, CURLOPT_POSTFIELDS, bytes.as_ptr());
                 curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, bytes.len() as i64);
@@ -2159,11 +2194,12 @@ mod native {
     }
 
     fn method(request: &Value) -> Option<u64> {
-        match request["method"].as_str()? {
+        match request["method"].as_str()?.to_ascii_uppercase().as_str() {
             "GET" => Some(1),
             "POST" => Some(2),
             "PUT" => Some(3),
             "DELETE" => Some(4),
+            "HEAD" => Some(5),
             "PATCH" => Some(8),
             _ => None,
         }

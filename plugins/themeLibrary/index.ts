@@ -98,7 +98,12 @@ function themeFileName(name: string): string {
 function decodeBase64(b64?: string): string {
     if (!b64) return "";
     try {
-        return atob(b64);
+        const binary = atob(b64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        return new TextDecoder("utf-8").decode(bytes);
     } catch {
         return "";
     }

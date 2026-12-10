@@ -144,6 +144,9 @@ async function toggleSpotify(channelId: string, accountId?: string) {
     const account = accounts[0];
     const show = !account.show_activity;
     await RestAPI.patch({ url: `/users/@me/connections/spotify/${account.id}`, body: { show_activity: show } });
+    cachedSpotifyAccountId = account.id;
+    cachedSpotifyShare = show;
+    native.setGameActivitySpotifyShare?.(show);
     equicord.messages.sendBotMessage(channelId, show ? "Sharing Spotify activity." : "Spotify activity hidden.");
 }
 

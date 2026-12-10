@@ -64,6 +64,7 @@ definePlugin({
         removeButton = undefined;
     },
     onBeforeMessageSend(_, message) {
+        if (message.content.trim().startsWith("/")) return;
         const text = message.content;
         if (!settings.store.isEnabled || !text.trim()) return;
 

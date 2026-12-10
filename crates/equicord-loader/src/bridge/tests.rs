@@ -3190,13 +3190,14 @@ fn invisible_chat_fake_nitro_message_link_embeds_valid_user_valid_reply_and_show
     rig.builtin("FakeNitro");
     rig.after(
         "READY",
-        r#"{"user":{"id":"100","premium_type":0},"guilds":[{"id":"g1","channels":[{"id":"1"}],"emojis":[{"id":"111","name":"local"}],"stickers":[{"id":"999","name":"Wave"}]}]}"#,
+        r#"{"user":{"id":"100","premium_type":0},"guilds":[{"id":"g1","channels":[{"id":"1"}],"emojis":[{"id":"111","name":"local"}],"stickers":[{"id":"999","name":"Wave"}]},{"id":"g2","stickers":[{"id":"888","name":"External"}]}]}"#,
     );
     let sent = rig.send("hi <:local:111> <:ext:222> <a:spin:333>");
     assert!(sent.contains("<:local:111>"), "local static emoji kept: {sent}");
     assert!(sent.contains("[ext](https://cdn.discordapp.com/emojis/222.webp?size=48"), "{sent}");
     assert!(sent.contains("[spin](https://cdn.discordapp.com/emojis/333.gif?size=48"), "{sent}");
-    // Same-guild sticker ("999") is exempt; external sticker ("888") is rewritten to CDN URL
+    // Same-guild sticker ("999") and uncached/standard free sticker ("777") stay untouched;
+    // known cross-guild sticker ("888") is rewritten to a CDN URL.
     let local_sticker_req = json!({ "method": "POST", "url": "/channels/1/messages", "body": { "content": "", "sticker_ids": ["999"] } }).to_string();
     match rig.before("equicord:rest-before", &local_sticker_req) {
         Some(Verdict::Pass) => {}
@@ -3206,6 +3207,16 @@ fn invisible_chat_fake_nitro_message_link_embeds_valid_user_valid_reply_and_show
             assert_eq!(parsed["body"]["content"], "");
         }
         _ => panic!("expected local sticker to stay untouched"),
+    }
+    let free_sticker_req = json!({ "method": "POST", "url": "/channels/1/messages", "body": { "content": "", "sticker_ids": ["777"] } }).to_string();
+    match rig.before("equicord:rest-before", &free_sticker_req) {
+        Some(Verdict::Pass) => {}
+        Some(Verdict::Replace(out)) => {
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["body"]["sticker_ids"], json!(["777"]));
+            assert_eq!(parsed["body"]["content"], "");
+        }
+        _ => panic!("expected uncached/free sticker to stay untouched"),
     }
     let sticker_req = json!({ "method": "POST", "url": "/channels/1/messages", "body": { "content": "", "sticker_ids": ["888"] } }).to_string();
     let Some(Verdict::Replace(out)) = rig.before("equicord:rest-before", &sticker_req) else {
@@ -3680,6 +3691,7 @@ fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
     );
 
     let msg = json!({
+        "id": "m_batch4",
         "guild_id": "g1",
         "author": { "id": "200", "username": "alex" },
         "member": { "nick": "Alex" },
@@ -3700,7 +3712,33 @@ fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
     assert_eq!(parsed["attachments"][0]["flags"], 8);
     assert_eq!(parsed["attachments"][0]["description"], "GIF - happy cat dance");
     let nick = parsed["member"]["nick"].as_str().unwrap();
-    assert!(nick.contains("[timed out:") && nick.contains("🖥📱") && nick.contains("(they/them)"), "{nick}");
+    assert!(nick.contains("[timed out:") && nick.contains("(they/them)"), "{nick}");
+    assert!(!nick.contains("🖥📱"), "PlatformIndicators should not mutate msg.member.nick: {nick}");
+
+    rig.after("MESSAGE_CREATE", &out);
+    let decos = crate::api::extensions::list(Some("message_decoration"), Some("m_batch4"));
+    let deco = decos
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "platform-indicators-msg-m_batch4")
+        .expect("expected scoped PlatformIndicators message_decoration");
+    let tooltip = deco["meta"]["tooltip"].as_str().unwrap_or("");
+    assert!(tooltip.contains("Desktop (online)") && tooltip.contains("Mobile (online)"), "{tooltip}");
+    let profiles = crate::api::extensions::list(Some("profile_section"), Some("200"));
+    assert!(
+        profiles.as_array().unwrap().iter().any(|e| e["id"] == "platform-indicators-profile-200"),
+        "expected PlatformIndicators profile_section: {profiles}"
+    );
+    let nick_icons = crate::api::extensions::list(Some("nickname_icon"), None);
+    assert!(
+        !nick_icons
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["plugin"] == "PlatformIndicators"),
+        "PlatformIndicators should not register duplicate nickname_icon entries: {nick_icons}"
+    );
 
     for p in [
         "BetterPollDetails",

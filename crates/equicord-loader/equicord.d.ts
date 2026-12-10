@@ -639,6 +639,7 @@ declare const equicord: {
         guilds(): Record<string, any>[];
         channel(id: string): Record<string, any> | undefined;
         channels(guildId?: string): Record<string, any>[];
+        activeChannelId(): string | null;
         relationship(userId: string): Record<string, any> | undefined;
         friends(): Record<string, any>[];
         blocked(): Record<string, any>[];

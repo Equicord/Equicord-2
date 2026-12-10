@@ -53,8 +53,13 @@ interface CachedMsg {
 const recentCache = new Map<string, CachedMsg>();
 const loggedDeletedIds = new Set<string>();
 const cleanups: (() => void)[] = [];
+let running = false;
 let didClearOnStartup = false;
 let currentChannelId: string | null = null;
+
+function getActiveChannelId(): string | null {
+    return (stores as { activeChannelId?: () => string | null | undefined }).activeChannelId?.() || currentChannelId;
+}
 
 function parseIdSet(raw: string): Set<string> {
     const out = new Set<string>();
@@ -99,9 +104,10 @@ function saveLogs(logs: LoggedEntry[]): void {
     const cleanupMins = Number(settings.store.timeBasedCleanupMinutes) || 0;
     if (cleanupMins > 0) {
         const cutoff = Date.now() - cleanupMins * 60_000;
+        const activeCh = getActiveChannelId();
         next = next.filter(e =>
             !e.guildId
-            || (settings.store.preserveCurrentChannel && currentChannelId && e.channelId === currentChannelId)
+            || (settings.store.preserveCurrentChannel && activeCh && e.channelId === activeCh)
             || e.at >= cutoff,
         );
     }
@@ -211,7 +217,8 @@ function shouldIgnore(msg: CachedMsg, isGhostPing: boolean): boolean {
     if (isAuthorB) return true;
     if (isChannelW) return false;
     if (isChannelB) return true;
-    if (settings.store.alwaysLogCurrentChannel && currentChannelId && msg.channelId === currentChannelId) {
+    const activeCh = getActiveChannelId();
+    if (settings.store.alwaysLogCurrentChannel && activeCh && msg.channelId === activeCh) {
         return false;
     }
     if (isGuildW) return false;
@@ -765,6 +772,12 @@ const settings = definePluginSettings({
         default: false,
         type: OptionType.BOOLEAN,
         description: "When enabled, a context menu button will be added to messages to allow you to delete messages without them being logged by other loggers. Might not be safe, use at your own risk.",
+        onChange() {
+            if (!running) return;
+            ui.contextMenus.update("message", "message-logger", {
+                children: buildSubmenu(["user", "channel"], true),
+            });
+        },
     },
     ShowLogsButton: {
         default: true,
@@ -959,6 +972,185 @@ function handleDeleteId(id: string, channelId?: string): void {
     }
 }
 
+function buildSubmenu(scopes: readonly ("server" | "channel" | "user")[], includeMessageActions = false): Equicord.ContextMenuChildItem[] {
+    const items: Equicord.ContextMenuChildItem[] = [
+        {
+            id: "mle-open-logs",
+            label: "Open Logs",
+            onClick() {
+                openLogsModal("");
+            },
+        },
+    ];
+    if (scopes.includes("user")) {
+        items.push({
+            id: "mle-open-user-logs",
+            label: "Open Logs For User",
+            requires: "user",
+            onClick(event) {
+                openLogsModal(event.userId ? `user:${event.userId}` : "");
+            },
+        });
+    }
+    if (scopes.includes("server")) {
+        items.push({
+            id: "mle-open-server-logs",
+            label: "Open Logs For Server",
+            requires: "guild",
+            onClick(event) {
+                openLogsModal(event.guildId ? `server:${event.guildId}` : "");
+            },
+        });
+    }
+    if (scopes.includes("channel")) {
+        items.push({
+            id: "mle-open-channel-logs",
+            label: "Open Logs For Channel",
+            requires: "channel",
+            onClick(event) {
+                openLogsModal(event.channelId ? `channel:${event.channelId}` : "");
+            },
+        });
+    }
+
+    items.push({ type: "separator" });
+
+    if (scopes.includes("user")) {
+        items.push(
+            {
+                id: "mle-blacklist-user",
+                label: "Blacklist User",
+                requires: "user",
+                onClick(event) {
+                    if (!event.userId) return;
+                    const res = toggleListId("blacklistedIds", event.userId);
+                    native.showToast?.(`User ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
+                },
+            },
+            {
+                id: "mle-whitelist-user",
+                label: "Whitelist User",
+                requires: "user",
+                onClick(event) {
+                    if (!event.userId) return;
+                    const res = toggleListId("whitelistedIds", event.userId);
+                    native.showToast?.(`User ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
+                },
+            },
+        );
+    }
+    if (scopes.includes("server")) {
+        items.push(
+            {
+                id: "mle-blacklist-server",
+                label: "Blacklist Server",
+                requires: "guild",
+                onClick(event) {
+                    if (!event.guildId) return;
+                    const res = toggleListId("blacklistedIds", event.guildId);
+                    native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
+                },
+            },
+            {
+                id: "mle-whitelist-server",
+                label: "Whitelist Server",
+                requires: "guild",
+                onClick(event) {
+                    if (!event.guildId) return;
+                    const res = toggleListId("whitelistedIds", event.guildId);
+                    native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
+                },
+            },
+        );
+    }
+    if (scopes.includes("channel")) {
+        items.push(
+            {
+                id: "mle-blacklist-channel",
+                label: "Blacklist Channel",
+                requires: "channel",
+                onClick(event) {
+                    if (!event.channelId) return;
+                    const res = toggleListId("blacklistedIds", event.channelId);
+                    native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
+                },
+            },
+            {
+                id: "mle-whitelist-channel",
+                label: "Whitelist Channel",
+                requires: "channel",
+                onClick(event) {
+                    if (!event.channelId) return;
+                    const res = toggleListId("whitelistedIds", event.channelId);
+                    native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
+                },
+            },
+        );
+    }
+
+    if (includeMessageActions) {
+        items.push(
+            { type: "separator" },
+            {
+                id: "mle-remove-message",
+                label: "Remove Message (Permanent)",
+                danger: true,
+                requires: "message-deleted",
+                onClick(event) {
+                    if (!event.messageId) return;
+                    const mid = String(event.messageId);
+                    const loggedEntry = getLogs().find(e => e.id === mid);
+                    const cid = event.channelId ? String(event.channelId) : loggedEntry?.channelId;
+                    const removed = removePermanentLog(mid);
+                    loggedDeletedIds.delete(mid);
+                    if (cid) {
+                        messages.updateMessage(cid, mid, {
+                            __equicordHidden: true,
+                            __equicordClearMessageLogger: true,
+                        });
+                    }
+                    native.showToast?.(
+                        removed > 0 ? `Permanently removed ${removed} log entry(ies).` : "Removed message from chat.",
+                        removed > 0 ? "success" : "info",
+                    );
+                },
+            },
+        );
+        if (settings.store.hideMessageFromMessageLoggers) {
+            items.push({
+                id: "mle-hide-from-loggers",
+                label: "Delete Message (Hide From Message Loggers)",
+                danger: true,
+                requires: "message",
+                async onClick(event) {
+                    if (!event.channelId || !event.messageId) return;
+                    const myId = stores.me()?.id;
+                    const existing = stores.message(event.channelId, event.messageId);
+                    if (myId && existing?.author?.id && existing.author.id !== myId) {
+                        native.showToast?.("You can only hide your own messages from message loggers.", "warning");
+                        return;
+                    }
+                    try {
+                        await RestAPI.del({ url: `/channels/${event.channelId}/messages/${event.messageId}` });
+                        await RestAPI.post({
+                            url: `/channels/${event.channelId}/messages`,
+                            body: {
+                                content: settings.store.hideMessageFromMessageLoggersDeletedMessage || "redacted eh",
+                                tts: false,
+                                nonce: event.messageId,
+                            },
+                        });
+                        native.showToast?.("Deleted and replaced message via nonce.", "success");
+                    } catch {
+                        native.showToast?.("Failed to hide message from message loggers.", "danger");
+                    }
+                },
+            });
+        }
+    }
+    return items;
+}
+
 definePlugin({
     name: "MessageLoggerEnhanced",
     description: "Improves MessageLogger with edited message history, ghost ping detection and more",
@@ -970,6 +1162,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         if (settings.store.clearLogsOnRestart && !didClearOnStartup) {
             storage.set(LOGS_KEY, []);
             didClearOnStartup = true;
@@ -989,185 +1182,6 @@ definePlugin({
                 }),
             );
         }
-
-        const buildSubmenu = (scopes: readonly ("server" | "channel" | "user")[], includeMessageActions = false): Equicord.ContextMenuChildItem[] => {
-            const items: Equicord.ContextMenuChildItem[] = [
-                {
-                    id: "mle-open-logs",
-                    label: "Open Logs",
-                    onClick() {
-                        openLogsModal("");
-                    },
-                },
-            ];
-            if (scopes.includes("user")) {
-                items.push({
-                    id: "mle-open-user-logs",
-                    label: "Open Logs For User",
-                    requires: "user",
-                    onClick(event) {
-                        openLogsModal(event.userId ? `user:${event.userId}` : "");
-                    },
-                });
-            }
-            if (scopes.includes("server")) {
-                items.push({
-                    id: "mle-open-server-logs",
-                    label: "Open Logs For Server",
-                    requires: "guild",
-                    onClick(event) {
-                        openLogsModal(event.guildId ? `server:${event.guildId}` : "");
-                    },
-                });
-            }
-            if (scopes.includes("channel")) {
-                items.push({
-                    id: "mle-open-channel-logs",
-                    label: "Open Logs For Channel",
-                    requires: "channel",
-                    onClick(event) {
-                        openLogsModal(event.channelId ? `channel:${event.channelId}` : "");
-                    },
-                });
-            }
-
-            items.push({ type: "separator" });
-
-            if (scopes.includes("user")) {
-                items.push(
-                    {
-                        id: "mle-blacklist-user",
-                        label: "Blacklist User",
-                        requires: "user",
-                        onClick(event) {
-                            if (!event.userId) return;
-                            const res = toggleListId("blacklistedIds", event.userId);
-                            native.showToast?.(`User ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
-                        },
-                    },
-                    {
-                        id: "mle-whitelist-user",
-                        label: "Whitelist User",
-                        requires: "user",
-                        onClick(event) {
-                            if (!event.userId) return;
-                            const res = toggleListId("whitelistedIds", event.userId);
-                            native.showToast?.(`User ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
-                        },
-                    },
-                );
-            }
-            if (scopes.includes("server")) {
-                items.push(
-                    {
-                        id: "mle-blacklist-server",
-                        label: "Blacklist Server",
-                        requires: "guild",
-                        onClick(event) {
-                            if (!event.guildId) return;
-                            const res = toggleListId("blacklistedIds", event.guildId);
-                            native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
-                        },
-                    },
-                    {
-                        id: "mle-whitelist-server",
-                        label: "Whitelist Server",
-                        requires: "guild",
-                        onClick(event) {
-                            if (!event.guildId) return;
-                            const res = toggleListId("whitelistedIds", event.guildId);
-                            native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
-                        },
-                    },
-                );
-            }
-            if (scopes.includes("channel")) {
-                items.push(
-                    {
-                        id: "mle-blacklist-channel",
-                        label: "Blacklist Channel",
-                        requires: "channel",
-                        onClick(event) {
-                            if (!event.channelId) return;
-                            const res = toggleListId("blacklistedIds", event.channelId);
-                            native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
-                        },
-                    },
-                    {
-                        id: "mle-whitelist-channel",
-                        label: "Whitelist Channel",
-                        requires: "channel",
-                        onClick(event) {
-                            if (!event.channelId) return;
-                            const res = toggleListId("whitelistedIds", event.channelId);
-                            native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
-                        },
-                    },
-                );
-            }
-
-            if (includeMessageActions) {
-                items.push(
-                    { type: "separator" },
-                    {
-                        id: "mle-remove-message",
-                        label: "Remove Message (Permanent)",
-                        danger: true,
-                        requires: "message",
-                        onClick(event) {
-                            if (!event.messageId) return;
-                            const mid = String(event.messageId);
-                            const loggedEntry = getLogs().find(e => e.id === mid);
-                            const cid = event.channelId ? String(event.channelId) : loggedEntry?.channelId;
-                            const removed = removePermanentLog(mid);
-                            loggedDeletedIds.delete(mid);
-                            if (cid) {
-                                messages.updateMessage(cid, mid, {
-                                    __equicordHidden: true,
-                                    __equicordClearMessageLogger: true,
-                                });
-                            }
-                            native.showToast?.(
-                                removed > 0 ? `Permanently removed ${removed} log entry(ies).` : "Removed message from chat.",
-                                removed > 0 ? "success" : "info",
-                            );
-                        },
-                    },
-                );
-                if (settings.store.hideMessageFromMessageLoggers) {
-                    items.push({
-                        id: "mle-hide-from-loggers",
-                        label: "Delete Message (Hide From Message Loggers)",
-                        danger: true,
-                        requires: "message",
-                        async onClick(event) {
-                            if (!event.channelId || !event.messageId) return;
-                            const myId = stores.me()?.id;
-                            const existing = stores.message(event.channelId, event.messageId);
-                            if (myId && existing?.author?.id && existing.author.id !== myId) {
-                                native.showToast?.("You can only hide your own messages from message loggers.", "warning");
-                                return;
-                            }
-                            try {
-                                await RestAPI.del({ url: `/channels/${event.channelId}/messages/${event.messageId}` });
-                                await RestAPI.post({
-                                    url: `/channels/${event.channelId}/messages`,
-                                    body: {
-                                        content: settings.store.hideMessageFromMessageLoggersDeletedMessage || "redacted eh",
-                                        tts: false,
-                                        nonce: event.messageId,
-                                    },
-                                });
-                                native.showToast?.("Deleted and replaced message via nonce.", "success");
-                            } catch {
-                                native.showToast?.("Failed to hide message from message loggers.", "danger");
-                            }
-                        },
-                    });
-                }
-            }
-            return items;
-        };
 
         cleanups.push(
             ui.contextMenus.add("channel-context", {
@@ -1204,6 +1218,7 @@ definePlugin({
     },
 
     stop() {
+        running = false;
         while (cleanups.length) cleanups.pop()?.();
         recentCache.clear();
         loggedDeletedIds.clear();
@@ -1213,7 +1228,7 @@ definePlugin({
     onBeforeRestRequest(req) {
         if (req.method !== "GET") return;
         const m = req.url.match(/^\/channels\/(\d+)\/messages(?:\?|$)/);
-        if (m) currentChannelId = m[1];
+        if (m && !/[?&]limit=1(?:&|$)/.test(req.url)) currentChannelId = m[1];
     },
 
     gatewayBefore: {
@@ -1264,7 +1279,8 @@ definePlugin({
                 const isWhitelisted = whitelisted.has(channelId)
                     || isAuthorWhitelisted
                     || whitelisted.has(guildId);
-                const isCurrent = settings.store.alwaysLogCurrentChannel && currentChannelId === channelId;
+                const activeCh = getActiveChannelId();
+                const isCurrent = Boolean(settings.store.alwaysLogCurrentChannel && activeCh && activeCh === channelId);
                 if (!isWhitelisted && !isCurrent && !doesMentionMe(data)) return;
             }
 

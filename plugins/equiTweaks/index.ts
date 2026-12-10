@@ -275,6 +275,7 @@ definePlugin({
     },
 
     onBeforeMessageSend(_channelId, message) {
+        if (message.content.trim().startsWith("/")) return;
         if (settings.store.noBulletPoints && message.content) {
             message.content = textProcessing(message.content);
         }

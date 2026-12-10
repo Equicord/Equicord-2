@@ -572,7 +572,11 @@ pub fn render(g: &Gpui) -> Div {
     static COMMIT: OnceLock<[&'static str; 2]> = OnceLock::new();
     let [hash, commit] = *COMMIT.get_or_init(|| {
         if HASH.is_empty() {
-            [format!("(v{})", env!("CARGO_PKG_VERSION")), REPO_URL.to_owned()].map(intern)
+            [
+                format!("(v{})", env!("CARGO_PKG_VERSION")),
+                format!("commit\x1f{REPO_URL}"),
+            ]
+            .map(intern)
         } else {
             [
                 format!("({})", HASH.get(..7).unwrap_or(HASH)),

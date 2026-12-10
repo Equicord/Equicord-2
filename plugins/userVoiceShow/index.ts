@@ -130,10 +130,20 @@ function syncUserVoice(userId: string, channelId: string | null | undefined): vo
 
     const disposers: (() => void)[] = [];
     if (settings.store.showInMessages) {
-        disposers.push(ui.messageDecorations.add(`user-voice-show-${userId}`, meta, userId));
+        disposers.push(ui.messageDecorations.add(`user-voice-show-msg-${userId}`, meta, userId));
     }
     if (settings.store.showInUserProfileModal) {
-        disposers.push(ui.nicknameIcons.add(`user-voice-show-${userId}`, meta, userId));
+        disposers.push(
+            ui.profileSections.add(
+                `user-voice-show-profile-${userId}`,
+                {
+                    ...meta,
+                    label: `In Voice: ${chName}`,
+                    iconOnly: false,
+                },
+                userId,
+            ),
+        );
     }
     if (disposers.length) {
         userDisposers.set(userId, disposers);
@@ -149,9 +159,17 @@ function hydrateGuildVoiceStates(guild: Record<string, any> | undefined): void {
     }
 }
 
-function hydrateAllVoiceStates(): void {
-    clearAllUserVoice();
+function hydrateAllVoiceStates(clearFirst = true): void {
+    if (clearFirst) clearAllUserVoice();
     if (!running) return;
+    const allVoiceStates = (stores as { voiceStates?: () => Record<string, any>[] }).voiceStates?.();
+    if (Array.isArray(allVoiceStates)) {
+        for (const vs of allVoiceStates) {
+            if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string" && vs.channel_id) {
+                syncUserVoice(vs.user_id, vs.channel_id);
+            }
+        }
+    }
     for (const g of stores.guilds()) {
         hydrateGuildVoiceStates(g);
     }
@@ -195,7 +213,13 @@ definePlugin({
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) hydrateGuildVoiceStates(g);
             }
-            for (const g of stores.guilds()) hydrateGuildVoiceStates(g);
+            hydrateAllVoiceStates(false);
+        },
+        READY_SUPPLEMENTAL(data: { guilds?: Record<string, any>[] }) {
+            if (Array.isArray(data?.guilds)) {
+                for (const g of data.guilds) hydrateGuildVoiceStates(g);
+            }
+            hydrateAllVoiceStates(false);
         },
         GUILD_CREATE(guild: Record<string, any>) {
             hydrateGuildVoiceStates(guild);

@@ -234,8 +234,9 @@ definePlugin({
     },
 
     onBeforeMessageSend(channelId, message) {
+        if (!message.content || message.content.trim().startsWith("/")) return;
         const limit = getMessageLimit();
-        if (!message.content || message.content.length <= limit) return;
+        if (message.content.length <= limit) return;
 
         const slowmode = getChannelSlowmode(channelId);
         const bypass = canBypassSlowmode(channelId);

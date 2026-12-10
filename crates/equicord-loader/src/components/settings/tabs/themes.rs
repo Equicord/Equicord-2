@@ -233,6 +233,31 @@ fn toggle_plugin_style(token: &'static str, enabled: bool) {
     }
 }
 
+fn format_byte_size(len: usize) -> &'static str {
+    if len == 0 {
+        "0 B"
+    } else if len < 100 {
+        "< 100 B"
+    } else if len < 1024 {
+        match len / 100 {
+            1 => "~100 B",
+            2 => "~200 B",
+            3 => "~300 B",
+            4 => "~400 B",
+            5 => "~500 B",
+            6 => "~600 B",
+            7 => "~700 B",
+            8 => "~800 B",
+            9 => "~900 B",
+            _ => "~1 KB",
+        }
+    } else if len < 1024 * 1024 {
+        intern(format!("{} KB", len.div_ceil(1024)))
+    } else {
+        intern(format!("{:.1} MB", len as f64 / (1024.0 * 1024.0)))
+    }
+}
+
 fn row(g: &Gpui, gap: f32, justify: u8) -> Div {
     g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.gap, gap);
@@ -416,7 +441,7 @@ pub fn render(g: &Gpui) -> Div {
     );
     qcss_btns = g.child(
         qcss_btns,
-        g.text(intern(format!("{} bytes", quick_css.len())), 12.0, 0.0, muted),
+        g.text(format_byte_size(quick_css.len()), 12.0, 0.0, muted),
     );
     qcss_card = g.child(qcss_card, qcss_btns);
     page = g.child(page, qcss_card);
@@ -554,7 +579,7 @@ pub fn render(g: &Gpui) -> Div {
             let len = st["css"].as_str().map_or(0, str::len);
             let token = intern(format!("{owner}\x1f{id}"));
             let title = intern(format!("{owner} — {id}"));
-            let desc = intern(format!("{len} bytes"));
+            let desc = format_byte_size(len);
             ps_card = g.child(ps_card, g.switch_row(token, title, desc, enabled, toggle_plugin_style));
         }
         page = g.child(page, ps_card);

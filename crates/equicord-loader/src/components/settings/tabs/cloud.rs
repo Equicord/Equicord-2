@@ -437,6 +437,19 @@ fn me(next: impl FnOnce(String) + Send + 'static) {
     });
 }
 
+fn me_best_effort(next: impl FnOnce(String) + Send + 'static) {
+    rest::send(r#"{"method":"GET","path":"/users/@me"}"#, move |result| {
+        if let Ok(response) = result {
+            if response.status == 200 {
+                if let Some(id) = json(&response)["id"].as_str() {
+                    *USER.lock().unwrap_or_else(|err| err.into_inner()) = Some(id.to_owned());
+                    next(id.to_owned());
+                }
+            }
+        }
+    });
+}
+
 // Calls next with the backend, the user ID and the cloud's Authorization header.
 fn authorized(next: impl FnOnce(String, String, String) + Send + 'static) {
     me(move |id| {
@@ -606,7 +619,7 @@ fn change_url(url: &str) {
     let user = USER.lock().unwrap_or_else(|err| err.into_inner()).clone();
     match user {
         Some(id) => forget(&id),
-        None => me(|id| forget(&id)),
+        None => me_best_effort(|id| forget(&id)),
     }
 }
 
@@ -637,7 +650,7 @@ fn choose_backend(url: &'static str) {
         let user = USER.lock().unwrap_or_else(|err| err.into_inner()).clone();
         match user {
             Some(id) => forget(&id),
-            None => me(|id| forget(&id)),
+            None => me_best_effort(|id| forget(&id)),
         }
     }
 }

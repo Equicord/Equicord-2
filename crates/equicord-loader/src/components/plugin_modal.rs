@@ -89,8 +89,13 @@ fn parse_size(raw: Option<&str>) -> u8 {
     }
 }
 
+const MAX_NODE_DEPTH: usize = 32;
+
 fn hex_to_hsla(hex: &str) -> Option<[f32; 4]> {
     let s = hex.trim().strip_prefix('#')?;
+    if !s.is_ascii() {
+        return None;
+    }
     let (r, g, b, a) = match s.len() {
         6 => (
             u8::from_str_radix(&s[0..2], 16).ok()?,
@@ -214,6 +219,16 @@ fn on_modal_input(token: &'static str, value: &str) {
 
 fn on_noop_button(_: &'static str) {}
 
+fn emit_modal_close(closed: Option<ActivePluginModal>) {
+    if let Some(ActivePluginModal {
+        mode: ModalMode::Custom { id, owner } | ModalMode::ScrollableConfirm { id, owner },
+        ..
+    }) = closed
+    {
+        crate::bridge::dispatch_event("equicord:modal-close", json!({ "id": id, "owner": owner }));
+    }
+}
+
 pub fn open_custom(
     id: u64,
     owner: String,
@@ -224,15 +239,23 @@ pub fn open_custom(
 ) -> bool {
     let modal_size = parse_size(size);
     let title_static = intern(title.clone());
-    *ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActivePluginModal {
-        mode: ModalMode::Custom { id, owner },
-        title,
-        size: modal_size,
-        body,
-        footer,
-    });
+    let prev = ACTIVE_MODAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(ActivePluginModal {
+            mode: ModalMode::Custom { id, owner },
+            title,
+            size: modal_size,
+            body,
+            footer,
+        });
+    emit_modal_close(prev);
     Gpui::reset_scroll_boxes();
-    open_custom_view_modal(title_static, modal_size, render_active_modal)
+    if !open_custom_view_modal(title_static, modal_size, render_active_modal) {
+        *ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return false;
+    }
+    true
 }
 
 pub fn update_custom(
@@ -330,15 +353,23 @@ pub fn open_scrollable_alert(title: String, message: String) -> bool {
         "action": "__eq_close__",
     })];
     let title_static = intern(title.clone());
-    *ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActivePluginModal {
-        mode: ModalMode::ScrollableAlert,
-        title,
-        size: MODAL_SIZE_LG,
-        body,
-        footer,
-    });
+    let prev = ACTIVE_MODAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(ActivePluginModal {
+            mode: ModalMode::ScrollableAlert,
+            title,
+            size: MODAL_SIZE_LG,
+            body,
+            footer,
+        });
+    emit_modal_close(prev);
     Gpui::reset_scroll_boxes();
-    open_custom_view_modal(title_static, MODAL_SIZE_LG, render_active_modal)
+    if !open_custom_view_modal(title_static, MODAL_SIZE_LG, render_active_modal) {
+        *ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return false;
+    }
+    true
 }
 
 pub fn open_scrollable_confirm(
@@ -382,26 +413,28 @@ pub fn open_scrollable_confirm(
         }),
     ];
     let title_static = intern(title.clone());
-    *ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActivePluginModal {
-        mode: ModalMode::ScrollableConfirm { id, owner },
-        title,
-        size: MODAL_SIZE_LG,
-        body,
-        footer,
-    });
+    let prev = ACTIVE_MODAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(ActivePluginModal {
+            mode: ModalMode::ScrollableConfirm { id, owner },
+            title,
+            size: MODAL_SIZE_LG,
+            body,
+            footer,
+        });
+    emit_modal_close(prev);
     Gpui::reset_scroll_boxes();
-    open_custom_view_modal(title_static, MODAL_SIZE_LG, render_active_modal)
+    if !open_custom_view_modal(title_static, MODAL_SIZE_LG, render_active_modal) {
+        *ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return false;
+    }
+    true
 }
 
 pub fn on_closed() {
     let closed = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(ActivePluginModal {
-        mode: ModalMode::Custom { id, owner } | ModalMode::ScrollableConfirm { id, owner },
-        ..
-    }) = closed
-    {
-        crate::bridge::dispatch_event("equicord:modal-close", json!({ "id": id, "owner": owner }));
-    }
+    emit_modal_close(closed);
 }
 
 fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> Div {
@@ -497,7 +530,10 @@ fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> Div {
     div
 }
 
-fn render_node(g: &Gpui, modal_id: u64, node: &Value) -> Div {
+fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
+    if depth >= MAX_NODE_DEPTH {
+        return g.div();
+    }
     let kind = node["type"].as_str().unwrap_or_default();
     match kind {
         "stack" => {
@@ -523,7 +559,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value) -> Div {
             }
             stack = apply_box_style(g, stack, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_node(g, modal_id, child));
+                stack = g.child(stack, render_node(g, modal_id, child, depth + 1));
             }
             stack
         }
@@ -553,7 +589,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value) -> Div {
             });
             container = apply_box_style(g, container, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_node(g, modal_id, child));
+                container = g.child(container, render_node(g, modal_id, child, depth + 1));
             }
             container
         }
@@ -578,7 +614,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value) -> Div {
                 }
             });
             for child in node["children"].as_array().into_iter().flatten() {
-                inner = g.child(inner, render_node(g, modal_id, child));
+                inner = g.child(inner, render_node(g, modal_id, child, depth + 1));
             }
             let height = node["height"].as_f64().map(|v| v as f32);
             let max_height = node["maxHeight"].as_f64().map(|v| v as f32);
@@ -634,7 +670,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value) -> Div {
             let mut container = g.card(gap, padding, SURFACE, bordered);
             container = apply_box_style(g, container, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_node(g, modal_id, child));
+                container = g.child(container, render_node(g, modal_id, child, depth + 1));
             }
             container
         }
@@ -884,7 +920,7 @@ fn render_active_modal(g: &Gpui, _title: &'static str) -> Div {
         });
     }
 
-    let body_div = render_node(g, modal_id, &modal.body);
+    let body_div = render_node(g, modal_id, &modal.body, 0);
     root = g.child(root, body_div);
 
     if !modal.footer.is_empty() {

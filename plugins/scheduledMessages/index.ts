@@ -16,7 +16,9 @@ let timerId: number | null = null;
 let isProcessing = false;
 let scheduleMode = false;
 let removeAccessory: (() => void) | null = null;
+let activeAccessoryMsgId: string | null = null;
 const sentTimestamps = new Map<string, number[]>();
+const inFlightIds = new Set<string>();
 const cleanups: (() => void)[] = [];
 
 function createNonce(): string {
@@ -84,30 +86,59 @@ function getChannelLabel(channelId: string): string {
     return `#${channelId}`;
 }
 
-function syncPhantomAccessory(): void {
+function clearPhantomAccessory(): void {
     removeAccessory?.();
     removeAccessory = null;
-    if (!running) return;
+    activeAccessoryMsgId = null;
+}
+
+function syncPhantomAccessory(): void {
+    if (!running) {
+        clearPhantomAccessory();
+        return;
+    }
     const queue = loadQueue();
     const next = queue[0];
+    const nextLabel = next
+        ? `Scheduled (${queue.length}) · Next: ${safeFormatTime(next.sendAt)}${formatRemaining(next.sendAt)}`
+        : "";
     ui.headerBar.update("scheduled-messages-view", {
         label: queue.length ? `Scheduled (${queue.length})` : "View Scheduled Messages",
-        tooltip: next
-            ? `Scheduled (${queue.length}) · Next: ${safeFormatTime(next.sendAt)}${formatRemaining(next.sendAt)}`
-            : "View Scheduled Messages",
+        tooltip: nextLabel || "View Scheduled Messages",
         active: queue.length > 0,
         color: queue.length > 0 ? "brand" : "default",
     });
-    if (!settings.store.showPhantomMessages || !next) return;
+    if (!settings.store.showPhantomMessages || !next) {
+        clearPhantomAccessory();
+        return;
+    }
     const recent = stores.messages(next.channelId, 1);
     const latestMsg = recent[recent.length - 1];
     const latestId = typeof latestMsg?.id === "string" ? latestMsg.id : "";
-    if (!latestId) return;
+    if (!latestId) {
+        clearPhantomAccessory();
+        return;
+    }
+    if (removeAccessory && activeAccessoryMsgId === latestId) {
+        ui.messageAccessories.update(
+            `scheduled-messages-phantom-${latestId}`,
+            {
+                icon: "icons/PaperClock.svg",
+                label: nextLabel,
+                tooltip: "Click to view scheduled messages",
+                messageId: latestId,
+            },
+            latestId,
+        );
+        return;
+    }
+    clearPhantomAccessory();
+    activeAccessoryMsgId = latestId;
     removeAccessory = ui.messageAccessories.add(
         `scheduled-messages-phantom-${latestId}`,
         {
             icon: "icons/PaperClock.svg",
-            label: `Scheduled (${queue.length}) · Next: ${safeFormatTime(next.sendAt)}${formatRemaining(next.sendAt)}`,
+            label: nextLabel,
             tooltip: "Click to view scheduled messages",
             messageId: latestId,
             onClick: openViewScheduledModal,
@@ -220,35 +251,43 @@ async function checkDueMessages(): Promise<void> {
     try {
         const now = Date.now();
         const queue = loadQueue();
-        if (queue.length === 0) return;
+        if (queue.length === 0) {
+            syncPhantomAccessory();
+            return;
+        }
 
         const maxPerMin = Math.max(1, Number(settings.store.maxMessagesPerMinute) || 3);
-        const remaining: ScheduledItem[] = [];
+        const plannedPerChannel = new Map<string, number>();
         const due: ScheduledItem[] = [];
 
         for (const item of queue) {
-            if (item.sendAt > now) {
-                remaining.push(item);
-                continue;
-            }
-            const recent = (sentTimestamps.get(item.channelId) ?? []).filter(t => now - t < 60_000);
-            if (recent.length >= maxPerMin) {
-                remaining.push(item);
-                continue;
-            }
-            recent.push(now);
-            sentTimestamps.set(item.channelId, recent);
+            if (item.sendAt > now || inFlightIds.has(item.id)) continue;
+            const recentCount = (sentTimestamps.get(item.channelId) ?? []).filter(t => now - t < 60_000).length;
+            const planned = plannedPerChannel.get(item.channelId) ?? 0;
+            if (recentCount + planned >= maxPerMin) continue;
+            plannedPerChannel.set(item.channelId, planned + 1);
             due.push(item);
         }
 
-        if (due.length > 0) {
-            saveQueue(remaining);
-            syncPhantomAccessory();
-            for (const item of due) {
-                if (!running) break;
-                await sendItem(item);
+        for (const item of due) {
+            if (!running) break;
+            if (inFlightIds.has(item.id)) continue;
+            inFlightIds.add(item.id);
+            let sent = false;
+            try {
+                sent = await sendItem(item);
+            } finally {
+                inFlightIds.delete(item.id);
+            }
+            if (sent) {
+                const sentAt = Date.now();
+                const recent = (sentTimestamps.get(item.channelId) ?? []).filter(t => sentAt - t < 60_000);
+                recent.push(sentAt);
+                sentTimestamps.set(item.channelId, recent);
+                saveQueue(loadQueue().filter(m => m.id !== item.id));
             }
         }
+        if (running) syncPhantomAccessory();
     } finally {
         isProcessing = false;
     }
@@ -378,8 +417,8 @@ definePlugin({
         }
         scheduleMode = false;
         sentTimestamps.clear();
-        removeAccessory?.();
-        removeAccessory = null;
+        inFlightIds.clear();
+        clearPhantomAccessory();
         while (cleanups.length) cleanups.pop()?.();
     },
 
@@ -489,9 +528,21 @@ definePlugin({
                         messages.sendBotMessage(ctx.channelId, `Scheduled message "${id}" not found.`);
                         return { cancel: true };
                     }
-                    saveQueue(queue.filter(m => m.id !== id));
-                    syncPhantomAccessory();
-                    void sendItem(target);
+                    if (inFlightIds.has(id)) {
+                        messages.sendBotMessage(ctx.channelId, `Scheduled message "${id}" is already sending.`);
+                        return { cancel: true };
+                    }
+                    inFlightIds.add(id);
+                    void sendItem(target)
+                        .then(sent => {
+                            if (sent) {
+                                saveQueue(loadQueue().filter(m => m.id !== id));
+                                if (running) syncPhantomAccessory();
+                            }
+                        })
+                        .finally(() => {
+                            inFlightIds.delete(id);
+                        });
                     return { cancel: true };
                 }
 

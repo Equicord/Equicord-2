@@ -41,11 +41,11 @@ const STATUS_PRIORITY: Record<string, number> = {
     offline: 0,
 };
 
-const MAX_NICKNAME_ICONS = 200;
+const MAX_PROFILE_INDICATORS = 200;
 const MAX_MESSAGE_DECOS = 200;
 
 let removeMemberList: (() => void) | undefined;
-const nicknameIconCleanups = new Map<string, () => void>();
+const profileIndicatorCleanups = new Map<string, () => void>();
 const messageDecoCleanups = new Map<string, () => void>();
 let removeStyle: (() => void) | undefined;
 let running = false;
@@ -62,17 +62,17 @@ function statusColor(status: string | undefined): string {
     }
 }
 
-function removeNicknameIconFor(userId: string): void {
-    const remove = nicknameIconCleanups.get(userId);
+function removeProfileIndicatorFor(userId: string): void {
+    const remove = profileIndicatorCleanups.get(userId);
     if (remove) {
         remove();
-        nicknameIconCleanups.delete(userId);
+        profileIndicatorCleanups.delete(userId);
     }
 }
 
-function clearNicknameIcons(): void {
-    for (const remove of nicknameIconCleanups.values()) remove();
-    nicknameIconCleanups.clear();
+function clearProfileIndicators(): void {
+    for (const remove of profileIndicatorCleanups.values()) remove();
+    profileIndicatorCleanups.clear();
 }
 
 function removeMessageDecoFor(messageId: string): void {
@@ -88,50 +88,52 @@ function clearMessageDecos(): void {
     messageDecoCleanups.clear();
 }
 
-function syncAuthorNicknameIcon(userId: string): void {
+function syncAuthorProfileIndicator(userId: string): void {
     if (!running || !settings.store.profiles) {
-        removeNicknameIconFor(userId);
+        removeProfileIndicatorFor(userId);
         return;
     }
     const user = stores.user(userId);
     if (!settings.store.showBots && user?.bot) {
-        removeNicknameIconFor(userId);
+        removeProfileIndicatorFor(userId);
         return;
     }
     const cs = platforms.get(userId);
     if (!cs) {
-        removeNicknameIconFor(userId);
+        removeProfileIndicatorFor(userId);
         return;
     }
     const keys = Object.keys(cs);
     if (keys.length === 0) {
-        removeNicknameIconFor(userId);
+        removeProfileIndicatorFor(userId);
         return;
     }
     const primary = keys[0];
     const displayName = String(user?.global_name || user?.username || userId);
-    const id = `platform-indicators-${userId}`;
+    const id = `platform-indicators-profile-${userId}`;
     const iconMeta = {
         icon: PLATFORM_ICONS[primary] ?? "icons/UserPlatform.svg",
+        label: formatPlatformTooltip(cs),
         tooltip: `${displayName}: ${formatPlatformTooltip(cs)}`,
         color: statusColor(cs[primary]),
         iconOnly: true,
+        userId,
         authorId: userId,
         consoleIcon: settings.store.ConsoleIcon,
     };
-    const existing = nicknameIconCleanups.get(userId);
+    const existing = profileIndicatorCleanups.get(userId);
     if (existing) {
-        ui.nicknameIcons.update(id, iconMeta, userId);
-        nicknameIconCleanups.delete(userId);
-        nicknameIconCleanups.set(userId, existing);
+        ui.profileSections.update(id, iconMeta, userId);
+        profileIndicatorCleanups.delete(userId);
+        profileIndicatorCleanups.set(userId, existing);
         return;
     }
-    if (nicknameIconCleanups.size >= MAX_NICKNAME_ICONS) {
-        const oldest = nicknameIconCleanups.keys().next().value;
-        if (oldest !== undefined) removeNicknameIconFor(oldest);
+    if (profileIndicatorCleanups.size >= MAX_PROFILE_INDICATORS) {
+        const oldest = profileIndicatorCleanups.keys().next().value;
+        if (oldest !== undefined) removeProfileIndicatorFor(oldest);
     }
-    const remove = ui.nicknameIcons.add(id, iconMeta, userId);
-    nicknameIconCleanups.set(userId, remove);
+    const remove = ui.profileSections.add(id, iconMeta, userId);
+    profileIndicatorCleanups.set(userId, remove);
 }
 
 function registerMessageDecoration(
@@ -209,17 +211,17 @@ function syncSlots(): void {
     }
 
     if (settings.store.profiles) {
-        for (const uid of [...nicknameIconCleanups.keys()]) {
-            if (!platforms.has(uid)) removeNicknameIconFor(uid);
+        for (const uid of [...profileIndicatorCleanups.keys()]) {
+            if (!platforms.has(uid)) removeProfileIndicatorFor(uid);
         }
         let synced = 0;
         for (const uid of platforms.keys()) {
-            if (synced >= MAX_NICKNAME_ICONS) break;
-            syncAuthorNicknameIcon(uid);
-            if (nicknameIconCleanups.has(uid)) synced++;
+            if (synced >= MAX_PROFILE_INDICATORS) break;
+            syncAuthorProfileIndicator(uid);
+            if (profileIndicatorCleanups.has(uid)) synced++;
         }
     } else {
-        clearNicknameIcons();
+        clearProfileIndicators();
     }
 
     if (!settings.store.messages) {
@@ -315,13 +317,6 @@ function getClientStatus(userId: string): Record<string, string> | undefined {
     return undefined;
 }
 
-function platformBadges(keys: string[]): string {
-    return keys
-        .map(k => (k === "desktop" ? "🖥" : k === "mobile" ? "📱" : k === "web" ? "🌐" : k === "embedded" ? "🎮" : k === "vr" ? "🥽" : ""))
-        .filter(Boolean)
-        .join("");
-}
-
 function formatPlatformTooltip(cs: Record<string, string>): string {
     return Object.entries(cs)
         .map(([platform, status]) => {
@@ -329,6 +324,19 @@ function formatPlatformTooltip(cs: Record<string, string>): string {
             return `${label} (${status})`;
         })
         .join(", ");
+}
+
+function recordMergedPresences(merged?: { friends?: any[]; guilds?: any[][] }): void {
+    if (!merged || typeof merged !== "object") return;
+    if (Array.isArray(merged.friends)) {
+        for (const p of merged.friends) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
+    }
+    if (Array.isArray(merged.guilds)) {
+        for (const gp of merged.guilds) {
+            if (!Array.isArray(gp)) continue;
+            for (const p of gp) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
+        }
+    }
 }
 
 definePlugin({
@@ -356,7 +364,7 @@ definePlugin({
         removeStyle = undefined;
         removeMemberList?.();
         removeMemberList = undefined;
-        clearNicknameIcons();
+        clearProfileIndicators();
         clearMessageDecos();
         platforms.clear();
     },
@@ -375,15 +383,7 @@ definePlugin({
             if (Array.isArray(data?.presences)) {
                 for (const p of data.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
             }
-            if (Array.isArray(data?.merged_presences?.friends)) {
-                for (const p of data.merged_presences.friends) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
-            }
-            if (Array.isArray(data?.merged_presences?.guilds)) {
-                for (const gp of data.merged_presences.guilds) {
-                    if (!Array.isArray(gp)) continue;
-                    for (const p of gp) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
-                }
-            }
+            recordMergedPresences(data?.merged_presences);
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {
                     if (!Array.isArray(g?.presences)) continue;
@@ -392,54 +392,61 @@ definePlugin({
             }
             syncSlots();
         },
-        GUILD_CREATE(g: { presences?: { user?: { id?: string }; client_status?: Record<string, unknown> }[] }) {
-            if (!Array.isArray(g?.presences)) return;
-            for (const p of g.presences) recordClientStatus(p?.user?.id, p?.client_status);
+        READY_SUPPLEMENTAL(data: {
+            merged_presences?: { friends?: any[]; guilds?: any[][] };
+            guilds?: { presences?: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[] }[];
+        }) {
+            recordMergedPresences(data?.merged_presences);
+            if (Array.isArray(data?.guilds)) {
+                for (const g of data.guilds) {
+                    if (!Array.isArray(g?.presences)) continue;
+                    for (const p of g.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
+                }
+            }
             syncSlots();
         },
-        PRESENCE_UPDATE(p: { user?: { id?: string }; client_status?: Record<string, unknown> }) {
-            recordClientStatus(p?.user?.id, p?.client_status);
-            if (typeof p?.user?.id === "string") syncAuthorNicknameIcon(p.user.id);
+        GUILD_CREATE(g: { presences?: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[] }) {
+            if (!Array.isArray(g?.presences)) return;
+            for (const p of g.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
+            syncSlots();
         },
-        PRESENCES_REPLACE(presences: { user?: { id?: string }; client_status?: Record<string, unknown> }[]) {
+        PRESENCE_UPDATE(p: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }) {
+            const uid = p?.user?.id ?? p?.user_id;
+            recordClientStatus(uid, p?.client_status);
+            if (typeof uid === "string") syncAuthorProfileIndicator(uid);
+        },
+        PRESENCES_REPLACE(presences: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[]) {
             if (!Array.isArray(presences)) return;
-            for (const p of presences) recordClientStatus(p?.user?.id, p?.client_status);
+            for (const p of presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
             syncSlots();
         },
         SESSIONS_REPLACE(sessions: unknown[]) {
             recordOwnSessions(sessions);
             syncSlots();
         },
-        MESSAGE_DELETE(data: { id?: string }) {
-            if (typeof data?.id === "string") removeMessageDecoFor(data.id);
-        },
-    },
-
-    gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
             if (!msg?.author?.id) return;
             if (!settings.store.showBots && msg.author.bot) return;
             const authorId = String(msg.author.id);
             const cs = getClientStatus(authorId);
             if (!cs) return;
-            const keys = Object.keys(cs);
-            if (keys.length === 0) return;
+            if (Object.keys(cs).length === 0) return;
             if (settings.store.profiles) {
-                syncAuthorNicknameIcon(authorId);
+                syncAuthorProfileIndicator(authorId);
             }
             if (!settings.store.messages) return;
             if (typeof msg.id === "string" && msg.id) {
                 const displayName = String(msg.author.global_name || msg.author.username || authorId);
                 registerMessageDecoration(msg.id, authorId, displayName, cs);
             }
-            const badges = platformBadges(keys);
-            if (!badges) return;
-            if (msg.member && typeof msg.member === "object") {
-                const base = msg.member.nick || msg.author.global_name || msg.author.username || "";
-                if (base && !base.includes(badges)) {
-                    msg.member.nick = `${base} ${badges}`;
-                    return msg;
-                }
+        },
+        MESSAGE_DELETE(data: { id?: string }) {
+            if (typeof data?.id === "string") removeMessageDecoFor(data.id);
+        },
+        MESSAGE_DELETE_BULK(data: { ids?: string[] }) {
+            if (!Array.isArray(data?.ids)) return;
+            for (const id of data.ids) {
+                if (typeof id === "string") removeMessageDecoFor(id);
             }
         },
     },

@@ -297,6 +297,7 @@ const settings = definePluginSettings({
 });
 
 const cleanups: (() => void)[] = [];
+const reviewTargetCache = new Map<number, string>();
 let startupTimer: number | null = null;
 
 async function fetchReviewVotes(userId: string): Promise<Map<number, boolean>> {
@@ -348,6 +349,15 @@ async function fetchReviews(
     const systemReviews = list.filter(r => r.type === ReviewType.System);
     const normalReviews = list.filter(r => r.type !== ReviewType.System);
     list = [...systemReviews, ...normalReviews];
+    for (const review of list) {
+        if (typeof review?.id === "number" && review.id > 0) {
+            if (reviewTargetCache.size >= 500) {
+                const oldest = reviewTargetCache.keys().next().value;
+                if (oldest !== undefined) reviewTargetCache.delete(oldest);
+            }
+            reviewTargetCache.set(review.id, userId);
+        }
+    }
     return {
         reviews: list,
         reviewCount: typeof data?.reviewCount === "number" ? data.reviewCount : list.length,
@@ -460,7 +470,7 @@ function openReviews(targetId: string, displayName: string) {
                         },
                         {
                             type: "text",
-                            text: `Commands: /postreview ${targetId} <comment> · /votereview <id> <up|down> · /deletereview <id>`,
+                            text: `Commands: /postreview ${targetId} <comment> · /votereview <id> <up|down> · /deletereview ${targetId} <id>`,
                             size: 12,
                             color: "muted",
                         },
@@ -558,6 +568,7 @@ definePlugin({
             clearTimeout(startupTimer);
             startupTimer = null;
         }
+        reviewTargetCache.clear();
         while (cleanups.length) cleanups.pop()?.();
     },
 
@@ -586,13 +597,29 @@ definePlugin({
         },
         {
             name: "deletereview",
-            description: "Delete a ReviewDB review by its review ID",
-            usage: "/deletereview <reviewId>",
+            description: "Delete a ReviewDB review by target user ID and review ID",
+            usage: "/deletereview <userId> <reviewId> | /deletereview <reviewId>",
             execute(ctx) {
-                const id = Number(ctx.args[0]);
-                if (!Number.isSafeInteger(id) || id <= 0) return { reply: "Usage: /deletereview <reviewId>" };
-                confirmReview("Delete Review", `Delete review #${id}?`, () =>
-                    reviewRequest(`/users/${id}/reviews`, "DELETE", { reviewid: id }),
+                let targetUserId = "";
+                let reviewId = NaN;
+                if (ctx.args.length >= 2) {
+                    targetUserId = (ctx.args[0] || "").replace(/[<@!>]/g, "");
+                    reviewId = Number(ctx.args[1]);
+                    if (!/^\d+$/.test(targetUserId) || !Number.isSafeInteger(reviewId) || reviewId <= 0) {
+                        return { reply: "Usage: /deletereview <userId> <reviewId>" };
+                    }
+                } else {
+                    reviewId = Number(ctx.args[0]);
+                    if (!Number.isSafeInteger(reviewId) || reviewId <= 0) {
+                        return { reply: "Usage: /deletereview <userId> <reviewId>" };
+                    }
+                    targetUserId = reviewTargetCache.get(reviewId) ?? "";
+                    if (!targetUserId) {
+                        return { reply: "Usage: /deletereview <userId> <reviewId> (target user ID not cached — include <userId> or view their reviews first)." };
+                    }
+                }
+                confirmReview("Delete Review", `Delete review #${reviewId} on ${targetUserId}?`, () =>
+                    reviewRequest(`/users/${encodeURIComponent(targetUserId)}/reviews`, "DELETE", { reviewid: reviewId }),
                 );
                 return { cancel: true };
             },

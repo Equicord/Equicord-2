@@ -1,21 +1,25 @@
-import { getContextMessage } from "../viewRaw/messageContext";
-
 const { OptionType, definePlugin, definePluginSettings, ui, stores, messages, storage, native } = equicord;
 
 const HIDDEN_ROLES_KEY = "hidden-role-ids";
+const MAX_MESSAGE_DECOS = 200;
 
+let running = false;
 const cleanups: (() => void)[] = [];
+const messageDecoCleanups = new Map<string, () => void>();
+const trackedMessages = new Map<string, { guildId: string; authorId: string; isBot: boolean; memberRoles?: string[] }>();
 
 const settings = definePluginSettings({
     showBots: {
         type: OptionType.BOOLEAN,
         description: "Whether to show the highest role on bots.",
         default: false,
+        onChange: () => refreshTrackedDecorations(),
     },
     useRoleColor: {
         type: OptionType.BOOLEAN,
         description: "Use the role's color for the icon.",
         default: true,
+        onChange: () => refreshTrackedDecorations(),
     },
     excludedRoles: {
         type: OptionType.CUSTOM,
@@ -38,6 +42,93 @@ function getHiddenRoleIds(): string[] {
 
 function setHiddenRoleIds(ids: string[]): void {
     settings.store.excludedRoles = [...new Set(ids.map(String))];
+    refreshTrackedDecorations();
+}
+
+function roleColorHex(color: unknown): string | undefined {
+    const num = Number(color);
+    if (Number.isFinite(num) && num > 0) {
+        return `#${Math.trunc(num).toString(16).padStart(6, "0")}`;
+    }
+    return undefined;
+}
+
+function removeMessageDeco(messageId: string, forget = true): void {
+    const dispose = messageDecoCleanups.get(messageId);
+    if (dispose) {
+        dispose();
+        messageDecoCleanups.delete(messageId);
+    }
+    if (forget) trackedMessages.delete(messageId);
+}
+
+function clearAllMessageDecos(): void {
+    for (const dispose of messageDecoCleanups.values()) dispose();
+    messageDecoCleanups.clear();
+    trackedMessages.clear();
+}
+
+function renderMessageRole(
+    messageId: string,
+    guildId: string,
+    authorId: string,
+    isBot: boolean,
+    fallbackMember?: Record<string, any>,
+): void {
+    if (!running || !messageId || !guildId || !authorId) return;
+
+    const memberRoles = Array.isArray(fallbackMember?.roles) ? fallbackMember.roles.map(String) : undefined;
+    if (trackedMessages.has(messageId)) {
+        trackedMessages.delete(messageId);
+    } else if (trackedMessages.size >= MAX_MESSAGE_DECOS) {
+        const oldest = trackedMessages.keys().next().value;
+        if (oldest !== undefined) removeMessageDeco(oldest, true);
+    }
+    trackedMessages.set(messageId, { guildId, authorId, isBot, memberRoles });
+
+    removeMessageDeco(messageId, false);
+    if (isBot && !settings.store.showBots) return;
+
+    const { roles } = getGuildMemberRoles(authorId, guildId, memberRoles ? { roles: memberRoles } : fallbackMember);
+    const hidden = new Set(getHiddenRoleIds());
+    const highest = roles.find(r => !hidden.has(String(r?.id)));
+    if (!highest) return;
+
+    while (messageDecoCleanups.size >= MAX_MESSAGE_DECOS) {
+        const oldest = messageDecoCleanups.keys().next().value;
+        if (oldest !== undefined) removeMessageDeco(oldest, true);
+        else break;
+    }
+
+    const roleName = String(highest.name || highest.id);
+    const color = settings.store.useRoleColor ? (roleColorHex(highest.color) ?? "default") : "default";
+    const remove = ui.messageDecorations.add(
+        `show-roles-in-chat-${messageId}`,
+        {
+            icon: "icons/Shield.svg",
+            label: roleName,
+            text: roleName,
+            tooltip: `Role: ${roleName}`,
+            color,
+            messageId,
+            authorId,
+        },
+        messageId,
+    );
+    messageDecoCleanups.set(messageId, remove);
+}
+
+function refreshTrackedDecorations(): void {
+    if (!running) return;
+    for (const [messageId, info] of [...trackedMessages.entries()]) {
+        renderMessageRole(
+            messageId,
+            info.guildId,
+            info.authorId,
+            info.isBot,
+            info.memberRoles ? { roles: info.memberRoles } : undefined,
+        );
+    }
 }
 
 function toggleRole(roleId: string): boolean {
@@ -238,6 +329,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         cleanups.push(
             ui.contextMenus.add("dev-context", {
                 icon: "icons/EyeSlash.svg",
@@ -255,7 +347,30 @@ definePlugin({
     },
 
     stop() {
+        running = false;
+        clearAllMessageDecos();
         while (cleanups.length) cleanups.pop()?.();
+    },
+
+    gateway: {
+        MESSAGE_CREATE(msg: Record<string, any>) {
+            const messageId = typeof msg?.id === "string" ? msg.id : "";
+            const authorId = typeof msg?.author?.id === "string" ? msg.author.id : "";
+            const guildId = typeof msg?.guild_id === "string"
+                ? msg.guild_id
+                : (typeof msg?.channel_id === "string" ? stores.channel(msg.channel_id)?.guild_id : undefined);
+            if (!messageId || !authorId || !guildId) return;
+            renderMessageRole(messageId, String(guildId), authorId, Boolean(msg?.author?.bot), msg?.member);
+        },
+        MESSAGE_DELETE(data: { id?: string }) {
+            if (typeof data?.id === "string") removeMessageDeco(data.id, true);
+        },
+        MESSAGE_DELETE_BULK(data: { ids?: string[] }) {
+            if (!Array.isArray(data?.ids)) return;
+            for (const id of data.ids) {
+                if (typeof id === "string") removeMessageDeco(id, true);
+            }
+        },
     },
 
     commands: [

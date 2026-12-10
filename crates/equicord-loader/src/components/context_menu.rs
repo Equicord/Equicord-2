@@ -9,7 +9,7 @@ use std::ffi::c_void;
 #[cfg(target_arch = "aarch64")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(target_arch = "aarch64")]
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 #[cfg(target_arch = "aarch64")]
 use std::sync::Mutex;
 
@@ -40,6 +40,8 @@ const ITEM_LEADING_ICON_OFFSET: usize = 0x1c8;
 #[cfg(target_arch = "aarch64")]
 const ITEM_SIZE: usize = 0x1e0;
 const MAX_INJECTED_ITEMS: usize = 24;
+#[cfg(target_arch = "aarch64")]
+const MAX_SUBMENU_DEPTH: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Targets {
@@ -75,6 +77,14 @@ static CHANNEL_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static GDM_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
 static USER_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static LAST_MENU_CONTEXT: Mutex<Option<extensions::LiveUiContext>> = Mutex::new(None);
+#[cfg(target_arch = "aarch64")]
+static CHAT_MSG_AUTHOR_FOR_MSG: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "aarch64")]
+static CHAT_MSG_AUTHOR: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "aarch64")]
+static LAST_GDM_CHANNEL_ID: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
@@ -90,12 +100,17 @@ struct RawVecMenuEntry {
 struct MenuEntry([u8; ENTRY_SIZE]);
 
 #[cfg(target_arch = "aarch64")]
+unsafe extern "C" fn noop_drop(_: *mut c_void) {}
+
+#[cfg(target_arch = "aarch64")]
 #[repr(C)]
 struct MenuAction {
     target: &'static str,
     owner: &'static str,
     id: &'static str,
     label: &'static str,
+    value: &'static str,
+    has_value: bool,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -109,7 +124,7 @@ struct RcMenuCallback {
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
 struct MenuCallbackVtable {
-    drop: usize,
+    drop: unsafe extern "C" fn(*mut c_void),
     size: usize,
     align: usize,
     call_once: *const c_void,
@@ -127,6 +142,8 @@ struct SubmenuAction {
     target: &'static str,
     owner: &'static str,
     id: &'static str,
+    path: &'static str,
+    depth: u8,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -139,7 +156,7 @@ struct RcSubmenuCallback {
 
 #[cfg(target_arch = "aarch64")]
 static MENU_CALLBACK_VTABLE: MenuCallbackVtable = MenuCallbackVtable {
-    drop: 0,
+    drop: noop_drop,
     size: size_of::<MenuAction>(),
     align: align_of::<MenuAction>(),
     call_once: on_menu_click as *const c_void,
@@ -149,7 +166,7 @@ static MENU_CALLBACK_VTABLE: MenuCallbackVtable = MenuCallbackVtable {
 
 #[cfg(target_arch = "aarch64")]
 static SUBMENU_CALLBACK_VTABLE: MenuCallbackVtable = MenuCallbackVtable {
-    drop: 0,
+    drop: noop_drop,
     size: size_of::<SubmenuAction>(),
     align: align_of::<SubmenuAction>(),
     call_once: eq_submenu_call_entry as *const c_void,
@@ -158,13 +175,21 @@ static SUBMENU_CALLBACK_VTABLE: MenuCallbackVtable = MenuCallbackVtable {
 };
 
 #[cfg(target_arch = "aarch64")]
-unsafe extern "C" fn on_menu_click(action: *const MenuAction, _window: *mut c_void, _app: *mut c_void) {
+fn snapshotted_menu_context() -> extensions::LiveUiContext {
+    LAST_MENU_CONTEXT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(extensions::live_context)
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C-unwind" fn on_menu_click(action: *const MenuAction, _window: *mut c_void, _app: *mut c_void) {
     if action.is_null() {
         return;
     }
     // SAFETY: action points inside a leaked RcMenuCallback whose strings are &'static str.
     let act = unsafe { &*action };
-    let ctx = extensions::live_context();
+    let ctx = snapshotted_menu_context();
     let mut payload = json!({
         "slot": "context_menu",
         "target": act.target,
@@ -172,6 +197,9 @@ unsafe extern "C" fn on_menu_click(action: *const MenuAction, _window: *mut c_vo
         "id": act.id,
         "label": act.label,
     });
+    if act.has_value {
+        payload["value"] = json!(act.value);
+    }
     if ctx.message_id != 0 {
         payload["messageId"] = json!(ctx.message_id.to_string());
     }
@@ -201,9 +229,22 @@ fn intern_str(s: &str) -> &'static str {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn callback_for(target: &'static str, owner: &str, id: &str, label: &str) -> *const RcMenuCallback {
-    static CACHE: Mutex<Option<HashMap<(&'static str, String, String, String), usize>>> = Mutex::new(None);
-    let key = (target, owner.to_owned(), id.to_owned(), label.to_owned());
+fn callback_for(
+    target: &'static str,
+    owner: &str,
+    id: &str,
+    label: &str,
+    value: Option<&str>,
+) -> *const RcMenuCallback {
+    static CACHE: Mutex<Option<HashMap<(&'static str, String, String, String, Option<String>), usize>>> =
+        Mutex::new(None);
+    let key = (
+        target,
+        owner.to_owned(),
+        id.to_owned(),
+        label.to_owned(),
+        value.map(str::to_owned),
+    );
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if let Some(&ptr) = map.get(&key) {
@@ -224,6 +265,8 @@ fn callback_for(target: &'static str, owner: &str, id: &str, label: &str) -> *co
             owner: intern_str(owner),
             id: intern_str(id),
             label: intern_str(label),
+            value: value.map(intern_str).unwrap_or(""),
+            has_value: value.is_some(),
         },
     });
     let ptr = Box::into_raw(boxed) as usize;
@@ -232,9 +275,15 @@ fn callback_for(target: &'static str, owner: &str, id: &str, label: &str) -> *co
 }
 
 #[cfg(target_arch = "aarch64")]
-fn submenu_callback_for(target: &'static str, owner: &str, id: &str) -> *const RcSubmenuCallback {
-    static CACHE: Mutex<Option<HashMap<(&'static str, String, String), usize>>> = Mutex::new(None);
-    let key = (target, owner.to_owned(), id.to_owned());
+fn submenu_callback_for(
+    target: &'static str,
+    owner: &str,
+    id: &str,
+    path: &str,
+    depth: u8,
+) -> *const RcSubmenuCallback {
+    static CACHE: Mutex<Option<HashMap<(&'static str, String, String, String, u8), usize>>> = Mutex::new(None);
+    let key = (target, owner.to_owned(), id.to_owned(), path.to_owned(), depth);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if let Some(&ptr) = map.get(&key) {
@@ -254,6 +303,8 @@ fn submenu_callback_for(target: &'static str, owner: &str, id: &str) -> *const R
             target,
             owner: intern_str(owner),
             id: intern_str(id),
+            path: if path.is_empty() { "" } else { intern_str(path) },
+            depth,
         },
     });
     let ptr = Box::into_raw(boxed) as usize;
@@ -306,6 +357,9 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
     {
         return Some("channel-category-context");
     }
+    if has("Leave Group") {
+        return Some("gdm-context");
+    }
     if has("Copy Channel ID")
         || has("Mute Channel")
         || has("Unmute Channel")
@@ -313,7 +367,6 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
         || has("Delete Channel")
         || has("Duplicate Channel")
         || has("Close DM")
-        || has("Leave Group")
         || (has("Mark As Read") && (has("Notification Settings") || has("Invite People") || has("Create Invite")) && !has("Server Settings"))
     {
         return Some("channel-context");
@@ -424,8 +477,9 @@ fn target_matches_menu(menu_target: &str, entry_target: &str) -> bool {
         }
         "channel-context" => matches!(
             entry_target,
-            "channel-context" | "channel-mention-context" | "gdm-context" | "thread-context" | "forum-tag"
+            "channel-context" | "channel-mention-context" | "thread-context" | "forum-tag"
         ),
+        "gdm-context" => matches!(entry_target, "gdm-context" | "channel-context"),
         "guild-context" => matches!(entry_target, "guild-context" | "guild-header-popout" | "folder-context"),
         "image-context" => matches!(
             entry_target,
@@ -553,8 +607,7 @@ core::arch::global_asm!(
     "    stp x29, x30, [sp, #-48]!",
     "    mov x29, sp",
     "    stp x0, x1, [sp, #16]",
-    "    mov x0, x1",
-    "    bl _eq_transform_menu_vec",
+    "    bl _eq_transform_menu_extend",
     "    ldp x0, x1, [sp, #16]",
     "    ldp x29, x30, [sp], #48",
     "    adrp x16, {extend_tramp}@PAGE",
@@ -645,7 +698,7 @@ fn entry_matches_context(
         "message-history" => msg_ov.is_some_and(|ov| ov.has_history || ov.deleted || !ov.edit_lines.is_empty()),
         "message-edits" => msg_ov.is_some_and(|ov| !ov.edit_lines.is_empty()),
         "message-diff" => {
-            msg_ov.is_some_and(|ov| (ov.has_history || ov.deleted || !ov.edit_lines.is_empty()) && ov.show_edit_diffs)
+            msg_ov.is_some_and(|ov| (ov.has_history || !ov.edit_lines.is_empty()) && ov.show_edit_diffs)
         }
         _ => true,
     }
@@ -695,7 +748,13 @@ unsafe fn build_action_entry(
     label_static: &'static str,
     meta: &serde_json::Value,
 ) -> MenuEntry {
-    let cb_ptr = callback_for(cb_target, owner, id, label_static);
+    let val_owned: Option<String> = match &meta["value"] {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    let cb_ptr = callback_for(cb_target, owner, id, label_static, val_owned.as_deref());
     let mut entry = MenuEntry([0u8; ENTRY_SIZE]);
     entry.0[0..8].copy_from_slice(&2u64.to_le_bytes()); // MenuEntry::Action
     entry.0[8..16].copy_from_slice(&0u64.to_le_bytes()); // Rc callback variant
@@ -715,10 +774,12 @@ unsafe fn build_submenu_entry(
     cb_target: &'static str,
     owner: &str,
     id: &str,
+    path: &str,
+    depth: u8,
     label_static: &'static str,
     meta: &serde_json::Value,
 ) -> MenuEntry {
-    let sub_ptr = submenu_callback_for(cb_target, owner, id);
+    let sub_ptr = submenu_callback_for(cb_target, owner, id, path, depth);
     let mut entry = MenuEntry([0u8; ENTRY_SIZE]);
     entry.0[0..8].copy_from_slice(&1u64.to_le_bytes()); // MenuEntry::Submenu (disc=1: App-only Fn(&mut App) -> Vec<MenuEntry>; disc=0 re-enters Workspace::update!)
     entry.0[8..16].copy_from_slice(&(sub_ptr as usize as u64).to_le_bytes());
@@ -758,7 +819,7 @@ extern "C" fn eq_submenu_call_detour(action: *const SubmenuAction, out: *mut Raw
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `action` points inside a leaked `RcSubmenuCallback`.
         let act = unsafe { &*action };
-        let ctx = extensions::live_context();
+        let ctx = snapshotted_menu_context();
         let msg_ov = crate::api::state::message_override(ctx.message_id);
         let Some(ext) = extensions::all_entries().into_iter().find(|e| {
             e.slot == "context_menu"
@@ -768,7 +829,23 @@ extern "C" fn eq_submenu_call_detour(action: *const SubmenuAction, out: *mut Raw
         }) else {
             return;
         };
-        let Some(children) = ext.meta["children"].as_array() else {
+        let mut current_children = ext.meta["children"].as_array();
+        if !act.path.is_empty() {
+            for seg in act.path.split('\x1f') {
+                let Some(arr) = current_children else {
+                    return;
+                };
+                let matched = arr.iter().find(|ch| {
+                    let cid = ch["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| ch["label"].as_str().map(str::trim));
+                    cid == Some(seg)
+                });
+                current_children = matched.and_then(|ch| ch["children"].as_array());
+            }
+        }
+        let Some(children) = current_children else {
             return;
         };
         let mut pending_sep = false;
@@ -793,7 +870,28 @@ extern "C" fn eq_submenu_call_detour(action: *const SubmenuAction, out: *mut Raw
                 unsafe { push_entry(out, &sep) };
                 pending_sep = false;
             }
-            let entry = unsafe { build_action_entry(item_new, act.target, act.owner, child_id, label_static, child) };
+            let has_nested = child["children"].as_array().is_some_and(|c| !c.is_empty());
+            let entry = if has_nested && act.depth < MAX_SUBMENU_DEPTH {
+                let next_path = if act.path.is_empty() {
+                    child_id.to_owned()
+                } else {
+                    format!("{}\x1f{child_id}", act.path)
+                };
+                unsafe {
+                    build_submenu_entry(
+                        item_new,
+                        act.target,
+                        act.owner,
+                        act.id,
+                        &next_path,
+                        act.depth + 1,
+                        label_static,
+                        child,
+                    )
+                }
+            } else {
+                unsafe { build_action_entry(item_new, act.target, act.owner, child_id, label_static, child) }
+            };
             unsafe { push_entry(out, &entry) };
             pushed_any = true;
         }
@@ -975,32 +1073,81 @@ fn strip_menu_entries(entries: &mut Vec<MenuEntry>, remove_labels: &[&str], stri
 }
 
 /// Universal menu transformer invoked once per popup menu before `Menu::from_entries` or
-/// `Vec<MenuEntry>::extend`. Returns `Some(transformed)` when the menu was modified, or `None`
-/// to leave the original `Vec<MenuEntry>` untouched.
+/// `Vec<MenuEntry>::extend`. Returns `Some((target, transformed))` when the menu was modified,
+/// or `None` to leave the original `Vec<MenuEntry>` untouched.
 #[cfg(target_arch = "aarch64")]
-fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<Vec<MenuEntry>> {
+fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<(&'static str, Vec<MenuEntry>)> {
     let item_new = MENU_ITEM_NEW.load(Ordering::Relaxed);
     if entries_ptr.is_null() || entries_len == 0 || entries_len > 128 || item_new == 0 {
         return None;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        // Double-injection guard: if this `Vec<MenuEntry>` already contains any Equicord-built
-        // action or submenu callback vtable, leave it untouched.
+        // Double-injection guard: check whether this `Vec<MenuEntry>` already contains any
+        // Equicord-built action or submenu callback vtable, and whether any `disc == 5` custom
+        // header bar (e.g. quick-reactions bar prepended in `A` before `extend`) is present.
         let action_vt = &MENU_CALLBACK_VTABLE as *const MenuCallbackVtable as usize as u64;
         let submenu_vt = &SUBMENU_CALLBACK_VTABLE as *const MenuCallbackVtable as usize as u64;
+        let mut already_injected = false;
+        let mut has_custom_header = false;
         for i in 0..entries_len {
             // SAFETY: `i < entries_len` and each `MenuEntry` is `ENTRY_SIZE` bytes.
             let entry = unsafe { entries_ptr.add(i * ENTRY_SIZE) };
             let disc = unsafe { entry.cast::<u64>().read_unaligned() };
+            if disc == 5 {
+                has_custom_header = true;
+            }
             if (disc == 2 && unsafe { entry.add(24).cast::<u64>().read_unaligned() } == action_vt)
                 || (disc == 1 && unsafe { entry.add(16).cast::<u64>().read_unaligned() } == submenu_vt)
             {
-                return None;
+                already_injected = true;
             }
         }
         // SAFETY: `(entries_ptr, entries_len)` is Phoenix's live `&[MenuEntry]`.
         let labels = unsafe { read_slice_labels(entries_ptr, entries_len) };
-        let target = classify_menu(&labels)?;
+        let mut target = classify_menu(&labels)?;
+        let mut ctx = extensions::live_context();
+        if target == "message"
+            && ctx.message_id != 0
+            && CHAT_MSG_AUTHOR_FOR_MSG.load(Ordering::Acquire) == ctx.message_id
+        {
+            ctx.user_id = CHAT_MSG_AUTHOR.load(Ordering::Acquire);
+        }
+        if target == "channel-context" && ctx.channel_id != 0 {
+            let is_gdm = LAST_GDM_CHANNEL_ID.load(Ordering::Acquire) == ctx.channel_id
+                || crate::api::state::query("channel", &ctx.channel_id.to_string(), "")["type"].as_u64() == Some(3);
+            if is_gdm {
+                target = "gdm-context";
+            }
+        }
+        let msg_ov = if target == "message" {
+            crate::api::state::message_override(ctx.message_id)
+        } else {
+            None
+        };
+        let is_deleted_message = target == "message" && msg_ov.as_ref().is_some_and(|ov| ov.deleted);
+
+        if already_injected {
+            // Even after `extend` already injected items into `B`, strip any `disc == 5`
+            // quick-reactions bar still living at the front of `A` on deleted messages.
+            if is_deleted_message && has_custom_header {
+                let mut buf: Vec<MenuEntry> = Vec::with_capacity(entries_len);
+                for i in 0..entries_len {
+                    let mut raw = MenuEntry([0u8; ENTRY_SIZE]);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(entries_ptr.add(i * ENTRY_SIZE), raw.0.as_mut_ptr(), ENTRY_SIZE);
+                    }
+                    buf.push(raw);
+                }
+                strip_menu_entries(&mut buf, &[], true);
+                return Some((target, buf));
+            }
+            return None;
+        }
+
+        // Snapshot live context at menu-build time so pointer movement while the menu is open
+        // cannot drift `messageId`/`channelId`/`userId` before click or submenu expansion.
+        *LAST_MENU_CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+
         let mut buf: Vec<MenuEntry> = Vec::with_capacity(entries_len + 8);
         for i in 0..entries_len {
             let mut raw = MenuEntry([0u8; ENTRY_SIZE]);
@@ -1013,13 +1160,6 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<Ve
         }
         harvest_native_styles(&buf);
 
-        let ctx = extensions::live_context();
-        let msg_ov = if target == "message" {
-            crate::api::state::message_override(ctx.message_id)
-        } else {
-            None
-        };
-        let is_deleted_message = target == "message" && msg_ov.as_ref().is_some_and(|ov| ov.deleted);
         if is_deleted_message {
             strip_menu_entries(&mut buf, DELETED_MSG_BUTTONS_TO_REMOVE, true);
         }
@@ -1028,7 +1168,7 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<Ve
             .filter(|ext| entry_matches_context(&ext.meta, &ctx, msg_ov.as_ref()))
             .collect();
         if items.is_empty() {
-            return is_deleted_message.then_some(buf);
+            return is_deleted_message.then_some((target, buf));
         }
         let mut trailing = Vec::new();
         for ext in items {
@@ -1049,7 +1189,7 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<Ve
             };
             let is_submenu = ext.meta["children"].as_array().is_some_and(|c| !c.is_empty());
             let entry = if is_submenu {
-                unsafe { build_submenu_entry(item_new, cb_target, &ext.owner, &ext.id, label_static, &ext.meta) }
+                unsafe { build_submenu_entry(item_new, cb_target, &ext.owner, &ext.id, "", 0, label_static, &ext.meta) }
             } else {
                 unsafe { build_action_entry(item_new, cb_target, &ext.owner, &ext.id, label_static, &ext.meta) }
             };
@@ -1081,26 +1221,23 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<Ve
                 buf.push(entry);
             }
         }
-        Some(buf)
+        Some((target, buf))
     }))
     .ok()
     .flatten()
 }
 
 #[cfg(target_arch = "aarch64")]
-#[no_mangle]
-extern "C" fn eq_transform_menu_vec(vec: *mut RawVecMenuEntry) {
+fn transform_menu_vec_inner(vec: *mut RawVecMenuEntry) -> Option<&'static str> {
     let grow_addr = GROW_ONE.load(Ordering::Relaxed);
     if vec.is_null() || grow_addr == 0 {
-        return;
+        return None;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `vec` is Phoenix's live `&mut Vec<MenuEntry>` passed to `Menu::from_entries`
         // or `Vec<MenuEntry>::extend`.
         let v = unsafe { &mut *vec };
-        let Some(transformed) = transform_menu_slice(v.ptr, v.len) else {
-            return;
-        };
+        let (target, transformed) = transform_menu_slice(v.ptr, v.len)?;
         let needed = transformed.len();
         if needed > v.cap {
             // SAFETY: `GROW_ONE` is Phoenix's `RawVec<MenuEntry>::grow_one(&mut self)` (reads `cap` at `[x0]`).
@@ -1112,12 +1249,12 @@ extern "C" fn eq_transform_menu_vec(vec: *mut RawVecMenuEntry) {
                 let prev_cap = v.cap;
                 grow(vec);
                 if v.cap <= prev_cap {
-                    return;
+                    return None;
                 }
             }
         }
         if v.ptr.is_null() || v.cap < needed {
-            return;
+            return None;
         }
         // SAFETY: `v.ptr` has capacity for at least `needed` `MenuEntry` elements allocated by Phoenix;
         // `MenuEntry` is `Copy` so Phoenix's `Vec` retains sole ownership of every kept native entry.
@@ -1129,7 +1266,67 @@ extern "C" fn eq_transform_menu_vec(vec: *mut RawVecMenuEntry) {
             );
         }
         v.len = needed;
+        Some(target)
+    }))
+    .ok()
+    .flatten()
+}
+
+#[cfg(target_arch = "aarch64")]
+fn strip_custom_header_from_vec(vec: *mut RawVecMenuEntry) {
+    if vec.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let v = unsafe { &mut *vec };
+        if v.ptr.is_null() || v.len == 0 || v.len > 128 {
+            return;
+        }
+        let mut has_custom = false;
+        for i in 0..v.len {
+            let disc = unsafe { v.ptr.add(i * ENTRY_SIZE).cast::<u64>().read_unaligned() };
+            if disc == 5 {
+                has_custom = true;
+                break;
+            }
+        }
+        if !has_custom {
+            return;
+        }
+        let mut buf: Vec<MenuEntry> = Vec::with_capacity(v.len);
+        for i in 0..v.len {
+            let mut raw = MenuEntry([0u8; ENTRY_SIZE]);
+            unsafe {
+                core::ptr::copy_nonoverlapping(v.ptr.add(i * ENTRY_SIZE), raw.0.as_mut_ptr(), ENTRY_SIZE);
+            }
+            buf.push(raw);
+        }
+        strip_menu_entries(&mut buf, &[], true);
+        if buf.len() <= v.cap {
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), v.ptr, buf.len() * ENTRY_SIZE);
+            }
+            v.len = buf.len();
+        }
     }));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_transform_menu_vec(vec: *mut RawVecMenuEntry) {
+    let _ = transform_menu_vec_inner(vec);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn eq_transform_menu_extend(dst: *mut RawVecMenuEntry, src: *mut RawVecMenuEntry) {
+    let target = transform_menu_vec_inner(src);
+    if target == Some("message") {
+        let ctx = snapshotted_menu_context();
+        if crate::api::state::message_override(ctx.message_id).is_some_and(|ov| ov.deleted) {
+            strip_custom_header_from_vec(dst);
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1145,15 +1342,21 @@ extern "C" fn record_chat_message_menu_ids(ctx_ptr: *const u8) {
         let msg_id = unsafe { *(ctx_ptr.add(0x88).cast::<u64>()) };
         if extensions::is_snowflake(msg_id) {
             extensions::record_hovered_message(msg_id, ch_id, 0);
-            if extensions::is_snowflake(ch_id) {
-                let author_id = crate::api::state::query("message", &ch_id.to_string(), &msg_id.to_string())["author"]
-                    ["id"]
+            let author_id = if extensions::is_snowflake(ch_id) {
+                crate::api::state::query("message", &ch_id.to_string(), &msg_id.to_string())["author"]["id"]
                     .as_str()
                     .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if extensions::is_snowflake(author_id) {
-                    extensions::record_profile_user(author_id);
-                }
+                    .filter(|&id| extensions::is_snowflake(id))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            // Always record the message's author (or 0 on cache miss) so `transform_menu_slice`
+            // never leaks a stale `LAST_PROFILE_USER_ID` onto a message menu on cache miss.
+            CHAT_MSG_AUTHOR.store(author_id, Ordering::Release);
+            CHAT_MSG_AUTHOR_FOR_MSG.store(msg_id, Ordering::Release);
+            if author_id != 0 {
+                extensions::record_profile_user(author_id);
             }
         }
     }));
@@ -1563,15 +1766,22 @@ extern "C" fn record_guild_menu_id(guild_id: u64) {
 
 #[cfg(target_arch = "aarch64")]
 extern "C" fn record_channel_menu_id(channel_id: u64) {
+    LAST_GDM_CHANNEL_ID.store(0, Ordering::Release);
+    extensions::record_active_channel(channel_id);
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn record_gdm_menu_id(channel_id: u64) {
+    if extensions::is_snowflake(channel_id) {
+        LAST_GDM_CHANNEL_ID.store(channel_id, Ordering::Release);
+    }
     extensions::record_active_channel(channel_id);
 }
 
 #[cfg(target_arch = "aarch64")]
 extern "C" fn record_user_menu_ids(user_id: u64, a1: usize, a2: usize, opts_ptr: *const u64) {
     extensions::record_profile_user(user_id);
-    if (a1 & 0xff) == 1 && extensions::is_snowflake(a2 as u64) {
-        extensions::record_active_guild(a2 as u64);
-    }
+    // Record channel BEFORE guild so uncached channels don't wipe `LAST_GUILD_ID` back to 0.
     if !opts_ptr.is_null() && (opts_ptr as usize) > 0x10000 {
         // SAFETY: `opts_ptr` is `&UserContextMenuOptions`; Phoenix cascades `Option<ChannelId>`
         // `(tag, id)` pairs at `+0x00, +0x20, +0x10, +0x40` (skipping `+0x30`).
@@ -1585,6 +1795,11 @@ extern "C" fn record_user_menu_ids(user_id: u64, a1: usize, a2: usize, opts_ptr:
                 }
             }
         }
+    }
+    if (a1 & 0xff) == 1 && extensions::is_snowflake(a2 as u64) {
+        extensions::record_active_guild(a2 as u64);
+    } else {
+        extensions::record_active_guild(0);
     }
 }
 
@@ -1650,7 +1865,7 @@ core::arch::global_asm!(
     "    stp x4, x5, [sp, #48]",
     "    stp x6, x7, [sp, #64]",
     "    str x8, [sp, #80]",
-    "    bl {rec_ch}",
+    "    bl {rec_gdm}",
     "    ldr x8, [sp, #80]",
     "    ldp x6, x7, [sp, #64]",
     "    ldp x4, x5, [sp, #48]",
@@ -1684,6 +1899,7 @@ core::arch::global_asm!(
 
     rec_guild = sym record_guild_menu_id,
     rec_ch = sym record_channel_menu_id,
+    rec_gdm = sym record_gdm_menu_id,
     rec_user = sym record_user_menu_ids,
     guild_tramp = sym GUILD_MENU_TRAMP,
     ch_tramp = sym CHANNEL_MENU_TRAMP,
@@ -1789,6 +2005,7 @@ mod tests {
         assert_eq!(classify_menu(&s(&["Reply", "Copy Message Link", "Delete Message"])), Some("message"));
         assert_eq!(classify_menu(&s(&["Profile", "Message", "Copy User ID"])), Some("user-context"));
         assert_eq!(classify_menu(&s(&["Mute Channel", "Edit Channel", "Copy Channel ID"])), Some("channel-context"));
+        assert_eq!(classify_menu(&s(&["Mute Channel", "Leave Group", "Copy Channel ID"])), Some("gdm-context"));
         assert_eq!(classify_menu(&s(&["Edit Category", "Delete Category", "Copy Category ID"])), Some("channel-category-context"));
         assert_eq!(classify_menu(&s(&["Server Settings", "Mute Server", "Leave Server"])), Some("guild-context"));
         assert_eq!(classify_menu(&s(&["Copy Image", "Save Image", "Copy Image Link"])), Some("image-context"));
@@ -1812,7 +2029,8 @@ mod tests {
         for (menu, expected_targets) in [
             ("message", &["message", "message-actions"][..]),
             ("user-context", &["user-context", "user-profile-actions", "user-profile-overflow-menu", "avatar-edit-context"][..]),
-            ("channel-context", &["channel-context", "channel-mention-context", "gdm-context", "thread-context", "forum-tag"][..]),
+            ("channel-context", &["channel-context", "channel-mention-context", "thread-context", "forum-tag"][..]),
+            ("gdm-context", &["gdm-context", "channel-context"][..]),
             ("channel-category-context", &["channel-category-context", "channel-context"][..]),
             ("guild-context", &["guild-context", "guild-header-popout", "folder-context"][..]),
             ("image-context", &["image-context", "attachment-context", "attachment-link-context"][..]),
@@ -1834,6 +2052,7 @@ mod tests {
             }
         }
         assert!(!target_matches_menu("user-context", "gdm-context"));
+        assert!(!target_matches_menu("channel-context", "gdm-context"));
         assert!(!target_matches_menu("channel-context", "channel-category-context"));
 
         // Verify deduplication by (owner, id) and (owner, label) across aliased targets.

@@ -27,8 +27,18 @@ const settings = definePluginSettings({
     },
 });
 
+function validateHttpUrl(raw: string): string | null {
+    try {
+        const parsed = new URL(raw);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+        return parsed.toString();
+    } catch {
+        return null;
+    }
+}
+
 async function findVideoUrl(event: Equicord.UiClickEvent): Promise<string> {
-    if (typeof event.value === "string" && event.value.startsWith("https://") && VIDEO_EXTENSION.test(event.value)) {
+    if (typeof event.value === "string" && validateHttpUrl(event.value) && VIDEO_EXTENSION.test(event.value)) {
         return event.value;
     }
     const msg = await getContextMessage(event);
@@ -52,16 +62,25 @@ async function findVideoUrl(event: Equicord.UiClickEvent): Promise<string> {
 
 async function openVideoPiP(event: Equicord.UiClickEvent): Promise<void> {
     const videoUrl = await findVideoUrl(event);
-    if (videoUrl.startsWith("https://") && native.openExternal) {
-        native.openExternal(videoUrl);
-        native.copyToClipboard?.(videoUrl);
+    if (!videoUrl) {
+        native.showToast?.("This message has no video.", "info");
+        return;
+    }
+    const safeUrl = validateHttpUrl(videoUrl);
+    if (!safeUrl || !native.openExternal) {
+        native.showToast?.("PictureInPicture: invalid or unsupported video URL.", "warning");
+        return;
+    }
+    try {
+        native.openExternal(safeUrl);
+        native.copyToClipboard?.(safeUrl);
         native.showToast?.(
             `Opened video in your browser (loop: ${settings.store.loop ? "on" : "off"}).`,
             "info",
         );
-        return;
+    } catch {
+        native.showToast?.("PictureInPicture: failed to open video externally.", "danger");
     }
-    native.showToast?.("This message has no video.", "info");
 }
 
 const cleanups: (() => void)[] = [];

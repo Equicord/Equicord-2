@@ -107,8 +107,11 @@ definePlugin({
     },
 
     onBeforeRestRequest(req) {
-        if (req.method === "GET" || req.method === "POST") {
-            const match = req.url.match(/\/channels\/([^/?#]+)\/(?:messages(?:\/[^/?#]+\/ack)?|typing)(?:\?|$)/);
+        if (req.method === "GET") {
+            const match = req.url.match(/^\/channels\/([^/?#]+)\/messages(?:\?|$)/);
+            if (match?.[1] && !/[?&]limit=1(?:&|$)/.test(req.url)) activeChannelId = match[1];
+        } else if (req.method === "POST") {
+            const match = req.url.match(/^\/channels\/([^/?#]+)\/(?:messages\/[^/?#]+\/ack|typing)(?:\?|$)/);
             if (match?.[1]) activeChannelId = match[1];
         }
     },
@@ -124,7 +127,8 @@ definePlugin({
             if (!content || data?.author?.bot) return;
             if (URL_PATTERN.test(content)) return;
 
-            const maxLength = Number(settings.store.messageLengthLimit) || 100;
+            const rawLimit = Number(settings.store.messageLengthLimit);
+            const maxLength = Number.isFinite(rawLimit) ? rawLimit : 100;
             if (content.length > maxLength) return;
 
             const processOwn = settings.store.processOwnMessages ?? true;

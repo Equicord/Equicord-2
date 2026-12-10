@@ -53,7 +53,34 @@ pub fn invalidate_custom_sounds_cache() {
     CUSTOM_SOUNDS_DIRTY.store(true, Ordering::Release);
 }
 
+fn is_allowed_audio_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        return rest.starts_with("127.0.0.1:")
+            || rest.starts_with("127.0.0.1/")
+            || rest.starts_with("[::1]:")
+            || rest.starts_with("[::1]/")
+            || rest
+                .get(..10)
+                .is_some_and(|p| p.eq_ignore_ascii_case("localhost:") || p.eq_ignore_ascii_case("localhost/"));
+    }
+    false
+}
+
+fn sanitize_volume(v: f64, default: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.0, 2.0) } else { default }
+}
+
+fn sanitize_speed(s: f64, default: f64) -> f64 {
+    if s.is_finite() { s.clamp(0.25, 4.0) } else { default }
+}
+
 pub fn set_volume_scale(owner: &str, scale: f64) {
+    if !scale.is_finite() {
+        return;
+    }
     let mut guard = VOLUME_SCALES.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get_or_insert_with(HashMap::new)
@@ -62,7 +89,7 @@ pub fn set_volume_scale(owner: &str, scale: f64) {
 
 pub fn set_sound_volume(owner: &str, needle: &str, scale: f64) {
     let needle = needle.trim();
-    if needle.is_empty() {
+    if needle.is_empty() || !scale.is_finite() {
         return;
     }
     let mut guard = SOUND_VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,7 +345,7 @@ fn resolve_bundled_with(
     BundledResolution {
         custom_url,
         remapped_name,
-        volume: resolved_vol.clamp(0.0, 2.0),
+        volume: sanitize_volume(resolved_vol, 1.0),
     }
 }
 
@@ -369,7 +396,7 @@ pub fn resolve_global(url: &str, volume: f64) -> (String, f64) {
             }
         }
     }
-    (resolved_url, resolved_vol.clamp(0.0, 2.0))
+    (resolved_url, sanitize_volume(resolved_vol, 1.0))
 }
 
 fn ensure_cached_audio(url: &str) -> Option<std::path::PathBuf> {
@@ -403,7 +430,7 @@ fn ensure_cached_audio(url: &str) -> Option<std::path::PathBuf> {
 /// (used by the native Phoenix sound-player hook when `CustomSounds` rewrites a built-in sound).
 pub fn play_oneshot(url: &str, volume: f64) {
     let url = url.trim().to_owned();
-    if !url.starts_with("https://") || volume <= 0.0 {
+    if !url.starts_with("https://") || !volume.is_finite() || volume <= 0.0 {
         return;
     }
     let vol = volume.clamp(0.0, 2.0);
@@ -475,15 +502,15 @@ fn audio_ext(url: &str) -> &'static str {
 
 pub fn create(owner: &str, url: &str, volume: f64, speed: f64, looping: bool) -> Result<u64, String> {
     let url = url.trim().to_owned();
-    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") && !url.starts_with("http://localhost") {
+    if !is_allowed_audio_url(&url) {
         return Err("audio player only allows https:// or localhost URLs".to_owned());
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let entry = PlayerEntry {
         owner: owner.to_owned(),
         url,
-        volume: volume.clamp(0.0, 2.0),
-        speed: speed.clamp(0.25, 4.0),
+        volume: sanitize_volume(volume, 1.0),
+        speed: sanitize_speed(speed, 1.0),
         looping,
         child: Arc::new(Mutex::new(None)),
         generation: Arc::new(AtomicU64::new(0)),
@@ -504,14 +531,14 @@ pub fn update(owner: &str, id: u64, url: Option<&str>, volume: Option<f64>, spee
         }
         if let Some(u) = url {
             let trimmed = u.trim();
-            if trimmed.starts_with("https://") || trimmed.starts_with("http://127.0.0.1") || trimmed.starts_with("http://localhost") {
+            if is_allowed_audio_url(trimmed) {
                 p.url = trimmed.to_owned();
             }
         }
-        if let Some(v) = volume {
+        if let Some(v) = volume.filter(|v| v.is_finite()) {
             p.volume = v.clamp(0.0, 2.0);
         }
-        if let Some(s) = speed {
+        if let Some(s) = speed.filter(|s| s.is_finite()) {
             p.speed = s.clamp(0.25, 4.0);
         }
         if let Some(l) = looping {
@@ -534,11 +561,12 @@ pub fn play(owner: &str, id: u64, override_url: Option<&str>, override_volume: O
         .filter(|u| !u.is_empty())
         .map(str::to_owned)
         .unwrap_or(snapshot.url);
-    let (url, volume) = resolve_global(&raw_url, override_volume.unwrap_or(snapshot.volume));
-    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") && !url.starts_with("http://localhost") {
+    let eff_vol = override_volume.filter(|v| v.is_finite()).unwrap_or(snapshot.volume);
+    let (url, volume) = resolve_global(&raw_url, eff_vol);
+    if !is_allowed_audio_url(&url) {
         return Err("audio player only allows https:// or localhost URLs".to_owned());
     }
-    let speed = override_speed.unwrap_or(snapshot.speed).clamp(0.25, 4.0);
+    let speed = sanitize_speed(override_speed.filter(|s| s.is_finite()).unwrap_or(snapshot.speed), 1.0);
     let looping = snapshot.looping;
 
     let play_gen = snapshot.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -634,9 +662,13 @@ pub fn play(owner: &str, id: u64, override_url: Option<&str>, override_volume: O
 }
 
 fn spawn_os_player(path: &std::path::Path, volume: f64, speed: f64) -> std::io::Result<Child> {
+    let volume = sanitize_volume(volume, 1.0);
+    let speed = sanitize_speed(speed, 1.0);
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("/usr/bin/afplay")
+            .env_remove("DYLD_INSERT_LIBRARIES")
+            .env_remove("LD_PRELOAD")
             .arg("-v")
             .arg(format!("{volume:.2}"))
             .arg("-r")
@@ -651,6 +683,8 @@ fn spawn_os_player(path: &std::path::Path, volume: f64, speed: f64) -> std::io::
     {
         let _ = (volume, speed);
         std::process::Command::new("ffplay")
+            .env_remove("DYLD_INSERT_LIBRARIES")
+            .env_remove("LD_PRELOAD")
             .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
             .arg(path)
             .stdin(std::process::Stdio::null())

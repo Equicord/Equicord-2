@@ -7,7 +7,7 @@ const DEFAULT_QUEST_TILE_EXPIRED_COLOR = 2368553;
 
 const VIDEO_QUEST_LEEWAY = 24;
 const VIDEO_TASKS = new Set(["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"]);
-const PLAY_TASKS = new Set(["PLAY_ON_DESKTOP", "PLAY_ON_XBOX", "PLAY_ON_PLAYSTATION", "PLAY_ACTIVITY"]);
+const PLAY_TASKS = new Set(["PLAY_ON_DESKTOP", "PLAY_ON_DESKTOP_V2", "PLAY_ON_XBOX", "PLAY_ON_PLAYSTATION", "PLAY_ACTIVITY"]);
 
 type QuestStatusGroup = "UNCLAIMED" | "CLAIMED" | "IGNORED" | "EXPIRED";
 type QuestTermField = "all" | "questName" | "gameTitle" | "gamePublisher";
@@ -17,6 +17,7 @@ interface ActiveAutoComplete {
     questName: string;
     taskType: string;
     kind: "watch" | "play";
+    applicationId?: string;
     target: number;
     progress: number;
     cancelled: boolean;
@@ -51,6 +52,7 @@ let searchQuery = "";
 let removeBtn: (() => void) | null = null;
 const cleanups: (() => void)[] = [];
 let fetchTimer: number | null = null;
+let sequentialTimer: number | null = null;
 let alertPlayer: ReturnType<typeof audio.createPlayer> | null = null;
 const knownQuestIds = new Set<string>();
 const notifiedCompletedQuests = new Set<string>();
@@ -344,6 +346,12 @@ async function enrollInQuest(questId: string): Promise<boolean> {
     }
 }
 
+function matchesSettingsSearch(...terms: string[]): boolean {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return terms.some(t => t.toLowerCase().includes(q));
+}
+
 function stopAutoComplete(questId: string, sendTerminal = true): boolean {
     const entry = activeAutoCompletes.get(questId);
     if (!entry) return false;
@@ -354,17 +362,71 @@ function stopAutoComplete(questId: string, sendTerminal = true): boolean {
     }
     activeAutoCompletes.delete(questId);
     if (sendTerminal && entry.kind === "play") {
+        const body: Record<string, any> = { stream_key: `call:0:1`, terminal: true };
+        if (entry.applicationId) body.application_id = entry.applicationId;
         void RestAPI.post({
             url: `/quests/${questId}/heartbeat`,
-            body: { stream_key: `call:0:1`, terminal: true },
+            body,
         }).catch(() => {});
     }
     return true;
 }
 
 function stopAllAutoCompletes(sendTerminal = true): void {
+    if (sequentialTimer !== null) {
+        clearTimeout(sequentialTimer);
+        sequentialTimer = null;
+    }
     for (const id of Array.from(activeAutoCompletes.keys())) {
         stopAutoComplete(id, sendTerminal);
+    }
+}
+
+function scheduleNextSequentialQuest(completedQuestId: string): void {
+    const cached = questCache.get(completedQuestId);
+    if (cached) {
+        cached.user_status = {
+            ...(cached.user_status ?? {}),
+            completed_at: new Date().toISOString(),
+        };
+    }
+    if (
+        !running
+        || settings.store.disableQuestsEverything
+        || !settings.store.autoCompleteQuests
+        || settings.store.autoCompleteQuestsSimultaneously
+        || activeAutoCompletes.size > 0
+    ) {
+        return;
+    }
+
+    const ignored = getIgnoredSet();
+    const nextQuest = Array.from(questCache.values()).find(q => {
+        const id = String(q?.id ?? "");
+        if (!id || id === completedQuestId || activeAutoCompletes.has(id)) return false;
+        if (ignored.has(id) || isHiddenByRelevancy(q) || isNotificationPrevented(q)) return false;
+        if (getQuestStatusGroup(q, ignored) !== "UNCLAIMED") return false;
+        const st = q?.user_status ?? q?.userStatus;
+        if (st?.completed_at || st?.completedAt) return false;
+        return getQuestTasks(q).some(t => VIDEO_TASKS.has(t.type) || PLAY_TASKS.has(t.type));
+    });
+    if (!nextQuest) return;
+
+    if (sequentialTimer !== null) {
+        clearTimeout(sequentialTimer);
+        sequentialTimer = null;
+    }
+    const delayMs = settings.store.staggerSequentialAutoCompletes
+        ? 5000 + Math.floor(Math.random() * 10000)
+        : 0;
+    if (delayMs > 0) {
+        sequentialTimer = setTimeout(() => {
+            sequentialTimer = null;
+            if (!running || settings.store.disableQuestsEverything || !settings.store.autoCompleteQuests) return;
+            void startAutoComplete(nextQuest);
+        }, delayMs);
+    } else {
+        void startAutoComplete(nextQuest);
     }
 }
 
@@ -384,6 +446,8 @@ async function startAutoComplete(quest: any): Promise<string> {
     }
 
     const kind: "watch" | "play" = VIDEO_TASKS.has(task.type) ? "watch" : "play";
+    const appIdRaw = task.applications?.[0]?.id ?? quest?.config?.application?.id;
+    const applicationId = typeof appIdRaw === "string" && appIdRaw ? appIdRaw : undefined;
     const rawTarget = Math.max(1, task.target || 60);
     const target = kind === "watch" && settings.store.completeVideoQuestsQuicker
         ? Math.max(1, rawTarget - VIDEO_QUEST_LEEWAY)
@@ -395,6 +459,7 @@ async function startAutoComplete(quest: any): Promise<string> {
         questName: normalizeQuestName(quest),
         taskType: task.type,
         kind,
+        applicationId,
         target,
         progress: storedProg,
         cancelled: false,
@@ -407,23 +472,25 @@ async function startAutoComplete(quest: any): Promise<string> {
         try {
             if (entry.kind === "watch") {
                 const nextTs = Math.min(rawTarget, entry.progress + 7);
+                const reachedTarget = nextTs >= target;
+                const postTs = reachedTarget ? rawTarget : nextTs;
                 await RestAPI.post({
                     url: `/quests/${questId}/video-progress`,
-                    body: { timestamp: nextTs },
+                    body: { timestamp: postTs },
                 });
-                entry.progress = nextTs;
-                if (entry.progress >= target) {
+                entry.progress = postTs;
+                if (reachedTarget || entry.progress >= rawTarget) {
                     stopAutoComplete(questId, false);
                     native.showToast?.(`Questify: completed ${entry.questName}!`, "success");
+                    scheduleNextSequentialQuest(questId);
                     return;
                 }
                 entry.timer = setTimeout(() => void step(), 7000);
             } else {
-                const appId = task.applications?.[0]?.id ?? quest?.config?.application?.id;
                 const res = await RestAPI.post<any>({
                     url: `/quests/${questId}/heartbeat`,
                     body: {
-                        application_id: appId,
+                        ...(entry.applicationId ? { application_id: entry.applicationId } : {}),
                         terminal: false,
                     },
                 });
@@ -432,6 +499,7 @@ async function startAutoComplete(quest: any): Promise<string> {
                 if (res.body?.completed_at || entry.progress >= target) {
                     stopAutoComplete(questId, true);
                     native.showToast?.(`Questify: completed ${entry.questName}!`, "success");
+                    scheduleNextSequentialQuest(questId);
                     return;
                 }
                 entry.timer = setTimeout(() => void step(), 20000);
@@ -481,21 +549,24 @@ const settings = definePluginSettings({
     questFeatures: {
         type: OptionType.COMPONENT,
         description: "Select which Quest features to disable.",
-        render(): Equicord.UiNode {
+        render(): Equicord.UiNode | null {
+            const items: Array<{ keywords: string[]; node: Equicord.UiNode }> = [
+                { keywords: ["disable all quest features", "everything"], node: { type: "switch", id: "q-all", label: "Disable all Quest features", value: Boolean(settings.store.disableQuestsEverything), action: "toggle-all" } },
+                { keywords: ["sponsored banner", "quests page"], node: { type: "switch", id: "q-banner", label: "Disable sponsored banner on Quests page", value: Boolean(settings.store.disableSponsoredBanner), action: "toggle-banner" } },
+                { keywords: ["account panel", "promo popup"], node: { type: "switch", id: "q-promo", label: "Disable account panel Quest promo popup", value: Boolean(settings.store.disableAccountPanelPromo), action: "toggle-promo" } },
+                { keywords: ["account panel", "progress"], node: { type: "switch", id: "q-progress", label: "Disable account panel Quest progress", value: Boolean(settings.store.disableAccountPanelQuestProgress), action: "toggle-progress" } },
+                { keywords: ["orbs", "profile badges"], node: { type: "switch", id: "q-badges", label: "Disable Quest & Orbs profile badges", value: Boolean(settings.store.disableOrbsAndQuestsBadges), action: "toggle-badges" } },
+                { keywords: ["friends list", "promo"], node: { type: "switch", id: "q-friends", label: "Disable Friends List Quest promo", value: Boolean(settings.store.disableFriendsListPromo), action: "toggle-friends" } },
+                { keywords: ["members list", "promo"], node: { type: "switch", id: "q-members", label: "Disable Members List Quest promo", value: Boolean(settings.store.disableMembersListPromo), action: "toggle-members" } },
+                { keywords: ["auto-enroll", "auto enroll", "eligible"], node: { type: "switch", id: "q-auto-enroll", label: "Auto-enroll in eligible Quests", value: Boolean(settings.store.autoEnrollQuests), action: "toggle-auto-enroll" } },
+                { keywords: ["auto-complete", "auto complete", "eligible"], node: { type: "switch", id: "q-auto-complete", label: "Auto-complete eligible Quests", value: Boolean(settings.store.autoCompleteQuests), action: "toggle-auto-complete" } },
+            ];
+            const visible = items.filter(item => matchesSettingsSearch("quest features", ...item.keywords)).map(item => item.node);
+            if (!visible.length) return null;
             return {
                 type: "stack",
                 gap: 6,
-                children: [
-                    { type: "switch", id: "q-all", label: "Disable all Quest features", value: Boolean(settings.store.disableQuestsEverything), action: "toggle-all" },
-                    { type: "switch", id: "q-banner", label: "Disable sponsored banner on Quests page", value: Boolean(settings.store.disableSponsoredBanner), action: "toggle-banner" },
-                    { type: "switch", id: "q-promo", label: "Disable account panel Quest promo popup", value: Boolean(settings.store.disableAccountPanelPromo), action: "toggle-promo" },
-                    { type: "switch", id: "q-progress", label: "Disable account panel Quest progress", value: Boolean(settings.store.disableAccountPanelQuestProgress), action: "toggle-progress" },
-                    { type: "switch", id: "q-badges", label: "Disable Quest & Orbs profile badges", value: Boolean(settings.store.disableOrbsAndQuestsBadges), action: "toggle-badges" },
-                    { type: "switch", id: "q-friends", label: "Disable Friends List Quest promo", value: Boolean(settings.store.disableFriendsListPromo), action: "toggle-friends" },
-                    { type: "switch", id: "q-members", label: "Disable Members List Quest promo", value: Boolean(settings.store.disableMembersListPromo), action: "toggle-members" },
-                    { type: "switch", id: "q-auto-enroll", label: "Auto-enroll in eligible Quests", value: Boolean(settings.store.autoEnrollQuests), action: "toggle-auto-enroll" },
-                    { type: "switch", id: "q-auto-complete", label: "Auto-complete eligible Quests", value: Boolean(settings.store.autoCompleteQuests), action: "toggle-auto-complete" },
-                ],
+                children: visible,
             };
         },
         onAction(action: string) {
@@ -535,7 +606,10 @@ const settings = definePluginSettings({
     questRelevancy: {
         type: OptionType.COMPONENT,
         description: "Filter which Quests are eligible for various Questify settings.",
-        render(): Equicord.UiNode {
+        render(): Equicord.UiNode | null {
+            if (!matchesSettingsSearch("quest relevancy filters", "mute notification terms", "hidden quest terms", "filter", "relevancy")) {
+                return null;
+            }
             return {
                 type: "stack",
                 gap: 6,
@@ -558,7 +632,10 @@ const settings = definePluginSettings({
     questButton: {
         type: OptionType.COMPONENT,
         description: "Customize the Quest button in the server list.",
-        render(): Equicord.UiNode {
+        render(): Equicord.UiNode | null {
+            if (!matchesSettingsSearch("quest button", "server list", "pill", "badge", "unclaimed", "indicator", "display")) {
+                return null;
+            }
             return {
                 type: "stack",
                 gap: 6,
@@ -610,7 +687,10 @@ const settings = definePluginSettings({
     questNotifications: {
         type: OptionType.COMPONENT,
         description: "Configure Quest completed and new Quest detected notifications.",
-        render(): Equicord.UiNode {
+        render(): Equicord.UiNode | null {
+            if (!matchesSettingsSearch("quest notifications", "notify", "complete", "new quests", "excluded")) {
+                return null;
+            }
             return {
                 type: "stack",
                 gap: 6,
@@ -641,7 +721,10 @@ const settings = definePluginSettings({
     questTiles: {
         type: OptionType.COMPONENT,
         description: "Customize the appearance of Quest tiles in the Quests page.",
-        render(): Equicord.UiNode {
+        render(): Equicord.UiNode | null {
+            if (!matchesSettingsSearch("quest tiles", "gradient", "preload", "assets", "appearance")) {
+                return null;
+            }
             return {
                 type: "stack",
                 gap: 6,
@@ -677,7 +760,10 @@ const settings = definePluginSettings({
     reorderQuests: {
         type: OptionType.COMPONENT,
         description: "Sort Quests by their status.",
-        render(): Equicord.UiNode {
+        render(): Equicord.UiNode | null {
+            if (!matchesSettingsSearch("quest ordering", "reorder", "sort", "expiring", "recent", "filters")) {
+                return null;
+            }
             return {
                 type: "stack",
                 gap: 6,

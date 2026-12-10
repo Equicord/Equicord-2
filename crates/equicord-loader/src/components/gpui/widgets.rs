@@ -62,7 +62,7 @@ fn redraw(app: *mut c_void) {
     }
 }
 
-unsafe extern "C" fn on_dismiss(
+unsafe extern "C-unwind" fn on_dismiss(
     _listener: *const [usize; 3],
     event: *const [f32; 2],
     _phase: u8,
@@ -80,7 +80,7 @@ unsafe extern "C" fn on_dismiss(
     redraw(app);
 }
 
-unsafe extern "C" fn on_right_click_event(
+unsafe extern "C-unwind" fn on_right_click_event(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -121,7 +121,7 @@ unsafe extern "C" fn on_right_click_event(
     }
 }
 
-unsafe extern "C" fn on_left_click_event(
+unsafe extern "C-unwind" fn on_left_click_event(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -153,7 +153,7 @@ unsafe extern "C" fn on_left_click_event(
     handler(arg, app);
 }
 
-unsafe extern "C" fn on_seek_click_event(
+unsafe extern "C-unwind" fn on_seek_click_event(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -180,7 +180,7 @@ unsafe extern "C" fn on_seek_click_event(
     handler(pct, app);
 }
 
-unsafe extern "C" fn on_hover_move_event(
+unsafe extern "C-unwind" fn on_hover_move_event(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -211,7 +211,7 @@ unsafe extern "C" fn on_hover_move_event(
     }
 }
 
-unsafe extern "C" fn on_hover_id_event(
+unsafe extern "C-unwind" fn on_hover_id_event(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -250,7 +250,7 @@ unsafe extern "C" fn on_hover_id_event(
     }
 }
 
-unsafe extern "C" fn on_overlay_dismiss(
+unsafe extern "C-unwind" fn on_overlay_dismiss(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -271,7 +271,7 @@ unsafe extern "C" fn on_overlay_dismiss(
     dismiss(app);
 }
 
-unsafe extern "C" fn on_select(
+unsafe extern "C-unwind" fn on_select(
     action: *const [usize; 3],
     _event: *const c_void,
     _window: *mut c_void,
@@ -308,7 +308,7 @@ unsafe extern "C" fn on_select(
     redraw(app);
 }
 
-unsafe extern "C" fn on_toggle(
+unsafe extern "C-unwind" fn on_toggle(
     action: *const [usize; 3],
     _event: *const c_void,
     _window: *mut c_void,

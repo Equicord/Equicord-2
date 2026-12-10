@@ -225,7 +225,18 @@ fn open_external(args: &Value) -> Result<Value, String> {
             && !rest.is_empty()
             && matches!(
                 scheme.to_ascii_lowercase().as_str(),
-                "http" | "https" | "discord" | "steam" | "tidal" | "mpv-handler" | "spotify" | "mailto"
+                "http"
+                    | "https"
+                    | "discord"
+                    | "steam"
+                    | "tidal"
+                    | "mpv-handler"
+                    | "spotify"
+                    | "mailto"
+                    | "com.epicgames.launcher"
+                    | "itunes"
+                    | "vrcx"
+                    | "tg"
             )
     } else if let Some((scheme, rest)) = url.split_once(':') {
         !scheme.is_empty()

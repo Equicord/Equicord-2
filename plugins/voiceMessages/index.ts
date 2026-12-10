@@ -18,6 +18,7 @@ const OGG_OPUS_URL_RE = /^https?:\/\/\S+\.(ogg|opus)(\?\S*)?$/i;
 
 let removeMenu: (() => void) | null = null;
 let previewPlayer: ReturnType<typeof audio.createPlayer> | null = null;
+let activePreviewModal: Equicord.CustomModalHandle | null = null;
 
 function stopPreview(): void {
     if (!previewPlayer) return;
@@ -82,16 +83,47 @@ definePlugin({
                 const isAudioUrl = AUDIO_URL_RE.test(clip);
                 const audioSettings = formatAudioSettings();
                 if (event.channelId && isAudioUrl) {
+                    activePreviewModal?.close();
+                    activePreviewModal = null;
+                    const channelId = event.channelId;
                     previewAudioUrl(clip);
-                    ui.modals.confirm({
+                    const modal = ui.modals.open({
                         title: `Send Voice Message to ${chLabel}`,
-                        body: `${audioSettings}\n\nSend audio link from clipboard? (Previewing now)\n${clip}${iosFormatWarning(clip)}`,
-                        confirmText: "Send",
-                        onConfirm() {
+                        size: "md",
+                        body: {
+                            type: "stack",
+                            gap: 8,
+                            children: [
+                                { type: "text", text: audioSettings, size: 12, color: "muted" },
+                                {
+                                    type: "text",
+                                    text: `Send audio link from clipboard? (Previewing now)\n${clip}${iosFormatWarning(clip)}`,
+                                    size: 14,
+                                    color: "text",
+                                },
+                            ],
+                        },
+                        footer: [
+                            { id: "vmsg-cancel", label: "Cancel", variant: "secondary", action: "__eq_close__" },
+                            { id: "vmsg-send", label: "Send", variant: "primary", action: "send" },
+                        ],
+                        onAction(action) {
+                            if (action === "send") {
+                                stopPreview();
+                                sendAudioLink(channelId, clip, chLabel);
+                                modal.close();
+                            }
+                        },
+                        onClose() {
+                            if (activePreviewModal?.id === modal.id) activePreviewModal = null;
                             stopPreview();
-                            sendAudioLink(event.channelId!, clip, chLabel);
                         },
                     });
+                    if (modal.native) {
+                        activePreviewModal = modal;
+                    } else {
+                        stopPreview();
+                    }
                     return;
                 }
                 ui.modals.confirm({
@@ -116,6 +148,8 @@ definePlugin({
     },
 
     stop() {
+        activePreviewModal?.close();
+        activePreviewModal = null;
         stopPreview();
         removeMenu?.();
         removeMenu = null;

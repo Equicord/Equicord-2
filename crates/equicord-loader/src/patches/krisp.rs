@@ -50,26 +50,33 @@ fn original_flags() -> Option<(u64, u16)> {
     let mut f = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
     let mut h = vec![0u8; 0x2000];
     f.read_exact(&mut h).ok()?;
-    let g16 = |o: usize| u16::from_le_bytes(h[o..o + 2].try_into().unwrap());
-    let g32 = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
-    let pe = g32(0x3C) as usize;
-    let num_sec = g16(pe + 6) as usize;
-    let opt = pe + 24;
-    let lc_rva = g32(opt + 112 + 10 * 8) as u64;
+    let g16 = |o: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(h.get(o..o.checked_add(2)?)?.try_into().ok()?))
+    };
+    let g32 = |o: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(h.get(o..o.checked_add(4)?)?.try_into().ok()?))
+    };
+    let pe = g32(0x3C)? as usize;
+    if h.get(pe..pe.checked_add(4)?) != Some(b"PE\0\0") {
+        return None;
+    }
+    let num_sec = g16(pe.checked_add(6)?)? as usize;
+    let opt = pe.checked_add(24)?;
+    let lc_rva = g32(opt.checked_add(112 + 10 * 8)?)? as u64;
     if lc_rva == 0 {
         return None;
     }
-    let sec = opt + g16(pe + 20) as usize;
+    let sec = opt.checked_add(g16(pe.checked_add(20)?)? as usize)?;
     let mut lc_off = None;
     for i in 0..num_sec {
-        let o = sec + i * 40;
-        let (vsize, vaddr, raw) = (g32(o + 8) as u64, g32(o + 12) as u64, g32(o + 20) as u64);
-        if vaddr <= lc_rva && lc_rva < vaddr + vsize {
-            lc_off = Some(raw + (lc_rva - vaddr));
+        let o = sec.checked_add(i.checked_mul(40)?)?;
+        let (vsize, vaddr, raw) = (g32(o + 8)? as u64, g32(o + 12)? as u64, g32(o + 20)? as u64);
+        if vaddr <= lc_rva && lc_rva < vaddr.saturating_add(vsize) {
+            lc_off = Some(raw.checked_add(lc_rva - vaddr)?);
             break;
         }
     }
-    let off = lc_off? + 0x4E;
+    let off = lc_off?.checked_add(0x4E)?;
     f.seek(SeekFrom::Start(off)).ok()?;
     let mut b = [0u8; 2];
     f.read_exact(&mut b).ok()?;
@@ -122,7 +129,7 @@ extern "system" fn create_section_detour(
         let section = unsafe { *section_handle } as usize;
         SECTIONS
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get_or_insert_with(HashSet::new)
             .insert(section);
     }
@@ -157,12 +164,12 @@ extern "system" fn map_view_detour(
     let covers = !DONE.load(Ordering::Relaxed)
         && protect & 0xFF == PAGE_READONLY
         && start <= off
-        && (want == 0 || off + 2 <= start + want)
+        && (want == 0 || off + 2 <= start.saturating_add(want))
         && SECTIONS
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|s| s.contains(&(section as usize)));
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .is_some_and(|s| s.remove(&(section as usize)));
     let protect = if covers {
         protect & !0xFF | PAGE_WRITECOPY
     } else {
@@ -196,11 +203,16 @@ extern "system" fn map_view_detour(
         };
         if start <= off && off + 2 <= start.saturating_add(size) {
             let addr = unsafe { *base } as usize + (off - start) as usize;
-            let bytes = (ORIGINAL_FLAGS.load(Ordering::Relaxed) as u16).to_le_bytes();
-            // SAFETY: the view is copy-on-write, so this restores the original flags
-            // in a private page copy; both bytes are inside the view.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, 2) };
-            DONE.store(true, Ordering::Relaxed);
+            let orig_val = ORIGINAL_FLAGS.load(Ordering::Relaxed) as u16;
+            // Verify the mapped bytes match the patched host flags before modifying copy-on-write memory.
+            let current = unsafe { (addr as *const u16).read_unaligned() };
+            if current == (orig_val | APP_DIR) {
+                let bytes = orig_val.to_le_bytes();
+                // SAFETY: the view is copy-on-write, so this restores the original flags
+                // in a private page copy; both bytes are inside the view.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, 2) };
+                DONE.store(true, Ordering::Relaxed);
+            }
         }
     }
     status

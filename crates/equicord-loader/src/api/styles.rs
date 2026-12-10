@@ -114,6 +114,7 @@ static ONLINE_CACHE: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::ne
 static THEME_REV: AtomicU64 = AtomicU64::new(1);
 static HOST_LIGHT_MODE: AtomicBool = AtomicBool::new(false);
 static ONLINE_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+static ONLINE_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 static SETTINGS_LISTENER_REGISTERED: AtomicBool = AtomicBool::new(false);
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -368,6 +369,9 @@ pub fn add_theme_link(raw: &str) -> Result<String, String> {
             THEME_LINKS_KEY,
             Value::Array(links.into_iter().map(Value::String).collect()),
         );
+        if ONLINE_SYNC_RUNNING.load(Ordering::Acquire) {
+            ONLINE_SYNC_PENDING.store(true, Ordering::SeqCst);
+        }
         bump_theme_revision();
     }
     Ok(url.to_owned())
@@ -424,47 +428,60 @@ fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
 
 /// Download all configured HTTPS `themeLinks` in a background thread and cache them on disk.
 pub fn sync_online_themes_async() {
-    let links = theme_links();
-    if links.is_empty() {
+    if theme_links().is_empty() {
         return;
     }
-    if ONLINE_SYNC_RUNNING.swap(true, Ordering::AcqRel) {
+    ONLINE_SYNC_PENDING.store(true, Ordering::SeqCst);
+    if ONLINE_SYNC_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
         struct ResetGuard;
         impl Drop for ResetGuard {
             fn drop(&mut self) {
-                ONLINE_SYNC_RUNNING.store(false, Ordering::Release);
+                ONLINE_SYNC_RUNNING.store(false, Ordering::SeqCst);
             }
         }
-        let _guard = ResetGuard;
+        let mut guard = Some(ResetGuard);
         let _ = fs::create_dir_all(online_cache_dir());
-        for url in links {
-            if !url.starts_with("https://") {
-                continue;
-            }
-            #[cfg(any(windows, target_os = "macos"))]
-            let bytes = crate::api::rest::download_https(&url);
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let bytes: Option<Vec<u8>> = None;
-            if let Some(bytes) = bytes {
-                if bytes.len() <= MAX_CSS_BYTES {
-                    if let Ok(css) = String::from_utf8(bytes) {
-                        if !theme_links().iter().any(|l| l == &url) {
-                            continue;
+        loop {
+            ONLINE_SYNC_PENDING.store(false, Ordering::SeqCst);
+            let links = theme_links();
+            for url in links {
+                if !url.starts_with("https://") {
+                    continue;
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                let bytes = crate::api::rest::download_https(&url);
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let bytes: Option<Vec<u8>> = None;
+                if let Some(bytes) = bytes {
+                    if bytes.len() <= MAX_CSS_BYTES {
+                        if let Ok(css) = String::from_utf8(bytes) {
+                            if !theme_links().iter().any(|l| l == &url) {
+                                continue;
+                            }
+                            let _ = write_atomic(&url_cache_file(&url), &css);
+                            if !theme_links().iter().any(|l| l == &url) {
+                                continue;
+                            }
+                            if let Ok(mut cache) = ONLINE_CACHE.write() {
+                                cache.insert(url, css);
+                            }
+                            bump_theme_revision();
                         }
-                        let _ = write_atomic(&url_cache_file(&url), &css);
-                        if !theme_links().iter().any(|l| l == &url) {
-                            continue;
-                        }
-                        if let Ok(mut cache) = ONLINE_CACHE.write() {
-                            cache.insert(url, css);
-                        }
-                        bump_theme_revision();
                     }
                 }
             }
+            if ONLINE_SYNC_PENDING.load(Ordering::SeqCst) {
+                continue;
+            }
+            drop(guard.take());
+            if ONLINE_SYNC_PENDING.load(Ordering::SeqCst) && !ONLINE_SYNC_RUNNING.swap(true, Ordering::SeqCst) {
+                guard = Some(ResetGuard);
+                continue;
+            }
+            break;
         }
     });
 }
@@ -669,6 +686,7 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
 }
 
 const MAX_RESOLVED_VAR_LEN: usize = 64 << 10;
+const MAX_RESOLVED_VAR_STEPS: usize = 256;
 
 fn strip_important(mut val: &str) -> &str {
     loop {
@@ -701,18 +719,25 @@ fn push_capped(out: &mut String, s: &str) -> bool {
     }
 }
 
-fn resolve_css_vars_into(vars: &BTreeMap<String, String>, raw: &str, depth: u8, out: &mut String) {
-    let raw = strip_important(raw);
-    if out.len() >= MAX_RESOLVED_VAR_LEN {
+fn resolve_css_vars_into(
+    vars: &BTreeMap<String, String>,
+    raw: &str,
+    depth: u8,
+    steps: &mut usize,
+    out: &mut String,
+) {
+    if *steps >= MAX_RESOLVED_VAR_STEPS || out.len() >= MAX_RESOLVED_VAR_LEN {
         return;
     }
+    *steps += 1;
+    let raw = strip_important(raw);
     if depth == 0 || !raw.contains("var(") {
         let _ = push_capped(out, raw);
         return;
     }
     let mut rest = raw;
     while let Some(idx) = rest.find("var(") {
-        if !push_capped(out, &rest[..idx]) {
+        if *steps >= MAX_RESOLVED_VAR_STEPS || !push_capped(out, &rest[..idx]) {
             return;
         }
         let after = &rest[idx + 4..];
@@ -741,11 +766,13 @@ fn resolve_css_vars_into(vars: &BTreeMap<String, String>, raw: &str, depth: u8, 
             None => (inside, None),
         };
         if let Some(target) = vars.get(var_name) {
-            resolve_css_vars_into(vars, target, depth - 1, out);
+            resolve_css_vars_into(vars, target, depth - 1, steps, out);
         } else if let Some(fb) = fallback {
-            resolve_css_vars_into(vars, fb, depth - 1, out);
+            resolve_css_vars_into(vars, fb, depth - 1, steps, out);
+        } else {
+            *steps += 1;
         }
-        if out.len() >= MAX_RESOLVED_VAR_LEN {
+        if *steps >= MAX_RESOLVED_VAR_STEPS || out.len() >= MAX_RESOLVED_VAR_LEN {
             return;
         }
         rest = &after[end_idx + 1..];
@@ -755,8 +782,23 @@ fn resolve_css_vars_into(vars: &BTreeMap<String, String>, raw: &str, depth: u8, 
 
 fn resolve_css_vars(vars: &BTreeMap<String, String>, raw: &str, depth: u8) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_RESOLVED_VAR_LEN));
-    resolve_css_vars_into(vars, raw, depth, &mut out);
+    let mut steps = 0usize;
+    resolve_css_vars_into(vars, raw, depth, &mut steps, &mut out);
     out
+}
+
+fn parse_css_alpha(raw: &str) -> Option<f32> {
+    if let Some(pct) = raw.strip_suffix('%') {
+        pct.parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v / 100.0).clamp(0.0, 1.0))
+    } else {
+        raw.parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+    }
 }
 
 /// Parse `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)` into `(HSLA, RGB)`.
@@ -795,10 +837,13 @@ pub fn parse_css_color(raw: &str) -> Option<([f32; 4], [f32; 3])> {
     {
         let parts: Vec<&str> = inner.split([',', '/', ' ']).filter(|p| !p.is_empty()).collect();
         if parts.len() >= 3 {
-            let r = parts[0].parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0;
-            let g = parts[1].parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0;
-            let b = parts[2].parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0;
-            let a = parts.get(3).and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+            let r = parts[0].parse::<f32>().ok().filter(|v| v.is_finite())?.clamp(0.0, 255.0) / 255.0;
+            let g = parts[1].parse::<f32>().ok().filter(|v| v.is_finite())?.clamp(0.0, 255.0) / 255.0;
+            let b = parts[2].parse::<f32>().ok().filter(|v| v.is_finite())?.clamp(0.0, 255.0) / 255.0;
+            let a = match parts.get(3) {
+                Some(v) => parse_css_alpha(v)?,
+                None => 1.0,
+            };
             return Some((rgb_to_hsla(r, g, b, a), [r, g, b]));
         }
     }
@@ -809,10 +854,31 @@ pub fn parse_css_color(raw: &str) -> Option<([f32; 4], [f32; 3])> {
     {
         let parts: Vec<&str> = inner.split([',', '/', ' ']).filter(|p| !p.is_empty()).collect();
         if parts.len() >= 3 {
-            let h = (parts[0].trim_end_matches("deg").parse::<f32>().ok()?.rem_euclid(360.0)) / 360.0;
-            let sat = parts[1].trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
-            let lig = parts[2].trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
-            let a = parts.get(3).and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+            let h = parts[0]
+                .trim_end_matches("deg")
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())?
+                .rem_euclid(360.0)
+                / 360.0;
+            let sat = parts[1]
+                .trim_end_matches('%')
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())?
+                .clamp(0.0, 100.0)
+                / 100.0;
+            let lig = parts[2]
+                .trim_end_matches('%')
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())?
+                .clamp(0.0, 100.0)
+                / 100.0;
+            let a = match parts.get(3) {
+                Some(v) => parse_css_alpha(v)?,
+                None => 1.0,
+            };
             return Some(([h, sat, lig, a], hsl_to_rgb(h, sat, lig)));
         }
     }
@@ -854,21 +920,24 @@ fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
             .trim()
             .trim_end_matches("deg")
             .parse::<f32>()
-            .ok()?
+            .ok()
+            .filter(|v| v.is_finite())?
             .rem_euclid(360.0)
             / 360.0;
         let s = resolve_css_vars(&vars, s_raw, 4)
             .trim()
             .trim_end_matches('%')
             .parse::<f32>()
-            .ok()?
+            .ok()
+            .filter(|v| v.is_finite())?
             .clamp(0.0, 100.0)
             / 100.0;
         let l = resolve_css_vars(&vars, l_raw, 4)
             .trim()
             .trim_end_matches('%')
             .parse::<f32>()
-            .ok()?
+            .ok()
+            .filter(|v| v.is_finite())?
             .clamp(0.0, 100.0)
             / 100.0;
         Some(([h, s, l, 1.0], hsl_to_rgb(h, s, l)))

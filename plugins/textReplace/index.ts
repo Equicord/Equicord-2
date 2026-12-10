@@ -102,6 +102,7 @@ function validateRegex(find: string): string | null {
 }
 
 // Transient UI state for the TextReplace settings component.
+let active = false;
 let selfId: string | null = null;
 let testInput = "";
 const searchQueries: Record<RuleKind, string> = { stringRules: "", regexRules: "" };
@@ -557,19 +558,23 @@ definePlugin({
     settings,
 
     async start() {
+        active = true;
         // Ensure persisted rules have stable ids and normalized fields.
         writeRules("stringRules", readRules("stringRules"));
         writeRules("regexRules", readRules("regexRules"));
         if (selfId) return;
         try {
             const res = await RestAPI.get<{ id?: string; }>("/users/@me");
+            if (!active) return;
             if (res.body?.id) selfId = res.body.id;
         } catch (err) {
+            if (!active) return;
             log.warn(`could not fetch current user: ${err instanceof Error ? err.message : String(err)}`);
         }
     },
 
     stop() {
+        active = false;
         selfId = null;
         testInput = "";
         searchQueries.stringRules = "";
@@ -589,6 +594,7 @@ definePlugin({
     },
 
     onBeforeMessageSend(channelId, msg) {
+        if (msg.content.trim().startsWith("/")) return;
         if (TEXT_REPLACE_RULES_EXEMPT_CHANNEL_IDS.includes(channelId)) return;
         msg.content = applyRules(msg.content, "myMessages");
     },

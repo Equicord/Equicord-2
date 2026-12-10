@@ -199,6 +199,30 @@ pub fn parse_kind(value: &Value) -> u8 {
     }
 }
 
+pub(crate) fn intern_toast(mut text: String) -> &'static str {
+    const MAX_TOAST_BYTES: usize = 512;
+    const MAX_INTERNED: usize = 256;
+    static INTERNED: Mutex<Option<std::collections::HashSet<&'static str>>> = Mutex::new(None);
+    if text.len() > MAX_TOAST_BYTES {
+        let mut end = MAX_TOAST_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if let Some(&existing) = set.get(text.as_str()) {
+        return existing;
+    }
+    if set.len() >= MAX_INTERNED {
+        return "Equicord notification";
+    }
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
 pub fn show_with_kind(text: &'static str, kind: u8) {
     if TRAMPOLINE.load(Ordering::Acquire) == 0 {
         return log(&format!("notification[{kind}]: {text}"));
@@ -236,7 +260,7 @@ pub fn show_rich(data: &Value) {
     if !no_persist {
         persist_entry(title, body, icon, image, color);
     }
-    show(Box::leak(display.into_boxed_str()));
+    show(intern_toast(display));
 }
 
 pub fn log_entries() -> Value {
@@ -465,7 +489,7 @@ pub fn install(image: &Image) -> String {
             natives::register("showToast", |args| {
                 let text = args[0].as_str().ok_or("expected a string")?;
                 let kind = parse_kind(&args[1]);
-                show_with_kind(Box::leak(text.to_owned().into_boxed_str()), kind);
+                show_with_kind(intern_toast(text.to_owned()), kind);
                 Ok(Value::Null)
             });
             format!("notifications: hooked at {push_effect:#x}")

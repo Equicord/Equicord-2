@@ -72,7 +72,7 @@ static SWITCH_CALLBACK: CallbackVtable = CallbackVtable::new(on_switch as *const
 static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const c_void);
 static BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_for as *const c_void);
 
-unsafe extern "C" fn on_switch(action: *const [usize; 3], checked: bool, _window: *mut c_void, _app: *mut c_void) {
+unsafe extern "C-unwind" fn on_switch(action: *const [usize; 3], checked: bool, _window: *mut c_void, _app: *mut c_void) {
     // SAFETY: our GPUI closure captures a change handler and the &'static str id it is called with.
     unsafe {
         let [change, id, len] = *action;
@@ -84,19 +84,26 @@ unsafe extern "C" fn on_switch(action: *const [usize; 3], checked: bool, _window
     }
 }
 
-unsafe extern "C" fn on_button(action: *const usize, _event: *const c_void, _window: *mut c_void, _app: *mut c_void) {
+unsafe extern "C-unwind" fn on_button(action: *const usize, _event: *const c_void, _window: *mut c_void, _app: *mut c_void) {
     // SAFETY: our GPUI closure captures one function pointer of this type.
     let click: fn() = unsafe { transmute(*action) };
     click();
 }
 
-unsafe extern "C" fn on_button_for(
+unsafe extern "C-unwind" fn on_button_for(
     action: *const [usize; 3],
     _event: *const c_void,
     _window: *mut c_void,
     app: *mut c_void,
 ) {
+    struct ClickAppGuard;
+    impl Drop for ClickAppGuard {
+        fn drop(&mut self) {
+            CLICK_APP.store(0, Ordering::Relaxed);
+        }
+    }
     CLICK_APP.store(app as usize, Ordering::Relaxed);
+    let _guard = ClickAppGuard;
     // SAFETY: our GPUI closure captures a click handler and the &'static str it is called with.
     unsafe {
         let [click, arg, len] = *action;
@@ -106,7 +113,6 @@ unsafe extern "C" fn on_button_for(
             len,
         )));
     }
-    CLICK_APP.store(0, Ordering::Relaxed);
 }
 
 struct Controls {

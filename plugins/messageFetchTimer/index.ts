@@ -1,4 +1,4 @@
-const { OptionType, definePlugin, definePluginSettings, storage, ui, RestAPI, native } = equicord;
+const { OptionType, definePlugin, definePluginSettings, storage, stores, ui, RestAPI, native } = equicord;
 
 const STORAGE_KEY = "timings";
 const channelTimings = new Map<string, { time: number; timestamp: number }>();
@@ -26,6 +26,31 @@ function formatDisplayTime(ms: number): string | null {
     return secs === 0 ? null : `${secs}s`;
 }
 
+function getActiveChannelId(): string | null {
+    return (stores as { activeChannelId?: () => string | null | undefined }).activeChannelId?.() || currentChannelId;
+}
+
+function loadPersistedTimings(): void {
+    const raw = storage.get<unknown>(STORAGE_KEY, {});
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const now = Date.now();
+    for (const [channelId, val] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof val === "number" && Number.isFinite(val)) {
+            channelTimings.set(channelId, { time: Math.max(0, Math.round(val)), timestamp: now });
+        } else if (val && typeof val === "object") {
+            const rec = val as { time?: unknown; timestamp?: unknown };
+            const t = Number(rec.time);
+            const ts = Number(rec.timestamp);
+            if (Number.isFinite(t)) {
+                channelTimings.set(channelId, {
+                    time: Math.max(0, Math.round(t)),
+                    timestamp: Number.isFinite(ts) ? ts : now,
+                });
+            }
+        }
+    }
+}
+
 function recordTiming(channelId: string, ms: number): void {
     const rounded = Math.max(0, Math.round(ms));
     channelTimings.set(channelId, { time: rounded, timestamp: Date.now() });
@@ -42,7 +67,8 @@ function recordTiming(channelId: string, ms: number): void {
 
 function refreshChatButton(): void {
     if (!running || !removeChatButton) return;
-    const entry = currentChannelId ? channelTimings.get(currentChannelId) : undefined;
+    const chId = getActiveChannelId();
+    const entry = chId ? channelTimings.get(chId) : undefined;
     if (!entry) {
         ui.chatButtons.update("message-fetch-timer", {
             icon: "icons/Clock.svg",
@@ -74,7 +100,7 @@ function syncChatButton(): void {
             tooltip: "Measure message fetch latency for this channel",
             color: settings.store.iconColor || "default",
             async onClick(event) {
-                const channelId = event.channelId || currentChannelId;
+                const channelId = event.channelId || getActiveChannelId();
                 if (!channelId) {
                     native.showToast?.("Open a channel to check message fetch time.", "info");
                     return;
@@ -133,6 +159,7 @@ definePlugin({
 
     start() {
         running = true;
+        loadPersistedTimings();
         syncChatButton();
     },
 

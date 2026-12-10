@@ -1,11 +1,10 @@
-import { getContextMessage } from "../viewRaw/messageContext";
-
 const { OptionType, definePlugin, definePluginSettings, dataStore, ui, stores, messages, native, notifications } = equicord;
 
 const STORE_KEY = "timezones-local-map";
 const UPSTREAM_STORE_KEY = "vencord-timezones";
 const DEFAULT_DB_URL = "https://timezone.creations.works";
 const OAUTH_CLIENT_ID = "1377021506810417173";
+const MAX_HEADER_DECORATIONS = 200;
 
 let localZones: Record<string, string> = {};
 let databaseZones: Record<string, { timezone?: string | null; }> = {};
@@ -16,6 +15,7 @@ let started = false;
 
 let disposeUserContext: (() => void) | null = null;
 let disposeProfileSection: (() => void) | null = null;
+const messageDecorations = new Map<string, () => void>();
 
 function getSystemTimezone(): string {
     try {
@@ -87,8 +87,8 @@ async function persistLocalZones(): Promise<void> {
     await dataStore.set(UPSTREAM_STORE_KEY, localZones);
 }
 
-async function syncDatabaseSet(tz: string): Promise<boolean> {
-    if (!settings.store.useDatabase) return false;
+async function syncDatabaseSet(tz: string): Promise<{ ok: boolean; status?: number; }> {
+    if (!settings.store.useDatabase) return { ok: false };
     try {
         const body = new URLSearchParams();
         body.append("timezone", tz);
@@ -100,23 +100,127 @@ async function syncDatabaseSet(tz: string): Promise<boolean> {
             },
             body: body.toString(),
         });
-        return res.ok;
+        return { ok: res.ok, status: res.status };
     } catch {
-        return false;
+        return { ok: false };
     }
 }
 
-async function syncDatabaseDelete(): Promise<boolean> {
-    if (!settings.store.useDatabase) return false;
+async function syncDatabaseDelete(): Promise<{ ok: boolean; status?: number; }> {
+    if (!settings.store.useDatabase) return { ok: false };
     try {
         const res = await fetch(`${getDatabaseRoot()}/delete`, {
             method: "DELETE",
             headers: { Accept: "application/json" },
         });
-        return res.ok;
+        return { ok: res.ok, status: res.status };
     } catch {
-        return false;
+        return { ok: false };
     }
+}
+
+async function saveOwnTimezone(tz: string, preview?: string): Promise<void> {
+    const meId = stores.me()?.id || "self";
+    localZones[meId] = tz;
+    await persistLocalZones();
+    if (!settings.store.useDatabase) {
+        native.showToast?.(`Timezones: saved ${tz}${preview ? ` (${preview})` : ""} locally.`, "success");
+        return;
+    }
+    const synced = await syncDatabaseSet(tz);
+    if (synced.ok) {
+        databaseZones[meId] = { timezone: tz };
+        native.showToast?.(`Timezones: set timezone to ${tz}${preview ? ` (${preview})` : ""}.`, "success");
+    } else {
+        const reason = synced.status ? `HTTP ${synced.status}` : "network error";
+        native.showToast?.(
+            `Timezones: saved ${tz} locally, but remote database sync failed (${reason}).`,
+            "warning",
+        );
+    }
+}
+
+async function resetOwnTimezone(): Promise<void> {
+    const meId = stores.me()?.id || "self";
+    delete localZones[meId];
+    customZoneInput = "";
+    await persistLocalZones();
+    if (!settings.store.useDatabase) {
+        native.showToast?.("Timezones: reset your local timezone.", "info");
+        return;
+    }
+    const synced = await syncDatabaseDelete();
+    if (synced.ok) {
+        delete databaseZones[meId];
+        native.showToast?.("Timezones: reset your stored timezone.", "info");
+    } else {
+        const reason = synced.status ? `HTTP ${synced.status}` : "network error";
+        native.showToast?.(
+            `Timezones: cleared local timezone, but remote database delete failed (${reason}).`,
+            "warning",
+        );
+    }
+}
+
+function removeMessageDecoration(messageId: string): void {
+    const dispose = messageDecorations.get(messageId);
+    if (dispose) {
+        messageDecorations.delete(messageId);
+        dispose();
+    }
+}
+
+function clearMessageDecorations(): void {
+    for (const dispose of messageDecorations.values()) dispose();
+    messageDecorations.clear();
+}
+
+async function decorateMessageHeader(msg: Record<string, any> | undefined): Promise<void> {
+    if (!started || !settings.store.showMessageHeaderTime) return;
+    const messageId = typeof msg?.id === "string" ? msg.id : "";
+    let targetUserId = typeof msg?.author?.id === "string" ? msg.author.id : "";
+    if (!messageId || !targetUserId) return;
+
+    const meId = stores.me()?.id;
+    const channelId = typeof msg?.channel_id === "string" ? msg.channel_id : undefined;
+    if (settings.store.recipientTimezoneInDms && meId && targetUserId === meId && channelId) {
+        const ch = stores.channel(channelId);
+        if (ch?.type === 1 && Array.isArray(ch.recipients) && ch.recipients.length > 0) {
+            const recip = ch.recipients[0];
+            const recipId = typeof recip === "string" ? recip : (recip?.id ? String(recip.id) : "");
+            if (recipId) targetUserId = recipId;
+        }
+    }
+
+    const zone = await resolveEffectiveZone(targetUserId);
+    if (!started || !settings.store.showMessageHeaderTime || !zone) return;
+
+    const parsedDate = typeof msg?.timestamp === "string" ? new Date(msg.timestamp) : new Date();
+    const date = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+    const formatted = formatTimeForZone(zone, date);
+    if (!formatted) return;
+    const longDate = formatLongTimeForZone(zone, date);
+
+    removeMessageDecoration(messageId);
+    while (messageDecorations.size >= MAX_HEADER_DECORATIONS) {
+        const oldest = messageDecorations.keys().next().value;
+        if (!oldest) break;
+        removeMessageDecoration(oldest);
+    }
+
+    const dispose = ui.messageDecorations.add(
+        `timezones-msg-${messageId}`,
+        {
+            icon: "icons/Clock.svg",
+            label: formatted,
+            tooltip: longDate ? `${longDate} (${zone})` : `${formatted} (${zone})`,
+            color: "muted",
+            messageId,
+            channelId,
+        },
+        messageId,
+    );
+    messageDecorations.set(messageId, dispose);
 }
 
 async function loadDatabaseZones(force = false): Promise<boolean> {
@@ -225,6 +329,9 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show time in message headers",
         default: true,
+        onChange(enabled) {
+            if (!enabled) clearMessageDecorations();
+        },
     },
     recipientTimezoneInDms: {
         type: OptionType.BOOLEAN,
@@ -312,7 +419,6 @@ const settings = definePluginSettings({
             };
         },
         onAction(action: string, value?: string) {
-            const meId = stores.me()?.id || "self";
             if (action === "tz-input") {
                 customZoneInput = value ?? "";
             } else if (action === "set-custom") {
@@ -322,26 +428,14 @@ const settings = definePluginSettings({
                     native.showToast?.(`Invalid IANA timezone "${tz}". Example: America/New_York`, "critical");
                     return;
                 }
-                localZones[meId] = tz;
-                databaseZones[meId] = { timezone: tz };
-                void persistLocalZones();
-                void syncDatabaseSet(tz);
-                native.showToast?.(`Timezones: set timezone to ${tz} (${preview})`, "success");
+                void saveOwnTimezone(tz, preview);
             } else if (action === "set-system") {
                 const sysTz = getSystemTimezone();
-                localZones[meId] = sysTz;
-                databaseZones[meId] = { timezone: sysTz };
                 customZoneInput = sysTz;
-                void persistLocalZones();
-                void syncDatabaseSet(sysTz);
-                native.showToast?.(`Timezones: set local timezone to ${sysTz}`, "success");
+                void saveOwnTimezone(sysTz);
             } else if (action === "set-utc") {
-                localZones[meId] = "UTC";
-                databaseZones[meId] = { timezone: "UTC" };
                 customZoneInput = "UTC";
-                void persistLocalZones();
-                void syncDatabaseSet("UTC");
-                native.showToast?.("Timezones: set local timezone to UTC", "success");
+                void saveOwnTimezone("UTC");
             } else if (action === "refresh-db") {
                 void loadDatabaseZones(true).then(ok => {
                     native.showToast?.(
@@ -368,13 +462,7 @@ const settings = definePluginSettings({
         },
         onAction(action: string) {
             if (action === "reset-tz") {
-                const meId = stores.me()?.id || "self";
-                delete localZones[meId];
-                delete databaseZones[meId];
-                customZoneInput = "";
-                void persistLocalZones();
-                void syncDatabaseDelete();
-                native.showToast?.("Timezones: reset your stored timezone", "info");
+                void resetOwnTimezone();
             }
         },
     },
@@ -481,6 +569,7 @@ definePlugin({
 
     stop() {
         started = false;
+        clearMessageDecorations();
         disposeUserContext?.();
         disposeUserContext = null;
         disposeProfileSection?.();
@@ -489,6 +578,22 @@ definePlugin({
         loadedDatabase = "";
         pendingDatabase = undefined;
         customZoneInput = "";
+    },
+
+    gateway: {
+        MESSAGE_CREATE(data: Record<string, any>) {
+            if (settings.store.showMessageHeaderTime) {
+                void decorateMessageHeader(data);
+            }
+        },
+        MESSAGE_DELETE(data: { id?: string }) {
+            if (typeof data?.id === "string") removeMessageDecoration(data.id);
+        },
+        MESSAGE_DELETE_BULK(data: { ids?: string[] }) {
+            if (Array.isArray(data?.ids)) {
+                for (const id of data.ids) removeMessageDecoration(String(id));
+            }
+        },
     },
 
     commands: [

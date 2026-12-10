@@ -3,13 +3,14 @@ const { OptionType, definePlugin, definePluginSettings, storage, stores, ui, aud
 const GUILD_KEY = "soundGuildId";
 const SOUND_KEY = "soundId";
 
+let running = false;
 let selfId: string | null = null;
 let currentVoiceChannel: string | null = null;
 let selfDeaf = false;
 let lastFiredChannel: string | null = null;
 let lastFiredAt = 0;
-let bypassNextDisconnect = false;
 let disconnectInFlight = false;
+let disconnectTimer: number | null = null;
 let removeMenu: (() => void) | null = null;
 
 function playConfiguredExitSound(channelId: string): Promise<void> {
@@ -280,6 +281,7 @@ definePlugin({
     settings,
 
     start() {
+        running = true;
         const me = stores.me();
         if (typeof me?.id === "string") {
             selfId = me.id;
@@ -307,6 +309,11 @@ definePlugin({
     },
 
     stop() {
+        running = false;
+        if (disconnectTimer !== null) {
+            clearTimeout(disconnectTimer);
+            disconnectTimer = null;
+        }
         removeMenu?.();
         removeMenu = null;
         selfId = null;
@@ -314,7 +321,6 @@ definePlugin({
         selfDeaf = false;
         lastFiredChannel = null;
         lastFiredAt = 0;
-        bypassNextDisconnect = false;
         disconnectInFlight = false;
     },
 
@@ -323,12 +329,9 @@ definePlugin({
             if (typeof data?.self_deaf === "boolean") selfDeaf = data.self_deaf;
             const leaving = data && data.channel_id == null;
             if (!leaving) return;
-            if (bypassNextDisconnect) {
-                bypassNextDisconnect = false;
-                return;
-            }
+            if (disconnectInFlight) return false;
             const soundId = storage.get<string>(SOUND_KEY, "").trim();
-            if (!soundId || !currentVoiceChannel || selfDeaf || disconnectInFlight) {
+            if (!soundId || !currentVoiceChannel || selfDeaf) {
                 return;
             }
             // Hold the op 4 disconnect until the soundboard POST completes (204) while still connected!
@@ -336,14 +339,20 @@ definePlugin({
             const leavingChannel = currentVoiceChannel;
             const deferredPayload = { ...data };
             void playConfiguredExitSound(leavingChannel).finally(() => {
-                setTimeout(() => {
+                if (!running) {
                     disconnectInFlight = false;
-                    bypassNextDisconnect = true;
+                    return;
+                }
+                if (disconnectTimer !== null) {
+                    clearTimeout(disconnectTimer);
+                }
+                disconnectTimer = setTimeout(() => {
+                    disconnectTimer = null;
+                    disconnectInFlight = false;
+                    if (!running) return;
                     try {
                         gateway.send(4, deferredPayload);
-                    } catch {
-                        bypassNextDisconnect = false;
-                    }
+                    } catch {}
                 }, 150);
             });
             return false;

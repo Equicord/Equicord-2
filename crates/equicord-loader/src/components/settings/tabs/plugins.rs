@@ -103,15 +103,11 @@ static TAGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 // Native text borrows its string for as long as Phoenix keeps the element.
 pub(super) fn intern(text: String) -> &'static str {
-    const MAX_INTERNED: usize = 8192;
     static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
     let mut texts = TEXTS.lock().unwrap_or_else(|err| err.into_inner());
     let texts = texts.get_or_insert_default();
     if let Some(&existing) = texts.get(text.as_str()) {
         return existing;
-    }
-    if texts.len() >= MAX_INTERNED {
-        return "";
     }
     let leaked: &'static str = Box::leak(text.into_boxed_str());
     texts.insert(leaked);

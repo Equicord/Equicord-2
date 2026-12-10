@@ -53,10 +53,31 @@ definePlugin({
                 void (async () => {
                     try {
                         const refreshed: string[] = [];
+                        const indexedCommands = new Map<string, Record<string, any>>();
+                        const botToAppIds = new Map<string, Set<string>>();
+                        const recordIndex = (body: any): number => {
+                            const cmds: any[] = Array.isArray(body?.application_commands) ? body.application_commands : [];
+                            for (const cmd of cmds) {
+                                if (cmd?.id) indexedCommands.set(String(cmd.id), cmd);
+                            }
+                            if (Array.isArray(body?.applications)) {
+                                for (const app of body.applications) {
+                                    const appId = app?.id ? String(app.id) : "";
+                                    const botId = app?.bot?.id ? String(app.bot.id) : "";
+                                    if (appId && botId) {
+                                        const set = botToAppIds.get(botId) ?? new Set<string>();
+                                        set.add(appId);
+                                        botToAppIds.set(botId, set);
+                                    }
+                                }
+                            }
+                            return cmds.length;
+                        };
+
                         const requests: Array<Promise<void>> = [
                             RestAPI.get({ url: `/channels/${ctx.channelId}/application-command-index` })
                                 .then(res => {
-                                    const count = Array.isArray(res.body?.application_commands) ? res.body.application_commands.length : 0;
+                                    const count = recordIndex(res.body);
                                     refreshed.push(`channel (${count})`);
                                 }),
                         ];
@@ -65,32 +86,29 @@ definePlugin({
                             requests.push(
                                 RestAPI.get({ url: `/guilds/${guildId}/application-command-index` })
                                     .then(res => {
-                                        const count = Array.isArray(res.body?.application_commands) ? res.body.application_commands.length : 0;
+                                        const count = recordIndex(res.body);
                                         refreshed.push(`guild (${count})`);
                                     }),
                             );
                         }
 
+                        let target: Record<string, any> | undefined;
                         if (userId) {
-                            let target = stores.user(userId);
+                            target = stores.user(userId);
                             if (!target) {
                                 try {
-                                    const userRes = await RestAPI.get<Record<string, any>>({ url: `/users/${userId}` });
-                                    if (userRes.ok && userRes.body) target = userRes.body;
+                                    const userRes = await RestAPI.get<Record<string, any>>({
+                                        url: `/users/${userId}/profile`,
+                                        query: guildId ? { guild_id: guildId } : undefined,
+                                    });
+                                    if (userRes.ok && userRes.body) target = userRes.body.user ?? userRes.body;
                                 } catch { }
                             }
-                            const url = target?.bot
-                                ? `/applications/${userId}/commands`
-                                : "/users/@me/application-command-index";
                             requests.push(
-                                RestAPI.get({ url })
+                                RestAPI.get({ url: "/users/@me/application-command-index" })
                                     .then(res => {
-                                        const list = Array.isArray(res.body)
-                                            ? res.body
-                                            : Array.isArray(res.body?.application_commands)
-                                                ? res.body.application_commands
-                                                : [];
-                                        refreshed.push(`${target?.bot ? "application" : "user"} (${list.length})`);
+                                        const count = recordIndex(res.body);
+                                        if (!target?.bot) refreshed.push(`user (${count})`);
                                     }),
                             );
                         }
@@ -99,6 +117,19 @@ definePlugin({
                         const ok = results.some(r => r.status === "fulfilled");
                         const localCount = commands.list().length;
                         if (ok) {
+                            if (userId && target?.bot) {
+                                const matchingAppIds = new Set<string>([userId, ...(botToAppIds.get(userId) ?? [])]);
+                                let botCmdCount = 0;
+                                for (const cmd of indexedCommands.values()) {
+                                    if (matchingAppIds.has(String(cmd.application_id ?? ""))) botCmdCount++;
+                                }
+                                const botLabel = target.username || userId;
+                                refreshed.push(
+                                    botCmdCount > 0
+                                        ? `bot ${botLabel} (${botCmdCount} cached in index)`
+                                        : `bot ${botLabel} (0 in current channel/guild/user index; direct /applications/{id}/commands is unavailable on user accounts)`,
+                                );
+                            }
                             messages.sendBotMessage(ctx.channelId, {
                                 content: `Commands refreshed successfully! (${refreshed.join(", ")}; ${localCount} local Equicord command(s))`,
                             });

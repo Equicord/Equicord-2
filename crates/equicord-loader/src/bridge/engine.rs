@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
@@ -503,6 +503,15 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
     host.set(
         "storeQuery",
         Function::new(ctx.clone(), |op: String, arg1: String, arg2: String| {
+            if op == "activeChannelId" {
+                let channel_id = crate::api::extensions::live_context().channel_id;
+                return if channel_id != 0 {
+                    Value::String(channel_id.to_string())
+                } else {
+                    Value::Null
+                }
+                .to_string();
+            }
             crate::api::state::query_json(&op, &arg1, &arg2)
         })?,
     )?;
@@ -916,7 +925,10 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                         } else {
                             format!("{title}: {body}")
                         };
-                        crate::api::notifications::show_with_kind(Box::leak(toast.into_boxed_str()), 0);
+                        crate::api::notifications::show_with_kind(
+                            crate::api::notifications::intern_toast(toast),
+                            0,
+                        );
                     }
                     json!({ "ok": true, "native": opened })
                 }
@@ -943,7 +955,10 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                         } else {
                             format!("{title}: {body}")
                         };
-                        crate::api::notifications::show_with_kind(Box::leak(toast.into_boxed_str()), 0);
+                        crate::api::notifications::show_with_kind(
+                            crate::api::notifications::intern_toast(toast),
+                            0,
+                        );
                     }
                     json!({ "ok": true, "native": opened, "id": id })
                 }
@@ -1584,6 +1599,7 @@ impl Engine {
                     });
                 }
             }
+            Task::Wake => {}
         }
     }
 
@@ -1605,8 +1621,35 @@ impl Engine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn run(&mut self, tasks: &Receiver<Task>) {
+        self.run_inner(None, tasks);
+    }
+
+    pub fn run_prioritized(&mut self, high: &Receiver<Task>, tasks: &Receiver<Task>) {
+        self.run_inner(Some(high), tasks);
+    }
+
+    fn drain_high(&mut self, high: Option<&Receiver<Task>>) -> bool {
+        let Some(high) = high else {
+            return false;
+        };
+        let mut drained = false;
+        while let Ok(task) = high.try_recv() {
+            if matches!(task, Task::Wake) {
+                continue;
+            }
+            self.handle(task);
+            super::task_done();
+            drained = true;
+        }
+        drained
+    }
+
+    fn run_inner(&mut self, high: Option<&Receiver<Task>>, tasks: &Receiver<Task>) {
         loop {
+            self.drain_high(high);
+
             let now = Instant::now();
             let due: Vec<_> = {
                 let mut timers = self.shared.timers.borrow_mut();
@@ -1614,6 +1657,7 @@ impl Engine {
                 std::mem::replace(&mut *timers, later).into_iter().collect()
             };
             for ((_, id), name) in due {
+                self.drain_high(high);
                 if let Some(index) = self
                     .loaded
                     .iter()
@@ -1624,12 +1668,44 @@ impl Engine {
                     });
                 }
             }
+
+            if self.drain_high(high) {
+                continue;
+            }
+
+            match tasks.try_recv() {
+                Ok(Task::Wake) => {
+                    super::clear_wake();
+                    continue;
+                }
+                Ok(task) => {
+                    if matches!(task, Task::After { .. }) {
+                        super::after_taken();
+                    }
+                    self.handle(task);
+                    super::task_done();
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => {}
+            }
+
+            if high.is_some() {
+                super::clear_wake();
+                if self.drain_high(high) {
+                    continue;
+                }
+            }
+
             let next = self.shared.timers.borrow().keys().next().map(|(at, _)| *at);
             let task = match next {
                 Some(at) => tasks.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => tasks.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match task {
+                Ok(Task::Wake) => {
+                    super::clear_wake();
+                }
                 Ok(task) => {
                     if matches!(task, Task::After { .. }) {
                         super::after_taken();

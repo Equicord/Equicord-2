@@ -71,13 +71,33 @@ function normalize(raw: unknown): Overrides {
 
 function syncRules(): void {
     audio.clearRules();
+    const pack = String(settings.store.soundpack || "");
+    if (pack) {
+        for (const sound of soundTypes) {
+            for (const name of [sound.id, ...(sound.seasonal ?? [])]) {
+                const target = resolveSoundpackTarget(pack, sound, name);
+                if (target !== name) {
+                    audio.setSoundRemap(`/${name}.`, target);
+                }
+            }
+        }
+    }
     for (const [id, override] of Object.entries(overrides)) {
-        if (!override.enabled || override.selectedSound !== "custom" || !override.url) continue;
+        if (!override.enabled) continue;
         const sound = names.get(id);
-        if (sound) {
-            for (const name of [sound.id, ...(sound.seasonal ?? [])]) audio.setUrlRewrite(`/${name}.`, override.url);
-        } else {
-            audio.setUrlRewrite(id, override.url);
+        const patterns = sound
+            ? [sound.id, ...(sound.seasonal ?? [])].map(name => `/${name}.`)
+            : [id];
+        if (override.volume !== 100) {
+            const scale = override.volume / 100;
+            for (const match of patterns) audio.setSoundVolume(match, scale);
+        }
+        if (override.selectedSound === "custom") {
+            if (override.url) {
+                for (const match of patterns) audio.setUrlRewrite(match, override.url);
+            }
+        } else if (override.selectedSound !== "default") {
+            for (const match of patterns) audio.setSoundRemap(match, override.selectedSound);
         }
     }
 }
@@ -243,6 +263,7 @@ const settings = definePluginSettings({
     soundpack: {
         type: OptionType.SELECT,
         description: "Soundpack to use instead of the one set in Discord.",
+        onChange: () => syncRules(),
         options: [
             { label: "Discord Default", value: "", default: true },
             { label: "Classic", value: "classic" },

@@ -343,10 +343,29 @@ pub fn spotify_state_json() -> Value {
     })
 }
 
+fn refresh_music_playing_flag() {
+    let native_playing = SPOTIFY_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|t| t.playing);
+    let ext_playing = EXTERNAL_MUSIC_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|t| t.playing);
+    if !native_playing && !ext_playing {
+        MUSIC_PLAYING.store(false, Ordering::Release);
+    }
+}
+
 pub fn set_music_lyrics(val: &Value) {
     let mut guard = LYRICS_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if val.is_null() {
         *guard = None;
+        drop(guard);
+        refresh_music_playing_flag();
+        request_main_thread_redraw();
         return;
     }
     let track_id = val["trackId"].as_str().unwrap_or_default().to_owned();
@@ -365,11 +384,17 @@ pub fn set_external_music_state(val: &Value) {
     let mut guard = EXTERNAL_MUSIC_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if val.is_null() {
         *guard = None;
+        drop(guard);
+        refresh_music_playing_flag();
+        request_main_thread_redraw();
         return;
     }
     let title = val["name"].as_str().unwrap_or_default().trim().to_owned();
     if title.is_empty() {
         *guard = None;
+        drop(guard);
+        refresh_music_playing_flag();
+        request_main_thread_redraw();
         return;
     }
     let service = val["service"].as_str().unwrap_or("Music").to_owned();
@@ -1179,6 +1204,11 @@ fn on_user_area_right_click(arg: &'static str, app: *mut c_void) {
             json!({ "slot": slot, "owner": owner, "id": id, "open": now_open }),
         );
         Gpui::notify_current_view(app);
+    } else {
+        crate::bridge::dispatch_event(
+            "equicord:extension-context",
+            json!({ "slot": slot, "owner": owner, "id": id }),
+        );
     }
 }
 
@@ -1416,7 +1446,13 @@ extern "C" fn eq_user_area_post(out: *mut [[u64; 4]; 2]) {
         } else {
             let label = intern(&short_label(entry, 16));
             let variant = Gpui::slot_button_variant(&entry.meta);
-            row = g.button_for_icon(row, arg, label, variant, 0, icon, on_user_area_click);
+            if has_context_menu {
+                let btn = g.button_for_icon(g.div(), arg, label, variant, 0, icon, on_user_area_click);
+                let btn = g.attach_right_click(btn, arg, on_user_area_right_click);
+                row = g.child(row, btn);
+            } else {
+                row = g.button_for_icon(row, arg, label, variant, 0, icon, on_user_area_click);
+            }
         }
     }
 

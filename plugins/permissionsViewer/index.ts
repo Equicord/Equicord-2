@@ -138,16 +138,22 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
-function sortRolesDescending(roles: Role[]): Role[] {
-    return [...roles].sort((left, right) => right.position - left.position);
+function sortRoles(roles: Role[]): Role[] {
+    const lowestFirst = Number(settings.store.permissionsSortOrder) === PermissionsSortOrder.LowestRole;
+    return [...roles].sort((left, right) =>
+        lowestFirst ? left.position - right.position : right.position - left.position,
+    );
 }
 
 function sortPermissionOverwrites(overwrites: Overwrite[], roles: Role[]): Overwrite[] {
     const positions = new Map(roles.map(role => [role.id, role.position]));
+    const lowestFirst = Number(settings.store.permissionsSortOrder) === PermissionsSortOrder.LowestRole;
     return [...overwrites].sort((a, b) => {
         if (a.type !== b.type) return a.type - b.type;
         if (a.type === 0 && b.type === 0) {
-            return (positions.get(b.id) ?? -Infinity) - (positions.get(a.id) ?? -Infinity);
+            const posA = positions.get(a.id) ?? -Infinity;
+            const posB = positions.get(b.id) ?? -Infinity;
+            return lowestFirst ? posA - posB : posB - posA;
         }
         return 0;
     });
@@ -305,7 +311,7 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
     const guild = cachedGuild?.roles?.length
         ? cachedGuild
         : await RestAPI.get(`/guilds/${guildId}`).then(res => res.body).catch(() => cachedGuild);
-    const roles = sortRolesDescending(Array.isArray(guild?.roles) ? guild.roles : []);
+    const roles = sortRoles(Array.isArray(guild?.roles) ? guild.roles : []);
     const isThread = channel?.type === 10 || channel?.type === 11 || channel?.type === 12;
     const permissionChannel = isThread && channel?.parent_id
         ? stores.channel(channel.parent_id)
@@ -351,7 +357,19 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
         const userId = event.userId;
         if (!userId) return;
         const cachedMember = guild?.members?.find((member: any) => member?.user?.id === userId || member?.user_id === userId);
-        const member = cachedMember ?? await RestAPI.get(`/guilds/${guildId}/members/${userId}`).then(res => res.body).catch(() => undefined);
+        let member = cachedMember;
+        if (!member) {
+            const profile = await RestAPI.get({
+                url: `/users/${userId}/profile`,
+                query: { guild_id: guildId },
+            }).then(res => res.body).catch(() => undefined);
+            if (profile?.guild_member) {
+                member = {
+                    ...profile.guild_member,
+                    user: profile.guild_member.user ?? profile.user,
+                };
+            }
+        }
         const isOwner = guild?.owner_id === userId;
         if (!member && !isOwner) {
             ui.modals.alert("Permissions Viewer", "Could not load this server member.");
@@ -467,7 +485,7 @@ definePlugin({
                     return { cancel: true };
                 }
 
-                const roles = sortRolesDescending(Array.isArray(guild.roles) ? guild.roles : []);
+                const roles = sortRoles(Array.isArray(guild.roles) ? guild.roles : []);
 
                 if (second) {
                     const role = roles.find(r => String(r?.id) === second || String(r?.name).toLowerCase() === second.toLowerCase());

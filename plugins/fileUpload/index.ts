@@ -3,12 +3,12 @@ import { getContextMessage } from "../viewRaw/messageContext";
 const { OptionType, definePlugin, definePluginSettings, ui, messages, files, native } = equicord;
 
 const SERVICE_OPTIONS = [
-    { label: "Zipline", value: "zipline", default: true },
+    { label: "Zipline", value: "zipline" },
     { label: "E-Z Host", value: "ezhost" },
     { label: "Nest", value: "nest" },
     { label: "Encrypting.host", value: "encryptinghost" },
     { label: "S3-Compatible", value: "s3" },
-    { label: "Catbox.moe", value: "catbox" },
+    { label: "Catbox.moe", value: "catbox", default: true },
     { label: "0x0.st", value: "0x0" },
     { label: "Litterbox", value: "litterbox" },
     { label: "GoFile", value: "gofile" },
@@ -111,7 +111,7 @@ function resolveShareXTemplate(template: string | undefined, responseText: strin
     return out;
 }
 
-function getServiceLabel(service = String(settings.store.serviceType || "zipline")): string {
+function getServiceLabel(service = String(settings.store.serviceType || "catbox")): string {
     return SERVICE_LABELS[service] ?? service;
 }
 
@@ -231,17 +231,13 @@ async function uploadRemoteUrl(sourceUrl: string): Promise<string | null> {
         return null;
     }
 
-    const selected = String(settings.store.serviceType || "zipline");
+    const selected = String(settings.store.serviceType || "catbox");
     const isImplemented = selected === "catbox" || selected === "litterbox" || selected === "sharex";
-    if (!isImplemented) {
-        native.showToast?.(
-            `FileUpload: ${getServiceLabel(selected)} is not implemented for URL uploads. Select Catbox, Litterbox, or ShareX instead.`,
-            "critical",
-        );
-        return null;
-    }
 
-    const candidates: string[] = [selected];
+    const candidates: string[] = [];
+    if (isImplemented) {
+        candidates.push(selected);
+    }
     if (!settings.store.disableFallbacks && selected !== "sharex") {
         const order = (settings.store.fallbackOrder || DEFAULT_FALLBACK_ORDER)
             .split(/[\n,]/)
@@ -250,6 +246,14 @@ async function uploadRemoteUrl(sourceUrl: string): Promise<string | null> {
         for (const svc of order) {
             if (!candidates.includes(svc)) candidates.push(svc);
         }
+    }
+
+    if (candidates.length === 0) {
+        native.showToast?.(
+            `FileUpload: ${getServiceLabel(selected)} is not implemented for URL uploads. Select Catbox, Litterbox, or ShareX instead.`,
+            "critical",
+        );
+        return null;
     }
 
     let lastError = "unknown error";
@@ -287,7 +291,7 @@ const settings = definePluginSettings({
     serviceType: {
         type: OptionType.SELECT,
         description: "Selected uploader service",
-        default: "zipline",
+        default: "catbox",
         options: SERVICE_OPTIONS,
         hidden: true,
         onChange: updateUiLabels,
@@ -398,7 +402,7 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Settings",
         render(): Equicord.UiNode {
-            const svc = String(settings.store.serviceType || "zipline");
+            const svc = String(settings.store.serviceType || "catbox");
             const serviceNodes: Equicord.UiNode[] = [];
             if (svc === "zipline") {
                 serviceNodes.push(

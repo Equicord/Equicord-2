@@ -29,6 +29,8 @@ interface CachedEmojiInfo {
 }
 
 let realPremiumType = 0;
+let originalPremiumType: number | null = null;
+let didSpoofPremium = false;
 let capturedRealPremium = false;
 const guildEmojis = new Map<string, Map<string, CachedEmojiInfo>>();
 const emojiById = new Map<string, CachedEmojiInfo>();
@@ -323,8 +325,18 @@ function recordGuild(g: Record<string, any>): void {
             if (typeof ch?.id === "string") channelToGuild.set(ch.id, g.id);
         }
     }
-    if (Array.isArray(g.emojis)) recordGuildEmojis(g.id, g.emojis);
-    if (Array.isArray(g.stickers)) recordGuildStickers(g.id, g.stickers);
+    const emojis = Array.isArray(g.emojis)
+        ? g.emojis
+        : Array.isArray(g.partial_updates?.emojis)
+            ? g.partial_updates.emojis
+            : null;
+    if (emojis) recordGuildEmojis(g.id, emojis);
+    const stickers = Array.isArray(g.stickers)
+        ? g.stickers
+        : Array.isArray(g.partial_updates?.stickers)
+            ? g.partial_updates.stickers
+            : null;
+    if (stickers) recordGuildStickers(g.id, stickers);
 }
 
 function markSoundboardAvailable(data: any): boolean {
@@ -361,9 +373,16 @@ definePlugin({
     settings,
 
     start() {
-        const me = stores.me();
-        if (!capturedRealPremium && me && typeof me.premium_type === "number") {
-            realPremiumType = me.premium_type;
+        if (originalPremiumType !== null) {
+            realPremiumType = originalPremiumType;
+            capturedRealPremium = true;
+        } else if (!capturedRealPremium && !didSpoofPremium) {
+            const me = stores.me();
+            if (me && typeof me.premium_type === "number") {
+                originalPremiumType = me.premium_type;
+                realPremiumType = me.premium_type;
+                capturedRealPremium = true;
+            }
         }
         for (const g of stores.guilds()) recordGuild(g);
         for (const ch of stores.channels()) {
@@ -374,8 +393,10 @@ definePlugin({
     },
 
     stop() {
-        realPremiumType = 0;
-        capturedRealPremium = false;
+        // Keep `originalPremiumType` and `didSpoofPremium` so toggling FakeNitro off/on
+        // does not treat our previously spoofed `stores.me().premium_type = 2` as real Nitro.
+        realPremiumType = originalPremiumType ?? 0;
+        capturedRealPremium = originalPremiumType !== null;
         guildEmojis.clear();
         emojiById.clear();
         channelToGuild.clear();
@@ -428,24 +449,31 @@ definePlugin({
     gatewayBefore: {
         READY(data: Record<string, any>) {
             // Capture real Nitro tier BEFORE spoofing premium_type for stream quality bypass.
-            realPremiumType = Number(data?.user?.premium_type ?? 0);
+            const incoming = Number(data?.user?.premium_type ?? 0);
+            originalPremiumType = incoming;
+            realPremiumType = incoming;
             capturedRealPremium = true;
-            if (settings.store.enableStreamQualityBypass && data?.user && !data.user.premium_type) {
+            if (settings.store.enableStreamQualityBypass && data?.user && !incoming) {
                 data.user.premium_type = 2;
+                didSpoofPremium = true;
                 return data;
             }
+            didSpoofPremium = false;
         },
         USER_UPDATE(data: Record<string, any>) {
             if (!data || typeof data !== "object") return;
             const me = stores.me();
             if (me?.id && data.id && data.id !== me.id) return;
             if (typeof data.premium_type === "number") {
+                originalPremiumType = data.premium_type;
                 realPremiumType = data.premium_type;
                 capturedRealPremium = true;
                 if (settings.store.enableStreamQualityBypass && !data.premium_type) {
                     data.premium_type = 2;
+                    didSpoofPremium = true;
                     return data;
                 }
+                didSpoofPremium = false;
             }
         },
         MESSAGE_CREATE(data: Record<string, any>) {
@@ -472,7 +500,9 @@ definePlugin({
     },
 
     onBeforeMessageSend(channelId, message) {
-        if (typeof message.content === "string" && message.content.includes("<")) {
+        if (typeof message.content !== "string") return;
+        if (message.content.trim().startsWith("/")) return;
+        if (message.content.includes("<")) {
             message.content = rewriteEmojis(channelId, message.content);
         }
     },
@@ -502,22 +532,22 @@ definePlugin({
         for (const rawId of ids) {
             const id = String(rawId);
             const info = stickerInfo.get(id);
-            // Free Discord standard pack stickers and same-guild available stickers don't need bypass
-            if (info?.pack_id) {
+            // Unknown IDs (e.g. standard free Discord pack stickers) and pack stickers must not be rewritten into 404 PNG links.
+            if (!info || info.pack_id) {
                 keptIds.push(id);
                 continue;
             }
-            if (info?.available !== false && (canUseStickers() || (currentGuildId && info?.guild_id === currentGuildId))) {
+            if (info.available !== false && (canUseStickers() || (currentGuildId && info.guild_id === currentGuildId))) {
                 keptIds.push(id);
                 continue;
             }
 
-            const ext = info?.format_type === 4 ? "gif" : "png";
+            const ext = info.format_type === 4 ? "gif" : "png";
             const url = new URL(`https://media.discordapp.net/stickers/${id}.${ext}`);
             url.searchParams.set("size", String(size));
-            url.searchParams.set("name", info?.name ?? "sticker");
+            url.searchParams.set("name", info.name ?? "sticker");
             url.searchParams.set("lossless", "true");
-            links.push(formatHyperlink(info?.name ?? "sticker", url.toString(), settings.store.useStickerHyperLinks));
+            links.push(formatHyperlink(info.name ?? "sticker", url.toString(), settings.store.useStickerHyperLinks));
         }
 
         if (links.length === 0) return;

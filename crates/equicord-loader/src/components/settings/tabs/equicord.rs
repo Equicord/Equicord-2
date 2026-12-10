@@ -107,18 +107,7 @@ fn clear_notification_log(_: &'static str) {
 }
 
 fn dismiss_top_notice(_: &'static str) {
-    if let Some(popped) = notices::pop() {
-        if let Some(id) = popped["id"].as_str() {
-            crate::bridge::dispatch_event(
-                "equicord:notice-dismiss",
-                serde_json::json!({
-                    "id": id,
-                    "owner": popped["owner"],
-                    "type": popped["type"],
-                }),
-            );
-        }
-    }
+    let _ = notices::pop();
 }
 
 fn send_test_toast(_: &'static str) {

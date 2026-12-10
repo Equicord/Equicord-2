@@ -1,8 +1,8 @@
 // Global top-of-app notice banner queue matching Equicord's @api/Notices.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::RwLock;
 
 use serde_json::{json, Value};
 
@@ -19,28 +19,15 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
 static QUEUE: RwLock<VecDeque<Notice>> = RwLock::new(VecDeque::new());
 
-fn intern_toast(mut text: String) -> &'static str {
-    const MAX_TOAST_BYTES: usize = 512;
-    const MAX_INTERNED: usize = 256;
-    static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    if text.len() > MAX_TOAST_BYTES {
-        let mut end = MAX_TOAST_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(HashSet::new);
-    if let Some(&existing) = set.get(text.as_str()) {
-        return existing;
-    }
-    if set.len() >= MAX_INTERNED {
-        return "New Equicord notice";
-    }
-    let leaked: &'static str = Box::leak(text.into_boxed_str());
-    set.insert(leaked);
-    leaked
+fn emit_dismiss(notice: &Notice) {
+    crate::bridge::dispatch_event(
+        "equicord:notice-dismiss",
+        json!({
+            "id": notice.id,
+            "owner": notice.owner,
+            "type": notice.kind,
+        }),
+    );
 }
 
 pub fn show(owner: &str, def: &Value) -> Result<String, String> {
@@ -54,9 +41,7 @@ pub fn show(owner: &str, def: &Value) -> Result<String, String> {
     let button_text = def["buttonText"].as_str().unwrap_or("OK").to_owned();
     let id = format!("notice-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
-    if q.len() >= 32 {
-        q.pop_front();
-    }
+    let evicted = if q.len() >= 32 { q.pop_front() } else { None };
     let toast_kind = match kind.to_ascii_uppercase().as_str() {
         "WARNING" | "WARN" => 2,
         "DANGER" | "CRITICAL" | "ERROR" => 3,
@@ -73,23 +58,46 @@ pub fn show(owner: &str, def: &Value) -> Result<String, String> {
     });
     QUEUE_LEN.store(q.len(), Ordering::Release);
     drop(q);
-    crate::api::notifications::show_with_kind(intern_toast(live_text), toast_kind);
+    if let Some(evicted) = evicted {
+        emit_dismiss(&evicted);
+    }
+    crate::api::notifications::show_with_kind(
+        crate::api::notifications::intern_toast(live_text),
+        toast_kind,
+    );
     Ok(id)
 }
 
 pub fn pop() -> Option<Value> {
     let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
-    let popped = q.pop_front().map(to_json);
+    let popped = q.pop_front();
     QUEUE_LEN.store(q.len(), Ordering::Release);
-    popped
+    drop(q);
+    if let Some(notice) = popped {
+        emit_dismiss(&notice);
+        Some(to_json(notice))
+    } else {
+        None
+    }
 }
 
 pub fn dismiss(id: &str) -> bool {
     let mut q = QUEUE.write().unwrap_or_else(|e| e.into_inner());
-    let before = q.len();
-    q.retain(|n| n.id != id);
+    let mut removed = Vec::new();
+    q.retain(|n| {
+        if n.id == id {
+            removed.push(n.clone());
+            false
+        } else {
+            true
+        }
+    });
     QUEUE_LEN.store(q.len(), Ordering::Release);
-    q.len() != before
+    drop(q);
+    for notice in &removed {
+        emit_dismiss(notice);
+    }
+    !removed.is_empty()
 }
 
 pub fn current() -> Option<Value> {

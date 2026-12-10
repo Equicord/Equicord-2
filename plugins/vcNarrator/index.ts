@@ -186,6 +186,29 @@ function recordChannel(ch: Record<string, any>): void {
     if (typeof ch.type === "number") channelTypes.set(ch.id, ch.type);
 }
 
+function recordVoiceState(vs: Record<string, any>): void {
+    if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string" && vs.channel_id) {
+        userChannels.set(vs.user_id, vs.channel_id);
+        userMute.set(vs.user_id, Boolean(vs.self_mute || vs.mute));
+        userDeaf.set(vs.user_id, Boolean(vs.self_deaf || vs.deaf));
+    }
+}
+
+function hydrateVoiceStates(): void {
+    const allVoiceStates = (stores as { voiceStates?: () => Record<string, any>[] }).voiceStates?.();
+    if (Array.isArray(allVoiceStates)) {
+        for (const vs of allVoiceStates) recordVoiceState(vs);
+    }
+    for (const ch of stores.channels()) {
+        if (typeof ch?.id !== "string") continue;
+        const t = Number(ch.type);
+        if (t !== 2 && t !== 13) continue;
+        for (const vs of stores.voiceChannelUsers(ch.id)) {
+            recordVoiceState(vs);
+        }
+    }
+}
+
 function recordGuild(g: Record<string, any>): void {
     if (Array.isArray(g?.channels)) {
         for (const ch of g.channels) recordChannel(ch);
@@ -199,11 +222,7 @@ function recordGuild(g: Record<string, any>): void {
     }
     if (Array.isArray(g?.voice_states)) {
         for (const vs of g.voice_states) {
-            if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string") {
-                userChannels.set(vs.user_id, vs.channel_id);
-                userMute.set(vs.user_id, Boolean(vs.self_mute || vs.mute));
-                userDeaf.set(vs.user_id, Boolean(vs.self_deaf || vs.deaf));
-            }
+            recordVoiceState(vs);
         }
     }
 }
@@ -239,6 +258,7 @@ definePlugin({
         }
         for (const g of stores.guilds()) recordGuild(g);
         for (const ch of stores.channels()) recordChannel(ch);
+        hydrateVoiceStates();
     },
 
     stop() {
@@ -265,6 +285,13 @@ definePlugin({
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) recordGuild(g);
             }
+            hydrateVoiceStates();
+        },
+        READY_SUPPLEMENTAL(data: Record<string, any>) {
+            if (Array.isArray(data?.guilds)) {
+                for (const g of data.guilds) recordGuild(g);
+            }
+            hydrateVoiceStates();
         },
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);

@@ -179,7 +179,7 @@ pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) ->
 pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let before = reg.len();
-    reg.retain(|e| !(e.owner == owner && e.slot == slot && (target.is_empty() || e.target == target) && e.id == id));
+    reg.retain(|e| !(e.owner == owner && e.slot == slot && e.target == target && e.id == id));
     let changed = reg.len() != before;
     if changed {
         recompute_active_slots(&reg);
@@ -192,9 +192,10 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
 /// unregistering or losing click handlers.
 pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> bool {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = reg.iter_mut().find(|e| {
-        e.owner == owner && e.slot == slot && (target.is_empty() || e.target == target) && e.id == id
-    }) else {
+    let Some(entry) = reg
+        .iter_mut()
+        .find(|e| e.owner == owner && e.slot == slot && e.target == target && e.id == id)
+    else {
         return false;
     };
     if let (Some(dst), Some(src)) = (entry.meta.as_object_mut(), patch.as_object()) {

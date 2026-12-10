@@ -19,8 +19,8 @@ const cleanups: (() => void)[] = [];
 
 function getPopoverTooltip(): string {
     return settings.store.clickMethod === "Right"
-        ? "Copy Raw (Click)"
-        : "View Raw";
+        ? "Copy Raw (Click) / View Raw (Right Click)"
+        : "View Raw (Click) / Copy Raw (Right Click)";
 }
 
 function syncMessageContextMenu(): void {
@@ -118,7 +118,7 @@ function findRoleInGuild(guildId?: string, roleId?: string): any {
     return roles.length ? roles : undefined;
 }
 
-function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" | "profile", fromPopover = false) {
+function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" | "profile", popoverButton?: "left" | "right") {
     return async (event: Equicord.UiClickEvent) => {
         let data: any;
         if (kind === "message") {
@@ -152,7 +152,11 @@ function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" |
             return;
         }
 
-        if (kind === "message" && fromPopover && settings.store.clickMethod === "Right") {
+        const wantsCopy = popoverButton
+            ? (popoverButton === "left" && settings.store.clickMethod === "Right")
+                || (popoverButton === "right" && settings.store.clickMethod === "Left")
+            : false;
+        if (kind === "message" && wantsCopy) {
             const content = data.message_snapshots?.[0]?.message?.content ?? data.content;
             if (typeof content !== "string" || !content) {
                 native.showToast?.("Can't copy empty message.", "danger");
@@ -254,7 +258,8 @@ definePlugin({
                 tooltip: getPopoverTooltip(),
                 label: "View Raw",
                 clickMethod: settings.store.clickMethod,
-                onClick: handleViewRaw("message", true),
+                onClick: handleViewRaw("message", "left"),
+                onContextMenu: handleViewRaw("message", "right"),
             }),
             ui.contextMenus.add("guild-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-guild-raw", label: "View Raw", onClick: handleViewRaw("guild") }),
             ui.contextMenus.add("guild-settings-role-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-role-raw", label: "View Raw", onClick: handleViewRaw("role") }),

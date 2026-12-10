@@ -77,6 +77,7 @@ struct Views {
     open: usize,
     close: usize,
     upgrade: usize,
+    unlock_shared_slow: Option<usize>,
     modal_new: usize,
     modal_child: usize,
     modal_any: usize,
@@ -206,7 +207,7 @@ pub(super) fn is_gpui_busy() -> bool {
     GPUI_BUSY_DEPTH.load(Ordering::Acquire) != 0
 }
 
-unsafe extern "C" fn on_redraw_workspace(
+unsafe extern "C-unwind" fn on_redraw_workspace(
     _data: *mut c_void,
     _workspace: *mut c_void,
     _vtable: *const c_void,
@@ -281,7 +282,7 @@ unsafe extern "C-unwind" fn on_info(action: *const [usize; 3], _event: *const c_
     }
 }
 
-unsafe extern "C" fn on_workspace(
+unsafe extern "C-unwind" fn on_workspace(
     strings: *const [&'static str; 2],
     workspace: *mut c_void,
     _vtable: *const c_void,
@@ -387,13 +388,13 @@ static ASK_CALLBACK: CallbackVtable = CallbackVtable::new(on_ask as *const c_voi
 static ASK_OPEN_CALLBACK: CallbackVtable = CallbackVtable::new(on_ask_workspace as *const c_void);
 static ASKED_CALLBACK: CallbackVtable = CallbackVtable::new(on_asked as *const c_void);
 
-unsafe extern "C" fn on_ask(action: *const usize, _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
+unsafe extern "C-unwind" fn on_ask(action: *const usize, _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
     // SAFETY: our GPUI closure captures a &'static Ask.
     update_workspace(app, unsafe { *action } as *mut c_void, &ASK_OPEN_CALLBACK);
 }
 
 // The confirm modal's body keeps the builder's Cancel and red confirm button.
-unsafe extern "C" fn on_ask_workspace(
+unsafe extern "C-unwind" fn on_ask_workspace(
     ask: *const Ask,
     workspace: *mut c_void,
     _vtable: *const c_void,
@@ -484,7 +485,7 @@ unsafe extern "C" fn on_ask_workspace(
     }
 }
 
-unsafe extern "C" fn on_asked(action: *const usize, _window: *mut c_void, _app: *mut c_void) {
+unsafe extern "C-unwind" fn on_asked(action: *const usize, _window: *mut c_void, _app: *mut c_void) {
     // SAFETY: our confirm callback captures one function pointer of this type.
     let action: fn() = unsafe { transmute(*action) };
     action();
@@ -495,7 +496,7 @@ fn info_records(body: &mut [u8; 0x100]) {
     body[CONFIRM_RECORDS_BODY - 8] = 0;
 }
 
-unsafe extern "C" fn on_close(_action: *const usize, _window: *mut c_void, _app: *mut c_void) {}
+unsafe extern "C-unwind" fn on_close(_action: *const usize, _window: *mut c_void, _app: *mut c_void) {}
 
 struct PluginConfirm {
     id: u64,
@@ -508,7 +509,7 @@ struct PluginConfirm {
 static PLUGIN_CONFIRM_OPEN_CALLBACK: CallbackVtable = CallbackVtable::new(on_plugin_confirm_workspace as *const c_void);
 static PLUGIN_CONFIRMED_CALLBACK: CallbackVtable = CallbackVtable::new(on_plugin_confirmed as *const c_void);
 
-unsafe extern "C" fn on_plugin_confirm_workspace(
+unsafe extern "C-unwind" fn on_plugin_confirm_workspace(
     req: *const PluginConfirm,
     workspace: *mut c_void,
     _vtable: *const c_void,
@@ -599,7 +600,7 @@ unsafe extern "C" fn on_plugin_confirm_workspace(
     }
 }
 
-unsafe extern "C" fn on_plugin_confirmed(action: *const [usize; 3], _window: *mut c_void, _app: *mut c_void) {
+unsafe extern "C-unwind" fn on_plugin_confirmed(action: *const [usize; 3], _window: *mut c_void, _app: *mut c_void) {
     // SAFETY: action captures (id, owner_ptr, owner_len) where owner is a leaked &'static str.
     let (id, owner) = unsafe {
         let [id, ptr, len] = *action;
@@ -634,15 +635,15 @@ pub fn open_plugin_info(title: String, message: String) -> bool {
 }
 
 pub fn open_plugin_confirm(id: u64, owner: String, title: String, message: String, confirm: String) -> bool {
-    if (message.len() > 220 || message.lines().count() > 4)
-        && crate::components::plugin_modal::open_scrollable_confirm(
-            id,
-            owner.clone(),
-            title.clone(),
-            message.clone(),
-            confirm.clone(),
-        )
-    {
+    // Route plugin confirms through our GPUI View Modal so Cancel/Escape always triggers
+    // `on_closed()` -> `equicord:modal-close` and never leaks JS `modalConfirmHandlers`.
+    if crate::components::plugin_modal::open_scrollable_confirm(
+        id,
+        owner.clone(),
+        title.clone(),
+        message.clone(),
+        confirm.clone(),
+    ) {
         return true;
     }
     if MODALS.get().is_none() || CONFIRM.get().is_none() || WORKSPACE.load(Ordering::Relaxed) == 0 {
@@ -700,12 +701,12 @@ unsafe fn eq_call_pair(arg: *const [u64; 2], target: usize, out: *mut [u64; 2]) 
     *out = [pair.0 as u64, pair.1 as u64];
 }
 
-unsafe extern "C" fn on_profile(action: *const usize, _event: *const c_void, window: *mut c_void, app: *mut c_void) {
+unsafe extern "C-unwind" fn on_profile(action: *const usize, _event: *const c_void, window: *mut c_void, app: *mut c_void) {
     let mut data = [unsafe { *action }, window as usize];
     update_workspace(app, data.as_mut_ptr().cast(), &PROFILE_OPEN_CALLBACK);
 }
 
-unsafe extern "C" fn on_profile_workspace(
+unsafe extern "C-unwind" fn on_profile_workspace(
     data: *mut [usize; 2],
     workspace: *mut c_void,
     _vtable: *const c_void,
@@ -1165,38 +1166,68 @@ unsafe fn synthesize_weak_workspace(app: *mut c_void) -> Option<[u8; 0x20]> {
     if strong == 0 || strong > 1_000_000 || weak_cnt == 0 || weak_cnt > 1_000_000 {
         return None;
     }
-    // CAS-acquire a shared reader count (+0x10, bit 4) on parking_lot::RwLock at +0x10 before
-    // reading the Vec header at +0x20/+0x28, and release it via an RAII guard afterwards.
+    // parking_lot::RawRwLock bit layout (verified against Phoenix's WeakEntity::upgrade):
+    // bit 1 (0x2) = WRITERS_PARKED_BIT, bit 3 (0x8) = WRITER_BIT, bit 4+ (0x10) = ONE_READER.
+    const WRITER_PARKED_BIT: usize = 0x2;
     const WRITER_BIT: usize = 0x8;
+    const WRITER_MASK: usize = WRITER_BIT | WRITER_PARKED_BIT;
     const ONE_READER: usize = 0x10;
-    struct RwReadGuard<'a>(&'a AtomicUsize);
+    const UNLOCK_SLOW_MASK: usize = !0xd;
+    const UNLOCK_SLOW_MATCH: usize = ONE_READER | WRITER_PARKED_BIT;
+
+    struct RwReadGuard<'a> {
+        lock: &'a AtomicUsize,
+        unlock_slow: usize,
+    }
     impl Drop for RwReadGuard<'_> {
         fn drop(&mut self) {
-            self.0.fetch_sub(ONE_READER, Ordering::Release);
-        }
-    }
-    let rwlock = unsafe { &*ptr.add(2).cast::<AtomicUsize>() };
-    let mut state = rwlock.load(Ordering::Relaxed);
-    let mut acquired = false;
-    for _ in 0..8 {
-        if (state & WRITER_BIT) != 0 {
-            return None;
-        }
-        let Some(next) = state.checked_add(ONE_READER) else {
-            return None;
-        };
-        match rwlock.compare_exchange_weak(state, next, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => {
-                acquired = true;
-                break;
+            let prev = self.lock.fetch_sub(ONE_READER, Ordering::Release);
+            if (prev & UNLOCK_SLOW_MASK) == UNLOCK_SLOW_MATCH {
+                // SAFETY: `unlock_slow` is Phoenix's `RawRwLock::unlock_shared_slow`, resolved
+                // from `WeakEntity::upgrade`; pass `force_fair = false` (0) as second arg which
+                // is harmlessly ignored if the host compiled a 1-arg specialization.
+                unsafe {
+                    let unlock: extern "C-unwind" fn(*const AtomicUsize, u8) = transmute(self.unlock_slow);
+                    unlock(self.lock as *const AtomicUsize, 0);
+                }
             }
-            Err(actual) => state = actual,
         }
     }
-    if !acquired {
-        return None;
-    }
-    let _read_guard = RwReadGuard(rwlock);
+
+    let rwlock = unsafe { &*ptr.add(2).cast::<AtomicUsize>() };
+    let _read_guard = if let Some(unlock_slow) = VIEWS.get().and_then(|v| v.unlock_shared_slow) {
+        let mut state = rwlock.load(Ordering::Relaxed);
+        let mut acquired = false;
+        for _ in 0..8 {
+            if (state & WRITER_MASK) != 0 {
+                return None;
+            }
+            let Some(next) = state.checked_add(ONE_READER) else {
+                return None;
+            };
+            match rwlock.compare_exchange_weak(state, next, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => {
+                    acquired = true;
+                    break;
+                }
+                Err(actual) => state = actual,
+            }
+        }
+        if !acquired {
+            return None;
+        }
+        Some(RwReadGuard {
+            lock: rwlock,
+            unlock_slow,
+        })
+    } else {
+        // Without `unlock_shared_slow`, never mutate the lock word (avoiding stuck
+        // WRITER_PARKED_BIT deadlocks); verify no writer holds or is parked read-only.
+        if (rwlock.load(Ordering::Acquire) & WRITER_MASK) != 0 {
+            return None;
+        }
+        None
+    };
     let vec_ptr = unsafe { ptr.add(4).read_unaligned() };
     let vec_len = unsafe { ptr.add(5).read_unaligned() };
     if vec_ptr < 0x1000_0000 || (vec_ptr & 7) != 0 || vec_len <= slot || vec_len > 10_000_000 {
@@ -1214,7 +1245,7 @@ unsafe fn synthesize_weak_workspace(app: *mut c_void) -> Option<[u8; 0x20]> {
     Some(out)
 }
 
-unsafe extern "C" fn on_view(action: *const [usize; 3], _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
+unsafe extern "C-unwind" fn on_view(action: *const [usize; 3], _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
     // SAFETY: our GPUI closure captures a content builder and the &'static str it is called with.
     unsafe {
         let [content, name, len] = *action;
@@ -1225,7 +1256,7 @@ unsafe extern "C" fn on_view(action: *const [usize; 3], _event: *const c_void, _
     update_workspace(app, std::ptr::null_mut(), &OPEN_VIEW_CALLBACK);
 }
 
-unsafe extern "C" fn on_open_view(
+unsafe extern "C-unwind" fn on_open_view(
     _data: *mut c_void,
     workspace: *mut c_void,
     _vtable: *const c_void,
@@ -1299,7 +1330,7 @@ core::arch::global_asm!(
 
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
-unsafe extern "C" fn eq_render_view_arm64(
+unsafe extern "C-unwind" fn eq_render_view_arm64(
     view: *const u8,
     window: *mut c_void,
     app: *mut c_void,
@@ -1308,7 +1339,14 @@ unsafe extern "C" fn eq_render_view_arm64(
     render_view(sret, view, window, app);
 }
 
-unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_void, _app: *mut c_void) -> *mut u8 {
+unsafe extern "C-unwind" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_void, _app: *mut c_void) -> *mut u8 {
+    struct RenderCtxGuard;
+    impl Drop for RenderCtxGuard {
+        fn drop(&mut self) {
+            RENDER_APP.store(0, Ordering::Relaxed);
+            RENDER_WINDOW.store(0, Ordering::Relaxed);
+        }
+    }
     let views = VIEWS.get().unwrap();
     if let Some(entity) = entity_read().map(|entity| entity.lookup) {
         // SAFETY: the AnyView starts with its entity id, which Entity::read passes to this
@@ -1328,9 +1366,9 @@ unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_
     let mut built = ModalBuffer([0; 0x400]);
     RENDER_APP.store(_app as usize, Ordering::Relaxed);
     RENDER_WINDOW.store(window as usize, Ordering::Relaxed);
+    let _render_guard = RenderCtxGuard;
     let mut body = super::render_with_app(_app, || content(&Gpui, name));
-    RENDER_APP.store(0, Ordering::Relaxed);
-    RENDER_WINDOW.store(0, Ordering::Relaxed);
+    drop(_render_guard);
     // SAFETY: the Modal builders move their inputs; both buffers fit the Modal.
     unsafe {
         let title = SharedString::new(name);
@@ -1382,11 +1420,11 @@ unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_
     sret
 }
 
-unsafe extern "C" fn on_view_close(_action: *const usize, _window: *mut c_void, app: *mut c_void) {
+unsafe extern "C-unwind" fn on_view_close(_action: *const usize, _window: *mut c_void, app: *mut c_void) {
     update_workspace(app, std::ptr::null_mut(), &CLOSE_VIEW_CALLBACK);
 }
 
-unsafe extern "C" fn on_close_view(
+unsafe extern "C-unwind" fn on_close_view(
     _data: *mut c_void,
     workspace: *mut c_void,
     _vtable: *const c_void,
@@ -2745,6 +2783,7 @@ fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
         open,
         close,
         upgrade,
+        unlock_shared_slow: None,
         modal_new: *modal_new,
         modal_child: *modal_child,
         modal_any,
@@ -2959,10 +2998,12 @@ fn prepare_views_arm64(image: &Image, api: usize) -> Result<Views, String> {
     };
 
     let size_offset = locate_modal_size_offset(image, modal_size);
+    let unlock_shared_slow = locate_unlock_shared_slow_arm64(image, upgrade);
     let views = Views {
         open,
         close,
         upgrade,
+        unlock_shared_slow,
         modal_new: *modal_new,
         modal_child: *modal_child,
         modal_any,
@@ -2979,6 +3020,55 @@ fn prepare_views_arm64(image: &Image, api: usize) -> Result<Views, String> {
         return Err("view modal layout changed".to_owned());
     }
     Ok(views)
+}
+
+// Decode `parking_lot::RawRwLock::unlock_shared_slow` from Phoenix's `WeakEntity::upgrade`:
+// fast release subtracts `ONE_READER` (0x10), masks `!0xd`, compares against `0x12`
+// (`ONE_READER | WRITERS_PARKED_BIT`), and branches on equal (`b.eq`) to `bl unlock_shared_slow`.
+fn locate_unlock_shared_slow_arm64(image: &Image, upgrade: usize) -> Option<usize> {
+    let (start, end) = image.function_bounds(upgrade).unwrap_or((upgrade, upgrade + 0x300));
+    let len = end.saturating_sub(start).min(0x400);
+    let insns = decode_arm64(image, start, len).ok()?;
+    let first_bl = |addr: usize| -> Option<usize> {
+        let block = decode_arm64(image, addr, 0x24).ok()?;
+        for &(pc, ins) in &block {
+            match ins {
+                Ins::Bl(dest) => return unwrap_arm64_call(image, pc, dest),
+                Ins::Ret | Ins::B(_) | Ins::Br(_) | Ins::BCond { .. } | Ins::Cbz { .. } | Ins::Tbz { .. } => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    let mut hits = Vec::new();
+    for win in insns.windows(2) {
+        let [(_, Ins::Add {
+            rd: 31,
+            imm: -0x12,
+            flags: true,
+            ..
+        }), (br_pc, Ins::BCond { cond, target })] = win
+        else {
+            continue;
+        };
+        if *cond == 0 {
+            if let Some(callee) = first_bl(*target) {
+                hits.push(callee);
+            }
+        } else if *cond == 1 {
+            if let Some(callee) = first_bl(br_pc + 4) {
+                hits.push(callee);
+            }
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    match hits[..] {
+        [only] => Some(only),
+        _ => None,
+    }
 }
 
 // Modal::render_once (anchored on "mana-modal-action-bar") reads self.size (Option<ModalSize>,
@@ -4859,6 +4949,7 @@ mod tests {
             open: 0,
             close: 0,
             upgrade: 0,
+            unlock_shared_slow: None,
             modal_new: 0,
             modal_child: 0,
             modal_any: 0,

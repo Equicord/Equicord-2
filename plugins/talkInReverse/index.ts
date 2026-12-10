@@ -38,6 +38,7 @@ definePlugin({
     },
 
     onBeforeMessageSend(_, message) {
+        if (message.content.trim().startsWith("/")) return;
         if (enabled && message.content) {
             message.content = [...message.content].reverse().join("");
         }

@@ -6,12 +6,13 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 const MAX_FRAME_BYTES: usize = 1 << 20; // 1 MiB safety cap per WS frame
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const FRAME_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 pub type EventSink = Arc<dyn Fn(u64, &str, Value) + Send + Sync>;
 
@@ -24,6 +25,7 @@ struct WsConn {
 #[derive(Default)]
 struct SocketRegistry {
     sockets: HashMap<u64, WsConn>,
+    pending: HashMap<u64, String>,
     owner_gens: HashMap<String, u64>,
 }
 
@@ -38,6 +40,10 @@ fn with_registry<R>(f: impl FnOnce(&mut SocketRegistry) -> R) -> R {
 
 fn is_owner_cancelled(owner: &str, gen: u64) -> bool {
     with_registry(|r| r.owner_gens.get(owner).copied().unwrap_or(0) != gen)
+}
+
+fn is_pending_cancelled(owner: &str, gen: u64, id: u64) -> bool {
+    with_registry(|r| r.owner_gens.get(owner).copied().unwrap_or(0) != gen || !r.pending.contains_key(&id))
 }
 
 fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), String> {
@@ -73,7 +79,12 @@ fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), Str
         "::1" => IpAddr::V6(Ipv6Addr::LOCALHOST),
         _ => return Err("localSocket refuses non-localhost hosts".to_owned()),
     };
-    Ok((SocketAddr::new(ip, port), format!("{host}:{port}"), path.to_owned()))
+    let host_header = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok((SocketAddr::new(ip, port), host_header, path.to_owned()))
 }
 
 pub fn send_udp(port: u16, payload: &[u8]) -> Result<usize, String> {
@@ -134,12 +145,43 @@ fn write_client_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std
 }
 
 enum FrameRead {
-    Frame(u8, Vec<u8>),
+    Frame(bool, u8, Vec<u8>),
     Idle,
     Closed,
 }
 
-fn read_server_frame(stream: &mut TcpStream) -> std::io::Result<FrameRead> {
+fn read_exact_with_deadline(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    closed: &AtomicBool,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        if closed.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "ws closed"));
+        }
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading ws frame",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_server_frame(stream: &mut TcpStream, closed: &AtomicBool) -> std::io::Result<FrameRead> {
     let mut head = [0u8; 2];
     loop {
         match stream.read(&mut head[..1]) {
@@ -163,63 +205,82 @@ fn read_server_frame(stream: &mut TcpStream) -> std::io::Result<FrameRead> {
             Err(e) => return Err(e),
         }
     }
-    // Any timeout or EOF after reading the first header byte indicates a partial/desynced frame.
-    stream.read_exact(&mut head[1..2])?;
+    let deadline = Instant::now() + FRAME_READ_DEADLINE;
+    read_exact_with_deadline(stream, &mut head[1..2], closed, deadline)?;
+    let fin = (head[0] & 0x80) != 0;
     let opcode = head[0] & 0x0f;
     let masked = (head[1] & 0x80) != 0;
     let mut len = u64::from(head[1] & 0x7f);
     if len == 126 {
         let mut ext = [0u8; 2];
-        stream.read_exact(&mut ext)?;
+        read_exact_with_deadline(stream, &mut ext, closed, deadline)?;
         len = u64::from(u16::from_be_bytes(ext));
     } else if len == 127 {
         let mut ext = [0u8; 8];
-        stream.read_exact(&mut ext)?;
+        read_exact_with_deadline(stream, &mut ext, closed, deadline)?;
         len = u64::from_be_bytes(ext);
     }
-    if len as usize > MAX_FRAME_BYTES {
+    if len > MAX_FRAME_BYTES as u64 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "ws frame too large"));
     }
     let mask = if masked {
         let mut m = [0u8; 4];
-        stream.read_exact(&mut m)?;
+        read_exact_with_deadline(stream, &mut m, closed, deadline)?;
         Some(m)
     } else {
         None
     };
     let mut buf = vec![0u8; len as usize];
     if len > 0 {
-        stream.read_exact(&mut buf)?;
+        read_exact_with_deadline(stream, &mut buf, closed, deadline)?;
     }
     if let Some(m) = mask {
         for (i, b) in buf.iter_mut().enumerate() {
             *b ^= m[i & 3];
         }
     }
-    Ok(FrameRead::Frame(opcode, buf))
+    Ok(FrameRead::Frame(fin, opcode, buf))
 }
 
 pub fn connect_ws(owner: &str, url: &str, sink: EventSink) -> Result<u64, String> {
     let (addr, host_header, path) = parse_localhost_ws_url(url)?;
     let id = NEXT_WS_ID.fetch_add(1, Ordering::Relaxed);
     let owner_owned = owner.to_owned();
-    let gen = with_registry(|r| r.owner_gens.get(owner).copied().unwrap_or(0));
+    let gen = with_registry(|r| {
+        r.pending.insert(id, owner_owned.clone());
+        r.owner_gens.get(owner).copied().unwrap_or(0)
+    });
 
     std::thread::spawn(move || {
+        struct PendingGuard(u64);
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                with_registry(|r| {
+                    r.pending.remove(&self.0);
+                });
+            }
+        }
+        let pending_guard = PendingGuard(id);
+
         let emit = |event: &str, payload: Value| {
             if !is_owner_cancelled(&owner_owned, gen) {
                 sink(id, event, payload);
             }
         };
-        if is_owner_cancelled(&owner_owned, gen) {
+        let emit_pending = |event: &str, payload: Value| {
+            if !is_pending_cancelled(&owner_owned, gen, id) {
+                sink(id, event, payload);
+            }
+        };
+        if is_pending_cancelled(&owner_owned, gen, id) {
             return;
         }
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
-            emit("error", json!({ "message": format!("failed to connect to {addr}") }));
-            emit("close", json!({ "code": 1006 }));
+            emit_pending("error", json!({ "message": format!("failed to connect to {addr}") }));
+            emit_pending("close", json!({ "code": 1006 }));
             return;
         };
-        if is_owner_cancelled(&owner_owned, gen) {
+        if is_pending_cancelled(&owner_owned, gen, id) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return;
         }
@@ -236,8 +297,8 @@ pub fn connect_ws(owner: &str, url: &str, sink: EventSink) -> Result<u64, String
             "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
         if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
-            emit("error", json!({ "message": "failed to write WebSocket handshake" }));
-            emit("close", json!({ "code": 1006 }));
+            emit_pending("error", json!({ "message": "failed to write WebSocket handshake" }));
+            emit_pending("close", json!({ "code": 1006 }));
             return;
         }
 
@@ -245,7 +306,7 @@ pub fn connect_ws(owner: &str, url: &str, sink: EventSink) -> Result<u64, String
         let mut resp = Vec::with_capacity(512);
         let mut byte = [0u8; 1];
         while resp.len() < 8192 {
-            if is_owner_cancelled(&owner_owned, gen) {
+            if is_pending_cancelled(&owner_owned, gen, id) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
             }
@@ -256,36 +317,46 @@ pub fn connect_ws(owner: &str, url: &str, sink: EventSink) -> Result<u64, String
                         break;
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 _ => {
-                    emit("error", json!({ "message": "WebSocket handshake failed" }));
-                    emit("close", json!({ "code": 1006 }));
+                    emit_pending("error", json!({ "message": "WebSocket handshake failed" }));
+                    emit_pending("close", json!({ "code": 1006 }));
                     return;
                 }
             }
         }
         if !resp.ends_with(b"\r\n\r\n") {
-            emit("error", json!({ "message": "WebSocket handshake headers too large" }));
-            emit("close", json!({ "code": 1006 }));
+            emit_pending("error", json!({ "message": "WebSocket handshake headers too large" }));
+            emit_pending("close", json!({ "code": 1006 }));
             return;
         }
         let resp_str = String::from_utf8_lossy(&resp);
-        if !resp_str.starts_with("HTTP/1.1 101") && !resp_str.starts_with("HTTP/1.0 101") {
-            emit("error", json!({ "message": "WebSocket upgrade rejected" }));
-            emit("close", json!({ "code": 1006 }));
+        let mut lines = resp_str.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        let has_101 = status_line.starts_with("HTTP/1.1 101 ") || status_line.starts_with("HTTP/1.0 101 ");
+        let has_upgrade = lines.any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("upgrade") && v.to_ascii_lowercase().contains("websocket")
+            })
+        });
+        if !has_101 || !has_upgrade {
+            emit_pending("error", json!({ "message": "WebSocket upgrade rejected" }));
+            emit_pending("close", json!({ "code": 1006 }));
             return;
         }
 
         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
         let Ok(mut reader) = stream.try_clone() else {
-            emit("error", json!({ "message": "failed to clone socket" }));
-            emit("close", json!({ "code": 1006 }));
+            emit_pending("error", json!({ "message": "failed to clone socket" }));
+            emit_pending("close", json!({ "code": 1006 }));
             return;
         };
 
         let closed = Arc::new(AtomicBool::new(false));
         let writer = Arc::new(Mutex::new(stream));
         let inserted = with_registry(|r| {
-            if r.owner_gens.get(&owner_owned).copied().unwrap_or(0) != gen {
+            let was_pending = r.pending.remove(&id).is_some();
+            if !was_pending || r.owner_gens.get(&owner_owned).copied().unwrap_or(0) != gen {
                 return false;
             }
             r.sockets.insert(
@@ -298,6 +369,7 @@ pub fn connect_ws(owner: &str, url: &str, sink: EventSink) -> Result<u64, String
             );
             true
         });
+        std::mem::forget(pending_guard);
         if !inserted {
             if let Ok(mut w) = writer.lock() {
                 let _ = write_client_frame(&mut w, 0x8, &[]);
@@ -307,20 +379,44 @@ pub fn connect_ws(owner: &str, url: &str, sink: EventSink) -> Result<u64, String
         }
         emit("open", json!({}));
 
+        let mut text_frag: Option<Vec<u8>> = None;
         while !closed.load(Ordering::Acquire) {
-            match read_server_frame(&mut reader) {
+            match read_server_frame(&mut reader, &closed) {
                 Ok(FrameRead::Idle) => continue,
-                Ok(FrameRead::Frame(0x1, data)) => {
-                    let text = String::from_utf8_lossy(&data).into_owned();
-                    emit("message", json!({ "data": text }));
+                Ok(FrameRead::Frame(fin, 0x1, data)) => {
+                    if fin {
+                        text_frag = None;
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        emit("message", json!({ "data": text }));
+                    } else {
+                        text_frag = Some(data);
+                    }
                 }
-                Ok(FrameRead::Frame(0x9, ping)) => {
+                Ok(FrameRead::Frame(fin, 0x0, data)) => {
+                    if let Some(buf) = text_frag.as_mut() {
+                        if buf.len().saturating_add(data.len()) > MAX_FRAME_BYTES {
+                            break;
+                        }
+                        buf.extend_from_slice(&data);
+                        if fin {
+                            let full = text_frag.take().unwrap_or_default();
+                            let text = String::from_utf8_lossy(&full).into_owned();
+                            emit("message", json!({ "data": text }));
+                        }
+                    }
+                }
+                Ok(FrameRead::Frame(_, 0x9, ping)) => {
                     if let Ok(mut w) = writer.lock() {
                         let _ = write_client_frame(&mut w, 0xA, &ping);
                     }
                 }
-                Ok(FrameRead::Frame(0x8, _)) | Ok(FrameRead::Closed) => break,
-                Ok(FrameRead::Frame(_, _)) => {}
+                Ok(FrameRead::Frame(_, 0x8, _)) | Ok(FrameRead::Closed) => break,
+                Ok(FrameRead::Frame(_, 0xA, _)) => {}
+                Ok(FrameRead::Frame(_, opcode, _)) => {
+                    if opcode < 0x8 {
+                        text_frag = None;
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -348,11 +444,14 @@ pub fn send_ws(owner: &str, id: u64, text: &str) -> Result<(), String> {
 }
 
 pub fn close_ws(owner: &str, id: u64) -> bool {
-    let removed = with_registry(|r| {
+    let (removed, cancelled_pending) = with_registry(|r| {
         if r.sockets.get(&id).is_some_and(|c| c.owner == owner) {
-            r.sockets.remove(&id)
+            (r.sockets.remove(&id), false)
+        } else if r.pending.get(&id).is_some_and(|o| o == owner) {
+            r.pending.remove(&id);
+            (None, true)
         } else {
-            None
+            (None, false)
         }
     });
     if let Some(conn) = removed {
@@ -363,7 +462,7 @@ pub fn close_ws(owner: &str, id: u64) -> bool {
         }
         true
     } else {
-        false
+        cancelled_pending
     }
 }
 
@@ -371,6 +470,7 @@ pub fn clear_owner(owner: &str) {
     let conns: Vec<WsConn> = with_registry(|r| {
         let gen = r.owner_gens.entry(owner.to_owned()).or_insert(0);
         *gen = gen.wrapping_add(1);
+        r.pending.retain(|_, o| o != owner);
         let ids: Vec<u64> = r
             .sockets
             .iter()

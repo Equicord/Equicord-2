@@ -3769,7 +3769,7 @@ unsafe extern "C-unwind" fn eq_load_bundled_sound_detour(
     eq_call_load_bundled_tramp(name_ptr, name_len, sret, tramp);
 }
 
-unsafe extern "C" fn play_bundled_core_detour(
+unsafe extern "C-unwind" fn play_bundled_core_detour(
     name_ptr: *const u8,
     name_len: usize,
     bytes: *mut u8,
@@ -3779,7 +3779,7 @@ unsafe extern "C" fn play_bundled_core_detour(
     fallback_bytes: *mut u8,
     volume: f32,
 ) {
-    let orig: unsafe extern "C" fn(*const u8, usize, *mut u8, u8, u64, u64, *mut u8, f32) =
+    let orig: unsafe extern "C-unwind" fn(*const u8, usize, *mut u8, u8, u64, u64, *mut u8, f32) =
         std::mem::transmute(NATIVE_AUDIO_TRAMP.load(Ordering::Acquire));
     let name = if !name_ptr.is_null() && name_len > 0 && name_len <= 128 {
         std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len)).ok()

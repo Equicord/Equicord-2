@@ -73,8 +73,8 @@ async function summarizeGuild(guildId: string): Promise<string> {
     const ownerId = guild.owner_id ? String(guild.owner_id) : "";
     let owner = ownerId ? stores.user(ownerId) : undefined;
     if (!owner && ownerId && /^\d+$/.test(ownerId)) {
-        const ownerRes = await RestAPI.get(`/users/${ownerId}`).catch(() => undefined);
-        owner = ownerRes?.body;
+        const ownerRes = await RestAPI.get({ url: `/users/${ownerId}/profile` }).catch(() => undefined);
+        owner = ownerRes?.body?.user ?? ownerRes?.body;
     }
     const ownerName = owner?.global_name || owner?.username;
 
@@ -176,8 +176,8 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
     const ownerId = guild.owner_id ? String(guild.owner_id) : "";
     let owner = ownerId ? stores.user(ownerId) : undefined;
     if (!owner && ownerId && /^\d+$/.test(ownerId)) {
-        const ownerRes = await RestAPI.get(`/users/${ownerId}`).catch(() => undefined);
-        owner = ownerRes?.body;
+        const ownerRes = await RestAPI.get({ url: `/users/${ownerId}/profile` }).catch(() => undefined);
+        owner = ownerRes?.body?.user ?? ownerRes?.body;
     }
     const ownerName = owner?.global_name || owner?.username || ownerId || "Unknown";
 

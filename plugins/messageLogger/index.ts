@@ -1,6 +1,8 @@
 const { OptionType, definePlugin, definePluginSettings, stores, messages, styles, ui, native } = equicord;
 
 const EPHEMERAL = 64;
+const ADMINISTRATOR = 1n << 3n;
+const MANAGE_MESSAGES = 1n << 13n;
 const VENBOT_USER_ID = "1017176847865352332";
 const EQUIBOT_USER_ID = "1243063117852835941";
 const VC_SUPPORT_CATEGORY_ID = "1108135649699180705";
@@ -414,6 +416,7 @@ let selfId: string | null = null;
 const cache = new Map<string, CachedMessage>();
 const nonces = new Map<string, string>();
 const channels = new Map<string, ChannelMeta>();
+const selfRolesByGuild = new Map<string, Set<string>>();
 const disabledDiffMessages = new Set<string>();
 
 function applyDeleteStyle(): void {
@@ -529,6 +532,92 @@ function hasId(list: string, id: string | undefined): boolean {
 
 function getSelfId(): string | null {
     return selfId ?? (typeof stores.me()?.id === "string" ? stores.me()!.id : null);
+}
+
+function toBigInt(val: unknown): bigint {
+    if (typeof val === "bigint") return val;
+    if (typeof val === "number" && Number.isFinite(val)) return BigInt(Math.trunc(val));
+    if (typeof val === "string" && /^\d+$/.test(val)) return BigInt(val);
+    return 0n;
+}
+
+function recordGuildSelfRoles(g: Record<string, any>, myId?: string | null, mergedMembers?: any[]): void {
+    const gId = typeof g?.id === "string" ? g.id : "";
+    const uid = myId || getSelfId();
+    if (!gId || !uid) return;
+    let member: any;
+    if (Array.isArray(mergedMembers)) {
+        member = mergedMembers.find(m => String(m?.user_id ?? m?.user?.id ?? "") === uid);
+        if (!member && mergedMembers.length === 1 && Array.isArray(mergedMembers[0]?.roles) && !mergedMembers[0]?.user_id && !mergedMembers[0]?.user?.id) {
+            member = mergedMembers[0];
+        }
+    }
+    if (!member && Array.isArray(g.members)) {
+        member = g.members.find((m: any) => String(m?.user?.id ?? m?.user_id ?? "") === uid);
+    }
+    if (member && Array.isArray(member.roles)) {
+        selfRolesByGuild.set(gId, new Set(member.roles.map(String)));
+    }
+}
+
+function canManageMessagesInChannel(channelId: string, myId: string): boolean {
+    const ch = stores.channel(channelId);
+    if (ch?.type === 1 || ch?.type === 3) return false;
+    const guildId = typeof ch?.guild_id === "string" ? ch.guild_id : getChannelMeta(channelId).guildId;
+    if (!guildId) return false;
+
+    const guild = stores.guild(guildId);
+    if (!guild) return true;
+    if (String(guild.owner_id ?? "") === myId) return true;
+
+    let memberRoleIds = selfRolesByGuild.get(guildId);
+    if (!memberRoleIds && Array.isArray(guild.members)) {
+        const selfMember = guild.members.find((m: any) => String(m?.user?.id ?? m?.user_id ?? "") === myId);
+        if (selfMember && Array.isArray(selfMember.roles)) {
+            memberRoleIds = new Set(selfMember.roles.map(String));
+            selfRolesByGuild.set(guildId, memberRoleIds);
+        }
+    }
+    if (!memberRoleIds) return true;
+
+    const guildRoles: any[] = Array.isArray(guild.roles) ? guild.roles : [];
+    const everyoneRole = guildRoles.find(r => String(r?.id ?? "") === guildId);
+    let perms = everyoneRole ? toBigInt(everyoneRole.permissions) : 0n;
+    for (const r of guildRoles) {
+        if (r?.id && memberRoleIds.has(String(r.id))) {
+            perms |= toBigInt(r.permissions);
+        }
+    }
+    if ((perms & ADMINISTRATOR) !== 0n) return true;
+
+    const overwrites: any[] = Array.isArray(ch?.permission_overwrites) ? ch.permission_overwrites : [];
+    const everyoneOw = overwrites.find(ow => ow && String(ow.id ?? "") === guildId);
+    if (everyoneOw) {
+        perms &= ~toBigInt(everyoneOw.deny);
+        perms |= toBigInt(everyoneOw.allow);
+    }
+    let roleDeny = 0n;
+    let roleAllow = 0n;
+    for (const ow of overwrites) {
+        if (!ow) continue;
+        const owId = String(ow.id ?? "");
+        if (owId && owId !== guildId && (ow.type === 0 || ow.type === "role" || ow.type === undefined) && memberRoleIds.has(owId)) {
+            roleDeny |= toBigInt(ow.deny);
+            roleAllow |= toBigInt(ow.allow);
+        }
+    }
+    perms &= ~roleDeny;
+    perms |= roleAllow;
+
+    const userOw = overwrites.find(
+        ow => ow && String(ow.id ?? "") === myId && (ow.type === 1 || ow.type === "member" || ow.type === undefined),
+    );
+    if (userOw) {
+        perms &= ~toBigInt(userOw.deny);
+        perms |= toBigInt(userOw.allow);
+    }
+
+    return (perms & MANAGE_MESSAGES) !== 0n;
 }
 
 function isMleEnabled(): boolean {
@@ -869,9 +958,11 @@ definePlugin({
         cache.clear();
         nonces.clear();
         channels.clear();
+        selfRolesByGuild.clear();
         disabledDiffMessages.clear();
         const me = stores.me();
         selfId = typeof me?.id === "string" ? me.id : null;
+        for (const g of stores.guilds()) recordGuildSelfRoles(g, selfId);
         applyDeleteStyle();
 
         const onClearChannel = (event: Equicord.UiClickEvent, forceUserContext = false) => {
@@ -1021,15 +1112,19 @@ definePlugin({
         cache.clear();
         nonces.clear();
         channels.clear();
+        selfRolesByGuild.clear();
         disabledDiffMessages.clear();
         selfId = null;
     },
 
     gateway: {
-        READY(data: { user?: { id?: string }; guilds?: { id?: string; channels?: Record<string, any>[] }[] }) {
+        READY(data: { user?: { id?: string }; guilds?: Record<string, any>[]; merged_members?: any[][] }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
             if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
+                const mergedMembers = Array.isArray(data.merged_members) ? data.merged_members : [];
+                for (let i = 0; i < data.guilds.length; i++) {
+                    const g = data.guilds[i];
+                    recordGuildSelfRoles(g, selfId, Array.isArray(mergedMembers[i]) ? mergedMembers[i] : undefined);
                     if (Array.isArray(g?.channels)) {
                         for (const ch of g.channels) recordChannel(ch, g.id);
                     }
@@ -1040,9 +1135,21 @@ definePlugin({
                 label: isMleEnabled() ? "Remove Message (Temporary)" : "Clear Message History",
             });
         },
-        GUILD_CREATE(g: { id?: string; channels?: Record<string, any>[] }) {
+        GUILD_CREATE(g: Record<string, any>) {
+            recordGuildSelfRoles(g);
             if (Array.isArray(g?.channels)) {
                 for (const ch of g.channels) recordChannel(ch, g.id);
+            }
+        },
+        GUILD_DELETE(g: { id?: string }) {
+            if (typeof g?.id === "string") selfRolesByGuild.delete(g.id);
+        },
+        GUILD_MEMBER_UPDATE(m: Record<string, any>) {
+            const gId = typeof m?.guild_id === "string" ? m.guild_id : "";
+            const uid = String(m?.user?.id ?? m?.user_id ?? "");
+            const myId = getSelfId();
+            if (gId && myId && uid === myId && Array.isArray(m?.roles)) {
+                selfRolesByGuild.set(gId, new Set(m.roles.map(String)));
             }
         },
         CHANNEL_CREATE(ch: Record<string, any>) {
@@ -1152,6 +1259,12 @@ definePlugin({
         "equicord:local-message-delete"(data: { id?: string; channelId?: string }) {
             if (!data || typeof data.id !== "string" || typeof data.channelId !== "string") return;
             const prev = getOrHydrateCached(data.channelId, data.id);
+            if (!prev.authorId) {
+                const myId = getSelfId();
+                if (myId && !canManageMessagesInChannel(data.channelId, myId)) {
+                    prev.authorId = myId;
+                }
+            }
             if (handleMessageDelete(data.channelId, data.id, prev.guildId)) {
                 return false;
             }

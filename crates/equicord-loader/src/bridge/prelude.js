@@ -657,6 +657,7 @@
         guilds: () => queryStore("guilds") ?? [],
         channel: id => queryStore("channel", String(id)),
         channels: guildId => queryStore("channels", guildId ? String(guildId) : "") ?? [],
+        activeChannelId: () => queryStore("activeChannelId") ?? null,
         relationship: userId => queryStore("relationship", String(userId)),
         friends: () => queryStore("relationships", "1") ?? [],
         blocked: () => queryStore("relationships", "2") ?? [],
@@ -1008,7 +1009,8 @@
                         unsubs.push(listen("after")("equicord:extension-click", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
-                            if (tgt && payload.target && payload.target !== tgt) return;
+                            const eventTarget = payload.target || payload.messageId || payload.userId || payload.channelId || payload.guildId;
+                            if (tgt && eventTarget && String(eventTarget) !== String(tgt)) return;
                             guard(`ui:${slot}:${itemId}`, () => handler(enrichClick(payload)));
                         }));
                     }
@@ -1017,7 +1019,8 @@
                         unsubs.push(listen("after")("equicord:extension-context", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
-                            if (tgt && payload.target && payload.target !== tgt) return;
+                            const eventTarget = payload.target || payload.messageId || payload.userId || payload.channelId || payload.guildId;
+                            if (tgt && eventTarget && String(eventTarget) !== String(tgt)) return;
                             guard(`ui-ctx:${slot}:${itemId}`, () => handler(enrichClick(payload)));
                         }));
                     }
@@ -1026,7 +1029,8 @@
                         unsubs.push(listen("after")("equicord:extension-action", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
-                            if (tgt && payload.target && payload.target !== tgt) return;
+                            const eventTarget = payload.target || payload.messageId || payload.userId || payload.channelId || payload.guildId;
+                            if (tgt && eventTarget && String(eventTarget) !== String(tgt)) return;
                             guard(`ui-act:${slot}:${itemId}`, () => handler(enrichClick(payload)));
                         }));
                     }

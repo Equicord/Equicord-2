@@ -35,7 +35,7 @@ static ROW_SEQ: AtomicUsize = AtomicUsize::new(0);
 const MAX_DECORATIONS: usize = 6;
 const MAX_NICKNAME_ICONS: usize = 4;
 const MAX_ACCESSORIES: usize = 4;
-const ROW_ID_SLOTS: usize = 64;
+const ROW_ID_SLOTS: usize = 1024;
 
 #[cfg(target_arch = "aarch64")]
 static ROW_MSG_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
@@ -54,10 +54,15 @@ pub fn hovered_message_id() -> u64 {
 fn on_row_hover_change(msg_id: u64, entered: bool, app: *mut c_void) {
     if entered && msg_id != 0 {
         let mut ch_id = 0u64;
-        for idx in 0..ROW_ID_SLOTS {
-            if ROW_MSG_IDS[idx].load(Ordering::Relaxed) == msg_id {
-                ch_id = ROW_CH_IDS[idx].load(Ordering::Relaxed);
-                break;
+        let direct = (msg_id as usize) % ROW_ID_SLOTS;
+        if ROW_MSG_IDS[direct].load(Ordering::Relaxed) == msg_id {
+            ch_id = ROW_CH_IDS[direct].load(Ordering::Relaxed);
+        } else {
+            for idx in 0..ROW_ID_SLOTS {
+                if ROW_MSG_IDS[idx].load(Ordering::Relaxed) == msg_id {
+                    ch_id = ROW_CH_IDS[idx].load(Ordering::Relaxed);
+                    break;
+                }
             }
         }
         let guild_id = crate::api::extensions::live_context().guild_id;
@@ -254,9 +259,9 @@ fn hash_row_theme_non_palette(orig_rc: *const u8, pal_off: usize, sec_off: usize
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_message_row_theme_detour(theme_rc_ptr: *const *mut u8, flag1: u8, flag2: u8) -> *mut u8 {
+extern "C-unwind" fn eq_message_row_theme_detour(theme_rc_ptr: *const *mut u8, flag1: u8, flag2: u8) -> *mut u8 {
     let tramp = ROW_THEME_TRAMP.load(Ordering::Acquire);
-    let orig: extern "C" fn(*const *mut u8, u8, u8) -> *mut u8 = unsafe { core::mem::transmute(tramp) };
+    let orig: extern "C-unwind" fn(*const *mut u8, u8, u8) -> *mut u8 = unsafe { core::mem::transmute(tramp) };
     if !crate::components::theme_engine::is_deleted_text_override() || theme_rc_ptr.is_null() {
         return orig(theme_rc_ptr, flag1, flag2);
     }
@@ -337,12 +342,13 @@ extern "C" fn eq_message_row_theme_detour(theme_rc_ptr: *const *mut u8, flag1: u
     .unwrap_or_else(|_| orig(theme_rc_ptr, flag1, flag2))
 }
 
-fn on_message_slot_click(arg: &'static str) {
+fn dispatch_message_slot_event(event: &str, arg: &'static str) {
     let mut parts = arg.split('\x1f');
     let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return;
     };
     let row_slot = parts.next().and_then(|s| s.parse::<usize>().ok());
+    let target = parts.next().unwrap_or("");
     let ctx = crate::api::extensions::live_context();
     #[cfg(target_arch = "aarch64")]
     let (row_msg_id, row_ch_id, row_author_id) = match row_slot {
@@ -366,6 +372,9 @@ fn on_message_slot_click(arg: &'static str) {
         "owner": owner,
         "id": id,
     });
+    if !target.is_empty() {
+        payload["target"] = json!(target);
+    }
     if msg_id != 0 {
         payload["messageId"] = json!(msg_id.to_string());
     }
@@ -378,12 +387,21 @@ fn on_message_slot_click(arg: &'static str) {
     if user_id != 0 {
         payload["userId"] = json!(user_id.to_string());
     }
-    crate::bridge::dispatch_event("equicord:extension-click", payload);
+    crate::bridge::dispatch_event(event, payload);
+}
+
+fn on_message_slot_click(arg: &'static str) {
+    dispatch_message_slot_event("equicord:extension-click", arg);
 }
 
 #[cfg(target_arch = "aarch64")]
 fn on_message_slot_left_click(arg: &'static str, _app: *mut c_void) {
-    on_message_slot_click(arg);
+    dispatch_message_slot_event("equicord:extension-click", arg);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn on_message_slot_right_click(arg: &'static str, _app: *mut c_void) {
+    dispatch_message_slot_event("equicord:extension-context", arg);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -624,25 +642,22 @@ fn extract_row_ids(row_self: *const u8) -> (u64, u64) {
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_message_row_pre(row_self: *const u8) -> usize {
+fn eq_message_row_pre(row_self: *const u8) -> bool {
     let (row_msg_id, _) = extract_row_ids(row_self);
     if row_msg_id == 0 {
-        return 0;
+        return false;
     }
     if let Some(ov) = crate::api::state::message_override(row_msg_id) {
         if ov.deleted && !ov.highlight_hidden && ov.delete_style != "overlay" {
             crate::components::theme_engine::set_deleted_text_override(true);
-            return 1;
+            return true;
         }
     }
-    0
+    false
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, did_override: usize) {
-    if did_override != 0 {
-        crate::components::theme_engine::set_deleted_text_override(false);
-    }
+fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     if out.is_null() || !gpui::is_ready() {
         return;
     }
@@ -748,7 +763,11 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, did_o
         return;
     }
 
-    let row_slot = ROW_SEQ.fetch_add(1, Ordering::Relaxed) % ROW_ID_SLOTS;
+    let row_slot = if row_msg_id != 0 {
+        (row_msg_id as usize) % ROW_ID_SLOTS
+    } else {
+        ROW_SEQ.fetch_add(1, Ordering::Relaxed) % ROW_ID_SLOTS
+    };
     ROW_MSG_IDS[row_slot].store(row_msg_id, Ordering::Relaxed);
     ROW_CH_IDS[row_slot].store(row_ch_id, Ordering::Relaxed);
     ROW_AUTHOR_IDS[row_slot].store(row_author_id, Ordering::Relaxed);
@@ -1057,7 +1076,7 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, did_o
         let right_offset = if no_quick_reacts { 172.0 } else { 244.0 };
         let mut bar = g.style(g.flex(g.div()), |style| {
             style.put(style.layout.position, 1u8); // Absolute
-            style.px::<1>(style.layout.inset, -12.0); // top: sit on top edge, clear of message text
+            style.px::<1>(style.layout.inset, 0.0); // top: keep strictly inside `outer` hover hitbox
             style.px::<1>(style.layout.inset + 8, right_offset); // right: clear of native hover bar
             style.px::<4>(style.layout.padding, 2.0);
             style.px::<2>(style.layout.gap, 2.0);
@@ -1081,7 +1100,14 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, did_o
                 bar = g.child(bar, rendered);
                 continue;
             }
-            let arg = intern(&format!("message_popover\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id));
+            let arg = if entry.target.is_empty() {
+                intern(&format!("message_popover\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id))
+            } else {
+                intern(&format!(
+                    "message_popover\x1f{}\x1f{}\x1f{row_slot}\x1f{}",
+                    entry.owner, entry.id, entry.target
+                ))
+            };
             let icon = g.valid_icon(&entry.meta).map(intern);
             let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
             if let (Some(icon_path), false) = (icon, show_label) {
@@ -1099,11 +1125,16 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, did_o
                 });
                 let btn = g.hover_background(btn, [0.0, 0.0, 1.0, 0.10]);
                 let btn = g.attach_left_click(btn, arg, on_message_slot_left_click);
-                bar = g.child(bar, g.child(btn, glyph));
+                // Put right-click on a separate tight wrapper so `mouse_down_listeners`
+                // on `btn` (left-click) is not overwritten.
+                let wrap = g.attach_right_click(g.child(g.div(), g.child(btn, glyph)), arg, on_message_slot_right_click);
+                bar = g.child(bar, wrap);
             } else {
                 let label = intern(&short_label(entry, 16));
                 let variant = Gpui::slot_button_variant(&entry.meta);
-                bar = g.button_for_icon(bar, arg, label, variant, 0, icon, on_message_slot_click);
+                let btn = g.button_for_icon(g.div(), arg, label, variant, 0, icon, on_message_slot_click);
+                let btn = g.attach_right_click(btn, arg, on_message_slot_right_click);
+                bar = g.child(bar, btn);
             }
         }
         outer = g.deferred_overlay(outer, bar, None);
@@ -1111,6 +1142,29 @@ extern "C" fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, did_o
 
     // SAFETY: `orig` was moved into `outer`; `into_any` writes the replacement `AnyElement` into `out`.
     g.into_any(outer, out.cast());
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+unsafe extern "C-unwind" fn eq_message_row_render_wrapper(out: *mut [u64; 4], args: *const [usize; 8]) {
+    struct DeletedOverrideGuard(bool);
+    impl Drop for DeletedOverrideGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::components::theme_engine::set_deleted_text_override(false);
+            }
+        }
+    }
+    let saved = unsafe { *args };
+    let row_self = saved[0] as *const u8;
+    let did_override = eq_message_row_pre(row_self);
+    let override_guard = DeletedOverrideGuard(did_override);
+    let tramp = MESSAGE_ROW_TRAMP.load(Ordering::Acquire);
+    // SAFETY: `tramp` is Phoenix's `MessageRow::render` (zero stack args, `x0..x7`, `x8` sret);
+    // `call_sret` tail-branches without pushing a frame, so unwinds drop `override_guard` cleanly.
+    unsafe { crate::utils::arm64::call_sret(tramp, out.cast(), saved) };
+    drop(override_guard);
+    eq_message_row_post(out, row_self);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1123,37 +1177,27 @@ core::arch::global_asm!(
     ".globl _eq_message_row_entry",
     ".p2align 2",
     "_eq_message_row_entry:",
-    "    stp x29, x30, [sp, #-112]!",
+    "    .cfi_startproc",
+    "    stp x29, x30, [sp, #-80]!",
+    "    .cfi_def_cfa_offset 80",
+    "    .cfi_offset x29, -80",
+    "    .cfi_offset x30, -72",
     "    mov x29, sp",
-    "    stp x19, x20, [sp, #16]",
-    "    str x21, [sp, #32]",
-    "    stp x0, x1, [sp, #48]",
-    "    stp x2, x3, [sp, #64]",
-    "    stp x4, x5, [sp, #80]",
-    "    stp x6, x7, [sp, #96]",
-    "    mov x19, x8",
-    "    mov x20, x0",
-    "    bl {pre}",
-    "    mov x21, x0",
-    "    ldp x0, x1, [sp, #48]",
-    "    ldp x2, x3, [sp, #64]",
-    "    ldp x4, x5, [sp, #80]",
-    "    ldp x6, x7, [sp, #96]",
-    "    mov x8, x19",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
-    "    blr x16",
-    "    mov x0, x19",
-    "    mov x1, x20",
-    "    mov x2, x21",
-    "    bl {post}",
-    "    ldr x21, [sp, #32]",
-    "    ldp x19, x20, [sp, #16]",
-    "    ldp x29, x30, [sp], #112",
+    "    .cfi_def_cfa_register x29",
+    "    stp x0, x1, [sp, #16]",
+    "    stp x2, x3, [sp, #32]",
+    "    stp x4, x5, [sp, #48]",
+    "    stp x6, x7, [sp, #64]",
+    "    mov x0, x8",
+    "    add x1, sp, #16",
+    "    bl {wrapper}",
+    "    ldp x29, x30, [sp], #80",
+    "    .cfi_def_cfa sp, 0",
+    "    .cfi_restore x30",
+    "    .cfi_restore x29",
     "    ret",
-    pre = sym eq_message_row_pre,
-    tramp = sym MESSAGE_ROW_TRAMP,
-    post = sym eq_message_row_post,
+    "    .cfi_endproc",
+    wrapper = sym eq_message_row_render_wrapper,
 );
 
 #[cfg(target_arch = "aarch64")]

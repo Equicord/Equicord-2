@@ -19,7 +19,7 @@ definePlugin({
     settings,
 
     onBeforeMessageSend(_, message) {
-        if (!message.content) return;
+        if (!message.content || message.content.trim().startsWith("/")) return;
         const blocked = settings.store.blockedWords
             .split(",")
             .map(word => word.trim().toLowerCase())

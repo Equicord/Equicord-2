@@ -75,6 +75,8 @@ pub enum Task {
         kind: String,
         data: String,
     },
+    // Internal wake sentinel pushed to TASKS to wake a sleeping engine when HIGH_TASKS receives work.
+    Wake,
 }
 
 pub struct Source {
@@ -90,10 +92,30 @@ pub struct Source {
 }
 
 static TASKS: Mutex<Option<Sender<Task>>> = Mutex::new(None);
+static HIGH_TASKS: Mutex<Option<Sender<Task>>> = Mutex::new(None);
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn send(task: Task) -> bool {
     let sender = TASKS.lock().ok().and_then(|tasks| tasks.clone());
     sender.is_some_and(|sender| sender.send(task).is_ok())
+}
+
+fn send_priority(task: Task) -> bool {
+    let high = HIGH_TASKS.lock().ok().and_then(|tasks| tasks.clone());
+    if let Some(high_sender) = high {
+        if high_sender.send(task).is_ok() {
+            if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
+                let _ = send(Task::Wake);
+            }
+            return true;
+        }
+        return false;
+    }
+    send(task)
+}
+
+fn clear_wake() {
+    WAKE_PENDING.store(false, Ordering::SeqCst);
 }
 
 const AFTER_QUEUE: usize = 4096;
@@ -156,7 +178,7 @@ fn ask(event: &str, data: &str) -> Verdict {
     let (reply, answer) = sync_channel(1);
     let limit = before_limit(event);
     let deadline = Instant::now() + limit;
-    if !send(Task::Before {
+    if !send_priority(Task::Before {
         event: event.to_owned(),
         data: data.to_owned(),
         deadline,
@@ -169,7 +191,7 @@ fn ask(event: &str, data: &str) -> Verdict {
             log(&format!(
                 "gateway: plugins took too long on {event}, gateway data goes through unchanged until the JS thread answers"
             ));
-            send(Task::Alive);
+            send_priority(Task::Alive);
         }
         Verdict::Pass
     })
@@ -181,7 +203,7 @@ pub fn render_ui(plugin: &str, key: &str) -> Option<Value> {
     }
     let (reply, answer) = sync_channel(1);
     let deadline = Instant::now() + BEFORE_LIMIT;
-    if !send(Task::RenderUi {
+    if !send_priority(Task::RenderUi {
         plugin: plugin.to_owned(),
         key: key.to_owned(),
         deadline,
@@ -195,7 +217,7 @@ pub fn render_ui(plugin: &str, key: &str) -> Option<Value> {
 
 pub fn ui_action(plugin: &str, key: &str, action: &str, value: Option<String>) {
     let (reply, answer) = sync_channel(1);
-    if send(Task::UiAction {
+    if send_priority(Task::UiAction {
         plugin: plugin.to_owned(),
         key: key.to_owned(),
         action: action.to_owned(),
@@ -425,12 +447,12 @@ fn watch() {
                             .insert(path.clone(), source.name.clone())
                             .filter(|old| *old != source.name)
                         {
-                            send(Task::Reload {
+                            send_priority(Task::Reload {
                                 name: old.clone(),
                                 source: builtin(&old),
                             });
                         }
-                        send(Task::Reload {
+                        send_priority(Task::Reload {
                             name: source.name.clone(),
                             source: Some(source),
                         });
@@ -440,7 +462,7 @@ fn watch() {
             }
             for path in seen.keys().filter(|path| !now.contains_key(*path)) {
                 if let Some(name) = names.remove(path) {
-                    send(Task::Reload {
+                    send_priority(Task::Reload {
                         source: builtin(&name),
                         name,
                     });
@@ -461,13 +483,17 @@ fn builtin(name: &str) -> Option<Source> {
 }
 
 pub fn start() {
+    let (high_sender, high_tasks) = channel();
     let (sender, tasks) = channel();
+    if let Ok(mut slot) = HIGH_TASKS.lock() {
+        *slot = Some(high_sender);
+    }
     if let Ok(mut slot) = TASKS.lock() {
         *slot = Some(sender);
     }
     settings_model::on_change(|key| {
         if key.starts_with("plugins.") {
-            send(Task::Setting(key.to_owned()));
+            send_priority(Task::Setting(key.to_owned()));
         }
     });
     let spawned = std::thread::Builder::new()
@@ -507,7 +533,7 @@ pub fn start() {
             if cfg!(feature = "dev") {
                 watch();
             }
-            engine.run(&tasks);
+            engine.run_prioritized(&high_tasks, &tasks);
         });
     if let Err(err) = spawned {
         log(&format!("plugins: the JS thread could not start: {err}"));

@@ -58,6 +58,7 @@ definePlugin({
         READY(data: { user?: { id?: string; }; }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
         },
+        // Retained as a test-compatible fallback; live Phoenix resolves active channel via stores.activeChannelId?.().
         CHANNEL_SELECT(data: { channelId?: string; channel_id?: string; }) {
             const cid = data?.channelId ?? data?.channel_id;
             if (typeof cid === "string" && cid) activeChannelId = cid;
@@ -68,7 +69,9 @@ definePlugin({
         MESSAGE_CREATE(msg: { channel_id?: string; author?: { id?: string; bot?: boolean; }; content?: string; }) {
             if (!msg?.content || typeof msg.content !== "string") return;
             const channelId = msg.channel_id ? String(msg.channel_id) : "";
-            if (!channelId || !activeChannelId || channelId !== activeChannelId) return;
+            const currentChannelId =
+                (stores as { activeChannelId?: () => string | null | undefined }).activeChannelId?.() || activeChannelId;
+            if (!channelId || !currentChannelId || channelId !== currentChannelId) return;
             const authorId = msg.author?.id ? String(msg.author.id) : "";
             const myId = selfId || (stores.me()?.id ? String(stores.me()?.id) : "");
             if (msg.author?.bot || (myId && authorId === myId)) return;

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use serde_json::{json, Value};
@@ -17,6 +18,22 @@ const MAX_STORE_BYTES: usize = 16 << 20;
 static CACHE: OnceLock<RwLock<HashMap<PathBuf, BTreeMap<String, Value>>>> = OnceLock::new();
 static KEPT_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static WRITER: Mutex<()> = Mutex::new(());
+static DISK_WRITER: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_path(target: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = target.as_os_str().to_os_string();
+    os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    PathBuf::from(os)
+}
+
+fn is_kept(path: &Path) -> bool {
+    kept_paths()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(path)
+}
 
 fn cache() -> &'static RwLock<HashMap<PathBuf, BTreeMap<String, Value>>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
@@ -66,7 +83,10 @@ fn load_from_disk(path: &Path) -> BTreeMap<String, Value> {
             Err(err) => {
                 log(&format!("datastore: {} could not be read: {err}", path.display()));
                 let bad = bad_path(path);
-                if let Err(backup_err) = fs::write(&bad, &bytes) {
+                let tmp_bad = unique_tmp_path(&bad);
+                let backup_res = fs::write(&tmp_bad, &bytes).and_then(|()| fs::rename(&tmp_bad, &bad));
+                if let Err(backup_err) = backup_res {
+                    let _ = fs::remove_file(&tmp_bad);
                     log(&format!(
                         "datastore: no copy of the unreadable {} could be kept at {}, so it will not be overwritten: {backup_err}",
                         path.display(),
@@ -102,11 +122,7 @@ fn load_from_disk(path: &Path) -> BTreeMap<String, Value> {
 }
 
 fn save_to_disk(path: &Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
-    if kept_paths()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(path)
-    {
+    if is_kept(path) {
         return Err(format!(
             "datastore {} could not be backed up when read, so it is not replaced",
             path.display()
@@ -119,10 +135,117 @@ fn save_to_disk(path: &Path, map: &BTreeMap<String, Value>) -> Result<(), String
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &text).map_err(|err| err.to_string())?;
-    fs::rename(&tmp, path).map_err(|err| err.to_string())?;
+    let tmp = unique_tmp_path(path);
+    if let Err(err) = fs::write(&tmp, &text).and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
     Ok(())
+}
+
+#[cfg(not(test))]
+mod flusher {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use super::{cache, save_to_disk, DISK_WRITER};
+    use crate::log;
+
+    const DEBOUNCE: Duration = Duration::from_millis(150);
+
+    struct State {
+        pending: HashMap<PathBuf, Instant>,
+    }
+
+    static FLUSHER: OnceLock<Option<Arc<(Mutex<State>, Condvar)>>> = OnceLock::new();
+
+    fn shared() -> Option<&'static Arc<(Mutex<State>, Condvar)>> {
+        FLUSHER
+            .get_or_init(|| {
+                let pair = Arc::new((
+                    Mutex::new(State {
+                        pending: HashMap::new(),
+                    }),
+                    Condvar::new(),
+                ));
+                let worker = Arc::clone(&pair);
+                match std::thread::Builder::new()
+                    .name("equicord-datastore-writer".to_owned())
+                    .spawn(move || run(worker))
+                {
+                    Ok(_) => Some(pair),
+                    Err(err) => {
+                        log(&format!("datastore: background writer could not start: {err}"));
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    pub(super) fn schedule(path: PathBuf) -> bool {
+        let Some(pair) = shared() else {
+            return false;
+        };
+        let mut state = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.entry(path).or_insert_with(|| Instant::now() + DEBOUNCE);
+        pair.1.notify_one();
+        true
+    }
+
+    pub(super) fn cancel(path: &Path) {
+        let Some(Some(pair)) = FLUSHER.get() else {
+            return;
+        };
+        let mut state = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.remove(path);
+    }
+
+    fn run(pair: Arc<(Mutex<State>, Condvar)>) {
+        let (lock, cv) = &*pair;
+        loop {
+            let ready: Vec<PathBuf> = {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if state.pending.is_empty() {
+                        state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let next_due = state.pending.values().copied().min().unwrap();
+                    if next_due <= now {
+                        let due_paths: Vec<PathBuf> = state
+                            .pending
+                            .iter()
+                            .filter_map(|(p, &due)| (due <= now).then(|| p.clone()))
+                            .collect();
+                        for p in &due_paths {
+                            state.pending.remove(p);
+                        }
+                        break due_paths;
+                    }
+                    let wait = next_due.saturating_duration_since(now);
+                    let (guard, _) = cv.wait_timeout(state, wait).unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+            };
+
+            for path in ready {
+                let _disk = DISK_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+                let snapshot = {
+                    let guard = cache().read().unwrap_or_else(|e| e.into_inner());
+                    guard.get(&path).cloned()
+                };
+                if let Some(map) = snapshot {
+                    if let Err(err) = save_to_disk(&path, &map) {
+                        log(&format!("datastore: async save {} failed: {err}", path.display()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn read_store<R>(store: Option<&str>, f: impl FnOnce(&BTreeMap<String, Value>) -> R) -> R {
@@ -140,11 +263,12 @@ fn read_store<R>(store: Option<&str>, f: impl FnOnce(&BTreeMap<String, Value>) -
     result
 }
 
-fn mutate_store<R>(
+fn mutate_store_sync<R>(
     store: Option<&str>,
     f: impl FnOnce(&mut BTreeMap<String, Value>) -> (bool, R),
 ) -> Result<R, String> {
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _disk = DISK_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let path = store_path(store);
     let mut map = {
         let guard = cache().read().unwrap_or_else(|e| e.into_inner());
@@ -156,9 +280,71 @@ fn mutate_store<R>(
     let (dirty, result) = f(&mut map);
     if dirty {
         save_to_disk(&path, &map)?;
+        #[cfg(not(test))]
+        flusher::cancel(&path);
     }
     if let Ok(mut guard) = cache().write() {
         guard.insert(path, map);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+fn mutate_store<R>(
+    store: Option<&str>,
+    f: impl FnOnce(&mut BTreeMap<String, Value>) -> (bool, R),
+) -> Result<R, String> {
+    mutate_store_sync(store, f)
+}
+
+#[cfg(not(test))]
+fn mutate_store<R>(
+    store: Option<&str>,
+    f: impl FnOnce(&mut BTreeMap<String, Value>) -> (bool, R),
+) -> Result<R, String> {
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let path = store_path(store);
+    let cached = cache()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&path);
+    if !cached {
+        let loaded = load_from_disk(&path);
+        if let Ok(mut guard) = cache().write() {
+            guard.entry(path.clone()).or_insert(loaded);
+        }
+    }
+    if is_kept(&path) {
+        let mut map = cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&path)
+            .cloned()
+            .unwrap_or_default();
+        let (dirty, result) = f(&mut map);
+        if dirty {
+            return Err(format!(
+                "datastore {} could not be backed up when read, so it is not replaced",
+                path.display()
+            ));
+        }
+        return Ok(result);
+    }
+    let (dirty, result) = {
+        let mut guard = cache().write().unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(path.clone()).or_default();
+        f(map)
+    };
+    if dirty && !flusher::schedule(path.clone()) {
+        let _disk = DISK_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&path)
+            .cloned();
+        if let Some(map) = snapshot {
+            save_to_disk(&path, &map)?;
+        }
     }
     Ok(result)
 }
@@ -249,7 +435,7 @@ pub fn export_entries() -> Value {
 }
 
 pub fn replace_all(store: Option<&str>, entries: Vec<(String, Value)>) -> Result<(), String> {
-    mutate_store(store, |map| {
+    mutate_store_sync(store, |map| {
         let next: BTreeMap<String, Value> = entries.into_iter().collect();
         if *map == next {
             (false, ())

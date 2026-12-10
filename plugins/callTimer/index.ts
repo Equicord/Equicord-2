@@ -221,6 +221,23 @@ function seedVoiceStates(guildId: string | null, voiceStates: any[] | undefined)
     syncUserArea();
 }
 
+function hydrateVoiceStates(): void {
+    const allVoiceStates = (stores as { voiceStates?: () => Record<string, any>[] }).voiceStates?.();
+    if (Array.isArray(allVoiceStates)) {
+        seedVoiceStates(null, allVoiceStates);
+    }
+    for (const g of stores.guilds()) {
+        seedVoiceStates(typeof g?.id === "string" ? g.id : null, g?.voice_states);
+    }
+    for (const ch of stores.channels()) {
+        if (typeof ch?.id !== "string") continue;
+        const t = Number(ch.type);
+        if (t !== 2 && t !== 13) continue;
+        const guildId = typeof ch.guild_id === "string" ? ch.guild_id : null;
+        seedVoiceStates(guildId, stores.voiceChannelUsers(ch.id));
+    }
+}
+
 definePlugin({
     name: "CallTimer",
     description: "Add call timers for all users in voice channels and in the connection status.",
@@ -255,6 +272,7 @@ definePlugin({
                 }
             }
         }
+        hydrateVoiceStates();
         syncUserArea();
         if (settings.store.watchLargeGuilds) {
             subscribeToAllGuilds();
@@ -305,9 +323,18 @@ definePlugin({
                     seedVoiceStates(typeof g?.id === "string" ? g.id : null, g?.voice_states);
                 }
             }
+            hydrateVoiceStates();
             if (settings.store.watchLargeGuilds) {
                 subscribeToAllGuilds();
             }
+        },
+        READY_SUPPLEMENTAL(data: { guilds?: { id?: string; voice_states?: any[]; }[]; }) {
+            if (Array.isArray(data?.guilds)) {
+                for (const g of data.guilds) {
+                    seedVoiceStates(typeof g?.id === "string" ? g.id : null, g?.voice_states);
+                }
+            }
+            hydrateVoiceStates();
         },
         GUILD_CREATE(g: { id?: string; voice_states?: any[]; }) {
             seedVoiceStates(typeof g?.id === "string" ? g.id : null, g?.voice_states);

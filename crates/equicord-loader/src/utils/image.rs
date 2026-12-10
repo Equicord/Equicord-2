@@ -113,7 +113,6 @@ const SEARCH_RULES: u32 = {
 };
 const ANSWER_HITS_MAX: usize = 1 << 16;
 // The call sites that tell no caller, one caller and several apart.
-#[cfg_attr(not(windows), allow(dead_code))]
 const FEW: usize = 2;
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -753,13 +752,15 @@ impl Image {
 
     // What an aligned pointer slot in the literal sections holds. Code calls through no other.
     fn slot(&self, at: usize) -> Option<usize> {
-        let inside = |ranges: &[(usize, usize)]| {
-            ranges
-                .iter()
-                .any(|&(start, end)| self.base + start <= at && at + size_of::<usize>() <= self.base + end)
-        };
-        let code = self.code.map_or([(0, 0)], |code| [code]);
-        (at.is_multiple_of(size_of::<usize>()) && inside(&self.literals) && !inside(&code))
+        let end = at.checked_add(size_of::<usize>())?;
+        let literal = self
+            .literals
+            .iter()
+            .any(|&(start, stop)| self.base + start <= at && end <= self.base + stop);
+        let code = self
+            .code
+            .is_some_and(|(start, stop)| (self.base + start..self.base + stop).contains(&at));
+        (at.is_multiple_of(size_of::<usize>()) && literal && !code)
             .then(|| self.read_usize(at))
             .flatten()
     }
@@ -1613,6 +1614,30 @@ mod tests {
         let image = loaded(&mut memory);
         assert!(image.callers(image.base + CALLED).is_empty());
         assert_eq!(image.sole_caller(image.base + CALLED), super::Callers::None);
+    }
+
+    #[test]
+    fn a_pointer_slot_is_aligned_in_a_literal_section_and_starts_outside_code() {
+        let mut memory = calling_image(&[], &[]);
+        for at in [0x800, 0x1500, 0x2314, 0x2ff8] {
+            slot(&mut memory, at, CALLED);
+        }
+        let mut image = loaded(&mut memory);
+        let (base, called) = (image.base, Some(image.base + CALLED));
+        assert_eq!(image.slot(base + CALLED_SLOT), called);
+        assert_eq!(image.slot(base + 0x2ff8), called);
+        assert_eq!(image.slot(base + 0x2314), None);
+        assert_eq!(image.slot(base + 0x800), None);
+        assert_eq!(image.slot(base + 0x1500), None);
+        assert_eq!(image.slot(base + 0x2ffc), None);
+        assert_eq!(image.slot(usize::MAX - 7), None);
+        image.literals = vec![(0, 0x3000)];
+        assert_eq!(image.slot(base + 0x800), called);
+        assert_eq!(image.slot(base + 0x1500), None);
+        image.code = Some((0x1000, 0x1504));
+        assert_eq!(image.slot(base + 0x1500), None);
+        image.code = Some((0x1000, 0x1500));
+        assert_eq!(image.slot(base + 0x1500), called);
     }
 
     fn few_saved(sites: &[u32]) -> Vec<u8> {

@@ -34,15 +34,10 @@ mod imp {
         p as usize
     }
 
-    pub fn alloc_exec_near(near: usize, size: usize) -> usize {
-        super::candidates_near(near)
-            .find_map(|cand| {
-                // SAFETY: fixed-address; VirtualAlloc returns null if already taken.
-                let p =
-                    unsafe { VirtualAlloc(cand as *const c_void, size, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE) };
-                (!p.is_null()).then_some(p as usize)
-            })
-            .unwrap_or_else(|| alloc_exec(size))
+    pub fn alloc_exec_at(at: usize, size: usize) -> bool {
+        // SAFETY: fixed-address; VirtualAlloc returns null if already taken.
+        let p = unsafe { VirtualAlloc(at as *const c_void, size, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE) };
+        !p.is_null()
     }
 
     /// # Safety
@@ -310,28 +305,24 @@ mod imp {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn alloc_exec_near(near: usize, size: usize) -> usize {
-        super::candidates_near(near)
-            .find(|&cand| {
-                // SAFETY: NOREPLACE means the kernel never clobbers an existing
-                // mapping; a different return address means the slot was taken.
-                let p = unsafe {
-                    mmap(
-                        cand as *mut c_void,
-                        size,
-                        PROT_READ | PROT_WRITE | PROT_EXEC,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-                        -1,
-                        0,
-                    )
-                };
-                if p as usize != cand && p as isize != -1 {
-                    // SAFETY: unmapping the mapping we just created elsewhere.
-                    unsafe { munmap(p, size) };
-                }
-                p as usize == cand
-            })
-            .unwrap_or_else(|| alloc_exec(size))
+    pub fn alloc_exec_at(at: usize, size: usize) -> bool {
+        // SAFETY: NOREPLACE means the kernel never clobbers an existing
+        // mapping; a different return address means the slot was taken.
+        let p = unsafe {
+            mmap(
+                at as *mut c_void,
+                size,
+                PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if p as usize != at && p as isize != -1 {
+            // SAFETY: unmapping the mapping we just created elsewhere.
+            unsafe { munmap(p, size) };
+        }
+        p as usize == at
     }
 
     // x86 keeps I/D caches coherent, so no explicit flush after the write.
@@ -383,22 +374,43 @@ mod imp {
     }
 }
 
-pub use imp::{alloc_exec, alloc_exec_near, host_image, write_code};
+pub use imp::{alloc_exec, host_image, write_code};
 
-// Within +/-2GB of `near`, so a relocated rip-relative operand still reaches.
+#[cfg(target_os = "macos")]
+pub use imp::alloc_exec_near;
+
+// A rip-relative operand relocated into the memory still reaches from this far.
 #[cfg(not(target_os = "macos"))]
-fn candidates_near(near: usize) -> impl Iterator<Item = usize> {
-    const GRAN: usize = 0x10000;
-    const RANGE: usize = 0x7000_0000;
-    let (lo, hi) = (near.saturating_sub(RANGE), near.saturating_add(RANGE));
-    (0..(2 * RANGE / GRAN))
+const REACH: usize = 0x7000_0000;
+#[cfg(not(target_os = "macos"))]
+const GRAN: usize = 0x10000;
+
+// The addresses to try for memory near `near`, stepping away from it in both directions.
+// Nothing inside `taken` is free, so from an address inside it the walk starts past its edges.
+#[cfg(not(target_os = "macos"))]
+fn candidates_near(near: usize, taken: Option<(usize, usize)>) -> impl Iterator<Item = usize> {
+    let (below, above) = match taken {
+        Some((base, size)) if (base..base.saturating_add(size)).contains(&near) => {
+            (base.saturating_sub(GRAN), base.saturating_add(size))
+        }
+        Some(_) | None => (near, near),
+    };
+    let (lo, hi) = (near.saturating_sub(REACH), near.saturating_add(REACH));
+    (0..(2 * REACH / GRAN))
         .flat_map(move |i| {
             [
-                (near & !(GRAN - 1)).wrapping_sub(i * GRAN),
-                ((near + GRAN - 1) & !(GRAN - 1)).wrapping_add(i * GRAN),
+                (below & !(GRAN - 1)).wrapping_sub(i * GRAN),
+                (above.saturating_add(GRAN - 1) & !(GRAN - 1)).wrapping_add(i * GRAN),
             ]
         })
         .filter(move |&cand| lo <= cand && cand <= hi && cand != 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn alloc_exec_near(near: usize, size: usize) -> usize {
+    candidates_near(near, host_image())
+        .find(|&at| imp::alloc_exec_at(at, size))
+        .unwrap_or_else(|| alloc_exec(size))
 }
 
 #[cfg(windows)]
@@ -413,15 +425,56 @@ pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     #[cfg(not(target_os = "macos"))]
+    const IMAGE: (usize, usize) = (0x1_4000_0000, 0x1dc0_8000);
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn near_candidates_alternate_down_and_up_and_skip_zero() {
         use super::candidates_near;
+        for taken in [None, Some(IMAGE)] {
+            assert_eq!(
+                candidates_near(0x1_0000_8000, taken).take(4).collect::<Vec<_>>(),
+                [0x1_0000_0000, 0x1_0001_0000, 0xFFFF_0000, 0x1_0002_0000]
+            );
+        }
+        assert_eq!(candidates_near(0x8000, None).next(), Some(0x10000));
+        assert!(candidates_near(0x8000, None).all(|candidate| candidate != 0));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn near_candidates_from_inside_the_image_are_all_outside_it() {
+        use super::{candidates_near, REACH};
+        let near = IMAGE.0 + 0x9a7_e600;
         assert_eq!(
-            candidates_near(0x1_0000_8000).take(4).collect::<Vec<_>>(),
-            [0x1_0000_0000, 0x1_0001_0000, 0xFFFF_0000, 0x1_0002_0000]
+            candidates_near(near, Some(IMAGE)).take(4).collect::<Vec<_>>(),
+            [0x1_3fff_0000, 0x1_5dc1_0000, 0x1_3ffe_0000, 0x1_5dc2_0000]
         );
-        assert_eq!(candidates_near(0x8000).next(), Some(0x10000));
-        assert!(candidates_near(0x8000).all(|candidate| candidate != 0));
+        let mut candidates = 0;
+        for at in candidates_near(near, Some(IMAGE)) {
+            candidates += 1;
+            assert!(at < IMAGE.0 || at >= IMAGE.0 + IMAGE.1, "{at:#x}");
+            assert!(at.abs_diff(near) <= REACH, "{at:#x}");
+        }
+        assert_eq!(candidates, 0x6658 + 0x5be7);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn memory_near_an_address_is_within_reach_and_never_handed_out_twice() {
+        use super::{alloc_exec_near, REACH};
+        let near = super::alloc_exec(64);
+        assert_ne!(near, 0);
+        let (first, second) = (alloc_exec_near(near, 0x210), alloc_exec_near(near, 128));
+        assert!(first != 0 && second != 0);
+        assert!(first.abs_diff(near) <= REACH && second.abs_diff(near) <= REACH);
+        assert!(first.abs_diff(second) >= 0x1000);
+        // SAFETY: both are fresh writable mappings of at least these sizes.
+        unsafe {
+            std::ptr::write_bytes(first as *mut u8, 0xCC, 0x210);
+            std::ptr::write_bytes(second as *mut u8, 0x90, 128);
+            assert_eq!((*(first as *const u8), *(second as *const u8)), (0xCC, 0x90));
+        }
     }
 
     #[cfg(windows)]

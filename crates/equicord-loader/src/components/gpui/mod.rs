@@ -15,8 +15,9 @@ use locate::{decode_arm64, direct_calls, unwrap_arm64_call};
 pub use locate::{anchor, asset_loader, install, mana_asset_loader, readiness, sidebar, SharedString, Sidebar};
 use locate::{Basics, Builders, RasterArg, Style, BASICS, PREPARED};
 pub use modal::{
-    open_plugin_confirm, open_plugin_info, open_view_modal, prepare_modals, redraw_view, remember_workspace, Ask,
-    ViewRefusal,
+    close_view_modal, open_custom_view_modal, open_plugin_confirm, open_plugin_info, open_view_modal, prepare_modals,
+    redraw_view, remember_workspace, set_view_modal_meta, Ask, ViewRefusal, MODAL_SIZE_LG, MODAL_SIZE_MD,
+    MODAL_SIZE_SM, MODAL_SIZE_XL,
 };
 pub use widgets::Choice;
 

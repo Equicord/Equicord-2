@@ -1965,26 +1965,42 @@ fn message_logger_keeps_deletes_records_inline_edits_and_normalizes_nonces() {
     settings_model::set("plugins.MessageLogger.logDeletes", true);
     settings_model::set("plugins.MessageLogger.logEdits", true);
     settings_model::set("plugins.MessageLogger.inlineEdits", true);
+    settings_model::set("plugins.MessageLogger.showEditDiffs", true);
     settings_model::set("plugins.MessageLogger.ignoreBots", true);
+    settings_model::set("plugins.MessageLogger.ignoreSelf", false);
     rig.builtin("MessageLogger");
     rig.after("READY", r#"{"user":{"id":"100"}}"#);
 
-    // Cache normal message and bot message
+    let msg_id_u64: u64 = 111_111_111_111_111_111;
+    let msg_id = msg_id_u64.to_string();
+    let self_msg_id_u64: u64 = 222_222_222_222_222_222;
+    let self_msg_id = self_msg_id_u64.to_string();
+
+    // Cache normal message and self message
     let m1 = json!({
-        "id": "m1",
-        "channel_id": "c1",
+        "id": msg_id,
+        "channel_id": "1001",
         "author": { "id": "200", "bot": false },
-        "content": "original text",
+        "content": "the last word in this sentence will be",
         "nonce": "n1",
         "attachments": [{ "id": "att1", "filename": "pic.png" }]
     })
     .to_string();
     let _ = rig.before("MESSAGE_CREATE", &m1);
 
+    let m_self = json!({
+        "id": self_msg_id,
+        "channel_id": "1001",
+        "author": { "id": "100", "bot": false },
+        "content": "my own message"
+    })
+    .to_string();
+    let _ = rig.before("MESSAGE_CREATE", &m_self);
+
     // Duplicate nonce from another user gets stripped to prevent replacement bypass
     let dup = json!({
-        "id": "m2",
-        "channel_id": "c1",
+        "id": "333333333333333333",
+        "channel_id": "1001",
         "author": { "id": "200", "bot": false },
         "content": "",
         "nonce": "n1"
@@ -1995,38 +2011,71 @@ fn message_logger_keeps_deletes_records_inline_edits_and_normalizes_nonces() {
     };
     assert!(serde_json::from_str::<Value>(&out).unwrap().get("nonce").is_none());
 
-    // Edit preserves previous text inline and retains deleted attachment
-    let edit = json!({ "id": "m1", "channel_id": "c1", "content": "new text", "attachments": [] }).to_string();
+    // Edit preserves deleted attachment AND records native GPUI colored diff segments without mutating markdown content
+    let edit = json!({
+        "id": msg_id,
+        "channel_id": "1001",
+        "content": "the last word in this sentence will be added",
+        "attachments": []
+    })
+    .to_string();
     let Some(Verdict::Replace(out)) = rig.before("MESSAGE_UPDATE", &edit) else {
-        panic!("expected inline edit history");
+        panic!("expected deleted attachment retention");
     };
     let parsed: Value = serde_json::from_str(&out).unwrap();
-    assert!(parsed["content"].as_str().unwrap().contains("original text"));
-    assert!(parsed["content"].as_str().unwrap().contains("new text"));
+    assert_eq!(parsed["content"], "the last word in this sentence will be added");
     assert_eq!(parsed["attachments"][0]["id"], "att1");
+    let ov = crate::api::state::message_override(msg_id_u64).expect("native MessageLogger edit override");
+    assert_eq!(ov.edit_lines.len(), 1);
+    assert!(
+        ov.edit_lines[0]
+            .segments
+            .iter()
+            .any(|s| s.kind == "added" && s.text.contains("added")),
+        "expected green added segment, got {:?}",
+        ov.edit_lines[0].segments
+    );
 
-    // Delete of m1 is dropped so message stays visible
+    // Delete of m1 is dropped so message stays visible and turns red natively
     assert!(matches!(
-        rig.before("MESSAGE_DELETE", r#"{"id":"m1","channel_id":"c1"}"#),
+        rig.before("MESSAGE_DELETE", &json!({ "id": msg_id, "channel_id": "1001" }).to_string()),
         Some(Verdict::Drop)
     ));
+    let del_ov = crate::api::state::message_override(msg_id_u64).expect("deleted override");
+    assert!(del_ov.deleted);
+    assert_eq!(del_ov.delete_style, "text");
+    assert!(!del_ov.highlight_hidden);
+
+    // Local self-delete (Phoenix's Client::delete_message_locally) is also dropped when ignoreSelf is false
+    assert!(matches!(
+        rig.before(
+            "equicord:local-message-delete",
+            &json!({ "id": self_msg_id, "channelId": "1001" }).to_string()
+        ),
+        Some(Verdict::Drop)
+    ));
+    let self_ov = crate::api::state::message_override(self_msg_id_u64).expect("self deleted override");
+    assert!(self_ov.deleted);
 
     // Bot message delete is NOT logged (ignored)
-    let bot_msg = json!({ "id": "mb", "channel_id": "c1", "author": { "id": "999", "bot": true }, "content": "beep" }).to_string();
+    let bot_msg = json!({ "id": "444444444444444444", "channel_id": "1001", "author": { "id": "999", "bot": true }, "content": "beep" }).to_string();
     let _ = rig.before("MESSAGE_CREATE", &bot_msg);
     assert!(matches!(
-        rig.before("MESSAGE_DELETE", r#"{"id":"mb","channel_id":"c1"}"#),
+        rig.before("MESSAGE_DELETE", r#"{"id":"444444444444444444","channel_id":"1001"}"#),
         Some(Verdict::Pass)
     ));
 
     // Bulk delete strips m1 and lets a cached bot message delete through
-    let bot_msg2 = json!({ "id": "mb2", "channel_id": "c1", "author": { "id": "999", "bot": true }, "content": "boop" }).to_string();
+    let bot_msg2 = json!({ "id": "555555555555555555", "channel_id": "1001", "author": { "id": "999", "bot": true }, "content": "boop" }).to_string();
     let _ = rig.before("MESSAGE_CREATE", &bot_msg2);
-    let bulk = json!({ "ids": ["m1", "mb2"], "channel_id": "c1" }).to_string();
+    let bulk = json!({ "ids": [msg_id, "555555555555555555"], "channel_id": "1001" }).to_string();
     let Some(Verdict::Replace(out)) = rig.before("MESSAGE_DELETE_BULK", &bulk) else {
         panic!("expected selective bulk delete");
     };
-    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["ids"], json!(["mb2"]));
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["ids"],
+        json!(["555555555555555555"])
+    );
 
     plugins::unregister("MessageLogger");
 }

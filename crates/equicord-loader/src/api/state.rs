@@ -22,6 +22,18 @@ const MAX_CHANNELS_TRACKED: usize = 128;
 const MAX_MESSAGES_PER_CHANNEL: usize = 100;
 const MAX_GUILD_MEMBERS: usize = 200;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffSegment {
+    pub kind: String, // "unchanged" | "added" | "removed"
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditHistoryLine {
+    pub segments: Vec<DiffSegment>,
+    pub suffix: String, // e.g. "(edited)"
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MessageRowOverride {
     pub hidden: bool,
@@ -30,6 +42,29 @@ pub struct MessageRowOverride {
     pub embed_title: Option<String>,
     pub embed_description: Option<String>,
     pub embed_url: Option<String>,
+    pub deleted: bool,
+    pub delete_style: String,
+    pub highlight_hidden: bool,
+    pub collapsed: bool,
+    pub collapsed_expanded: bool,
+    pub edit_lines: Vec<EditHistoryLine>,
+    pub has_history: bool,
+    pub diff_disabled: bool,
+    pub show_edit_diffs: bool,
+}
+
+impl MessageRowOverride {
+    fn is_empty(&self) -> bool {
+        !self.hidden
+            && !self.hide_media
+            && self.content.is_none()
+            && self.embed_title.is_none()
+            && self.embed_description.is_none()
+            && self.embed_url.is_none()
+            && !self.deleted
+            && !self.has_history
+            && self.edit_lines.is_empty()
+    }
 }
 
 static MESSAGE_OVERRIDES: RwLock<Option<HashMap<u64, MessageRowOverride>>> = RwLock::new(None);
@@ -934,9 +969,61 @@ pub fn message_override(message_id: u64) -> Option<MessageRowOverride> {
         .and_then(|g| g.as_ref().and_then(|m| m.get(&message_id).cloned()))
 }
 
+/// Toggles the expanded state of a collapsed deleted message (`collapseDeleted`).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn toggle_deleted_collapsed(message_id: u64) {
+    if message_id == 0 {
+        return;
+    }
+    if let Ok(mut guard) = MESSAGE_OVERRIDES.write() {
+        if let Some(entry) = guard.as_mut().and_then(|m| m.get_mut(&message_id)) {
+            entry.collapsed_expanded = !entry.collapsed_expanded;
+        }
+    }
+}
+
+fn parse_edit_lines(val: &Value) -> Vec<EditHistoryLine> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut lines = Vec::with_capacity(arr.len().min(16));
+    for item in arr.iter().take(16) {
+        let suffix = item
+            .get("suffix")
+            .and_then(Value::as_str)
+            .unwrap_or("(edited)")
+            .to_owned();
+        let mut segments = Vec::new();
+        if let Some(segs) = item.get("segments").and_then(Value::as_array) {
+            for seg in segs.iter().take(256) {
+                let Some(text) = seg.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                let kind = seg
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unchanged")
+                    .to_owned();
+                segments.push(DiffSegment {
+                    kind,
+                    text: text.to_owned(),
+                });
+            }
+        }
+        if !segments.is_empty() {
+            lines.push(EditHistoryLine { segments, suffix });
+        }
+    }
+    lines
+}
+
 /// Applies a partial JSON patch onto a cached message in-place (for `@api/MessageUpdater` parity)
 /// AND records a live `MessageRowOverride` so `MessageRow::render` immediately reflects hidden
-/// messages, hidden media, edited text, or injected embeds even for uncached historical rows.
+/// messages, hidden media, edited text, deleted styling, colored edit diffs, or injected embeds
+/// even for uncached historical rows.
 pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool {
     let mut updated = false;
     with_state_mut(|state| {
@@ -945,7 +1032,9 @@ pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool 
                 if let Ok(mut parsed) = serde_json::from_str::<Value>(existing) {
                     if let (Some(dst), Some(src)) = (parsed.as_object_mut(), patch.as_object()) {
                         for (k, v) in src {
-                            dst.insert(k.clone(), v.clone());
+                            if !k.starts_with("__equicord") {
+                                dst.insert(k.clone(), v.clone());
+                            }
                         }
                         *existing = compact(&parsed);
                         updated = true;
@@ -954,6 +1043,7 @@ pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool 
             }
         }
     });
+    let mut override_changed = false;
     if let Ok(mid) = message_id.parse::<u64>() {
         if mid != 0 {
             if let Ok(mut guard) = MESSAGE_OVERRIDES.write() {
@@ -963,6 +1053,51 @@ pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool 
                 if let Some(hidden) = patch.get("__equicordHidden").and_then(Value::as_bool) {
                     entry.hidden = hidden;
                     touched = true;
+                }
+                if patch.get("__equicordClearMessageLogger").and_then(Value::as_bool) == Some(true) {
+                    entry.deleted = false;
+                    entry.highlight_hidden = false;
+                    entry.collapsed = false;
+                    entry.collapsed_expanded = false;
+                    entry.edit_lines.clear();
+                    entry.has_history = false;
+                    entry.diff_disabled = false;
+                    entry.show_edit_diffs = false;
+                    touched = true;
+                }
+                if let Some(ml) = patch.get("__equicordMessageLogger").and_then(Value::as_object) {
+                    if let Some(v) = ml.get("deleted").and_then(Value::as_bool) {
+                        entry.deleted = v;
+                        touched = true;
+                    }
+                    if let Some(v) = ml.get("deleteStyle").and_then(Value::as_str) {
+                        entry.delete_style = v.to_owned();
+                        touched = true;
+                    }
+                    if let Some(v) = ml.get("highlightHidden").and_then(Value::as_bool) {
+                        entry.highlight_hidden = v;
+                        touched = true;
+                    }
+                    if let Some(v) = ml.get("collapsed").and_then(Value::as_bool) {
+                        entry.collapsed = v;
+                        touched = true;
+                    }
+                    if let Some(v) = ml.get("hasHistory").and_then(Value::as_bool) {
+                        entry.has_history = v;
+                        touched = true;
+                    }
+                    if let Some(v) = ml.get("diffDisabled").and_then(Value::as_bool) {
+                        entry.diff_disabled = v;
+                        touched = true;
+                    }
+                    if let Some(v) = ml.get("showEditDiffs").and_then(Value::as_bool) {
+                        entry.show_edit_diffs = v;
+                        touched = true;
+                    }
+                    if let Some(v) = ml.get("editLines") {
+                        entry.edit_lines = parse_edit_lines(v);
+                        touched = true;
+                    }
                 }
                 if let Some(hide_media) = patch.get("__equicordHideMedia").and_then(Value::as_bool) {
                     entry.hide_media = hide_media;
@@ -997,20 +1132,21 @@ pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool 
                         entry.embed_url = None;
                     }
                 }
-                if !entry.hidden
-                    && !entry.hide_media
-                    && entry.content.is_none()
-                    && entry.embed_title.is_none()
-                    && entry.embed_description.is_none()
-                    && entry.embed_url.is_none()
-                {
+                if entry.is_empty() {
                     map.remove(&mid);
                 }
                 if touched {
                     updated = true;
+                    override_changed = true;
                 }
             }
         }
     }
+    #[cfg(all(target_arch = "aarch64", not(test)))]
+    if override_changed {
+        let _ = crate::api::notifications::on_app(crate::components::gpui::Gpui::notify_current_view);
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(test))))]
+    let _ = override_changed;
     updated
 }

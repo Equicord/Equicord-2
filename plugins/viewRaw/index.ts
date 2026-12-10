@@ -168,18 +168,66 @@ function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" |
         const rawContent = kind === "message"
             ? (data.message_snapshots?.[0]?.message?.content ?? data.content)
             : undefined;
-        const body = typeof rawContent === "string" && rawContent
-            ? `Message Content:\n${rawContent}\n\nMessage Data:\n${formatted}`
-            : formatted;
         const typeLabel = kind.charAt(0).toUpperCase() + kind.slice(1);
+        const jsonLines = formatted.split("\n").slice(0, 300).map(line => ({
+            type: "text" as const,
+            text: line || " ",
+            size: 12,
+            color: "text",
+        }));
 
-        ui.modals.confirm({
+        const children: Equicord.UiNode[] = [];
+        if (typeof rawContent === "string" && rawContent) {
+            children.push(
+                { type: "text", text: "Message Content", size: 12, weight: 600, color: "muted" },
+                {
+                    type: "card",
+                    padding: 10,
+                    gap: 4,
+                    children: [{ type: "text", text: rawContent, size: 13, color: "text" }],
+                },
+                { type: "text", text: `${typeLabel} Data`, size: 12, weight: 600, color: "muted" },
+            );
+        }
+        children.push({
+            type: "scroll",
+            id: "viewraw-json",
+            height: typeof rawContent === "string" && rawContent ? 300 : 400,
+            gap: 2,
+            padding: 10,
+            children: jsonLines,
+        });
+
+        const footer: Equicord.CustomModalFooterButton[] = [];
+        if (typeof rawContent === "string" && rawContent) {
+            footer.push({
+                id: "viewraw-copy-content",
+                label: "Copy Raw Content",
+                variant: "secondary",
+                action: "copy-content",
+            });
+        }
+        footer.push({
+            id: "viewraw-copy-json",
+            label: `Copy ${typeLabel} Data`,
+            variant: "primary",
+            action: "copy-json",
+        });
+
+        ui.modals.open({
             title: `Raw ${typeLabel} Data`,
-            body,
-            confirmText: `Copy ${typeLabel} Data`,
-            onConfirm() {
-                if (native.copyToClipboard?.(formatted)) {
-                    native.showToast?.(`${typeLabel} data copied to clipboard!`, "success");
+            size: "lg",
+            body: { type: "stack", gap: 8, children },
+            footer,
+            onAction(action) {
+                if (action === "copy-content" && typeof rawContent === "string") {
+                    if (native.copyToClipboard?.(rawContent)) {
+                        native.showToast?.("Raw content copied to clipboard!", "success");
+                    }
+                } else if (action === "copy-json") {
+                    if (native.copyToClipboard?.(formatted)) {
+                        native.showToast?.(`${typeLabel} data copied to clipboard!`, "success");
+                    }
                 }
             },
         });

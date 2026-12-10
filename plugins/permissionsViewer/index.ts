@@ -5,78 +5,87 @@ const PermissionsSortOrder = {
     LowestRole: 1,
 } as const;
 
-// Discord developer documentation, Bitwise Permission Flags.
-const PERMISSION_NAMES: Record<number, string> = {
-    0: "CREATE_INSTANT_INVITE",
-    1: "KICK_MEMBERS",
-    2: "BAN_MEMBERS",
-    3: "ADMINISTRATOR",
-    4: "MANAGE_CHANNELS",
-    5: "MANAGE_GUILD",
-    6: "ADD_REACTIONS",
-    7: "VIEW_AUDIT_LOG",
-    8: "PRIORITY_SPEAKER",
-    9: "STREAM",
-    10: "VIEW_CHANNEL",
-    11: "SEND_MESSAGES",
-    12: "SEND_TTS_MESSAGES",
-    13: "MANAGE_MESSAGES",
-    14: "EMBED_LINKS",
-    15: "ATTACH_FILES",
-    16: "READ_MESSAGE_HISTORY",
-    17: "MENTION_EVERYONE",
-    18: "USE_EXTERNAL_EMOJIS",
-    19: "VIEW_GUILD_INSIGHTS",
-    20: "CONNECT",
-    21: "SPEAK",
-    22: "MUTE_MEMBERS",
-    23: "DEAFEN_MEMBERS",
-    24: "MOVE_MEMBERS",
-    25: "USE_VAD",
-    26: "CHANGE_NICKNAME",
-    27: "MANAGE_NICKNAMES",
-    28: "MANAGE_ROLES",
-    29: "MANAGE_WEBHOOKS",
-    30: "MANAGE_GUILD_EXPRESSIONS",
-    31: "USE_APPLICATION_COMMANDS",
-    32: "REQUEST_TO_SPEAK",
-    33: "MANAGE_EVENTS",
-    34: "MANAGE_THREADS",
-    35: "CREATE_PUBLIC_THREADS",
-    36: "CREATE_PRIVATE_THREADS",
-    37: "USE_EXTERNAL_STICKERS",
-    38: "SEND_MESSAGES_IN_THREADS",
-    39: "USE_EMBEDDED_ACTIVITIES",
-    40: "MODERATE_MEMBERS",
-    41: "VIEW_CREATOR_MONETIZATION_ANALYTICS",
-    42: "USE_SOUNDBOARD",
-    43: "CREATE_GUILD_EXPRESSIONS",
-    44: "CREATE_EVENTS",
-    45: "USE_EXTERNAL_SOUNDS",
-    46: "SEND_VOICE_MESSAGES",
-    48: "SET_VOICE_CHANNEL_STATUS",
-    49: "SEND_POLLS",
-    50: "USE_EXTERNAL_APPS",
-    51: "PIN_MESSAGES",
-    52: "BYPASS_SLOWMODE",
+interface PermissionSpec {
+    key: string;
+    title: string;
+    description: string;
+}
+
+// Discord Bitwise Permission Flags with Discord's exact human-readable titles and descriptions.
+const PERMISSION_SPECS: Record<number, PermissionSpec> = {
+    0: { key: "CREATE_INSTANT_INVITE", title: "Create Invite", description: "Allows members to invite new people to this server." },
+    1: { key: "KICK_MEMBERS", title: "Kick, Approve, and Reject Members", description: "Allows members to remove other members from this server." },
+    2: { key: "BAN_MEMBERS", title: "Ban Members", description: "Allows members to permanently ban and delete the message history of other members from this server." },
+    3: { key: "ADMINISTRATOR", title: "Administrator", description: "Members with this permission will have every permission and will also bypass all channel specific permissions or restrictions." },
+    4: { key: "MANAGE_CHANNELS", title: "Manage Channels", description: "Allows members to create, edit, or delete channels." },
+    5: { key: "MANAGE_GUILD", title: "Manage Server", description: "Allows members to change this server's name, switch regions, view all invites, add apps to this server and create and update AutoMod rules." },
+    6: { key: "ADD_REACTIONS", title: "Add Reactions", description: "Allows members to add new emoji reactions to a message." },
+    7: { key: "VIEW_AUDIT_LOG", title: "View Audit Log", description: "Allows members to view a record of who made which changes in this server." },
+    8: { key: "PRIORITY_SPEAKER", title: "Priority Speaker", description: "Allows members to be more easily heard in voice channels." },
+    9: { key: "STREAM", title: "Video", description: "Allows members to share their video, screen share, or stream a game in this server." },
+    10: { key: "VIEW_CHANNEL", title: "View Channels", description: "Allows members to view channels by default (excluding private channels)." },
+    11: { key: "SEND_MESSAGES", title: "Send Messages and Create Posts", description: "Allows members to send messages in text channels and create posts in forum channels." },
+    12: { key: "SEND_TTS_MESSAGES", title: "Send Text-to-Speech Messages", description: "Allows members to send text-to-speech messages by starting a message with /tts." },
+    13: { key: "MANAGE_MESSAGES", title: "Manage Messages", description: "Allows members to delete messages by other members or pin any message." },
+    14: { key: "EMBED_LINKS", title: "Embed Links", description: "Allows links that members share to show embedded content in text channels." },
+    15: { key: "ATTACH_FILES", title: "Attach Files", description: "Allows members to upload files or media in text channels." },
+    16: { key: "READ_MESSAGE_HISTORY", title: "Read Message History", description: "Allows members to read previous messages sent in channels." },
+    17: { key: "MENTION_EVERYONE", title: "Mention @everyone, @here, and All Roles", description: "Allows members to use @everyone (everyone in the server) or @here (only online members in that channel)." },
+    18: { key: "USE_EXTERNAL_EMOJIS", title: "Use External Emoji", description: "Allows members to use emoji from other servers, if they're a Discord Nitro member." },
+    19: { key: "VIEW_GUILD_INSIGHTS", title: "View Server Insights", description: "Allows members to view Server Insights, which shows data on community growth, engagement, and more." },
+    20: { key: "CONNECT", title: "Connect", description: "Allows members to join voice channels and hear others." },
+    21: { key: "SPEAK", title: "Speak", description: "Allows members to talk in voice channels." },
+    22: { key: "MUTE_MEMBERS", title: "Mute Members", description: "Allows members to mute other members in voice channels for everyone." },
+    23: { key: "DEAFEN_MEMBERS", title: "Deafen Members", description: "Allows members to deafen other members in voice channels, which means they won't be able to speak or hear others." },
+    24: { key: "MOVE_MEMBERS", title: "Move Members", description: "Allows members to disconnect or move other members between voice channels that the member with this permission has access to." },
+    25: { key: "USE_VAD", title: "Use Voice Activity", description: "Allows members to speak in voice channels by simply talking." },
+    26: { key: "CHANGE_NICKNAME", title: "Change Nickname", description: "Allows members to change their own nickname, a custom name for just this server." },
+    27: { key: "MANAGE_NICKNAMES", title: "Manage Nicknames", description: "Allows members to change the nicknames of other members." },
+    28: { key: "MANAGE_ROLES", title: "Manage Roles", description: "Allows members to create new roles and edit or delete roles lower than their highest role." },
+    29: { key: "MANAGE_WEBHOOKS", title: "Manage Webhooks", description: "Allows members to create, edit, or delete webhooks, which can post messages from other apps or sites into this server." },
+    30: { key: "MANAGE_GUILD_EXPRESSIONS", title: "Manage Expressions", description: "Allows members to edit or remove custom emoji, stickers, and sounds in this server." },
+    31: { key: "USE_APPLICATION_COMMANDS", title: "Use Application Commands", description: "Allows members to use commands from applications, including slash commands and context menu commands." },
+    32: { key: "REQUEST_TO_SPEAK", title: "Request to Speak", description: "Allows requesting to speak in Stage channels." },
+    33: { key: "MANAGE_EVENTS", title: "Manage Events", description: "Allows members to edit and cancel events." },
+    34: { key: "MANAGE_THREADS", title: "Manage Threads and Posts", description: "Allows members to rename, delete, close, and turn on slow mode for threads and posts." },
+    35: { key: "CREATE_PUBLIC_THREADS", title: "Create Public Threads", description: "Allows members to create threads that everyone in a channel can view." },
+    36: { key: "CREATE_PRIVATE_THREADS", title: "Create Private Threads", description: "Allows members to create invite-only threads." },
+    37: { key: "USE_EXTERNAL_STICKERS", title: "Use External Stickers", description: "Allows members to use stickers from other servers, if they're a Discord Nitro member." },
+    38: { key: "SEND_MESSAGES_IN_THREADS", title: "Send Messages in Threads and Posts", description: "Allows members to send messages in threads and in posts on forum channels." },
+    39: { key: "USE_EMBEDDED_ACTIVITIES", title: "Use Activities", description: "Allows members to use Activities in this server." },
+    40: { key: "MODERATE_MEMBERS", title: "Timeout Members", description: "When you put a user in timeout they will not be able to send messages in chat, reply within threads, react to messages, or speak in voice or Stage channels." },
+    41: { key: "VIEW_CREATOR_MONETIZATION_ANALYTICS", title: "View Creator Monetization Insights", description: "Allows members to view role subscription insights." },
+    42: { key: "USE_SOUNDBOARD", title: "Use Soundboard", description: "Allows members to send sounds from server soundboard." },
+    43: { key: "CREATE_GUILD_EXPRESSIONS", title: "Create Expressions", description: "Allows members to add custom emoji, stickers, and sounds in this server." },
+    44: { key: "CREATE_EVENTS", title: "Create Events", description: "Allows members to create events." },
+    45: { key: "USE_EXTERNAL_SOUNDS", title: "Use External Sounds", description: "Allows members to use sounds from other servers, if they're a Discord Nitro member." },
+    46: { key: "SEND_VOICE_MESSAGES", title: "Send Voice Messages", description: "Allows members to send voice messages." },
+    48: { key: "SET_VOICE_CHANNEL_STATUS", title: "Set Voice Channel Status", description: "Allows members to create and edit voice channel statuses." },
+    49: { key: "SEND_POLLS", title: "Create Polls", description: "Allows members to create polls." },
+    50: { key: "USE_EXTERNAL_APPS", title: "Use External Apps", description: "Allows apps that members have added to their accounts to post public responses in this server." },
+    51: { key: "PIN_MESSAGES", title: "Pin Messages", description: "Allows members to pin or unpin any message." },
+    52: { key: "BYPASS_SLOWMODE", title: "Bypass Slowmode", description: "Allows members to send messages without being affected by slowmode." },
 };
 
-function decodePermissions(bits: bigint): string[] {
+const PERMISSION_BITS = Object.keys(PERMISSION_SPECS).map(k => Number(k));
+
+function decodePermissions(bitsVal: bigint): string[] {
     const names: string[] = [];
-    for (let index = 0; bits > 0n; index++, bits >>= 1n) {
-        if (bits & 1n) names.push(PERMISSION_NAMES[index] ?? `UNKNOWN_BIT_${index}`);
+    for (let index = 0; bitsVal > 0n; index++, bitsVal >>= 1n) {
+        if (bitsVal & 1n) names.push(PERMISSION_SPECS[index]?.key ?? `UNKNOWN_BIT_${index}`);
     }
     return names;
 }
 
-const ADMINISTRATOR = 1n << 3n;
-const ALL_PERMISSIONS = Object.keys(PERMISSION_NAMES).reduce((mask, bit) => mask | (1n << BigInt(bit)), 0n);
+const ALL_PERMISSIONS = PERMISSION_BITS.reduce((mask, bit) => mask | (1n << BigInt(bit)), 0n);
 
 interface Role {
     id: string;
     name: string;
     position: number;
     permissions: string;
+    color?: number;
+    unicode_emoji?: string | null;
 }
 
 interface Overwrite {
@@ -86,12 +95,34 @@ interface Overwrite {
     deny: string;
 }
 
+interface PermissionEntry {
+    kind: "role" | "member" | "owner";
+    id?: string;
+    name: string;
+    colorHex: string;
+    unicodeEmoji?: string;
+    permissions?: bigint;
+    overwriteAllow?: bigint;
+    overwriteDeny?: bigint;
+}
+
 function bits(value: unknown): bigint {
     return /^\d+$/.test(String(value)) ? BigInt(String(value)) : 0n;
 }
 
 function describe(value: unknown): string {
     return decodePermissions(bits(value)).join(", ") || "None";
+}
+
+function roleColorHex(color?: number): string {
+    if (typeof color === "number" && color > 0) {
+        return `#${color.toString(16).padStart(6, "0")}`;
+    }
+    return "#99aab5";
+}
+
+function truncate(text: string, max: number): string {
+    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
 const settings = definePluginSettings({
@@ -111,11 +142,6 @@ function sortRolesDescending(roles: Role[]): Role[] {
     return [...roles].sort((left, right) => right.position - left.position);
 }
 
-function sortUserRoles(roles: Role[]): Role[] {
-    const direction = settings.store.permissionsSortOrder === PermissionsSortOrder.LowestRole ? 1 : -1;
-    return [...roles].sort((left, right) => direction * (left.position - right.position));
-}
-
 function sortPermissionOverwrites(overwrites: Overwrite[], roles: Role[]): Overwrite[] {
     const positions = new Map(roles.map(role => [role.id, role.position]));
     return [...overwrites].sort((a, b) => {
@@ -127,34 +153,142 @@ function sortPermissionOverwrites(overwrites: Overwrite[], roles: Role[]): Overw
     });
 }
 
-function overwritePermissions(base: bigint, overwrites: Overwrite[]): bigint {
-    const allow = overwrites.reduce((mask, item) => mask | bits(item.allow), 0n);
-    const deny = overwrites.reduce((mask, item) => mask | bits(item.deny), 0n);
-    return (base & ~deny) | allow;
-}
+function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: string): void {
+    let selectedIndex = 0;
 
-function effectivePermissions(guildId: string, userId: string, roles: Role[], overwrites: Overwrite[]): bigint {
-    let base = roles.reduce((mask, role) => mask | bits(role.permissions), 0n);
-    if (base & ADMINISTRATOR) return base | ALL_PERMISSIONS;
-    const ids = new Set(roles.map(role => role.id));
-    base = overwritePermissions(base, overwrites.filter(item => item.type === 0 && item.id === guildId));
-    base = overwritePermissions(base, overwrites.filter(item => item.type === 0 && item.id !== guildId && ids.has(item.id)));
-    return overwritePermissions(base, overwrites.filter(item => item.type === 1 && item.id === userId));
-}
-
-function describeGrantedPermissions(memberRoles: Role[], isOwner: boolean): string {
-    const ordered = sortUserRoles(memberRoles);
-    const grants: { text: string; position: number; }[] = [];
-    if (isOwner) grants.push({ text: "SERVER_OWNER (Owner)", position: Infinity });
-    for (const [bitKey, name] of Object.entries(PERMISSION_NAMES)) {
-        const bit = 1n << BigInt(bitKey);
-        const grantingRole = ordered.find(role => (bits(role.permissions) & bit) === bit);
-        if (grantingRole) {
-            grants.push({ text: `${name} (${grantingRole.name})`, position: grantingRole.position });
+    const buildBody = (): Equicord.UiNode => {
+        const selected = entries[selectedIndex];
+        if (!selected) {
+            return {
+                type: "stack",
+                align: "center",
+                paddingY: 48,
+                children: [
+                    { type: "text", text: "No permissions to display!", size: 16, weight: 500, color: "muted" },
+                ],
+            };
         }
-    }
-    grants.sort((a, b) => b.position - a.position);
-    return grants.map(g => g.text).join(", ") || "None";
+
+        const sidebarItems: Equicord.UiNode[] = entries.map((entry, idx) => {
+            const isActive = idx === selectedIndex;
+            const rowChildren: Equicord.UiNode[] = [];
+            if (entry.kind === "role" || entry.kind === "owner") {
+                rowChildren.push({ type: "dot", color: entry.colorHex, size: 12 });
+                if (entry.unicodeEmoji) {
+                    rowChildren.push({ type: "text", text: entry.unicodeEmoji, size: 14 });
+                }
+            } else {
+                rowChildren.push({ type: "avatar", userId: entry.id, name: entry.name, size: 20 });
+            }
+            const displayLabel = entry.kind === "owner" ? "@owner 👑" : truncate(entry.name, 20);
+            rowChildren.push({
+                type: "text",
+                text: displayLabel,
+                size: 14,
+                weight: isActive ? 600 : 400,
+                color: "text",
+                flexGrow: 1,
+            });
+            return {
+                type: "row",
+                align: "center",
+                gap: 8,
+                paddingX: 10,
+                paddingY: 7,
+                radius: 6,
+                active: isActive,
+                hover: true,
+                action: `select:${idx}`,
+                children: rowChildren,
+            };
+        });
+
+        const permRows: Equicord.UiNode[] = [];
+        for (const bitIdx of PERMISSION_BITS) {
+            const bit = 1n << BigInt(bitIdx);
+            const spec = PERMISSION_SPECS[bitIdx];
+            if (!spec) continue;
+            let state: "allowed" | "denied" | "default" = "default";
+            if (selected.permissions !== undefined) {
+                state = (selected.permissions & bit) === bit ? "allowed" : "denied";
+            } else {
+                if (selected.overwriteAllow !== undefined && (selected.overwriteAllow & bit) === bit) {
+                    state = "allowed";
+                } else if (selected.overwriteDeny !== undefined && (selected.overwriteDeny & bit) === bit) {
+                    state = "denied";
+                }
+            }
+            if (state === "default") continue;
+
+            permRows.push({
+                type: "row",
+                align: "center",
+                gap: 12,
+                paddingY: 11,
+                borderBottom: true,
+                children: [
+                    { type: "perm_icon", state },
+                    { type: "text", text: spec.title, size: 14, color: "text", flexGrow: 1 },
+                    { type: "info_icon", id: `perm-${bitIdx}`, tooltip: spec.description },
+                ],
+            });
+        }
+
+        if (permRows.length === 0) {
+            permRows.push({
+                type: "stack",
+                align: "center",
+                paddingY: 36,
+                children: [
+                    { type: "text", text: "No explicit permission overrides.", size: 14, color: "muted" },
+                ],
+            });
+        }
+
+        return {
+            type: "row",
+            align: "stretch",
+            gap: 0,
+            height: 480,
+            children: [
+                {
+                    type: "scroll",
+                    id: "pv-sidebar",
+                    width: 215,
+                    height: 480,
+                    gap: 2,
+                    paddingY: 4,
+                    paddingX: 4,
+                    children: sidebarItems,
+                },
+                { type: "divider", vertical: true, height: 480 },
+                {
+                    type: "scroll",
+                    id: "pv-perms",
+                    flexGrow: 1,
+                    height: 480,
+                    gap: 0,
+                    paddingX: 16,
+                    children: permRows,
+                },
+            ],
+        };
+    };
+
+    const modal = ui.modals.open({
+        title: `${header} Permissions`,
+        size: "xl",
+        body: buildBody(),
+        onAction(action) {
+            if (action.startsWith("select:")) {
+                const idx = Number(action.slice(7));
+                if (Number.isInteger(idx) && idx >= 0 && idx < entries.length && idx !== selectedIndex) {
+                    selectedIndex = idx;
+                    modal.update({ body: buildBody() });
+                }
+            }
+        },
+    });
 }
 
 async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "channel" | "user") {
@@ -182,20 +316,34 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
         : [];
 
     if (scope === "channel") {
-        const lines = overwrites.map(item => {
-            let label: string;
+        const entries: PermissionEntry[] = overwrites.map(item => {
             if (item.type === 0) {
-                label = roles.find(role => role.id === item.id)?.name ?? "Unknown Role";
-            } else {
-                const cachedMember = guild?.members?.find((m: any) => m?.user?.id === item.id || m?.user_id === item.id);
-                label = stores.user(item.id)?.username
-                    ?? cachedMember?.nick
-                    ?? cachedMember?.user?.username
-                    ?? "Unknown User";
+                const role = roles.find(r => r.id === item.id);
+                return {
+                    kind: "role",
+                    id: item.id,
+                    name: role?.name ?? "Unknown Role",
+                    colorHex: roleColorHex(role?.color),
+                    unicodeEmoji: role?.unicode_emoji || undefined,
+                    overwriteAllow: bits(item.allow),
+                    overwriteDeny: bits(item.deny),
+                };
             }
-            return `${label} (${item.id})\nAllowed: ${describe(item.allow)}\nDenied: ${describe(item.deny)}`;
+            const cachedMember = guild?.members?.find((m: any) => m?.user?.id === item.id || m?.user_id === item.id);
+            const u = stores.user(item.id) ?? cachedMember?.user;
+            const label = u?.username
+                ?? cachedMember?.nick
+                ?? "Unknown User";
+            return {
+                kind: "member",
+                id: item.id,
+                name: label,
+                colorHex: "#99aab5",
+                overwriteAllow: bits(item.allow),
+                overwriteDeny: bits(item.deny),
+            };
         });
-        ui.modals.alert(`Permissions — ${channel?.name || event.channelId || guildId}`, lines.join("\n\n") || "No channel permission overwrites.");
+        openRolesAndUsersPermissionsModal(entries, channel?.name || event.channelId || guildId);
         return;
     }
 
@@ -211,21 +359,37 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
         }
         const assigned = new Set<string>(member?.roles ?? []);
         const memberRoles = roles.filter(role => role.id === guildId || assigned.has(role.id));
-        const effective = isOwner ? ALL_PERMISSIONS : effectivePermissions(guildId, userId, memberRoles, overwrites);
         const user = stores.user(userId) ?? member?.user;
-        const title = member?.nick || user?.global_name || user?.username || userId;
-        const sortLabel = settings.store.permissionsSortOrder === PermissionsSortOrder.LowestRole ? "Lowest Role" : "Highest Role";
-        const grantedSummary = `Granted by (${sortLabel}): ${describeGrantedPermissions(memberRoles, isOwner)}`;
-        const sourceRoles = sortUserRoles(memberRoles).map(role => `${role.name}: ${describe(role.permissions)}`);
-        if (isOwner) sourceRoles.unshift(`@owner: ${describe(ALL_PERMISSIONS)}`);
-        const heading = permissionChannel?.name ? `Effective permissions in #${permissionChannel.name}` : "Server permissions";
-        const summary = `${heading}: ${describe(effective)}`;
-        ui.modals.alert(`Permissions — ${title}`, [summary, grantedSummary, ...sourceRoles].join("\n\n"));
+        const header = member?.nick || user?.global_name || user?.username || userId;
+        const entries: PermissionEntry[] = memberRoles.map(role => ({
+            kind: "role",
+            id: role.id,
+            name: role.name,
+            colorHex: roleColorHex(role.color),
+            unicodeEmoji: role.unicode_emoji || undefined,
+            permissions: bits(role.permissions),
+        }));
+        if (isOwner) {
+            entries.push({
+                kind: "owner",
+                name: "@owner",
+                colorHex: "#99aab5",
+                permissions: ALL_PERMISSIONS,
+            });
+        }
+        openRolesAndUsersPermissionsModal(entries, header);
         return;
     }
 
-    const lines = roles.map(role => `${role.name}: ${describe(role.permissions)}`);
-    ui.modals.alert(`Permissions — ${guild?.name || guildId}`, lines.join("\n\n") || "No roles found.");
+    const entries: PermissionEntry[] = roles.map(role => ({
+        kind: "role",
+        id: role.id,
+        name: role.name,
+        colorHex: roleColorHex(role.color),
+        unicodeEmoji: role.unicode_emoji || undefined,
+        permissions: bits(role.permissions),
+    }));
+    openRolesAndUsersPermissionsModal(entries, guild?.name || guildId);
 }
 
 definePlugin({
@@ -239,25 +403,38 @@ definePlugin({
     settings,
 
     start() {
-        for (const [nav, id, scope] of [
-            ["guild-context", "vc-view-guild-perms", "guild"],
-            ["guild-header-popout", "vc-view-guild-header-perms", "guild"],
-            ["channel-context", "vc-view-channel-perms", "channel"],
-            ["user-context", "vc-view-user-perms", "user"],
-        ] as const) {
-            cleanups.push(ui.contextMenus.add(nav, {
-                icon: "icons/Shield.svg",
-                id,
+        cleanups.push(
+            ui.contextMenus.add("guild-context", {
+                id: "vc-view-guild-perms",
                 label: "View Permissions",
-                onClick: event => void showPermissions(event, scope),
-            }));
-        }
-        cleanups.push(ui.profileSections.add("vc-profile-view-perms", {
-            icon: "icons/Shield.svg",
-            label: "View Permissions",
-            tooltip: "View Permissions",
-            onClick: event => void showPermissions(event, "user"),
-        }));
+                after: ["Privacy Settings", "Edit Server Profile", "Notification Settings"],
+                onClick: event => void showPermissions(event, "guild"),
+            }),
+            ui.contextMenus.add("guild-header-popout", {
+                id: "vc-view-guild-header-perms",
+                label: "View Permissions",
+                after: ["Privacy Settings", "Edit Server Profile", "Notification Settings"],
+                onClick: event => void showPermissions(event, "guild"),
+            }),
+            ui.contextMenus.add("channel-context", {
+                id: "vc-view-channel-perms",
+                label: "View Permissions",
+                after: ["Notification Settings", "Mute Channel", "Unmute Channel"],
+                onClick: event => void showPermissions(event, "channel"),
+            }),
+            ui.contextMenus.add("user-context", {
+                id: "vc-view-user-perms",
+                label: "View Permissions",
+                after: ["Roles", "Change Nickname", "Message"],
+                onClick: event => void showPermissions(event, "user"),
+            }),
+            ui.profileSections.add("vc-profile-view-perms", {
+                icon: "icons/Shield.svg",
+                label: "View Permissions",
+                tooltip: "View Permissions",
+                onClick: event => void showPermissions(event, "user"),
+            }),
+        );
     },
 
     stop() {

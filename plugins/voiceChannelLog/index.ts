@@ -112,34 +112,109 @@ function formatEntryLine(entry: VoiceLogEntry): string {
 function openVoiceChannelLogModal(channelId?: string): void {
     const selfState = selfId ? (prevStates.get(selfId) ?? stores.voiceState(selfId)) : undefined;
     const targetChannelId = channelId || (selfState && "channelId" in selfState ? selfState.channelId : (selfState as any)?.channel_id) || undefined;
-    const all = getEntries();
-    const filtered = targetChannelId ? all.filter(e => e.channelId === targetChannelId) : all;
     const title = targetChannelId ? `${resolveChannelName(targetChannelId)} logs` : "Voice Channel Logs";
 
-    if (filtered.length === 0) {
-        ui.modals.alert(title, "No logs to display.");
-        return;
-    }
+    const buildView = () => {
+        const all = getEntries();
+        const filtered = targetChannelId ? all.filter(e => e.channelId === targetChannelId) : all;
+        const recent = filtered.slice(-80).reverse();
+        const rows: Equicord.UiNode[] = [];
 
-    const recent = filtered.slice(-30);
-    const lines: string[] = [];
-    let lastDate = "";
-    for (const entry of recent) {
-        const day = new Date(entry.ts).toDateString();
-        if (day !== lastDate) {
-            lines.push(`--- ${day} ---`);
-            lastDate = day;
+        if (recent.length === 0) {
+            rows.push({
+                type: "stack",
+                align: "center",
+                paddingY: 36,
+                children: [{ type: "text", text: "No logs to display.", size: 14, color: "muted" }],
+            });
+        } else {
+            let lastDate = "";
+            for (const entry of recent) {
+                const day = new Date(entry.ts).toDateString();
+                if (day !== lastDate) {
+                    if (lastDate) rows.push({ type: "divider" });
+                    rows.push({
+                        type: "text",
+                        text: day,
+                        size: 12,
+                        weight: 600,
+                        color: "muted",
+                    });
+                    lastDate = day;
+                }
+                const time = new Date(entry.ts).toTimeString().slice(0, 8);
+                const elapsed = formatElapsedTime(callStartTime, entry.ts);
+                rows.push({
+                    type: "row",
+                    align: "center",
+                    gap: 10,
+                    paddingX: 8,
+                    paddingY: 5,
+                    radius: 6,
+                    hover: true,
+                    children: [
+                        { type: "avatar", userId: entry.userId, name: entry.username, size: 28 },
+                        {
+                            type: "stack",
+                            gap: 2,
+                            flexGrow: 1,
+                            children: [
+                                {
+                                    type: "row",
+                                    gap: 6,
+                                    align: "center",
+                                    children: [
+                                        { type: "text", text: entry.username, size: 14, weight: 600, color: "text" },
+                                        { type: "text", text: elapsed ? `${time} · ${elapsed}` : time, size: 12, color: "muted" },
+                                    ],
+                                },
+                                { type: "text", text: entry.detail, size: 13, color: "muted" },
+                            ],
+                        },
+                    ],
+                });
+            }
         }
-        lines.push(formatEntryLine(entry));
-    }
-    const body = lines.join("\n");
-    ui.modals.confirm({
+
+        return {
+            body: {
+                type: "scroll",
+                id: "vclog-scroll",
+                height: 380,
+                gap: 4,
+                paddingY: 4,
+                children: rows,
+            } as Equicord.UiNode,
+            footer: [
+                {
+                    id: "vclog-clear",
+                    label: "Clear Logs",
+                    variant: "danger" as const,
+                    disabled: filtered.length === 0,
+                    action: "clear",
+                },
+                {
+                    id: "vclog-close",
+                    label: "Close",
+                    variant: "secondary" as const,
+                    action: "__eq_close__",
+                },
+            ],
+        };
+    };
+
+    const initial = buildView();
+    const modal = ui.modals.open({
         title,
-        body,
-        confirmText: "Clear logs",
-        onConfirm() {
-            clearLogs(targetChannelId);
-            native.showToast?.(`Cleared ${title}.`, "info");
+        size: "lg",
+        body: initial.body,
+        footer: initial.footer,
+        onAction(action) {
+            if (action === "clear") {
+                clearLogs(targetChannelId);
+                native.showToast?.(`Cleared ${title}.`, "info");
+                modal.update(buildView());
+            }
         },
     });
 }

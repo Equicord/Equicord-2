@@ -380,30 +380,101 @@ function openReviews(targetId: string, displayName: string) {
                 ui.modals.alert(`ReviewDB — ${displayName}`, "This user has opted out of ReviewDB.");
                 return;
             }
-            const lines = reviews.map(review => {
-                const name = review.sender?.username || "Anonymous";
-                const sysTag = review.type === ReviewType.System ? " [System]" : "";
-                const badges = Array.isArray(review.sender?.badges) && review.sender!.badges.length
-                    ? ` [${review.sender!.badges.map(b => b.name).filter(Boolean).join(", ")}]`
-                    : "";
-                const stamp = settings.store.hideTimestamps || !review.timestamp || review.type === ReviewType.System
-                    ? ""
-                    : ` (${formatReviewDate(review.timestamp)})`;
-                const voteMark = review.userVote === true ? " ▲" : review.userVote === false ? " ▼" : "";
-                const score = typeof review.score === "number" ? ` [${review.score >= 0 ? "+" : ""}${review.score}${voteMark}]` : "";
-                return `${name}${sysTag}${badges}${stamp}${review.id ? ` [#${review.id}]` : ""}${score}: ${review.comment}`;
-            });
-            const instructions = [
-                `Post: /postreview ${targetId} <comment>`,
-                `Vote: /votereview <reviewId> <up|down|clear> · Delete: /deletereview <reviewId> · Report: /reportreview <reviewId>`,
-            ].join("\n");
             const token = getToken();
             const openUrl = token ? `${WEBSITE}/api/redirect?token=${encodeURIComponent(token)}` : WEBSITE;
-            ui.modals.confirm({
-                title: `ReviewDB — ${displayName} (${reviewCount})`,
-                body: [lines.join("\n\n") || "No reviews yet.", instructions].join("\n\n"),
-                confirmText: "Open ReviewDB",
-                onConfirm: () => native.openExternal?.(openUrl),
+            const rows: Equicord.UiNode[] = reviews.length
+                ? reviews.map(review => {
+                    const senderName = review.sender?.username || "Anonymous";
+                    const senderId = review.sender?.discordID ? String(review.sender.discordID) : undefined;
+                    const stamp = settings.store.hideTimestamps || !review.timestamp || review.type === ReviewType.System
+                        ? ""
+                        : formatReviewDate(review.timestamp);
+                    const badgeNodes: Equicord.UiNode[] = [];
+                    if (review.type === ReviewType.System) {
+                        badgeNodes.push({ type: "badge", text: "System", color: "brand" });
+                    }
+                    if (Array.isArray(review.sender?.badges)) {
+                        for (const b of review.sender!.badges.slice(0, 3)) {
+                            if (b?.name) badgeNodes.push({ type: "badge", text: b.name, color: "muted" });
+                        }
+                    }
+                    if (typeof review.score === "number") {
+                        const voteMark = review.userVote === true ? " ▲" : review.userVote === false ? " ▼" : "";
+                        badgeNodes.push({
+                            type: "badge",
+                            text: `${review.score >= 0 ? "+" : ""}${review.score}${voteMark}`,
+                            color: review.score > 0 ? "positive" : review.score < 0 ? "danger" : "muted",
+                        });
+                    }
+                    return {
+                        type: "row",
+                        align: "start",
+                        gap: 10,
+                        paddingX: 8,
+                        paddingY: 8,
+                        borderBottom: true,
+                        children: [
+                            { type: "avatar", userId: senderId, name: senderName, size: 36 },
+                            {
+                                type: "stack",
+                                gap: 3,
+                                flexGrow: 1,
+                                children: [
+                                    {
+                                        type: "row",
+                                        gap: 6,
+                                        align: "center",
+                                        wrap: true,
+                                        children: [
+                                            { type: "text", text: senderName, size: 14, weight: 600, color: "text" },
+                                            ...badgeNodes,
+                                            ...(stamp ? [{ type: "text", text: stamp, size: 12, color: "muted" } as Equicord.UiNode] : []),
+                                        ],
+                                    },
+                                    { type: "text", text: review.comment || "", size: 14, color: "text" },
+                                ],
+                            },
+                        ],
+                    };
+                })
+                : [{
+                    type: "stack",
+                    align: "center",
+                    paddingY: 32,
+                    children: [{ type: "text", text: "Looks like nobody reviewed this user yet. You could be the first!", size: 14, color: "muted" }],
+                }];
+
+            ui.modals.open({
+                title: `${displayName}'s Reviews (${reviewCount})`,
+                size: "lg",
+                body: {
+                    type: "stack",
+                    gap: 10,
+                    children: [
+                        {
+                            type: "scroll",
+                            id: "rdb-reviews-scroll",
+                            height: 340,
+                            gap: 2,
+                            children: rows,
+                        },
+                        {
+                            type: "text",
+                            text: `Commands: /postreview ${targetId} <comment> · /votereview <id> <up|down> · /deletereview <id>`,
+                            size: 12,
+                            color: "muted",
+                        },
+                    ],
+                },
+                footer: [
+                    { id: "rdb-open-web", label: "Open ReviewDB", variant: "primary", action: "open-web" },
+                    { id: "rdb-close", label: "Close", variant: "secondary", action: "__eq_close__" },
+                ],
+                onAction(action) {
+                    if (action === "open-web") {
+                        native.openExternal?.(openUrl);
+                    }
+                },
             });
         })
         .catch(err => {

@@ -6,7 +6,8 @@
 //! OKLab mixer, plus Blurple->accent hue shifting and text/muted overrides — zero hex patterns,
 //! zero hardcoded token indices, zero Nitro requirement, and instant lossless restore.
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -82,6 +83,30 @@ static PALETTE_MIX: AtomicUsize = AtomicUsize::new(0);
 static CACHED_REV: AtomicU64 = AtomicU64::new(0);
 static CACHED_THEME: AtomicPtr<ManaTheme> = AtomicPtr::new(core::ptr::null_mut());
 static REBUILD_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_arch = "aarch64")]
+static DELETED_TEXT_REV: AtomicU64 = AtomicU64::new(u64::MAX);
+#[cfg(target_arch = "aarch64")]
+static DELETED_TEXT_THEME: AtomicPtr<ManaTheme> = AtomicPtr::new(core::ptr::null_mut());
+#[cfg(target_arch = "aarch64")]
+static DELETED_TEXT_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static DELETED_TEXT_OVERRIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Temporarily redirects `ManaTheme::current` and `MessageRowTheme::with_flags` on the calling
+/// thread to a danger-red text palette (`#f04747` / `#be3535`, matching Original Equicord's
+/// `deleteStyleText.css`) while `MessageRow::render` builds a deleted message row.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn set_deleted_text_override(active: bool) {
+    DELETED_TEXT_OVERRIDE.with(|flag| flag.set(active));
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn is_deleted_text_override() -> bool {
+    DELETED_TEXT_OVERRIDE.with(Cell::get)
+}
 
 fn rgb_f32_to_u24([r, g, b]: [f32; 3]) -> u32 {
     let rb = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -446,6 +471,142 @@ fn rebuild_theme(orig: *const ManaTheme, orig_is_light: bool) -> *mut ManaTheme 
 }
 
 #[cfg(target_arch = "aarch64")]
+fn build_deleted_text_palette(src_palette: Palette, is_light: bool) -> Palette {
+    let mut out = src_palette;
+
+    // Exact colors from Original Equicord's `deleteStyleText.css`:
+    // --text-default / --text-muted / --interactive-icon-default: #f04747
+    // --text-strong / --embed-title / --text-link: #be3535
+    let danger_text: [f32; 3] = [0xf0 as f32 / 255.0, 0x47 as f32 / 255.0, 0x47 as f32 / 255.0];
+    let danger_muted: [f32; 3] = [0xd8 as f32 / 255.0, 0x43 as f32 / 255.0, 0x43 as f32 / 255.0];
+    let danger_link: [f32; 3] = [0xbe as f32 / 255.0, 0x35 as f32 / 255.0, 0x35 as f32 / 255.0];
+
+    for i in 0..749 {
+        let orig_c = src_palette.colors[i];
+        let orig_a = (orig_c & 0xff) as u8;
+        if orig_a < 160 {
+            continue;
+        }
+        let (bh, bsat, blig, _) = rgba_u32_to_hsl(orig_c);
+        // Link blue tokens -> #be3535 (`--text-link`)
+        if (195.0..=225.0).contains(&bh) && bsat > 0.45 && blig > 0.35 && blig < 0.78 {
+            out.colors[i] = rgb_f32_to_rgba_u32(danger_link, orig_a);
+            continue;
+        }
+        if bsat >= 0.16 {
+            continue;
+        }
+        if !is_light {
+            // Dark/Ash/Onyx base: bright & mid-lightness neutrals are message text, usernames,
+            // timestamps, and icons; low-lightness (< 0.38) are backgrounds/surfaces — leave untouched.
+            if blig >= 0.72 {
+                out.colors[i] = rgb_f32_to_rgba_u32(danger_text, orig_a);
+            } else if blig >= 0.42 {
+                out.colors[i] = rgb_f32_to_rgba_u32(danger_muted, orig_a);
+            }
+        } else {
+            // Light base: dark & mid-dark neutrals are text/icons; high-lightness (> 0.75) are backgrounds.
+            if blig <= 0.35 {
+                out.colors[i] = rgb_f32_to_rgba_u32(danger_text, orig_a);
+            } else if blig <= 0.60 {
+                out.colors[i] = rgb_f32_to_rgba_u32(danger_muted, orig_a);
+            }
+        }
+    }
+    out
+}
+
+/// Returns a cached leaked `&'static Palette` with neutral text/muted/link tokens remapped
+/// to Original Equicord's `#f04747` / `#be3535` danger red for deleted messages.
+#[cfg(target_arch = "aarch64")]
+pub fn deleted_text_palette(src: *const Palette, is_light: bool) -> *const Palette {
+    static CACHE: Mutex<Option<HashMap<(usize, bool), usize>>> = Mutex::new(None);
+    if src.is_null() {
+        return core::ptr::null();
+    }
+    let key = (src as usize, is_light);
+    {
+        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = guard.as_ref().and_then(|m| m.get(&key)) {
+            return cached as *const Palette;
+        }
+    }
+    // SAFETY: `src` points to a valid live `Palette` owned by Phoenix's `ChatTheme` / `ManaTheme`.
+    let built = build_deleted_text_palette(unsafe { *src }, is_light);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(&cached) = map.get(&key) {
+        return cached as *const Palette;
+    }
+    if map.len() >= 32 {
+        map.clear();
+    }
+    let leaked: &'static Palette = Box::leak(Box::new(built));
+    let ptr = leaked as *const Palette as usize;
+    map.insert(key, ptr);
+    leaked as *const Palette
+}
+
+#[cfg(target_arch = "aarch64")]
+fn build_deleted_text_theme(active: *const ManaTheme) -> *mut ManaTheme {
+    if active.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `active` is a live `&ManaTheme` from Phoenix or our cached theme.
+    let src = unsafe { &*active };
+    if src.base_static_theme.is_null() || src.palette_ptr.is_null() {
+        return core::ptr::null_mut();
+    }
+    let is_light = src.base_theme == 1;
+    let mut custom_static = unsafe { *src.base_static_theme };
+    let actual_palette_ptr = if src.palette_tag == 0 {
+        src.palette_ptr
+    } else if src.palette_tag == 1 {
+        unsafe { src.palette_ptr.cast::<u8>().add(0x10).cast::<Palette>() }
+    } else {
+        return core::ptr::null_mut();
+    };
+    let src_palette = unsafe { *actual_palette_ptr };
+    custom_static.palette = build_deleted_text_palette(src_palette, is_light);
+
+    let leaked_static: &'static StaticTheme = Box::leak(Box::new(custom_static));
+    let mut custom_mana = *src;
+    custom_mana.base_tag = 0;
+    custom_mana.base_static_theme = leaked_static as *const StaticTheme;
+    custom_mana.palette_tag = 0;
+    custom_mana.palette_ptr = &leaked_static.palette as *const Palette;
+    custom_mana.secondary_tag = usize::MAX;
+    custom_mana.secondary_ptr = 0;
+    custom_mana.gradient_tag = 2;
+    Box::into_raw(Box::new(custom_mana))
+}
+
+#[cfg(target_arch = "aarch64")]
+fn deleted_text_theme(active: *const ManaTheme, rev_key: u64) -> *const ManaTheme {
+    if DELETED_TEXT_REV.load(Ordering::Acquire) == rev_key {
+        let ptr = DELETED_TEXT_THEME.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
+    let _guard = DELETED_TEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if DELETED_TEXT_REV.load(Ordering::Acquire) == rev_key {
+        let ptr = DELETED_TEXT_THEME.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
+    let next = build_deleted_text_theme(active);
+    if !next.is_null() {
+        DELETED_TEXT_THEME.store(next, Ordering::Release);
+        DELETED_TEXT_REV.store(rev_key, Ordering::Release);
+        next
+    } else {
+        active
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 extern "C" fn mana_theme_current_detour(app: *const c_void) -> *const ManaTheme {
     let orig_fn: extern "C" fn(*const c_void) -> *const ManaTheme =
         unsafe { core::mem::transmute(CURRENT_TRAMP.load(Ordering::Acquire)) };
@@ -454,21 +615,32 @@ extern "C" fn mana_theme_current_detour(app: *const c_void) -> *const ManaTheme 
     styles::set_host_light_mode(orig_is_light);
 
     let rev = (styles::theme_revision() << 1) | u64::from(orig_is_light);
-    if CACHED_REV.load(Ordering::Acquire) == rev {
+    let active = if CACHED_REV.load(Ordering::Acquire) == rev {
         let ptr = CACHED_THEME.load(Ordering::Acquire);
-        return if ptr.is_null() { orig } else { ptr };
-    }
+        if ptr.is_null() { orig } else { ptr }
+    } else {
+        let _guard = REBUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if CACHED_REV.load(Ordering::Acquire) == rev {
+            let ptr = CACHED_THEME.load(Ordering::Acquire);
+            if ptr.is_null() { orig } else { ptr }
+        } else {
+            let next = rebuild_theme(orig, orig_is_light);
+            CACHED_THEME.store(next, Ordering::Release);
+            CACHED_REV.store(rev, Ordering::Release);
+            if next.is_null() { orig } else { next }
+        }
+    };
 
-    let _guard = REBUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if CACHED_REV.load(Ordering::Acquire) == rev {
-        let ptr = CACHED_THEME.load(Ordering::Acquire);
-        return if ptr.is_null() { orig } else { ptr };
+    if DELETED_TEXT_OVERRIDE.with(Cell::get) {
+        let base_theme_byte = if !active.is_null() {
+            u64::from(unsafe { (*active).base_theme })
+        } else {
+            0
+        };
+        let key = (rev << 3) | (base_theme_byte & 0x7);
+        return deleted_text_theme(active, key);
     }
-
-    let next = rebuild_theme(orig, orig_is_light);
-    CACHED_THEME.store(next, Ordering::Release);
-    CACHED_REV.store(rev, Ordering::Release);
-    if next.is_null() { orig } else { next }
+    active
 }
 
 fn on_setting_change(key: &str) {

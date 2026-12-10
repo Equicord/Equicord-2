@@ -1,6 +1,6 @@
 use core::ffi::c_void;
 use core::mem::transmute;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -40,6 +40,8 @@ static OVERLAY_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_overlay
 // The Rc<RefCell<Point<Pixels>>> scroll offset of open lists. It keeps one strong count of
 // its own so gpui never frees it.
 static SCROLL: AtomicUsize = AtomicUsize::new(0);
+// Independent per-id Rc<RefCell<Point<Pixels>>> scroll handles for scrollable modal panes.
+static SCROLL_BOXES: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
 static JOINED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 // The EntityId of the view that rendered the last open select.
 static VIEW: AtomicU64 = AtomicU64::new(0);
@@ -690,6 +692,76 @@ impl Gpui {
             );
         }
         select
+    }
+
+    /// Attach a native GPUI vertical scroll container with an independent per-`id` scroll offset
+    /// (powered by GPUI's `Interactivity::scroll_offset` + `overflow: [Hidden, Scroll]`).
+    pub fn scroll_box(
+        &self,
+        id: &'static str,
+        height: Option<f32>,
+        max_height: Option<f32>,
+        width: Option<f32>,
+        grow: bool,
+        mut content: Div,
+    ) -> Div {
+        content = self.style(content, |style| {
+            if let Some(h) = height {
+                style.px::<1>(style.layout.size + 8, h);
+            }
+            if let Some(mh) = max_height {
+                style.px::<1>(style.layout.max_size + 8, mh);
+            }
+            if let Some(w) = width {
+                style.px::<1>(style.layout.size, w);
+                style.flex_shrink(0.0);
+            }
+            if grow {
+                style.flex_grow(1.0);
+                style.px::<1>(style.layout.min_size, 0.0);
+            }
+            style.put(style.layout.overflow, [2u8, 3u8]);
+        });
+        let (Some(&(_, _, _, Some(field))), Some(&(_, interactivity_off))) = (HOVER.get(), OVERLAY.get()) else {
+            return content;
+        };
+        let Some(controls) = CONTROLS.get() else {
+            return content;
+        };
+        // SAFETY: `Rc<RefCell<Point<Pixels>>>` is `[strong: usize, weak: usize, borrow: isize, x: f32, y: f32]`.
+        // We retain +1 strong ref in `SCROLL_BOXES` and add +1 for each rendered Div (which GPUI decrements on drop).
+        unsafe {
+            let mut map = SCROLL_BOXES.lock().unwrap_or_else(|e| e.into_inner());
+            let rc = *map.entry(id).or_insert_with(|| {
+                let allocate: extern "C" fn(usize, usize) -> *mut usize = transmute(controls.builders.allocate);
+                let ptr = allocate(align_of::<usize>(), size_of::<[usize; 4]>());
+                ptr.cast::<[usize; 4]>().write([1, 1, 0, 0]);
+                ptr as usize
+            }) as *mut usize;
+            if !rc.is_null() {
+                rc.write(rc.read() + 1);
+                let interactivity = content
+                    .0
+                    .as_mut_ptr()
+                    .add(interactivity_off)
+                    .cast::<*mut u8>()
+                    .read_unaligned();
+                interactivity.add(field).cast::<*mut usize>().write_unaligned(rc);
+            }
+        }
+        content
+    }
+
+    /// Reset all modal `scroll_box` vertical offsets back to the top (called when opening a new modal).
+    pub fn reset_scroll_boxes() {
+        let map = SCROLL_BOXES.lock().unwrap_or_else(|e| e.into_inner());
+        for &ptr in map.values() {
+            let rc = ptr as *mut u8;
+            if !rc.is_null() {
+                // SAFETY: `Point<Pixels>` sits at +0x18 inside `RcBox<RefCell<Point<Pixels>>>`.
+                unsafe { rc.add(0x18).cast::<[f32; 2]>().write([0.0; 2]) };
+            }
+        }
     }
 
     /// Attach a native GPUI right-click listener to `div` (using `mouse_down_listeners` + AppKit right-click tracking).

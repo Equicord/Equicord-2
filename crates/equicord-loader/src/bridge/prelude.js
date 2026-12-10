@@ -1047,11 +1047,30 @@
                         const target = String(navId);
                         const id = String(item?.id ?? `${target}-${Math.random().toString(36).slice(2, 8)}`);
                         const key = `${target}\0${id}`;
+                        const childHandlers = new Map();
+                        const sanitizeItem = raw => {
+                            if (!raw || typeof raw !== "object") return {};
+                            const out = { ...raw };
+                            delete out.onClick;
+                            if (Array.isArray(raw.children)) {
+                                out.children = raw.children.map(ch => {
+                                    if (!ch || typeof ch !== "object") return ch;
+                                    const copy = { ...ch };
+                                    if (typeof ch.onClick === "function") {
+                                        const cid = String(ch.id ?? ch.label ?? "");
+                                        if (cid) childHandlers.set(cid, ch.onClick);
+                                    }
+                                    delete copy.onClick;
+                                    return copy;
+                                });
+                            }
+                            return out;
+                        };
                         const res = JSON.parse(host.extensionOp("register", JSON.stringify({
                             slot: "context_menu",
                             target,
                             id,
-                            meta: item ?? {},
+                            meta: sanitizeItem(item),
                         })));
                         if (res.error !== undefined) throw new Error(res.error);
                         const prevUnsub = contextMenuHandlers.get(key);
@@ -1059,13 +1078,20 @@
                             prevUnsub();
                             contextMenuHandlers.delete(key);
                         }
-                        if (typeof item?.onClick === "function") {
-                            const handler = item.onClick;
+                        if (typeof item?.onClick === "function" || childHandlers.size > 0) {
+                            const handler = typeof item?.onClick === "function" ? item.onClick : null;
                             const unsub = listen("after")("equicord:context-menu-click", payload => {
                                 if (!payload) return;
-                                if (payload.owner !== manifest.name || payload.id !== id) return;
+                                if (payload.owner !== manifest.name) return;
                                 if (target && payload.target && payload.target !== target) return;
-                                guard(`contextMenu:${id}`, () => handler(enrichClick(payload)));
+                                if (payload.id === id && handler) {
+                                    guard(`contextMenu:${id}`, () => handler(enrichClick(payload)));
+                                    return;
+                                }
+                                const childFn = childHandlers.get(payload.id);
+                                if (childFn) {
+                                    guard(`contextMenu:${payload.id}`, () => childFn(enrichClick(payload)));
+                                }
                             });
                             contextMenuHandlers.set(key, unsub);
                         }
@@ -1079,11 +1105,42 @@
                         };
                     },
                     update(navId, id, patch = {}) {
+                        const target = String(navId);
+                        const itemId = String(id);
+                        const clean = patch && typeof patch === "object" ? { ...patch } : {};
+                        delete clean.onClick;
+                        if (Array.isArray(clean.children)) {
+                            const key = `${target}\0${itemId}`;
+                            const childHandlers = new Map();
+                            clean.children = clean.children.map(ch => {
+                                if (!ch || typeof ch !== "object") return ch;
+                                const copy = { ...ch };
+                                if (typeof ch.onClick === "function") {
+                                    const cid = String(ch.id ?? ch.label ?? "");
+                                    if (cid) childHandlers.set(cid, ch.onClick);
+                                }
+                                delete copy.onClick;
+                                return copy;
+                            });
+                            if (childHandlers.size > 0) {
+                                const prevUnsub = contextMenuHandlers.get(key);
+                                if (prevUnsub) prevUnsub();
+                                const unsub = listen("after")("equicord:context-menu-click", payload => {
+                                    if (!payload || payload.owner !== manifest.name) return;
+                                    if (target && payload.target && payload.target !== target) return;
+                                    const childFn = childHandlers.get(payload.id);
+                                    if (childFn) {
+                                        guard(`contextMenu:${payload.id}`, () => childFn(enrichClick(payload)));
+                                    }
+                                });
+                                contextMenuHandlers.set(key, unsub);
+                            }
+                        }
                         const res = JSON.parse(host.extensionOp("update", JSON.stringify({
                             slot: "context_menu",
-                            target: String(navId),
-                            id: String(id),
-                            patch: patch ?? {},
+                            target,
+                            id: itemId,
+                            patch: clean,
                         })));
                         return Boolean(res.ok);
                     },
@@ -1152,6 +1209,59 @@
                     },
                     open(opts) {
                         const o = typeof opts === "string" ? { title: manifest.name, body: opts } : (opts ?? {});
+                        if (o.body && typeof o.body === "object") {
+                            const id = nextModalId++;
+                            let unsubAction = null;
+                            let unsubClose = null;
+                            const cleanup = () => {
+                                unsubAction?.();
+                                unsubClose?.();
+                                unsubAction = null;
+                                unsubClose = null;
+                                modalConfirmHandlers.delete(id);
+                            };
+                            if (typeof o.onAction === "function") {
+                                const handler = o.onAction;
+                                unsubAction = listen("after")("equicord:modal-action", payload => {
+                                    if (!payload || payload.owner !== manifest.name || payload.id !== id) return;
+                                    guard(`modal:${id}:action`, () => handler(String(payload.action ?? ""), payload.value));
+                                });
+                            }
+                            unsubClose = listen("after")("equicord:modal-close", payload => {
+                                if (!payload || payload.owner !== manifest.name || payload.id !== id) return;
+                                cleanup();
+                                if (typeof o.onClose === "function") {
+                                    guard(`modal:${id}:close`, () => o.onClose());
+                                }
+                            });
+                            modalConfirmHandlers.set(id, cleanup);
+                            const res = JSON.parse(host.modalOp("openCustom", JSON.stringify({
+                                id,
+                                title: o.title !== undefined ? String(o.title) : "",
+                                size: o.size ? String(o.size) : "lg",
+                                body: o.body,
+                                footer: Array.isArray(o.footer) ? o.footer : [],
+                            })));
+                            return Object.freeze({
+                                id,
+                                native: Boolean(res.native),
+                                update(next = {}) {
+                                    const upd = JSON.parse(host.modalOp("updateCustom", JSON.stringify({
+                                        id,
+                                        ...(next.title !== undefined ? { title: String(next.title) } : {}),
+                                        ...(next.size !== undefined ? { size: String(next.size) } : {}),
+                                        ...(next.body !== undefined ? { body: next.body } : {}),
+                                        ...(Array.isArray(next.footer) ? { footer: next.footer } : {}),
+                                    })));
+                                    return Boolean(upd.ok);
+                                },
+                                close() {
+                                    cleanup();
+                                    const cl = JSON.parse(host.modalOp("closeCustom", JSON.stringify({ id })));
+                                    return Boolean(cl.ok);
+                                },
+                            });
+                        }
                         if (typeof o.onConfirm === "function" || o.confirmText) {
                             return this.confirm(o);
                         }

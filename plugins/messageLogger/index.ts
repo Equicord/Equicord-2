@@ -7,11 +7,414 @@ const VC_SUPPORT_CATEGORY_ID = "1108135649699180705";
 const SUPPORT_CHANNEL_ID = "1297590739911573585";
 const MAX_CACHE = 2000;
 
-const TEXT_DELETE_CSS = `.messagelogger-deleted, .messagelogger-deleted * { color: var(--status-danger, #f23f42) !important; }`;
-const OVERLAY_DELETE_CSS = `.messagelogger-deleted { background-color: rgba(242, 63, 66, 0.14) !important; }`;
+const TEXT_DELETE_CSS = `.messagelogger-deleted, .messagelogger-deleted * { color: var(--status-danger, #f04747) !important; }`;
+const OVERLAY_DELETE_CSS = `.messagelogger-deleted { background-color: rgba(242, 63, 66, 0.15) !important; }`;
+
+// ---------------------------------------------------------------------------
+// Port of Original Equicord `src/plugins/messageLogger/diffUtils.ts` (1:1)
+// ---------------------------------------------------------------------------
+
+interface DiffPart {
+    type: "added" | "removed" | "unchanged";
+    text: string;
+}
+
+type TokenKind = "word" | "space" | "punct" | "atomic";
+
+interface Token {
+    text: string;
+    kind: TokenKind;
+}
+
+interface TokenOp<T> {
+    type: DiffPart["type"];
+    token: T;
+}
+
+type Segment =
+    | { kind: "unchanged"; tokens: Token[] }
+    | { kind: "edit"; removed: Token[]; added: Token[]; refined?: DiffPart[] };
+
+const DISCORD_TOKEN_RE = /<(?:a?:\w+:\d+|(?:@!?|@&|#)\d+|t:-?\d+(?::[tTdDfFR])?|\/[\w -]+:\d+|id:[\w-]+)>/uy;
+const URL_RE = /https?:\/\/[^\s<>]+/uy;
+const KEYCAP_RE = /[0-9#*]\uFE0F?\u20E3/uy;
+const WORD_RE = /[\p{L}\p{N}_][\p{L}\p{N}_\p{M}]*(?:['’][\p{L}\p{N}_][\p{L}\p{N}_\p{M}]*)*/uy;
+const SPACE_RE = /\r?\n|[^\S\r\n]+/uy;
+const NON_ASCII_RE = /[^\p{L}\p{N}_\s\x00-\x7F]+/uy;
+const PUNCT_RE = /^\p{P}+$/u;
+const MAX_DP_CELLS = 250_000;
+
+const GRAPHEME_SEGMENTER: { segment(text: string): Iterable<{ segment: string }> } | null =
+    typeof (globalThis as any).Intl?.Segmenter === "function"
+        ? new (globalThis as any).Intl.Segmenter(undefined, { granularity: "grapheme" })
+        : null;
+
+function splitGraphemes(text: string): string[] {
+    if (GRAPHEME_SEGMENTER) {
+        return Array.from(GRAPHEME_SEGMENTER.segment(text), s => s.segment);
+    }
+    return Array.from(text);
+}
+
+function hasUnmatchedClose(str: string, open: string, close: string): boolean {
+    let depth = 0;
+    for (let i = 0; i < str.length; i++) {
+        if (str[i] === open) depth++;
+        else if (str[i] === close) depth--;
+    }
+    return depth < 0;
+}
+
+function trimUrl(url: string): string {
+    let end = url.length;
+    while (end > 0) {
+        const ch = url[end - 1];
+        if (".,!?;:'\"".includes(ch)) {
+            end--;
+        } else if (ch === ")" && hasUnmatchedClose(url.slice(0, end), "(", ")")) {
+            end--;
+        } else if (ch === "]" && hasUnmatchedClose(url.slice(0, end), "[", "]")) {
+            end--;
+        } else {
+            break;
+        }
+    }
+    return url.slice(0, end);
+}
+
+function tokenizeMessage(text: string): Token[] {
+    const tokens: Token[] = [];
+    let i = 0;
+
+    while (i < text.length) {
+        if (text[i] === "<") {
+            DISCORD_TOKEN_RE.lastIndex = i;
+            const match = DISCORD_TOKEN_RE.exec(text);
+            if (match) {
+                tokens.push({ text: match[0], kind: "atomic" });
+                i += match[0].length;
+                continue;
+            }
+        }
+
+        if (text[i] === "h") {
+            URL_RE.lastIndex = i;
+            const match = URL_RE.exec(text);
+            if (match) {
+                const url = trimUrl(match[0]);
+                if (url.length > url.indexOf("://") + 3) {
+                    tokens.push({ text: url, kind: "atomic" });
+                    i += url.length;
+                    continue;
+                }
+            }
+        }
+
+        KEYCAP_RE.lastIndex = i;
+        const keycap = KEYCAP_RE.exec(text);
+        if (keycap) {
+            tokens.push({ text: keycap[0], kind: "atomic" });
+            i += keycap[0].length;
+            continue;
+        }
+
+        WORD_RE.lastIndex = i;
+        const word = WORD_RE.exec(text);
+        if (word) {
+            tokens.push({ text: word[0], kind: "word" });
+            i += word[0].length;
+            continue;
+        }
+
+        SPACE_RE.lastIndex = i;
+        const space = SPACE_RE.exec(text);
+        if (space) {
+            tokens.push({ text: space[0], kind: "space" });
+            i += space[0].length;
+            continue;
+        }
+
+        if (text.charCodeAt(i) < 128) {
+            tokens.push({ text: text[i], kind: "punct" });
+            i++;
+            continue;
+        }
+
+        NON_ASCII_RE.lastIndex = i;
+        const nonAscii = NON_ASCII_RE.exec(text);
+        if (nonAscii) {
+            for (const segment of splitGraphemes(nonAscii[0])) {
+                tokens.push({ text: segment, kind: PUNCT_RE.test(segment) ? "punct" : "atomic" });
+            }
+            i += nonAscii[0].length;
+            continue;
+        }
+
+        tokens.push({ text: text[i], kind: "punct" });
+        i++;
+    }
+
+    return tokens;
+}
+
+function tokenWeight(token: Token): number {
+    if (token.kind === "space" || token.kind === "punct") return 1;
+    return Math.max(16, token.text.length * 4);
+}
+
+function diffSequence<T>(
+    oldItems: T[],
+    newItems: T[],
+    getKey: (item: T) => string,
+    getWeight?: (item: T) => number,
+): TokenOp<T>[] {
+    let prefix = 0;
+    const minLen = Math.min(oldItems.length, newItems.length);
+    while (prefix < minLen && getKey(oldItems[prefix]) === getKey(newItems[prefix])) {
+        prefix++;
+    }
+
+    let suffix = 0;
+    while (
+        suffix < minLen - prefix &&
+        getKey(oldItems[oldItems.length - 1 - suffix]) === getKey(newItems[newItems.length - 1 - suffix])
+    ) {
+        suffix++;
+    }
+
+    const ops: TokenOp<T>[] = [];
+    for (let k = 0; k < prefix; k++) {
+        ops.push({ type: "unchanged", token: oldItems[k] });
+    }
+
+    const oldMid = oldItems.slice(prefix, oldItems.length - suffix);
+    const newMid = newItems.slice(prefix, newItems.length - suffix);
+    const n = oldMid.length;
+    const m = newMid.length;
+
+    if (n === 0 || m === 0 || n * m > MAX_DP_CELLS) {
+        for (const token of oldMid) ops.push({ type: "removed", token });
+        for (const token of newMid) ops.push({ type: "added", token });
+    } else {
+        const cols = m + 1;
+        const dp = new Int32Array((n + 1) * cols);
+
+        for (let i = 1; i <= n; i++) {
+            const oldKey = getKey(oldMid[i - 1]);
+            const weight = getWeight ? getWeight(oldMid[i - 1]) : 1;
+            const row = i * cols;
+            const prevRow = (i - 1) * cols;
+
+            for (let j = 1; j <= m; j++) {
+                if (oldKey === getKey(newMid[j - 1])) {
+                    dp[row + j] = dp[prevRow + j - 1] + weight;
+                } else {
+                    const up = dp[prevRow + j];
+                    const left = dp[row + j - 1];
+                    dp[row + j] = up >= left ? up : left;
+                }
+            }
+        }
+
+        const midOps: TokenOp<T>[] = [];
+        let i = n;
+        let j = m;
+
+        while (i > 0 || j > 0) {
+            if (i > 0 && j > 0 && getKey(oldMid[i - 1]) === getKey(newMid[j - 1])) {
+                midOps.push({ type: "unchanged", token: oldMid[i - 1] });
+                i--;
+                j--;
+            } else if (j > 0 && (i === 0 || dp[i * cols + (j - 1)] >= dp[(i - 1) * cols + j])) {
+                midOps.push({ type: "added", token: newMid[j - 1] });
+                j--;
+            } else {
+                midOps.push({ type: "removed", token: oldMid[i - 1] });
+                i--;
+            }
+        }
+
+        for (let k = midOps.length - 1; k >= 0; k--) {
+            ops.push(midOps[k]);
+        }
+    }
+
+    for (let k = oldItems.length - suffix; k < oldItems.length; k++) {
+        ops.push({ type: "unchanged", token: oldItems[k] });
+    }
+
+    return ops;
+}
+
+function pushPart(parts: DiffPart[], type: DiffPart["type"], text: string): void {
+    if (!text) return;
+    const last = parts[parts.length - 1];
+    if (last && last.type === type) {
+        last.text += text;
+    } else {
+        parts.push({ type, text });
+    }
+}
+
+function joinTokens(tokens: Token[]): string {
+    return tokens.map(t => t.text).join("");
+}
+
+function refineEdit(removed: Token[], added: Token[]): DiffPart[] | undefined {
+    if (!removed.length || !added.length) return undefined;
+    if (
+        removed.some(t => t.kind === "space" || t.kind === "atomic") ||
+        added.some(t => t.kind === "space" || t.kind === "atomic")
+    ) {
+        return undefined;
+    }
+    if (!removed.some(t => t.kind === "word") || !added.some(t => t.kind === "word")) {
+        return undefined;
+    }
+
+    const oldGraphemes = splitGraphemes(joinTokens(removed));
+    const newGraphemes = splitGraphemes(joinTokens(added));
+    const ops = diffSequence(oldGraphemes, newGraphemes, s => s);
+
+    let kept = 0;
+    const parts: DiffPart[] = [];
+    for (const op of ops) {
+        if (op.type === "unchanged") kept++;
+        pushPart(parts, op.type, op.token);
+    }
+
+    return kept * 2 > Math.max(oldGraphemes.length, newGraphemes.length) ? parts : undefined;
+}
+
+function isCollapsibleSpace(tokens: Token[]): boolean {
+    return tokens.every(t => t.kind === "space" && !t.text.includes("\n"));
+}
+
+function createMessageDiff(previousContent: string, currentContent: string): DiffPart[] {
+    if (previousContent === currentContent) {
+        return previousContent ? [{ type: "unchanged", text: previousContent }] : [];
+    }
+
+    const ops = diffSequence(tokenizeMessage(previousContent), tokenizeMessage(currentContent), t => t.text, tokenWeight);
+    const segments: Segment[] = [];
+
+    for (const op of ops) {
+        const last = segments[segments.length - 1];
+        if (op.type === "unchanged") {
+            if (last?.kind === "unchanged") {
+                last.tokens.push(op.token);
+            } else {
+                segments.push({ kind: "unchanged", tokens: [op.token] });
+            }
+        } else if (last?.kind === "edit") {
+            if (op.type === "removed") last.removed.push(op.token);
+            else last.added.push(op.token);
+        } else {
+            segments.push({
+                kind: "edit",
+                removed: op.type === "removed" ? [op.token] : [],
+                added: op.type === "added" ? [op.token] : [],
+            });
+        }
+    }
+
+    for (const seg of segments) {
+        if (seg.kind === "edit") {
+            seg.refined = refineEdit(seg.removed, seg.added);
+        }
+    }
+
+    const merged: Segment[] = [];
+    for (const seg of segments) {
+        const prev = merged[merged.length - 1];
+        const prevEdit = merged[merged.length - 2];
+        if (
+            seg.kind === "edit" &&
+            !seg.refined &&
+            prev?.kind === "unchanged" &&
+            isCollapsibleSpace(prev.tokens) &&
+            prevEdit?.kind === "edit" &&
+            !prevEdit.refined
+        ) {
+            merged.pop();
+            prevEdit.removed.push(...prev.tokens, ...seg.removed);
+            prevEdit.added.push(...prev.tokens, ...seg.added);
+            continue;
+        }
+        merged.push(seg);
+    }
+
+    const result: DiffPart[] = [];
+    for (const seg of merged) {
+        if (seg.kind === "unchanged") {
+            pushPart(result, "unchanged", joinTokens(seg.tokens));
+        } else if (seg.refined) {
+            for (const part of seg.refined) {
+                pushPart(result, part.type, part.text);
+            }
+        } else {
+            pushPart(result, "removed", joinTokens(seg.removed));
+            pushPart(result, "added", joinTokens(seg.added));
+        }
+    }
+
+    return result;
+}
+
+function buildViewSegments(diffParts: DiffPart[], view: "original" | "updated"): DiffPart[] {
+    const segments: DiffPart[] = [];
+    for (const part of diffParts) {
+        if ((view === "original" && part.type === "added") || (view === "updated" && part.type === "removed")) {
+            continue;
+        }
+        const last = segments[segments.length - 1];
+        if (last && last.type === part.type) {
+            last.text += part.text;
+        } else {
+            segments.push({ ...part });
+        }
+    }
+    return segments;
+}
+
+// ---------------------------------------------------------------------------
+// State & Settings
+// ---------------------------------------------------------------------------
+
+interface EditEntry {
+    content: string;
+    timestamp: number;
+}
+
+interface CachedMessage {
+    id: string;
+    channelId: string;
+    guildId?: string;
+    authorId?: string;
+    authorBot: boolean;
+    flags: number;
+    content: string;
+    timestamp: number;
+    firstEditTimestamp: number;
+    deleted: boolean;
+    highlightHidden: boolean;
+    history: EditEntry[];
+    attachments: any[];
+    deletedAttachmentIds: Set<string>;
+}
+
+interface ChannelMeta {
+    guildId?: string;
+    parentId?: string;
+}
 
 let removeStyle: (() => void) | null = null;
 const cleanups: (() => void)[] = [];
+let selfId: string | null = null;
+const cache = new Map<string, CachedMessage>();
+const nonces = new Map<string, string>();
+const channels = new Map<string, ChannelMeta>();
+const disabledDiffMessages = new Set<string>();
 
 function applyDeleteStyle(): void {
     removeStyle?.();
@@ -19,6 +422,15 @@ function applyDeleteStyle(): void {
         "ml-delete-style",
         settings.store.deleteStyle === "overlay" ? OVERLAY_DELETE_CSS : TEXT_DELETE_CSS,
     );
+    refreshAllLoggedRows();
+}
+
+function refreshAllLoggedRows(): void {
+    for (const entry of cache.values()) {
+        if (doesHaveHistory(entry)) {
+            syncRowVisuals(entry);
+        }
+    }
 }
 
 const settings = definePluginSettings({
@@ -42,6 +454,7 @@ const settings = definePluginSettings({
         description: "Whether to collapse deleted messages, similar to blocked messages",
         default: false,
         restartNeeded: true,
+        onChange: () => refreshAllLoggedRows(),
     },
     logEdits: {
         type: OptionType.BOOLEAN,
@@ -58,6 +471,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Whether to display edit history as part of message content",
         default: true,
+        onChange: () => refreshAllLoggedRows(),
     },
     ignoreBots: {
         type: OptionType.BOOLEAN,
@@ -97,44 +511,16 @@ const settings = definePluginSettings({
             if (!value && settings.store.separatedDiffs) {
                 settings.store.separatedDiffs = false;
             }
+            refreshAllLoggedRows();
         },
     },
     separatedDiffs: {
         type: OptionType.BOOLEAN,
         description: "Separate addition and removals in diffs for a more readable differential",
         default: false,
+        onChange: () => refreshAllLoggedRows(),
     },
 });
-
-interface EditEntry {
-    content: string;
-    timestamp: number;
-}
-
-interface CachedMessage {
-    id: string;
-    channelId: string;
-    guildId?: string;
-    authorId?: string;
-    authorBot: boolean;
-    flags: number;
-    content: string;
-    deleted: boolean;
-    history: EditEntry[];
-    attachments: any[];
-    deletedAttachmentIds: Set<string>;
-}
-
-interface ChannelMeta {
-    guildId?: string;
-    parentId?: string;
-}
-
-let selfId: string | null = null;
-const cache = new Map<string, CachedMessage>();
-const nonces = new Map<string, string>();
-const channels = new Map<string, ChannelMeta>();
-const disabledDiffMessages = new Set<string>();
 
 function hasId(list: string, id: string | undefined): boolean {
     if (!list || !id) return false;
@@ -143,6 +529,11 @@ function hasId(list: string, id: string | undefined): boolean {
 
 function getSelfId(): string | null {
     return selfId ?? (typeof stores.me()?.id === "string" ? stores.me()!.id : null);
+}
+
+function isMleEnabled(): boolean {
+    const enabled = native.getDebugInfo?.()?.enabledPlugins;
+    return Array.isArray(enabled) && enabled.includes("MessageLoggerEnhanced");
 }
 
 function recordChannel(ch: Record<string, any>, guildId?: string): void {
@@ -171,7 +562,45 @@ function putCached(msg: CachedMessage): void {
     cache.set(msg.id, msg);
 }
 
-function shouldIgnore(msg: { authorId?: string; authorBot?: boolean; channelId: string; guildId?: string; flags?: number }, isEdit: boolean): boolean {
+function parseTimestampMs(raw: unknown): number {
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    if (typeof raw === "string") {
+        const ms = Date.parse(raw);
+        if (Number.isFinite(ms)) return ms;
+    }
+    return Date.now();
+}
+
+function getOrHydrateCached(channelId: string, messageId: string, guildId?: string): CachedMessage {
+    const existing = cache.get(messageId);
+    if (existing) return existing;
+    const fromStore = stores.message(channelId, messageId);
+    const ts = parseTimestampMs(fromStore?.timestamp);
+    const firstEditTs = fromStore?.edited_timestamp ? parseTimestampMs(fromStore.edited_timestamp) : ts;
+    const entry: CachedMessage = {
+        id: messageId,
+        channelId,
+        guildId: guildId ?? (typeof fromStore?.guild_id === "string" ? fromStore.guild_id : undefined),
+        authorId: typeof fromStore?.author?.id === "string" ? fromStore.author.id : undefined,
+        authorBot: Boolean(fromStore?.author?.bot),
+        flags: Number(fromStore?.flags) || 0,
+        content: typeof fromStore?.content === "string" ? fromStore.content : "",
+        timestamp: ts,
+        firstEditTimestamp: firstEditTs,
+        deleted: false,
+        highlightHidden: false,
+        history: [],
+        attachments: Array.isArray(fromStore?.attachments) ? fromStore.attachments.slice() : [],
+        deletedAttachmentIds: new Set(),
+    };
+    putCached(entry);
+    return entry;
+}
+
+function shouldIgnore(
+    msg: { authorId?: string; authorBot?: boolean; channelId: string; guildId?: string; flags?: number },
+    isEdit: boolean,
+): boolean {
     if (isEdit ? !settings.store.logEdits : !settings.store.logDeletes) return true;
     if (((msg.flags ?? 0) & EPHEMERAL) === EPHEMERAL) return true;
     if (settings.store.ignoreBots && msg.authorBot) return true;
@@ -194,113 +623,230 @@ function shouldIgnore(msg: { authorId?: string; authorBot?: boolean; channelId: 
     return false;
 }
 
-interface DiffOp {
-    type: "unchanged" | "removed" | "added";
-    text: string;
-}
-
-function diffWords(oldText: string, newText: string): DiffOp[] {
-    const oldTokens = oldText.split(/(\s+)/).filter(Boolean);
-    const newTokens = newText.split(/(\s+)/).filter(Boolean);
-    const n = oldTokens.length;
-    const m = newTokens.length;
-
-    if (n * m > 40_000) {
-        const out: DiffOp[] = [];
-        if (oldText) out.push({ type: "removed", text: oldText });
-        if (newText) out.push({ type: "added", text: newText });
-        return out;
-    }
-
-    const cols = m + 1;
-    const dp = new Int32Array((n + 1) * cols);
-    for (let i = 1; i <= n; i++) {
-        for (let j = 1; j <= m; j++) {
-            if (oldTokens[i - 1] === newTokens[j - 1]) {
-                dp[i * cols + j] = dp[(i - 1) * cols + (j - 1)] + 1;
-            } else {
-                const up = dp[(i - 1) * cols + j];
-                const left = dp[i * cols + (j - 1)];
-                dp[i * cols + j] = up >= left ? up : left;
-            }
-        }
-    }
-
-    const rev: DiffOp[] = [];
-    let i = n;
-    let j = m;
-    while (i > 0 || j > 0) {
-        if (i > 0 && j > 0 && oldTokens[i - 1] === newTokens[j - 1]) {
-            rev.push({ type: "unchanged", text: oldTokens[i - 1] });
-            i--;
-            j--;
-        } else if (j > 0 && (i === 0 || dp[i * cols + (j - 1)] >= dp[(i - 1) * cols + j])) {
-            rev.push({ type: "added", text: newTokens[j - 1] });
-            j--;
-        } else {
-            rev.push({ type: "removed", text: oldTokens[i - 1] });
-            i--;
-        }
-    }
-
-    const merged: DiffOp[] = [];
-    for (let k = rev.length - 1; k >= 0; k--) {
-        const op = rev[k];
-        const prev = merged[merged.length - 1];
-        if (prev && prev.type === op.type) prev.text += op.text;
-        else merged.push({ ...op });
-    }
-    return merged;
-}
-
-function formatDiffLine(oldText: string, newText: string, messageId?: string): string {
-    if (!settings.store.showEditDiffs || (messageId && disabledDiffMessages.has(messageId))) {
-        return `-# ~~${oldText}~~ (edited)`;
-    }
-
-    const parts = diffWords(oldText, newText);
-    if (settings.store.separatedDiffs) {
-        const removedView = parts
-            .filter(p => p.type !== "added")
-            .map(p => (p.type === "removed" && p.text.trim() ? `~~${p.text}~~` : p.text))
-            .join("");
-        return `-# [- ] ${removedView} (edited)`;
-    }
-
-    const inline = parts
-        .map(p => {
-            if (!p.text.trim()) return p.text;
-            if (p.type === "removed") return `~~${p.text}~~`;
-            if (p.type === "added") return `+${p.text}`;
-            return p.text;
-        })
-        .join("");
-    return `-# ${inline || `~~${oldText}~~`} (edited)`;
-}
-
-function buildInlineContent(entry: CachedMessage): string {
-    if (!settings.store.inlineEdits || entry.history.length === 0) return entry.content;
-    const historyLines = entry.history.map((h, idx) => {
-        const nextContent = idx === entry.history.length - 1 ? entry.content : entry.history[idx + 1].content;
-        return formatDiffLine(h.content, nextContent, entry.id);
-    });
-    return `${historyLines.join("\n")}\n${entry.content}`;
-}
-
 function doesHaveHistory(entry: CachedMessage | undefined): boolean {
     if (!entry) return false;
     return entry.deleted || entry.history.length > 0 || entry.deletedAttachmentIds.size > 0;
 }
 
+interface StructuredEditLine {
+    segments: DiffPart[];
+    suffix: string;
+}
+
+function buildStructuredEditLines(entry: CachedMessage): StructuredEditLine[] {
+    if (!settings.store.inlineEdits || entry.history.length === 0) return [];
+    const diffActive = settings.store.showEditDiffs && !disabledDiffMessages.has(entry.id);
+
+    if (diffActive && settings.store.separatedDiffs) {
+        // Exact port of Original Equicord's aggregated separatedDiffs view:
+        // Original content with removed words highlighted in red, then updated content with added words in green.
+        const aggregated = createMessageDiff(entry.history[0].content, entry.content);
+        const origSegs = buildViewSegments(aggregated, "original");
+        const updSegs = buildViewSegments(aggregated, "updated");
+        const lines: StructuredEditLine[] = [];
+        if (origSegs.length > 0) {
+            lines.push({ segments: origSegs, suffix: "(edited)" });
+        }
+        if (updSegs.length > 0 && updSegs.some(s => s.type === "added")) {
+            lines.push({ segments: updSegs, suffix: "" });
+        }
+        return lines;
+    }
+
+    return entry.history.map((edit, idx) => {
+        const nextContent = idx === entry.history.length - 1 ? entry.content : entry.history[idx + 1].content;
+        if (diffActive && edit.content !== nextContent) {
+            return {
+                segments: createMessageDiff(edit.content, nextContent),
+                suffix: "(edited)",
+            };
+        }
+        return {
+            segments: [{ type: "unchanged", text: edit.content }],
+            suffix: "(edited)",
+        };
+    });
+}
+
+function syncRowVisuals(entry: CachedMessage): void {
+    const hasHistory = doesHaveHistory(entry);
+    if (!hasHistory) {
+        messages.updateMessage(entry.channelId, entry.id, {
+            __equicordClearMessageLogger: true,
+        });
+        return;
+    }
+    messages.updateMessage(entry.channelId, entry.id, {
+        __equicordMessageLogger: {
+            deleted: entry.deleted,
+            deleteStyle: settings.store.deleteStyle,
+            highlightHidden: entry.highlightHidden,
+            collapsed: settings.store.collapseDeleted,
+            hasHistory,
+            diffDisabled: disabledDiffMessages.has(entry.id),
+            showEditDiffs: settings.store.showEditDiffs,
+            editLines: buildStructuredEditLines(entry),
+        },
+    });
+}
+
 function clearMessageHistory(entry: CachedMessage): void {
+    const wasDeleted = entry.deleted;
     entry.history = [];
     entry.attachments = entry.attachments.filter(a => !entry.deletedAttachmentIds.has(String(a?.id ?? "")));
     entry.deletedAttachmentIds.clear();
     entry.deleted = false;
-    messages.updateMessage(entry.channelId, entry.id, {
-        content: entry.content,
-        attachments: entry.attachments,
+    entry.highlightHidden = false;
+    disabledDiffMessages.delete(entry.id);
+
+    if (wasDeleted) {
+        // Completely remove the deleted message from Phoenix's UI (matching Stable's mlDeleted dispatch).
+        messages.updateMessage(entry.channelId, entry.id, {
+            __equicordHidden: true,
+            __equicordClearMessageLogger: true,
+        });
+        cache.delete(entry.id);
+    } else {
+        messages.updateMessage(entry.channelId, entry.id, {
+            __equicordClearMessageLogger: true,
+            attachments: entry.attachments,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Port of Original Equicord `HistoryModal.tsx` (native GPUI View Modal)
+// ---------------------------------------------------------------------------
+
+function formatShortTime(ms: number): string {
+    const d = new Date(ms);
+    if (!Number.isFinite(d.getTime())) return "Edited";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${hh}:${mm}:${ss}`;
+}
+
+function openHistoryModal(entry: CachedMessage): void {
+    if (entry.history.length === 0) {
+        native.showToast?.("This message has no logged edit history.", "info");
+        return;
+    }
+
+    const timestamps = [entry.firstEditTimestamp, ...entry.history.map(h => h.timestamp)];
+    const contents = [...entry.history.map(h => h.content), entry.content];
+    let currentTab = entry.history.length;
+    let showDiff = Boolean(settings.store.showEditDiffs);
+
+    const buildView = () => {
+        const currentContent = contents[currentTab] ?? "";
+        const compareTo = showDiff && currentTab !== contents.length - 1
+            ? contents[contents.length - 1]
+            : undefined;
+
+        const parts: DiffPart[] = compareTo !== undefined && currentContent !== compareTo
+            ? createMessageDiff(currentContent, compareTo)
+            : [{ type: "unchanged", text: currentContent || "(empty)" }];
+
+        const contentRowChildren: Equicord.UiNode[] = parts.map(part => ({
+            type: "text",
+            text: part.text,
+            size: 15,
+            color: part.type === "added" ? "#85e89d" : part.type === "removed" ? "#f47068" : "text",
+        }));
+
+        const tabItems = timestamps.map((ts, idx) => ({
+            id: String(idx),
+            label: idx === contents.length - 1 ? `${formatShortTime(ts)} (Current)` : formatShortTime(ts),
+        }));
+
+        const body: Equicord.UiNode = {
+            type: "stack",
+            gap: 14,
+            children: [
+                {
+                    type: "row",
+                    justify: "between",
+                    align: "center",
+                    children: [
+                        { type: "text", text: "Show Diff", size: 15, weight: 600, color: "text" },
+                        {
+                            type: "button",
+                            id: "ml-history-toggle-diff",
+                            label: showDiff ? "Diff: On" : "Diff: Off",
+                            variant: showDiff ? "primary" : "secondary",
+                            size: "small",
+                            action: "toggle-diff",
+                        },
+                    ],
+                },
+                {
+                    type: "tabs",
+                    active: String(currentTab),
+                    action: "tab",
+                    items: tabItems,
+                },
+                {
+                    type: "scroll",
+                    id: "ml-history-scroll",
+                    height: 260,
+                    paddingY: 8,
+                    children: [
+                        {
+                            type: "card",
+                            padding: 14,
+                            children: [
+                                {
+                                    type: "row",
+                                    wrap: true,
+                                    gap: 0,
+                                    children: contentRowChildren,
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        };
+
+        return { body };
+    };
+
+    const initial = buildView();
+    const modal = ui.modals.open({
+        title: "Message Edit History",
+        size: "lg",
+        body: initial.body,
+        onAction(action) {
+            if (action === "toggle-diff") {
+                showDiff = !showDiff;
+                modal.update(buildView());
+                return;
+            }
+            if (action.startsWith("tab:")) {
+                const idx = Number(action.slice(4));
+                if (Number.isInteger(idx) && idx >= 0 && idx < contents.length) {
+                    currentTab = idx;
+                    modal.update(buildView());
+                }
+            }
+        },
     });
+}
+
+function handleMessageDelete(channelId: string, messageId: string, guildId?: string): boolean {
+    const prev = getOrHydrateCached(channelId, messageId, guildId);
+    if (!shouldIgnore(prev, false)) {
+        prev.deleted = true;
+        for (const a of prev.attachments) {
+            if (a?.id) prev.deletedAttachmentIds.add(String(a.id));
+        }
+        putCached(prev);
+        syncRowVisuals(prev);
+        return true; // keep message (drop delete)
+    }
+    cache.delete(messageId);
+    return false;
 }
 
 definePlugin({
@@ -331,7 +877,7 @@ definePlugin({
         const onClearChannel = (event: Equicord.UiClickEvent) => {
             if (!event.channelId && !event.userId) return;
             let cleared = 0;
-            for (const entry of cache.values()) {
+            for (const entry of [...cache.values()]) {
                 const matchesChannel = Boolean(event.channelId && entry.channelId === event.channelId);
                 const matchesUser = Boolean(!event.channelId && event.userId && entry.authorId === event.userId);
                 if ((matchesChannel || matchesUser) && doesHaveHistory(entry)) {
@@ -345,74 +891,89 @@ definePlugin({
             );
         };
 
+        const removeLabel = isMleEnabled() ? "Remove Message (Temporary)" : "Clear Message History";
+
         cleanups.push(
             ui.contextMenus.add("message", {
-                id: "ml-toggle-diff",
-                icon: "icons/Eye.svg",
-                label: "Toggle Diff View",
+                id: "ml-toggle-style",
+                label: "Toggle Deleted Highlight",
+                requires: "message-deleted",
+                after: ["Copy Message ID"],
                 onClick(event) {
-                    if (!settings.store.showEditDiffs) {
-                        native.showToast?.("Enable 'showEditDiffs' in MessageLogger settings to use diff view.", "info");
-                        return;
-                    }
                     const entry = event.messageId ? cache.get(event.messageId) : undefined;
-                    if (!entry || entry.history.length === 0) {
-                        native.showToast?.("This message has no logged edit history.", "info");
-                        return;
-                    }
+                    if (!entry || !entry.deleted) return;
+                    entry.highlightHidden = !entry.highlightHidden;
+                    syncRowVisuals(entry);
+                },
+            }),
+            ui.contextMenus.add("message", {
+                id: "ml-toggle-diff",
+                label: "Disable Diff View",
+                labelWhenDiffDisabled: "Enable Diff View",
+                danger: true,
+                requires: "message-diff",
+                after: ["Toggle Deleted Highlight", "Copy Message ID"],
+                onClick(event) {
+                    const entry = event.messageId ? cache.get(event.messageId) : undefined;
+                    if (!entry || !doesHaveHistory(entry)) return;
                     if (disabledDiffMessages.has(entry.id)) {
                         disabledDiffMessages.delete(entry.id);
-                        native.showToast?.("Enabled diff view for this message.", "info");
                     } else {
                         disabledDiffMessages.add(entry.id);
-                        native.showToast?.("Disabled diff view for this message.", "info");
                     }
-                    if (settings.store.inlineEdits) {
-                        messages.updateMessage(entry.channelId, entry.id, { content: buildInlineContent(entry) });
-                    }
+                    syncRowVisuals(entry);
                 },
             }),
             ui.contextMenus.add("message", {
                 id: "ml-remove-history",
-                icon: "icons/PaperClock.svg",
-                label: "Clear Message History",
+                label: removeLabel,
+                nativeIcon: "history",
                 danger: true,
+                requires: "message-history",
+                after: ["Disable Diff View", "Enable Diff View", "Toggle Deleted Highlight", "Copy Message ID"],
                 onClick(event) {
                     const entry = event.messageId ? cache.get(event.messageId) : undefined;
-                    if (!doesHaveHistory(entry) || !entry) {
-                        native.showToast?.("This message has no logged history.", "info");
-                        return;
-                    }
+                    if (!entry || !doesHaveHistory(entry)) return;
                     clearMessageHistory(entry);
-                    native.showToast?.("Cleared message history.", "success");
+                },
+            }),
+            ui.contextMenus.add("message", {
+                id: "ml-view-history",
+                label: "View Edit History",
+                requires: "message-edits",
+                after: [removeLabel, "Remove Message (Temporary)", "Clear Message History", "Copy Message ID"],
+                onClick(event) {
+                    const entry = event.messageId ? cache.get(event.messageId) : undefined;
+                    if (!entry) return;
+                    openHistoryModal(entry);
                 },
             }),
             ui.contextMenus.add("channel-context", {
                 id: "vc-ml-clear-channel",
-                icon: "icons/Trash.svg",
                 label: "Clear Message Log",
                 danger: true,
+                after: ["Mark as Read", "Mark As Read"],
                 onClick: onClearChannel,
             }),
             ui.contextMenus.add("thread-context", {
                 id: "vc-ml-clear-thread",
-                icon: "icons/Trash.svg",
                 label: "Clear Message Log",
                 danger: true,
+                after: ["Mark as Read", "Mark As Read"],
                 onClick: onClearChannel,
             }),
             ui.contextMenus.add("user-context", {
                 id: "vc-ml-clear-user",
-                icon: "icons/Trash.svg",
                 label: "Clear Message Log",
                 danger: true,
+                after: ["Mark as Read", "Mark As Read"],
                 onClick: onClearChannel,
             }),
             ui.contextMenus.add("gdm-context", {
                 id: "vc-ml-clear-gdm",
-                icon: "icons/Trash.svg",
                 label: "Clear Message Log",
                 danger: true,
+                after: ["Mark as Read", "Mark As Read"],
                 onClick: onClearChannel,
             }),
         );
@@ -422,6 +983,11 @@ definePlugin({
         removeStyle?.();
         removeStyle = null;
         while (cleanups.length) cleanups.pop()?.();
+        for (const entry of cache.values()) {
+            if (doesHaveHistory(entry)) {
+                messages.updateMessage(entry.channelId, entry.id, { __equicordClearMessageLogger: true });
+            }
+        }
         cache.clear();
         nonces.clear();
         channels.clear();
@@ -439,6 +1005,10 @@ definePlugin({
                     }
                 }
             }
+            // Refresh remove-history label once all plugins are loaded so MLE detection is accurate.
+            ui.contextMenus.update("message", "ml-remove-history", {
+                label: isMleEnabled() ? "Remove Message (Temporary)" : "Clear Message History",
+            });
         },
         GUILD_CREATE(g: { id?: string; channels?: Record<string, any>[] }) {
             if (Array.isArray(g?.channels)) {
@@ -447,6 +1017,11 @@ definePlugin({
         },
         CHANNEL_CREATE(ch: Record<string, any>) {
             recordChannel(ch);
+        },
+        "equicord:extension-click"(payload: { slot?: string; messageId?: string }) {
+            if (payload?.slot !== "message_edit_history" || !payload.messageId) return;
+            const entry = cache.get(payload.messageId);
+            if (entry) openHistoryModal(entry);
         },
     },
 
@@ -471,6 +1046,7 @@ definePlugin({
                 }
             }
 
+            const ts = parseTimestampMs(data.timestamp);
             putCached({
                 id: data.id,
                 channelId: data.channel_id,
@@ -479,7 +1055,10 @@ definePlugin({
                 authorBot: Boolean(data.author?.bot),
                 flags: Number(data.flags) || 0,
                 content: typeof data.content === "string" ? data.content : "",
+                timestamp: ts,
+                firstEditTimestamp: ts,
                 deleted: false,
+                highlightHidden: false,
                 history: [],
                 attachments: Array.isArray(data.attachments) ? data.attachments.slice() : [],
                 deletedAttachmentIds: new Set(),
@@ -494,35 +1073,23 @@ definePlugin({
             if (!prev && typeof data.channel_id === "string") {
                 const fromStore = stores.message(data.channel_id, data.id);
                 if (fromStore) {
-                    prev = {
-                        id: data.id,
-                        channelId: data.channel_id,
-                        guildId: typeof fromStore.guild_id === "string" ? fromStore.guild_id : undefined,
-                        authorId: typeof fromStore.author?.id === "string" ? fromStore.author.id : undefined,
-                        authorBot: Boolean(fromStore.author?.bot),
-                        flags: Number(fromStore.flags) || 0,
-                        content: typeof fromStore.content === "string" ? fromStore.content : "",
-                        deleted: false,
-                        history: [],
-                        attachments: Array.isArray(fromStore.attachments) ? fromStore.attachments.slice() : [],
-                        deletedAttachmentIds: new Set(),
-                    };
-                    putCached(prev);
+                    prev = getOrHydrateCached(data.channel_id, data.id, data.guild_id);
                 }
             }
             if (!prev) return;
 
             const ignore = shouldIgnore(prev, true);
             let mutated = false;
+            let visualChanged = false;
 
             if (!ignore && typeof data.content === "string" && data.content !== prev.content) {
-                const ts = typeof data.edited_timestamp === "string" ? Date.parse(data.edited_timestamp) : Date.now();
-                prev.history.push({ content: prev.content, timestamp: Number.isFinite(ts) ? ts : Date.now() });
-                prev.content = data.content;
-                if (settings.store.inlineEdits) {
-                    data.content = buildInlineContent(prev);
-                    mutated = true;
+                const ts = parseTimestampMs(data.edited_timestamp);
+                if (prev.history.length === 0) {
+                    prev.firstEditTimestamp = prev.timestamp;
                 }
+                prev.history.push({ content: prev.content, timestamp: ts });
+                prev.content = data.content;
+                visualChanged = true;
             }
 
             if (!ignore && settings.store.logDeletedAttachments && Array.isArray(data.attachments) && prev.attachments.length > 0) {
@@ -534,37 +1101,34 @@ definePlugin({
                     }
                     data.attachments = [...missing, ...data.attachments];
                     mutated = true;
+                    visualChanged = true;
                 }
                 prev.attachments = data.attachments.slice();
             }
 
+            if (visualChanged) {
+                syncRowVisuals(prev);
+            }
             if (mutated) return data;
         },
 
         MESSAGE_DELETE(data: { id?: string; channel_id?: string; guild_id?: string }) {
             if (!data || typeof data.id !== "string" || typeof data.channel_id !== "string") return;
-            const prev = cache.get(data.id) ?? {
-                id: data.id,
-                channelId: data.channel_id,
-                guildId: data.guild_id,
-                authorId: undefined,
-                authorBot: false,
-                flags: 0,
-                content: "",
-                deleted: false,
-                history: [],
-                attachments: [],
-                deletedAttachmentIds: new Set<string>(),
-            };
-            if (!shouldIgnore(prev, false)) {
-                prev.deleted = true;
-                for (const a of prev.attachments) {
-                    if (a?.id) prev.deletedAttachmentIds.add(String(a.id));
-                }
-                putCached(prev);
+            if (handleMessageDelete(data.channel_id, data.id, data.guild_id)) {
                 return false;
             }
-            cache.delete(data.id);
+        },
+
+        "equicord:local-message-delete"(data: { id?: string; channelId?: string }) {
+            if (!data || typeof data.id !== "string" || typeof data.channelId !== "string") return;
+            const prev = getOrHydrateCached(data.channelId, data.id);
+            if (!prev.authorId) {
+                const myId = getSelfId();
+                if (myId) prev.authorId = myId;
+            }
+            if (handleMessageDelete(data.channelId, data.id, prev.guildId)) {
+                return false;
+            }
         },
 
         MESSAGE_DELETE_BULK(data: { ids?: string[]; channel_id?: string; guild_id?: string }) {
@@ -572,29 +1136,10 @@ definePlugin({
             const remaining: string[] = [];
             let kept = 0;
             for (const id of data.ids) {
-                const prev = cache.get(id) ?? {
-                    id,
-                    channelId: data.channel_id,
-                    guildId: data.guild_id,
-                    authorId: undefined,
-                    authorBot: false,
-                    flags: 0,
-                    content: "",
-                    deleted: false,
-                    history: [],
-                    attachments: [],
-                    deletedAttachmentIds: new Set<string>(),
-                };
-                if (!shouldIgnore(prev, false)) {
-                    prev.deleted = true;
-                    for (const a of prev.attachments) {
-                        if (a?.id) prev.deletedAttachmentIds.add(String(a.id));
-                    }
-                    putCached(prev);
+                if (handleMessageDelete(data.channel_id, id, data.guild_id)) {
                     kept++;
                 } else {
                     remaining.push(id);
-                    cache.delete(id);
                 }
             }
             if (kept === 0) return;

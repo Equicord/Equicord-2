@@ -51,6 +51,7 @@ interface CachedMsg {
 }
 
 const recentCache = new Map<string, CachedMsg>();
+const loggedDeletedIds = new Set<string>();
 const cleanups: (() => void)[] = [];
 let didClearOnStartup = false;
 let currentChannelId: string | null = null;
@@ -317,45 +318,317 @@ function filterLogsByQuery(logs: LoggedEntry[], rawQuery: string): LoggedEntry[]
     });
 }
 
-function openLogsModal(filter?: { channelId?: string; userId?: string; guildId?: string }): void {
-    const logs = getLogs();
-    const filtered = filter
-        ? logs.filter(e =>
-            (!filter.channelId || e.channelId === filter.channelId)
-            && (!filter.userId || e.authorId === filter.userId)
-            && (!filter.guildId || e.guildId === filter.guildId),
-        )
-        : logs;
-    const source = filtered.length > 0 ? filtered : (filter ? [] : logs);
+type LogTab = "Deleted" | "Edited" | "Ghost Pinged";
 
-    if (!source.length) {
-        native.showToast?.("No deleted or edited messages logged for this scope.", "info");
-        return;
+function formatTimestamp(ms: number): string {
+    const d = new Date(ms);
+    if (!Number.isFinite(d.getTime())) return "";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear()
+        && d.getMonth() === now.getMonth()
+        && d.getDate() === now.getDate();
+    if (sameDay) return `${hh}:${mm}`;
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const dy = String(d.getDate()).padStart(2, "0");
+    return `${mo}/${dy}/${d.getFullYear()} ${hh}:${mm}`;
+}
+
+function formatWhereFrom(entry: LoggedEntry): string {
+    const ch = entry.channelId ? stores.channel(entry.channelId) : undefined;
+    const guildId = entry.guildId ?? (typeof ch?.guild_id === "string" ? ch.guild_id : undefined);
+    const guild = guildId ? stores.guild(guildId) : undefined;
+    if (ch?.type === 1) return `From ${entry.author}'s DMs`;
+    if (ch?.type === 3 && ch?.name) return `From ${ch.name} Group DM`;
+    if (ch?.name && guild?.name) return `From ${ch.name} in ${guild.name}`;
+    if (ch?.name) return `From #${ch.name}`;
+    if (guild?.name) return `From ${guild.name}`;
+    return entry.channelId ? `From <#${entry.channelId}>` : "";
+}
+
+function isGroupStart(curr: LoggedEntry, prev: LoggedEntry | undefined): boolean {
+    if (!prev) return true;
+    if (curr.id === prev.id) return true;
+    if ((curr.authorId || curr.author) !== (prev.authorId || prev.author)) return true;
+    return Math.abs(curr.at - prev.at) >= 5 * 60_000;
+}
+
+function openLogsModal(filterOrQuery?: string | { channelId?: string; userId?: string; guildId?: string }): void {
+    let initialQuery = "";
+    if (typeof filterOrQuery === "string") {
+        initialQuery = filterOrQuery;
+    } else if (filterOrQuery) {
+        const parts: string[] = [];
+        if (filterOrQuery.guildId) parts.push(`server:${filterOrQuery.guildId}`);
+        if (filterOrQuery.channelId) parts.push(`channel:${filterOrQuery.channelId}`);
+        if (filterOrQuery.userId) parts.push(`user:${filterOrQuery.userId}`);
+        initialQuery = parts.join(" ");
     }
 
-    const ordered = settings.store.sortNewest ? [...source].reverse() : source;
-    const maxShow = Math.min(Math.max(Number(settings.store.messagesToDisplayAtOnceInLogs) || 25, 1), 50);
-    const lines = ordered.slice(0, maxShow).map(e => {
-        const ch = e.channelId ? stores.channel(e.channelId) : undefined;
-        const guild = e.guildId ? stores.guild(e.guildId) : undefined;
-        const where = settings.store.ShowWhereMessageIsFrom
-            ? ` (${guild?.name ? `${guild.name} / ` : ""}${ch?.name ? `#${ch.name}` : `<#${e.channelId}>`})`
-            : "";
-        const tag = e.ghostPing ? "ghost-ping" : e.kind;
-        return `[${tag}] ${e.author}${where}: ${e.content}`;
-    });
+    let currentTab: LogTab = "Deleted";
+    let query = initialQuery;
+    let sortNewest = Boolean(settings.store.sortNewest);
+    let numDisplayed = Math.max(Number(settings.store.messagesToDisplayAtOnceInLogs) || 100, 1);
 
-    const title = filter
-        ? `Message Logs (${source.length} matching / ${logs.length} total)`
-        : `Message Logs (${logs.length} total)`;
+    const getVisibleForState = () => {
+        const all = getLogs();
+        const queried = filterLogsByQuery(all, query);
+        const tabFiltered = queried.filter(e => {
+            if (currentTab === "Ghost Pinged") return Boolean(e.ghostPing);
+            if (currentTab === "Edited") return e.kind === "edited";
+            return e.kind === "deleted" && !e.ghostPing;
+        });
+        const ordered = sortNewest ? [...tabFiltered].reverse() : tabFiltered;
+        return {
+            allCount: all.length,
+            totalMatching: queried.length,
+            statusTotal: ordered.length,
+            visible: ordered.slice(0, numDisplayed),
+        };
+    };
 
-    ui.modals.confirm({
-        title,
-        body: lines.join("\n"),
-        confirmText: "Copy Logs JSON",
-        onConfirm() {
-            native.copyToClipboard?.(JSON.stringify(ordered, null, 2));
-            native.showToast?.(`Copied ${ordered.length} log entries to clipboard.`, "success");
+    const buildView = () => {
+        const { allCount, totalMatching, statusTotal, visible } = getVisibleForState();
+        const listChildren: Equicord.UiNode[] = [];
+
+        if (allCount === 0 || (totalMatching === 0 && !query.trim())) {
+            listChildren.push({
+                type: "stack",
+                gap: 10,
+                align: "center",
+                paddingY: 40,
+                children: [
+                    { type: "text", text: "Empty eh", size: 16, weight: 600, color: "text" },
+                    { type: "button", id: "mle-empty-import", label: "Import Logs", variant: "primary", action: "import-logs" },
+                ],
+            });
+        } else if (visible.length === 0) {
+            const suggestions: Record<LogTab, [string, string]> = {
+                "Deleted": ["Edited", "Ghost Pinged"],
+                "Edited": ["Ghost Pinged", "Deleted"],
+                "Ghost Pinged": ["Deleted", "Edited"],
+            };
+            const [nextTab, lastTab] = suggestions[currentTab];
+            listChildren.push({
+                type: "stack",
+                gap: 6,
+                align: "center",
+                paddingY: 40,
+                children: [
+                    { type: "text", text: `No results in ${currentTab}.`, size: 15, weight: 600, color: "text" },
+                    { type: "text", text: `Maybe try ${nextTab} or ${lastTab}`, size: 14, color: "muted" },
+                ],
+            });
+        } else {
+            for (let i = 0; i < visible.length; i++) {
+                const entry = visible[i];
+                const groupStart = isGroupStart(entry, visible[i - 1]);
+                const where = formatWhereFrom(entry);
+                const isDeleted = entry.kind === "deleted" || Boolean(entry.ghostPing);
+                const contentNodes: Equicord.UiNode[] = [];
+
+                if (entry.kind === "edited" && entry.content.includes(" -> ")) {
+                    const idx = entry.content.indexOf(" -> ");
+                    const before = entry.content.slice(0, idx);
+                    const after = entry.content.slice(idx + 4);
+                    if (before) {
+                        contentNodes.push({ type: "text", text: before, size: 13, color: "muted" });
+                    }
+                    contentNodes.push({ type: "text", text: after || "(empty)", size: 14, color: "text" });
+                } else {
+                    contentNodes.push({
+                        type: "text",
+                        text: entry.content || (entry.attachments?.length ? `[${entry.attachments.length} attachment(s)]` : "(empty)"),
+                        size: 14,
+                        color: isDeleted ? "danger" : "text",
+                    });
+                }
+
+                if (where) {
+                    contentNodes.push({
+                        type: "text",
+                        text: where,
+                        size: 13,
+                        color: "text",
+                    });
+                }
+
+                if (groupStart) {
+                    listChildren.push({
+                        type: "row",
+                        align: "start",
+                        gap: 12,
+                        paddingX: 8,
+                        paddingY: 6,
+                        radius: 6,
+                        hover: true,
+                        children: [
+                            { type: "avatar", userId: entry.authorId, name: entry.author, size: 40 },
+                            {
+                                type: "stack",
+                                gap: 3,
+                                flexGrow: 1,
+                                children: [
+                                    {
+                                        type: "row",
+                                        gap: 8,
+                                        align: "center",
+                                        children: [
+                                            { type: "text", text: entry.author, size: 15, weight: 600, color: isDeleted ? "#f26c6c" : "text" },
+                                            { type: "text", text: formatTimestamp(entry.at), size: 12, color: "muted" },
+                                        ],
+                                    },
+                                    ...contentNodes,
+                                ],
+                            },
+                        ],
+                    });
+                } else {
+                    listChildren.push({
+                        type: "row",
+                        align: "start",
+                        gap: 12,
+                        paddingX: 8,
+                        paddingY: 2,
+                        radius: 6,
+                        hover: true,
+                        children: [
+                            { type: "stack", width: 40, flexShrink: 0, children: [] },
+                            {
+                                type: "stack",
+                                gap: 3,
+                                flexGrow: 1,
+                                children: contentNodes,
+                            },
+                        ],
+                    });
+                }
+            }
+
+            if (visible.length < statusTotal) {
+                listChildren.push({
+                    type: "row",
+                    justify: "center",
+                    paddingY: 8,
+                    children: [
+                        { type: "button", id: "mle-load-more", label: "Load More", variant: "secondary", size: "small", action: "load-more" },
+                    ],
+                });
+            }
+        }
+
+        const body: Equicord.UiNode = {
+            type: "stack",
+            gap: 12,
+            children: [
+                {
+                    type: "tabs",
+                    active: currentTab,
+                    action: "tab",
+                    items: [
+                        { id: "Deleted", label: "Deleted" },
+                        { id: "Edited", label: "Edited" },
+                        { id: "Ghost Pinged", label: "Ghost Pinged" },
+                    ],
+                },
+                {
+                    type: "input",
+                    id: "mle-filter-input",
+                    value: query,
+                    placeholder: "Filter Messages",
+                    action: "filter",
+                },
+                {
+                    type: "scroll",
+                    id: "mle-messages-scroll",
+                    height: 340,
+                    gap: 4,
+                    paddingY: 4,
+                    children: listChildren,
+                },
+            ],
+        };
+
+        const footer: Equicord.CustomModalFooterButton[] = [
+            {
+                id: "mle-sort",
+                label: `Sort ${sortNewest ? "Oldest First" : "Newest First"}`,
+                variant: "secondary",
+                action: "toggle-sort",
+            },
+            {
+                id: "mle-clear-visible",
+                label: "Clear Visible Logs",
+                variant: "danger_secondary",
+                disabled: visible.length === 0,
+                action: "clear-visible",
+            },
+            {
+                id: "mle-clear-all",
+                label: "Clear All Logs",
+                variant: "danger",
+                disabled: allCount === 0,
+                action: "clear-all",
+            },
+        ];
+
+        return { body, footer };
+    };
+
+    const initial = buildView();
+    const modal = ui.modals.open({
+        title: "",
+        size: "lg",
+        body: initial.body,
+        footer: initial.footer,
+        onAction(action, value) {
+            if (action.startsWith("tab:")) {
+                const next = action.slice(4) as LogTab;
+                if (next === "Deleted" || next === "Edited" || next === "Ghost Pinged") {
+                    currentTab = next;
+                    numDisplayed = Math.max(Number(settings.store.messagesToDisplayAtOnceInLogs) || 100, 1);
+                    modal.update(buildView());
+                }
+                return;
+            }
+            if (action === "filter") {
+                query = String(value ?? "");
+                modal.update(buildView());
+                return;
+            }
+            if (action === "toggle-sort") {
+                sortNewest = !sortNewest;
+                settings.store.sortNewest = sortNewest;
+                modal.update(buildView());
+                return;
+            }
+            if (action === "load-more") {
+                numDisplayed += Math.max(Number(settings.store.messagesToDisplayAtOnceInLogs) || 100, 1);
+                modal.update(buildView());
+                return;
+            }
+            if (action === "import-logs") {
+                void handleImportLogs().then(() => modal.update(buildView()));
+                return;
+            }
+            if (action === "clear-visible") {
+                const { visible } = getVisibleForState();
+                if (!visible.length) return;
+                const ids = new Set(visible.map(e => `${e.id}:${e.kind}:${e.at}`));
+                const next = getLogs().filter(e => !ids.has(`${e.id}:${e.kind}:${e.at}`));
+                saveLogs(next);
+                native.showToast?.(`Cleared ${visible.length} visible log(s).`, "success");
+                modal.update(buildView());
+                return;
+            }
+            if (action === "clear-all") {
+                storage.set(LOGS_KEY, []);
+                recentCache.clear();
+                loggedDeletedIds.clear();
+                native.showToast?.("Cleared all message logs.", "success");
+                modal.update(buildView());
+            }
         },
     });
 }
@@ -648,6 +921,7 @@ const settings = definePluginSettings({
 });
 
 function handleDeleteId(id: string, channelId?: string): void {
+    if (loggedDeletedIds.has(id)) return;
     let prev = recentCache.get(id);
     if (!prev && channelId) {
         const fromStore = stores.message(channelId, id);
@@ -655,6 +929,11 @@ function handleDeleteId(id: string, channelId?: string): void {
     }
     if (!prev) return;
     if (shouldIgnore(prev, prev.mentionsMe)) return;
+    loggedDeletedIds.add(id);
+    if (loggedDeletedIds.size > 4000) {
+        const oldest = loggedDeletedIds.values().next().value;
+        if (oldest !== undefined) loggedDeletedIds.delete(oldest);
+    }
 
     const savedAttachments = filterAllowedAttachments(prev.attachments);
     appendLog({
@@ -710,165 +989,205 @@ definePlugin({
             );
         }
 
+        const buildSubmenu = (scopes: readonly ("server" | "channel" | "user")[], includeMessageActions = false): Equicord.ContextMenuChildItem[] => {
+            const items: Equicord.ContextMenuChildItem[] = [
+                {
+                    id: "mle-open-logs",
+                    label: "Open Logs",
+                    onClick() {
+                        openLogsModal("");
+                    },
+                },
+            ];
+            if (scopes.includes("user")) {
+                items.push({
+                    id: "mle-open-user-logs",
+                    label: "Open Logs For User",
+                    requires: "user",
+                    onClick(event) {
+                        openLogsModal(event.userId ? `user:${event.userId}` : "");
+                    },
+                });
+            }
+            if (scopes.includes("server")) {
+                items.push({
+                    id: "mle-open-server-logs",
+                    label: "Open Logs For Server",
+                    requires: "guild",
+                    onClick(event) {
+                        openLogsModal(event.guildId ? `server:${event.guildId}` : "");
+                    },
+                });
+            }
+            if (scopes.includes("channel")) {
+                items.push({
+                    id: "mle-open-channel-logs",
+                    label: "Open Logs For Channel",
+                    requires: "channel",
+                    onClick(event) {
+                        openLogsModal(event.channelId ? `channel:${event.channelId}` : "");
+                    },
+                });
+            }
+
+            items.push({ type: "separator" });
+
+            if (scopes.includes("user")) {
+                items.push(
+                    {
+                        id: "mle-blacklist-user",
+                        label: "Blacklist User",
+                        requires: "user",
+                        onClick(event) {
+                            if (!event.userId) return;
+                            const res = toggleListId("blacklistedIds", event.userId);
+                            native.showToast?.(`User ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
+                        },
+                    },
+                    {
+                        id: "mle-whitelist-user",
+                        label: "Whitelist User",
+                        requires: "user",
+                        onClick(event) {
+                            if (!event.userId) return;
+                            const res = toggleListId("whitelistedIds", event.userId);
+                            native.showToast?.(`User ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
+                        },
+                    },
+                );
+            }
+            if (scopes.includes("server")) {
+                items.push(
+                    {
+                        id: "mle-blacklist-server",
+                        label: "Blacklist Server",
+                        requires: "guild",
+                        onClick(event) {
+                            if (!event.guildId) return;
+                            const res = toggleListId("blacklistedIds", event.guildId);
+                            native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
+                        },
+                    },
+                    {
+                        id: "mle-whitelist-server",
+                        label: "Whitelist Server",
+                        requires: "guild",
+                        onClick(event) {
+                            if (!event.guildId) return;
+                            const res = toggleListId("whitelistedIds", event.guildId);
+                            native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
+                        },
+                    },
+                );
+            }
+            if (scopes.includes("channel")) {
+                items.push(
+                    {
+                        id: "mle-blacklist-channel",
+                        label: "Blacklist Channel",
+                        requires: "channel",
+                        onClick(event) {
+                            if (!event.channelId) return;
+                            const res = toggleListId("blacklistedIds", event.channelId);
+                            native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
+                        },
+                    },
+                    {
+                        id: "mle-whitelist-channel",
+                        label: "Whitelist Channel",
+                        requires: "channel",
+                        onClick(event) {
+                            if (!event.channelId) return;
+                            const res = toggleListId("whitelistedIds", event.channelId);
+                            native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
+                        },
+                    },
+                );
+            }
+
+            if (includeMessageActions) {
+                items.push(
+                    { type: "separator" },
+                    {
+                        id: "mle-remove-message",
+                        label: "Remove Message (Permanent)",
+                        danger: true,
+                        requires: "message",
+                        onClick(event) {
+                            if (!event.messageId) return;
+                            const removed = removePermanentLog(event.messageId);
+                            native.showToast?.(
+                                removed > 0 ? `Permanently removed ${removed} log entry(ies).` : "No saved log entry found for this message.",
+                                removed > 0 ? "success" : "info",
+                            );
+                        },
+                    },
+                );
+                if (settings.store.hideMessageFromMessageLoggers) {
+                    items.push({
+                        id: "mle-hide-from-loggers",
+                        label: "Delete Message (Hide From Message Loggers)",
+                        danger: true,
+                        requires: "message",
+                        async onClick(event) {
+                            if (!event.channelId || !event.messageId) return;
+                            const myId = stores.me()?.id;
+                            const existing = stores.message(event.channelId, event.messageId);
+                            if (myId && existing?.author?.id && existing.author.id !== myId) {
+                                native.showToast?.("You can only hide your own messages from message loggers.", "warning");
+                                return;
+                            }
+                            try {
+                                await RestAPI.del({ url: `/channels/${event.channelId}/messages/${event.messageId}` });
+                                await RestAPI.post({
+                                    url: `/channels/${event.channelId}/messages`,
+                                    body: {
+                                        content: settings.store.hideMessageFromMessageLoggersDeletedMessage || "redacted eh",
+                                        tts: false,
+                                        nonce: event.messageId,
+                                    },
+                                });
+                                native.showToast?.("Deleted and replaced message via nonce.", "success");
+                            } catch {
+                                native.showToast?.("Failed to hide message from message loggers.", "danger");
+                            }
+                        },
+                    });
+                }
+            }
+            return items;
+        };
+
         cleanups.push(
             ui.contextMenus.add("channel-context", {
-                id: "mle-open-channel-logs",
-                icon: "icons/PaperClock.svg",
-                label: "Open Logs For Channel",
-                onClick(event) {
-                    if (event.channelId) openLogsModal({ channelId: event.channelId });
-                },
-            }),
-            ui.contextMenus.add("channel-context", {
-                id: "mle-blacklist-channel",
-                icon: "icons/Filter.svg",
-                label: "Toggle Channel Blacklist (MessageLogger)",
-                onClick(event) {
-                    if (!event.channelId) return;
-                    const res = toggleListId("blacklistedIds", event.channelId);
-                    native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
-                },
-            }),
-            ui.contextMenus.add("channel-context", {
-                id: "mle-whitelist-channel",
-                icon: "icons/ListView.svg",
-                label: "Toggle Channel Whitelist (MessageLogger)",
-                onClick(event) {
-                    if (!event.channelId) return;
-                    const res = toggleListId("whitelistedIds", event.channelId);
-                    native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
-                },
-            }),
-            ui.contextMenus.add("user-context", {
-                id: "mle-open-user-logs",
-                icon: "icons/PaperClock.svg",
-                label: "Open Logs For User",
-                onClick(event) {
-                    if (event.userId) openLogsModal({ userId: event.userId });
-                },
-            }),
-            ui.contextMenus.add("user-context", {
-                id: "mle-blacklist-user",
-                icon: "icons/Filter.svg",
-                label: "Toggle User Blacklist (MessageLogger)",
-                onClick(event) {
-                    if (!event.userId) return;
-                    const res = toggleListId("blacklistedIds", event.userId);
-                    native.showToast?.(`User ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
-                },
-            }),
-            ui.contextMenus.add("user-context", {
-                id: "mle-whitelist-user",
-                icon: "icons/ListView.svg",
-                label: "Toggle User Whitelist (MessageLogger)",
-                onClick(event) {
-                    if (!event.userId) return;
-                    const res = toggleListId("whitelistedIds", event.userId);
-                    native.showToast?.(`User ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
-                },
+                id: "message-logger",
+                label: "Message Logger",
+                separatorBefore: true,
+                children: buildSubmenu(["server", "channel"]),
             }),
             ui.contextMenus.add("guild-context", {
-                id: "mle-open-guild-logs",
-                icon: "icons/PaperClock.svg",
-                label: "Open Logs For Server",
-                onClick(event) {
-                    if (event.guildId) openLogsModal({ guildId: event.guildId });
-                },
+                id: "message-logger",
+                label: "Message Logger",
+                separatorBefore: true,
+                children: buildSubmenu(["server"]),
             }),
-            ui.contextMenus.add("guild-context", {
-                id: "mle-blacklist-guild",
-                icon: "icons/Filter.svg",
-                label: "Toggle Server Blacklist (MessageLogger)",
-                onClick(event) {
-                    if (!event.guildId) return;
-                    const res = toggleListId("blacklistedIds", event.guildId);
-                    native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
-                },
-            }),
-            ui.contextMenus.add("guild-context", {
-                id: "mle-whitelist-guild",
-                icon: "icons/ListView.svg",
-                label: "Toggle Server Whitelist (MessageLogger)",
-                onClick(event) {
-                    if (!event.guildId) return;
-                    const res = toggleListId("whitelistedIds", event.guildId);
-                    native.showToast?.(`Server ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
-                },
+            ui.contextMenus.add("user-context", {
+                id: "message-logger",
+                label: "Message Logger",
+                separatorBefore: true,
+                children: buildSubmenu(["user"]),
             }),
             ui.contextMenus.add("gdm-context", {
-                id: "mle-open-gdm-logs",
-                icon: "icons/PaperClock.svg",
-                label: "Open Logs For Channel",
-                onClick(event) {
-                    if (event.channelId) openLogsModal({ channelId: event.channelId });
-                },
-            }),
-            ui.contextMenus.add("gdm-context", {
-                id: "mle-blacklist-gdm",
-                icon: "icons/Filter.svg",
-                label: "Toggle Channel Blacklist (MessageLogger)",
-                onClick(event) {
-                    if (!event.channelId) return;
-                    const res = toggleListId("blacklistedIds", event.channelId);
-                    native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger blacklist.`, "info");
-                },
-            }),
-            ui.contextMenus.add("gdm-context", {
-                id: "mle-whitelist-gdm",
-                icon: "icons/ListView.svg",
-                label: "Toggle Channel Whitelist (MessageLogger)",
-                onClick(event) {
-                    if (!event.channelId) return;
-                    const res = toggleListId("whitelistedIds", event.channelId);
-                    native.showToast?.(`Channel ${res === "added" ? "added to" : "removed from"} MessageLogger whitelist.`, "info");
-                },
+                id: "message-logger",
+                label: "Message Logger",
+                separatorBefore: true,
+                children: buildSubmenu(["channel"]),
             }),
             ui.contextMenus.add("message", {
-                id: "mle-remove-message",
-                icon: "icons/Trash.svg",
-                label: "Remove Message Log (Permanent)",
-                danger: true,
-                onClick(event) {
-                    if (!event.messageId) return;
-                    const removed = removePermanentLog(event.messageId);
-                    native.showToast?.(
-                        removed > 0 ? `Permanently removed ${removed} log entry(ies).` : "No saved log entry found for this message.",
-                        removed > 0 ? "success" : "info",
-                    );
-                },
-            }),
-            ui.contextMenus.add("message", {
-                id: "mle-hide-from-loggers",
-                icon: "icons/EyeSlash.svg",
-                label: "Delete Message (Hide From Message Loggers)",
-                danger: true,
-                async onClick(event) {
-                    if (!settings.store.hideMessageFromMessageLoggers) {
-                        native.showToast?.("Enable 'hideMessageFromMessageLoggers' in MessageLoggerEnhanced settings first.", "warning");
-                        return;
-                    }
-                    if (!event.channelId || !event.messageId) return;
-                    const myId = stores.me()?.id;
-                    const existing = stores.message(event.channelId, event.messageId);
-                    if (myId && existing?.author?.id && existing.author.id !== myId) {
-                        native.showToast?.("You can only hide your own messages from message loggers.", "warning");
-                        return;
-                    }
-                    try {
-                        await RestAPI.del({ url: `/channels/${event.channelId}/messages/${event.messageId}` });
-                        await RestAPI.post({
-                            url: `/channels/${event.channelId}/messages`,
-                            body: {
-                                content: settings.store.hideMessageFromMessageLoggersDeletedMessage || "redacted eh",
-                                tts: false,
-                                nonce: event.messageId,
-                            },
-                        });
-                        native.showToast?.("Deleted and replaced message via nonce.", "success");
-                    } catch {
-                        native.showToast?.("Failed to hide message from message loggers.", "danger");
-                    }
-                },
+                id: "message-logger",
+                label: "Message Logger",
+                separatorBefore: true,
+                children: buildSubmenu(["user", "channel"], true),
             }),
         );
     },
@@ -876,6 +1195,7 @@ definePlugin({
     stop() {
         while (cleanups.length) cleanups.pop()?.();
         recentCache.clear();
+        loggedDeletedIds.clear();
         currentChannelId = null;
     },
 
@@ -883,6 +1203,26 @@ definePlugin({
         if (req.method !== "GET") return;
         const m = req.url.match(/^\/channels\/(\d+)\/messages(?:\?|$)/);
         if (m) currentChannelId = m[1];
+    },
+
+    gatewayBefore: {
+        MESSAGE_DELETE(data: Record<string, any>) {
+            const id = data?.id ? String(data.id) : "";
+            const channelId = typeof data?.channel_id === "string" ? data.channel_id : undefined;
+            if (id) handleDeleteId(id, channelId);
+            // Never drop here; base MessageLogger owns drop vs pass.
+        },
+        "equicord:local-message-delete"(data: { id?: string; channelId?: string }) {
+            if (typeof data?.id === "string") {
+                handleDeleteId(data.id, data.channelId);
+            }
+        },
+        MESSAGE_DELETE_BULK(data: { ids?: string[]; channel_id?: string }) {
+            if (!Array.isArray(data?.ids)) return;
+            for (const id of data.ids) {
+                if (typeof id === "string") handleDeleteId(id, data.channel_id);
+            }
+        },
     },
 
     gateway: {
@@ -928,18 +1268,25 @@ definePlugin({
             if (!prev || typeof data?.content !== "string" || data.content === prev.content) return;
             if (shouldIgnore(prev, prev.mentionsMe)) return;
 
+            // Strip inline diff prefix appended by base MessageLogger so edit logs store clean before/after text.
+            const cleanNew = data.content
+                .split("\n")
+                .filter((line: string) => !(line.startsWith("-# ") && line.endsWith(" (edited)")))
+                .join("\n") || data.content;
+            if (cleanNew === prev.content) return;
+
             appendLog({
                 id,
                 channelId: prev.channelId,
                 guildId: prev.guildId,
                 authorId: prev.authorId,
                 author: prev.author,
-                content: `${prev.content} -> ${data.content}`,
+                content: `${prev.content} -> ${cleanNew}`,
                 kind: "edited",
                 ...(prev.hasEmbeds ? { hasEmbeds: true } : {}),
                 at: Date.now(),
             });
-            prev.content = data.content;
+            prev.content = cleanNew;
         },
         MESSAGE_DELETE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";

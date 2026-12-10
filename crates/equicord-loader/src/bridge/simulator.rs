@@ -607,7 +607,8 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
     });
     let _ = mirror.dispatch("MESSAGE_CREATE", rich_msg.clone());
     let mut rich_msg_2 = rich_msg;
-    rich_msg_2["id"] = json!("m_rich_2");
+    let rich_msg_2_id: u64 = 900_000_000_000_000_002;
+    rich_msg_2["id"] = json!(rich_msg_2_id.to_string());
     let enriched = mirror.dispatch("MESSAGE_CREATE", rich_msg_2);
     assert!(!enriched.dropped);
     assert!(enriched.data()["attachments"][0]["proxy_url"].as_str().unwrap().contains("animated=true"));
@@ -616,20 +617,39 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
     assert_eq!(enriched.data()["sticker_items"][0]["id"], "777");
     assert!(enriched.data()["content"].as_str().unwrap().contains("Blocked Sticker. ID: 666"));
 
-    // MessageLogger: edit keeps history inline, delete is dropped so Phoenix keeps the message!
+    // MessageLogger: edit records structured GPUI edit history without mangling markdown content,
+    // and delete is dropped so Phoenix keeps the message and marks it deleted natively!
     let edited = mirror.dispatch(
         "MESSAGE_UPDATE",
-        json!({ "id": "m_rich_2", "channel_id": "1001", "content": "updated text", "attachments": [] }),
+        json!({ "id": rich_msg_2_id.to_string(), "channel_id": "1001", "content": "updated text", "attachments": [] }),
     );
     assert!(!edited.dropped);
-    assert!(edited.data()["content"].as_str().unwrap().contains("updated text"));
-    assert!(edited.data()["content"].as_str().unwrap().contains("check this out"));
+    assert_eq!(edited.data()["content"], "updated text");
+    let ml_ov = crate::api::state::message_override(rich_msg_2_id).expect("MessageLogger edit override");
+    assert!(
+        ml_ov
+            .edit_lines
+            .iter()
+            .flat_map(|l| l.segments.iter())
+            .any(|s| s.text.contains("check this out")),
+        "expected structured edit history to preserve original text, got {:?}",
+        ml_ov.edit_lines
+    );
 
-    let deleted = mirror.dispatch("MESSAGE_DELETE", json!({ "id": "m_rich_2", "channel_id": "1001" }));
+    let deleted = mirror.dispatch(
+        "MESSAGE_DELETE",
+        json!({ "id": rich_msg_2_id.to_string(), "channel_id": "1001" }),
+    );
     assert!(deleted.dropped, "MessageLogger should drop MESSAGE_DELETE");
     assert!(
-        mirror.client_messages["1001"].iter().any(|m| m["id"] == "m_rich_2"),
+        mirror.client_messages["1001"]
+            .iter()
+            .any(|m| m["id"] == rich_msg_2_id.to_string()),
         "Phoenix client state should still hold the deleted message"
+    );
+    assert!(
+        crate::api::state::message_override(rich_msg_2_id).is_some_and(|ov| ov.deleted),
+        "MessageLogger should mark deleted row natively"
     );
 
     // 3. OnePingPerDM across wire-level DM stream + REST ack reset:

@@ -78,19 +78,83 @@ declare namespace Equicord {
         default?: T;
     }
 
+    interface UiBoxStyle {
+        width?: number;
+        height?: number;
+        minWidth?: number;
+        minHeight?: number;
+        maxWidth?: number;
+        maxHeight?: number;
+        flexGrow?: number;
+        flexShrink?: number;
+        padding?: number;
+        paddingX?: number;
+        paddingY?: number;
+        radius?: number;
+        background?: string;
+        activeBackground?: string;
+        border?: boolean;
+        borderTop?: boolean;
+        borderRight?: boolean;
+        borderBottom?: boolean;
+        borderLeft?: boolean;
+        borderColor?: string;
+        overflowHidden?: boolean;
+        active?: boolean;
+        hover?: boolean;
+        action?: string;
+    }
+
     type UiNode =
-        | { type: "stack"; gap?: number; children: UiNode[]; }
-        | { type: "row"; gap?: number; wrap?: boolean; justify?: "start" | "between" | "end"; children: UiNode[]; }
-        | { type: "card"; gap?: number; padding?: number; bordered?: boolean; children: UiNode[]; }
-        | { type: "divider"; }
+        | (UiBoxStyle & { type: "stack"; gap?: number; align?: "start" | "center" | "end" | "stretch"; justify?: "start" | "between" | "center" | "end"; children: UiNode[]; })
+        | (UiBoxStyle & { type: "row"; gap?: number; wrap?: boolean; align?: "start" | "center" | "end" | "stretch"; justify?: "start" | "between" | "around" | "center" | "end"; children: UiNode[]; })
+        | { type: "scroll"; id?: string; gap?: number; height?: number; maxHeight?: number; width?: number; flexGrow?: number; padding?: number; paddingX?: number; paddingY?: number; children: UiNode[]; }
+        | { type: "tabs"; items: readonly { id: string; label: string; }[]; active: string; action?: string; }
+        | (UiBoxStyle & { type: "card"; gap?: number; padding?: number; bordered?: boolean; children: UiNode[]; })
+        | { type: "divider"; vertical?: boolean; height?: number; }
         | { type: "heading"; title: string; description?: string; }
-        | { type: "text"; text: string; size?: number; weight?: number; color?: "text" | "muted" | "danger" | "link"; width?: number; }
+        | { type: "text"; text: string; size?: number; weight?: number; color?: "text" | "muted" | "danger" | "positive" | "brand" | "link" | "warn" | string; width?: number; flexGrow?: number; }
+        | { type: "dot"; color?: string; size?: number; }
+        | { type: "badge"; text: string; color?: string; bg?: string; }
+        | { type: "avatar"; userId?: string; name?: string; size?: number; fallbackColor?: string; }
+        | { type: "perm_icon"; state: "allowed" | "denied"; }
+        | { type: "info_icon"; id?: string; tooltip?: string; }
+        | { type: "image"; src: string; size?: number; radius?: number; }
         | { type: "notice"; icon?: string; color?: "info" | "warn" | "danger"; text: string; }
         | { type: "input"; id: string; value: string; placeholder?: string; action: string; }
         | { type: "select"; id: string; value: string; disabled?: boolean; grow?: boolean; options: readonly { label: string; value: string; }[]; action: string; }
         | { type: "switch"; id: string; label: string; description?: string; value: boolean; disabled?: boolean; action: string; }
-        | { type: "icon"; icon: string; size?: number; color?: "default" | "brand" | "danger" | "positive" | "muted"; active?: boolean; }
-        | { type: "button"; id: string; label: string; tooltip?: string; icon?: string; active?: boolean; color?: "default" | "brand" | "danger" | "positive" | "muted"; variant?: "primary" | "secondary" | "danger" | "danger_secondary" | "positive"; size?: "small" | "medium"; disabled?: boolean; action: string; };
+        | { type: "icon"; icon: string; size?: number; color?: "default" | "brand" | "danger" | "positive" | "muted" | string; active?: boolean; }
+        | { type: "button"; id: string; label: string; tooltip?: string; icon?: string; active?: boolean; color?: "default" | "brand" | "danger" | "positive" | "muted"; variant?: "primary" | "secondary" | "danger" | "danger_secondary" | "positive" | "critical-primary" | "critical-secondary"; size?: "small" | "medium"; disabled?: boolean; action: string; };
+
+    interface CustomModalFooterButton {
+        id?: string;
+        label: string;
+        variant?: "primary" | "secondary" | "danger" | "danger_secondary" | "positive" | "critical-primary" | "critical-secondary";
+        icon?: string;
+        disabled?: boolean;
+        action: string;
+    }
+
+    interface CustomModalHandle {
+        readonly id: number;
+        readonly native: boolean;
+        update(next: { title?: string; size?: "sm" | "md" | "lg" | "xl"; body?: UiNode; footer?: CustomModalFooterButton[]; }): boolean;
+        close(): boolean;
+    }
+
+    interface ContextMenuChildItem {
+        type?: "separator";
+        separator?: boolean;
+        id?: string;
+        label?: string;
+        danger?: boolean;
+        disabled?: boolean;
+        checked?: boolean;
+        radio?: boolean;
+        requires?: "guild" | "channel" | "user" | "message" | "message-deleted" | "message-history" | "message-edits" | "message-diff";
+        onClick?: (event: UiClickEvent) => void;
+    }
 
     interface ComponentOption extends OptionBase<null> {
         type: "component";
@@ -468,8 +532,35 @@ declare const equicord: {
     /** Unified generic UI extension points registry (context menus, message/chat/header/user-area slots). */
     readonly ui: {
         readonly contextMenus: {
-            add(navId: string, item: { id?: string; label: string; subtext?: string; icon?: string; danger?: boolean; disabled?: boolean; onClick?: (event: Equicord.UiClickEvent) => void; [k: string]: any; }): () => void;
-            update(navId: string, id: string, patch: { label?: string; subtext?: string; icon?: string; danger?: boolean; disabled?: boolean; [k: string]: any; }): boolean;
+            add(navId: string, item: {
+                id?: string;
+                label: string;
+                subtext?: string;
+                icon?: string;
+                danger?: boolean;
+                disabled?: boolean;
+                checked?: boolean;
+                radio?: boolean;
+                after?: string | readonly string[];
+                before?: string | readonly string[];
+                separatorBefore?: boolean;
+                requires?: "guild" | "channel" | "user" | "message" | "message-deleted" | "message-history" | "message-edits" | "message-diff";
+                labelWhenDiffDisabled?: string;
+                nativeIcon?: "history" | "eye";
+                children?: readonly Equicord.ContextMenuChildItem[];
+                onClick?: (event: Equicord.UiClickEvent) => void;
+                [k: string]: any;
+            }): () => void;
+            update(navId: string, id: string, patch: {
+                label?: string;
+                subtext?: string;
+                icon?: string;
+                danger?: boolean;
+                disabled?: boolean;
+                checked?: boolean;
+                children?: readonly Equicord.ContextMenuChildItem[];
+                [k: string]: any;
+            }): boolean;
             remove(navId: string, id: string): boolean;
             list(navId?: string): Equicord.UiExtensionEntry[];
         };
@@ -486,6 +577,14 @@ declare const equicord: {
         readonly modals: {
             alert(title: string | { title: string; body?: string; message?: string; }, body?: string): boolean;
             confirm(options: string | { title?: string; body?: string; message?: string; confirmText?: string; onConfirm?: (event: { id: number; owner: string; }) => void; }): { id: number; native: boolean; };
+            open(options: {
+                title?: string;
+                size?: "sm" | "md" | "lg" | "xl";
+                body: Equicord.UiNode;
+                footer?: readonly Equicord.CustomModalFooterButton[];
+                onAction?: (action: string, value?: string) => void;
+                onClose?: () => void;
+            }): Equicord.CustomModalHandle;
             open(options: string | { title?: string; body?: string; message?: string; confirmText?: string; onConfirm?: (event: { id: number; owner: string; }) => void; }): boolean | { id: number; native: boolean; };
         };
         list(slot?: string, target?: string): Equicord.UiExtensionEntry[];

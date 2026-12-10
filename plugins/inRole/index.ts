@@ -90,7 +90,7 @@ function getRolesMap(guildId: string): Map<string, string> {
     return roles ?? new Map<string, string>();
 }
 
-function getMembersInRole(guildId: string, roleId: string): string[] {
+function getMembersInRole(guildId: string, roleId: string): Array<{ id: string; name: string }> {
     let members = guildMembers.get(guildId);
     if (!members) {
         const g = stores.guild(guildId);
@@ -98,10 +98,10 @@ function getMembersInRole(guildId: string, roleId: string): string[] {
         members = guildMembers.get(guildId);
     }
     if (!members) return [];
-    const found: string[] = [];
-    for (const member of members.values()) {
+    const found: Array<{ id: string; name: string }> = [];
+    for (const [uid, member] of members.entries()) {
         if (roleId === guildId || member.roles.includes(roleId)) {
-            found.push(member.name);
+            found.push({ id: uid, name: member.name });
         }
     }
     return found;
@@ -113,15 +113,65 @@ function showRoleMembers(guildId: string, roleId: string, useModal: boolean): vo
     const found = getMembersInRole(guildId, roleId);
 
     if (useModal) {
-        const body = found.length > 0
-            ? found.join("\n")
-            : "Looks like no online cached members with that role were found. Try scrolling down on your member list to cache more users!";
-        ui.modals.alert(`Members of @${roleName} (${found.length})`, body);
+        const listChildren: Equicord.UiNode[] = found.length > 0
+            ? found.map(m => ({
+                type: "row",
+                align: "center",
+                gap: 10,
+                paddingX: 10,
+                paddingY: 6,
+                radius: 6,
+                hover: true,
+                action: `copy:${m.id}`,
+                children: [
+                    { type: "avatar", userId: m.id, name: m.name, size: 32 },
+                    {
+                        type: "stack",
+                        gap: 1,
+                        flexGrow: 1,
+                        children: [
+                            { type: "text", text: m.name, size: 14, weight: 600, color: "text" },
+                            { type: "text", text: m.id, size: 12, color: "muted" },
+                        ],
+                    },
+                ],
+            }))
+            : [{
+                type: "stack",
+                align: "center",
+                paddingY: 32,
+                children: [{
+                    type: "text",
+                    text: "Looks like no online cached members with that role were found. Try scrolling down on your member list to cache more users!",
+                    size: 14,
+                    color: "muted",
+                }],
+            }];
+
+        ui.modals.open({
+            title: `Members of @${roleName} (${found.length})`,
+            size: "md",
+            body: {
+                type: "scroll",
+                id: "inrole-members",
+                maxHeight: 400,
+                gap: 4,
+                paddingY: 4,
+                children: listChildren,
+            },
+            onAction(action) {
+                if (action.startsWith("copy:")) {
+                    const uid = action.slice(5);
+                    native.copyToClipboard?.(uid);
+                    native.showToast?.(`Copied user ID ${uid}`, "success");
+                }
+            },
+        });
         return;
     }
 
     const preview = found.length > 0
-        ? found.slice(0, 12).join(", ") + (found.length > 12 ? ` (+${found.length - 12} more)` : "")
+        ? found.slice(0, 12).map(m => m.name).join(", ") + (found.length > 12 ? ` (+${found.length - 12} more)` : "")
         : "none cached";
     native.showToast?.(`Members in @${roleName} (${found.length}): ${preview}`);
 }

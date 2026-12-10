@@ -28,6 +28,7 @@ static SEND_FAIL: AtomicU8 = AtomicU8::new(0);
 static POST_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static POST_NONCE: AtomicUsize = AtomicUsize::new(0);
 static SEND_BYTES: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_DELETE: AtomicUsize = AtomicUsize::new(0);
 static BODY: AtomicUsize = AtomicUsize::new(0);
 static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
 static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
@@ -878,6 +879,134 @@ fn post_poll(
     Ok((start, lookup, index, channel, nonce))
 }
 
+extern "C-unwind" fn local_delete_detour(client: usize, channel_id: u64, message_id: u64) {
+    let keep = catch_unwind(AssertUnwindSafe(|| {
+        let data = json!({
+            "channelId": channel_id.to_string(),
+            "id": message_id.to_string(),
+        });
+        matches!(
+            gateway::local("equicord:local-message-delete", data.to_string()),
+            Some(Verdict::Drop)
+        )
+    }))
+    .unwrap_or(false);
+    if keep {
+        return;
+    }
+    let original: extern "C-unwind" fn(usize, u64, u64) =
+        unsafe { std::mem::transmute(LOCAL_DELETE.load(Ordering::Acquire)) };
+    original(client, channel_id, message_id);
+}
+
+// Locate Phoenix's `Client::delete_message_locally(client, channel_id, message_id)` called
+// by the `delete_message` op right after `DELETE /channels/{id}/messages/{id}` completes.
+// Zero hex byte patterns: anchors on the `/channels/.../messages/` route string, finds the
+// enclosing op function that passes `DELETE_METHOD` (4) in `x1`, and resolves its repeated
+// local-delete callee.
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn locate_local_delete(image: &Image, _send_bytes: usize) -> Result<usize, String> {
+    if !image.arm64 {
+        return Err("local_delete locator is ARM64-only".to_owned());
+    }
+    let mut route_addrs = Vec::new();
+    for at in image.find(b"/messages/") {
+        // Check if `/channels/` immediately precedes `/messages/` (e.g. `\x0a/channels/\x0a/messages/`).
+        let base = at.saturating_sub(16);
+        let Some(window) = image.read(base, (at - base) + 10) else {
+            continue;
+        };
+        if let Some(ch_pos) = window.windows(10).position(|w| w == b"/channels/") {
+            let start = base + ch_pos;
+            route_addrs.push(start);
+            if start > 0 {
+                route_addrs.push(start - 1);
+            }
+        }
+    }
+    route_addrs.sort_unstable();
+    route_addrs.dedup();
+
+    let mut delete_polls = Vec::new();
+    for addr in route_addrs {
+        for site in image.lea_refs(addr) {
+            let Some((from, to)) = image.function_bounds(site) else {
+                continue;
+            };
+            // Verify this function loads `x1 = &DELETE_METHOD` (byte `4`) right before a `bl`.
+            let insns = decoded_arm64(image, from, to);
+            let mut has_delete_method = false;
+            for i in 0..insns.len() {
+                if let Ins::Adrp { rd: 1, page } = insns[i].2 {
+                    for &(_, word, next) in insns[i + 1..].iter().take(6) {
+                        if let Ins::Add {
+                            rd: 1,
+                            rn: 1,
+                            imm,
+                            flags: false,
+                        } = next
+                        {
+                            let ptr = page.wrapping_add(imm as usize);
+                            if image.read(ptr, 1) == Some(&[DELETE_METHOD]) {
+                                has_delete_method = true;
+                            }
+                            break;
+                        }
+                        if arm64::writes_gpr(word, 1) {
+                            break;
+                        }
+                    }
+                    if has_delete_method {
+                        break;
+                    }
+                }
+            }
+            if has_delete_method {
+                delete_polls.push((from, to));
+            }
+        }
+    }
+    delete_polls.sort_unstable();
+    delete_polls.dedup();
+    if delete_polls.is_empty() {
+        return Err("messages: delete_message op not found".to_owned());
+    }
+
+    let mut candidates = Vec::new();
+    for (from, to) in delete_polls {
+        let mut counts = std::collections::HashMap::<usize, usize>::new();
+        for (_, target) in image.calls_in(from, to) {
+            *counts.entry(target).or_insert(0) += 1;
+        }
+        for (callee, count) in counts {
+            if count < 2 {
+                continue;
+            }
+            let Some((cs, ce)) = image.function_bounds(callee) else {
+                continue;
+            };
+            if cs != callee || !(0x80..=0x240).contains(&(ce - cs)) {
+                continue;
+            }
+            let insns = decoded_arm64(image, cs, ce);
+            let has_0xb = insns.iter().any(|&(_, _, ins)| matches!(ins, Ins::Mov { imm: 0xb, .. }));
+            let has_9 = insns.iter().any(|&(_, _, ins)| matches!(ins, Ins::Mov { imm: 9, .. }));
+            if has_0xb && has_9 && image.calls_in(cs, ce).len() >= 5 {
+                candidates.push(callee);
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    match candidates[..] {
+        [target] => Ok(target),
+        _ => Err(format!(
+            "messages: delete_message_locally not unique ({} matches)",
+            candidates.len()
+        )),
+    }
+}
+
 pub fn install(image: &Image) -> String {
     let (poll_at, create_at, channel) = match locate(image) {
         Ok(found) => found,
@@ -915,17 +1044,27 @@ pub fn install(image: &Image) -> String {
         let _ = LAYOUT.set(layout);
         hooks.push((native.send_bytes, eq_send_bytes as *const () as usize, &SEND_BYTES));
     }
+    #[cfg(target_arch = "aarch64")]
+    let local_delete = locate_local_delete(image, native.send_bytes).ok();
+    #[cfg(not(target_arch = "aarch64"))]
+    let local_delete: Option<usize> = None;
+    if let Some(addr) = local_delete {
+        hooks.push((addr, local_delete_detour as *const () as usize, &LOCAL_DELETE));
+    }
     // SAFETY: each target starts a function with the ABI of its detour, and this runs before Phoenix has a thread.
     if let Err((_, err)) = unsafe { Hook::install_all(&hooks) } {
         return format!("messages: {err}");
     }
+    let del_suffix = local_delete
+        .map(|a| format!(" (local_delete={:#x})", a - image.base))
+        .unwrap_or_default();
     match edits {
         Ok(_) => format!(
-            "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x}, {flag_at:#x} and {:#x}",
+            "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x}, {flag_at:#x} and {:#x}{del_suffix}",
             native.send_bytes
         ),
         Err(err) => format!(
-            "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x} and {flag_at:#x}, edits not seen: {err}"
+            "messages: hooked at {poll_at:#x}, {create_at:#x}, {post_at:#x} and {flag_at:#x}{del_suffix}, edits not seen: {err}"
         ),
     }
 }
@@ -1041,5 +1180,18 @@ mod tests {
         assert_eq!(out[1], 0);
         let text = unsafe { std::slice::from_raw_parts(out[2] as *const u8, out[3] as usize) };
         assert_eq!(text, b"Cancelled by a plugin");
+    }
+
+    #[test]
+    fn locates_local_delete_hook_macho() {
+        let Some((_memory, image)) = load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let native = crate::api::rest::resolved(&image).expect("rest resolved");
+        let addr = super::locate_local_delete(&image, native.send_bytes).expect("locate_local_delete");
+        assert!(addr > image.base);
+        let (from, to) = image.function_bounds(addr).expect("local_delete bounds");
+        assert_eq!(from, addr);
+        assert!(to - from >= 0x80 && to - from <= 0x240);
     }
 }

@@ -908,6 +908,52 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                     }
                     json!({ "ok": true, "native": opened, "id": id })
                 }
+                "openCustom" => {
+                    let id = payload["id"].as_u64().unwrap_or(0);
+                    let title = payload["title"].as_str().unwrap_or("").to_owned();
+                    let size = payload["size"].as_str();
+                    let body = payload["body"].clone();
+                    let footer = payload["footer"].as_array().cloned().unwrap_or_default();
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    let opened = crate::components::plugin_modal::open_custom(
+                        id,
+                        owner.clone(),
+                        title,
+                        size,
+                        body,
+                        footer,
+                    );
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                    let opened = false;
+                    json!({ "ok": true, "native": opened, "id": id })
+                }
+                "updateCustom" => {
+                    let id = payload["id"].as_u64().unwrap_or(0);
+                    let title = payload["title"].as_str().map(str::to_owned);
+                    let size = payload["size"].as_str();
+                    let body = payload.get("body").cloned();
+                    let footer = payload["footer"].as_array().cloned();
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    let updated = crate::components::plugin_modal::update_custom(
+                        id,
+                        &owner,
+                        title,
+                        size,
+                        body,
+                        footer,
+                    );
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                    let updated = false;
+                    json!({ "ok": updated, "id": id })
+                }
+                "closeCustom" => {
+                    let id = payload["id"].as_u64().unwrap_or(0);
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    let closed = crate::components::plugin_modal::close_custom(id, &owner);
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                    let closed = false;
+                    json!({ "ok": closed, "id": id })
+                }
                 _ => Value::Null,
             }
             .to_string()

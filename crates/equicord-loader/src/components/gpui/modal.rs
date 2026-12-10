@@ -85,10 +85,14 @@ struct Views {
     size_offset: Option<usize>,
 }
 
-// Mana's ModalSize::Lg (680px wide, matching original Equicord's <Modal size="lg">).
+// Mana's ModalSize enum (Sm=0 ~400px, Md=1 ~480px, Lg=2 ~680px, Xl=3 ~800px+).
 // Without setting it, Modal::new leaves size = None (0xff), which defaults to Sm (400px)
 // when there is no subtitle/actionbar/footer.
-const MODAL_SIZE_LG: u8 = 2;
+pub const MODAL_SIZE_SM: u8 = 0;
+pub const MODAL_SIZE_MD: u8 = 1;
+pub const MODAL_SIZE_LG: u8 = 2;
+pub const MODAL_SIZE_XL: u8 = 3;
+static CURRENT_MODAL_SIZE: AtomicU8 = AtomicU8::new(MODAL_SIZE_LG);
 
 #[repr(C, align(16))]
 struct ModalBuffer([u8; 0x400]);
@@ -605,6 +609,13 @@ unsafe extern "C" fn on_plugin_confirmed(action: *const [usize; 3], _window: *mu
 }
 
 pub fn open_plugin_info(title: String, message: String) -> bool {
+    // Phoenix's native Confirm dialog is non-scrollable and overflows behind buttons on long text.
+    // Route multiline/long alerts through our scrollable GPUI View Modal instead.
+    if (message.len() > 220 || message.lines().count() > 4)
+        && crate::components::plugin_modal::open_scrollable_alert(title.clone(), message.clone())
+    {
+        return true;
+    }
     if MODALS.get().is_none() || CONFIRM.get().is_none() || WORKSPACE.load(Ordering::Relaxed) == 0 {
         return false;
     }
@@ -617,6 +628,17 @@ pub fn open_plugin_info(title: String, message: String) -> bool {
 }
 
 pub fn open_plugin_confirm(id: u64, owner: String, title: String, message: String, confirm: String) -> bool {
+    if (message.len() > 220 || message.lines().count() > 4)
+        && crate::components::plugin_modal::open_scrollable_confirm(
+            id,
+            owner.clone(),
+            title.clone(),
+            message.clone(),
+            confirm.clone(),
+        )
+    {
+        return true;
+    }
     if MODALS.get().is_none() || CONFIRM.get().is_none() || WORKSPACE.load(Ordering::Relaxed) == 0 {
         return false;
     }
@@ -1066,9 +1088,80 @@ pub fn open_view_modal(app: *mut c_void, name: &'static str, content: Content) -
     if app.is_null() || VIEWS.get().is_none() || entity_read().is_none() {
         return false;
     }
+    CURRENT_MODAL_SIZE.store(MODAL_SIZE_LG, Ordering::Relaxed);
     *SHOWN.lock().unwrap_or_else(|err| err.into_inner()) = Some((name, content));
     update_workspace(app, std::ptr::null_mut(), &OPEN_VIEW_CALLBACK);
     true
+}
+
+/// Opens a GPUI View Modal from any thread (via `notifications::run_on_app`), using `size`
+/// (`MODAL_SIZE_SM`..`MODAL_SIZE_XL`). Works even before Settings has been opened.
+pub fn open_custom_view_modal(name: &'static str, size: u8, content: Content) -> bool {
+    if VIEWS.get().is_none() || entity_read().is_none() || WORKSPACE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    CURRENT_MODAL_SIZE.store(size.min(MODAL_SIZE_XL), Ordering::Relaxed);
+    *SHOWN.lock().unwrap_or_else(|err| err.into_inner()) = Some((name, content));
+    crate::api::notifications::run_on_app(move |app| {
+        update_workspace(app, std::ptr::null_mut(), &OPEN_VIEW_CALLBACK);
+    })
+}
+
+pub fn set_view_modal_meta(name: &'static str, size: Option<u8>) {
+    if let Some(s) = size {
+        CURRENT_MODAL_SIZE.store(s.min(MODAL_SIZE_XL), Ordering::Relaxed);
+    }
+    let mut guard = SHOWN.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some((_, content)) = *guard {
+        *guard = Some((name, content));
+    }
+}
+
+pub fn close_view_modal() -> bool {
+    if VIEWS.get().is_none() || WORKSPACE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    crate::api::notifications::run_on_app(move |app| {
+        update_workspace(app, std::ptr::null_mut(), &CLOSE_VIEW_CALLBACK);
+    })
+}
+
+/// Fallback when Settings hasn't been visited yet: read `EntityMap::entity_ref_counts` (`Arc<RwLock<EntityRefCounts>>`)
+/// at `app + entities_offset + 0x40` and verify the exact invariants `WeakEntity::upgrade` checks for `WORKSPACE`.
+unsafe fn synthesize_weak_workspace(app: *mut c_void) -> Option<[u8; 0x20]> {
+    let ws = WORKSPACE.load(Ordering::Relaxed);
+    if app.is_null() || ws == 0 {
+        return None;
+    }
+    let entities_off = entity_read()?.lookup.entities;
+    let cand = unsafe { (app as *const u8).add(entities_off + 0x40).cast::<usize>().read_unaligned() };
+    if cand < 0x1000_0000 || (cand & 7) != 0 || cand == usize::MAX {
+        return None;
+    }
+    let gen = ws as u32;
+    let slot = (ws >> 32) as usize;
+    let ptr = cand as *const usize;
+    // ArcInner<RwLock<EntityRefCounts>>: [strong, weak, rwlock_state, pad, vec_ptr, vec_len, ...]
+    let strong = unsafe { ptr.read_unaligned() };
+    let weak_cnt = unsafe { ptr.add(1).read_unaligned() };
+    if strong == 0 || strong > 1_000_000 || weak_cnt == 0 || weak_cnt > 1_000_000 {
+        return None;
+    }
+    let vec_ptr = unsafe { ptr.add(4).read_unaligned() };
+    let vec_len = unsafe { ptr.add(5).read_unaligned() };
+    if vec_ptr < 0x1000_0000 || (vec_ptr & 7) != 0 || vec_len <= slot || vec_len > 10_000_000 {
+        return None;
+    }
+    let entry = unsafe { (vec_ptr as *const u8).add(slot * 16) };
+    let ent_strong = unsafe { entry.cast::<usize>().read_unaligned() };
+    let ent_gen = unsafe { entry.add(8).cast::<u32>().read_unaligned() };
+    if ent_gen != gen || ent_strong == 0 || ent_strong >= 100_000 {
+        return None;
+    }
+    let mut out = [0u8; 0x20];
+    out[0..8].copy_from_slice(&ws.to_le_bytes());
+    out[8..16].copy_from_slice(&(cand as u64).to_le_bytes());
+    Some(out)
 }
 
 unsafe extern "C" fn on_view(action: *const [usize; 3], _event: *const c_void, _window: *mut c_void, app: *mut c_void) {
@@ -1076,6 +1169,7 @@ unsafe extern "C" fn on_view(action: *const [usize; 3], _event: *const c_void, _
     unsafe {
         let [content, name, len] = *action;
         let name = std::str::from_utf8_unchecked(std::slice::from_raw_parts(name as *const u8, len));
+        CURRENT_MODAL_SIZE.store(MODAL_SIZE_LG, Ordering::Relaxed);
         *SHOWN.lock().unwrap_or_else(|err| err.into_inner()) = Some((name, transmute::<usize, Content>(content)));
     }
     update_workspace(app, std::ptr::null_mut(), &OPEN_VIEW_CALLBACK);
@@ -1089,7 +1183,15 @@ unsafe extern "C" fn on_open_view(
 ) {
     let views = VIEWS.get().unwrap();
     let Some(open) = api_slot(app, views.open) else { return };
-    let weak = *WEAK.lock().unwrap_or_else(|err| err.into_inner());
+    let mut weak = *WEAK.lock().unwrap_or_else(|err| err.into_inner());
+    if weak[..16].iter().all(|&b| b == 0) {
+        if let Some(synth) = unsafe { synthesize_weak_workspace(app) } {
+            *WEAK.lock().unwrap_or_else(|err| err.into_inner()) = synth;
+            weak = synth;
+        } else {
+            return;
+        }
+    }
     // AnyView: the strong entity handle, our render fn, then the type name.
     let mut view = [0usize; 7];
     // SAFETY: upgrade writes an Option<AnyEntity>, a zero first word is None. The
@@ -1193,7 +1295,7 @@ unsafe extern "C" fn render_view(sret: *mut u8, view: *const u8, window: *mut c_
             [&title as *const SharedString as usize, 0, 0, 0, 0, 0, 0, 0],
         );
         if let Some(offset) = views.size_offset {
-            modal.0[offset] = MODAL_SIZE_LG;
+            modal.0[offset] = CURRENT_MODAL_SIZE.load(Ordering::Relaxed);
         }
         Gpui.callback(modal.0.as_mut_ptr().add(views.on_close), [0; 3], &VIEW_CLOSE_CALLBACK);
         #[cfg(not(target_arch = "aarch64"))]
@@ -1246,6 +1348,7 @@ unsafe extern "C" fn on_close_view(
     let close: extern "C" fn(*mut c_void, *mut c_void) = unsafe { transmute(close) };
     close(workspace, app);
     MODAL_OPEN.store(false, Ordering::Relaxed);
+    crate::components::plugin_modal::on_closed();
 }
 
 // ASM: the host key thunk is `call reader; mov rcx, rax; add rsp; jmp leaf`, the leaf loads two Workspace fields and jumps to the rax:rdx key helper.

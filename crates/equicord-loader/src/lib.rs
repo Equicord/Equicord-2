@@ -344,21 +344,53 @@ pub(crate) fn phoenix_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-pub(crate) fn log(message: &str) {
-    let dir = home();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("equicord.log"))
-    {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let line = format!("[loader] {message} (pid {}, unix_ms {timestamp})\n", std::process::id());
-        let _ = file.write_all(line.as_bytes());
+struct OpenLog {
+    home: PathBuf,
+    file: std::sync::Arc<std::fs::File>,
+    seen: std::time::Instant,
+}
+
+// How long a log file somebody deleted or moved away may keep taking lines.
+const LOG_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+// The log file of this home. It stays open, so a line costs one write and not an open.
+fn log_file(home: &Path) -> Option<std::sync::Arc<std::fs::File>> {
+    static OPEN: std::sync::Mutex<Option<OpenLog>> = std::sync::Mutex::new(None);
+    let path = home.join("equicord.log");
+    let mut open = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(log) = open.as_mut().filter(|log| log.home == home) {
+        if log.seen.elapsed() < LOG_RECHECK || path.exists() {
+            if log.seen.elapsed() >= LOG_RECHECK {
+                log.seen = std::time::Instant::now();
+            }
+            return Some(log.file.clone());
+        }
     }
+    let _ = std::fs::create_dir_all(home);
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+    let file = std::sync::Arc::new(file);
+    *open = Some(OpenLog {
+        home: home.to_owned(),
+        file: file.clone(),
+        seen: std::time::Instant::now(),
+    });
+    Some(file)
+}
+
+pub(crate) fn log(message: &str) {
+    let Some(file) = log_file(&home()) else {
+        return;
+    };
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let line = format!(
+        "[loader] {message} (pid {}, unix_ms {timestamp})
+",
+        std::process::id()
+    );
+    let _ = (&*file).write_all(line.as_bytes());
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -387,5 +419,39 @@ mod panic_tests {
         assert_eq!(super::panic_text(formatted.as_ref()), "index 7 of 3");
         let other = std::panic::catch_unwind(|| std::panic::panic_any(5u8)).unwrap_err();
         assert_eq!(super::panic_text(other.as_ref()), "no message");
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    #[test]
+    fn lines_follow_the_home_and_are_appended_whole() {
+        let first = crate::api::settings_model::tests::Home::new("log");
+        let lines = |home: &std::path::Path| {
+            let text = std::fs::read_to_string(home.join("equicord.log")).unwrap_or_default();
+            text.lines()
+                .map(|line| line.split(" (pid ").next().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        };
+        super::log("one");
+        super::log("two");
+        let second = first.join("second");
+        std::env::set_var("EQUICORD_HOME", &second);
+        super::log("three");
+        std::env::set_var("EQUICORD_HOME", &*first);
+        super::log("four");
+        assert_eq!(lines(&first), ["[loader] one", "[loader] two", "[loader] four"]);
+        assert_eq!(lines(&second), ["[loader] three"]);
+    }
+
+    #[test]
+    fn a_deleted_log_file_is_made_again_after_the_recheck_time() {
+        let home = crate::api::settings_model::tests::Home::new("log-deleted");
+        super::log("one");
+        std::fs::remove_file(home.join("equicord.log")).unwrap();
+        std::thread::sleep(super::LOG_RECHECK);
+        super::log("two");
+        let text = std::fs::read_to_string(home.join("equicord.log")).unwrap();
+        assert!(text.starts_with("[loader] two (pid "), "{text}");
     }
 }

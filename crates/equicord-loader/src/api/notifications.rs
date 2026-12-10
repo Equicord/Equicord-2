@@ -260,7 +260,7 @@ fn queue_desktop(desktop: Desktop) {
 // Main thread tasks waiting at once, past which on_app refuses.
 const MOST_TASKS: usize = 32;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppRefusal {
     NotHooked,
     Full,

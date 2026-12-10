@@ -101,7 +101,7 @@ enum Job {
     },
     Sound(String),
     Audio(Vec<u8>, f32),
-    ReadClipboard(Box<dyn FnOnce(Option<String>) + Send>),
+    ReadClipboard(Box<dyn FnOnce(Result<Option<String>, String>) + Send>),
 }
 
 static FOUND: OnceLock<Found> = OnceLock::new();
@@ -326,7 +326,7 @@ fn run(app: *mut c_void) {
     let Some(found) = FOUND.get() else { return };
     for mut job in jobs {
         if let Job::ReadClipboard(done) = job {
-            done(crate::components::gpui::read_clipboard(app));
+            done(Ok(crate::components::gpui::read_clipboard(app)));
             continue;
         }
         // SAFETY: on the main thread with &mut App, as Phoenix calls each of these.
@@ -471,19 +471,55 @@ fn run(app: *mut c_void) {
     }
 }
 
-fn queue(job: Job) -> Result<Value, String> {
-    let mut jobs = lock(&JOBS);
-    if jobs.len() >= MOST_JOBS {
-        return Err("too many actions are waiting for the main thread".to_owned());
-    }
-    jobs.push(job);
-    notifications::on_app(run).map_err(|refused| match refused {
-        notifications::AppRefusal::NotHooked => {
-            "App::push_effect is not hooked, nothing runs on the main thread".to_owned()
+// Why a job was not queued. It comes back with the job, so nothing refused runs later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    JobsFull,
+    App(notifications::AppRefusal),
+}
+
+impl Refused {
+    fn describe(self) -> &'static str {
+        match self {
+            Refused::JobsFull => "too many actions are waiting for the main thread",
+            Refused::App(notifications::AppRefusal::NotHooked) => {
+                "App::push_effect is not hooked, nothing runs on the main thread"
+            }
+            Refused::App(notifications::AppRefusal::Full) => "too many tasks are waiting for the main thread",
         }
-        notifications::AppRefusal::Full => "too many tasks are waiting for the main thread".to_owned(),
-    })?;
-    Ok(Value::Null)
+    }
+}
+
+// The job joins the list only once the main thread took the task that runs the list.
+fn accept(
+    jobs: &mut Vec<Job>,
+    job: Job,
+    wake: impl FnOnce() -> Result<(), notifications::AppRefusal>,
+) -> Result<(), (Job, Refused)> {
+    if jobs.len() >= MOST_JOBS {
+        return Err((job, Refused::JobsFull));
+    }
+    match wake() {
+        Ok(()) => {
+            jobs.push(job);
+            Ok(())
+        }
+        Err(refusal) => Err((job, Refused::App(refusal))),
+    }
+}
+
+fn queue(job: Job) -> Result<Value, String> {
+    let accepted = accept(&mut lock(&JOBS), job, || notifications::on_app(run));
+    match accepted {
+        Ok(()) => Ok(Value::Null),
+        Err((job, refused)) => {
+            let refused = refused.describe().to_owned();
+            if let Job::ReadClipboard(done) = job {
+                done(Err(refused.clone()));
+            }
+            Err(refused)
+        }
+    }
 }
 
 fn open_url(open: usize, url: String) {
@@ -707,10 +743,8 @@ pub fn call_async(name: &str, args: &Value, done: impl FnOnce(Result<Value, Stri
             if let Err(err) = found {
                 return done(Err(err));
             }
-            if lock(&JOBS).len() >= MOST_JOBS {
-                return done(Err("too many actions are waiting for the main thread".to_owned()));
-            }
-            if let Err(err) = queue(Job::ReadClipboard(Box::new(move |text| done(Ok(json!(text)))))) {
+            let answered = Box::new(move |text: Result<Option<String>, String>| done(text.map(|text| json!(text))));
+            if let Err(err) = queue(Job::ReadClipboard(answered)) {
                 crate::log(&format!("actions: {err}"));
             }
         }
@@ -1161,6 +1195,42 @@ mod tests {
 
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Count, Offset, Pins};
+
+    #[test]
+    fn a_refused_job_is_handed_back_and_never_left_in_the_list() {
+        use super::{accept, Job, Refused, MOST_JOBS};
+        use crate::api::notifications::AppRefusal;
+        let mut jobs = Vec::new();
+        assert!(accept(&mut jobs, Job::Mute, || Ok(())).is_ok());
+        assert!(matches!(jobs[..], [Job::Mute]));
+        for refusal in [AppRefusal::NotHooked, AppRefusal::Full] {
+            let refused = accept(&mut jobs, Job::Dm(390884143749136386), || Err(refusal));
+            assert!(matches!(refused, Err((Job::Dm(390884143749136386), Refused::App(by))) if by == refusal));
+            assert!(matches!(jobs[..], [Job::Mute]));
+        }
+        jobs.extend((1..MOST_JOBS).map(|_| Job::Deafen));
+        let full = accept(&mut jobs, Job::Leave, || panic!("a full list wakes nobody"));
+        assert!(matches!(full, Err((Job::Leave, Refused::JobsFull))));
+        assert_eq!(jobs.len(), MOST_JOBS);
+    }
+
+    #[test]
+    fn a_refusal_says_which_list_was_full_or_that_nothing_is_hooked() {
+        use super::Refused;
+        use crate::api::notifications::AppRefusal;
+        assert_eq!(
+            Refused::JobsFull.describe(),
+            "too many actions are waiting for the main thread"
+        );
+        assert_eq!(
+            Refused::App(AppRefusal::Full).describe(),
+            "too many tasks are waiting for the main thread"
+        );
+        assert_eq!(
+            Refused::App(AppRefusal::NotHooked).describe(),
+            "App::push_effect is not hooked, nothing runs on the main thread"
+        );
+    }
 
     #[test]
     fn arguments_are_checked_before_anything_runs() {

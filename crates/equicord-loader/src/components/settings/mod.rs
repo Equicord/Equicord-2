@@ -39,6 +39,8 @@ static OUTER_VIEWPORT_H: AtomicU32 = AtomicU32::new(0);
 static OUTER_SCROLL_RESET: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
 static SETTINGS_SCROLL_LOGGED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
+static SETTINGS_SCROLL_UNREAD: AtomicU32 = AtomicU32::new(0);
 
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
 const EQ_NAME: &str = "Equicord Settings";
@@ -456,64 +458,157 @@ fn scroll_handle_forwarded(image: &Image, target: usize) -> Result<(), String> {
     Ok(passes_on(code, start, abi)?)
 }
 
-#[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
-extern "C" fn eq_capture_settings_scroll(handle_ptr: *const *mut usize) {
-    if handle_ptr.is_null() || (handle_ptr as usize) < 0x10000 || (handle_ptr as usize) & 7 != 0 {
-        return;
+#[cfg_attr(not(any(target_arch = "aarch64", windows, target_os = "linux")), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    Handle,
+    State,
+    StateCounts,
+    StateBorrowed,
+    Offset,
+    OffsetCounts,
+    OffsetBorrowed,
+    OffsetValue,
+}
+
+#[cfg_attr(not(any(target_arch = "aarch64", windows, target_os = "linux")), allow(dead_code))]
+impl Unread {
+    fn describe(self) -> &'static str {
+        match self {
+            Unread::Handle => "its third argument is not a pointer",
+            Unread::State => "the handle does not point at a state",
+            Unread::StateCounts => "the state does not have the reference counts of a live Rc",
+            Unread::StateBorrowed => "the state is borrowed",
+            Unread::Offset => "the state has no offset pointer at +0x40",
+            Unread::OffsetCounts => "the offset does not have the reference counts of a live Rc",
+            Unread::OffsetBorrowed => "the offset is mutably borrowed",
+            Unread::OffsetValue => "the offset is not a point a page can scroll to",
+        }
     }
-    // SAFETY: `handle_ptr` is a live `&gpui::ScrollHandle`, the third argument of Phoenix's
-    // `user-settings-content` renderer on the GPUI main thread. We inspect it only during
-    // this call without retaining the `Rc` (avoiding any refcount leak or dangling pointer).
-    // `ScrollHandle` wraps `Rc<RefCell<ScrollHandleState>>` where:
-    //   +0x00: strong: Cell<usize>
-    //   +0x08: weak: Cell<usize>
-    //   +0x10: borrow: Cell<isize>
-    //   +0x40: offset: Rc<RefCell<Point<Pixels>>> (borrow at +0x10, offset.y at +0x1c)
-    //   +0x50: bounds: Bounds<Pixels> (bounds.size.height at +0x5c)
+
+    fn keeps_last_offset(self) -> bool {
+        match self {
+            Unread::StateBorrowed | Unread::OffsetBorrowed => true,
+            Unread::Handle
+            | Unread::State
+            | Unread::StateCounts
+            | Unread::Offset
+            | Unread::OffsetCounts
+            | Unread::OffsetValue => false,
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_arch = "aarch64", windows, target_os = "linux")), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+struct ScrollRead {
+    point: *mut [f32; 2],
+    unborrowed: bool,
+    y: f32,
+    height: f32,
+}
+
+const MOST_RC_COUNT: usize = 100_000;
+const FARTHEST_OFFSET: f32 = 10_000_000.0;
+
+fn points_at_user_memory(pointer: usize) -> bool {
+    (0x10000..1 << 47).contains(&pointer) && pointer & 7 == 0
+}
+
+unsafe fn counts_of_a_live_rc(rc: *const usize) -> bool {
+    // SAFETY: the caller passes a pointer to an Rc allocation, which starts with its two counts.
+    let [strong, weak] = unsafe { rc.cast::<[usize; 2]>().read() };
+    (1..=MOST_RC_COUNT).contains(&strong) && (1..=MOST_RC_COUNT).contains(&weak)
+}
+
+#[cfg_attr(not(any(target_arch = "aarch64", windows, target_os = "linux")), allow(dead_code))]
+unsafe fn read_scroll_handle(handle: *const *const usize) -> Result<ScrollRead, Unread> {
+    if !points_at_user_memory(handle as usize) {
+        return Err(Unread::Handle);
+    }
+    // SAFETY: the caller passes the third argument of Phoenix's `user-settings-content` renderer while
+    // that call runs on the GPUI main thread. `ScrollHandle` wraps `Rc<RefCell<ScrollHandleState>>`:
+    // strong at +0x00, weak at +0x08, borrow at +0x10, offset `Rc<RefCell<Point<Pixels>>>` at +0x40
+    // (borrow at +0x10, x at +0x18, y at +0x1c) and the bounds height at +0x5c. Each pointer is checked
+    // to lie in user memory before it is read, which does not prove that it is mapped. Nothing is kept
+    // past this call, so no count changes.
     unsafe {
-        let rc = *handle_ptr;
-        if rc.is_null() || (rc as usize) < 0x10000 || (rc as usize) & 7 != 0 {
+        let state = *handle;
+        if !points_at_user_memory(state as usize) {
+            return Err(Unread::State);
+        }
+        if !counts_of_a_live_rc(state) {
+            return Err(Unread::StateCounts);
+        }
+        if state.add(2).cast::<isize>().read() != 0 {
+            return Err(Unread::StateBorrowed);
+        }
+        let offset = *state.add(8) as *mut usize;
+        if !points_at_user_memory(offset as usize) {
+            return Err(Unread::Offset);
+        }
+        if !counts_of_a_live_rc(offset) {
+            return Err(Unread::OffsetCounts);
+        }
+        let borrow = offset.add(2).cast::<isize>().read();
+        if borrow < 0 {
+            return Err(Unread::OffsetBorrowed);
+        }
+        let point = offset.add(3).cast::<[f32; 2]>();
+        let [x, y] = point.read();
+        let reachable = |axis: f32| axis.is_finite() && axis.abs() <= FARTHEST_OFFSET;
+        if !(reachable(x) && reachable(y)) {
+            return Err(Unread::OffsetValue);
+        }
+        Ok(ScrollRead {
+            point,
+            unborrowed: borrow == 0,
+            y,
+            height: state.cast::<u8>().add(0x5c).cast::<f32>().read(),
+        })
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
+extern "C" fn eq_capture_settings_scroll(handle: *const *const usize) {
+    // SAFETY: the hook sits on the renderer whose third argument the entry passes here, on the GPUI
+    // main thread and before the renderer runs.
+    let read = match unsafe { read_scroll_handle(handle) } {
+        Ok(read) => read,
+        Err(unread) => {
+            if !unread.keeps_last_offset() {
+                OUTER_SCROLL_VALID.store(false, Ordering::Release);
+            }
+            let bit = 1 << unread as u32;
+            if SETTINGS_SCROLL_UNREAD.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                crate::log(&format!(
+                    "settings: outer scroll offset not read, {}",
+                    unread.describe()
+                ));
+            }
             return;
         }
-        let strong = *rc;
-        let weak = *rc.add(1);
-        let borrow = *(rc.add(2) as *const isize);
-        if strong == 0 || strong > 100_000 || weak == 0 || weak > 100_000 || borrow != 0 {
-            return;
-        }
-        let offset_rc = *rc.add(8) as *mut u8;
-        if offset_rc.is_null() || (offset_rc as usize) < 0x10000 || (offset_rc as usize) & 7 != 0 {
-            return;
-        }
-        let offset_strong = *(offset_rc as *const usize);
-        if offset_strong == 0 || offset_strong > 100_000 {
-            return;
-        }
-        let offset_borrow = *(offset_rc.add(0x10) as *const isize);
-        if offset_borrow == 0 && OUTER_SCROLL_RESET.swap(false, Ordering::AcqRel) {
-            offset_rc.add(0x18).cast::<[f32; 2]>().write([0.0, 0.0]);
-        }
-        if offset_borrow < 0 {
-            return;
-        }
-        let raw_y = offset_rc.add(0x1c).cast::<f32>().read();
-        if !raw_y.is_finite() {
-            return;
-        }
-        let raw_h = (rc as *const u8).add(0x5c).cast::<f32>().read();
-        let viewport_h = if raw_h.is_finite() && (240.0..=4000.0).contains(&raw_h) {
-            raw_h
-        } else {
-            860.0
-        };
-        OUTER_SCROLL_Y.store((-raw_y).max(0.0).to_bits(), Ordering::Relaxed);
-        OUTER_VIEWPORT_H.store(viewport_h.to_bits(), Ordering::Relaxed);
-        OUTER_SCROLL_VALID.store(true, Ordering::Release);
-        if !SETTINGS_SCROLL_LOGGED.swap(true, Ordering::Relaxed) {
-            crate::log(&format!(
-                "settings: captured live outer ScrollHandle (viewport={viewport_h:.0}px)"
-            ));
-        }
+    };
+    let y = if read.unborrowed && OUTER_SCROLL_RESET.swap(false, Ordering::AcqRel) {
+        // SAFETY: `read_scroll_handle` found the offset's RefCell unborrowed, and nothing else runs on
+        // the GPUI main thread between that read and this write.
+        unsafe { read.point.write([0.0, 0.0]) };
+        0.0
+    } else {
+        read.y
+    };
+    let viewport_h = if read.height.is_finite() && (240.0..=4000.0).contains(&read.height) {
+        read.height
+    } else {
+        860.0
+    };
+    OUTER_SCROLL_Y.store((-y).max(0.0).to_bits(), Ordering::Relaxed);
+    OUTER_VIEWPORT_H.store(viewport_h.to_bits(), Ordering::Relaxed);
+    OUTER_SCROLL_VALID.store(true, Ordering::Release);
+    if !SETTINGS_SCROLL_LOGGED.swap(true, Ordering::Relaxed) {
+        crate::log(&format!(
+            "settings: captured live outer ScrollHandle (viewport={viewport_h:.0}px)"
+        ));
     }
 }
 
@@ -1149,6 +1244,149 @@ mod tests {
             assert_eq!(scroll_handle_forwarded(&image, target), Ok(()), "{variable}");
             Pins::open(&image, "settings.content_scroll").address("renderer", target);
         }
+    }
+
+    fn pair(low: f32, high: f32) -> usize {
+        (high.to_bits() as usize) << 32 | low.to_bits() as usize
+    }
+
+    fn state_of(offset: &mut [usize; 4]) -> [usize; 12] {
+        let mut state = [0; 12];
+        state[0] = 1;
+        state[1] = 1;
+        state[8] = offset.as_mut_ptr() as usize;
+        state[10] = pair(10.0, 20.0);
+        state[11] = pair(600.0, 800.0);
+        state
+    }
+
+    fn read(state: &[usize; 12]) -> Result<ScrollRead, Unread> {
+        let handle = state.as_ptr();
+        // SAFETY: the fixture is a live array laid out like the state of a scroll handle.
+        unsafe { read_scroll_handle(&handle) }
+    }
+
+    #[test]
+    fn a_scroll_handle_reads_as_its_vertical_offset_and_viewport_height() {
+        let mut offset = [2, 1, 0, pair(-3.0, -2160.0)];
+        let point = offset[3..].as_mut_ptr().cast::<[f32; 2]>();
+        let read_unborrowed = read(&state_of(&mut offset));
+        assert_eq!(
+            read_unborrowed,
+            Ok(ScrollRead {
+                point,
+                unborrowed: true,
+                y: -2160.0,
+                height: 800.0
+            })
+        );
+        offset[2] = 1;
+        let read_shared = read(&state_of(&mut offset));
+        assert_eq!(
+            read_shared,
+            Ok(ScrollRead {
+                point,
+                unborrowed: false,
+                y: -2160.0,
+                height: 800.0
+            })
+        );
+    }
+
+    #[test]
+    fn an_argument_that_is_not_a_pointer_is_not_read() {
+        for argument in [0usize, 8, 0x10001, 0xffff_8000_0000_1000] {
+            // SAFETY: none of these addresses passes the pointer check, so none is read.
+            let read = unsafe { read_scroll_handle(argument as *const *const usize) };
+            assert_eq!(read, Err(Unread::Handle), "{argument:#x}");
+        }
+    }
+
+    #[test]
+    fn a_handle_that_holds_no_pointer_is_not_read() {
+        for held in [0usize, 0x2000_0004, 0xffff_8000_0000_1000] {
+            let handle = held as *const usize;
+            // SAFETY: the handle is a live local, and what it holds fails the pointer check.
+            let read = unsafe { read_scroll_handle(&handle) };
+            assert_eq!(read, Err(Unread::State), "{held:#x}");
+        }
+    }
+
+    #[test]
+    fn a_state_without_the_counts_of_a_live_rc_is_not_read() {
+        let mut offset = [2, 1, 0, pair(-3.0, -2160.0)];
+        for (strong, weak) in [(0, 1), (1, 0), (100_001, 1), (1, 100_001)] {
+            let mut state = state_of(&mut offset);
+            state[0] = strong;
+            state[1] = weak;
+            assert_eq!(read(&state), Err(Unread::StateCounts), "{strong} {weak}");
+        }
+    }
+
+    #[test]
+    fn a_borrowed_state_is_not_read() {
+        let mut offset = [2, 1, 0, pair(-3.0, -2160.0)];
+        for borrow in [1, usize::MAX] {
+            let mut state = state_of(&mut offset);
+            state[2] = borrow;
+            assert_eq!(read(&state), Err(Unread::StateBorrowed), "{borrow:#x}");
+        }
+    }
+
+    #[test]
+    fn a_state_without_an_offset_pointer_is_not_read() {
+        let mut offset = [2, 1, 0, pair(-3.0, -2160.0)];
+        for held in [0usize, 0x2000_0004, 0xffff_8000_0000_1000] {
+            let mut state = state_of(&mut offset);
+            state[8] = held;
+            assert_eq!(read(&state), Err(Unread::Offset), "{held:#x}");
+        }
+    }
+
+    #[test]
+    fn an_offset_without_the_counts_of_a_live_rc_is_not_read() {
+        for (strong, weak) in [(0, 1), (2, 0), (100_001, 1), (2, 100_001)] {
+            let mut offset = [strong, weak, 0, pair(-3.0, -2160.0)];
+            assert_eq!(
+                read(&state_of(&mut offset)),
+                Err(Unread::OffsetCounts),
+                "{strong} {weak}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mutably_borrowed_offset_is_not_read() {
+        let mut offset = [2, 1, usize::MAX, pair(-3.0, -2160.0)];
+        assert_eq!(read(&state_of(&mut offset)), Err(Unread::OffsetBorrowed));
+    }
+
+    #[test]
+    fn an_offset_no_page_scrolls_to_is_not_read() {
+        for (x, y) in [
+            (-3.0, f32::NAN),
+            (f32::INFINITY, -2160.0),
+            (-3.0, -10_000_001.0),
+            (10_000_001.0, -2160.0),
+        ] {
+            let mut offset = [2, 1, 0, pair(x, y)];
+            assert_eq!(read(&state_of(&mut offset)), Err(Unread::OffsetValue), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn only_a_borrow_keeps_the_last_offset() {
+        let kept = [Unread::StateBorrowed, Unread::OffsetBorrowed];
+        let forgotten = [
+            Unread::Handle,
+            Unread::State,
+            Unread::StateCounts,
+            Unread::Offset,
+            Unread::OffsetCounts,
+            Unread::OffsetValue,
+        ];
+        assert!(kept.into_iter().all(Unread::keeps_last_offset));
+        assert!(!forgotten.into_iter().any(Unread::keeps_last_offset));
     }
 
     #[test]

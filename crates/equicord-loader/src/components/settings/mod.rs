@@ -31,11 +31,13 @@ static NORMALIZE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PARENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PAGE_NAME_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static WRITE_STR: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
 static SETTINGS_SCROLL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static OUTER_SCROLL_VALID: AtomicBool = AtomicBool::new(false);
 static OUTER_SCROLL_Y: AtomicU32 = AtomicU32::new(0);
 static OUTER_VIEWPORT_H: AtomicU32 = AtomicU32::new(0);
 static OUTER_SCROLL_RESET: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
 static SETTINGS_SCROLL_LOGGED: AtomicBool = AtomicBool::new(false);
 
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
@@ -438,7 +440,10 @@ fn passes_on(code: &[u8], start: usize, abi: arguments::Abi) -> Result<(), &'sta
     Err(NEVER_PASSES)
 }
 
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(windows, target_os = "linux"))),
+    allow(dead_code)
+)]
 fn scroll_handle_forwarded(image: &Image, target: usize) -> Result<(), String> {
     let abi = arguments::abi(image).map_err(|refusal| refusal.describe("the content scroll renderer"))?;
     let (start, end) = image
@@ -451,6 +456,7 @@ fn scroll_handle_forwarded(image: &Image, target: usize) -> Result<(), String> {
     Ok(passes_on(code, start, abi)?)
 }
 
+#[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
 extern "C" fn eq_capture_settings_scroll(handle_ptr: *const *mut usize) {
     if handle_ptr.is_null() || (handle_ptr as usize) < 0x10000 || (handle_ptr as usize) & 7 != 0 {
         return;
@@ -543,7 +549,7 @@ global_asm!(
     tramp = sym SETTINGS_SCROLL_TRAMP,
 );
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 extern "C" {
     fn eq_settings_scroll_entry();
 }
@@ -578,7 +584,7 @@ global_asm!(
     tramp = sym SETTINGS_SCROLL_TRAMP,
 );
 
-#[cfg(all(target_arch = "x86_64", not(windows)))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 global_asm!(
     ".globl eq_settings_scroll_entry",
     ".p2align 4",
@@ -1008,6 +1014,36 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
     ))
 }
 
+#[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
+fn hook_content_scroll(image: &Image) {
+    let scroll = locate_settings_content_scroll(image);
+    #[cfg(target_arch = "x86_64")]
+    let scroll = scroll.and_then(|target| scroll_handle_forwarded(image, target).map(|()| target));
+    match scroll {
+        Ok(target) => {
+            // SAFETY: `target` starts with register saves that relocate and takes `&gpui::ScrollHandle`
+            // as its third argument. The entry keeps every argument register and the stack.
+            match unsafe {
+                Hook::install(
+                    target,
+                    eq_settings_scroll_entry as *const () as usize,
+                    &SETTINGS_SCROLL_TRAMP,
+                )
+            } {
+                Ok(hook) => {
+                    std::mem::forget(hook);
+                    crate::log(&format!(
+                        "settings: outer content scroll handle hooked at {:#x}",
+                        target - image.base
+                    ));
+                }
+                Err(err) => crate::log(&format!("settings: outer scroll hook failed: {err}")),
+            }
+        }
+        Err(err) => crate::log(&format!("settings: outer scroll locator: {err}")),
+    }
+}
+
 pub struct Installed {
     pub developer_mode: usize,
     pub status: String,
@@ -1081,32 +1117,10 @@ pub fn install(image: &Image) -> Result<Installed, String> {
     let status = install_section(image, &sidebar)
         .map_err(|err| format!("{err}. The {} page hooks stay installed", hooks.len()))?;
 
-    let scroll = locate_settings_content_scroll(image);
-    #[cfg(target_arch = "x86_64")]
-    let scroll = scroll.and_then(|target| scroll_handle_forwarded(image, target).map(|()| target));
-    match scroll {
-        Ok(target) => {
-            // SAFETY: `target` starts with register saves that relocate and takes `&gpui::ScrollHandle`
-            // as its third argument. The entry keeps every argument register and the stack.
-            match unsafe {
-                Hook::install(
-                    target,
-                    eq_settings_scroll_entry as *const () as usize,
-                    &SETTINGS_SCROLL_TRAMP,
-                )
-            } {
-                Ok(hook) => {
-                    std::mem::forget(hook);
-                    crate::log(&format!(
-                        "settings: outer content scroll handle hooked at {:#x}",
-                        target - image.base
-                    ));
-                }
-                Err(err) => crate::log(&format!("settings: outer scroll hook failed: {err}")),
-            }
-        }
-        Err(err) => crate::log(&format!("settings: outer scroll locator: {err}")),
-    }
+    #[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
+    hook_content_scroll(image);
+    #[cfg(not(any(target_arch = "aarch64", windows, target_os = "linux")))]
+    crate::log("settings: outer content scroll handle not hooked, its entry is not ported to this platform");
 
     Ok(Installed { developer_mode, status })
 }

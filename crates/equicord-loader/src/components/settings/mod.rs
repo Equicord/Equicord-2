@@ -7,6 +7,8 @@ use core::fmt;
 use core::mem::transmute;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+
 use crate::components::gpui;
 use crate::utils::arguments;
 use crate::utils::arm64::{self, Ins};
@@ -29,13 +31,11 @@ static NORMALIZE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PARENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PAGE_NAME_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static WRITE_STR: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "aarch64")]
 static SETTINGS_SCROLL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static OUTER_SCROLL_VALID: AtomicBool = AtomicBool::new(false);
 static OUTER_SCROLL_Y: AtomicU32 = AtomicU32::new(0);
 static OUTER_VIEWPORT_H: AtomicU32 = AtomicU32::new(0);
 static OUTER_SCROLL_RESET: AtomicBool = AtomicBool::new(false);
-#[cfg(target_arch = "aarch64")]
 static SETTINGS_SCROLL_LOGGED: AtomicBool = AtomicBool::new(false);
 
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
@@ -332,8 +332,7 @@ fn render_when_ready(g: &gpui::Gpui, title: &'static str, render: fn(&gpui::Gpui
 
 /// Locate Phoenix's native `user-settings-content` outer scroll container renderer (zero hex).
 /// The outer content renderer references `"user-settings-content"` without `"user-settings-content-anchor"`
-/// and receives `x1 = &gpui::ScrollHandle`.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+/// and receives `&gpui::ScrollHandle` after the child element: `x1`, `r8` on Win64, `rdx` on SysV.
 pub fn locate_settings_content_scroll(image: &Image) -> Result<usize, String> {
     let mut with_content: Vec<usize> = image
         .find(b"user-settings-content")
@@ -367,12 +366,58 @@ pub fn locate_settings_content_scroll(image: &Image) -> Result<usize, String> {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+const CALLS_FIRST: &str = "the content scroll renderer calls before it keeps its third argument";
+const OVERWRITES: &str = "the content scroll renderer overwrites its third argument";
+const DROPS: &str = "the content scroll renderer drops its third argument";
+const NEVER_PASSES: &str = "the content scroll renderer never passes its third argument on";
+
+fn passes_on(code: &[u8], start: usize, handle: Register) -> Result<(), &'static str> {
+    let mut kept = None;
+    let mut passed = false;
+    for insn in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
+        let call = insn.mnemonic() == Mnemonic::Call;
+        let reads_only = matches!(insn.mnemonic(), Mnemonic::Push | Mnemonic::Cmp | Mnemonic::Test);
+        let written = (!call && !reads_only && insn.op_count() > 0 && insn.op0_kind() == OpKind::Register)
+            .then(|| insn.op0_register().full_register());
+        let copied =
+            (insn.mnemonic() == Mnemonic::Mov && insn.op1_kind() == OpKind::Register).then(|| insn.op1_register());
+        match kept {
+            None if call => return Err(CALLS_FIRST),
+            None if written == Some(handle) => return Err(OVERWRITES),
+            None if copied == Some(handle) => kept = written,
+            None => {}
+            Some(_) if call && passed => return Ok(()),
+            Some(_) if call => {}
+            Some(register) if written == Some(handle) => passed = copied == Some(register),
+            Some(register) if written == Some(register) => return Err(DROPS),
+            Some(_) => {}
+        }
+    }
+    Err(NEVER_PASSES)
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn scroll_handle_forwarded(image: &Image, target: usize) -> Result<(), String> {
+    let handle = match arguments::abi(image) {
+        Ok(arguments::Abi::Win64) => Register::R8,
+        Ok(arguments::Abi::SysV) => Register::RDX,
+        _ => return Err("the scroll handle argument is only checked on x86_64".to_owned()),
+    };
+    let (start, end) = image
+        .function_bounds(target)
+        .filter(|&(start, _)| start == target)
+        .ok_or("the content scroll renderer is not a function start")?;
+    let code = image
+        .read(start, end - start)
+        .ok_or("the content scroll renderer is outside the image")?;
+    Ok(passes_on(code, start, handle)?)
+}
+
 extern "C" fn eq_capture_settings_scroll(handle_ptr: *const *mut usize) {
     if handle_ptr.is_null() || (handle_ptr as usize) < 0x10000 || (handle_ptr as usize) & 7 != 0 {
         return;
     }
-    // SAFETY: `handle_ptr` is a live `&gpui::ScrollHandle` passed in `x1` to Phoenix's
+    // SAFETY: `handle_ptr` is a live `&gpui::ScrollHandle`, the third argument of Phoenix's
     // `user-settings-content` renderer on the GPUI main thread. We inspect it only during
     // this call without retaining the `Rc` (avoiding any refcount leak or dangling pointer).
     // `ScrollHandle` wraps `Rc<RefCell<ScrollHandleState>>` where:
@@ -456,6 +501,83 @@ global_asm!(
     "    adrp x16, {tramp}@PAGE",
     "    ldr x16, [x16, {tramp}@PAGEOFF]",
     "    br x16",
+    capture = sym eq_capture_settings_scroll,
+    tramp = sym SETTINGS_SCROLL_TRAMP,
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn eq_settings_scroll_entry();
+}
+
+#[cfg(all(target_arch = "x86_64", windows))]
+global_asm!(
+    ".globl eq_settings_scroll_entry",
+    ".p2align 4",
+    "eq_settings_scroll_entry:",
+    "    push rcx",
+    "    push rdx",
+    "    push r8",
+    "    push r9",
+    "    sub rsp, 0x68",
+    "    movdqu [rsp + 0x20], xmm0",
+    "    movdqu [rsp + 0x30], xmm1",
+    "    movdqu [rsp + 0x40], xmm2",
+    "    movdqu [rsp + 0x50], xmm3",
+    "    mov rcx, r8",
+    "    call {capture}",
+    "    movdqu xmm0, [rsp + 0x20]",
+    "    movdqu xmm1, [rsp + 0x30]",
+    "    movdqu xmm2, [rsp + 0x40]",
+    "    movdqu xmm3, [rsp + 0x50]",
+    "    add rsp, 0x68",
+    "    pop r9",
+    "    pop r8",
+    "    pop rdx",
+    "    pop rcx",
+    "    jmp qword ptr [rip + {tramp}]",
+    capture = sym eq_capture_settings_scroll,
+    tramp = sym SETTINGS_SCROLL_TRAMP,
+);
+
+#[cfg(all(target_arch = "x86_64", not(windows)))]
+global_asm!(
+    ".globl eq_settings_scroll_entry",
+    ".p2align 4",
+    "eq_settings_scroll_entry:",
+    "    push rdi",
+    "    push rsi",
+    "    push rdx",
+    "    push rcx",
+    "    push r8",
+    "    push r9",
+    "    sub rsp, 0x88",
+    "    movdqu [rsp], xmm0",
+    "    movdqu [rsp + 0x10], xmm1",
+    "    movdqu [rsp + 0x20], xmm2",
+    "    movdqu [rsp + 0x30], xmm3",
+    "    movdqu [rsp + 0x40], xmm4",
+    "    movdqu [rsp + 0x50], xmm5",
+    "    movdqu [rsp + 0x60], xmm6",
+    "    movdqu [rsp + 0x70], xmm7",
+    "    mov rdi, rdx",
+    "    call {capture}",
+    "    movdqu xmm0, [rsp]",
+    "    movdqu xmm1, [rsp + 0x10]",
+    "    movdqu xmm2, [rsp + 0x20]",
+    "    movdqu xmm3, [rsp + 0x30]",
+    "    movdqu xmm4, [rsp + 0x40]",
+    "    movdqu xmm5, [rsp + 0x50]",
+    "    movdqu xmm6, [rsp + 0x60]",
+    "    movdqu xmm7, [rsp + 0x70]",
+    "    add rsp, 0x88",
+    "    pop r9",
+    "    pop r8",
+    "    pop rcx",
+    "    pop rdx",
+    "    pop rsi",
+    "    pop rdi",
+    "    jmp qword ptr [rip + {tramp}]",
     capture = sym eq_capture_settings_scroll,
     tramp = sym SETTINGS_SCROLL_TRAMP,
 );
@@ -921,11 +1043,13 @@ pub fn install(image: &Image) -> Result<Installed, String> {
     let status = install_section(image, &sidebar)
         .map_err(|err| format!("{err}. The {} page hooks stay installed", hooks.len()))?;
 
-    #[cfg(target_arch = "aarch64")]
-    match locate_settings_content_scroll(image) {
+    let scroll = locate_settings_content_scroll(image);
+    #[cfg(target_arch = "x86_64")]
+    let scroll = scroll.and_then(|target| scroll_handle_forwarded(image, target).map(|()| target));
+    match scroll {
         Ok(target) => {
-            // SAFETY: `target` starts with 5 pure `stp` prologue instructions and takes
-            // `&gpui::ScrollHandle` in `x1`; `_eq_settings_scroll_entry` preserves all registers.
+            // SAFETY: `target` starts with register saves that relocate and takes `&gpui::ScrollHandle`
+            // as its third argument. The entry keeps every argument register and the stack.
             match unsafe {
                 Hook::install(
                     target,
@@ -961,6 +1085,56 @@ mod tests {
         };
         let target = locate_settings_content_scroll(&image).expect("settings content scroll renderer");
         assert!(target > image.base);
+    }
+
+    #[test]
+    fn the_content_scroll_renderer_is_unique_and_passes_its_scroll_handle_on() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let target = locate_settings_content_scroll(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            assert_eq!(scroll_handle_forwarded(&image, target), Ok(()), "{variable}");
+            Pins::open(&image, "settings.content_scroll").address("renderer", target);
+        }
+    }
+
+    #[test]
+    fn a_renderer_that_keeps_its_third_argument_and_passes_it_on_is_accepted() {
+        let win64 = [
+            0x4c, 0x89, 0xc7, 0xe8, 0, 0, 0, 0, 0x49, 0x89, 0xf8, 0x45, 0x31, 0xc9, 0xe8, 0, 0, 0, 0,
+        ];
+        assert_eq!(passes_on(&win64, 0x1000, Register::R8), Ok(()));
+        let sysv = [
+            0x49, 0x89, 0xd4, 0x6a, 0x6c, 0x5a, 0xe8, 0, 0, 0, 0, 0x4c, 0x89, 0xe2, 0x31, 0xc9, 0xff, 0x15, 0, 0, 0, 0,
+        ];
+        assert_eq!(passes_on(&sysv, 0x1000, Register::RDX), Ok(()));
+    }
+
+    #[test]
+    fn a_renderer_that_calls_before_keeping_its_third_argument_is_refused() {
+        let code = [0xe8, 0, 0, 0, 0, 0x4c, 0x89, 0xc7];
+        assert_eq!(passes_on(&code, 0x1000, Register::R8), Err(CALLS_FIRST));
+    }
+
+    #[test]
+    fn a_renderer_that_overwrites_its_third_argument_first_is_refused() {
+        let code = [0x4d, 0x31, 0xc0, 0x4c, 0x89, 0xc7];
+        assert_eq!(passes_on(&code, 0x1000, Register::R8), Err(OVERWRITES));
+    }
+
+    #[test]
+    fn a_renderer_that_drops_the_kept_argument_is_refused() {
+        let code = [0x4c, 0x89, 0xc7, 0x48, 0x89, 0xcf, 0x49, 0x89, 0xf8, 0xe8, 0, 0, 0, 0];
+        assert_eq!(passes_on(&code, 0x1000, Register::R8), Err(DROPS));
+    }
+
+    #[test]
+    fn a_renderer_that_passes_something_else_as_third_argument_is_refused() {
+        let code = [
+            0x4c, 0x89, 0xc7, 0x49, 0x89, 0xf8, 0x4d, 0x31, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        assert_eq!(passes_on(&code, 0x1000, Register::R8), Err(NEVER_PASSES));
     }
 
     #[test]

@@ -148,6 +148,7 @@ rest.external.request = 0xa3c0530
 rest.external.response_drop = 0xa1dbe49
 rest.external.to_owned = 0xb2eed
 server_list.renderer = 0x2a64544
+settings.content_scroll.renderer = 0x70d9048
 settings.writes.operands.0 = 0x14f675
 settings.writes.operands.1 = 0x11754d
 settings.writes.operands.2 = 0x11755c

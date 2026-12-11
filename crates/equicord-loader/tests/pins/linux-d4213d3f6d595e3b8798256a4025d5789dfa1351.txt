@@ -218,6 +218,7 @@ profile_sections.about_div = 0xce0ff1d
 profile_sections.card_user_offset = 0x27c0
 profile_sections.popout_any = 0xcdc8384
 server_list.renderer = 0xdcd88f8
+settings.content_scroll.renderer = 0x10f94f7e
 settings.sidebar.asset_loader = 0xbe54f98
 settings.sidebar.bounds.0 = 0xc327f66
 settings.sidebar.bounds.1 = 0xc35aa6a

@@ -191,6 +191,7 @@ rest.native.spawn = 0xa56cfb0
 rest.native.static_bytes = 0x188759c8
 rest.native.token.client_offset = 0x6e8
 rest.native.token.no_token_offset = 0xf0
+settings.content_scroll.renderer = 0x7540b78
 settings.sidebar.asset_loader = 0x7e36792
 settings.sidebar.bounds.0 = 0x18f7df
 settings.sidebar.bounds.1 = 0x1c7209

@@ -6559,3 +6559,27 @@ fn local_gateway_dispatch_queues_events_and_bot_messages_fall_back_to_a_toast() 
     assert_eq!(*TOASTS.lock().unwrap(), ["first"]);
     crate::api::gateway::reset_local();
 }
+
+#[test]
+fn gateway_send_throws_the_refusal_when_the_outbound_hook_is_missing() {
+    let mut rig = Rig::new();
+    let _ = crate::api::gateway::drain_queued_sends();
+    crate::api::gateway::refuse_sends("gateway: outbound encoder is inlined (28 logger calls in one function)");
+    rig.load(
+        "TestSendRefused",
+        r#"equicord.definePlugin({ start() {
+            try {
+                equicord.gateway.send(3, { status: "idle" });
+            } catch (e) {
+                equicord.storage.set("error", e.message);
+            }
+        } })"#,
+    );
+    rig.pump();
+    crate::api::gateway::allow_sends();
+    assert_eq!(
+        rig.storage("TestSendRefused")["error"],
+        "gateway.send is not available. gateway: outbound encoder is inlined (28 logger calls in one function)"
+    );
+    assert!(crate::api::gateway::drain_queued_sends().is_empty());
+}

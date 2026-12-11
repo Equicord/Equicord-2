@@ -1,6 +1,13 @@
 # Locator pins for macos build 1cc20b1c717f374ea42668d86f6e5de6.
 # Written by the loader tests with EQUICORD_UPDATE_PINS=1, review the diff.
 gateway.frame_handler = 0x8826d40
+gateway_outbound.alloc = 0x3780c30
+gateway_outbound.drop_string = 0x88190b4
+gateway_outbound.encode = 0x882d2dc
+gateway_outbound.events_push_addresses.0 = 0x8824b10
+gateway_outbound.events_push_addresses.count = 1
+gateway_outbound.hooked_count = 1
+gateway_outbound.push_fg_addresses.count = 0
 notrack.gate = 0x92725f8
 notrack.tracker = 0x926f310
 notrack.tracker_arguments = 13

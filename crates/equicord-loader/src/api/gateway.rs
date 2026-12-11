@@ -57,7 +57,21 @@ pub fn has_queued_sends() -> bool {
     OUTBOUND_PENDING.load(Ordering::Acquire)
 }
 
+static SEND_REFUSAL: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn refuse_sends(reason: &str) {
+    *SEND_REFUSAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.to_owned());
+}
+
+#[cfg(test)]
+pub fn allow_sends() {
+    *SEND_REFUSAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub fn enqueue_send(op: u8, d: &serde_json::Value) -> Result<(), String> {
+    if let Some(reason) = SEND_REFUSAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Err(format!("gateway.send is not available. {reason}"));
+    }
     let wire = serde_json::json!({ "op": op, "d": d }).to_string();
     let mut q = OUTBOUND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() >= MAX_QUEUED_SENDS {
@@ -681,6 +695,23 @@ mod tests {
             "64 local events are already waiting"
         );
         reset_local();
+    }
+
+    #[test]
+    fn sends_are_refused_by_name_once_the_outbound_hook_is_missing() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_queued_sends();
+        enqueue_send(3, &json!({ "status": "idle" })).unwrap();
+        assert_eq!(drain_queued_sends(), [r#"{"d":{"status":"idle"},"op":3}"#]);
+        refuse_sends("gateway: alloc not unique (2 matches)");
+        assert_eq!(
+            enqueue_send(3, &json!({ "status": "idle" })).unwrap_err(),
+            "gateway.send is not available. gateway: alloc not unique (2 matches)"
+        );
+        assert!(drain_queued_sends().is_empty());
+        allow_sends();
+        enqueue_send(1, &json!(null)).unwrap();
+        assert_eq!(drain_queued_sends(), [r#"{"d":null,"op":1}"#]);
     }
 
     #[test]

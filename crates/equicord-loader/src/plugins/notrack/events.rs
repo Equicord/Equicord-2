@@ -20,9 +20,6 @@ type Gate = extern "C-unwind" fn(usize, *const u8, usize) -> bool;
 #[cfg(not(target_arch = "aarch64"))]
 type Track = extern "C-unwind" fn(usize, usize, usize, *const u8, usize, *const u64, usize, usize, usize) -> usize;
 #[cfg(not(target_arch = "aarch64"))]
-type TrackWithSource =
-    extern "C-unwind" fn(usize, usize, usize, *const u8, usize, *const u64, usize, usize, usize, usize, usize) -> usize;
-#[cfg(not(target_arch = "aarch64"))]
 type TrackThirteen = extern "C-unwind" fn(
     usize,
     usize,
@@ -40,6 +37,7 @@ type TrackThirteen = extern "C-unwind" fn(
 ) -> usize;
 const GATE_ARGUMENTS: usize = 3;
 const WRAPPER_ARGUMENTS: usize = 9;
+const ANALYTICS_NAME_LEN: [usize; GATE_ARGUMENTS] = [1, 3, 4];
 
 // The properties are a serde_json Value with preserve_order. An Object keeps its entries
 // Vec at +0, the other variants store 1 << 63 | variant there. An entry is 0x68 bytes:
@@ -116,27 +114,6 @@ extern "C-unwind" fn track_detour(
 
 #[cfg(not(target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
-extern "C-unwind" fn track_with_source_detour(
-    out: usize,
-    analytics: usize,
-    flag: usize,
-    name: *const u8,
-    len: usize,
-    properties: *const u64,
-    a: usize,
-    b: usize,
-    c: usize,
-    source: usize,
-    source_len: usize,
-) -> usize {
-    skip_if_blocked(name, len, properties);
-    // SAFETY: set before the entry is patched.
-    let original: TrackWithSource = unsafe { std::mem::transmute(TRACK_TRAMP.load(Ordering::Acquire)) };
-    original(out, analytics, flag, name, len, properties, a, b, c, source, source_len)
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-#[allow(clippy::too_many_arguments)]
 extern "C-unwind" fn track_thirteen_detour(
     out: usize,
     analytics: usize,
@@ -161,7 +138,6 @@ extern "C-unwind" fn track_thirteen_detour(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detour {
     Nine,
-    Eleven,
     Thirteen,
     Arm64Nine,
 }
@@ -169,11 +145,10 @@ enum Detour {
 fn tracker_detour(arm64: bool, arguments: usize) -> Result<Detour, String> {
     match (arm64, arguments) {
         (false, 9) => Ok(Detour::Nine),
-        (false, 11) => Ok(Detour::Eleven),
         (false, 13) => Ok(Detour::Thirteen),
         (true, 9) => Ok(Detour::Arm64Nine),
         (false, _) => Err(format!(
-            "notrack: event tracker takes {arguments} arguments, not 9, 11 or 13"
+            "notrack: event tracker takes {arguments} arguments, not 9 or 13"
         )),
         (true, _) => Err(format!(
             "notrack: event tracker takes {arguments} arguments, the arm64 detour forwards 9"
@@ -185,7 +160,6 @@ fn tracker_detour(arm64: bool, arguments: usize) -> Result<Detour, String> {
 fn detour_entry(detour: Detour) -> Result<usize, String> {
     match detour {
         Detour::Nine => Ok(track_detour as *const () as usize),
-        Detour::Eleven => Ok(track_with_source_detour as *const () as usize),
         Detour::Thirteen => Ok(track_thirteen_detour as *const () as usize),
         Detour::Arm64Nine => Err("notrack: the event tracker is arm64 code and this loader is not".to_string()),
     }
@@ -195,7 +169,7 @@ fn detour_entry(detour: Detour) -> Result<usize, String> {
 fn detour_entry(detour: Detour) -> Result<usize, String> {
     match detour {
         Detour::Arm64Nine => Ok(eq_track_entry as *const () as usize),
-        Detour::Nine | Detour::Eleven | Detour::Thirteen => {
+        Detour::Nine | Detour::Thirteen => {
             Err("notrack: the event tracker is x86-64 code and this loader is not".to_string())
         }
     }
@@ -330,6 +304,14 @@ fn locate(image: &Image) -> Result<Hooks, String> {
     )?;
     arguments::forwards(image, gate, GATE_ARGUMENTS).map_err(|refusal| refusal.describe("notrack: event gate"))?;
     let read = arguments::count(image, track).map_err(|refusal| refusal.describe("notrack: event tracker"))?;
+    let handed =
+        arguments::handed_to(image, track, gate).map_err(|refusal| refusal.describe("notrack: event tracker"))?;
+    let kept = ANALYTICS_NAME_LEN.map(|argument| Some(argument - sret));
+    if handed.get(..GATE_ARGUMENTS) != Some(&kept[..]) {
+        return Err(format!(
+            "notrack: event tracker at {track:#x} hands the gate {handed:?}, not its analytics, name and length ({kept:?})"
+        ));
+    }
     Ok(Hooks {
         gate,
         track,

@@ -556,6 +556,50 @@ mod native {
             && OPTIONS_298.size <= OPTIONS_WORDS * 8
     );
 
+    const REPLY_SIZE: usize = 0x80;
+    const BYTES_SIZE: usize = 0x20;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct ReplyField {
+        pub(crate) bytes: usize,
+        pub(crate) status: usize,
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum ReplyError {
+        PastEnd { at: usize, offset: usize },
+        StatusStores(usize),
+        NoRoom { status: usize },
+    }
+
+    impl std::fmt::Display for ReplyError {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            match self {
+                ReplyError::PastEnd { at, offset } => write!(
+                    f,
+                    "reply poll writes at {offset:#x} at {at:#x}, past the {REPLY_SIZE:#x} byte answer"
+                ),
+                ReplyError::StatusStores(count) => write!(f, "reply status store not unique ({count} matches)"),
+                ReplyError::NoRoom { status } => write!(f, "reply status at {status:#x} leaves no room for Bytes"),
+            }
+        }
+    }
+
+    impl ReplyField {
+        fn before(mut stores: Vec<usize>) -> Result<ReplyField, ReplyError> {
+            stores.sort_unstable();
+            stores.dedup();
+            let [status] = stores[..] else {
+                return Err(ReplyError::StatusStores(stores.len()));
+            };
+            let bytes = status
+                .checked_sub(BYTES_SIZE)
+                .filter(|&bytes| bytes >= 8 && bytes % 8 == 0 && status + 2 <= REPLY_SIZE)
+                .ok_or(ReplyError::NoRoom { status })?;
+            Ok(ReplyField { bytes, status })
+        }
+    }
+
     const PENDING: u64 = -2i64 as u64;
     const OK: u64 = -1i64 as u64;
 
@@ -581,6 +625,7 @@ mod native {
         pub(crate) body: usize,
         pub(crate) static_bytes: StaticBytesVtable,
         pub(crate) arm64: bool,
+        pub(crate) reply: ReplyField,
         pub(crate) options: Shape,
         pub(crate) token: TokenField,
         pub(crate) spawn_args: SpawnArgs,
@@ -1268,6 +1313,116 @@ mod native {
         found
     }
 
+    // ASM: the boxed future's poll writes Ok(Response) through the pointer it gets in rcx, the u16 status
+    // with `mov word ptr [out+status], r16` right after the four word Bytes.
+    pub(crate) fn reply_x86(code: &[Instruction]) -> Result<ReplyField, ReplyError> {
+        let mut out = vec![Register::RCX];
+        let mut info = InstructionInfoFactory::new();
+        let mut stores = Vec::new();
+        for ins in code {
+            if ins.op0_kind() == OpKind::Memory
+                && ins.memory_index() == Register::None
+                && out.contains(&ins.memory_base())
+            {
+                let offset = ins.memory_displacement64() as usize;
+                if offset.saturating_add(ins.memory_size().size()) > REPLY_SIZE {
+                    return Err(ReplyError::PastEnd {
+                        at: ins.ip() as usize,
+                        offset,
+                    });
+                }
+                if ins.code() == Code::Mov_rm16_r16 {
+                    stores.push(offset);
+                }
+            }
+            let copy = matches!(ins.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+                && ins.op0_kind() == OpKind::Register
+                && ins.op1_kind() == OpKind::Register
+                && out.contains(&ins.op1_register());
+            if ins.mnemonic() == Mnemonic::Call {
+                out.retain(|register| {
+                    !matches!(
+                        register,
+                        Register::RAX
+                            | Register::RCX
+                            | Register::RDX
+                            | Register::R8
+                            | Register::R9
+                            | Register::R10
+                            | Register::R11
+                    )
+                });
+            }
+            for used in info.info(ins).used_registers() {
+                if matches!(
+                    used.access(),
+                    OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                ) {
+                    out.retain(|&register| register != used.register().full_register());
+                }
+            }
+            if copy {
+                out.push(ins.op0_register());
+            }
+        }
+        ReplyField::before(stores)
+    }
+
+    // ASM: on arm64 the answer pointer arrives in x8, an outlined prologue runs before `mov x19+, x8` keeps it,
+    // and the status is stored with `strh w, [out, #status]`.
+    pub(crate) fn reply_arm64(code: &[(usize, u32, Ins)]) -> Result<ReplyField, ReplyError> {
+        let mut out = vec![8u8];
+        let mut stores = Vec::new();
+        for &(at, word, ins) in code {
+            let written = match ins {
+                Ins::Store {
+                    rn,
+                    offset,
+                    size,
+                    mode: Addressing::Offset,
+                    ..
+                } if out.contains(&rn) => Some((offset, usize::from(size), size == 2)),
+                Ins::StorePair {
+                    rn,
+                    offset,
+                    size,
+                    mode: Addressing::Offset,
+                    ..
+                } if out.contains(&rn) => Some((offset, 2 * usize::from(size), false)),
+                _ => None,
+            };
+            if let Some((offset, len, status)) = written {
+                let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+                if offset.saturating_add(len) > REPLY_SIZE {
+                    return Err(ReplyError::PastEnd { at, offset });
+                }
+                if status {
+                    stores.push(offset);
+                }
+                continue;
+            }
+            match ins {
+                Ins::MovReg { rd, rm } if rd < 31 && out.contains(&rm) => {
+                    if !out.contains(&rd) {
+                        out.push(rd);
+                    }
+                    continue;
+                }
+                Ins::Bl(_) | Ins::Blr(_) if out.iter().any(|&register| register >= 19) => {
+                    out.retain(|&register| register >= 19);
+                }
+                Ins::Bl(_) | Ins::Blr(_) => continue,
+                _ => {}
+            }
+            for register in 0..31u8 {
+                if arm64::writes_gpr(word, register) {
+                    out.retain(|&held| held != register);
+                }
+            }
+        }
+        ReplyField::before(stores)
+    }
+
     fn content_types(image: &Image, body: usize) -> (Option<usize>, Option<usize>) {
         match content_type_offsets(image, body)[..] {
             [content_type] => (None, Some(content_type)),
@@ -1500,6 +1655,17 @@ mod native {
         let [(send_bytes, vtable)] = boxed[..] else {
             return Err(format!("send_bytes not unique ({} matches)", boxed.len()));
         };
+        let poll = word(vtable + 0x18).ok_or_else(|| format!("reply poll unreadable in vtable {vtable:#x}"))?;
+        let (start, end) = image
+            .function_bounds(poll)
+            .filter(|&(start, _)| start == poll)
+            .ok_or_else(|| format!("reply poll {poll:#x} is not a function start"))?;
+        let reply = if image.arm64 {
+            reply_arm64(&decoded_arm64(image, start, end))
+        } else {
+            reply_x86(&decoded(image, start, end))
+        }
+        .map_err(|err| err.to_string())?;
         let mut sizes: Vec<usize> = routes
             .iter()
             .filter_map(|&route| image.function_bounds(route))
@@ -1659,6 +1825,7 @@ mod native {
             body,
             static_bytes: StaticBytesVtable(static_bytes),
             arm64: image.arm64,
+            reply,
             options: Shape {
                 size: options,
                 parts_content_type,
@@ -1929,12 +2096,11 @@ mod native {
         text
     }
 
-    // send_bytes output: -1 Ok (Bytes +0x30, status +0x50), else an Error.
-    unsafe fn finish(native: &Native, layout: &Layout, out: &mut [u64; 16]) -> Result<Response, String> {
+    unsafe fn finish(native: &Native, layout: &Layout, out: &mut [u64; REPLY_SIZE / 8]) -> Result<Response, String> {
         let words = out.as_mut_ptr();
         if out[0] == OK {
-            let status = *words.cast::<u8>().add(0x50).cast::<u16>();
-            let text = take_bytes(words.add(6));
+            let status = *words.cast::<u8>().add(native.reply.status).cast::<u16>();
+            let text = take_bytes(words.add(native.reply.bytes / 8));
             return Ok(Response {
                 status,
                 headers: Default::default(),
@@ -2026,7 +2192,7 @@ mod native {
                 future
             }
         };
-        let mut out = [0u64; 16];
+        let mut out = [0u64; REPLY_SIZE / 8];
         #[cfg(target_arch = "aarch64")]
         {
             let poll = *((future[1] + 0x18) as *const usize);
@@ -2501,6 +2667,8 @@ mod tests {
             );
             pins.pin("options.content_type_offset", shape.content_type.map(Offset));
             pins.pin("options.flags_offset", shape.flags.map(Offset));
+            pins.pin("reply.bytes_offset", Offset(native.reply.bytes));
+            pins.pin("reply.status_offset", Offset(native.reply.status));
             let token = super::native::token_field(&image).unwrap();
             pins.pin("token.client_offset", Offset(token.client));
             pins.pin("token.no_token_offset", Offset(token.no_token));
@@ -2761,6 +2929,10 @@ mod tests {
             body: 0,
             static_bytes: super::native::StaticBytesVtable::new(0),
             arm64: false,
+            reply: super::native::ReplyField {
+                bytes: 0x38,
+                status: 0x58,
+            },
             options,
             token: super::native::TokenField {
                 client: 0x6e8,
@@ -2784,6 +2956,123 @@ mod tests {
             parts_content_type,
             ..shape(0x290, Some(content_type), Some(0x280))
         }
+    }
+
+    fn reply(code: &[&[u8]]) -> Result<super::native::ReplyField, super::native::ReplyError> {
+        let code = code.concat();
+        let code: Vec<_> = iced_x86::Decoder::with_ip(64, &code, 0x1000, iced_x86::DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        super::native::reply_x86(&code)
+    }
+
+    // ASM: mov rbx, rcx
+    const KEEP_OUT: &[u8] = &[0x48, 0x89, 0xcb];
+    // ASM: call +0
+    const POLL_INNER: &[u8] = &[0xe8, 0x00, 0x00, 0x00, 0x00];
+    // ASM: mov qword ptr [rbx], r15
+    const TAG_STORE: &[u8] = &[0x4c, 0x89, 0x3b];
+    // ASM: mov word ptr [rbx+0x58], r14w
+    const STATUS_58: &[u8] = &[0x66, 0x44, 0x89, 0x73, 0x58];
+    // ASM: mov word ptr [rbx+0x50], r14w
+    const STATUS_50: &[u8] = &[0x66, 0x44, 0x89, 0x73, 0x50];
+    // ASM: mov word ptr [rcx+0x50], r14w
+    const STATUS_THROUGH_RCX: &[u8] = &[0x66, 0x44, 0x89, 0x71, 0x50];
+    // ASM: movups xmmword ptr [rbx+0x68], xmm0
+    const TAIL_68: &[u8] = &[0x0f, 0x11, 0x43, 0x68];
+    // ASM: movups xmmword ptr [rbx+0x78], xmm0
+    const TAIL_78: &[u8] = &[0x0f, 0x11, 0x43, 0x78];
+    // ASM: mov word ptr [rbx+0x1a], r14w
+    const STATUS_1A: &[u8] = &[0x66, 0x44, 0x89, 0x73, 0x1a];
+
+    #[test]
+    fn reads_the_reply_status_and_bytes_from_the_poll() {
+        assert_eq!(
+            reply(&[KEEP_OUT, POLL_INNER, TAG_STORE, STATUS_58, TAIL_68]),
+            Ok(super::native::ReplyField {
+                bytes: 0x38,
+                status: 0x58
+            })
+        );
+        assert_eq!(
+            reply(&[KEEP_OUT, POLL_INNER, TAG_STORE, STATUS_50]),
+            Ok(super::native::ReplyField {
+                bytes: 0x30,
+                status: 0x50
+            })
+        );
+    }
+
+    // ASM: bl +0
+    const ARM64_CALL: u32 = 0x9400_0000;
+    // ASM: mov x20, x8
+    const ARM64_KEEP_OUT: u32 = 0xaa08_03f4;
+    // ASM: strh w9, [x20, #0x50]
+    const ARM64_STATUS_50: u32 = 0x7900_a289;
+    // ASM: strh w9, [x8, #0x50]
+    const ARM64_STATUS_THROUGH_X8: u32 = 0x7900_a109;
+
+    fn reply_arm64(words: &[u32]) -> Result<super::native::ReplyField, super::native::ReplyError> {
+        let code: Vec<_> = words
+            .iter()
+            .enumerate()
+            .map(|(at, &word)| {
+                let at = 0x1000 + at * 4;
+                (at, word, crate::utils::arm64::decode(word, at))
+            })
+            .collect();
+        super::native::reply_arm64(&code)
+    }
+
+    #[test]
+    fn reads_the_reply_status_from_an_arm64_poll() {
+        assert_eq!(
+            reply_arm64(&[ARM64_CALL, ARM64_KEEP_OUT, ARM64_CALL, ARM64_STATUS_50]),
+            Ok(super::native::ReplyField {
+                bytes: 0x30,
+                status: 0x50
+            })
+        );
+        assert_eq!(
+            reply_arm64(&[ARM64_KEEP_OUT, ARM64_CALL, ARM64_STATUS_THROUGH_X8]),
+            Err(super::native::ReplyError::StatusStores(0))
+        );
+    }
+
+    #[test]
+    fn refuses_a_reply_poll_it_cannot_read() {
+        assert_eq!(
+            reply(&[KEEP_OUT, POLL_INNER, STATUS_THROUGH_RCX]),
+            Err(super::native::ReplyError::StatusStores(0))
+        );
+        let two = reply(&[KEEP_OUT, STATUS_58, STATUS_50]);
+        assert_eq!(two, Err(super::native::ReplyError::StatusStores(2)));
+        assert_eq!(
+            two.unwrap_err().to_string(),
+            "reply status store not unique (2 matches)"
+        );
+        let low = reply(&[KEEP_OUT, STATUS_1A]);
+        assert_eq!(low, Err(super::native::ReplyError::NoRoom { status: 0x1a }));
+        assert_eq!(
+            low.unwrap_err().to_string(),
+            "reply status at 0x1a leaves no room for Bytes"
+        );
+    }
+
+    #[test]
+    fn refuses_a_reply_larger_than_the_answer_buffer() {
+        let refused = reply(&[KEEP_OUT, STATUS_58, TAIL_78]);
+        assert_eq!(
+            refused,
+            Err(super::native::ReplyError::PastEnd {
+                at: 0x1008,
+                offset: 0x78
+            })
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "reply poll writes at 0x78 at 0x1008, past the 0x80 byte answer"
+        );
     }
 
     #[test]

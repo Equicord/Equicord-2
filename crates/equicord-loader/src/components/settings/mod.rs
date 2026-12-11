@@ -7,7 +7,7 @@ use core::fmt;
 use core::mem::transmute;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
 use crate::components::gpui;
 use crate::utils::arguments;
@@ -370,27 +370,69 @@ const CALLS_FIRST: &str = "the content scroll renderer calls before it keeps its
 const OVERWRITES: &str = "the content scroll renderer overwrites its third argument";
 const DROPS: &str = "the content scroll renderer drops its third argument";
 const NEVER_PASSES: &str = "the content scroll renderer never passes its third argument on";
+const ONLY_X86_64: &str = "the scroll handle argument is only checked on x86_64";
 
-fn passes_on(code: &[u8], start: usize, handle: Register) -> Result<(), &'static str> {
+const WIN64_VOLATILE: [Register; 7] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
+const SYSV_VOLATILE: [Register; 9] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::RSI,
+    Register::RDI,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
+
+fn passes_on(code: &[u8], start: usize, abi: arguments::Abi) -> Result<(), &'static str> {
+    let (handle, volatile): (Register, &[Register]) = match abi {
+        arguments::Abi::Win64 => (Register::R8, &WIN64_VOLATILE),
+        arguments::Abi::SysV => (Register::RDX, &SYSV_VOLATILE),
+        arguments::Abi::Arm64 => return Err(ONLY_X86_64),
+    };
+    let mut info = InstructionInfoFactory::new();
     let mut kept = None;
     let mut passed = false;
     for insn in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
         let call = insn.mnemonic() == Mnemonic::Call;
-        let reads_only = matches!(insn.mnemonic(), Mnemonic::Push | Mnemonic::Cmp | Mnemonic::Test);
-        let written = (!call && !reads_only && insn.op_count() > 0 && insn.op0_kind() == OpKind::Register)
-            .then(|| insn.op0_register().full_register());
-        let copied =
-            (insn.mnemonic() == Mnemonic::Mov && insn.op1_kind() == OpKind::Register).then(|| insn.op1_register());
+        let used = info.info(&insn).used_registers();
+        let writes = |register: Register| {
+            (call && volatile.contains(&register))
+                || used.iter().any(|operand| {
+                    operand.register().full_register() == register
+                        && matches!(
+                            operand.access(),
+                            OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                        )
+                })
+        };
+        let moves = |from: Register| {
+            (insn.mnemonic() == Mnemonic::Mov
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register
+                && insn.op1_register() == from)
+                .then(|| insn.op0_register())
+        };
         match kept {
             None if call => return Err(CALLS_FIRST),
-            None if written == Some(handle) => return Err(OVERWRITES),
-            None if copied == Some(handle) => kept = written,
-            None => {}
+            None => match moves(handle) {
+                Some(register) => kept = Some(register),
+                None if writes(handle) => return Err(OVERWRITES),
+                None => {}
+            },
             Some(_) if call && passed => return Ok(()),
-            Some(_) if call => {}
-            Some(register) if written == Some(handle) => passed = copied == Some(register),
-            Some(register) if written == Some(register) => return Err(DROPS),
-            Some(_) => {}
+            Some(register) if moves(register) == Some(handle) => passed = true,
+            Some(register) if writes(register) => return Err(DROPS),
+            Some(_) => passed &= !writes(handle),
         }
     }
     Err(NEVER_PASSES)
@@ -398,11 +440,7 @@ fn passes_on(code: &[u8], start: usize, handle: Register) -> Result<(), &'static
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn scroll_handle_forwarded(image: &Image, target: usize) -> Result<(), String> {
-    let handle = match arguments::abi(image) {
-        Ok(arguments::Abi::Win64) => Register::R8,
-        Ok(arguments::Abi::SysV) => Register::RDX,
-        _ => return Err("the scroll handle argument is only checked on x86_64".to_owned()),
-    };
+    let abi = arguments::abi(image).map_err(|refusal| refusal.describe("the content scroll renderer"))?;
     let (start, end) = image
         .function_bounds(target)
         .filter(|&(start, _)| start == target)
@@ -410,7 +448,7 @@ fn scroll_handle_forwarded(image: &Image, target: usize) -> Result<(), String> {
     let code = image
         .read(start, end - start)
         .ok_or("the content scroll renderer is outside the image")?;
-    Ok(passes_on(code, start, handle)?)
+    Ok(passes_on(code, start, abi)?)
 }
 
 extern "C" fn eq_capture_settings_scroll(handle_ptr: *const *mut usize) {
@@ -1104,29 +1142,55 @@ mod tests {
         let win64 = [
             0x4c, 0x89, 0xc7, 0xe8, 0, 0, 0, 0, 0x49, 0x89, 0xf8, 0x45, 0x31, 0xc9, 0xe8, 0, 0, 0, 0,
         ];
-        assert_eq!(passes_on(&win64, 0x1000, Register::R8), Ok(()));
+        assert_eq!(passes_on(&win64, 0x1000, arguments::Abi::Win64), Ok(()));
         let sysv = [
             0x49, 0x89, 0xd4, 0x6a, 0x6c, 0x5a, 0xe8, 0, 0, 0, 0, 0x4c, 0x89, 0xe2, 0x31, 0xc9, 0xff, 0x15, 0, 0, 0, 0,
         ];
-        assert_eq!(passes_on(&sysv, 0x1000, Register::RDX), Ok(()));
+        assert_eq!(passes_on(&sysv, 0x1000, arguments::Abi::SysV), Ok(()));
     }
 
     #[test]
     fn a_renderer_that_calls_before_keeping_its_third_argument_is_refused() {
         let code = [0xe8, 0, 0, 0, 0, 0x4c, 0x89, 0xc7];
-        assert_eq!(passes_on(&code, 0x1000, Register::R8), Err(CALLS_FIRST));
+        assert_eq!(passes_on(&code, 0x1000, arguments::Abi::Win64), Err(CALLS_FIRST));
     }
 
     #[test]
     fn a_renderer_that_overwrites_its_third_argument_first_is_refused() {
         let code = [0x4d, 0x31, 0xc0, 0x4c, 0x89, 0xc7];
-        assert_eq!(passes_on(&code, 0x1000, Register::R8), Err(OVERWRITES));
+        assert_eq!(passes_on(&code, 0x1000, arguments::Abi::Win64), Err(OVERWRITES));
     }
 
     #[test]
     fn a_renderer_that_drops_the_kept_argument_is_refused() {
         let code = [0x4c, 0x89, 0xc7, 0x48, 0x89, 0xcf, 0x49, 0x89, 0xf8, 0xe8, 0, 0, 0, 0];
-        assert_eq!(passes_on(&code, 0x1000, Register::R8), Err(DROPS));
+        assert_eq!(passes_on(&code, 0x1000, arguments::Abi::Win64), Err(DROPS));
+    }
+
+    #[test]
+    fn a_win64_renderer_that_keeps_its_third_argument_where_a_call_returns_is_refused() {
+        let code = [0x4c, 0x89, 0xc0, 0xe8, 0, 0, 0, 0, 0x49, 0x89, 0xc0, 0xe8, 0, 0, 0, 0];
+        assert_eq!(passes_on(&code, 0x1000, arguments::Abi::Win64), Err(DROPS));
+    }
+
+    #[test]
+    fn a_sysv_renderer_that_keeps_its_third_argument_in_a_register_calls_overwrite_is_refused() {
+        let in_rax = [0x48, 0x89, 0xd0, 0xe8, 0, 0, 0, 0, 0x48, 0x89, 0xc2, 0xe8, 0, 0, 0, 0];
+        assert_eq!(passes_on(&in_rax, 0x1000, arguments::Abi::SysV), Err(DROPS));
+        let in_rdi = [0x48, 0x89, 0xd7, 0xe8, 0, 0, 0, 0, 0x48, 0x89, 0xfa, 0xe8, 0, 0, 0, 0];
+        assert_eq!(passes_on(&in_rdi, 0x1000, arguments::Abi::SysV), Err(DROPS));
+    }
+
+    #[test]
+    fn a_renderer_whose_third_argument_is_overwritten_by_an_implicit_write_is_refused() {
+        let code = [0x48, 0x99, 0x49, 0x89, 0xd4, 0x4c, 0x89, 0xe2, 0xe8, 0, 0, 0, 0];
+        assert_eq!(passes_on(&code, 0x1000, arguments::Abi::SysV), Err(OVERWRITES));
+    }
+
+    #[test]
+    fn arm64_code_is_not_checked() {
+        let code = [0x4c, 0x89, 0xc7, 0xe8, 0, 0, 0, 0, 0x49, 0x89, 0xf8, 0xe8, 0, 0, 0, 0];
+        assert_eq!(passes_on(&code, 0x1000, arguments::Abi::Arm64), Err(ONLY_X86_64));
     }
 
     #[test]
@@ -1134,7 +1198,7 @@ mod tests {
         let code = [
             0x4c, 0x89, 0xc7, 0x49, 0x89, 0xf8, 0x4d, 0x31, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3,
         ];
-        assert_eq!(passes_on(&code, 0x1000, Register::R8), Err(NEVER_PASSES));
+        assert_eq!(passes_on(&code, 0x1000, arguments::Abi::Win64), Err(NEVER_PASSES));
     }
 
     #[test]

@@ -1465,20 +1465,8 @@ fn prepare_scope(image: &Image) -> Result<usize, String> {
         let lookup = *direct_calls(image, reader, 0x10, false)?
             .first()
             .ok_or("no entity lookup")?;
-        let loads = |at: u64| {
-            move |ins: &Instruction| {
-                ins.mnemonic() == Mnemonic::Mov
-                    && ins.memory_base() == args[0]
-                    && ins.memory_index() == Register::None
-                    && ins.memory_displacement64() == at
-                    && ins.memory_size() == MemorySize::UInt64
-            }
-        };
-        let head: Vec<_> = code(image, lookup, 0x20)?
-            .into_iter()
-            .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
-            .collect();
-        if !head.iter().any(loads(0)) || !head.iter().any(loads(8)) {
+        let head = code(image, lookup, 0x20)?;
+        if !reads_app_and_entity_id(&head, args[0]) {
             return Err(format!("{lookup:#x} does not read an app and an entity id"));
         }
         choose(callers(image, reader), Survivors::One, |site| {
@@ -1487,6 +1475,25 @@ fn prepare_scope(image: &Image) -> Result<usize, String> {
         .named("host key thunk")
     })
     .named("workspace host key fn")
+}
+
+fn reads_app_and_entity_id(lookup: &[Instruction], app: Register) -> bool {
+    let head: Vec<_> = lookup
+        .iter()
+        .take_while(|ins| !matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Ret))
+        .collect();
+    let loads = |at: u64, size: MemorySize| {
+        head.iter().any(|ins| {
+            ins.mnemonic() == Mnemonic::Mov
+                && ins.op1_kind() == OpKind::Memory
+                && ins.memory_base() == app
+                && ins.memory_index() == Register::None
+                && ins.memory_displacement64() == at
+                && ins.memory_size() == size
+        })
+    };
+    loads(0, MemorySize::UInt64)
+        && (loads(8, MemorySize::UInt64) || (loads(8, MemorySize::UInt32) && loads(12, MemorySize::UInt32)))
 }
 
 const MAX_INSTRUCTION: usize = 15;
@@ -6137,5 +6144,57 @@ mod tests {
             agreed_body_drop(&modals, tail),
             Err("confirm wrapper 0x201 does not tail jump to a body drop".to_owned())
         );
+    }
+
+    fn decoded(ip: u64, bytes: &[u8]) -> Vec<Instruction> {
+        Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE)
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn accepts_an_entity_id_loaded_in_two_halves() {
+        // ASM: mov eax [rcx+8], mov edx [rcx+0xc], mov r8 [rcx], mov ecx eax, jmp.
+        let lookup = decoded(
+            0x1000,
+            &[
+                0x8b, 0x41, 0x08, 0x8b, 0x51, 0x0c, 0x4c, 0x8b, 0x01, 0x89, 0xc1, 0xe9, 0, 0, 0, 0,
+            ],
+        );
+        assert!(reads_app_and_entity_id(&lookup, Register::RCX));
+    }
+
+    #[test]
+    fn accepts_an_entity_id_loaded_whole() {
+        // ASM: mov rax [rcx+8], mov r8 [rcx], jmp.
+        let lookup = decoded(0x1000, &[0x48, 0x8b, 0x41, 0x08, 0x4c, 0x8b, 0x01, 0xe9, 0, 0, 0, 0]);
+        assert!(reads_app_and_entity_id(&lookup, Register::RCX));
+    }
+
+    #[test]
+    fn refuses_id_halves_that_are_stored() {
+        // ASM: mov [rcx+8] eax, mov [rcx+0xc] edx, mov r8 [rcx], jmp.
+        let lookup = decoded(
+            0x1000,
+            &[0x89, 0x41, 0x08, 0x89, 0x51, 0x0c, 0x4c, 0x8b, 0x01, 0xe9, 0, 0, 0, 0],
+        );
+        assert!(!reads_app_and_entity_id(&lookup, Register::RCX));
+    }
+
+    #[test]
+    fn refuses_an_entity_id_with_only_its_low_half() {
+        // ASM: mov eax [rcx+8], mov r8 [rcx], jmp.
+        let lookup = decoded(0x1000, &[0x8b, 0x41, 0x08, 0x4c, 0x8b, 0x01, 0xe9, 0, 0, 0, 0]);
+        assert!(!reads_app_and_entity_id(&lookup, Register::RCX));
+    }
+
+    #[test]
+    fn refuses_id_halves_read_past_a_tail_jump() {
+        // ASM: mov r8 [rcx], jmp, mov eax [rcx+8], mov edx [rcx+0xc].
+        let lookup = decoded(
+            0x1000,
+            &[0x4c, 0x8b, 0x01, 0xe9, 0, 0, 0, 0, 0x8b, 0x41, 0x08, 0x8b, 0x51, 0x0c],
+        );
+        assert!(!reads_app_and_entity_id(&lookup, Register::RCX));
     }
 }

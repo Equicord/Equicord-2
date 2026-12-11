@@ -158,25 +158,46 @@ extern "C-unwind" fn track_thirteen_detour(
     original(out, analytics, flag, name, len, properties, a, b, c, d, e, f, g)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-fn tracker_detour(arguments: usize) -> Result<usize, String> {
-    match arguments {
-        9 => Ok(track_detour as *const () as usize),
-        11 => Ok(track_with_source_detour as *const () as usize),
-        13 => Ok(track_thirteen_detour as *const () as usize),
-        _ => Err(format!(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Detour {
+    Nine,
+    Eleven,
+    Thirteen,
+    Arm64Nine,
+}
+
+fn tracker_detour(arm64: bool, arguments: usize) -> Result<Detour, String> {
+    match (arm64, arguments) {
+        (false, 9) => Ok(Detour::Nine),
+        (false, 11) => Ok(Detour::Eleven),
+        (false, 13) => Ok(Detour::Thirteen),
+        (true, 9) => Ok(Detour::Arm64Nine),
+        (false, _) => Err(format!(
             "notrack: event tracker takes {arguments} arguments, not 9, 11 or 13"
+        )),
+        (true, _) => Err(format!(
+            "notrack: event tracker takes {arguments} arguments, the arm64 detour forwards 9"
         )),
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+fn detour_entry(detour: Detour) -> Result<usize, String> {
+    match detour {
+        Detour::Nine => Ok(track_detour as *const () as usize),
+        Detour::Eleven => Ok(track_with_source_detour as *const () as usize),
+        Detour::Thirteen => Ok(track_thirteen_detour as *const () as usize),
+        Detour::Arm64Nine => Err("notrack: the event tracker is arm64 code and this loader is not".to_string()),
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
-fn tracker_detour(arguments: usize) -> Result<usize, String> {
-    match arguments {
-        8 => Ok(eq_track_entry as *const () as usize),
-        _ => Err(format!(
-            "notrack: event tracker takes {arguments} arguments, the arm64 detour forwards 8"
-        )),
+fn detour_entry(detour: Detour) -> Result<usize, String> {
+    match detour {
+        Detour::Arm64Nine => Ok(eq_track_entry as *const () as usize),
+        Detour::Nine | Detour::Eleven | Detour::Thirteen => {
+            Err("notrack: the event tracker is x86-64 code and this loader is not".to_string())
+        }
     }
 }
 
@@ -321,7 +342,7 @@ pub fn install(image: &Image) -> String {
         Ok(found) => found,
         Err(err) => return err,
     };
-    let track_entry = match tracker_detour(arguments - usize::from(image.arm64)) {
+    let track_entry = match tracker_detour(image.arm64, arguments).and_then(detour_entry) {
         Ok(entry) => entry,
         Err(err) => return err,
     };
@@ -356,6 +377,7 @@ mod tests {
             pins.address("gate", gate);
             pins.address("tracker", track);
             pins.pin("tracker_arguments", Count(arguments));
+            super::tracker_detour(image.arm64, arguments).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
         }
     }
 }

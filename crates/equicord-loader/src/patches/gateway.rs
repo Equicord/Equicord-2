@@ -1101,12 +1101,15 @@ fn install_outbound(outbound: Result<Outbound, String>) -> String {
         Err(err) => status.push_str(&format!(", commands are seen at the encoder ({err})")),
     }
     match out.events_push {
-        Ok(events_push) => EVENTS_PUSH.store(events_push, Ordering::Release),
+        Ok(events_push) => {
+            EVENTS_PUSH.store(events_push, Ordering::Release);
+            gateway::allow_sends();
+        }
         Err(err) if queue.is_err() => {
             gateway::refuse_sends(&err);
             status.push_str(&format!(", send unavailable ({err})"));
         }
-        Err(_) => {}
+        Err(_) => gateway::allow_sends(),
     }
     status
 }

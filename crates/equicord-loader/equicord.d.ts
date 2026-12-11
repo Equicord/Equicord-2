@@ -678,7 +678,8 @@ declare const equicord: {
          * MESSAGE_REACTION_ADD, MESSAGE_REACTION_REMOVE, TYPING_START and PRESENCE_UPDATE. Throws when local events are
          * not available (the gateway hook is missing or the session uses ETF) or 64 events are already waiting. */
         dispatch(event: string, data: Record<string, any>): void;
-        /** Queues an outgoing Discord Gateway frame `{"op": op, "d": d}` to send on the live session. */
+        /** Queues an outgoing Discord Gateway frame `{"op": op, "d": d}` to send on the live session. Throws when the
+         * outbound hooks are not installed. */
         send(op: number, d?: any): void;
     };
     /** Rejects when the status is not 2xx. The error has the response fields on it. */

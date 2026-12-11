@@ -23,6 +23,7 @@ impl Rig {
         std::env::set_var("EQUICORD_HOME", &home);
         let (sender, tasks) = channel();
         *TASKS.lock().unwrap() = Some(sender);
+        crate::api::gateway::allow_sends();
         Rig {
             engine: Engine::new().unwrap(),
             tasks,
@@ -6625,10 +6626,26 @@ fn gateway_send_throws_the_refusal_when_the_outbound_hook_is_missing() {
         } })"#,
     );
     rig.pump();
-    crate::api::gateway::allow_sends();
     assert_eq!(
         rig.storage("TestSendRefused")["error"],
         "gateway.send is not available. gateway: outbound encoder is inlined (28 logger calls in one function)"
+    );
+    crate::api::gateway::forget_sends();
+    rig.load(
+        "TestSendNotInstalled",
+        r#"equicord.definePlugin({ start() {
+            try {
+                equicord.gateway.send(3, { status: "idle" });
+            } catch (e) {
+                equicord.storage.set("error", e.message);
+            }
+        } })"#,
+    );
+    rig.pump();
+    crate::api::gateway::allow_sends();
+    assert_eq!(
+        rig.storage("TestSendNotInstalled")["error"],
+        "gateway.send is not available. gateway: the outbound hooks are not installed"
     );
     assert!(crate::api::gateway::drain_queued_sends().is_empty());
 }

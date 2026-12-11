@@ -113,6 +113,7 @@ impl PhoenixMirror {
         }));
 
         crate::api::notifications::clear_log();
+        gateway::allow_sends();
         MIRROR_TOASTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         MIRROR_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).clear();
         MIRROR_SPEAK.lock().unwrap_or_else(|e| e.into_inner()).clear();

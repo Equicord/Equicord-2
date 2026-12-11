@@ -5519,7 +5519,7 @@ pub fn install(image: &Image) -> Vec<String> {
         Err(e) => lines.push(format!("LimitlessScreenshare: {e}")),
     }
 
-    lines.push("StreamingCodecDisabler: arm64 only, build_video_codec_offers is not found on x86".to_owned());
+    lines.push("StreamingCodecDisabler: not ported to x86 yet".to_owned());
 
     match locate_no_rpc(image) {
         Ok(target) => match unsafe { Hook::install(target, no_rpc_poll_detour as *const () as usize, &NO_RPC_TRAMP) } {
@@ -5654,7 +5654,14 @@ pub fn install(image: &Image) -> Vec<String> {
         Err(e) => lines.push(format!("UnlockedAvatarZoom: {e}")),
     }
 
-    lines.push("NoMosaic: arm64 only, mosaicclip-message-notice is not in x86 builds".to_owned());
+    lines.push(
+        if image.find(b"mosaicclip-message-notice").is_empty() {
+            "NoMosaic: mosaicclip-message-notice is not in this build"
+        } else {
+            "NoMosaic: not ported to x86 yet"
+        }
+        .to_owned(),
+    );
 
     match locate_never_pause_previews_x86(image) {
         // SAFETY: both targets start the functions that log their visibility strings, and each detour
@@ -5709,7 +5716,7 @@ pub fn install(image: &Image) -> Vec<String> {
         Err(e) => lines.push(format!("NeverPausePreviews: {e}")),
     }
 
-    lines.push("BetterUploadButton: arm64 only, on_attach_click is not found on x86".to_owned());
+    lines.push("BetterUploadButton: not ported to x86 yet".to_owned());
 
     match locate_typing_pulse_config(image) {
         Ok(config) => match image

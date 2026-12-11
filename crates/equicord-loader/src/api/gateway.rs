@@ -229,6 +229,7 @@ static LOCAL_READY: AtomicBool = AtomicBool::new(false);
 static LOCAL_PENDING: AtomicBool = AtomicBool::new(false);
 static LOCAL_ETF: AtomicBool = AtomicBool::new(false);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const HELLO: u64 = 10;
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub fn enable_local() {
@@ -295,6 +296,10 @@ pub fn local_frames() -> Vec<Vec<u8>> {
 }
 
 fn peek_sequence(frame: &[u8]) -> Option<u64> {
+    peek_number(frame, b"s")
+}
+
+fn peek_number(frame: &[u8], key: &[u8]) -> Option<u64> {
     if frame.first() != Some(&b'{') {
         return None;
     }
@@ -307,7 +312,7 @@ fn peek_sequence(frame: &[u8]) -> Option<u64> {
                 while i < frame.len() && frame[i] != b'"' {
                     i += if frame[i] == b'\\' { 2 } else { 1 };
                 }
-                if depth == 1 && frame.get(start..i) == Some(b"s") && frame.get(i + 1) == Some(&b':') {
+                if depth == 1 && frame.get(start..i) == Some(key) && frame.get(i + 1) == Some(&b':') {
                     let digits = frame[i + 2..].trim_ascii_start();
                     let end = digits
                         .iter()
@@ -426,8 +431,10 @@ fn peek_top_level_event(frame: &[u8]) -> Option<Option<&str>> {
 // original frame goes through untouched.
 pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
     if LOCAL_READY.load(Ordering::Relaxed) {
-        if let Some(sequence) = peek_sequence(frame) {
-            SEQUENCE.store(sequence, Ordering::Relaxed);
+        match peek_sequence(frame) {
+            Some(sequence) => SEQUENCE.store(sequence, Ordering::Relaxed),
+            None if peek_number(frame, b"op") == Some(HELLO) => SEQUENCE.store(0, Ordering::Relaxed),
+            None => {}
         }
     }
     let entries_empty = ENTRIES_COUNT.load(Ordering::Acquire) == 0;
@@ -732,6 +739,30 @@ mod tests {
         assert_eq!(
             dispatch_local("TYPING_START", "{}").unwrap_err(),
             "64 local events are already waiting"
+        );
+        reset_local();
+    }
+
+    #[test]
+    fn a_new_session_forgets_the_old_sequence() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_local();
+        enable_local();
+        assert!(inbound(FRAME).is_none());
+        assert!(inbound(br#"{"t":null,"s":null,"op":11,"d":null}"#).is_none());
+        dispatch_local("TYPING_START", "{}").unwrap();
+        assert_eq!(
+            local_frames(),
+            [br#"{"op":0,"s":7,"t":"TYPING_START","d":{}}"#.to_vec()]
+        );
+        assert!(inbound(br#"{"t":null,"s":null,"op":10,"d":{"heartbeat_interval":41250,"op":3}}"#).is_none());
+        dispatch_local("TYPING_START", "{}").unwrap();
+        assert!(local_frames().is_empty());
+        assert!(local_waits());
+        assert!(inbound(br#"{"t":"OTHER_EVENT","s":1,"op":0,"d":{"op":10}}"#).is_none());
+        assert_eq!(
+            local_frames(),
+            [br#"{"op":0,"s":1,"t":"TYPING_START","d":{}}"#.to_vec()]
         );
         reset_local();
     }

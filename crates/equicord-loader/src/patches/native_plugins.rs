@@ -4019,16 +4019,96 @@ extern "C" fn eq_try_collapse_div(out: *mut u8, panel_kind: u32) -> u32 {
     1
 }
 
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const CHANNEL_LIST_ARGUMENTS: usize = 4;
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const HEADER_BAR_ARGUMENTS: usize = 6;
+
 #[cfg(target_arch = "x86_64")]
-extern "C-unwind" fn collapse_guild_bar_detour(out: *mut u8, a: usize, b: usize, c: usize) -> *mut u8 {
-    if eq_try_collapse_div(out, 0) != 0 {
-        return out;
-    }
-    // SAFETY: set before the entry is patched.
-    let original: extern "C-unwind" fn(*mut u8, usize, usize, usize) -> *mut u8 =
-        unsafe { std::mem::transmute(GUILD_BAR_TRAMP.load(Ordering::Acquire)) };
-    original(out, a, b, c)
+extern "C" {
+    fn eq_collapse_guild_bar_entry();
 }
+
+#[cfg(all(target_arch = "x86_64", windows))]
+core::arch::global_asm!(
+    ".globl eq_collapse_guild_bar_entry",
+    ".p2align 4",
+    "eq_collapse_guild_bar_entry:",
+    "    push rcx",
+    "    push rdx",
+    "    push r8",
+    "    push r9",
+    "    sub rsp, 0x68",
+    "    movdqu [rsp + 0x20], xmm0",
+    "    movdqu [rsp + 0x30], xmm1",
+    "    movdqu [rsp + 0x40], xmm2",
+    "    movdqu [rsp + 0x50], xmm3",
+    "    xor edx, edx",
+    "    call {try_collapse}",
+    "    movdqu xmm0, [rsp + 0x20]",
+    "    movdqu xmm1, [rsp + 0x30]",
+    "    movdqu xmm2, [rsp + 0x40]",
+    "    movdqu xmm3, [rsp + 0x50]",
+    "    add rsp, 0x68",
+    "    pop r9",
+    "    pop r8",
+    "    pop rdx",
+    "    pop rcx",
+    "    test eax, eax",
+    "    jnz 2f",
+    "    jmp qword ptr [rip + {tramp}]",
+    "2:",
+    "    mov rax, rcx",
+    "    ret",
+    try_collapse = sym eq_try_collapse_div,
+    tramp = sym GUILD_BAR_TRAMP,
+);
+#[cfg(all(target_arch = "x86_64", not(windows)))]
+core::arch::global_asm!(
+    ".globl eq_collapse_guild_bar_entry",
+    ".p2align 4",
+    "eq_collapse_guild_bar_entry:",
+    "    push rdi",
+    "    push rsi",
+    "    push rdx",
+    "    push rcx",
+    "    push r8",
+    "    push r9",
+    "    sub rsp, 0x88",
+    "    movdqu [rsp], xmm0",
+    "    movdqu [rsp + 0x10], xmm1",
+    "    movdqu [rsp + 0x20], xmm2",
+    "    movdqu [rsp + 0x30], xmm3",
+    "    movdqu [rsp + 0x40], xmm4",
+    "    movdqu [rsp + 0x50], xmm5",
+    "    movdqu [rsp + 0x60], xmm6",
+    "    movdqu [rsp + 0x70], xmm7",
+    "    xor esi, esi",
+    "    call {try_collapse}",
+    "    movdqu xmm0, [rsp]",
+    "    movdqu xmm1, [rsp + 0x10]",
+    "    movdqu xmm2, [rsp + 0x20]",
+    "    movdqu xmm3, [rsp + 0x30]",
+    "    movdqu xmm4, [rsp + 0x40]",
+    "    movdqu xmm5, [rsp + 0x50]",
+    "    movdqu xmm6, [rsp + 0x60]",
+    "    movdqu xmm7, [rsp + 0x70]",
+    "    add rsp, 0x88",
+    "    pop r9",
+    "    pop r8",
+    "    pop rcx",
+    "    pop rdx",
+    "    pop rsi",
+    "    pop rdi",
+    "    test eax, eax",
+    "    jnz 2f",
+    "    jmp qword ptr [rip + {tramp}]",
+    "2:",
+    "    mov rax, rdi",
+    "    ret",
+    try_collapse = sym eq_try_collapse_div,
+    tramp = sym GUILD_BAR_TRAMP,
+);
 
 #[cfg(target_arch = "x86_64")]
 extern "C-unwind" fn collapse_channel_list_detour(out: *mut u8, a: usize, b: usize, c: usize) -> *mut u8 {
@@ -4042,7 +4122,6 @@ extern "C-unwind" fn collapse_channel_list_detour(out: *mut u8, a: usize, b: usi
 }
 
 #[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
 extern "C-unwind" fn collapse_header_bar_detour(
     out: *mut u8,
     a: usize,
@@ -4050,15 +4129,14 @@ extern "C-unwind" fn collapse_header_bar_detour(
     c: usize,
     d: usize,
     e: usize,
-    f: usize,
 ) -> *mut u8 {
     if eq_try_collapse_div(out, 1) != 0 {
         return out;
     }
     // SAFETY: set before the entry is patched.
-    let original: extern "C-unwind" fn(*mut u8, usize, usize, usize, usize, usize, usize) -> *mut u8 =
+    let original: extern "C-unwind" fn(*mut u8, usize, usize, usize, usize, usize) -> *mut u8 =
         unsafe { std::mem::transmute(HEADER_BAR_TRAMP.load(Ordering::Acquire)) };
-    original(out, a, b, c, d, e, f)
+    original(out, a, b, c, d, e)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -5862,35 +5940,36 @@ pub fn install(image: &Image) -> Vec<String> {
 
     match locate_collapsible_ui(image) {
         Ok(t) => {
-            let panels: [(&str, usize, usize, usize, &AtomicUsize); 3] = [
+            let panels: [(&str, usize, Option<usize>, usize, &AtomicUsize); 3] = [
                 (
                     "guild",
                     t.guild_bar,
-                    4,
-                    collapse_guild_bar_detour as *const () as usize,
+                    None,
+                    eq_collapse_guild_bar_entry as *const () as usize,
                     &GUILD_BAR_TRAMP,
                 ),
                 (
                     "channel",
                     t.channel_list,
-                    4,
+                    Some(CHANNEL_LIST_ARGUMENTS),
                     collapse_channel_list_detour as *const () as usize,
                     &CHANNEL_LIST_TRAMP,
                 ),
                 (
                     "header",
                     t.header_bar,
-                    7,
+                    Some(HEADER_BAR_ARGUMENTS),
                     collapse_header_bar_detour as *const () as usize,
                     &HEADER_BAR_TRAMP,
                 ),
             ];
             for (name, target, count, detour, slot) in panels {
-                if let Err(refusal) = forwards(image, target, count) {
+                if let Some(Err(refusal)) = count.map(|count| forwards(image, target, count)) {
                     lines.push(refusal.describe(&format!("CollapsibleUI: {name}")));
                     continue;
                 }
-                // SAFETY: each panel renders into its first argument, the detour forwards every argument.
+                // SAFETY: each panel renders into its first argument, the detour forwards every argument it was
+                // checked for, and the guild entry keeps every argument register and the stack.
                 match unsafe { Hook::install(target, detour, slot) } {
                     Ok(h) => {
                         std::mem::forget(h);
@@ -5966,6 +6045,26 @@ pub fn install(image: &Image) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_guild_entry_passes_every_argument_on() {
+        extern "C" fn render(out: *mut u8, a: f64, b: usize, c: usize, d: usize, e: usize) -> *mut u8 {
+            // SAFETY: the test passes five words to write to.
+            unsafe { out.cast::<[usize; 5]>().write([a as usize, b, c, d, e]) };
+            out
+        }
+        let mut seen = [0usize; 5];
+        let out = seen.as_mut_ptr().cast::<u8>();
+        GUILD_BAR_TRAMP.store(render as *const () as usize, Ordering::Release);
+        // SAFETY: nothing is collapsed without a ready gpui, so the entry jumps to `render` with these arguments.
+        let entry: extern "C" fn(*mut u8, f64, usize, usize, usize, usize) -> *mut u8 =
+            unsafe { std::mem::transmute(eq_collapse_guild_bar_entry as *const ()) };
+        let returned = entry(out, 2.0, 3, 4, 5, 6);
+        GUILD_BAR_TRAMP.store(0, Ordering::Release);
+        assert_eq!(returned, out);
+        assert_eq!(seen, [2, 3, 4, 5, 6]);
+    }
 
     #[test]
     fn locates_the_x86_native_plugin_sites() {
@@ -6149,6 +6248,18 @@ mod tests {
             pins.pin("collapsible_ui.channel_list", collapse.map(|t| at(t.channel_list)));
             pins.pin("collapsible_ui.header_bar", collapse.map(|t| at(t.header_bar)));
             pins.pin("collapsible_ui.user_area", collapse.map(|t| at(t.user_area)));
+            if let Some(t) = collapse {
+                assert_eq!(
+                    forwards(&image, t.channel_list, CHANNEL_LIST_ARGUMENTS),
+                    Ok(()),
+                    "{variable}"
+                );
+                assert_eq!(
+                    forwards(&image, t.header_bar, HEADER_BAR_ARGUMENTS),
+                    Ok(()),
+                    "{variable}"
+                );
+            }
             pins.pin("font_loader.resolve_font", locate_font_loader(&image).ok().map(at));
             let play_slots = if abi(&image) == Ok(Abi::Win64) { 8 } else { 7 };
             let audio = locate_native_audio(&image).ok().filter(|t| {

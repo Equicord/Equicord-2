@@ -568,6 +568,7 @@ mod native {
     #[derive(Debug, PartialEq)]
     pub(crate) enum ReplyError {
         PastEnd { at: usize, offset: usize },
+        UnknownLength { at: usize, offset: usize },
         StatusStores(usize),
         NoRoom { status: usize },
     }
@@ -578,6 +579,10 @@ mod native {
                 ReplyError::PastEnd { at, offset } => write!(
                     f,
                     "reply poll writes at {offset:#x} at {at:#x}, past the {REPLY_SIZE:#x} byte answer"
+                ),
+                ReplyError::UnknownLength { at, offset } => write!(
+                    f,
+                    "reply poll copies to {offset:#x} at {at:#x} with a length that could not be read"
                 ),
                 ReplyError::StatusStores(count) => write!(f, "reply status store not unique ({count} matches)"),
                 ReplyError::NoRoom { status } => write!(f, "reply status at {status:#x} leaves no room for Bytes"),
@@ -1315,32 +1320,82 @@ mod native {
 
     // ASM: the boxed future's poll writes Ok(Response) through the pointer it gets in rcx, the u16 status
     // with `mov word ptr [out+status], r16` right after the four word Bytes.
+    fn held<T: Copy>(registers: &[(Register, T)], register: Register) -> Option<T> {
+        registers
+            .iter()
+            .find(|&&(holder, _)| holder == register)
+            .map(|&(_, value)| value)
+    }
+
     pub(crate) fn reply_x86(code: &[Instruction]) -> Result<ReplyField, ReplyError> {
-        let mut out = vec![Register::RCX];
+        let mut out = vec![(Register::RCX, 0usize)];
+        let mut known: Vec<(Register, usize)> = Vec::new();
+        let mut pushed = None;
         let mut info = InstructionInfoFactory::new();
         let mut stores = Vec::new();
         for ins in code {
-            if ins.op0_kind() == OpKind::Memory
-                && ins.memory_index() == Register::None
-                && out.contains(&ins.memory_base())
-            {
-                let offset = ins.memory_displacement64() as usize;
-                if offset.saturating_add(ins.memory_size().size()) > REPLY_SIZE {
-                    return Err(ReplyError::PastEnd {
-                        at: ins.ip() as usize,
-                        offset,
-                    });
+            let call = ins.mnemonic() == Mnemonic::Call;
+            let to_register = ins.op0_kind() == OpKind::Register;
+            let written = if call {
+                held(&out, Register::RCX)
+                    .map(|offset| (offset, held(&known, Register::R8)))
+                    .or_else(|| {
+                        [Register::RDX, Register::R8, Register::R9]
+                            .into_iter()
+                            .find_map(|argument| held(&out, argument))
+                            .map(|offset| (offset, None))
+                    })
+            } else if ins.op0_kind() == OpKind::MemoryESRDI {
+                let size = ins.memory_size().size();
+                let len = if ins.has_rep_prefix() || ins.has_repne_prefix() {
+                    held(&known, Register::RCX).map(|count| count.saturating_mul(size))
+                } else {
+                    Some(size)
+                };
+                held(&out, Register::RDI).map(|offset| (offset, len))
+            } else if ins.op0_kind() == OpKind::Memory && ins.memory_index() == Register::None {
+                held(&out, ins.memory_base()).map(|base| {
+                    (
+                        base.wrapping_add(ins.memory_displacement64() as usize),
+                        Some(ins.memory_size().size()),
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some((offset, len)) = written {
+                let at = ins.ip() as usize;
+                let len = len.ok_or(ReplyError::UnknownLength { at, offset })?;
+                if offset.saturating_add(len) > REPLY_SIZE {
+                    return Err(ReplyError::PastEnd { at, offset });
                 }
                 if ins.code() == Code::Mov_rm16_r16 {
                     stores.push(offset);
                 }
             }
-            let copy = matches!(ins.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                && ins.op0_kind() == OpKind::Register
-                && ins.op1_kind() == OpKind::Register
-                && out.contains(&ins.op1_register());
-            if ins.mnemonic() == Mnemonic::Call {
-                out.retain(|register| {
+            let derived = match ins.code() {
+                Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if to_register && ins.op1_kind() == OpKind::Register => {
+                    held(&out, ins.op1_register())
+                }
+                Code::Lea_r64_m if ins.memory_index() == Register::None => {
+                    held(&out, ins.memory_base()).map(|base| base.wrapping_add(ins.memory_displacement64() as usize))
+                }
+                _ => None,
+            };
+            let loaded = match ins.mnemonic() {
+                Mnemonic::Mov if to_register && (ins.op0_register().is_gpr32() || ins.op0_register().is_gpr64()) => {
+                    ins.try_immediate(1).ok()
+                }
+                Mnemonic::Pop if to_register && ins.op0_register().is_gpr64() => pushed,
+                _ => None,
+            };
+            pushed = match ins.mnemonic() {
+                Mnemonic::Push => ins.try_immediate(0).ok(),
+                _ => None,
+            };
+            if call {
+                known.clear();
+                out.retain(|(register, _)| {
                     !matches!(
                         register,
                         Register::RAX
@@ -1358,11 +1413,19 @@ mod native {
                     used.access(),
                     OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
                 ) {
-                    out.retain(|&register| register != used.register().full_register());
+                    let written = used.register().full_register();
+                    out.retain(|&(register, _)| register != written);
+                    known.retain(|&(register, _)| register != written);
                 }
             }
-            if copy {
-                out.push(ins.op0_register());
+            if let Some(offset) = derived {
+                out.push((ins.op0_register(), offset));
+            }
+            if let Some(value) = loaded {
+                known.push((
+                    ins.op0_register().full_register(),
+                    usize::try_from(value).unwrap_or(usize::MAX),
+                ));
             }
         }
         ReplyField::before(stores)
@@ -2976,8 +3039,28 @@ mod tests {
     const STATUS_58: &[u8] = &[0x66, 0x44, 0x89, 0x73, 0x58];
     // ASM: mov word ptr [rbx+0x50], r14w
     const STATUS_50: &[u8] = &[0x66, 0x44, 0x89, 0x73, 0x50];
-    // ASM: mov word ptr [rcx+0x50], r14w
-    const STATUS_THROUGH_RCX: &[u8] = &[0x66, 0x44, 0x89, 0x71, 0x50];
+    // ASM: mov rax, rcx
+    const KEEP_OUT_IN_RAX: &[u8] = &[0x48, 0x89, 0xc8];
+    // ASM: lea rcx, [rbp+0x90]
+    const INNER_OUT: &[u8] = &[0x48, 0x8d, 0x8d, 0x90, 0x00, 0x00, 0x00];
+    // ASM: mov word ptr [rax+0x50], r14w
+    const STATUS_THROUGH_RAX: &[u8] = &[0x66, 0x44, 0x89, 0x70, 0x50];
+    // ASM: lea rdi, [rbx+8]
+    const PAYLOAD_OUT: &[u8] = &[0x48, 0x8d, 0x7b, 0x08];
+    // ASM: push 0x50, pop rcx
+    const COUNT_50: &[u8] = &[0x6a, 0x50, 0x59];
+    // ASM: push 0x79, pop rcx
+    const COUNT_79: &[u8] = &[0x6a, 0x79, 0x59];
+    // ASM: mov rcx, qword ptr [rbp+0x10]
+    const COUNT_LOADED: &[u8] = &[0x48, 0x8b, 0x4d, 0x10];
+    // ASM: rep movsb
+    const COPY: &[u8] = &[0xf3, 0xa4];
+    // ASM: mov rcx, rdi
+    const PAYLOAD_ARGUMENT: &[u8] = &[0x48, 0x89, 0xf9];
+    // ASM: mov r8d, 0x50
+    const LENGTH_50: &[u8] = &[0x41, 0xb8, 0x50, 0x00, 0x00, 0x00];
+    // ASM: mov r8d, 0x79
+    const LENGTH_79: &[u8] = &[0x41, 0xb8, 0x79, 0x00, 0x00, 0x00];
     // ASM: movups xmmword ptr [rbx+0x68], xmm0
     const TAIL_68: &[u8] = &[0x0f, 0x11, 0x43, 0x68];
     // ASM: movups xmmword ptr [rbx+0x78], xmm0
@@ -2988,14 +3071,14 @@ mod tests {
     #[test]
     fn reads_the_reply_status_and_bytes_from_the_poll() {
         assert_eq!(
-            reply(&[KEEP_OUT, POLL_INNER, TAG_STORE, STATUS_58, TAIL_68]),
+            reply(&[KEEP_OUT, INNER_OUT, POLL_INNER, TAG_STORE, STATUS_58, TAIL_68]),
             Ok(super::native::ReplyField {
                 bytes: 0x38,
                 status: 0x58
             })
         );
         assert_eq!(
-            reply(&[KEEP_OUT, POLL_INNER, TAG_STORE, STATUS_50]),
+            reply(&[KEEP_OUT, INNER_OUT, POLL_INNER, TAG_STORE, STATUS_50]),
             Ok(super::native::ReplyField {
                 bytes: 0x30,
                 status: 0x50
@@ -3042,7 +3125,7 @@ mod tests {
     #[test]
     fn refuses_a_reply_poll_it_cannot_read() {
         assert_eq!(
-            reply(&[KEEP_OUT, POLL_INNER, STATUS_THROUGH_RCX]),
+            reply(&[KEEP_OUT, KEEP_OUT_IN_RAX, INNER_OUT, POLL_INNER, STATUS_THROUGH_RAX]),
             Err(super::native::ReplyError::StatusStores(0))
         );
         let two = reply(&[KEEP_OUT, STATUS_58, STATUS_50]);
@@ -3072,6 +3155,95 @@ mod tests {
         assert_eq!(
             refused.unwrap_err().to_string(),
             "reply poll writes at 0x78 at 0x1008, past the 0x80 byte answer"
+        );
+    }
+
+    #[test]
+    fn bounds_a_copy_into_the_reply_by_its_count() {
+        let ok = Ok(super::native::ReplyField {
+            bytes: 0x38,
+            status: 0x58,
+        });
+        assert_eq!(
+            reply(&[
+                KEEP_OUT,
+                INNER_OUT,
+                POLL_INNER,
+                TAG_STORE,
+                PAYLOAD_OUT,
+                COUNT_50,
+                COPY,
+                STATUS_58,
+                TAIL_68
+            ]),
+            ok
+        );
+        assert_eq!(
+            reply(&[KEEP_OUT, PAYLOAD_OUT, COUNT_79, COPY, STATUS_58]),
+            Err(super::native::ReplyError::PastEnd {
+                at: 0x100a,
+                offset: 0x8
+            })
+        );
+        assert_eq!(
+            reply(&[
+                KEEP_OUT,
+                PAYLOAD_OUT,
+                PAYLOAD_ARGUMENT,
+                LENGTH_50,
+                POLL_INNER,
+                STATUS_58
+            ]),
+            ok
+        );
+        assert_eq!(
+            reply(&[
+                KEEP_OUT,
+                PAYLOAD_OUT,
+                PAYLOAD_ARGUMENT,
+                LENGTH_79,
+                POLL_INNER,
+                STATUS_58
+            ]),
+            Err(super::native::ReplyError::PastEnd {
+                at: 0x1010,
+                offset: 0x8
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_a_copy_into_the_reply_of_unknown_length() {
+        let refused = reply(&[KEEP_OUT, PAYLOAD_OUT, COUNT_50, COUNT_LOADED, COPY, STATUS_58]);
+        assert_eq!(
+            refused,
+            Err(super::native::ReplyError::UnknownLength {
+                at: 0x100e,
+                offset: 0x8
+            })
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "reply poll copies to 0x8 at 0x100e with a length that could not be read"
+        );
+        assert_eq!(
+            reply(&[KEEP_OUT, POLL_INNER, STATUS_58]),
+            Err(super::native::ReplyError::UnknownLength { at: 0x1003, offset: 0 })
+        );
+        assert_eq!(
+            reply(&[
+                KEEP_OUT,
+                LENGTH_50,
+                PAYLOAD_OUT,
+                POLL_INNER,
+                PAYLOAD_ARGUMENT,
+                POLL_INNER,
+                STATUS_58
+            ]),
+            Err(super::native::ReplyError::UnknownLength {
+                at: 0x1015,
+                offset: 0x8
+            })
         );
     }
 

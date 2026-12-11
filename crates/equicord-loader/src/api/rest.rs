@@ -1375,8 +1375,6 @@ mod native {
         found
     }
 
-    // ASM: the boxed future's poll writes Ok(Response) through the pointer it gets in rcx, the u16 status
-    // with `mov word ptr [out+status], r16` right after the four word Bytes.
     fn held<T: Copy>(registers: &[(Register, T)], register: Register) -> Option<T> {
         registers
             .iter()
@@ -1488,8 +1486,6 @@ mod native {
         ReplyField::before(stores)
     }
 
-    // ASM: on arm64 the answer pointer arrives in x8, an outlined prologue runs before `mov x19+, x8` keeps it,
-    // and the status is stored with `strh w, [out, #status]`.
     pub(crate) fn reply_arm64(code: &[(usize, u32, Ins)]) -> Result<ReplyField, ReplyError> {
         let mut out = vec![8u8];
         let mut stores = Vec::new();

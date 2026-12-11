@@ -4011,6 +4011,29 @@ fn confirm_wrapper(image: &Image, opener: usize) -> Result<Walked, WalkRefusal> 
     let [builder, wrapper, ..] = calls[..] else {
         return Err(WalkRefusal::NoWrapper { opener });
     };
+    let WrapperRead { api, confirm, body } = match image.arm64 {
+        true => wrapper_read_arm64(image, wrapper)?,
+        false => wrapper_read(image, wrapper)?,
+    };
+    Ok(Walked {
+        call: ConfirmCall {
+            builder,
+            api,
+            confirm,
+            body,
+        },
+        opener,
+        wrapper,
+    })
+}
+
+struct WrapperRead {
+    api: usize,
+    confirm: usize,
+    body: usize,
+}
+
+fn wrapper_read(image: &Image, wrapper: usize) -> Result<WrapperRead, WalkRefusal> {
     let wrapper_code = code(image, wrapper, 0x80).map_err(|_| WalkRefusal::UnreadableWrapper { wrapper })?;
     let at = wrapper_code
         .iter()
@@ -4040,16 +4063,50 @@ fn confirm_wrapper(image: &Image, opener: usize) -> Result<Walked, WalkRefusal> 
             _ => None,
         })
         .ok_or(WalkRefusal::NoBodySize { wrapper })?;
-    Ok(Walked {
-        call: ConfirmCall {
-            builder,
-            api,
-            confirm,
-            body,
-        },
-        opener,
-        wrapper,
-    })
+    Ok(WrapperRead { api, confirm, body })
+}
+
+fn wrapper_read_arm64(image: &Image, wrapper: usize) -> Result<WrapperRead, WalkRefusal> {
+    let wrapper_code = decode_arm64(image, wrapper, 0x80).map_err(|_| WalkRefusal::UnreadableWrapper { wrapper })?;
+    let (at, api, confirm) = wrapper_code
+        .windows(3)
+        .enumerate()
+        .find_map(|(at, window)| {
+            let [(pc, Ins::Bl(target)), (_, Ins::Cbz {
+                rt: 0,
+                nonzero: false,
+                ..
+            }), (_, Ins::Load {
+                rn: 0,
+                offset,
+                size: 8,
+                mode: Addressing::Offset,
+                simd: false,
+                ..
+            })] = window
+            else {
+                return None;
+            };
+            let confirm = usize::try_from(*offset).ok().filter(|&slot| slot > 0)?;
+            Some((at + 2, unwrap_arm64_call(image, *pc, *target)?, confirm))
+        })
+        .ok_or(WalkRefusal::NoGetter { wrapper })?;
+    let body_size = |ins: Ins| match ins {
+        Ins::Mov { rd: 2, imm } => usize::try_from(imm)
+            .ok()
+            .filter(|size| (1..=CONFIRM_BODY_MAX).contains(size)),
+        _ => None,
+    };
+    let body = wrapper_code[at + 1..]
+        .iter()
+        .find_map(|&(_, ins)| match ins {
+            Ins::Bl(helper) => decode_arm64(image, helper, 0x24)
+                .ok()
+                .and_then(|helper| helper.into_iter().find_map(|(_, ins)| body_size(ins))),
+            ins => body_size(ins),
+        })
+        .ok_or(WalkRefusal::NoBodySize { wrapper })?;
+    Ok(WrapperRead { api, confirm, body })
 }
 
 fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String> {
@@ -4175,71 +4232,13 @@ fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String
         _ => return Err("settings update_entity not unique".to_owned()),
     };
 
-    // Reset Voice and Video Settings builds a confirm body, then hands it to the confirm modal wrapper.
-    let body_key = b"RESET_VOICE_SETTINGS_BODY";
-    let resets: Vec<usize> = image
-        .find(b"RESET_VOICE_AND_VIDEO_SETTINGS")
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .chain(
-            image
-                .find(body_key)
-                .into_iter()
-                .flat_map(|at| image.pointer_refs(at))
-                .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
-                .flat_map(|record| image.lea_refs(record)),
-        )
-        .collect();
-    let [reset] = resets[..] else {
-        return Err(format!("reset voice settings not unique ({} matches)", resets.len()));
-    };
-    let (builder, wrapper, api, confirm, body) = direct_calls(image, reset, 0x100, false)?
-        .into_iter()
-        .find_map(|opener| {
-            let calls = direct_calls(image, opener, 0x80, false).ok()?;
-            let [builder, wrapper, ..] = calls.as_slice() else {
-                return None;
-            };
-            let wrapper_code = decode_arm64(image, *wrapper, 0x80).ok()?;
-            let (at, api, confirm) = wrapper_code.windows(3).enumerate().find_map(|(i, w)| {
-                let [(pc, Ins::Bl(target)), (_, Ins::Cbz {
-                    rt: 0,
-                    nonzero: false,
-                    ..
-                }), (_, Ins::Load {
-                    rn: 0,
-                    offset,
-                    size: 8,
-                    mode: Addressing::Offset,
-                    simd: false,
-                    ..
-                })] = w
-                else {
-                    return None;
-                };
-                if *offset <= 0 {
-                    return None;
-                }
-                let api = unwrap_arm64_call(image, *pc, *target)?;
-                Some((i + 2, api, *offset as usize))
-            })?;
-            let rest = &wrapper_code[at + 1..];
-            let body = rest.iter().find_map(|&(_, ins)| match ins {
-                Ins::Mov { rd: 2, imm } if imm > 0 && imm <= 0x100 => Some(imm as usize),
-                Ins::Bl(helper) => decode_arm64(image, helper, 0x24).ok().and_then(|h| {
-                    h.into_iter().find_map(|(_, hi)| match hi {
-                        Ins::Mov { rd: 2, imm } if imm > 0 && imm <= 0x100 => Some(imm as usize),
-                        _ => None,
-                    })
-                }),
-                _ => None,
-            })?;
-            Some((*builder, *wrapper, api, confirm, body))
-        })
-        .ok_or("confirm modal API missing")?;
-    if body > CONFIRM_BODY_MAX || confirm > APP_API_MAX {
-        return Err("confirm modal API layout changed".to_owned());
-    }
+    let agreed = confirm_call(image)?;
+    let ConfirmCall {
+        builder,
+        api,
+        confirm,
+        body,
+    } = agreed.call;
     Ok(Modals {
         settings,
         entity,
@@ -4247,9 +4246,9 @@ fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String
         api,
         confirm,
         builder,
-        wrappers: vec![wrapper],
+        confirm_line: agreed.line(),
+        wrappers: agreed.wrappers,
         body,
-        confirm_line: "confirm modal API read from the RESET_VOICE_SETTINGS_BODY dialog".to_owned(),
     })
 }
 
@@ -6463,6 +6462,19 @@ mod tests {
             agree_on_confirm(found),
             Err("confirm modal API not found (4 sites), refused: RESET_VOICE_SETTINGS_BODY (wrapper 0x90 calls no API getter), SWITCH_SUBSYSTEM_BODY (wrapper 0x40 calls no API getter)".to_owned())
         );
+    }
+
+    #[test]
+    fn the_macos_confirm_dialogs_agree_on_the_confirm_modal_api() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let agreed = confirm_call(&image).unwrap();
+        let mut pins = Pins::open(&image, "modal.confirm_call");
+        pins.address("builder", agreed.call.builder);
+        pins.address("api", agreed.call.api);
+        pins.pin("confirm_offset", Offset(agreed.call.confirm));
+        pins.pin("body_offset", Offset(agreed.call.body));
     }
 
     #[test]

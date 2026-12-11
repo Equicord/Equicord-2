@@ -24,8 +24,6 @@ use crate::utils::image::Image;
 type Handle = extern "C-unwind" fn(*mut u8, *mut u8, *const [usize; 2], *const usize, u64, *mut u8) -> *mut u8;
 #[cfg(not(target_arch = "aarch64"))]
 type Tick = extern "C-unwind" fn(*mut u8, *mut u8, u64) -> *mut u8;
-#[cfg(not(target_arch = "aarch64"))]
-type Deadline = fn(*mut u8) -> Option<u64>;
 type PushFg = extern "C-unwind" fn(*mut u8, *mut [usize; 3]);
 type EventsPush = extern "C-unwind" fn(*mut u8, *const [usize; 9]);
 #[cfg(not(target_arch = "aarch64"))]
@@ -160,15 +158,53 @@ extern "C-unwind" fn tick(events: *mut u8, session: *mut u8, now: u64) -> *mut u
     result
 }
 
+#[cfg(all(not(target_arch = "aarch64"), windows))]
+core::arch::global_asm!(
+    ".globl eq_gateway_deadline_entry",
+    ".p2align 4",
+    "eq_gateway_deadline_entry:",
+    "    sub rsp, 0x38",
+    "    lea rdx, [rsp + 0x20]",
+    "    call eq_gateway_deadline_detour",
+    "    mov rax, [rsp + 0x20]",
+    "    mov rdx, [rsp + 0x28]",
+    "    add rsp, 0x38",
+    "    ret",
+);
+
+#[cfg(all(not(target_arch = "aarch64"), not(windows)))]
+core::arch::global_asm!(
+    ".globl eq_gateway_deadline_entry",
+    ".p2align 4",
+    "eq_gateway_deadline_entry:",
+    "    sub rsp, 0x18",
+    "    mov rsi, rsp",
+    "    call eq_gateway_deadline_detour",
+    "    mov rax, [rsp]",
+    "    mov rdx, [rsp + 8]",
+    "    add rsp, 0x18",
+    "    ret",
+);
+
 #[cfg(not(target_arch = "aarch64"))]
-fn deadline(session: *mut u8) -> Option<u64> {
-    // SAFETY: set before the entry is patched.
-    let original: Deadline = unsafe { std::mem::transmute(DEADLINE.load(Ordering::Acquire)) };
-    let next = original(session)?;
-    match NOW.load(Ordering::Relaxed) {
-        0 => Some(next),
-        now => Some(next.min(now.saturating_add(LOCAL_WAKE))),
-    }
+extern "C" {
+    fn eq_gateway_deadline_entry();
+    fn eq_call_pair(arg: *const [u64; 2], target: usize, out: *mut [u64; 2]);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[no_mangle]
+extern "C" fn eq_gateway_deadline_detour(session: *mut u8, next: *mut [u64; 2]) {
+    let mut found = [0u64; 2];
+    // SAFETY: set before the entry is patched. The original calls nothing and returns its tag in rax, its time in rdx.
+    unsafe { eq_call_pair(session.cast(), DEADLINE.load(Ordering::Acquire), &mut found) };
+    let [some, at] = found;
+    let at = match (some, NOW.load(Ordering::Relaxed)) {
+        (0, _) | (_, 0) => at,
+        (_, now) => at.min(now.saturating_add(LOCAL_WAKE)),
+    };
+    // SAFETY: next is the pair of stack slots the entry reserved.
+    unsafe { *next = [some, at] };
 }
 
 // Allocates a Phoenix-owned `String` (`[cap, ptr, len]`) using Phoenix's global allocator.
@@ -610,10 +646,12 @@ fn wake(image: &Image, frame: usize) -> Result<Wake, String> {
     let session_loop = session_loop(image, frame)?;
     let tick = tick_of(image, frame, session_loop)?;
     arguments::forwards(image, tick, 3).map_err(|refusal| refusal.describe("gateway: tick"))?;
-    Ok(Wake {
-        tick,
-        deadline: deadline_of(image, session_loop, tick),
-    })
+    let deadline = deadline_of(image, session_loop, tick).and_then(|deadline| {
+        arguments::forwards(image, deadline, 1)
+            .map(|()| deadline)
+            .map_err(|refusal| refusal.describe("gateway: deadline"))
+    });
+    Ok(Wake { tick, deadline })
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -655,8 +693,8 @@ fn install_wake(found: Result<Result<Wake, String>, String>) -> String {
         return Woken::Frames(format!("tick hook failed: {err}")).describe();
     }
     let hooked = deadline.and_then(|deadline| {
-        // SAFETY: deadline starts the session's next deadline, a Rust fn of the session returning Option<u64>.
-        unsafe { Hook::install(deadline, self::deadline as *const () as usize, &DEADLINE) }
+        // SAFETY: deadline takes the session in its one register argument and returns in rax and rdx, as the entry does.
+        unsafe { Hook::install(deadline, eq_gateway_deadline_entry as *const () as usize, &DEADLINE) }
             .map(|_| deadline)
             .map_err(|err| format!("deadline hook failed: {err}"))
     });
@@ -1128,11 +1166,76 @@ mod tests {
             }
             let wake = super::wake(&image, frame).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
             pins.address("tick", wake.tick);
-            pins.address(
-                "deadline",
-                wake.deadline.unwrap_or_else(|refusal| panic!("{variable}: {refusal}")),
-            );
+            let session_loop =
+                super::session_loop(&image, frame).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
+            let deadline = super::deadline_of(&image, session_loop, wake.tick)
+                .unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
+            pins.address("deadline", deadline);
+            if let Err(refusal) = &wake.deadline {
+                println!("{variable}: {refusal}");
+            }
+            pins.pin("deadline_proven_count", Count(usize::from(wake.deadline.is_ok())));
         }
+    }
+
+    #[cfg(all(not(target_arch = "aarch64"), windows))]
+    core::arch::global_asm!(
+        ".globl eq_test_deadline_some",
+        "eq_test_deadline_some:",
+        "    mov rdx, [rcx]",
+        "    mov eax, 1",
+        "    ret",
+    );
+
+    #[cfg(all(not(target_arch = "aarch64"), not(windows)))]
+    core::arch::global_asm!(
+        ".globl eq_test_deadline_some",
+        "eq_test_deadline_some:",
+        "    mov rdx, [rdi]",
+        "    mov eax, 1",
+        "    ret",
+    );
+
+    #[cfg(not(target_arch = "aarch64"))]
+    core::arch::global_asm!(
+        ".globl eq_test_deadline_none",
+        "eq_test_deadline_none:",
+        "    xor eax, eax",
+        "    mov edx, 77",
+        "    ret",
+    );
+
+    #[cfg(not(target_arch = "aarch64"))]
+    extern "C" {
+        fn eq_test_deadline_some();
+        fn eq_test_deadline_none();
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    fn next_deadline(original: unsafe extern "C" fn(), session: &u64, now: u64) -> [u64; 2] {
+        use std::sync::atomic::Ordering;
+        super::DEADLINE.store(original as usize, Ordering::Release);
+        super::NOW.store(now, Ordering::Relaxed);
+        let mut next = [0u64; 2];
+        // SAFETY: the entry takes the session like the fake it forwards to, and returns in rax and rdx.
+        unsafe {
+            super::eq_call_pair(
+                std::ptr::from_ref(session).cast(),
+                super::eq_gateway_deadline_entry as *const () as usize,
+                &mut next,
+            )
+        };
+        next
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn the_deadline_entry_forwards_the_session_and_returns_the_tag_and_the_time() {
+        assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 0), [1, 100_000]);
+        assert_eq!(next_deadline(eq_test_deadline_none, &100_000, 0), [0, 77]);
+        assert_eq!(next_deadline(eq_test_deadline_none, &100_000, 1000), [0, 77]);
+        assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 1000), [1, 1500]);
+        assert_eq!(next_deadline(eq_test_deadline_some, &1200, 1000), [1, 1200]);
     }
 
     #[cfg(not(target_arch = "aarch64"))]

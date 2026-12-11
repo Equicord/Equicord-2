@@ -1225,14 +1225,27 @@ pub struct Sidebar {
 }
 
 fn page_read(image: &Image, function: usize, arg: Register) -> Option<usize> {
-    let mut copies = vec![arg];
+    let (mut copies, mut spills) = (vec![arg], Vec::new());
     decode(image, function, 0x200).ok()?.into_iter().find_map(|ins| {
+        let slot = (ins.memory_index() == Register::None && matches!(ins.memory_base(), Register::RSP | Register::RBP))
+            .then(|| (ins.memory_base(), ins.memory_displacement64()));
+        let moves = ins.mnemonic() == Mnemonic::Mov;
+        if let (OpKind::Memory, Some(slot)) = (ins.op0_kind(), slot) {
+            spills.retain(|&spill| spill != slot);
+            if moves && ins.op1_kind() == OpKind::Register && copies.contains(&ins.op1_register()) {
+                spills.push(slot);
+            }
+        }
         if ins.op0_kind() == OpKind::Register {
             copies.retain(|&copy| copy != ins.op0_register());
-            if ins.mnemonic() == Mnemonic::Mov
-                && ins.op1_kind() == OpKind::Register
-                && copies.contains(&ins.op1_register())
-            {
+            let copied = match ins.op1_kind() {
+                OpKind::Register => copies.contains(&ins.op1_register()),
+                OpKind::Memory => {
+                    ins.memory_size() == MemorySize::UInt64 && slot.is_some_and(|slot| spills.contains(&slot))
+                }
+                _ => false,
+            };
+            if moves && copied {
                 copies.push(ins.op0_register());
             }
         }

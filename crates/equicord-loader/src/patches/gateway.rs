@@ -602,16 +602,41 @@ fn takes_wire(image: &Image, frame: usize) -> Result<(), String> {
 #[derive(Debug)]
 struct Wake {
     tick: usize,
-    deadline: usize,
+    deadline: Result<usize, String>,
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 fn wake(image: &Image, frame: usize) -> Result<Wake, String> {
     let session_loop = session_loop(image, frame)?;
     let tick = tick_of(image, frame, session_loop)?;
-    let deadline = deadline_of(image, session_loop, tick)?;
     arguments::forwards(image, tick, 3).map_err(|refusal| refusal.describe("gateway: tick"))?;
-    Ok(Wake { tick, deadline })
+    Ok(Wake {
+        tick,
+        deadline: deadline_of(image, session_loop, tick),
+    })
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[derive(Debug, PartialEq)]
+enum Woken {
+    Frames(String),
+    Tick { tick: usize, refusal: String },
+    Deadline { tick: usize, deadline: usize },
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl Woken {
+    fn describe(&self) -> String {
+        match self {
+            Woken::Frames(refusal) => format!("local events wait for the next frame: {refusal}"),
+            Woken::Tick { tick, refusal } => format!(
+                "local events wait for the session tick or the next frame (tick at {tick:#x}, deadline not hooked: {refusal})"
+            ),
+            Woken::Deadline { tick, deadline } => {
+                format!("local events land within {LOCAL_WAKE} ms (tick at {tick:#x}, deadline at {deadline:#x})")
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -621,19 +646,25 @@ fn install_wake(found: Result<Result<Wake, String>, String>) -> String {
         Err(err) => return format!("local events are off: {err}"),
     };
     gateway::enable_local();
-    let installed = found.and_then(|Wake { tick, deadline }| {
-        // SAFETY: tick starts the session's timer tick, which takes the event list, the session and the time.
-        unsafe { Hook::install(tick, self::tick as *const () as usize, &TICK) }
-            .map_err(|err| format!("tick hook failed: {err}"))?;
+    let Wake { tick, deadline } = match found {
+        Ok(wake) => wake,
+        Err(refusal) => return Woken::Frames(refusal).describe(),
+    };
+    // SAFETY: tick starts the session's timer tick, which takes the event list, the session and the time.
+    if let Err(err) = unsafe { Hook::install(tick, self::tick as *const () as usize, &TICK) } {
+        return Woken::Frames(format!("tick hook failed: {err}")).describe();
+    }
+    let hooked = deadline.and_then(|deadline| {
         // SAFETY: deadline starts the session's next deadline, a Rust fn of the session returning Option<u64>.
         unsafe { Hook::install(deadline, self::deadline as *const () as usize, &DEADLINE) }
-            .map_err(|err| format!("deadline hook failed: {err}"))?;
-        Ok(tick)
+            .map(|_| deadline)
+            .map_err(|err| format!("deadline hook failed: {err}"))
     });
-    match installed {
-        Ok(tick) => format!("local events land within {LOCAL_WAKE} ms (tick at {tick:#x})"),
-        Err(err) => format!("local events wait for the next frame: {err}"),
+    match hooked {
+        Ok(deadline) => Woken::Deadline { tick, deadline },
+        Err(refusal) => Woken::Tick { tick, refusal },
     }
+    .describe()
 }
 
 #[derive(Debug, PartialEq)]
@@ -1097,8 +1128,37 @@ mod tests {
             }
             let wake = super::wake(&image, frame).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
             pins.address("tick", wake.tick);
-            pins.address("deadline", wake.deadline);
+            pins.address(
+                "deadline",
+                wake.deadline.unwrap_or_else(|refusal| panic!("{variable}: {refusal}")),
+            );
         }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn the_wake_status_names_the_hooks_that_are_installed() {
+        use super::Woken;
+        assert_eq!(
+            Woken::Frames("gateway: session tick not unique (2 matches)".to_owned()).describe(),
+            "local events wait for the next frame: gateway: session tick not unique (2 matches)"
+        );
+        assert_eq!(
+            Woken::Tick {
+                tick: 0x1000,
+                refusal: "deadline hook failed: trampoline allocation failed".to_owned(),
+            }
+            .describe(),
+            "local events wait for the session tick or the next frame (tick at 0x1000, deadline not hooked: deadline hook failed: trampoline allocation failed)"
+        );
+        assert_eq!(
+            Woken::Deadline {
+                tick: 0x1000,
+                deadline: 0x2000,
+            }
+            .describe(),
+            "local events land within 500 ms (tick at 0x1000, deadline at 0x2000)"
+        );
     }
 
     #[cfg(not(target_arch = "aarch64"))]

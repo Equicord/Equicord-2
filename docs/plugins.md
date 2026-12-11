@@ -119,7 +119,7 @@ There are no Flux stores to read, so the loader keeps its own copy of the client
 
 `renderGuild(guild)` works the same way for the guilds of the server list, with the guild from `equicord.stores`. Its answer is kept until `equicord.serverList.rerender` asks again, and a guild the state copy did not know yet is asked again a few seconds later.
 
-`equicord.gateway.dispatch(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the session's next frame or timer tick, which on a quiet session can be the next heartbeat. It throws when the session uses ETF or the gateway hook is missing. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing and presence events are taken.
+`equicord.gateway.dispatch(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the session's next frame or timer tick. The first one of a run can wait for the next heartbeat on a quiet session. From then on the loader wakes the session twice a second where it hooks the session's timer (Windows and Linux), so later ones take about half a second. It throws when the session uses ETF or the gateway hook is missing. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing and presence events are taken.
 
 ## Settings
 

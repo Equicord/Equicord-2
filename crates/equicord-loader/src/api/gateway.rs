@@ -242,6 +242,7 @@ static LOCAL: Mutex<VecDeque<(&'static str, String)>> = Mutex::new(VecDeque::new
 static LOCAL_READY: AtomicBool = AtomicBool::new(false);
 static LOCAL_PENDING: AtomicBool = AtomicBool::new(false);
 static LOCAL_ETF: AtomicBool = AtomicBool::new(false);
+static LOCAL_USED: AtomicBool = AtomicBool::new(false);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const HELLO: u64 = 10;
 
@@ -258,8 +259,8 @@ pub fn refuse_local_for_etf() {
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-pub fn local_waits() -> bool {
-    LOCAL_PENDING.load(Ordering::Acquire)
+pub fn local_used() -> bool {
+    LOCAL_USED.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -268,6 +269,7 @@ pub fn reset_local() {
     LOCAL_PENDING.store(false, Ordering::Release);
     LOCAL_READY.store(false, Ordering::Relaxed);
     LOCAL_ETF.store(false, Ordering::Relaxed);
+    LOCAL_USED.store(false, Ordering::Relaxed);
     SEQUENCE.store(0, Ordering::Relaxed);
 }
 
@@ -290,6 +292,7 @@ pub fn dispatch_local(event: &str, data: &str) -> Result<(), String> {
     }
     local.push_back((event, data.to_owned()));
     LOCAL_PENDING.store(true, Ordering::Release);
+    LOCAL_USED.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -772,7 +775,7 @@ mod tests {
         assert!(inbound(br#"{"t":null,"s":null,"op":10,"d":{"heartbeat_interval":41250,"op":3}}"#).is_none());
         dispatch_local("TYPING_START", "{}").unwrap();
         assert!(local_frames().is_empty());
-        assert!(local_waits());
+        assert!(LOCAL_PENDING.load(Ordering::Acquire));
         assert!(inbound(br#"{"t":"OTHER_EVENT","s":1,"op":0,"d":{"op":10}}"#).is_none());
         assert_eq!(
             local_frames(),
@@ -787,14 +790,14 @@ mod tests {
         reset_local();
         enable_local();
         dispatch_local("TYPING_START", "{}").unwrap();
-        assert!(local_waits());
+        assert!(LOCAL_PENDING.load(Ordering::Acquire));
         refuse_local_for_etf();
-        assert!(!local_waits());
+        assert!(!LOCAL_PENDING.load(Ordering::Acquire));
         assert_eq!(
             dispatch_local("MESSAGE_CREATE", r#"{"id":"1"}"#).unwrap_err(),
             "local events are not available, this session uses ETF"
         );
-        assert!(!local_waits());
+        assert!(!LOCAL_PENDING.load(Ordering::Acquire));
         assert!(inbound(FRAME).is_none());
         assert!(local_frames().is_empty());
         reset_local();

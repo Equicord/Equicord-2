@@ -203,7 +203,7 @@ extern "C" {
 extern "C" fn eq_gateway_deadline_detour(some: u64, at: u64, next: *mut [u64; 2]) {
     let at = match (some, NOW.load(Ordering::Relaxed)) {
         (0, _) | (_, 0) => at,
-        (_, now) if gateway::local_waits() => at.min(now.saturating_add(LOCAL_WAKE)),
+        (_, now) if gateway::local_used() => at.min(now.saturating_add(LOCAL_WAKE)),
         _ => at,
     };
     // SAFETY: next is the pair of stack slots the entry reserved.
@@ -788,7 +788,7 @@ impl Woken {
                 "local events wait for the session tick or the next frame (tick at {tick:#x}, deadline not hooked: {refusal})"
             ),
             Woken::Deadline { tick, deadline } => format!(
-                "local events wait for the session tick or the next frame, a sleep that starts with one waiting ends within {LOCAL_WAKE} ms (tick at {tick:#x}, deadline at {deadline:#x})"
+                "local events wait for the session tick or the next frame, from the first one on the session wakes every {LOCAL_WAKE} ms (tick at {tick:#x}, deadline at {deadline:#x})"
             ),
         }
     }
@@ -1385,7 +1385,7 @@ mod tests {
 
     #[cfg(not(target_arch = "aarch64"))]
     #[test]
-    fn the_deadline_is_pulled_in_only_while_a_local_event_waits() {
+    fn the_deadline_is_pulled_in_from_the_first_local_event_on() {
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         gateway::reset_local();
         gateway::enable_local();
@@ -1397,8 +1397,9 @@ mod tests {
         assert_eq!(next_deadline(eq_test_deadline_none, &100_000, 1000), [0, 77]);
         assert!(gateway::inbound(br#"{"t":"TEST_EVENT","s":7,"op":0,"d":{}}"#).is_none());
         assert_eq!(gateway::local_frames().len(), 1);
-        assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 1000), [1, 100_000]);
+        assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 2000), [1, 2500]);
         gateway::reset_local();
+        assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 1000), [1, 100_000]);
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -1525,7 +1526,7 @@ mod tests {
                 deadline: 0x2000,
             }
             .describe(),
-            "local events wait for the session tick or the next frame, a sleep that starts with one waiting ends within 500 ms (tick at 0x1000, deadline at 0x2000)"
+            "local events wait for the session tick or the next frame, from the first one on the session wakes every 500 ms (tick at 0x1000, deadline at 0x2000)"
         );
     }
 

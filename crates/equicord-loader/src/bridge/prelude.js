@@ -668,6 +668,13 @@
         message: (channelId, messageId) => queryStore("message", String(channelId), String(messageId)),
     });
 
+    let botMessageIncrement = 0;
+    const botMessageId = () => {
+        const id = ((BigInt(Date.now()) - 1420070400000n) << 22n) | BigInt(botMessageIncrement);
+        botMessageIncrement = (botMessageIncrement + 1) & 0xfff;
+        return String(id);
+    };
+
     const sendBotMessage = (channelId, opts) => {
         const title = typeof opts === "string" ? "" : (opts?.title ?? "");
         let body = typeof opts === "string" ? opts : (opts?.content ?? "");
@@ -681,7 +688,7 @@
         if (!text) return;
         const guildId = channelId == null ? undefined : stores.channel(String(channelId))?.guild_id;
         const error = channelId == null ? "no channel" : host.dispatch("MESSAGE_CREATE", JSON.stringify({
-            id: String((BigInt(Date.now()) - 1420070400000n) << 22n),
+            id: botMessageId(),
             channel_id: String(channelId),
             ...guildId && { guild_id: guildId },
             type: 0,

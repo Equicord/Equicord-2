@@ -6561,6 +6561,35 @@ fn local_gateway_dispatch_queues_events_and_bot_messages_fall_back_to_a_toast() 
 }
 
 #[test]
+fn bot_messages_sent_in_one_millisecond_get_different_ids() {
+    let mut rig = Rig::new();
+    crate::api::gateway::reset_local();
+    crate::api::gateway::enable_local();
+    rig.load(
+        "TestBotMessageIds",
+        r#"equicord.definePlugin({ start() {
+            equicord.messages.sendBotMessage("110", "first");
+            equicord.messages.sendBotMessage("110", "second");
+        } })"#,
+    );
+    rig.pump();
+    let _ = crate::api::gateway::inbound(br#"{"t":"TEST_EVENT","s":7,"op":0,"d":{}}"#);
+    let ids: Vec<u64> = crate::api::gateway::local_frames()
+        .iter()
+        .map(|frame| serde_json::from_slice::<Value>(frame).unwrap())
+        .map(|frame| frame["d"]["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    crate::api::gateway::reset_local();
+    let [first, second] = ids[..] else {
+        panic!("expected two bot messages, got {ids:?}");
+    };
+    assert_ne!(first, second);
+    assert_eq!([first & 0xfff, second & 0xfff], [0, 1]);
+    assert!(second >> 22 >= first >> 22);
+    assert!(first >> 22 > 344_000_000_000);
+}
+
+#[test]
 fn gateway_send_throws_the_refusal_when_the_outbound_hook_is_missing() {
     let mut rig = Rig::new();
     let _ = crate::api::gateway::drain_queued_sends();

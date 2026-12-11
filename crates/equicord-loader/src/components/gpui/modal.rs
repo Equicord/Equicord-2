@@ -35,8 +35,9 @@ struct Modals {
     api: usize,
     confirm: usize,
     builder: usize,
-    wrapper: usize,
+    wrappers: Vec<usize>,
     body: usize,
+    confirm_line: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -3220,7 +3221,15 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
     let (args, _) = abi(image);
     // The settings section reads its user view entity, clones the view's
     // workspace handle and updates that view through update_entity.
-    let section = code(image, settings_section, 0x1000)?;
+    let (start, end) = image
+        .function_bounds(settings_section)
+        .ok_or("settings section has no unwind info")?;
+    if start != settings_section {
+        return Err(format!(
+            "settings section {settings_section:#x} is not a function start"
+        ));
+    }
+    let section = code(image, start, end - start)?;
     let calls: Vec<(usize, usize)> = section
         .iter()
         .enumerate()
@@ -3241,9 +3250,9 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         }
         _ => None,
     };
-    let settings = calls
+    let settings: Vec<usize> = calls
         .iter()
-        .find_map(|&(_, target)| {
+        .filter_map(|&(_, target)| {
             let body = code(image, target, 0x60).ok()?;
             let offset = body.iter().find_map(add)?;
             body.iter()
@@ -3256,17 +3265,19 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
                 })
                 .then_some(offset)
         })
-        .ok_or("settings user view field missing")?;
-    let (read, workspace) = calls
+        .collect();
+    let settings = choose(settings, Survivors::Agree, Ok).named("settings user view field")?;
+    let handles: Vec<(usize, usize)> = calls
         .windows(2)
-        .find_map(|pair| {
+        .filter_map(|pair| {
             let body = code(image, pair[1].1, 13).ok()?;
             let [offset, jump, ..] = body.as_slice() else {
                 return None;
             };
             (jump.mnemonic() == Mnemonic::Jmp).then_some((pair[0].1, add(offset)?))
         })
-        .ok_or("settings workspace handle missing")?;
+        .collect();
+    let (read, workspace) = choose(handles, Survivors::Agree, Ok).named("settings workspace handle")?;
     let entity = entity_lookup(image, read, args).map(|lookup| EntityRead {
         read,
         workspace,
@@ -3295,70 +3306,14 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         })
         .map(|&(_, target)| target)
         .collect();
-    let update = match updates.as_slice() {
-        [first, rest @ ..] if rest.iter().all(|other| other == first) => *first,
-        _ => return Err("settings update_entity not unique".to_owned()),
-    };
-
-    // Reset Voice and Video Settings builds a confirm body, then hands it to
-    // the app API's confirm modal slot from its wrapper.
-    let body_key = b"RESET_VOICE_SETTINGS_BODY";
-    let resets: Vec<usize> = image
-        .find(b"RESET_VOICE_AND_VIDEO_SETTINGS")
-        .into_iter()
-        .flat_map(|at| image.lea_refs(at))
-        .chain(
-            image
-                .find(body_key)
-                .into_iter()
-                .flat_map(|at| image.pointer_refs(at))
-                .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
-                .flat_map(|record| image.lea_refs(record)),
-        )
-        .collect();
-    let [reset] = resets[..] else {
-        return Err(format!("reset voice settings not unique ({} matches)", resets.len()));
-    };
-    let (builder, wrapper, api, confirm, body) = direct_calls(image, reset, 0x100, false)?
-        .into_iter()
-        .find_map(|opener| {
-            let calls = direct_calls(image, opener, 0x80, false).ok()?;
-            let [builder, wrapper, ..] = calls.as_slice() else {
-                return None;
-            };
-            let wrapper_code = code(image, *wrapper, 0x80).ok()?;
-            let at = wrapper_code.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?;
-            let api = direct_calls(image, wrapper_code[at].ip() as usize, wrapper_code[at].len(), false)
-                .ok()?
-                .pop()?;
-            let rest = &wrapper_code[at + 1..];
-            let confirm = rest
-                .iter()
-                .find(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && ins.op1_kind() == OpKind::Memory
-                        && ins.memory_base() == Register::RAX
-                })?
-                .memory_displacement64() as usize;
-            let body = rest
-                .windows(2)
-                .find_map(|pair| match (pair[0].mnemonic(), pair[1].mnemonic()) {
-                    (Mnemonic::Push, Mnemonic::Pop) if pair[1].op0_register() == Register::RCX => {
-                        Some(pair[0].immediate8to64() as usize)
-                    }
-                    (Mnemonic::Mov, _)
-                        if pair[0].op0_register() == Register::ECX && pair[0].op1_kind() == OpKind::Immediate32 =>
-                    {
-                        Some(pair[0].immediate32() as usize)
-                    }
-                    _ => None,
-                })?;
-            Some((*builder, *wrapper, api, confirm, body))
-        })
-        .ok_or("confirm modal API missing")?;
-    if body > 0x100 || confirm > 0x4000 {
-        return Err("confirm modal API layout changed".to_owned());
-    }
+    let update = choose(updates, Survivors::Agree, Ok).named("settings update_entity")?;
+    let agreed = confirm_call(image)?;
+    let ConfirmCall {
+        builder,
+        api,
+        confirm,
+        body,
+    } = agreed.call;
     Ok(Modals {
         settings,
         entity,
@@ -3366,13 +3321,298 @@ fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
         api,
         confirm,
         builder,
-        wrapper,
+        confirm_line: agreed.line(),
+        wrappers: agreed.wrappers,
         body,
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ConfirmCall {
+    builder: usize,
+    api: usize,
+    confirm: usize,
+    body: usize,
+}
+
+const CONFIRM_BODIES: &[&str] = &[
+    "RESET_VOICE_SETTINGS_BODY",
+    "SWITCH_SUBSYSTEM_BODY",
+    "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+    "E2EE_CLEAR_VERIFICATION_CONFIRM_SUBTITLE",
+];
+
+const CONFIRM_TITLES: &[(usize, &[u8])] = &[(0, b"RESET_VOICE_AND_VIDEO_SETTINGS")];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WalkRefusal {
+    NoSite,
+    NoOpener { site: usize },
+    UnreadableOpener { at: usize },
+    NoWrapper { opener: usize },
+    UnreadableWrapper { wrapper: usize },
+    NoGetter { wrapper: usize },
+    IndirectGetter { wrapper: usize, call: usize },
+    NoSlot { wrapper: usize, getter: usize },
+    NoBodySize { wrapper: usize },
+}
+
+impl WalkRefusal {
+    fn has_site(self) -> bool {
+        match self {
+            WalkRefusal::NoSite => false,
+            WalkRefusal::NoOpener { .. }
+            | WalkRefusal::UnreadableOpener { .. }
+            | WalkRefusal::NoWrapper { .. }
+            | WalkRefusal::UnreadableWrapper { .. }
+            | WalkRefusal::NoGetter { .. }
+            | WalkRefusal::IndirectGetter { .. }
+            | WalkRefusal::NoSlot { .. }
+            | WalkRefusal::NoBodySize { .. } => true,
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            WalkRefusal::NoSite => "no lea of its intl record".to_owned(),
+            WalkRefusal::NoOpener { site } => format!("no call after the record at {site:#x}"),
+            WalkRefusal::UnreadableOpener { at } => format!("code at {at:#x} lies outside the image"),
+            WalkRefusal::NoWrapper { opener } => {
+                format!("opener {opener:#x} calls fewer than two functions, so no builder and wrapper")
+            }
+            WalkRefusal::UnreadableWrapper { wrapper } => format!("wrapper {wrapper:#x} lies outside the image"),
+            WalkRefusal::NoGetter { wrapper } => format!("wrapper {wrapper:#x} calls no API getter"),
+            WalkRefusal::IndirectGetter { wrapper, call } => {
+                format!("wrapper {wrapper:#x} calls its API getter at {call:#x} through an unresolved slot")
+            }
+            WalkRefusal::NoSlot { wrapper, getter } => {
+                format!("wrapper {wrapper:#x} reads no slot from what getter {getter:#x} returns")
+            }
+            WalkRefusal::NoBodySize { wrapper } => format!("wrapper {wrapper:#x} copies no body of a known size"),
+        }
+    }
+}
+
+const CONFIRM_BODY_MAX: usize = 0x100;
+const APP_API_MAX: usize = 0x4000;
+
+fn confirm_call(image: &Image) -> Result<Agreed, String> {
+    let agreed = agree_on_confirm(CONFIRM_BODIES.iter().flat_map(|&body_key| {
+        let sites = confirm_sites(image, body_key);
+        let walked: Vec<_> = match sites.is_empty() {
+            true => vec![(body_key, Err(WalkRefusal::NoSite))],
+            false => sites
+                .into_iter()
+                .map(|(body_key, site)| (body_key, confirm_opener(image, site)))
+                .collect(),
+        };
+        walked
+    }))?;
+    let call = &agreed.call;
+    if call.confirm > APP_API_MAX {
+        return Err(format!(
+            "confirm slot {:#x} lies past the app API ({APP_API_MAX:#x})",
+            call.confirm
+        ));
+    }
+    if call.body > CONFIRM_BODY_MAX {
+        return Err(format!(
+            "confirm body is {:#x} bytes, more than the {CONFIRM_BODY_MAX:#x} it is built in",
+            call.body
+        ));
+    }
+    Ok(agreed)
+}
+
+#[derive(Debug, PartialEq)]
+struct Agreed {
+    call: ConfirmCall,
+    wrappers: Vec<usize>,
+    dialogs: Vec<&'static str>,
+    refused: Vec<(&'static str, WalkRefusal)>,
+}
+
+impl Agreed {
+    fn line(&self) -> String {
+        format!(
+            "confirm modal API agreed by {} of {} confirm dialogs ({}){}",
+            self.dialogs.len(),
+            CONFIRM_BODIES.len(),
+            self.dialogs.join(", "),
+            refused_dialogs(&self.refused)
+        )
+    }
+}
+
+fn refused_dialogs(refused: &[(&'static str, WalkRefusal)]) -> String {
+    match refused {
+        [] => String::new(),
+        refused => {
+            let named: Vec<String> = refused
+                .iter()
+                .map(|(dialog, refusal)| format!("{dialog} ({})", refusal.describe()))
+                .collect();
+            format!(", refused: {}", named.join(", "))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Walked {
+    call: ConfirmCall,
+    opener: usize,
+    wrapper: usize,
+}
+
+fn agree_on_confirm(
+    found: impl IntoIterator<Item = (&'static str, Result<Walked, WalkRefusal>)>,
+) -> Result<Agreed, String> {
+    let (mut resolved, mut sites, mut refused) = (Vec::new(), 0, Vec::<(&'static str, WalkRefusal)>::new());
+    for (dialog, call) in found {
+        if call.as_ref().map_or_else(|refusal| refusal.has_site(), |_| true) {
+            sites += 1;
+        }
+        match call {
+            Ok(walked) => resolved.push((dialog, walked)),
+            Err(reason) => match refused.iter_mut().find(|(other, _)| *other == dialog) {
+                Some((_, furthest)) => *furthest = (*furthest).max(reason),
+                None => refused.push((dialog, reason)),
+            },
+        }
+    }
+    refused.retain(|(dialog, _)| !resolved.iter().any(|(other, _)| other == dialog));
+    let Some(&(first, Walked { call, .. })) = resolved.first() else {
+        let sites = match sites {
+            0 => "no confirm dialog has a site".to_owned(),
+            1 => "1 site".to_owned(),
+            sites => format!("{sites} sites"),
+        };
+        return Err(format!(
+            "confirm modal API not found ({sites}){}",
+            refused_dialogs(&refused)
+        ));
+    };
+    if let Some(&(other, _)) = resolved.iter().find(|(_, other)| other.call != call) {
+        return Err(format!(
+            "confirm dialogs {first} and {other} disagree on the confirm modal API"
+        ));
+    }
+    for (at, (one, walked)) in resolved.iter().enumerate() {
+        for (other, shared) in resolved[at + 1..].iter().filter(|(other, _)| other != one) {
+            let part = match (shared.opener == walked.opener, shared.wrapper == walked.wrapper) {
+                (true, _) => format!("opener {:#x}", walked.opener),
+                (false, true) => format!("wrapper {:#x}", walked.wrapper),
+                (false, false) => continue,
+            };
+            return Err(format!(
+                "confirm dialogs {one} and {other} walk through one {part}, so they count as one walk"
+            ));
+        }
+    }
+    let mut dialogs: Vec<&'static str> = resolved.iter().map(|&(dialog, _)| dialog).collect();
+    dialogs.dedup();
+    if let [only] = dialogs[..] {
+        return Err(format!(
+            "only one of {} confirm dialogs resolved ({only}){}",
+            CONFIRM_BODIES.len(),
+            refused_dialogs(&refused)
+        ));
+    }
+    let mut wrappers: Vec<usize> = resolved.iter().map(|(_, walked)| walked.wrapper).collect();
+    wrappers.sort_unstable();
+    wrappers.dedup();
+    Ok(Agreed {
+        call,
+        wrappers,
+        dialogs,
+        refused,
+    })
+}
+
+fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, usize)> {
+    CONFIRM_TITLES
+        .iter()
+        .filter(|&&(dialog, _)| CONFIRM_BODIES.get(dialog) == Some(&body_key))
+        .flat_map(|&(_, title)| image.find(title).into_iter().flat_map(|at| image.lea_refs(at)))
+        .chain(
+            image
+                .find(body_key.as_bytes())
+                .into_iter()
+                .flat_map(|at| image.pointer_refs(at))
+                .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
+                .flat_map(|record| image.lea_refs(record)),
+        )
+        .map(|site| (body_key, site))
+        .collect()
+}
+
+fn confirm_opener(image: &Image, site: usize) -> Result<Walked, WalkRefusal> {
+    let mut furthest = WalkRefusal::NoOpener { site };
+    for opener in direct_calls(image, site, 0x100, false).map_err(|_| WalkRefusal::UnreadableOpener { at: site })? {
+        match confirm_wrapper(image, opener) {
+            Ok(call) => return Ok(call),
+            Err(refusal) => furthest = furthest.max(refusal),
+        }
+    }
+    Err(furthest)
+}
+
+fn confirm_wrapper(image: &Image, opener: usize) -> Result<Walked, WalkRefusal> {
+    let calls = direct_calls(image, opener, 0x80, false).map_err(|_| WalkRefusal::UnreadableOpener { at: opener })?;
+    let [builder, wrapper, ..] = calls[..] else {
+        return Err(WalkRefusal::NoWrapper { opener });
+    };
+    let wrapper_code = code(image, wrapper, 0x80).map_err(|_| WalkRefusal::UnreadableWrapper { wrapper })?;
+    let at = wrapper_code
+        .iter()
+        .position(|ins| ins.mnemonic() == Mnemonic::Call)
+        .ok_or(WalkRefusal::NoGetter { wrapper })?;
+    let call = wrapper_code[at].ip() as usize;
+    let api = call_target(image, &wrapper_code[at]).ok_or(WalkRefusal::IndirectGetter { wrapper, call })?;
+    let rest = &wrapper_code[at + 1..];
+    let confirm = rest
+        .iter()
+        .find(|ins| {
+            ins.mnemonic() == Mnemonic::Mov && ins.op1_kind() == OpKind::Memory && ins.memory_base() == Register::RAX
+        })
+        .ok_or(WalkRefusal::NoSlot { wrapper, getter: api })?
+        .memory_displacement64() as usize;
+    let body = rest
+        .windows(2)
+        .find_map(|pair| match (pair[0].mnemonic(), pair[1].mnemonic()) {
+            (Mnemonic::Push, Mnemonic::Pop) if pair[1].op0_register() == Register::RCX => {
+                Some(pair[0].immediate8to64() as usize)
+            }
+            (Mnemonic::Mov, _)
+                if pair[0].op0_register() == Register::ECX && pair[0].op1_kind() == OpKind::Immediate32 =>
+            {
+                Some(pair[0].immediate32() as usize)
+            }
+            _ => None,
+        })
+        .ok_or(WalkRefusal::NoBodySize { wrapper })?;
+    Ok(Walked {
+        call: ConfirmCall {
+            builder,
+            api,
+            confirm,
+            body,
+        },
+        opener,
+        wrapper,
+    })
+}
+
 fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String> {
-    let section = decode_arm64(image, settings_section, 0x1000)?;
+    let (start, end) = image
+        .function_bounds(settings_section)
+        .ok_or("settings section has no function bounds")?;
+    if start != settings_section {
+        return Err(format!(
+            "settings section {settings_section:#x} is not a function start"
+        ));
+    }
+    let section = decode_arm64(image, start, end - start)?;
     let calls: Vec<(usize, usize)> = section
         .iter()
         .enumerate()
@@ -3558,8 +3798,9 @@ fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String
         api,
         confirm,
         builder,
-        wrapper,
+        wrappers: vec![wrapper],
         body,
+        confirm_line: "confirm modal API read from the RESET_VOICE_SETTINGS_BODY dialog".to_owned(),
     })
 }
 
@@ -3879,6 +4120,21 @@ fn confirm_labels(image: &Image, modals: &Modals, labels: usize) -> Result<Confi
     Ok(Confirm::Labels { cancel, variant })
 }
 
+fn agreed_body_drop(modals: &Modals, tail: impl Fn(usize) -> Result<usize, String>) -> Result<usize, String> {
+    let drops = modals
+        .wrappers
+        .iter()
+        .map(|&wrapper| {
+            tail(wrapper).map_err(|_| format!("confirm wrapper {wrapper:#x} does not tail jump to a body drop"))
+        })
+        .collect::<Result<Vec<usize>, String>>()?;
+    match drops[..] {
+        [first, ref rest @ ..] if rest.iter().all(|other| *other == first) => Ok(first),
+        [] => Err("no confirm wrapper to read a body drop from".to_owned()),
+        _ => Err(format!("confirm wrappers reach different body drops {drops:x?}")),
+    }
+}
+
 // ASM: the body is Option<Message> at 0, three Messages, then the variant byte. The wrapper drops a body it cannot open with a tail jump to the body drop, which drops each Message, then tail jumps to the Option drop.
 fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
     if image.arm64 {
@@ -3954,7 +4210,7 @@ fn confirm_records(image: &Image, modals: &Modals) -> Result<Confirm, String> {
             .rfind(|target| !(start..end).contains(target))
             .ok_or_else(|| format!("no tail jump in {function:#x}"))
     };
-    let body_drop = tail(modals.wrapper, 0x200)?;
+    let body_drop = agreed_body_drop(modals, |wrapper| tail(wrapper, 0x200))?;
     let (_, drop_end) = image
         .function_bounds(body_drop)
         .filter(|&(start, _)| start == body_drop)
@@ -4134,7 +4390,7 @@ fn confirm_records_arm64(image: &Image, modals: &Modals) -> Result<Confirm, Stri
         }
         Ok(dest)
     };
-    let body_drop = tail_arm64(modals.wrapper, 0x200)?;
+    let body_drop = agreed_body_drop(modals, |wrapper| tail_arm64(wrapper, 0x200))?;
     let (_, drop_end) = image
         .function_bounds(body_drop)
         .filter(|&(start, _)| start == body_drop)
@@ -4226,6 +4482,7 @@ fn confirm_records_arm64(image: &Image, modals: &Modals) -> Result<Confirm, Stri
 
 pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), String> {
     let modals = modals(image, settings_section)?;
+    crate::log(&format!("settings: {}", modals.confirm_line));
     let api = modals.api;
     match confirm_body(image, &modals) {
         Ok(confirm) => {
@@ -4987,8 +5244,9 @@ mod tests {
             api: 0,
             confirm: 0,
             builder: 0,
-            wrapper: 0,
+            wrappers: Vec::new(),
             body: 0,
+            confirm_line: String::new(),
         });
         assert_eq!(modals.entity, Err("no entity read".to_owned()));
     }
@@ -5628,5 +5886,256 @@ mod tests {
             let setter = prepare_placeholder(&image, &inputs).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
             Pins::open(&image, "modal.placeholder").address("setter", setter);
         }
+    }
+
+    const AGREED: ConfirmCall = ConfirmCall {
+        builder: 0x1000,
+        api: 0x2000,
+        confirm: 0x670,
+        body: 0xf0,
+    };
+
+    fn walked(opener: usize) -> Walked {
+        Walked {
+            call: AGREED,
+            opener,
+            wrapper: opener + 1,
+        }
+    }
+
+    #[test]
+    fn refuses_two_confirm_dialogs_that_walk_through_one_opener() {
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+                Ok(Walked {
+                    wrapper: 0x201,
+                    ..walked(0x100)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err("confirm dialogs SWITCH_SUBSYSTEM_BODY and USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY walk through one opener 0x100, so they count as one walk".to_owned())
+        );
+    }
+
+    #[test]
+    fn refuses_two_confirm_dialogs_that_walk_through_one_wrapper() {
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+                Ok(Walked {
+                    opener: 0x200,
+                    ..walked(0x100)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err("confirm dialogs SWITCH_SUBSYSTEM_BODY and USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY walk through one wrapper 0x101, so they count as one walk".to_owned())
+        );
+    }
+
+    #[test]
+    fn names_the_confirm_dialogs_that_agree() {
+        let found = [
+            ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoOpener { site: 0x10 })),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+                Ok(walked(0x200)),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Ok(Agreed {
+                call: AGREED,
+                wrappers: vec![0x101, 0x201],
+                dialogs: vec![
+                    "SWITCH_SUBSYSTEM_BODY",
+                    "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY"
+                ],
+                refused: vec![("RESET_VOICE_SETTINGS_BODY", WalkRefusal::NoOpener { site: 0x10 })],
+            })
+        );
+    }
+
+    #[test]
+    fn the_agreed_line_names_the_furthest_step_of_each_dialog_that_did_not_resolve() {
+        let found = [
+            ("RESET_VOICE_SETTINGS_BODY", Err(WalkRefusal::NoOpener { site: 0x10 })),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Err(WalkRefusal::NoSlot {
+                    wrapper: 0x20,
+                    getter: 0x30,
+                }),
+            ),
+            ("SWITCH_SUBSYSTEM_BODY", Err(WalkRefusal::NoWrapper { opener: 0x40 })),
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+                Ok(walked(0x200)),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found).map(|agreed| agreed.line()),
+            Ok("confirm modal API agreed by 2 of 4 confirm dialogs (SWITCH_SUBSYSTEM_BODY, USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY), refused: RESET_VOICE_SETTINGS_BODY (wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
+        );
+    }
+
+    #[test]
+    fn every_confirm_title_names_a_confirm_dialog() {
+        let named: Vec<(Option<&str>, &[u8])> = CONFIRM_TITLES
+            .iter()
+            .map(|&(dialog, title)| (CONFIRM_BODIES.get(dialog).copied(), title))
+            .collect();
+        assert_eq!(
+            named,
+            [(
+                Some("RESET_VOICE_SETTINGS_BODY"),
+                &b"RESET_VOICE_AND_VIDEO_SETTINGS"[..]
+            )]
+        );
+    }
+
+    #[test]
+    fn refuses_confirm_dialogs_that_reach_different_builders() {
+        let other = ConfirmCall {
+            builder: 0x1100,
+            ..AGREED
+        };
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: other,
+                    ..walked(0x300)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err(
+                "confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY disagree on the confirm modal API"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn refuses_confirm_dialogs_that_reach_different_getters() {
+        let other = ConfirmCall { api: 0x2100, ..AGREED };
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: other,
+                    ..walked(0x300)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err(
+                "confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY disagree on the confirm modal API"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn refuses_confirm_dialogs_that_reach_different_body_sizes() {
+        let other = ConfirmCall { body: 0x28, ..AGREED };
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: other,
+                    ..walked(0x300)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err(
+                "confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY disagree on the confirm modal API"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn refuses_confirm_dialogs_that_reach_different_slots() {
+        let other = ConfirmCall {
+            confirm: 0x678,
+            ..AGREED
+        };
+        let found = [
+            ("SWITCH_SUBSYSTEM_BODY", Ok(walked(0x100))),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Ok(Walked {
+                    call: other,
+                    ..walked(0x300)
+                }),
+            ),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err(
+                "confirm dialogs SWITCH_SUBSYSTEM_BODY and RESET_VOICE_SETTINGS_BODY disagree on the confirm modal API"
+                    .to_owned()
+            )
+        );
+    }
+
+    fn modals_with_wrappers(wrappers: &[usize]) -> Modals {
+        Modals {
+            settings: 0,
+            entity: Err("no entity read".to_owned()),
+            update: 0,
+            api: 0,
+            confirm: 0,
+            builder: 0,
+            wrappers: wrappers.to_vec(),
+            body: 0,
+            confirm_line: String::new(),
+        }
+    }
+
+    #[test]
+    fn reads_the_body_drop_every_confirm_wrapper_reaches() {
+        let modals = modals_with_wrappers(&[0x101, 0x201]);
+        assert_eq!(agreed_body_drop(&modals, |_| Ok(0x5000)), Ok(0x5000));
+    }
+
+    #[test]
+    fn refuses_confirm_wrappers_that_reach_different_body_drops() {
+        let modals = modals_with_wrappers(&[0x101, 0x201]);
+        assert_eq!(
+            agreed_body_drop(&modals, |wrapper| Ok(0x5000 + wrapper)),
+            Err("confirm wrappers reach different body drops [5101, 5201]".to_owned())
+        );
+    }
+
+    #[test]
+    fn refuses_a_confirm_wrapper_without_a_tail_jump() {
+        let modals = modals_with_wrappers(&[0x101, 0x201]);
+        let tail = |wrapper: usize| match wrapper {
+            0x101 => Ok(0x5000),
+            _ => Err(format!("no tail jump in {wrapper:#x}")),
+        };
+        assert_eq!(
+            agreed_body_drop(&modals, tail),
+            Err("confirm wrapper 0x201 does not tail jump to a body drop".to_owned())
+        );
     }
 }

@@ -3,6 +3,8 @@
 // (for client commands) and `encode_outbound_message` (for all frames including
 // IDENTIFY/HEARTBEAT/RESUME).
 
+#[cfg(not(target_arch = "aarch64"))]
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(not(target_arch = "aarch64"))]
 use std::sync::atomic::AtomicU64;
@@ -463,21 +465,42 @@ fn calls(image: &Image, function: usize) -> Vec<usize> {
 #[cfg(not(target_arch = "aarch64"))]
 fn tick_of(image: &Image, frame: usize, session_loop: usize) -> Result<usize, String> {
     let (start, end) = function_at(image, frame).ok_or("gateway: no frame handler bounds")?;
-    let mut pushes: Vec<usize> = image
+    let pushes: BTreeSet<usize> = image
         .calls_in(start, end)
         .into_iter()
         .map(|(_, target)| target)
         .collect();
-    pushes.sort_unstable();
-    pushes.dedup();
-    let found = pushes
+    let mut candidates = calls(image, session_loop);
+    candidates.sort_unstable();
+    candidates.dedup();
+    let mut users: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for candidate in candidates {
+        let Some((start, end)) = function_at(image, candidate).filter(|_| candidate != frame) else {
+            continue;
+        };
+        let shared: BTreeSet<usize> = image
+            .calls_in(start, end)
+            .into_iter()
+            .map(|(_, target)| target)
+            .filter(|target| pushes.contains(target))
+            .collect();
+        for push in shared {
+            users.entry(push).or_default().push(candidate);
+        }
+    }
+    let found = users
         .into_iter()
-        .filter_map(|push| match starts(image, image.call_refs(push))[..] {
-            [one, other] if one == frame => Some(other),
-            [one, other] if other == frame => Some(one),
+        .filter_map(|(push, sharing)| match sharing[..] {
+            [tick] => Some((push, tick)),
             _ => None,
         })
-        .filter(|&other| starts(image, image.callers(other)) == [session_loop])
+        .filter(|&(push, tick)| {
+            let mut both = [frame, tick];
+            both.sort_unstable();
+            starts(image, image.call_refs(push)) == both
+        })
+        .filter(|&(_, tick)| starts(image, image.callers(tick)) == [session_loop])
+        .map(|(_, tick)| tick)
         .collect();
     only(found, "gateway: session tick")
 }

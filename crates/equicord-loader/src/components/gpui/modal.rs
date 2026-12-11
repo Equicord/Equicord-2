@@ -3692,7 +3692,7 @@ const CONFIRM_DIALOGS: &[ConfirmDialog] = &[
     },
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WalkRefusal {
     NoSite,
     NoOpener { site: usize },
@@ -3717,6 +3717,27 @@ impl WalkRefusal {
             | WalkRefusal::IndirectGetter { .. }
             | WalkRefusal::NoSlot { .. }
             | WalkRefusal::NoBodySize { .. } => true,
+        }
+    }
+
+    fn step(self) -> u8 {
+        match self {
+            WalkRefusal::NoSite => 0,
+            WalkRefusal::NoOpener { .. } => 1,
+            WalkRefusal::UnreadableOpener { .. } => 2,
+            WalkRefusal::NoWrapper { .. } => 3,
+            WalkRefusal::UnreadableWrapper { .. } => 4,
+            WalkRefusal::NoGetter { .. } => 5,
+            WalkRefusal::IndirectGetter { .. } => 6,
+            WalkRefusal::NoSlot { .. } => 7,
+            WalkRefusal::NoBodySize { .. } => 8,
+        }
+    }
+
+    fn furthest(self, later: WalkRefusal) -> WalkRefusal {
+        match later.step() > self.step() {
+            true => later,
+            false => self,
         }
     }
 
@@ -3823,7 +3844,7 @@ fn agree_on_confirm(
         match call {
             Ok(walked) => resolved.push((dialog, walked)),
             Err(reason) => match refused.iter_mut().find(|(other, _)| *other == dialog) {
-                Some((_, furthest)) => *furthest = (*furthest).max(reason),
+                Some((_, furthest)) => *furthest = furthest.furthest(reason),
                 None => refused.push((dialog, reason)),
             },
         }
@@ -3899,7 +3920,7 @@ fn confirm_opener(image: &Image, site: usize) -> Result<Walked, WalkRefusal> {
     for opener in direct_calls(image, site, 0x100, false).map_err(|_| WalkRefusal::UnreadableOpener { at: site })? {
         match confirm_wrapper(image, opener) {
             Ok(call) => return Ok(call),
-            Err(refusal) => furthest = furthest.max(refusal),
+            Err(refusal) => furthest = furthest.furthest(refusal),
         }
     }
     Err(furthest)
@@ -6341,6 +6362,26 @@ mod tests {
         assert_eq!(
             agree_on_confirm(found).map(|agreed| agreed.line()),
             Ok("confirm modal API agreed by 2 of 4 confirm dialogs (SWITCH_SUBSYSTEM_BODY, USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY), refused: RESET_VOICE_SETTINGS_BODY (wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_first_of_two_refusals_at_one_step_is_the_one_named() {
+        let found = [
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Err(WalkRefusal::NoGetter { wrapper: 0x90 }),
+            ),
+            (
+                "RESET_VOICE_SETTINGS_BODY",
+                Err(WalkRefusal::NoGetter { wrapper: 0x40 }),
+            ),
+            ("SWITCH_SUBSYSTEM_BODY", Err(WalkRefusal::NoGetter { wrapper: 0x40 })),
+            ("SWITCH_SUBSYSTEM_BODY", Err(WalkRefusal::NoGetter { wrapper: 0x90 })),
+        ];
+        assert_eq!(
+            agree_on_confirm(found),
+            Err("confirm modal API not found (4 sites), refused: RESET_VOICE_SETTINGS_BODY (wrapper 0x90 calls no API getter), SWITCH_SUBSYSTEM_BODY (wrapper 0x40 calls no API getter)".to_owned())
         );
     }
 

@@ -227,11 +227,19 @@ const LOCAL_QUEUE: usize = 64;
 static LOCAL: Mutex<VecDeque<(&'static str, String)>> = Mutex::new(VecDeque::new());
 static LOCAL_READY: AtomicBool = AtomicBool::new(false);
 static LOCAL_PENDING: AtomicBool = AtomicBool::new(false);
+static LOCAL_ETF: AtomicBool = AtomicBool::new(false);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub fn enable_local() {
     LOCAL_READY.store(true, Ordering::Relaxed);
+}
+
+pub fn refuse_local_for_etf() {
+    let mut local = LOCAL.lock().unwrap_or_else(|err| err.into_inner());
+    LOCAL_ETF.store(true, Ordering::Relaxed);
+    local.clear();
+    LOCAL_PENDING.store(false, Ordering::Release);
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -244,6 +252,7 @@ pub fn reset_local() {
     LOCAL.lock().unwrap_or_else(|err| err.into_inner()).clear();
     LOCAL_PENDING.store(false, Ordering::Release);
     LOCAL_READY.store(false, Ordering::Relaxed);
+    LOCAL_ETF.store(false, Ordering::Relaxed);
     SEQUENCE.store(0, Ordering::Relaxed);
 }
 
@@ -258,6 +267,9 @@ pub fn dispatch_local(event: &str, data: &str) -> Result<(), String> {
         return Err("the data must be a JSON object".to_owned());
     }
     let mut local = LOCAL.lock().map_err(|_| "local events are not available".to_owned())?;
+    if LOCAL_ETF.load(Ordering::Relaxed) {
+        return Err("local events are not available, this session uses ETF".to_owned());
+    }
     if local.len() >= LOCAL_QUEUE {
         return Err(format!("{LOCAL_QUEUE} local events are already waiting"));
     }
@@ -721,6 +733,25 @@ mod tests {
             dispatch_local("TYPING_START", "{}").unwrap_err(),
             "64 local events are already waiting"
         );
+        reset_local();
+    }
+
+    #[test]
+    fn local_events_are_refused_by_name_once_a_session_uses_etf() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_local();
+        enable_local();
+        dispatch_local("TYPING_START", "{}").unwrap();
+        assert!(local_waits());
+        refuse_local_for_etf();
+        assert!(!local_waits());
+        assert_eq!(
+            dispatch_local("MESSAGE_CREATE", r#"{"id":"1"}"#).unwrap_err(),
+            "local events are not available, this session uses ETF"
+        );
+        assert!(!local_waits());
+        assert!(inbound(FRAME).is_none());
+        assert!(local_frames().is_empty());
         reset_local();
     }
 

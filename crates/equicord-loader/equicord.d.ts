@@ -672,10 +672,11 @@ declare const equicord: {
             opOrName: string | number,
             handler: (data: any, frame: Equicord.OutboundGatewayFrame) => void,
         ): () => void;
-        /** Hands Phoenix an event as if the gateway had sent it, so its stores and the UI take it. It lands within half a
-         * second, or with the next frame Phoenix gets when the session tick is not hooked. Only MESSAGE_CREATE,
-         * MESSAGE_UPDATE, MESSAGE_DELETE, MESSAGE_DELETE_BULK, MESSAGE_REACTION_ADD, MESSAGE_REACTION_REMOVE, TYPING_START
-         * and PRESENCE_UPDATE. Throws when local events are not available or 64 events are already waiting. */
+        /** Queues an event for Phoenix to take as if the gateway had sent it, so its stores and the UI take it. Phoenix
+         * takes it with the session's next frame or timer tick, which on a quiet session can be the next heartbeat, and
+         * it is lost if Discord closes first. Only MESSAGE_CREATE, MESSAGE_UPDATE, MESSAGE_DELETE, MESSAGE_DELETE_BULK,
+         * MESSAGE_REACTION_ADD, MESSAGE_REACTION_REMOVE, TYPING_START and PRESENCE_UPDATE. Throws when local events are
+         * not available (the gateway hook is missing or the session uses ETF) or 64 events are already waiting. */
         dispatch(event: string, data: Record<string, any>): void;
         /** Queues an outgoing Discord Gateway frame `{"op": op, "d": d}` to send on the live session. */
         send(op: number, d?: any): void;

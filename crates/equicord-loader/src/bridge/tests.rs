@@ -6557,6 +6557,26 @@ fn local_gateway_dispatch_queues_events_and_bot_messages_fall_back_to_a_toast() 
     assert_eq!(frames[1]["d"]["flags"], 64);
     assert_eq!(frames[1]["d"]["author"]["username"], "Equicord");
     assert_eq!(*TOASTS.lock().unwrap(), ["first"]);
+
+    crate::api::gateway::refuse_local_for_etf();
+    rig.load(
+        "TestLocalDispatchEtf",
+        r#"equicord.definePlugin({ start() {
+            equicord.messages.sendBotMessage("110", "third");
+            try {
+                equicord.gateway.dispatch("MESSAGE_DELETE", { id: "5", channel_id: "110" });
+            } catch (e) {
+                equicord.storage.set("error", e.message);
+            }
+        } })"#,
+    );
+    rig.pump();
+    assert_eq!(
+        rig.storage("TestLocalDispatchEtf")["error"],
+        "local events are not available, this session uses ETF"
+    );
+    assert_eq!(*TOASTS.lock().unwrap(), ["first", "third"]);
+    assert!(crate::api::gateway::local_frames().is_empty());
     crate::api::gateway::reset_local();
 }
 

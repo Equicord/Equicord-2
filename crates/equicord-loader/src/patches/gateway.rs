@@ -81,7 +81,8 @@ extern "C-unwind" fn detour(
         }
     };
     if bytes.first() == Some(&0x83) && !ETF_SEEN.swap(true, Ordering::Relaxed) {
-        log("gateway: this session uses ETF, plugins will not see its events");
+        gateway::refuse_local_for_etf();
+        log("gateway: this session uses ETF, plugins will not see its events and local events are refused");
     }
     let result = handle(out, session, frame, bytes, wire, now, events);
     #[cfg(not(target_arch = "aarch64"))]

@@ -119,7 +119,7 @@ There are no Flux stores to read, so the loader keeps its own copy of the client
 
 `renderGuild(guild)` works the same way for the guilds of the server list, with the guild from `equicord.stores`. Its answer is kept until `equicord.serverList.rerender` asks again, and a guild the state copy did not know yet is asked again a few seconds later.
 
-`equicord.gateway.dispatch(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the next frame or within half a second, whichever comes first. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing and presence events are taken.
+`equicord.gateway.dispatch(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the session's next frame or timer tick, which on a quiet session can be the next heartbeat. It throws when the session uses ETF or the gateway hook is missing. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing and presence events are taken.
 
 ## Settings
 
@@ -169,7 +169,7 @@ Radio rows show the same check mark as checkboxes. The server menu shows check m
 
 ## Slash commands
 
-The API is Vencord's: `commands: [{ name, description, options, inputType, predicate, execute(args, ctx) }]`, with `findOption`, `sendBotMessage` and the option types on `equicord.commands`. They do not show in Discord's command picker. A message that starts with `/name` is cancelled before it is sent and the command runs with the options parsed from the text: `/name 3 some text` or `/name count:3 text:"some text"`. Content that `execute` returns is sent as a new message. The cancelled message shows as failed until a local delete removes it, and `sendBotMessage` goes through `equicord.gateway.dispatch` too, so both show within half a second.
+The API is Vencord's: `commands: [{ name, description, options, inputType, predicate, execute(args, ctx) }]`, with `findOption`, `sendBotMessage` and the option types on `equicord.commands`. They do not show in Discord's command picker. A message that starts with `/name` is cancelled before it is sent and the command runs with the options parsed from the text: `/name 3 some text` or `/name count:3 text:"some text"`. Content that `execute` returns is sent as a new message. The cancelled message shows as failed until a local delete removes it, and `sendBotMessage` goes through `equicord.gateway.dispatch` too, so both show with the session's next frame or timer tick.
 
 ## Native functions
 

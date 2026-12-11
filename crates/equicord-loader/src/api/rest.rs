@@ -466,6 +466,19 @@ mod native {
         flags: 0x280,
     };
 
+    pub(crate) const OPTIONS_290_178: Layout = Layout {
+        size: 0x290,
+        tag: 0,
+        empty_lists: &[0xd8, 0xf0],
+        none: &[0xb0, 0x100, 0x148, 0x160, 0x178, 0x1b0, 0x1e0, 0x1f8],
+        none_dwords: &[0x218, 0x228, 0x238],
+        parts_content_type: Some(0x1b0),
+        content_type: 0x178,
+        body: 0x190,
+        headers: 0x1f8,
+        flags: 0x280,
+    };
+
     pub(crate) const OPTIONS_298: Layout = Layout {
         size: 0x298,
         tag: 0,
@@ -479,7 +492,7 @@ mod native {
         flags: 0x288,
     };
 
-    static LAYOUTS: [&Layout; 4] = [&OPTIONS_218, &OPTIONS_258, &OPTIONS_290, &OPTIONS_298];
+    static LAYOUTS: [&Layout; 5] = [&OPTIONS_218, &OPTIONS_258, &OPTIONS_290, &OPTIONS_290_178, &OPTIONS_298];
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct Shape {
@@ -497,6 +510,7 @@ mod native {
         ContentTypeMoved { layout: usize, code: usize },
         PartsContentTypeMoved { layout: Option<usize>, code: Option<usize> },
         FlagsMoved { layout: usize, code: usize },
+        UnconfirmedOnArm64 { size: usize, content_type: usize },
     }
 
     impl std::fmt::Display for LayoutError {
@@ -523,6 +537,13 @@ mod native {
                         "request flags are at {code:#x} in Phoenix, the layout has {layout:#x}"
                     )
                 }
+                LayoutError::UnconfirmedOnArm64 { size, content_type } => {
+                    write!(
+                        f,
+                        "the {size:#x} byte request options with the content type at {content_type:#x} are not \
+                         confirmed on arm64"
+                    )
+                }
             }
         }
     }
@@ -531,6 +552,7 @@ mod native {
         OPTIONS_218.size <= OPTIONS_WORDS * 8
             && OPTIONS_258.size <= OPTIONS_WORDS * 8
             && OPTIONS_290.size <= OPTIONS_WORDS * 8
+            && OPTIONS_290_178.size <= OPTIONS_WORDS * 8
             && OPTIONS_298.size <= OPTIONS_WORDS * 8
     );
 
@@ -558,6 +580,7 @@ mod native {
         pub(crate) error_drop: usize,
         pub(crate) body: usize,
         pub(crate) static_bytes: StaticBytesVtable,
+        pub(crate) arm64: bool,
         pub(crate) options: Shape,
         pub(crate) token: TokenField,
         pub(crate) spawn_args: SpawnArgs,
@@ -585,7 +608,8 @@ mod native {
             } = self.options;
             let layout = LAYOUTS
                 .into_iter()
-                .find(|layout| layout.size == size)
+                .filter(|layout| layout.size == size)
+                .min_by_key(|layout| Some(layout.content_type) != content_type)
                 .ok_or(LayoutError::Size(size))?;
             let content_type = content_type.ok_or(LayoutError::ContentTypeUnread)?;
             if content_type != layout.content_type {
@@ -605,6 +629,12 @@ mod native {
                 return Err(LayoutError::FlagsMoved {
                     layout: layout.flags,
                     code: flags,
+                });
+            }
+            if self.arm64 && *layout == OPTIONS_290_178 {
+                return Err(LayoutError::UnconfirmedOnArm64 {
+                    size,
+                    content_type: layout.content_type,
                 });
             }
             Ok(layout)
@@ -1253,6 +1283,15 @@ mod native {
             .flat_map(|at| image.lea_refs(at))
             .filter_map(|site| image.function_start(site))
             .collect();
+        let mfa: std::collections::HashSet<usize> = mfa
+            .iter()
+            .copied()
+            .chain(
+                mfa.iter()
+                    .flat_map(|&header| image.call_refs(header))
+                    .filter_map(|site| image.function_start(site)),
+            )
+            .collect();
         let mut builders: Vec<usize> = image
             .call_refs(body)
             .into_iter()
@@ -1619,6 +1658,7 @@ mod native {
             error_drop,
             body,
             static_bytes: StaticBytesVtable(static_bytes),
+            arm64: image.arm64,
             options: Shape {
                 size: options,
                 parts_content_type,
@@ -2567,6 +2607,26 @@ mod tests {
     }
 
     #[test]
+    fn fills_the_290_byte_options_of_2_0_101081() {
+        let (options, [text, body, headers]) = filled(&super::native::OPTIONS_290_178);
+        let mut expected = [0u64; 83];
+        expected[0] = 2;
+        expected[0xd8 / 8] = 8;
+        expected[0xf0 / 8] = 8;
+        for at in [0xb0, 0x100, 0x148, 0x160, 0x1b0, 0x1e0] {
+            expected[at / 8] = u64::MAX;
+        }
+        expected[0x178 / 8..0x190 / 8].copy_from_slice(&[0, text, 16]);
+        expected[0x190 / 8..0x1b0 / 8].copy_from_slice(&[0x5150, body, 2, 0]);
+        expected[0x1f8 / 8..0x210 / 8].copy_from_slice(&[1, headers, 1]);
+        for at in [0x218, 0x228, 0x238] {
+            expected[at / 8] = LOW_DWORD;
+        }
+        expected[0x280 / 8] = NO_TOKEN_FLAGS;
+        assert_eq!(options, expected);
+    }
+
+    #[test]
     fn fills_the_298_byte_options() {
         let (options, [text, body, headers]) = filled(&super::native::OPTIONS_298);
         let mut expected = [0u64; 83];
@@ -2601,6 +2661,11 @@ mod tests {
         let options = super::native::fill(&super::native::OPTIONS_290, false, "", None, &[]);
         assert_eq!(
             [0x190, 0x1a8, 0x1c8, 0x210, 0x280].map(|at| options[at / 8]),
+            [u64::MAX, 0, u64::MAX, u64::MAX, 0]
+        );
+        let options = super::native::fill(&super::native::OPTIONS_290_178, false, "", None, &[]);
+        assert_eq!(
+            [0x178, 0x190, 0x1b0, 0x1f8, 0x280].map(|at| options[at / 8]),
             [u64::MAX, 0, u64::MAX, u64::MAX, 0]
         );
         let options = super::native::fill(&super::native::OPTIONS_298, false, "", None, &[]);
@@ -2662,10 +2727,15 @@ mod tests {
         }
         pins.pin("store.written_bytes", Count(written.len()));
         let layout = super::native::resolve(&image).unwrap().layout().unwrap();
-        let idempotent_retries = match layout.size {
-            0x290 => 0x28d,
-            0x298 => 0x295,
-            size => panic!("no idempotent retry limit offset known for {size:#x} byte options"),
+        let idempotent_retries = match (layout.size, layout.content_type) {
+            (0x290, 0x178) => 0x28c,
+            (0x290, 0x190) => 0x28d,
+            (0x298, 0x190) => 0x295,
+            (size, content_type) => {
+                panic!(
+                    "no idempotent retry limit offset known for {size:#x} byte options, content type {content_type:#x}"
+                )
+            }
         };
         assert_eq!(written.get(&idempotent_retries), Some(&2));
         let defaults = super::native::defaults(layout);
@@ -2690,6 +2760,7 @@ mod tests {
             error_drop: 0,
             body: 0,
             static_bytes: super::native::StaticBytesVtable::new(0),
+            arm64: false,
             options,
             token: super::native::TokenField {
                 client: 0x6e8,
@@ -2745,6 +2816,13 @@ mod tests {
                 code: 0x150
             })
         );
+        assert_eq!(
+            native(parts_shape(Some(0x1b8), 0x180)).layout(),
+            Err(super::native::LayoutError::ContentTypeMoved {
+                layout: 0x190,
+                code: 0x180
+            })
+        );
     }
 
     #[test]
@@ -2782,6 +2860,34 @@ mod tests {
     }
 
     #[test]
+    fn refuses_the_2_0_101081_options_on_arm64() {
+        let refused = super::native::Native {
+            arm64: true,
+            ..native(parts_shape(Some(0x1b0), 0x178))
+        }
+        .layout();
+        assert_eq!(
+            refused,
+            Err(super::native::LayoutError::UnconfirmedOnArm64 {
+                size: 0x290,
+                content_type: 0x178
+            })
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "the 0x290 byte request options with the content type at 0x178 are not confirmed on arm64"
+        );
+        assert_eq!(
+            super::native::Native {
+                arm64: true,
+                ..native(parts_shape(Some(0x1c8), 0x190))
+            }
+            .layout(),
+            Ok(&super::native::OPTIONS_290)
+        );
+    }
+
+    #[test]
     fn refuses_offsets_it_could_not_read() {
         assert_eq!(
             native(shape(0x258, None, Some(0x240))).layout(),
@@ -2806,6 +2912,10 @@ mod tests {
         assert_eq!(
             native(parts_shape(Some(0x1c8), 0x190)).layout(),
             Ok(&super::native::OPTIONS_290)
+        );
+        assert_eq!(
+            native(parts_shape(Some(0x1b0), 0x178)).layout(),
+            Ok(&super::native::OPTIONS_290_178)
         );
         assert_eq!(
             native(super::native::Shape {

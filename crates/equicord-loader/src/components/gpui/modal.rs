@@ -4,10 +4,14 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, MemorySize, Mnemonic, OpAccess, OpKind,
+    Register,
+};
 
 use super::locate::{abi, branch_target, call_target, decode_arm64, unwrap_arm64_call};
 use super::{anchor, direct_calls, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
+use crate::utils::arguments::{self, Abi};
 #[cfg(target_arch = "aarch64")]
 use crate::utils::arm64;
 use crate::utils::arm64::{Addressing, Ins};
@@ -2656,116 +2660,44 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
     }
 }
 
-fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
+fn prepare_views(image: &Image, api: usize, div_into_any: usize) -> Result<Views, String> {
     if image.arm64 {
         return prepare_views_arm64(image, api);
     }
     let (args, args32) = abi(image);
-    // Download Apps builds its Modal: new, on_close, child, in that order.
-    let footer = anchor(image, b"download-apps-footer")?;
-    let calls = direct_calls(image, footer, 0x1a0, false)?;
-    let [_, _, _, modal_new, setter, modal_child, ..] = calls.as_slice() else {
-        return Err("Download Apps modal calls missing".to_owned());
-    };
-    let modal_size = code(image, *modal_child, 0x80)?
-        .iter()
-        .find(|ins| {
-            ins.mnemonic() == Mnemonic::Mov
-                && ins.op0_register() == Register::ECX
-                && ins.op1_kind() == OpKind::Immediate32
-                && ins.immediate32() < 0x10000
-        })
-        .map(|ins| ins.immediate32() as usize)
-        .ok_or("Modal size missing")?;
-
-    // The on_close setter stores the Rc and its vtable as a pair; the vtable's
-    // call jumps to code that reads the close slot from the app API table.
-    let mut lea = (Register::None, 0);
-    let mut stores = Vec::new();
-    for ins in code(image, *setter, 0x200)? {
-        if ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == Register::RIP {
-            lea = (ins.op0_register(), ins.memory_displacement64() as usize);
-        } else if ins.mnemonic() == Mnemonic::Mov
-            && ins.op0_kind() == OpKind::Memory
-            && ins.op1_kind() == OpKind::Register
-            && ins.memory_base() != Register::RSP
-            && ins.memory_base() != Register::RBP
-        {
-            let vtable = if ins.op1_register() == lea.0 { lea.1 } else { 0 };
-            stores.push((ins.memory_displacement64() as usize, vtable));
-        }
+    let (modal_any, modal_size) = modal_into_any(image, args32)?;
+    if !(MODAL_MIN..=size_of::<ModalBuffer>()).contains(&modal_size) {
+        return Err(format!("Modal size {modal_size:#x} does not fit a Modal"));
     }
-    let (on_close, vtable) = stores
+    let methods = modal_methods(image, modal_size)?;
+    let setters = on_close_setters(image, &methods, modal_size)?;
+    let closes: Vec<(&OnCloseSetter, Result<usize, String>)> = setters
         .iter()
-        .find_map(|&(at, _)| {
-            stores
-                .iter()
-                .find(|&&(next, vtable)| next == at + 8 && vtable != 0)
-                .map(|&(_, vtable)| (at, vtable))
-        })
-        .ok_or("Modal on_close field missing")?;
-    let call = image
-        .read(vtable + 0x20, 8)
-        .map(|bytes| usize::from_le_bytes(bytes.try_into().unwrap()))
-        .ok_or("on_close vtable outside image")?;
-    let close_fn = match code(image, call, 9)?.as_slice() {
-        [mov, jump, ..]
-            if mov.mnemonic() == Mnemonic::Mov
-                && mov.op0_register() == args[1]
-                && mov.op1_register() == args[2]
-                && jump.mnemonic() == Mnemonic::Jmp =>
-        {
-            if jump.is_ip_rel_memory_operand() {
-                image
-                    .read(jump.ip_rel_memory_address() as usize, 8)
-                    .map(|slot| usize::from_le_bytes(slot.try_into().unwrap()))
-                    .ok_or("on_close shim outside image")?
-            } else {
-                jump.near_branch_target() as usize
-            }
-        }
-        _ => return Err("on_close shim changed".to_owned()),
-    };
-    let close_code = code(image, close_fn, 0x200)?;
-    let getter = close_code
-        .iter()
-        .position(|ins| direct_calls(image, ins.ip() as usize, ins.len(), false).is_ok_and(|calls| calls == [api]))
-        .ok_or("close getter missing")?;
-    let close = close_code[getter..]
-        .iter()
-        .find(|ins| {
-            (ins.mnemonic() == Mnemonic::Call || ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == Register::RAX)
-                && ins.memory_base() == Register::RAX
-        })
-        .ok_or("close slot missing")?
-        .memory_displacement64() as usize;
-
-    // Every view modal wrapper loads the open slot right before the type name.
-    let mut opens: Vec<usize> = image
-        .find(b"discord_desktop_user_settings::nav::download_apps::DownloadAppsModal")
-        .into_iter()
-        .flat_map(|string| image.lea_refs(string))
-        .filter_map(|site| {
-            let start = image.function_start(site)?;
-            code(image, start, site - start)
-                .ok()?
-                .windows(3)
-                .rfind(|w| {
-                    w[0].mnemonic() == Mnemonic::Test
-                        && w[0].op0_register() == Register::RAX
-                        && w[1].mnemonic() == Mnemonic::Je
-                        && w[2].mnemonic() == Mnemonic::Mov
-                        && w[2].op0_kind() == OpKind::Register
-                        && w[2].memory_base() == Register::RAX
-                })
-                .map(|w| w[2].memory_displacement64() as usize)
-        })
+        .map(|setter| (setter, close_slot(image, api, setter.vtable, args)))
         .collect();
-    opens.sort_unstable();
-    opens.dedup();
-    let [open] = opens[..] else {
-        return Err(format!("view slot not unique ({} matches)", opens.len()));
-    };
+    let (on_close, close) = choose(&closes, Survivors::Agree, |(setter, close)| {
+        close.clone().map(|close| (setter.field, close))
+    })
+    .named("Modal on_close field and close slot")?;
+    let closing = closes
+        .iter()
+        .filter(|(_, close)| close.is_ok())
+        .flat_map(|(setter, _)| callers(image, setter.function));
+    let modal_new = choose(closing, Survivors::Agree, |site| {
+        modal_new_before(image, site, on_close, args)
+    })
+    .named("Modal::new")?;
+    let modal_child = modal_child(image, &methods, div_into_any, modal_new, args)?;
+    let mut wrappers: Vec<usize> = callers(image, api)
+        .into_iter()
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    wrappers.sort_unstable();
+    wrappers.dedup();
+    let open = choose(wrappers, Survivors::Agree, |wrapper| {
+        open_slot(image, api, wrapper, args)
+    })
+    .named("view open slot")?;
     // Server Settings upgrades its weak Workspace handle before anything else.
     let settings = image
         .function_start(anchor(image, b"Server Settings opened from a live app workspace")?)
@@ -2773,52 +2705,442 @@ fn prepare_views(image: &Image, api: usize) -> Result<Views, String> {
     let upgrade = *direct_calls(image, settings, 0x100, false)?
         .first()
         .ok_or("upgrade missing")?;
-    // Modal into AnyElement first copies the Modal into the element, then names its type.
-    let mut converts: Vec<usize> = hosted_type(image, "modal::Modal")?
-        .into_iter()
-        .flat_map(|string| image.lea_refs(string))
-        .filter_map(|site| {
-            let start = image.function_start(site)?;
-            let body = code(image, start, site - start).ok()?;
-            let copy = body.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?;
-            body[..copy]
-                .iter()
-                .any(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && ins.op0_register() == args32[2]
-                        && ins.op1_kind() == OpKind::Immediate32
-                        && ins.immediate32() as usize == modal_size
-                })
-                .then_some(start)
-        })
-        .collect();
-    converts.dedup();
-    let [modal_any] = converts[..] else {
-        return Err(format!("Modal into AnyElement not unique ({} matches)", converts.len()));
-    };
-
-    let size_offset = locate_modal_size_offset(image, modal_size);
+    let size_offset = size_field(image, modal_size)
+        .ok()
+        .or_else(|| locate_modal_size_offset(image, modal_size));
     let views = Views {
         open,
         close,
         upgrade,
         unlock_shared_slow: None,
-        modal_new: *modal_new,
-        modal_child: *modal_child,
+        modal_new,
+        modal_child,
         modal_any,
         modal_size,
         on_close,
         size_offset,
     };
-    if views.modal_size > size_of::<ModalBuffer>()
-        || views.on_close + 0x10 > views.modal_size
-        || views.size_offset.is_some_and(|off| off >= views.modal_size)
-        || open > 0x4000
-        || close > 0x4000
-    {
-        return Err("view modal layout changed".to_owned());
+    if on_close.checked_add(0x10).is_none_or(|end| end > modal_size) {
+        return Err(format!("on_close field {on_close:#x} lies outside the Modal"));
+    }
+    if size_offset.is_some_and(|field| field >= modal_size) {
+        return Err(format!("Modal size field {size_offset:x?} lies outside the Modal"));
+    }
+    if open > 0x4000 || close > 0x4000 {
+        return Err(format!("view slots {open:#x} and {close:#x} lie past the app API"));
     }
     Ok(views)
+}
+
+fn mov_imm32(ins: &Instruction, register: Register) -> Option<usize> {
+    (ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == register && ins.op1_kind() == OpKind::Immediate32)
+        .then(|| ins.immediate32() as usize)
+}
+
+const MODAL_MIN: usize = 0x100;
+
+// ASM: the devtools log import and add account modals store lg (2) into their size after building, boosting video stores xxl (4).
+fn size_field(image: &Image, modal_size: usize) -> Result<usize, String> {
+    let writers: [(&[u8], u8); 3] = [
+        (b"devtools-overlay-logging-import-json", 2),
+        (b"MULTI_ACCOUNT_LOGIN_SUBTITLE", 2),
+        (b"video-modal-video", 4),
+    ];
+    choose(writers, Survivors::Agree, |(key, size)| {
+        let site = anchor(image, key)?;
+        let start = image.function_start(site).ok_or("size writer outside a function")?;
+        let near = site.saturating_sub(0x100)..site + 0x100;
+        let mut fields: Vec<usize> = code(image, start, near.end - start)?
+            .iter()
+            .filter(|ins| {
+                near.contains(&(ins.ip() as usize))
+                    && ins.mnemonic() == Mnemonic::Mov
+                    && ins.op0_kind() == OpKind::Memory
+                    && ins.memory_size() == MemorySize::UInt8
+                    && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
+                    && ins.op1_kind() == OpKind::Immediate8
+                    && ins.immediate8() == size
+            })
+            .map(|ins| ins.memory_displacement64() as usize)
+            .filter(|&field| (MODAL_MIN..modal_size).contains(&field))
+            .collect();
+        fields.sort_unstable();
+        fields.dedup();
+        match fields[..] {
+            [field] => Ok(field),
+            _ => Err(format!("Modal size store not unique ({} matches)", fields.len())),
+        }
+    })
+    .named("Modal size field")
+}
+
+fn modal_into_any(image: &Image, args32: [Register; 4]) -> Result<(usize, usize), String> {
+    let sites = hosted_type(image, "modal::Modal")?
+        .into_iter()
+        .flat_map(|string| image.lea_refs(string));
+    choose(sites, Survivors::Agree, |site| {
+        let start = image.function_start(site).ok_or("type name outside a function")?;
+        let body = code(image, start, site - start)?;
+        let copy = body
+            .iter()
+            .position(|ins| ins.mnemonic() == Mnemonic::Call)
+            .ok_or("no call before the type name")?;
+        body[..copy]
+            .iter()
+            .find_map(|ins| mov_imm32(ins, args32[2]))
+            .map(|size| (start, size))
+            .ok_or_else(|| "no copy size before the first call".to_owned())
+    })
+    .named("Modal into AnyElement")
+}
+
+fn modal_methods(image: &Image, modal_size: usize) -> Result<Vec<usize>, String> {
+    let mut size = vec![0xB9];
+    size.extend_from_slice(&(modal_size as u32).to_le_bytes());
+    let mut functions: Vec<usize> = image
+        .find_code(&size)
+        .ok_or("no code section")?
+        .into_iter()
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    functions.sort_unstable();
+    functions.dedup();
+    match functions.is_empty() {
+        true => Err(format!("no Modal method copies {modal_size:#x} bytes")),
+        false => Ok(functions),
+    }
+}
+
+fn copies(ins: &Instruction, size: usize) -> bool {
+    mov_imm32(ins, Register::ECX) == Some(size)
+}
+
+fn modal_child(
+    image: &Image,
+    methods: &[usize],
+    div_into_any: usize,
+    modal_new: usize,
+    args: [Register; 4],
+) -> Result<usize, String> {
+    let reaches = |target: usize| {
+        target == div_into_any
+            || code(image, target, 8).is_ok_and(|thunk| {
+                thunk.first().is_some_and(|jump| {
+                    jump.mnemonic() == Mnemonic::Jmp && branch_target(image, jump) == Some(div_into_any)
+                })
+            })
+    };
+    let starts_empty_vec = |field: usize| {
+        code(image, modal_new, 0x200).is_ok_and(|body| {
+            body.iter()
+                .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+                .any(|ins| {
+                    ins.mnemonic() == Mnemonic::Mov
+                        && matches!(ins.memory_base(), base if base == Register::RAX || base == args[0])
+                        && Some(ins.memory_displacement64() as usize) == field.checked_add(8)
+                        && ins.op1_kind() == OpKind::Immediate32to64
+                        && ins.immediate32to64() == 8
+                })
+        })
+    };
+    let children: Vec<usize> = methods
+        .iter()
+        .copied()
+        .filter(|&method| {
+            code(image, method, 0x80).is_ok_and(|body| {
+                let body: Vec<&Instruction> = body.iter().take_while(|ins| ins.mnemonic() != Mnemonic::Ret).collect();
+                let calls: Vec<usize> = body.iter().filter_map(|ins| call_target(image, ins)).collect();
+                let pushed = body.iter().rev().find(|ins| {
+                    ins.mnemonic() == Mnemonic::Lea
+                        && ins.op0_register() == args[0]
+                        && !matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+                });
+                matches!(calls[..], [into_any, _] if reaches(into_any))
+                    && pushed.is_some_and(|lea| starts_empty_vec(lea.memory_displacement64() as usize))
+            })
+        })
+        .collect();
+    if children.is_empty() {
+        return Err("Modal::child for a Div not found: no Modal method has its shape".to_owned());
+    }
+    let sites = callers(image, modal_new);
+    if sites.is_empty() {
+        return Err("Modal::child for a Div not found: Modal::new has no callers".to_owned());
+    }
+    const FIRST_METHODS: usize = 6;
+    const CHAIN_WINDOW: usize = 0x400;
+    let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
+    for site in sites {
+        let Some(chain) = image
+            .function_bounds(site)
+            .and_then(|(_, end)| code(image, site, (end - site).min(CHAIN_WINDOW)).ok())
+        else {
+            continue;
+        };
+        let mut called: Vec<usize> = chain
+            .iter()
+            .filter_map(|ins| call_target(image, ins))
+            .filter(|callee| methods.binary_search(callee).is_ok())
+            .take(FIRST_METHODS)
+            .filter(|callee| children.contains(callee))
+            .collect();
+        called.sort_unstable();
+        called.dedup();
+        for child in called {
+            *uses.entry(child).or_default() += 1;
+        }
+    }
+    most_used(uses).map_err(|refusal| format!("Modal::child for a Div {refusal}"))
+}
+
+fn most_used(uses: BTreeMap<usize, usize>) -> Result<usize, String> {
+    const MIN_USES: usize = 3;
+    let mut ranked: Vec<(usize, usize)> = uses.into_iter().map(|(child, count)| (count, child)).collect();
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    match ranked[..] {
+        [] => Err("not among the first methods called after Modal::new".to_owned()),
+        [(first, _), ..] if first < MIN_USES => Err(format!("called after Modal::new only {first} times")),
+        [(_, child)] => Ok(child),
+        [(first, child), (second, _), ..] if first >= 2 * second => Ok(child),
+        [(first, _), (second, _), ..] => Err(format!("not clear ({first} uses against {second})")),
+    }
+}
+
+struct OnCloseSetter {
+    function: usize,
+    field: usize,
+    vtable: usize,
+}
+
+fn on_close_setters(image: &Image, methods: &[usize], modal_size: usize) -> Result<Vec<OnCloseSetter>, String> {
+    let setters: Vec<OnCloseSetter> = methods
+        .iter()
+        .copied()
+        .filter_map(|function| {
+            let (start, end) = image.function_bounds(function)?;
+            let body = code(image, start, (end - start).min(0x200)).ok()?;
+            let body: Vec<Instruction> = body
+                .into_iter()
+                .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+                .collect();
+            let size = body.iter().rposition(|ins| copies(ins, modal_size))?;
+            if !body[size..]
+                .iter()
+                .any(|ins| ins.mnemonic() == Mnemonic::Movsb && ins.has_rep_prefix())
+            {
+                return None;
+            }
+            let mut lea = (Register::None, 0);
+            let mut stores = Vec::new();
+            for &ins in &body[..size] {
+                if ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == Register::RIP {
+                    lea = (ins.op0_register(), ins.memory_displacement64() as usize);
+                } else if ins.mnemonic() == Mnemonic::Mov
+                    && ins.op0_kind() == OpKind::Memory
+                    && ins.op1_kind() == OpKind::Register
+                    && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
+                {
+                    let vtable = if ins.op1_register() == lea.0 { lea.1 } else { 0 };
+                    stores.push((ins.memory_displacement64() as usize, vtable));
+                }
+            }
+            stores.iter().find_map(|&(field, _)| {
+                stores
+                    .iter()
+                    .find(|&&(next, vtable)| Some(next) == field.checked_add(8) && vtable != 0)
+                    .map(|&(_, vtable)| OnCloseSetter {
+                        function,
+                        field,
+                        vtable,
+                    })
+            })
+        })
+        .collect();
+    match setters.is_empty() {
+        true => Err("no Modal method stores a closure and its vtable".to_owned()),
+        false => Ok(setters),
+    }
+}
+
+fn close_slot(image: &Image, api: usize, vtable: usize, args: [Register; 4]) -> Result<usize, String> {
+    let call = image
+        .read(vtable + 0x20, 8)
+        .map(|slot| usize::from_le_bytes(slot.try_into().unwrap()))
+        .ok_or("closure vtable outside image")?;
+    let close_fn = match code(image, call, 9)?.as_slice() {
+        [mov, jump, ..]
+            if mov.mnemonic() == Mnemonic::Mov
+                && mov.op0_register() == args[1]
+                && mov.op1_register() == args[2]
+                && jump.mnemonic() == Mnemonic::Jmp =>
+        {
+            branch_target(image, jump).ok_or("closure shim jumps outside image")?
+        }
+        _ => return Err("closure shim changed".to_owned()),
+    };
+    let close_code = code(image, close_fn, 0x200)?;
+    let getter = close_code
+        .iter()
+        .position(|ins| direct_calls(image, ins.ip() as usize, ins.len(), false).is_ok_and(|calls| calls == [api]))
+        .ok_or("closure does not call the API getter")?;
+    close_code[getter..]
+        .iter()
+        .find(|ins| {
+            (ins.mnemonic() == Mnemonic::Call || ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == Register::RAX)
+                && ins.memory_base() == Register::RAX
+        })
+        .map(|ins| ins.memory_displacement64() as usize)
+        .ok_or_else(|| "closure reads no API slot".to_owned())
+}
+
+fn modal_new_before(image: &Image, site: usize, on_close: usize, args: [Register; 4]) -> Result<usize, String> {
+    let clears_on_close = |function: usize| {
+        code(image, function, 0x100).is_ok_and(|body| {
+            let body: Vec<Instruction> = body
+                .into_iter()
+                .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+                .collect();
+            body.first().is_some_and(|first| {
+                first.mnemonic() == Mnemonic::Mov
+                    && first.op0_register() == Register::RAX
+                    && first.op1_register() == args[0]
+            }) && body.iter().any(|ins| {
+                ins.mnemonic() == Mnemonic::Mov
+                    && (ins.memory_base() == Register::RAX || ins.memory_base() == args[0])
+                    && ins.memory_displacement64() as usize == on_close
+                    && ins.op1_kind() == OpKind::Immediate32to64
+                    && ins.immediate32to64() == 0
+            })
+        })
+    };
+    let start = image.function_start(site).ok_or("on_close call outside a function")?;
+    direct_calls(image, start, site - start, false)?
+        .into_iter()
+        .rev()
+        .find(|&callee| clears_on_close(callee))
+        .ok_or_else(|| "no call before on_close clears it".to_owned())
+}
+
+// ASM: the call goes through the register the slot was loaded into, or through the CFG dispatch slot with the target in rax.
+fn calls_through(between: &[Instruction], loaded: Register, call: &Instruction, abi: Abi) -> bool {
+    let volatile: &[Register] = match abi {
+        Abi::Win64 => &[
+            Register::RAX,
+            Register::RCX,
+            Register::RDX,
+            Register::R8,
+            Register::R9,
+            Register::R10,
+            Register::R11,
+        ],
+        Abi::SysV => &[
+            Register::RAX,
+            Register::RCX,
+            Register::RDX,
+            Register::RSI,
+            Register::RDI,
+            Register::R8,
+            Register::R9,
+            Register::R10,
+            Register::R11,
+        ],
+        Abi::Arm64 => return false,
+    };
+    let mut info = InstructionInfoFactory::new();
+    let mut holding = vec![loaded.full_register()];
+    for ins in between {
+        let copy = matches!(ins.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+            && ins.op0_kind() == OpKind::Register
+            && ins.op1_kind() == OpKind::Register
+            && holding.contains(&ins.op1_register().full_register());
+        if ins.mnemonic() == Mnemonic::Call {
+            holding.retain(|register| !volatile.contains(register));
+        }
+        for used in info.info(ins).used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            ) {
+                let written = used.register().full_register();
+                holding.retain(|&register| register != written);
+            }
+        }
+        if copy {
+            holding.push(ins.op0_register());
+        }
+    }
+    match call.op0_kind() {
+        OpKind::Register => holding.contains(&call.op0_register().full_register()),
+        OpKind::Memory => abi == Abi::Win64 && call.is_ip_rel_memory_operand() && holding.contains(&Register::RAX),
+        _ => false,
+    }
+}
+
+fn open_slot(image: &Image, api: usize, wrapper: usize, args: [Register; 4]) -> Result<usize, String> {
+    let (start, end) = image.function_bounds(wrapper).ok_or("wrapper has no unwind info")?;
+    let body = code(image, start, (end - start).min(0x200))?;
+    let getter = body
+        .iter()
+        .position(|ins| call_target(image, ins) == Some(api))
+        .ok_or("getter call past the read window")?;
+    let app = body[..getter]
+        .iter()
+        .rev()
+        .find(|ins| {
+            ins.op_count() > 0 && ins.op0_kind() == OpKind::Register && ins.op0_register().full_register() == args[0]
+        })
+        .filter(|ins| ins.mnemonic() == Mnemonic::Mov && ins.op1_kind() == OpKind::Register)
+        .ok_or("app not copied into the getter argument")?
+        .op1_register();
+    let rest: Vec<Instruction> = body[getter + 1..]
+        .iter()
+        .copied()
+        .filter(|ins| ins.mnemonic() != Mnemonic::Nop)
+        .collect();
+    let slot = match rest[..] {
+        [test, je, load, ..]
+            if test.mnemonic() == Mnemonic::Test
+                && test.op0_register() == Register::RAX
+                && je.mnemonic() == Mnemonic::Je
+                && load.mnemonic() == Mnemonic::Mov
+                && load.op0_kind() == OpKind::Register
+                && load.memory_base() == Register::RAX =>
+        {
+            load.memory_displacement64() as usize
+        }
+        _ => return Err("no slot load after the getter".to_owned()),
+    };
+    let length = rest
+        .iter()
+        .position(|ins| {
+            ins.mnemonic() == Mnemonic::Mov
+                && ins.op0_kind() == OpKind::Memory
+                && ins.memory_base() == args[2]
+                && ins.memory_displacement64() == 0x30
+                && ins.op1_kind() == OpKind::Immediate32to64
+        })
+        .ok_or("no AnyView type name length")?;
+    let call = length
+        + rest[length..]
+            .iter()
+            .position(|ins| ins.mnemonic() == Mnemonic::Call)
+            .ok_or("no slot call after the AnyView")?;
+    let abi = arguments::abi(image).map_err(|refusal| refusal.describe("view open wrapper"))?;
+    if !calls_through(&rest[3..call], rest[2].op0_register(), &rest[call], abi) {
+        return Err("call after the AnyView is not through the slot".to_owned());
+    }
+    let passed = rest[..call]
+        .iter()
+        .rev()
+        .take_while(|ins| ins.mnemonic() != Mnemonic::Call)
+        .find(|ins| {
+            ins.op_count() > 0 && ins.op0_kind() == OpKind::Register && ins.op0_register().full_register() == args[3]
+        })
+        .ok_or("fourth argument not set since the last call")?;
+    match passed.mnemonic() == Mnemonic::Mov && passed.op1_kind() == OpKind::Register && passed.op1_register() == app {
+        true => Ok(slot),
+        false => Err("fourth argument is not the app".to_owned()),
+    }
 }
 
 fn prepare_views_arm64(image: &Image, api: usize) -> Result<Views, String> {
@@ -4541,8 +4863,15 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
         },
         Err(err) => crate::log(&format!("settings: {err}, so {NEEDS_ENTITY_READ} are off")),
     }
-    match prepare_views(image, api) {
+    match BASICS
+        .get()
+        .ok_or_else(|| "GPUI builders not located".to_owned())
+        .and_then(|basics| prepare_views(image, api, basics.into_any))
+    {
         Ok(views) => {
+            if views.size_offset.is_none() {
+                crate::log("settings: plugin modals keep the default width: Modal size field not found");
+            }
             let _ = VIEWS.set(views);
         }
         Err(err) => crate::log(&format!("settings: view modals unavailable: {err}")),
@@ -5148,7 +5477,8 @@ mod tests {
         pins.pin("tooltip.text_offset", Offset(text));
         pins.pin("tooltip.position_offset", Offset(position));
 
-        let v = prepare_views(&image, m.api).unwrap();
+        let basics = super::super::locate::basics(&image, anchor(&image, b"set-devmode").unwrap()).unwrap();
+        let v = prepare_views(&image, m.api, basics.into_any).unwrap_or_else(|refusal| refused("views", refusal));
         pins.pin("views.open_offset", Offset(v.open));
         pins.pin("views.close_offset", Offset(v.close));
         pins.address("views.upgrade", v.upgrade);
@@ -6201,5 +6531,86 @@ mod tests {
             &[0x4c, 0x8b, 0x01, 0xe9, 0, 0, 0, 0, 0x8b, 0x41, 0x08, 0x8b, 0x51, 0x0c],
         );
         assert!(!reads_app_and_entity_id(&lookup, Register::RCX));
+    }
+
+    #[test]
+    fn accepts_a_call_through_the_loaded_slot() {
+        let call = decoded(0x1000, &[0xFF, 0xD1]);
+        assert!(calls_through(
+            &decoded(0x1000, &[0x48, 0x89, 0xC1]),
+            Register::RAX,
+            &call[0],
+            Abi::Win64
+        ));
+        let guard = decoded(0x1000, &[0xFF, 0x15, 0, 0, 0, 0]);
+        assert!(calls_through(&[], Register::RAX, &guard[0], Abi::Win64));
+    }
+
+    #[test]
+    fn refuses_a_direct_call_after_the_slot_load() {
+        let call = decoded(0x1000, &[0xE8, 0, 0, 0, 0]);
+        assert!(!calls_through(&[], Register::RAX, &call[0], Abi::Win64));
+    }
+
+    #[test]
+    fn refuses_a_got_call_as_the_slot_call_on_sysv() {
+        let got = decoded(0x1000, &[0xFF, 0x15, 0, 0, 0, 0]);
+        assert!(!calls_through(&[], Register::RAX, &got[0], Abi::SysV));
+    }
+
+    #[test]
+    fn refuses_a_slot_register_lost_before_the_call() {
+        let call = decoded(0x1000, &[0xFF, 0xD0]);
+        assert!(!calls_through(
+            &decoded(0x1000, &[0xE8, 0, 0, 0, 0]),
+            Register::RAX,
+            &call[0],
+            Abi::SysV
+        ));
+        let overwritten = decoded(0x1000, &[0xFF, 0xD1]);
+        assert!(!calls_through(
+            &decoded(0x1000, &[0x31, 0xC9]),
+            Register::RCX,
+            &overwritten[0],
+            Abi::Win64
+        ));
+    }
+
+    #[test]
+    fn picks_the_child_used_most_after_modal_new() {
+        assert_eq!(most_used(BTreeMap::from([(0x10, 9), (0x20, 4)])), Ok(0x10));
+        assert_eq!(most_used(BTreeMap::from([(0x10, 3)])), Ok(0x10));
+    }
+
+    #[test]
+    fn refuses_a_child_used_less_than_twice_as_often_as_the_next() {
+        assert_eq!(
+            most_used(BTreeMap::from([(0x10, 7), (0x20, 4)])),
+            Err("not clear (7 uses against 4)".to_owned())
+        );
+    }
+
+    #[test]
+    fn refuses_a_child_tied_with_another() {
+        assert_eq!(
+            most_used(BTreeMap::from([(0x10, 5), (0x20, 5)])),
+            Err("not clear (5 uses against 5)".to_owned())
+        );
+    }
+
+    #[test]
+    fn refuses_a_child_used_too_rarely() {
+        assert_eq!(
+            most_used(BTreeMap::from([(0x10, 2)])),
+            Err("called after Modal::new only 2 times".to_owned())
+        );
+    }
+
+    #[test]
+    fn refuses_when_no_child_follows_modal_new() {
+        assert_eq!(
+            most_used(BTreeMap::new()),
+            Err("not among the first methods called after Modal::new".to_owned())
+        );
     }
 }

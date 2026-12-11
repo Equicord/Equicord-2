@@ -413,8 +413,30 @@ mod native {
     const SPAWN_ARGUMENTS: usize = 6;
     pub type Options = [u64; OPTIONS_WORDS];
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum Architecture {
+        X64,
+        Arm64,
+    }
+
+    impl std::fmt::Display for Architecture {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str(match self {
+                Architecture::X64 => "x64",
+                Architecture::Arm64 => "arm64",
+            })
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Confirmed {
+        X64AndArm64,
+        X64,
+    }
+
     #[derive(Debug, PartialEq)]
     pub struct Layout {
+        confirmed: Confirmed,
         pub size: usize,
         tag: usize,
         empty_lists: &'static [usize],
@@ -428,6 +450,7 @@ mod native {
     }
 
     pub(crate) const OPTIONS_218: Layout = Layout {
+        confirmed: Confirmed::X64AndArm64,
         size: 0x218,
         tag: 0x10,
         empty_lists: &[0xc8],
@@ -441,6 +464,7 @@ mod native {
     };
 
     pub(crate) const OPTIONS_258: Layout = Layout {
+        confirmed: Confirmed::X64AndArm64,
         size: 0x258,
         tag: 0,
         empty_lists: &[0xd0, 0xe8],
@@ -454,6 +478,7 @@ mod native {
     };
 
     pub(crate) const OPTIONS_290: Layout = Layout {
+        confirmed: Confirmed::X64AndArm64,
         size: 0x290,
         tag: 0,
         empty_lists: &[0xf0, 0x108],
@@ -467,6 +492,7 @@ mod native {
     };
 
     pub(crate) const OPTIONS_290_178: Layout = Layout {
+        confirmed: Confirmed::X64,
         size: 0x290,
         tag: 0,
         empty_lists: &[0xd8, 0xf0],
@@ -480,6 +506,7 @@ mod native {
     };
 
     pub(crate) const OPTIONS_298: Layout = Layout {
+        confirmed: Confirmed::X64AndArm64,
         size: 0x298,
         tag: 0,
         empty_lists: &[0xf0, 0x108],
@@ -492,7 +519,7 @@ mod native {
         flags: 0x288,
     };
 
-    static LAYOUTS: [&Layout; 5] = [&OPTIONS_218, &OPTIONS_258, &OPTIONS_290, &OPTIONS_290_178, &OPTIONS_298];
+    const LAYOUTS: [&Layout; 5] = [&OPTIONS_218, &OPTIONS_258, &OPTIONS_290, &OPTIONS_290_178, &OPTIONS_298];
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct Shape {
@@ -507,10 +534,23 @@ mod native {
         Size(usize),
         ContentTypeUnread,
         FlagsUnread,
-        ContentTypeMoved { layout: usize, code: usize },
-        PartsContentTypeMoved { layout: Option<usize>, code: Option<usize> },
-        FlagsMoved { layout: usize, code: usize },
-        UnconfirmedOnArm64 { size: usize, content_type: usize },
+        ContentTypeMoved {
+            layout: usize,
+            code: usize,
+        },
+        PartsContentTypeMoved {
+            layout: Option<usize>,
+            code: Option<usize>,
+        },
+        FlagsMoved {
+            layout: usize,
+            code: usize,
+        },
+        Unconfirmed {
+            architecture: Architecture,
+            size: usize,
+            content_type: usize,
+        },
     }
 
     impl std::fmt::Display for LayoutError {
@@ -537,32 +577,35 @@ mod native {
                         "request flags are at {code:#x} in Phoenix, the layout has {layout:#x}"
                     )
                 }
-                LayoutError::UnconfirmedOnArm64 { size, content_type } => {
+                LayoutError::Unconfirmed {
+                    architecture,
+                    size,
+                    content_type,
+                } => {
                     write!(
                         f,
                         "the {size:#x} byte request options with the content type at {content_type:#x} are not \
-                         confirmed on arm64"
+                         confirmed on {architecture}"
                     )
                 }
             }
         }
     }
 
-    const _: () = assert!(
-        OPTIONS_218.size <= OPTIONS_WORDS * 8
-            && OPTIONS_258.size <= OPTIONS_WORDS * 8
-            && OPTIONS_290.size <= OPTIONS_WORDS * 8
-            && OPTIONS_290_178.size <= OPTIONS_WORDS * 8
-            && OPTIONS_298.size <= OPTIONS_WORDS * 8
-    );
+    const _: () = {
+        let mut index = 0;
+        while index < LAYOUTS.len() {
+            assert!(LAYOUTS[index].size <= OPTIONS_WORDS * 8);
+            index += 1;
+        }
+    };
 
     const REPLY_SIZE: usize = 0x80;
     const BYTES_SIZE: usize = 0x20;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct ReplyField {
-        pub(crate) bytes: usize,
-        pub(crate) status: usize,
+        status: usize,
     }
 
     #[derive(Debug, PartialEq)]
@@ -597,11 +640,23 @@ mod native {
             let [status] = stores[..] else {
                 return Err(ReplyError::StatusStores(stores.len()));
             };
-            let bytes = status
+            ReplyField::with_status(status)
+        }
+
+        pub(crate) fn with_status(status: usize) -> Result<ReplyField, ReplyError> {
+            status
                 .checked_sub(BYTES_SIZE)
                 .filter(|&bytes| bytes >= 8 && bytes % 8 == 0 && status + 2 <= REPLY_SIZE)
-                .ok_or(ReplyError::NoRoom { status })?;
-            Ok(ReplyField { bytes, status })
+                .map(|_| ReplyField { status })
+                .ok_or(ReplyError::NoRoom { status })
+        }
+
+        pub(crate) fn status(self) -> usize {
+            self.status
+        }
+
+        pub(crate) fn bytes(self) -> usize {
+            self.status - BYTES_SIZE
         }
     }
 
@@ -629,7 +684,7 @@ mod native {
         pub(crate) error_drop: usize,
         pub(crate) body: usize,
         pub(crate) static_bytes: StaticBytesVtable,
-        pub(crate) arm64: bool,
+        pub(crate) architecture: Architecture,
         pub(crate) reply: ReplyField,
         pub(crate) options: Shape,
         pub(crate) token: TokenField,
@@ -681,13 +736,15 @@ mod native {
                     code: flags,
                 });
             }
-            if self.arm64 && *layout == OPTIONS_290_178 {
-                return Err(LayoutError::UnconfirmedOnArm64 {
+            match (&layout.confirmed, self.architecture) {
+                (Confirmed::X64AndArm64, Architecture::X64 | Architecture::Arm64)
+                | (Confirmed::X64, Architecture::X64) => Ok(layout),
+                (Confirmed::X64, Architecture::Arm64) => Err(LayoutError::Unconfirmed {
+                    architecture: self.architecture,
                     size,
                     content_type: layout.content_type,
-                });
+                }),
             }
-            Ok(layout)
         }
     }
 
@@ -1887,7 +1944,11 @@ mod native {
             error_drop,
             body,
             static_bytes: StaticBytesVtable(static_bytes),
-            arm64: image.arm64,
+            architecture: if image.arm64 {
+                Architecture::Arm64
+            } else {
+                Architecture::X64
+            },
             reply,
             options: Shape {
                 size: options,
@@ -2162,8 +2223,8 @@ mod native {
     unsafe fn finish(native: &Native, layout: &Layout, out: &mut [u64; REPLY_SIZE / 8]) -> Result<Response, String> {
         let words = out.as_mut_ptr();
         if out[0] == OK {
-            let status = *words.cast::<u8>().add(native.reply.status).cast::<u16>();
-            let text = take_bytes(words.add(native.reply.bytes / 8));
+            let status = *words.cast::<u8>().add(native.reply.status()).cast::<u16>();
+            let text = take_bytes(words.add(native.reply.bytes() / 8));
             return Ok(Response {
                 status,
                 headers: Default::default(),
@@ -2730,8 +2791,8 @@ mod tests {
             );
             pins.pin("options.content_type_offset", shape.content_type.map(Offset));
             pins.pin("options.flags_offset", shape.flags.map(Offset));
-            pins.pin("reply.bytes_offset", Offset(native.reply.bytes));
-            pins.pin("reply.status_offset", Offset(native.reply.status));
+            pins.pin("reply.bytes_offset", Offset(native.reply.bytes()));
+            pins.pin("reply.status_offset", Offset(native.reply.status()));
             let token = super::native::token_field(&image).unwrap();
             pins.pin("token.client_offset", Offset(token.client));
             pins.pin("token.no_token_offset", Offset(token.no_token));
@@ -2991,11 +3052,8 @@ mod tests {
             error_drop: 0,
             body: 0,
             static_bytes: super::native::StaticBytesVtable::new(0),
-            arm64: false,
-            reply: super::native::ReplyField {
-                bytes: 0x38,
-                status: 0x58,
-            },
+            architecture: super::native::Architecture::X64,
+            reply: super::native::ReplyField::with_status(0x58).unwrap(),
             options,
             token: super::native::TokenField {
                 client: 0x6e8,
@@ -3021,12 +3079,18 @@ mod tests {
         }
     }
 
-    fn reply(code: &[&[u8]]) -> Result<super::native::ReplyField, super::native::ReplyError> {
+    fn bytes_and_status(
+        reply: Result<super::native::ReplyField, super::native::ReplyError>,
+    ) -> Result<(usize, usize), super::native::ReplyError> {
+        reply.map(|field| (field.bytes(), field.status()))
+    }
+
+    fn reply(code: &[&[u8]]) -> Result<(usize, usize), super::native::ReplyError> {
         let code = code.concat();
         let code: Vec<_> = iced_x86::Decoder::with_ip(64, &code, 0x1000, iced_x86::DecoderOptions::NONE)
             .into_iter()
             .collect();
-        super::native::reply_x86(&code)
+        bytes_and_status(super::native::reply_x86(&code))
     }
 
     // ASM: mov rbx, rcx
@@ -3072,17 +3136,11 @@ mod tests {
     fn reads_the_reply_status_and_bytes_from_the_poll() {
         assert_eq!(
             reply(&[KEEP_OUT, INNER_OUT, POLL_INNER, TAG_STORE, STATUS_58, TAIL_68]),
-            Ok(super::native::ReplyField {
-                bytes: 0x38,
-                status: 0x58
-            })
+            Ok((0x38, 0x58))
         );
         assert_eq!(
             reply(&[KEEP_OUT, INNER_OUT, POLL_INNER, TAG_STORE, STATUS_50]),
-            Ok(super::native::ReplyField {
-                bytes: 0x30,
-                status: 0x50
-            })
+            Ok((0x30, 0x50))
         );
     }
 
@@ -3095,7 +3153,7 @@ mod tests {
     // ASM: strh w9, [x8, #0x50]
     const ARM64_STATUS_THROUGH_X8: u32 = 0x7900_a109;
 
-    fn reply_arm64(words: &[u32]) -> Result<super::native::ReplyField, super::native::ReplyError> {
+    fn reply_arm64(words: &[u32]) -> Result<(usize, usize), super::native::ReplyError> {
         let code: Vec<_> = words
             .iter()
             .enumerate()
@@ -3104,17 +3162,14 @@ mod tests {
                 (at, word, crate::utils::arm64::decode(word, at))
             })
             .collect();
-        super::native::reply_arm64(&code)
+        bytes_and_status(super::native::reply_arm64(&code))
     }
 
     #[test]
     fn reads_the_reply_status_from_an_arm64_poll() {
         assert_eq!(
             reply_arm64(&[ARM64_CALL, ARM64_KEEP_OUT, ARM64_CALL, ARM64_STATUS_50]),
-            Ok(super::native::ReplyField {
-                bytes: 0x30,
-                status: 0x50
-            })
+            Ok((0x30, 0x50))
         );
         assert_eq!(
             reply_arm64(&[ARM64_KEEP_OUT, ARM64_CALL, ARM64_STATUS_THROUGH_X8]),
@@ -3160,10 +3215,7 @@ mod tests {
 
     #[test]
     fn bounds_a_copy_into_the_reply_by_its_count() {
-        let ok = Ok(super::native::ReplyField {
-            bytes: 0x38,
-            status: 0x58,
-        });
+        let ok = Ok((0x38, 0x58));
         assert_eq!(
             reply(&[
                 KEEP_OUT,
@@ -3323,13 +3375,14 @@ mod tests {
     #[test]
     fn refuses_the_2_0_101081_options_on_arm64() {
         let refused = super::native::Native {
-            arm64: true,
+            architecture: super::native::Architecture::Arm64,
             ..native(parts_shape(Some(0x1b0), 0x178))
         }
         .layout();
         assert_eq!(
             refused,
-            Err(super::native::LayoutError::UnconfirmedOnArm64 {
+            Err(super::native::LayoutError::Unconfirmed {
+                architecture: super::native::Architecture::Arm64,
                 size: 0x290,
                 content_type: 0x178
             })
@@ -3340,7 +3393,7 @@ mod tests {
         );
         assert_eq!(
             super::native::Native {
-                arm64: true,
+                architecture: super::native::Architecture::Arm64,
                 ..native(parts_shape(Some(0x1c8), 0x190))
             }
             .layout(),

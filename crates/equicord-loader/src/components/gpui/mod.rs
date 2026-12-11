@@ -1125,7 +1125,6 @@ fn prepare_button_fields(image: &Image, button_size: usize) -> Result<(usize, us
         return prepare_button_fields_arm64(image, button_size);
     }
     let stack = |ins: &Instruction| matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP);
-    // ASM: icon_button(id, IconName, label) follows a translated label, the sessions page's log out button and the Clear button, and stores the icon as a word, then 1 into the byte after it.
     let icon_field = |icon_button: usize| {
         let code: Vec<Instruction> = Decoder::with_ip(
             64,

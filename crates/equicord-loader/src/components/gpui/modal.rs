@@ -2698,7 +2698,6 @@ fn prepare_views(image: &Image, api: usize, div_into_any: usize) -> Result<Views
         open_slot(image, api, wrapper, args)
     })
     .named("view open slot")?;
-    // Server Settings upgrades its weak Workspace handle before anything else.
     let settings = image
         .function_start(anchor(image, b"Server Settings opened from a live app workspace")?)
         .ok_or("Server Settings opener missing")?;
@@ -2739,7 +2738,6 @@ fn mov_imm32(ins: &Instruction, register: Register) -> Option<usize> {
 
 const MODAL_MIN: usize = 0x100;
 
-// ASM: the devtools log import and add account modals store lg (2) into their size after building, boosting video stores xxl (4).
 fn size_field(image: &Image, modal_size: usize) -> Result<usize, String> {
     let writers: [(&[u8], u8); 3] = [
         (b"devtools-overlay-logging-import-json", 2),
@@ -3021,7 +3019,6 @@ fn modal_new_before(image: &Image, site: usize, on_close: usize, args: [Register
         .ok_or_else(|| "no call before on_close clears it".to_owned())
 }
 
-// ASM: the call goes through the register the slot was loaded into, or through the CFG dispatch slot with the target in rax.
 fn calls_through(between: &[Instruction], loaded: Register, call: &Instruction, abi: Abi) -> bool {
     let volatile: &[Register] = match abi {
         Abi::Win64 => &[

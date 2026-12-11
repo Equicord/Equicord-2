@@ -90,7 +90,7 @@ struct Views {
     modal_any: usize,
     modal_size: usize,
     on_close: usize,
-    size_offset: Option<usize>,
+    size_offset: Result<usize, String>,
 }
 
 // Mana's ModalSize enum (Sm=0 ~400px, Md=1 ~480px, Lg=2 ~680px, Xl=3 ~800px+).
@@ -1394,7 +1394,7 @@ unsafe extern "C-unwind" fn render_view(sret: *mut u8, view: *const u8, window: 
             modal.0.as_mut_ptr(),
             [&title as *const SharedString as usize, 0, 0, 0, 0, 0, 0, 0],
         );
-        if let Some(offset) = views.size_offset {
+        if let Ok(offset) = views.size_offset {
             modal.0[offset] = CURRENT_MODAL_SIZE.load(Ordering::Relaxed);
         }
         Gpui.callback(modal.0.as_mut_ptr().add(views.on_close), [0; 3], &VIEW_CLOSE_CALLBACK);
@@ -2704,9 +2704,9 @@ fn prepare_views(image: &Image, api: usize, div_into_any: usize) -> Result<Views
     let upgrade = *direct_calls(image, settings, 0x100, false)?
         .first()
         .ok_or("upgrade missing")?;
-    let size_offset = size_field(image, modal_size)
-        .ok()
-        .or_else(|| locate_modal_size_offset(image, modal_size));
+    let size_offset = size_field(image, modal_size).or_else(|stores| {
+        locate_modal_size_offset(image, modal_size).ok_or_else(|| format!("{stores}, and {NO_SIZE_READ}"))
+    });
     let views = Views {
         open,
         close,
@@ -2722,8 +2722,8 @@ fn prepare_views(image: &Image, api: usize, div_into_any: usize) -> Result<Views
     if on_close.checked_add(0x10).is_none_or(|end| end > modal_size) {
         return Err(format!("on_close field {on_close:#x} lies outside the Modal"));
     }
-    if size_offset.is_some_and(|field| field >= modal_size) {
-        return Err(format!("Modal size field {size_offset:x?} lies outside the Modal"));
+    if let Some(field) = views.size_offset.iter().find(|&&field| field >= modal_size) {
+        return Err(format!("Modal size field {field:#x} lies outside the Modal"));
     }
     if open > APP_API_MAX || close > APP_API_MAX {
         return Err(format!("view slots {open:#x} and {close:#x} lie past the app API"));
@@ -3335,7 +3335,7 @@ fn prepare_views_arm64(image: &Image, api: usize) -> Result<Views, String> {
         return Err(format!("Modal into AnyElement not unique ({} matches)", converts.len()));
     };
 
-    let size_offset = locate_modal_size_offset(image, modal_size);
+    let size_offset = locate_modal_size_offset(image, modal_size).ok_or_else(|| NO_SIZE_READ.to_owned());
     let unlock_shared_slow = locate_unlock_shared_slow_arm64(image, upgrade);
     let views = Views {
         open,
@@ -3351,7 +3351,7 @@ fn prepare_views_arm64(image: &Image, api: usize) -> Result<Views, String> {
     };
     if views.modal_size > size_of::<ModalBuffer>()
         || views.on_close + 0x10 > views.modal_size
-        || views.size_offset.is_some_and(|off| off >= views.modal_size)
+        || views.size_offset.iter().any(|&off| off >= views.modal_size)
         || open > 0x4000
         || close > 0x4000
     {
@@ -3411,6 +3411,8 @@ fn locate_unlock_shared_slow_arm64(image: &Image, upgrade: usize) -> Option<usiz
 
 // Modal::render_once (anchored on "mana-modal-action-bar") reads self.size (Option<ModalSize>,
 // niche 0xff = None) once near its start and compares it against 0xff before computing layout.
+const NO_SIZE_READ: &str = "the Modal render compares no single size field with none";
+
 fn locate_modal_size_offset(image: &Image, modal_size: usize) -> Option<usize> {
     let mut funcs: Vec<usize> = image
         .find(b"mana-modal-action-bar")
@@ -4866,8 +4868,8 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
         .and_then(|basics| prepare_views(image, api, basics.into_any))
     {
         Ok(views) => {
-            if views.size_offset.is_none() {
-                crate::log("settings: plugin modals keep the default width: Modal size field not found");
+            if let Err(refusal) = &views.size_offset {
+                crate::log(&format!("settings: plugin modals keep the default width: {refusal}"));
             }
             let _ = VIEWS.set(views);
         }
@@ -5484,7 +5486,7 @@ mod tests {
         pins.address("views.modal_any", v.modal_any);
         pins.pin("views.modal_size", Size(v.modal_size));
         pins.pin("views.on_close_offset", Offset(v.on_close));
-        if let Some(size_offset) = v.size_offset {
+        if let Ok(size_offset) = v.size_offset {
             pins.pin("views.size_offset", Offset(size_offset));
         }
 
@@ -5557,7 +5559,7 @@ mod tests {
             modal_any: 0,
             modal_size: 0,
             on_close: 0,
-            size_offset: None,
+            size_offset: Err(String::new()),
         });
         modals_without_an_entity_read();
         assert!(Gpui

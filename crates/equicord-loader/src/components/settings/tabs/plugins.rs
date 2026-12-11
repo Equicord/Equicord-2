@@ -839,6 +839,19 @@ fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled
     })
 }
 
+fn mounted_rows(scroll: Option<(f32, f32)>, header: f32, total_rows: usize) -> (usize, usize) {
+    let Some((scroll_y, viewport_h)) = scroll.filter(|_| total_rows > VIRTUALIZE_THRESHOLD_ROWS) else {
+        return (0, total_rows);
+    };
+    let visible_rows = (viewport_h / ROW_STRIDE).ceil() as usize + 2;
+    let first_visible =
+        (((scroll_y - header).max(0.0) / ROW_STRIDE) as usize).min(total_rows.saturating_sub(visible_rows));
+    (
+        first_visible.saturating_sub(OVERSCAN_ROWS),
+        (first_visible + visible_rows + OVERSCAN_ROWS).min(total_rows),
+    )
+}
+
 fn spacer(g: &Gpui, height: f32) -> Div {
     g.style(g.div(), |style| {
         style.px::<1>(style.layout.size + 8, height);
@@ -875,22 +888,7 @@ pub(super) fn plugin_cards_grid(g: &Gpui, plugins: &[&'static Plugin], header_of
             .collect::<Vec<bool>>()
     });
     let total_rows = plugins.len().div_ceil(2);
-    let (start_row, end_row) = if total_rows > VIRTUALIZE_THRESHOLD_ROWS {
-        match super::super::outer_scroll() {
-            Some((scroll_y, viewport_h)) => {
-                let rel_y = (scroll_y - header_offset).max(0.0);
-                let first_visible = (rel_y / ROW_STRIDE).floor() as usize;
-                let visible_rows = (viewport_h / ROW_STRIDE).ceil() as usize + 2;
-                (
-                    first_visible.saturating_sub(OVERSCAN_ROWS),
-                    (first_visible + visible_rows + OVERSCAN_ROWS).min(total_rows),
-                )
-            }
-            None => (0, total_rows),
-        }
-    } else {
-        (0, total_rows)
-    };
+    let (start_row, end_row) = mounted_rows(super::super::outer_scroll(), header_offset, total_rows);
     let mut list = g.stack(0.0);
     if start_row > 0 {
         list = g.child(list, spacer(g, start_row as f32 * ROW_STRIDE));
@@ -1009,22 +1007,8 @@ fn grid(
         return g.child(page, g.text("No plugins meet the search criteria.", 14.0, 0.0, MUTED));
     }
     let total_rows = visible.len().div_ceil(2);
-    let (start_row, end_row) = if !required && total_rows > VIRTUALIZE_THRESHOLD_ROWS {
-        match super::super::outer_scroll() {
-            Some((scroll_y, viewport_h)) => {
-                let rel_y = (scroll_y - PLUGINS_HEADER_ESTIMATE).max(0.0);
-                let first_visible = (rel_y / ROW_STRIDE).floor() as usize;
-                let visible_rows = (viewport_h / ROW_STRIDE).ceil() as usize + 2;
-                (
-                    first_visible.saturating_sub(OVERSCAN_ROWS),
-                    (first_visible + visible_rows + OVERSCAN_ROWS).min(total_rows),
-                )
-            }
-            None => (0, total_rows),
-        }
-    } else {
-        (0, total_rows)
-    };
+    let scroll = if required { None } else { super::super::outer_scroll() };
+    let (start_row, end_row) = mounted_rows(scroll, PLUGINS_HEADER_ESTIMATE, total_rows);
     let mut list = g.stack(0.0);
     if start_row > 0 {
         list = g.child(list, spacer(g, start_row as f32 * ROW_STRIDE));
@@ -2152,6 +2136,30 @@ mod tests {
         tags: &["Servers", "Organisation"],
         ..Plugin::DEFAULT
     };
+
+    #[test]
+    fn a_short_list_or_an_unknown_scroll_mounts_every_row() {
+        assert_eq!(mounted_rows(Some((5000.0, 800.0)), 440.0, 24), (0, 24));
+        assert_eq!(mounted_rows(None, 440.0, 180), (0, 180));
+    }
+
+    #[test]
+    fn the_mounted_rows_follow_the_scroll_offset_with_eight_rows_to_spare() {
+        assert_eq!(mounted_rows(Some((0.0, 800.0)), 440.0, 180), (0, 18));
+        assert_eq!(mounted_rows(Some((440.0, 800.0)), 440.0, 180), (0, 18));
+        assert_eq!(mounted_rows(Some((440.0 + 20.0 * 108.0, 800.0)), 440.0, 180), (12, 38));
+        assert_eq!(mounted_rows(Some((440.0 + 20.0 * 108.0, 860.0)), 360.0, 180), (12, 38));
+    }
+
+    #[test]
+    fn a_scroll_offset_past_a_list_that_shrank_mounts_its_last_rows() {
+        assert_eq!(
+            mounted_rows(Some((440.0 + 170.0 * 108.0, 800.0)), 440.0, 180),
+            (162, 180)
+        );
+        assert_eq!(mounted_rows(Some((440.0 + 170.0 * 108.0, 800.0)), 440.0, 30), (12, 30));
+        assert_eq!(mounted_rows(Some((f32::INFINITY, 800.0)), 440.0, 30), (12, 30));
+    }
 
     #[test]
     fn search_matches_name_acronym_and_description() {

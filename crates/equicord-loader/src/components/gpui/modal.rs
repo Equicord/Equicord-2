@@ -2669,9 +2669,12 @@ fn prepare_views(image: &Image, api: usize, div_into_any: usize) -> Result<Views
     if !(MODAL_MIN..=size_of::<ModalBuffer>()).contains(&modal_size) {
         return Err(format!("Modal size {modal_size:#x} does not fit a Modal"));
     }
-    let methods = modal_methods(image, modal_size)?;
-    let setters = on_close_setters(image, &methods, modal_size)?;
-    let closes: Vec<(&OnCloseSetter, Result<usize, String>)> = setters
+    let methods = modal_methods(image, modal_size, div_into_any, args)?;
+    if methods.setters.is_empty() {
+        return Err("no Modal method stores a closure and its vtable".to_owned());
+    }
+    let closes: Vec<(&OnCloseSetter, Result<usize, String>)> = methods
+        .setters
         .iter()
         .map(|setter| (setter, close_slot(image, api, setter.vtable, args)))
         .collect();
@@ -2682,12 +2685,10 @@ fn prepare_views(image: &Image, api: usize, div_into_any: usize) -> Result<Views
     let closing = closes
         .iter()
         .filter(|(_, close)| close.is_ok())
-        .flat_map(|(setter, _)| callers(image, setter.function));
-    let modal_new = choose(closing, Survivors::Agree, |site| {
-        modal_new_before(image, site, on_close, args)
-    })
-    .named("Modal::new")?;
-    let modal_child = modal_child(image, &methods, div_into_any, modal_new, args)?;
+        .flat_map(|(setter, _)| callers(image, setter.function))
+        .collect();
+    let modal_new = modal_new(image, closing, on_close, args)?;
+    let modal_child = modal_child(image, &methods, modal_new, args)?;
     let mut wrappers: Vec<usize> = callers(image, api)
         .into_iter()
         .filter_map(|site| image.function_start(site))
@@ -2792,34 +2793,85 @@ fn modal_into_any(image: &Image, args32: [Register; 4]) -> Result<(usize, usize)
     .named("Modal into AnyElement")
 }
 
-fn modal_methods(image: &Image, modal_size: usize) -> Result<Vec<usize>, String> {
+struct ModalMethods {
+    starts: Vec<usize>,
+    setters: Vec<OnCloseSetter>,
+    div_pushes: Vec<DivPush>,
+}
+
+struct DivPush {
+    method: usize,
+    field: usize,
+}
+
+fn modal_methods(
+    image: &Image,
+    modal_size: usize,
+    div_into_any: usize,
+    args: [Register; 4],
+) -> Result<ModalMethods, String> {
+    const SETTER_WINDOW: usize = 0x200;
+    const PUSH_WINDOW: usize = 0x80;
     let mut size = vec![0xB9];
     size.extend_from_slice(&(modal_size as u32).to_le_bytes());
-    let mut functions: Vec<usize> = image
+    let mut starts: Vec<usize> = image
         .find_code(&size)
         .ok_or("no code section")?
         .into_iter()
         .filter_map(|site| image.function_start(site))
         .collect();
-    functions.sort_unstable();
-    functions.dedup();
-    match functions.is_empty() {
-        true => Err(format!("no Modal method copies {modal_size:#x} bytes")),
-        false => Ok(functions),
+    starts.sort_unstable();
+    starts.dedup();
+    if starts.is_empty() {
+        return Err(format!("no Modal method copies {modal_size:#x} bytes"));
     }
+    let (mut setters, mut div_pushes) = (Vec::new(), Vec::new());
+    for &method in &starts {
+        let setter_len = image
+            .function_bounds(method)
+            .map(|(start, end)| (end - start).min(SETTER_WINDOW));
+        let lens = [
+            setter_len.unwrap_or(0).max(PUSH_WINDOW),
+            setter_len.unwrap_or(0).min(PUSH_WINDOW),
+        ];
+        let Some((body, decoded)) = lens
+            .into_iter()
+            .find_map(|len| Some((code(image, method, len).ok()?, len)))
+        else {
+            continue;
+        };
+        let within = |len: usize| {
+            let end = body
+                .iter()
+                .take_while(|ins| ins.next_ip() as usize <= method + len && ins.mnemonic() != Mnemonic::Ret)
+                .count();
+            (decoded >= len).then(|| &body[..end])
+        };
+        setters.extend(
+            setter_len
+                .and_then(within)
+                .and_then(|body| on_close_setter(method, body, modal_size)),
+        );
+        div_pushes.extend(within(PUSH_WINDOW).and_then(|body| div_push(image, method, body, div_into_any, args)));
+    }
+    Ok(ModalMethods {
+        starts,
+        setters,
+        div_pushes,
+    })
 }
 
 fn copies(ins: &Instruction, size: usize) -> bool {
     mov_imm32(ins, Register::ECX) == Some(size)
 }
 
-fn modal_child(
+fn div_push(
     image: &Image,
-    methods: &[usize],
+    method: usize,
+    body: &[Instruction],
     div_into_any: usize,
-    modal_new: usize,
     args: [Register; 4],
-) -> Result<usize, String> {
+) -> Option<DivPush> {
     let reaches = |target: usize| {
         target == div_into_any
             || code(image, target, 8).is_ok_and(|thunk| {
@@ -2828,35 +2880,37 @@ fn modal_child(
                 })
             })
     };
+    let calls: Vec<usize> = body.iter().filter_map(|ins| call_target(image, ins)).collect();
+    let pushed = body.iter().rev().find(|ins| {
+        ins.mnemonic() == Mnemonic::Lea
+            && ins.op0_register() == args[0]
+            && !matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+    })?;
+    matches!(calls[..], [into_any, _] if reaches(into_any)).then(|| DivPush {
+        method,
+        field: pushed.memory_displacement64() as usize,
+    })
+}
+
+fn modal_child(image: &Image, methods: &ModalMethods, modal_new: usize, args: [Register; 4]) -> Result<usize, String> {
+    let new_body = code(image, modal_new, 0x200).unwrap_or_default();
     let starts_empty_vec = |field: usize| {
-        code(image, modal_new, 0x200).is_ok_and(|body| {
-            body.iter()
-                .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-                .any(|ins| {
-                    ins.mnemonic() == Mnemonic::Mov
-                        && matches!(ins.memory_base(), base if base == Register::RAX || base == args[0])
-                        && Some(ins.memory_displacement64() as usize) == field.checked_add(8)
-                        && ins.op1_kind() == OpKind::Immediate32to64
-                        && ins.immediate32to64() == 8
-                })
-        })
+        new_body
+            .iter()
+            .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+            .any(|ins| {
+                ins.mnemonic() == Mnemonic::Mov
+                    && matches!(ins.memory_base(), base if base == Register::RAX || base == args[0])
+                    && Some(ins.memory_displacement64() as usize) == field.checked_add(8)
+                    && ins.op1_kind() == OpKind::Immediate32to64
+                    && ins.immediate32to64() == 8
+            })
     };
     let children: Vec<usize> = methods
+        .div_pushes
         .iter()
-        .copied()
-        .filter(|&method| {
-            code(image, method, 0x80).is_ok_and(|body| {
-                let body: Vec<&Instruction> = body.iter().take_while(|ins| ins.mnemonic() != Mnemonic::Ret).collect();
-                let calls: Vec<usize> = body.iter().filter_map(|ins| call_target(image, ins)).collect();
-                let pushed = body.iter().rev().find(|ins| {
-                    ins.mnemonic() == Mnemonic::Lea
-                        && ins.op0_register() == args[0]
-                        && !matches!(ins.memory_base(), Register::RSP | Register::RBP | Register::RIP)
-                });
-                matches!(calls[..], [into_any, _] if reaches(into_any))
-                    && pushed.is_some_and(|lea| starts_empty_vec(lea.memory_displacement64() as usize))
-            })
-        })
+        .filter(|push| starts_empty_vec(push.field))
+        .map(|push| push.method)
         .collect();
     if children.is_empty() {
         return Err("Modal::child for a Div not found: no Modal method has its shape".to_owned());
@@ -2878,7 +2932,7 @@ fn modal_child(
         let mut called: Vec<usize> = chain
             .iter()
             .filter_map(|ins| call_target(image, ins))
-            .filter(|callee| methods.binary_search(callee).is_ok())
+            .filter(|callee| methods.starts.binary_search(callee).is_ok())
             .take(FIRST_METHODS)
             .filter(|callee| children.contains(callee))
             .collect();
@@ -2910,54 +2964,38 @@ struct OnCloseSetter {
     vtable: usize,
 }
 
-fn on_close_setters(image: &Image, methods: &[usize], modal_size: usize) -> Result<Vec<OnCloseSetter>, String> {
-    let setters: Vec<OnCloseSetter> = methods
+fn on_close_setter(function: usize, body: &[Instruction], modal_size: usize) -> Option<OnCloseSetter> {
+    let size = body.iter().rposition(|ins| copies(ins, modal_size))?;
+    if !body[size..]
         .iter()
-        .copied()
-        .filter_map(|function| {
-            let (start, end) = image.function_bounds(function)?;
-            let body = code(image, start, (end - start).min(0x200)).ok()?;
-            let body: Vec<Instruction> = body
-                .into_iter()
-                .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-                .collect();
-            let size = body.iter().rposition(|ins| copies(ins, modal_size))?;
-            if !body[size..]
-                .iter()
-                .any(|ins| ins.mnemonic() == Mnemonic::Movsb && ins.has_rep_prefix())
-            {
-                return None;
-            }
-            let mut lea = (Register::None, 0);
-            let mut stores = Vec::new();
-            for &ins in &body[..size] {
-                if ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == Register::RIP {
-                    lea = (ins.op0_register(), ins.memory_displacement64() as usize);
-                } else if ins.mnemonic() == Mnemonic::Mov
-                    && ins.op0_kind() == OpKind::Memory
-                    && ins.op1_kind() == OpKind::Register
-                    && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
-                {
-                    let vtable = if ins.op1_register() == lea.0 { lea.1 } else { 0 };
-                    stores.push((ins.memory_displacement64() as usize, vtable));
-                }
-            }
-            stores.iter().find_map(|&(field, _)| {
-                stores
-                    .iter()
-                    .find(|&&(next, vtable)| Some(next) == field.checked_add(8) && vtable != 0)
-                    .map(|&(_, vtable)| OnCloseSetter {
-                        function,
-                        field,
-                        vtable,
-                    })
-            })
-        })
-        .collect();
-    match setters.is_empty() {
-        true => Err("no Modal method stores a closure and its vtable".to_owned()),
-        false => Ok(setters),
+        .any(|ins| ins.mnemonic() == Mnemonic::Movsb && ins.has_rep_prefix())
+    {
+        return None;
     }
+    let mut lea = (Register::None, 0);
+    let mut stores = Vec::new();
+    for ins in &body[..size] {
+        if ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == Register::RIP {
+            lea = (ins.op0_register(), ins.memory_displacement64() as usize);
+        } else if ins.mnemonic() == Mnemonic::Mov
+            && ins.op0_kind() == OpKind::Memory
+            && ins.op1_kind() == OpKind::Register
+            && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
+        {
+            let vtable = if ins.op1_register() == lea.0 { lea.1 } else { 0 };
+            stores.push((ins.memory_displacement64() as usize, vtable));
+        }
+    }
+    stores.iter().find_map(|&(field, _)| {
+        stores
+            .iter()
+            .find(|&&(next, vtable)| Some(next) == field.checked_add(8) && vtable != 0)
+            .map(|&(_, vtable)| OnCloseSetter {
+                function,
+                field,
+                vtable,
+            })
+    })
 }
 
 fn close_slot(image: &Image, api: usize, vtable: usize, args: [Register; 4]) -> Result<usize, String> {
@@ -2991,32 +3029,74 @@ fn close_slot(image: &Image, api: usize, vtable: usize, args: [Register; 4]) -> 
         .ok_or_else(|| "closure reads no API slot".to_owned())
 }
 
-fn modal_new_before(image: &Image, site: usize, on_close: usize, args: [Register; 4]) -> Result<usize, String> {
-    let clears_on_close = |function: usize| {
-        code(image, function, 0x100).is_ok_and(|body| {
-            let body: Vec<Instruction> = body
-                .into_iter()
-                .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
-                .collect();
-            body.first().is_some_and(|first| {
-                first.mnemonic() == Mnemonic::Mov
-                    && first.op0_register() == Register::RAX
-                    && first.op1_register() == args[0]
-            }) && body.iter().any(|ins| {
-                ins.mnemonic() == Mnemonic::Mov
-                    && (ins.memory_base() == Register::RAX || ins.memory_base() == args[0])
-                    && ins.memory_displacement64() as usize == on_close
-                    && ins.op1_kind() == OpKind::Immediate32to64
-                    && ins.immediate32to64() == 0
-            })
-        })
-    };
-    let start = image.function_start(site).ok_or("on_close call outside a function")?;
-    direct_calls(image, start, site - start, false)?
+struct CallBefore {
+    end: usize,
+    callee: usize,
+}
+
+fn modal_new(image: &Image, sites: Vec<usize>, on_close: usize, args: [Register; 4]) -> Result<usize, String> {
+    let sites: Vec<(usize, Option<usize>)> = sites
         .into_iter()
-        .rev()
-        .find(|&callee| clears_on_close(callee))
-        .ok_or_else(|| "no call before on_close clears it".to_owned())
+        .map(|site| (site, image.function_start(site)))
+        .collect();
+    let mut last_site: BTreeMap<usize, usize> = BTreeMap::new();
+    for &(site, start) in &sites {
+        if let Some(start) = start {
+            let last = last_site.entry(start).or_insert(site);
+            *last = site.max(*last);
+        }
+    }
+    let mut calls: BTreeMap<usize, Result<Vec<CallBefore>, String>> = BTreeMap::new();
+    let mut clears: BTreeMap<usize, bool> = BTreeMap::new();
+    choose(sites, Survivors::Agree, |(site, start)| {
+        let start = start.ok_or("on_close call outside a function")?;
+        let calls = calls
+            .entry(start)
+            .or_insert_with(|| {
+                Ok(code(image, start, last_site[&start] - start)?
+                    .iter()
+                    .filter_map(|ins| {
+                        Some(CallBefore {
+                            end: ins.next_ip() as usize,
+                            callee: call_target(image, ins)?,
+                        })
+                    })
+                    .collect())
+            })
+            .as_ref()
+            .map_err(String::clone)?;
+        calls[..calls.partition_point(|call| call.end <= site)]
+            .iter()
+            .rev()
+            .map(|call| call.callee)
+            .find(|&callee| {
+                *clears
+                    .entry(callee)
+                    .or_insert_with(|| clears_on_close(image, callee, on_close, args))
+            })
+            .ok_or_else(|| "no call before on_close clears it".to_owned())
+    })
+    .named("Modal::new")
+}
+
+fn clears_on_close(image: &Image, function: usize, on_close: usize, args: [Register; 4]) -> bool {
+    code(image, function, 0x100).is_ok_and(|body| {
+        let body: Vec<Instruction> = body
+            .into_iter()
+            .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+            .collect();
+        body.first().is_some_and(|first| {
+            first.mnemonic() == Mnemonic::Mov
+                && first.op0_register() == Register::RAX
+                && first.op1_register() == args[0]
+        }) && body.iter().any(|ins| {
+            ins.mnemonic() == Mnemonic::Mov
+                && (ins.memory_base() == Register::RAX || ins.memory_base() == args[0])
+                && ins.memory_displacement64() as usize == on_close
+                && ins.op1_kind() == OpKind::Immediate32to64
+                && ins.immediate32to64() == 0
+        })
+    })
 }
 
 fn calls_through(between: &[Instruction], loaded: Register, call: &Instruction, abi: Abi) -> bool {

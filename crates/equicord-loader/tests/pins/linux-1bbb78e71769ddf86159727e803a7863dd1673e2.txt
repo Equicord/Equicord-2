@@ -3,7 +3,7 @@
 gateway.frame_handler = 0x1607d530
 gateway_outbound.hooked_count = 0
 gateway_wake.deadline = 0x1607d040
-gateway_wake.deadline_proven_count = 0
+gateway_wake.deadline_proven_count = 1
 gateway_wake.tick = 0x160820f0
 gateway_wake.wire_count = 1
 notrack.gate = 0x16ef027e

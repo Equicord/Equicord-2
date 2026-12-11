@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, OpKind, Register};
 #[cfg(not(target_arch = "aarch64"))]
-use iced_x86::{FlowControl, Mnemonic};
+use iced_x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpAccess};
 
 use crate::api::gateway::{self, Drops, OutboundVerdict};
 use crate::log;
@@ -164,12 +164,15 @@ core::arch::global_asm!(
     ".p2align 4",
     "eq_gateway_deadline_entry:",
     "    sub rsp, 0x38",
-    "    lea rdx, [rsp + 0x20]",
+    "    call qword ptr [rip + {original}]",
+    "    mov rcx, rax",
+    "    lea r8, [rsp + 0x20]",
     "    call eq_gateway_deadline_detour",
     "    mov rax, [rsp + 0x20]",
     "    mov rdx, [rsp + 0x28]",
     "    add rsp, 0x38",
     "    ret",
+    original = sym DEADLINE,
 );
 
 #[cfg(all(not(target_arch = "aarch64"), not(windows)))]
@@ -178,27 +181,26 @@ core::arch::global_asm!(
     ".p2align 4",
     "eq_gateway_deadline_entry:",
     "    sub rsp, 0x18",
-    "    mov rsi, rsp",
+    "    call qword ptr [rip + {original}]",
+    "    mov rdi, rax",
+    "    mov rsi, rdx",
+    "    mov rdx, rsp",
     "    call eq_gateway_deadline_detour",
     "    mov rax, [rsp]",
     "    mov rdx, [rsp + 8]",
     "    add rsp, 0x18",
     "    ret",
+    original = sym DEADLINE,
 );
 
 #[cfg(not(target_arch = "aarch64"))]
 extern "C" {
     fn eq_gateway_deadline_entry();
-    fn eq_call_pair(arg: *const [u64; 2], target: usize, out: *mut [u64; 2]);
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 #[no_mangle]
-extern "C" fn eq_gateway_deadline_detour(session: *mut u8, next: *mut [u64; 2]) {
-    let mut found = [0u64; 2];
-    // SAFETY: set before the entry is patched. The original calls nothing and returns its tag in rax, its time in rdx.
-    unsafe { eq_call_pair(session.cast(), DEADLINE.load(Ordering::Acquire), &mut found) };
-    let [some, at] = found;
+extern "C" fn eq_gateway_deadline_detour(some: u64, at: u64, next: *mut [u64; 2]) {
     let at = match (some, NOW.load(Ordering::Relaxed)) {
         (0, _) | (_, 0) => at,
         (_, now) if gateway::local_waits() => at.min(now.saturating_add(LOCAL_WAKE)),
@@ -584,6 +586,120 @@ fn deadline_of(image: &Image, session_loop: usize, tick: usize) -> Result<usize,
 }
 
 #[cfg(not(target_arch = "aarch64"))]
+#[derive(Debug, PartialEq)]
+enum Unproven {
+    Undecodable(usize),
+    Calls(usize),
+    Leaves(usize),
+    ReadsCallerStack(usize),
+    UnknownDepth(usize),
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl Unproven {
+    fn describe(&self) -> String {
+        match self {
+            Unproven::Undecodable(at) => format!("gateway: the deadline does not decode at {at:#x}"),
+            Unproven::Calls(at) => format!("gateway: the deadline calls out at {at:#x}"),
+            Unproven::Leaves(at) => format!("gateway: the deadline leaves its body at {at:#x}"),
+            Unproven::ReadsCallerStack(at) => format!("gateway: the deadline reads its caller's stack at {at:#x}"),
+            Unproven::UnknownDepth(at) => format!("gateway: the deadline's stack depth is not known at {at:#x}"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn keeps_to_its_own_stack(code: &[u8], start: usize) -> Result<(), Unproven> {
+    use Register::RSP;
+    let body = start..start + code.len();
+    let decoded: BTreeMap<usize, Instruction> = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+        .into_iter()
+        .map(|ins| (ins.ip() as usize, ins))
+        .collect();
+    let mut info = InstructionInfoFactory::new();
+    let mut reached: BTreeMap<usize, i64> = BTreeMap::new();
+    let mut pending = vec![(start, 0i64)];
+    while let Some((at, depth)) = pending.pop() {
+        match reached.insert(at, depth) {
+            Some(known) if known != depth => return Err(Unproven::UnknownDepth(at)),
+            Some(_) => continue,
+            None => {}
+        }
+        let ins = decoded
+            .get(&at)
+            .filter(|ins| !ins.is_invalid())
+            .ok_or(Unproven::Undecodable(at))?;
+        let flow = ins.flow_control();
+        match flow {
+            FlowControl::Call | FlowControl::IndirectCall => return Err(Unproven::Calls(at)),
+            FlowControl::IndirectBranch => return Err(Unproven::Leaves(at)),
+            FlowControl::XbeginXabortXend => return Err(Unproven::Undecodable(at)),
+            FlowControl::Return if depth != 0 => return Err(Unproven::UnknownDepth(at)),
+            FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => continue,
+            FlowControl::Next | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {}
+        }
+        let used = info.info(ins);
+        for memory in used.used_memory() {
+            let reads = matches!(
+                memory.access(),
+                OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            );
+            let inside = i64::try_from(memory.memory_size().size())
+                .ok()
+                .and_then(|size| (memory.displacement() as i64).checked_add(size))
+                .is_some_and(|end| end <= depth);
+            if memory.base() == RSP && reads && !inside {
+                return Err(Unproven::ReadsCallerStack(at));
+            }
+        }
+        if ins.mnemonic() == Mnemonic::Lea && ins.memory_base() == RSP && ins.memory_displacement64() as i64 >= depth {
+            return Err(Unproven::ReadsCallerStack(at));
+        }
+        let moves_stack = used.used_registers().iter().any(|register| {
+            register.register().full_register() == RSP
+                && !matches!(register.access(), OpAccess::Read | OpAccess::CondRead)
+        });
+        let named = (0..ins.op_count()).any(|op| ins.op_kind(op) == OpKind::Register && ins.op_register(op) == RSP);
+        let resized = ins.op0_kind() == OpKind::Register
+            && ins.op0_register() == RSP
+            && matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64);
+        let pushed = match ins.mnemonic() {
+            Mnemonic::Sub if resized => ins.immediate(1) as i64,
+            Mnemonic::Add if resized => (ins.immediate(1) as i64).wrapping_neg(),
+            _ => -i64::from(ins.stack_pointer_increment()),
+        };
+        let unknown =
+            matches!(ins.mnemonic(), Mnemonic::Leave | Mnemonic::Enter) || (pushed == 0 && (moves_stack || named));
+        let depth = depth.wrapping_add(pushed);
+        if unknown || depth < 0 {
+            return Err(Unproven::UnknownDepth(at));
+        }
+        let next = ins.next_ip() as usize;
+        let target = ins.near_branch_target() as usize;
+        let after: &[usize] = match flow {
+            FlowControl::ConditionalBranch => &[target, next],
+            FlowControl::UnconditionalBranch => &[target],
+            _ => &[next],
+        };
+        for &to in after {
+            if !body.contains(&to) {
+                return Err(Unproven::Leaves(at));
+            }
+            pending.push((to, depth));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn reads_no_stack_argument(image: &Image, deadline: usize) -> Result<(), String> {
+    let code = function_at(image, deadline)
+        .and_then(|(start, end)| image.read(start, end - start))
+        .ok_or("gateway: no deadline bounds")?;
+    keeps_to_its_own_stack(code, deadline - image.base).map_err(|unproven| unproven.describe())
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 const WIRE_REFUSAL: &str = "gateway: the frame handler does not read a wire size through its fourth argument";
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -650,11 +766,8 @@ fn wake(image: &Image, frame: usize) -> Result<Wake, String> {
     let session_loop = session_loop(image, frame)?;
     let tick = tick_of(image, frame, session_loop)?;
     arguments::forwards(image, tick, 3).map_err(|refusal| refusal.describe("gateway: tick"))?;
-    let deadline = deadline_of(image, session_loop, tick).and_then(|deadline| {
-        arguments::forwards(image, deadline, 1)
-            .map(|()| deadline)
-            .map_err(|refusal| refusal.describe("gateway: deadline"))
-    });
+    let deadline = deadline_of(image, session_loop, tick)
+        .and_then(|deadline| reads_no_stack_argument(image, deadline).map(|()| deadline));
     Ok(Wake { tick, deadline })
 }
 
@@ -697,7 +810,7 @@ fn install_wake(found: Result<Result<Wake, String>, String>) -> String {
         return Woken::Frames(format!("tick hook failed: {err}")).describe();
     }
     let hooked = deadline.and_then(|deadline| {
-        // SAFETY: deadline takes the session in its one register argument and returns in rax and rdx, as the entry does.
+        // SAFETY: the entry hands deadline every register argument untouched, and it reads no stack argument.
         unsafe { Hook::install(deadline, eq_gateway_deadline_entry as *const () as usize, &DEADLINE) }
             .map(|_| deadline)
             .map_err(|err| format!("deadline hook failed: {err}"))
@@ -1216,10 +1329,29 @@ mod tests {
         "    ret",
     );
 
+    #[cfg(all(not(target_arch = "aarch64"), windows))]
+    core::arch::global_asm!(
+        ".globl eq_test_deadline_second",
+        "eq_test_deadline_second:",
+        "    mov eax, 1",
+        "    ret",
+    );
+
+    #[cfg(all(not(target_arch = "aarch64"), not(windows)))]
+    core::arch::global_asm!(
+        ".globl eq_test_deadline_second",
+        "eq_test_deadline_second:",
+        "    mov rdx, rsi",
+        "    mov eax, 1",
+        "    ret",
+    );
+
     #[cfg(not(target_arch = "aarch64"))]
     extern "C" {
         fn eq_test_deadline_some();
         fn eq_test_deadline_none();
+        fn eq_test_deadline_second();
+        fn eq_call_pair(arg: *const [u64; 2], target: usize, out: *mut [u64; 2]);
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -1228,9 +1360,9 @@ mod tests {
         super::DEADLINE.store(original as usize, Ordering::Release);
         super::NOW.store(now, Ordering::Relaxed);
         let mut next = [0u64; 2];
-        // SAFETY: the entry takes the session like the fake it forwards to, and returns in rax and rdx.
+        // SAFETY: the entry takes the session like the fake it calls, and returns in rax and rdx.
         unsafe {
-            super::eq_call_pair(
+            eq_call_pair(
                 std::ptr::from_ref(session).cast(),
                 super::eq_gateway_deadline_entry as *const () as usize,
                 &mut next,
@@ -1247,6 +1379,8 @@ mod tests {
         assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 0), [1, 100_000]);
         assert_eq!(next_deadline(eq_test_deadline_none, &100_000, 0), [0, 77]);
         assert_eq!(next_deadline(eq_test_deadline_none, &100_000, 1000), [0, 77]);
+        let entry = super::eq_gateway_deadline_entry as *const () as u64;
+        assert_eq!(next_deadline(eq_test_deadline_second, &100_000, 0), [1, entry]);
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -1265,6 +1399,65 @@ mod tests {
         assert_eq!(gateway::local_frames().len(), 1);
         assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 1000), [1, 100_000]);
         gateway::reset_local();
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn the_deadline_proof_refuses_by_name() {
+        use super::{keeps_to_its_own_stack as proof, Unproven};
+        // ASM: sub rsp, 0x18 / mov [rsp+8], rcx / mov rax, [rsp+rax+8] / mov r8, rdx / add rsp, 0x18 / ret
+        let clean = [
+            0x48, 0x83, 0xEC, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x48, 0x8B, 0x44, 0x04, 0x08, 0x49, 0x89, 0xD0, 0x48,
+            0x83, 0xC4, 0x18, 0xC3,
+        ];
+        assert_eq!(proof(&clean, 0x1000), Ok(()));
+        // ASM: mov [rsp-8], rdi / mov rax, [rsp-8] / ret
+        let red_zone = [0x48, 0x89, 0x7C, 0x24, 0xF8, 0x48, 0x8B, 0x44, 0x24, 0xF8, 0xC3];
+        assert_eq!(proof(&red_zone, 0x1000), Ok(()));
+        // ASM: test rcx, rcx / je +1 / ret / push rax / pop rcx / ret
+        let two_frames = [0x48, 0x85, 0xC9, 0x74, 0x01, 0xC3, 0x50, 0x59, 0xC3];
+        assert_eq!(proof(&two_frames, 0x1000), Ok(()));
+        // ASM: mov rax, [rsp] / ret
+        let return_address = [0x48, 0x8B, 0x04, 0x24, 0xC3];
+        assert_eq!(proof(&return_address, 0x1000), Err(Unproven::ReadsCallerStack(0x1000)));
+        // ASM: sub rsp, 0x18 / mov rax, [rsp+0x40] / add rsp, 0x18 / ret
+        let stack_argument = [
+            0x48, 0x83, 0xEC, 0x18, 0x48, 0x8B, 0x44, 0x24, 0x40, 0x48, 0x83, 0xC4, 0x18, 0xC3,
+        ];
+        assert_eq!(proof(&stack_argument, 0x1000), Err(Unproven::ReadsCallerStack(0x1004)));
+        // ASM: sub rsp, 0x18 / mov rax, [rsp+rax+0x18] / add rsp, 0x18 / ret
+        let indexed = [
+            0x48, 0x83, 0xEC, 0x18, 0x48, 0x8B, 0x44, 0x04, 0x18, 0x48, 0x83, 0xC4, 0x18, 0xC3,
+        ];
+        assert_eq!(proof(&indexed, 0x1000), Err(Unproven::ReadsCallerStack(0x1004)));
+        // ASM: sub rsp, 0x18 / lea rax, [rsp+0x20] / add rsp, 0x18 / ret
+        let pointer = [
+            0x48, 0x83, 0xEC, 0x18, 0x48, 0x8D, 0x44, 0x24, 0x20, 0x48, 0x83, 0xC4, 0x18, 0xC3,
+        ];
+        assert_eq!(proof(&pointer, 0x1000), Err(Unproven::ReadsCallerStack(0x1004)));
+        // ASM: test rcx, rcx / je +1 / push rax / ret
+        let two_depths = [0x48, 0x85, 0xC9, 0x74, 0x01, 0x50, 0xC3];
+        assert_eq!(proof(&two_depths, 0x1000), Err(Unproven::UnknownDepth(0x1006)));
+        // ASM: test rcx, rcx / je +1 / push rax / pop rcx / ret
+        let joined = [0x48, 0x85, 0xC9, 0x74, 0x01, 0x50, 0x59, 0xC3];
+        assert_eq!(proof(&joined, 0x1000), Err(Unproven::UnknownDepth(0x1006)));
+        // ASM: and rsp, -16 / ret
+        let aligned = [0x48, 0x83, 0xE4, 0xF0, 0xC3];
+        assert_eq!(proof(&aligned, 0x1000), Err(Unproven::UnknownDepth(0x1000)));
+        // ASM: mov rbp, rsp / ret
+        let copied = [0x48, 0x89, 0xE5, 0xC3];
+        assert_eq!(proof(&copied, 0x1000), Err(Unproven::UnknownDepth(0x1000)));
+        // ASM: pop rax / ret
+        let popped = [0x58, 0xC3];
+        assert_eq!(proof(&popped, 0x1000), Err(Unproven::ReadsCallerStack(0x1000)));
+        // ASM: call +0 / ret
+        assert_eq!(proof(&[0xE8, 0, 0, 0, 0, 0xC3], 0x1000), Err(Unproven::Calls(0x1000)));
+        // ASM: jmp +0x10
+        assert_eq!(proof(&[0xEB, 0x10], 0x1000), Err(Unproven::Leaves(0x1000)));
+        assert_eq!(
+            Unproven::ReadsCallerStack(0x1004).describe(),
+            "gateway: the deadline reads its caller's stack at 0x1004"
+        );
     }
 
     #[cfg(not(target_arch = "aarch64"))]

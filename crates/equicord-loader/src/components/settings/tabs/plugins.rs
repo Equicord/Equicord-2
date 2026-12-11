@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
@@ -852,6 +853,33 @@ fn mounted_rows(scroll: Option<(f32, f32)>, header: f32, total_rows: usize) -> (
     )
 }
 
+fn covered_offsets(
+    (start_row, end_row): (usize, usize),
+    total_rows: usize,
+    header: f32,
+    viewport_h: f32,
+) -> RangeInclusive<f32> {
+    let from = if start_row == 0 {
+        0.0
+    } else {
+        header + start_row as f32 * ROW_STRIDE
+    };
+    let until = if end_row == total_rows {
+        f32::INFINITY
+    } else {
+        header + end_row as f32 * ROW_STRIDE - viewport_h
+    };
+    from..=until
+}
+
+fn windowed_rows(scroll: Option<(f32, f32)>, header: f32, total_rows: usize) -> (usize, usize) {
+    let rows = mounted_rows(scroll, header, total_rows);
+    if let Some((_, viewport_h)) = scroll.filter(|_| rows != (0, total_rows)) {
+        super::super::rows_cover(covered_offsets(rows, total_rows, header, viewport_h));
+    }
+    rows
+}
+
 fn spacer(g: &Gpui, height: f32) -> Div {
     g.style(g.div(), |style| {
         style.px::<1>(style.layout.size + 8, height);
@@ -888,7 +916,7 @@ pub(super) fn plugin_cards_grid(g: &Gpui, plugins: &[&'static Plugin], header_of
             .collect::<Vec<bool>>()
     });
     let total_rows = plugins.len().div_ceil(2);
-    let (start_row, end_row) = mounted_rows(super::super::outer_scroll(), header_offset, total_rows);
+    let (start_row, end_row) = windowed_rows(super::super::outer_scroll(), header_offset, total_rows);
     let mut list = g.stack(0.0);
     if start_row > 0 {
         list = g.child(list, spacer(g, start_row as f32 * ROW_STRIDE));
@@ -1008,7 +1036,7 @@ fn grid(
     }
     let total_rows = visible.len().div_ceil(2);
     let scroll = if required { None } else { super::super::outer_scroll() };
-    let (start_row, end_row) = mounted_rows(scroll, PLUGINS_HEADER_ESTIMATE, total_rows);
+    let (start_row, end_row) = windowed_rows(scroll, PLUGINS_HEADER_ESTIMATE, total_rows);
     let mut list = g.stack(0.0);
     if start_row > 0 {
         list = g.child(list, spacer(g, start_row as f32 * ROW_STRIDE));
@@ -2159,6 +2187,18 @@ mod tests {
         );
         assert_eq!(mounted_rows(Some((440.0 + 170.0 * 108.0, 800.0)), 440.0, 30), (12, 30));
         assert_eq!(mounted_rows(Some((f32::INFINITY, 800.0)), 440.0, 30), (12, 30));
+    }
+
+    #[test]
+    fn the_mounted_rows_cover_the_offsets_that_show_only_them() {
+        assert_eq!(covered_offsets((12, 38), 180, 440.0, 800.0), 1736.0..=3744.0);
+        assert_eq!(covered_offsets((12, 38), 180, 360.0, 860.0), 1656.0..=3604.0);
+    }
+
+    #[test]
+    fn rows_at_either_end_of_the_list_cover_every_offset_past_that_end() {
+        assert_eq!(covered_offsets((0, 18), 180, 440.0, 800.0), 0.0..=1584.0);
+        assert_eq!(covered_offsets((162, 180), 180, 440.0, 800.0), 17936.0..=f32::INFINITY);
     }
 
     #[test]

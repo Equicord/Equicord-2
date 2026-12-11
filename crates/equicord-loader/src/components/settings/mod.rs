@@ -5,6 +5,7 @@ pub mod tabs;
 use core::arch::global_asm;
 use core::fmt;
 use core::mem::transmute;
+use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
@@ -37,6 +38,13 @@ static OUTER_SCROLL_VALID: AtomicBool = AtomicBool::new(false);
 static OUTER_SCROLL_Y: AtomicU32 = AtomicU32::new(0);
 static OUTER_VIEWPORT_H: AtomicU32 = AtomicU32::new(0);
 static OUTER_SCROLL_RESET: AtomicBool = AtomicBool::new(false);
+static ROWS_MOUNTED: AtomicBool = AtomicBool::new(false);
+static ROWS_COVER_FROM: AtomicU32 = AtomicU32::new(0);
+static ROWS_COVER_UNTIL: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
+static REDRAW_ASKED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
+static REDRAW_REFUSED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
 static SETTINGS_SCROLL_LOGGED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
@@ -304,6 +312,11 @@ fn render_section(
     let app = unsafe { *cx };
     let content = gpui::render_with_app(app, || {
         gpui::remember_workspace(view, app);
+        // SAFETY: `window` is the window Phoenix renders this section in, on the main thread.
+        match unsafe { gpui::remember_settings_view(window) } {
+            gpui::SettingsView::Other => OUTER_SCROLL_VALID.store(false, Ordering::Release),
+            gpui::SettingsView::Same | gpui::SettingsView::Unread => {}
+        }
         gpui::with_window(app, window, || match PAGE_LABELS.get(page.wrapping_sub(FIRST_PAGE) as usize) {
             Some(&(name, "DESKTOP_EQUICORD", _)) => render_when_ready(&g, name, tabs::equicord::render),
             Some(&(name, "DESKTOP_EQUICORD_PLUGINS", _)) => render_when_ready(&g, name, tabs::plugins::render),
@@ -569,8 +582,18 @@ unsafe fn read_scroll_handle(handle: *const *const usize) -> Result<ScrollRead, 
     }
 }
 
+#[cfg_attr(not(any(target_arch = "aarch64", windows, target_os = "linux")), allow(dead_code))]
+fn asks_for_a_redraw(mounted: Option<RangeInclusive<f32>>, scroll_y: f32, asked: bool) -> bool {
+    !asked && mounted.is_some_and(|offsets| !offsets.contains(&scroll_y))
+}
+
 #[cfg(any(target_arch = "aarch64", windows, target_os = "linux"))]
 extern "C" fn eq_capture_settings_scroll(handle: *const *const usize) {
+    let mounted = ROWS_MOUNTED.swap(false, Ordering::Relaxed).then(|| {
+        f32::from_bits(ROWS_COVER_FROM.load(Ordering::Relaxed))
+            ..=f32::from_bits(ROWS_COVER_UNTIL.load(Ordering::Relaxed))
+    });
+    let asked = REDRAW_ASKED.swap(false, Ordering::Relaxed);
     // SAFETY: the hook sits on the renderer whose third argument the entry passes here, on the GPUI
     // main thread and before the renderer runs.
     let read = match unsafe { read_scroll_handle(handle) } {
@@ -602,9 +625,23 @@ extern "C" fn eq_capture_settings_scroll(handle: *const *const usize) {
     } else {
         860.0
     };
-    OUTER_SCROLL_Y.store((-y).max(0.0).to_bits(), Ordering::Relaxed);
+    let scroll_y = (-y).max(0.0);
+    OUTER_SCROLL_Y.store(scroll_y.to_bits(), Ordering::Relaxed);
     OUTER_VIEWPORT_H.store(viewport_h.to_bits(), Ordering::Relaxed);
     OUTER_SCROLL_VALID.store(true, Ordering::Release);
+    if asks_for_a_redraw(mounted, scroll_y, asked) {
+        match gpui::redraw_settings_view() {
+            Ok(()) => REDRAW_ASKED.store(true, Ordering::Relaxed),
+            Err(refused) => {
+                if !REDRAW_REFUSED.swap(true, Ordering::Relaxed) {
+                    crate::log(&format!(
+                        "settings: plugin rows not drawn again after a scroll jump, {}",
+                        refused.describe()
+                    ));
+                }
+            }
+        }
+    }
     if !SETTINGS_SCROLL_LOGGED.swap(true, Ordering::Relaxed) {
         crate::log(&format!(
             "settings: captured live outer ScrollHandle (viewport={viewport_h:.0}px)"
@@ -730,6 +767,12 @@ pub fn outer_scroll() -> Option<(f32, f32)> {
     let y = f32::from_bits(OUTER_SCROLL_Y.load(Ordering::Relaxed));
     let h = f32::from_bits(OUTER_VIEWPORT_H.load(Ordering::Relaxed));
     Some((y, h))
+}
+
+pub fn rows_cover(offsets: RangeInclusive<f32>) {
+    ROWS_COVER_FROM.store(offsets.start().to_bits(), Ordering::Relaxed);
+    ROWS_COVER_UNTIL.store(offsets.end().to_bits(), Ordering::Relaxed);
+    ROWS_MOUNTED.store(true, Ordering::Relaxed);
 }
 
 /// Schedules a reset of Phoenix's outer Settings scroll pane back to the top (`y = 0.0`)
@@ -1372,6 +1415,19 @@ mod tests {
             let mut offset = [2, 1, 0, pair(x, y)];
             assert_eq!(read(&state_of(&mut offset)), Err(Unread::OffsetValue), "{x} {y}");
         }
+    }
+
+    #[test]
+    fn an_offset_the_mounted_rows_do_not_cover_asks_for_one_redraw() {
+        assert!(asks_for_a_redraw(Some(1736.0..=3744.0), 9000.0, false));
+        assert!(asks_for_a_redraw(Some(1736.0..=3744.0), 0.0, false));
+        assert!(!asks_for_a_redraw(Some(1736.0..=3744.0), 2600.0, false));
+        assert!(!asks_for_a_redraw(None, 9000.0, false));
+    }
+
+    #[test]
+    fn a_render_that_was_asked_for_does_not_ask_again() {
+        assert!(!asks_for_a_redraw(Some(1736.0..=3744.0), 9000.0, true));
     }
 
     #[test]

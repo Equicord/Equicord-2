@@ -1263,24 +1263,12 @@ impl Gpui {
         if app.is_null() {
             return;
         }
-        let Some(&(_, _, [views, depth], notify)) = DISMISS.get() else {
+        let Some(&(_, _, _, notify)) = DISMISS.get() else {
             return;
         };
         let window = RENDER_WINDOW.load(Ordering::Relaxed) as *const u8;
-        let view = if !window.is_null() {
-            // SAFETY: reads the active rendered view stack on the main thread if present.
-            unsafe {
-                let d = window.add(depth).cast::<usize>().read_unaligned();
-                if d > 0 {
-                    let v = window.add(views).cast::<*const u64>().read_unaligned();
-                    v.add(d - 1).read_unaligned()
-                } else {
-                    0
-                }
-            }
-        } else {
-            0
-        };
+        // SAFETY: RENDER_WINDOW is null or the window that renders now, and this runs on the main thread.
+        let view = unsafe { super::modal::rendering_view(window) }.unwrap_or(0);
         let panels = USER_PANELS_VIEW.load(Ordering::Relaxed);
         let ws = super::modal::workspace_id();
         // SAFETY: App::notify takes (app, entity_id_lo, entity_id_hi).

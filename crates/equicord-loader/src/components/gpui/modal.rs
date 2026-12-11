@@ -162,6 +162,7 @@ static AVATAR_OUTCOMES: AtomicU8 = AtomicU8::new(0);
 // The EntityId of the view our modal last rendered in, for redraw_view.
 static MODAL_VIEW: AtomicU64 = AtomicU64::new(0);
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
+static SETTINGS_VIEW: AtomicU64 = AtomicU64::new(0);
 // Mana's text input: a FieldState entity that owns the text and a TextInput element
 // built from it on every render. See docs/re/text-input.md.
 struct Inputs {
@@ -1096,17 +1097,56 @@ pub fn redraw_view() -> Result<(), ViewRefusal> {
     if !MODAL_OPEN.load(Ordering::Relaxed) || MODAL_VIEW.load(Ordering::Relaxed) == 0 {
         return Err(ViewRefusal::NotOpen);
     }
-    crate::api::notifications::on_app(|app| {
-        let (Some(&(_, _, _, notify)), view) = (super::DISMISS.get(), MODAL_VIEW.load(Ordering::Relaxed)) else {
-            return;
-        };
-        // SAFETY: App::notify takes the app and the EntityId's two u32 halves.
-        unsafe {
-            let notify: extern "C" fn(*mut c_void, u32, u32) = transmute(notify);
-            notify(app, view as u32, (view >> 32) as u32);
-        }
-    })
-    .map_err(queued)
+    crate::api::notifications::on_app(|app| notify_view(app, MODAL_VIEW.load(Ordering::Relaxed))).map_err(queued)
+}
+
+fn notify_view(app: *mut c_void, view: u64) {
+    let Some(&(_, _, _, notify)) = super::DISMISS.get() else {
+        return;
+    };
+    // SAFETY: App::notify takes the app and the EntityId's two u32 halves.
+    unsafe {
+        let notify: extern "C" fn(*mut c_void, u32, u32) = transmute(notify);
+        notify(app, view as u32, (view >> 32) as u32);
+    }
+}
+
+pub(super) unsafe fn rendering_view(window: *const u8) -> Option<u64> {
+    let &(_, _, [views, depth], _) = super::DISMISS.get()?;
+    if window.is_null() {
+        return None;
+    }
+    // SAFETY: the caller passes null or the window that renders now, on the main thread. Its view stack
+    // is a Vec of u64 EntityIds at the offsets the dismiss locator read.
+    unsafe {
+        let depth = window.add(depth).cast::<usize>().read_unaligned();
+        let views = window.add(views).cast::<*const u64>().read_unaligned();
+        (depth > 0).then(|| views.add(depth - 1).read_unaligned())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SettingsView {
+    Same,
+    Other,
+    Unread,
+}
+
+pub unsafe fn remember_settings_view(window: *mut c_void) -> SettingsView {
+    // SAFETY: the caller passes null or the window that renders the settings page now.
+    match unsafe { rendering_view(window.cast()) } {
+        None => SettingsView::Unread,
+        Some(view) if SETTINGS_VIEW.swap(view, Ordering::Relaxed) == view => SettingsView::Same,
+        Some(_) => SettingsView::Other,
+    }
+}
+
+#[cfg_attr(not(any(target_arch = "aarch64", windows, target_os = "linux")), allow(dead_code))]
+pub fn redraw_settings_view() -> Result<(), ViewRefusal> {
+    if super::DISMISS.get().is_none() || SETTINGS_VIEW.load(Ordering::Relaxed) == 0 {
+        return Err(ViewRefusal::NotLocated);
+    }
+    crate::api::notifications::on_app(|app| notify_view(app, SETTINGS_VIEW.load(Ordering::Relaxed))).map_err(queued)
 }
 
 pub fn open_view_modal(app: *mut c_void, name: &'static str, content: Content) -> bool {

@@ -3668,14 +3668,29 @@ struct ConfirmCall {
     body: usize,
 }
 
-const CONFIRM_BODIES: &[&str] = &[
-    "RESET_VOICE_SETTINGS_BODY",
-    "SWITCH_SUBSYSTEM_BODY",
-    "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
-    "E2EE_CLEAR_VERIFICATION_CONFIRM_SUBTITLE",
-];
+struct ConfirmDialog {
+    body: &'static str,
+    title: Option<&'static str>,
+}
 
-const CONFIRM_TITLES: &[(usize, &[u8])] = &[(0, b"RESET_VOICE_AND_VIDEO_SETTINGS")];
+const CONFIRM_DIALOGS: &[ConfirmDialog] = &[
+    ConfirmDialog {
+        body: "RESET_VOICE_SETTINGS_BODY",
+        title: Some("RESET_VOICE_AND_VIDEO_SETTINGS"),
+    },
+    ConfirmDialog {
+        body: "SWITCH_SUBSYSTEM_BODY",
+        title: None,
+    },
+    ConfirmDialog {
+        body: "USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY",
+        title: None,
+    },
+    ConfirmDialog {
+        body: "E2EE_CLEAR_VERIFICATION_CONFIRM_SUBTITLE",
+        title: None,
+    },
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum WalkRefusal {
@@ -3730,13 +3745,13 @@ const CONFIRM_BODY_MAX: usize = 0x100;
 const APP_API_MAX: usize = 0x4000;
 
 fn confirm_call(image: &Image) -> Result<Agreed, String> {
-    let agreed = agree_on_confirm(CONFIRM_BODIES.iter().flat_map(|&body_key| {
-        let sites = confirm_sites(image, body_key);
+    let agreed = agree_on_confirm(CONFIRM_DIALOGS.iter().flat_map(|dialog| {
+        let sites = confirm_sites(image, dialog);
         let walked: Vec<_> = match sites.is_empty() {
-            true => vec![(body_key, Err(WalkRefusal::NoSite))],
+            true => vec![(dialog.body, Err(WalkRefusal::NoSite))],
             false => sites
                 .into_iter()
-                .map(|(body_key, site)| (body_key, confirm_opener(image, site)))
+                .map(|site| (dialog.body, confirm_opener(image, site)))
                 .collect(),
         };
         walked
@@ -3770,7 +3785,7 @@ impl Agreed {
         format!(
             "confirm modal API agreed by {} of {} confirm dialogs ({}){}",
             self.dialogs.len(),
-            CONFIRM_BODIES.len(),
+            CONFIRM_DIALOGS.len(),
             self.dialogs.join(", "),
             refused_dialogs(&self.refused)
         )
@@ -3847,7 +3862,7 @@ fn agree_on_confirm(
     if let [only] = dialogs[..] {
         return Err(format!(
             "only one of {} confirm dialogs resolved ({only}){}",
-            CONFIRM_BODIES.len(),
+            CONFIRM_DIALOGS.len(),
             refused_dialogs(&refused)
         ));
     }
@@ -3862,20 +3877,20 @@ fn agree_on_confirm(
     })
 }
 
-fn confirm_sites(image: &Image, body_key: &'static str) -> Vec<(&'static str, usize)> {
-    CONFIRM_TITLES
-        .iter()
-        .filter(|&&(dialog, _)| CONFIRM_BODIES.get(dialog) == Some(&body_key))
-        .flat_map(|&(_, title)| image.find(title).into_iter().flat_map(|at| image.lea_refs(at)))
+fn confirm_sites(image: &Image, dialog: &ConfirmDialog) -> Vec<usize> {
+    dialog
+        .title
+        .into_iter()
+        .flat_map(|title| image.find(title.as_bytes()))
+        .flat_map(|at| image.lea_refs(at))
         .chain(
             image
-                .find(body_key.as_bytes())
+                .find(dialog.body.as_bytes())
                 .into_iter()
                 .flat_map(|at| image.pointer_refs(at))
-                .filter(|&record| image.read(record + 8, 8) == Some(&body_key.len().to_le_bytes()[..]))
+                .filter(|&record| image.read(record + 8, 8) == Some(&dialog.body.len().to_le_bytes()[..]))
                 .flat_map(|record| image.lea_refs(record)),
         )
-        .map(|site| (body_key, site))
         .collect()
 }
 
@@ -6326,21 +6341,6 @@ mod tests {
         assert_eq!(
             agree_on_confirm(found).map(|agreed| agreed.line()),
             Ok("confirm modal API agreed by 2 of 4 confirm dialogs (SWITCH_SUBSYSTEM_BODY, USER_SETTINGS_VOICE_SYSTEM_PICKER_RESTART_REQUIRED_BODY), refused: RESET_VOICE_SETTINGS_BODY (wrapper 0x20 reads no slot from what getter 0x30 returns)".to_owned())
-        );
-    }
-
-    #[test]
-    fn every_confirm_title_names_a_confirm_dialog() {
-        let named: Vec<(Option<&str>, &[u8])> = CONFIRM_TITLES
-            .iter()
-            .map(|&(dialog, title)| (CONFIRM_BODIES.get(dialog).copied(), title))
-            .collect();
-        assert_eq!(
-            named,
-            [(
-                Some("RESET_VOICE_SETTINGS_BODY"),
-                &b"RESET_VOICE_AND_VIDEO_SETTINGS"[..]
-            )]
         );
     }
 

@@ -67,14 +67,19 @@ fn hex(text: &str) -> Option<(Vec<u8>, Vec<bool>)> {
         .map(|bytes| bytes.into_iter().unzip())
 }
 
+const ABSENT_FIND: &str = "find string not in this build";
+
 // Functions that load the find string.
-fn functions(image: &Image, text: &str) -> Vec<usize> {
-    image
-        .find(text.as_bytes())
+fn functions(image: &Image, text: &str) -> Result<Vec<usize>, String> {
+    let strings = image.find(text.as_bytes());
+    if strings.is_empty() {
+        return Err(ABSENT_FIND.to_owned());
+    }
+    Ok(strings
         .into_iter()
         .flat_map(|string| image.lea_refs(string))
         .filter_map(|lea| image.function_start(lea))
-        .collect()
+        .collect())
 }
 
 // `skip: "load"`: the code that loads a find function's address is guarded by a
@@ -88,7 +93,7 @@ fn locate_skip(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, St
     }
     let text = patch["find"].as_str().ok_or("skip needs find")?;
     let mut sites: Vec<(usize, Vec<u8>)> = Vec::new();
-    for load in functions(image, text)
+    for load in functions(image, text)?
         .into_iter()
         .flat_map(|function| image.lea_refs(function))
     {
@@ -185,7 +190,7 @@ fn locate(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, String>
     }
     let mut found = image.code().ok_or("no code section")?.find_masked(&needle, &mask);
     if let Some(text) = patch["find"].as_str() {
-        let functions = functions(image, text);
+        let functions = functions(image, text)?;
         // A run of four ?? is taken as a rip relative operand ending the instruction.
         found.retain(|&site| {
             image
@@ -405,7 +410,7 @@ mod tests {
         let start = image
             .function_start(site.addr)
             .ok_or("the site is outside every function")?;
-        let mut loads: Vec<usize> = functions(image, text)
+        let mut loads: Vec<usize> = functions(image, text)?
             .into_iter()
             .flat_map(|function| image.lea_refs(function))
             .filter(|&load| image.function_start(load) == Some(start))
@@ -560,12 +565,27 @@ mod tests {
     // picked silently, so the sites are pinned here.
     #[test]
     fn skip_finds_the_gate_branch() {
-        let patch = json!({ "find": "This app isn't available for your account", "skip": "load" });
+        const GATES: [&str; 2] = [
+            "This app isn't available for your account",
+            "This client is only available for select users",
+        ];
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
-            let site = locate(&image, &patch, &[]).unwrap();
+            let (patch, site) = GATES
+                .iter()
+                .find_map(|find| {
+                    let patch = json!({ "find": find, "skip": "load" });
+                    match locate(&image, &patch, &[]) {
+                        Ok(site) => Some((patch, site)),
+                        Err(err) => {
+                            assert_eq!(err, "find string not in this build", "{variable}");
+                            None
+                        }
+                    }
+                })
+                .unwrap_or_else(|| panic!("{variable} has neither gate"));
             assert_eq!(site.original.len(), site.replace.len(), "{variable}");
             assert_eq!(
                 guards_the_load(&image, patch["find"].as_str().unwrap(), &site),

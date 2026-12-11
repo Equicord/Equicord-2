@@ -1,0 +1,7 @@
+# Locator pins for linux build 1bbb78e71769ddf86159727e803a7863dd1673e2.
+# Written by the loader tests with EQUICORD_UPDATE_PINS=1, review the diff.
+declared.gate_skip.original.0 = 0x75
+declared.gate_skip.original.count = 1
+declared.gate_skip.replace.0 = 0xeb
+declared.gate_skip.replace.count = 1
+declared.gate_skip.site = 0xf1f7450

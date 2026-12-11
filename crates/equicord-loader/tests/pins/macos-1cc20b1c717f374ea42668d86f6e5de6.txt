@@ -1,0 +1,13 @@
+# Locator pins for macos build 1cc20b1c717f374ea42668d86f6e5de6.
+# Written by the loader tests with EQUICORD_UPDATE_PINS=1, review the diff.
+declared.gate_skip.original.0 = 0x60
+declared.gate_skip.original.1 = 0x00
+declared.gate_skip.original.2 = 0x00
+declared.gate_skip.original.3 = 0x36
+declared.gate_skip.original.count = 4
+declared.gate_skip.replace.0 = 0x1f
+declared.gate_skip.replace.1 = 0x20
+declared.gate_skip.replace.2 = 0x03
+declared.gate_skip.replace.3 = 0xd5
+declared.gate_skip.replace.count = 4
+declared.gate_skip.site = 0x37a2a2c

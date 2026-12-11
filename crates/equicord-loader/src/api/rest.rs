@@ -2848,8 +2848,14 @@ mod tests {
             panic!("{applied:?}");
         };
         let site = line
-            .strip_prefix("NoAccountGate: patch 0 at 0x")
-            .and_then(|at| usize::from_str_radix(at, 16).ok())
+            .strip_prefix("NoAccountGate: ")
+            .and_then(|status| {
+                status.split("; ").find_map(|patch| {
+                    let (index, at) = patch.strip_prefix("patch ")?.split_once(" at 0x")?;
+                    index.parse::<usize>().ok()?;
+                    usize::from_str_radix(at, 16).ok()
+                })
+            })
             .unwrap_or_else(|| panic!("{line}"));
         let original = loaded.read(loaded.base + site - image.base, 2).unwrap();
         assert_eq!(image.read(site, 2), Some(&[0x90, 0x90][..]));

@@ -2725,7 +2725,7 @@ fn prepare_views(image: &Image, api: usize, div_into_any: usize) -> Result<Views
     if size_offset.is_some_and(|field| field >= modal_size) {
         return Err(format!("Modal size field {size_offset:x?} lies outside the Modal"));
     }
-    if open > 0x4000 || close > 0x4000 {
+    if open > APP_API_MAX || close > APP_API_MAX {
         return Err(format!("view slots {open:#x} and {close:#x} lie past the app API"));
     }
     Ok(views)
@@ -4119,7 +4119,7 @@ fn modals_arm64(image: &Image, settings_section: usize) -> Result<Modals, String
             Some((*builder, *wrapper, api, confirm, body))
         })
         .ok_or("confirm modal API missing")?;
-    if body > 0x100 || confirm > 0x4000 {
+    if body > CONFIRM_BODY_MAX || confirm > APP_API_MAX {
         return Err("confirm modal API layout changed".to_owned());
     }
     Ok(Modals {

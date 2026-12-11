@@ -67,13 +67,50 @@ fn hex(text: &str) -> Option<(Vec<u8>, Vec<bool>)> {
         .map(|bytes| bytes.into_iter().unzip())
 }
 
-const ABSENT_FIND: &str = "find string not in this build";
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    SkipNotLoad,
+    SkipWithoutFind,
+    AbsentFind,
+    Taken { at: usize },
+    SkipFound { times: usize },
+    SkipOutsideImage,
+    MatchNotText,
+    MatchNotHex,
+    MatchUnanchored,
+    ReplaceNotHex,
+    ReplaceLongerThanMatch,
+    NoCodeSection,
+    MatchFound { times: usize },
+    MatchOutsideImage,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::SkipNotLoad => f.write_str("skip is not \"load\""),
+            Refusal::SkipWithoutFind => f.write_str("skip needs find"),
+            Refusal::AbsentFind => f.write_str("find string not in this build"),
+            Refusal::Taken { at } => write!(f, "another plugin declares a patch in this code at {at:#x}"),
+            Refusal::SkipFound { times } => write!(f, "skip found {times} times"),
+            Refusal::SkipOutsideImage => f.write_str("skip is outside the image"),
+            Refusal::MatchNotText => f.write_str("match is not a string"),
+            Refusal::MatchNotHex => f.write_str("match is not hex bytes"),
+            Refusal::MatchUnanchored => write!(f, "match needs {FIXED_RUN} fixed bytes in a row"),
+            Refusal::ReplaceNotHex => f.write_str("replace is not hex bytes"),
+            Refusal::ReplaceLongerThanMatch => f.write_str("replace is longer than match"),
+            Refusal::NoCodeSection => f.write_str("no code section"),
+            Refusal::MatchFound { times } => write!(f, "match found {times} times"),
+            Refusal::MatchOutsideImage => f.write_str("match is outside the image"),
+        }
+    }
+}
 
 // Functions that load the find string.
-fn functions(image: &Image, text: &str) -> Result<Vec<usize>, String> {
+fn functions(image: &Image, text: &str) -> Result<Vec<usize>, Refusal> {
     let strings = image.find(text.as_bytes());
     if strings.is_empty() {
-        return Err(ABSENT_FIND.to_owned());
+        return Err(Refusal::AbsentFind);
     }
     Ok(strings
         .into_iter()
@@ -87,11 +124,11 @@ fn functions(image: &Image, text: &str) -> Result<Vec<usize>, String> {
 // is never reached: removed when it jumps to the load, made unconditional when it
 // jumps past it. The branch is picked by reading the code before the load, so a
 // patch of another plugin in that code is refused, it has changed what is read.
-fn locate_skip(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, String> {
+fn locate_skip(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, Refusal> {
     if patch["skip"].as_str() != Some("load") {
-        return Err("skip is not \"load\"".to_owned());
+        return Err(Refusal::SkipNotLoad);
     }
-    let text = patch["find"].as_str().ok_or("skip needs find")?;
+    let text = patch["find"].as_str().ok_or(Refusal::SkipWithoutFind)?;
     let mut sites: Vec<(usize, Vec<u8>)> = Vec::new();
     for load in functions(image, text)?
         .into_iter()
@@ -103,8 +140,8 @@ fn locate_skip(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, St
         let Some(code) = image.read(start, load - start) else {
             continue;
         };
-        if let Some((addr, _)) = taken.iter().find(|&&(addr, len)| addr < load && start < addr + len) {
-            return Err(format!("another plugin declares a patch in this code at {addr:#x}"));
+        if let Some(&(at, _)) = taken.iter().find(|&&(addr, len)| addr < load && start < addr + len) {
+            return Err(Refusal::Taken { at });
         }
         let (at, replace) = if image.arm64 {
             let branch = code
@@ -159,11 +196,11 @@ fn locate_skip(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, St
         }
     }
     let [(addr, replace)] = &sites[..] else {
-        return Err(format!("skip found {} times", sites.len()));
+        return Err(Refusal::SkipFound { times: sites.len() });
     };
     let original = image
         .read(*addr, replace.len())
-        .ok_or("skip is outside the image")?
+        .ok_or(Refusal::SkipOutsideImage)?
         .to_vec();
     Ok(Site {
         addr: *addr,
@@ -172,23 +209,23 @@ fn locate_skip(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, St
     })
 }
 
-fn locate(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, String> {
+fn locate(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, Refusal> {
     if !patch["skip"].is_null() {
         return locate_skip(image, patch, taken);
     }
-    let pattern = patch["match"][PLATFORM].as_str().ok_or("match is not a string")?;
-    let (needle, mask) = hex(pattern).ok_or("match is not hex bytes")?;
+    let pattern = patch["match"][PLATFORM].as_str().ok_or(Refusal::MatchNotText)?;
+    let (needle, mask) = hex(pattern).ok_or(Refusal::MatchNotHex)?;
     if !anchored(&mask) {
-        return Err(format!("match needs {FIXED_RUN} fixed bytes in a row"));
+        return Err(Refusal::MatchUnanchored);
     }
     let replace = hex(patch["replace"].as_str().unwrap_or_default())
         .filter(|(_, mask)| mask.iter().all(|&known| known))
-        .ok_or("replace is not hex bytes")?
+        .ok_or(Refusal::ReplaceNotHex)?
         .0;
     if replace.len() > needle.len() {
-        return Err("replace is longer than match".to_owned());
+        return Err(Refusal::ReplaceLongerThanMatch);
     }
-    let mut found = image.code().ok_or("no code section")?.find_masked(&needle, &mask);
+    let mut found = image.code().ok_or(Refusal::NoCodeSection)?.find_masked(&needle, &mask);
     if let Some(text) = patch["find"].as_str() {
         let functions = functions(image, text)?;
         // A run of four ?? is taken as a rip relative operand ending the instruction.
@@ -210,11 +247,11 @@ fn locate(image: &Image, patch: &Value, taken: &[Range]) -> Result<Site, String>
         });
     }
     let [addr] = found[..] else {
-        return Err(format!("match found {} times", found.len()));
+        return Err(Refusal::MatchFound { times: found.len() });
     };
     let original = image
         .read(addr, replace.len())
-        .ok_or("match is outside the image")?
+        .ok_or(Refusal::MatchOutsideImage)?
         .to_vec();
     Ok(Site {
         addr,
@@ -319,7 +356,7 @@ mod tests {
 
     use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 
-    use super::{anchored, functions, hex, locate, owner, Patched, Site};
+    use super::{anchored, functions, hex, locate, owner, Patched, Refusal, Site};
     use crate::utils::image::Image;
     use crate::utils::pins::{Byte, Pins};
 
@@ -329,8 +366,11 @@ mod tests {
         let image = Image::new(0, 0);
         for weak in ["??", "E8 ?? ?? ?? ??", "48 8B ?? 05 ?? 90 90 90"] {
             let patch = json!({ "match": { "windows": weak, "linux": weak, "macos": weak }, "replace": "90" });
-            let refused = locate(&image, &patch, &[]).err().unwrap();
-            assert_eq!(refused, "match needs 4 fixed bytes in a row", "{weak}");
+            assert_eq!(
+                locate(&image, &patch, &[]).err(),
+                Some(Refusal::MatchUnanchored),
+                "{weak}"
+            );
         }
     }
 
@@ -410,7 +450,8 @@ mod tests {
         let start = image
             .function_start(site.addr)
             .ok_or("the site is outside every function")?;
-        let mut loads: Vec<usize> = functions(image, text)?
+        let mut loads: Vec<usize> = functions(image, text)
+            .map_err(|refusal| refusal.to_string())?
             .into_iter()
             .flat_map(|function| image.lea_refs(function))
             .filter(|&load| image.function_start(load) == Some(start))
@@ -580,7 +621,7 @@ mod tests {
                     match locate(&image, &patch, &[]) {
                         Ok(site) => Some((patch, site)),
                         Err(err) => {
-                            assert_eq!(err, "find string not in this build", "{variable}");
+                            assert_eq!(err, Refusal::AbsentFind, "{variable}");
                             None
                         }
                     }
@@ -599,13 +640,12 @@ mod tests {
             drop(pins);
 
             let taken = [(site.addr, site.replace.len())];
-            let refused = locate(&image, &patch, &taken).err().unwrap();
-            let at = format!("{:#x}", site.addr);
             assert_eq!(
-                refused,
-                format!("another plugin declares a patch in this code at {at}"),
+                locate(&image, &patch, &taken).err(),
+                Some(Refusal::Taken { at: site.addr }),
                 "{variable}"
             );
+            let at = format!("{:#x}", site.addr);
 
             let bytes: Vec<String> = image
                 .read(site.addr - 1, 16)

@@ -214,6 +214,7 @@ native_plugins.volume_booster.amplitude_sites = 2
 native_plugins.volume_booster.perceptual_sites = 3
 notrack.gate = 0xac53bbe
 notrack.tracker = 0xac557d8
+notrack.tracker_arguments = 9
 profile_sections.about_div = 0xce0ff1d
 profile_sections.card_user_offset = 0x27c0
 profile_sections.popout_any = 0xcdc8384

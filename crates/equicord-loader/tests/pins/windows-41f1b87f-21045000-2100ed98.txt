@@ -167,6 +167,7 @@ notifications.toast_path.2 = 0x9e4e430
 notifications.toast_path.count = 3
 notrack.gate = 0xd9307c5
 notrack.tracker = 0xd9299e7
+notrack.tracker_arguments = 9
 rest.defaults.store.end = 0xb5280f7 # by hand
 rest.defaults.store.start = 0xb52801d # by hand
 rest.defaults.store.written_bytes = 178

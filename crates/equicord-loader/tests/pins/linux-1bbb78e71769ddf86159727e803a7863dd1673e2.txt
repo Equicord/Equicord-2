@@ -1,0 +1,5 @@
+# Locator pins for linux build 1bbb78e71769ddf86159727e803a7863dd1673e2.
+# Written by the loader tests with EQUICORD_UPDATE_PINS=1, review the diff.
+notrack.gate = 0x16ef027e
+notrack.tracker = 0x16eeb24c
+notrack.tracker_arguments = 13

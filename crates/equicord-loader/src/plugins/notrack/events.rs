@@ -19,8 +19,27 @@ thread_local! {
 type Gate = extern "C-unwind" fn(usize, *const u8, usize) -> bool;
 #[cfg(not(target_arch = "aarch64"))]
 type Track = extern "C-unwind" fn(usize, usize, usize, *const u8, usize, *const u64, usize, usize, usize) -> usize;
+#[cfg(not(target_arch = "aarch64"))]
+type TrackWithSource =
+    extern "C-unwind" fn(usize, usize, usize, *const u8, usize, *const u64, usize, usize, usize, usize, usize) -> usize;
+#[cfg(not(target_arch = "aarch64"))]
+type TrackThirteen = extern "C-unwind" fn(
+    usize,
+    usize,
+    usize,
+    *const u8,
+    usize,
+    *const u64,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> usize;
 const GATE_ARGUMENTS: usize = 3;
-const TRACK_ARGUMENTS: usize = 9;
+const WRAPPER_ARGUMENTS: usize = 9;
 
 // The properties are a serde_json Value with preserve_order. An Object keeps its entries
 // Vec at +0, the other variants store 1 << 63 | variant there. An entry is 0x68 bytes:
@@ -58,6 +77,14 @@ fn blocked(name: &[u8], properties: Option<*const u64>) -> bool {
     }
 }
 
+fn skip_if_blocked(name: *const u8, len: usize, properties: *const u64) {
+    // SAFETY: the event name is a &str.
+    SKIP_NEXT.set(blocked(
+        unsafe { std::slice::from_raw_parts(name, len) },
+        Some(properties),
+    ));
+}
+
 extern "C-unwind" fn gate_detour(analytics: usize, name: *const u8, len: usize) -> bool {
     // SAFETY: the event name is a &str.
     if SKIP_NEXT.take() || blocked(unsafe { std::slice::from_raw_parts(name, len) }, None) {
@@ -81,15 +108,76 @@ extern "C-unwind" fn track_detour(
     b: usize,
     c: usize,
 ) -> usize {
-    // The tracker asks the gate before anything else, so it reads this skip.
-    // SAFETY: the event name is a &str.
-    SKIP_NEXT.set(blocked(
-        unsafe { std::slice::from_raw_parts(name, len) },
-        Some(properties),
-    ));
+    skip_if_blocked(name, len, properties);
     // SAFETY: set before the entry is patched.
     let original: Track = unsafe { std::mem::transmute(TRACK_TRAMP.load(Ordering::Acquire)) };
     original(out, analytics, flag, name, len, properties, a, b, c)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+extern "C-unwind" fn track_with_source_detour(
+    out: usize,
+    analytics: usize,
+    flag: usize,
+    name: *const u8,
+    len: usize,
+    properties: *const u64,
+    a: usize,
+    b: usize,
+    c: usize,
+    source: usize,
+    source_len: usize,
+) -> usize {
+    skip_if_blocked(name, len, properties);
+    // SAFETY: set before the entry is patched.
+    let original: TrackWithSource = unsafe { std::mem::transmute(TRACK_TRAMP.load(Ordering::Acquire)) };
+    original(out, analytics, flag, name, len, properties, a, b, c, source, source_len)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+extern "C-unwind" fn track_thirteen_detour(
+    out: usize,
+    analytics: usize,
+    flag: usize,
+    name: *const u8,
+    len: usize,
+    properties: *const u64,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+    g: usize,
+) -> usize {
+    skip_if_blocked(name, len, properties);
+    // SAFETY: set before the entry is patched.
+    let original: TrackThirteen = unsafe { std::mem::transmute(TRACK_TRAMP.load(Ordering::Acquire)) };
+    original(out, analytics, flag, name, len, properties, a, b, c, d, e, f, g)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn tracker_detour(arguments: usize) -> Result<usize, String> {
+    match arguments {
+        9 => Ok(track_detour as *const () as usize),
+        11 => Ok(track_with_source_detour as *const () as usize),
+        13 => Ok(track_thirteen_detour as *const () as usize),
+        _ => Err(format!(
+            "notrack: event tracker takes {arguments} arguments, not 9, 11 or 13"
+        )),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn tracker_detour(arguments: usize) -> Result<usize, String> {
+    match arguments {
+        8 => Ok(eq_track_entry as *const () as usize),
+        _ => Err(format!(
+            "notrack: event tracker takes {arguments} arguments, the arm64 detour forwards 8"
+        )),
+    }
 }
 
 // On AArch64, the 8 non-sret arguments arrive in x0..x7 and indirect return `out` arrives in x8.
@@ -123,17 +211,20 @@ extern "C-unwind" fn eq_track_detour(out: *mut u8, args: *const [usize; 8]) -> c
     let name = args[2] as *const u8;
     let len = args[3];
     let properties = args[4] as *const u64;
-    // SAFETY: the event name is a &str and properties is a live serde_json Value.
-    SKIP_NEXT.set(blocked(
-        unsafe { std::slice::from_raw_parts(name, len) },
-        Some(properties),
-    ));
+    skip_if_blocked(name, len, properties);
     let tramp = TRACK_TRAMP.load(Ordering::Acquire);
     // SAFETY: set before the entry is patched, preserving x8 (`out`) and x0..x7.
     unsafe { crate::utils::arm64::call_sret(tramp, out, args) }
 }
 
-fn locate(image: &Image) -> Result<[usize; 2], String> {
+#[derive(Debug)]
+struct Hooks {
+    gate: usize,
+    track: usize,
+    arguments: usize,
+}
+
+fn locate(image: &Image) -> Result<Hooks, String> {
     let unique = |name: &str, mut found: Vec<usize>| {
         found.sort_unstable();
         found.dedup();
@@ -189,42 +280,60 @@ fn locate(image: &Image) -> Result<[usize; 2], String> {
             .filter(|&function| calls(function).contains(&gate))
             .collect(),
     )?;
+    let sret = usize::from(image.arm64);
+    let asks_gate = |target: usize| {
+        let called = calls(target);
+        if called.contains(&gate) {
+            return Some(target);
+        }
+        let mut reaching: Vec<usize> = called
+            .into_iter()
+            .filter(|&inner| calls(inner).contains(&gate))
+            .collect();
+        reaching.sort_unstable();
+        reaching.dedup();
+        let [inner] = reaching[..] else {
+            return None;
+        };
+        arguments::forwards(image, target, WRAPPER_ARGUMENTS - sret)
+            .is_ok()
+            .then_some(inner)
+    };
     let track = unique(
         "event tracker",
         calls(launch)
             .into_iter()
-            .filter(|&target| target != gate && calls(target).contains(&gate))
+            .filter(|&target| target != gate && image.function_start(target) == Some(target))
+            .filter_map(asks_gate)
             .collect(),
     )?;
-    // On AArch64, `out` is in x8 rather than counted among the 8 GP arg registers x0..x7.
-    let track_args = if image.arm64 { TRACK_ARGUMENTS - 1 } else { TRACK_ARGUMENTS };
-    for (what, target, forwarded) in [
-        ("event gate", gate, GATE_ARGUMENTS),
-        ("event tracker", track, track_args),
-    ] {
-        arguments::forwards(image, target, forwarded)
-            .map_err(|refusal| refusal.describe(&format!("notrack: {what}")))?;
-    }
-    Ok([gate, track])
+    arguments::forwards(image, gate, GATE_ARGUMENTS).map_err(|refusal| refusal.describe("notrack: event gate"))?;
+    let read = arguments::count(image, track).map_err(|refusal| refusal.describe("notrack: event tracker"))?;
+    Ok(Hooks {
+        gate,
+        track,
+        arguments: read + sret,
+    })
 }
 
 pub fn install(image: &Image) -> String {
-    let [gate, track] = match locate(image) {
+    let Hooks { gate, track, arguments } = match locate(image) {
         Ok(found) => found,
         Err(err) => return err,
     };
-    #[cfg(not(target_arch = "aarch64"))]
-    let track_entry = track_detour as *const () as usize;
-    #[cfg(target_arch = "aarch64")]
-    let track_entry = eq_track_entry as *const () as usize;
-    // SAFETY: both start functions with the ABIs above, and Phoenix has not started yet.
+    let track_entry = match tracker_detour(arguments - usize::from(image.arm64)) {
+        Ok(entry) => entry,
+        Err(err) => return err,
+    };
+    // SAFETY: both start functions with the ABIs above, the tracker's detour forwards as many arguments as it
+    // reads, and Phoenix has not started yet.
     match unsafe {
         Hook::install_all(&[
             (gate, gate_detour as *const () as usize, &GATE_TRAMP),
             (track, track_entry, &TRACK_TRAMP),
         ])
     } {
-        Ok(()) => format!("notrack: event gate hooked at {gate:#x}, tracker at {track:#x}"),
+        Ok(()) => format!("notrack: event gate hooked at {gate:#x}, tracker at {track:#x} with {arguments} arguments"),
         Err((_, err)) => format!("notrack: {err}"),
     }
 }
@@ -232,7 +341,7 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use crate::utils::image::testing::load;
-    use crate::utils::pins::Pins;
+    use crate::utils::pins::{Count, Pins};
 
     #[test]
     fn locates_the_event_gate() {
@@ -240,11 +349,13 @@ mod tests {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
-            let [gate, track] = super::locate(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
+            let super::Hooks { gate, track, arguments } =
+                super::locate(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
             assert_ne!(gate, track, "{variable}");
             let mut pins = Pins::open(&image, "notrack");
             pins.address("gate", gate);
             pins.address("tracker", track);
+            pins.pin("tracker_arguments", Count(arguments));
         }
     }
 }

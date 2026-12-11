@@ -1363,14 +1363,18 @@ pub fn check(
     compare(read(code, start, abi, probe)?, forwarded, abi)
 }
 
-// Up to the ABI's register count this only proves the target reads no stack argument.
-pub fn forwards(image: &Image, target: usize, forwarded: usize) -> Result<(), Refusal> {
+pub fn count(image: &Image, target: usize) -> Result<usize, Refusal> {
     let abi = abi(image)?;
     let (start, end) = image
         .function_bounds(target)
         .filter(|&(start, _)| start == target)
         .ok_or(Refusal::NotAFunctionStart(target))?;
-    compare(slots(image, abi, start, end, TAIL_HOPS)?, forwarded, abi)
+    slots(image, abi, start, end, TAIL_HOPS)
+}
+
+// Up to the ABI's register count this only proves the target reads no stack argument.
+pub fn forwards(image: &Image, target: usize, forwarded: usize) -> Result<(), Refusal> {
+    compare(count(image, target)?, forwarded, abi(image)?)
 }
 
 fn slots(image: &Image, abi: Abi, start: usize, end: usize, hops: usize) -> Result<usize, Refusal> {

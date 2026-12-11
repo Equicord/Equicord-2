@@ -1,0 +1,5 @@
+# Locator pins for macos build 1cc20b1c717f374ea42668d86f6e5de6.
+# Written by the loader tests with EQUICORD_UPDATE_PINS=1, review the diff.
+notrack.gate = 0x92725f8
+notrack.tracker = 0x926f310
+notrack.tracker_arguments = 13

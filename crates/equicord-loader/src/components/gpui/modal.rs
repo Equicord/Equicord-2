@@ -2056,18 +2056,23 @@ fn prepare_avatars_arm64(image: &Image) -> Result<Avatars, String> {
 // reads it right after the getter.
 fn prepare_profile(image: &Image, api: usize) -> Result<Profile, String> {
     let sites = image.column_refs(b"nav/profile/render.rs", 47);
-    choose(sites, Survivors::One, |site| profile_at(image, api, site)).named("profile card")
+    if image.arm64 {
+        return choose(sites, Survivors::One, |site| profile_at_arm64(image, api, site)).named("profile card");
+    }
+    let mut cards = Vec::new();
+    for site in sites {
+        let (start, end) = image
+            .function_bounds(site)
+            .ok_or("profile render function has no unwind info")?;
+        cards.extend(direct_calls(image, start, end - start, false)?);
+    }
+    cards.sort_unstable();
+    cards.dedup();
+    choose(cards, Survivors::One, |card| profile_at(image, api, card)).named("profile card")
 }
 
-fn profile_at(image: &Image, api: usize, site: usize) -> Result<Profile, String> {
-    if image.arm64 {
-        return profile_at_arm64(image, api, site);
-    }
-    let calls = direct_calls(image, site, 0x50, false)?;
-    let [_, card, ..] = calls.as_slice() else {
-        return Err("profile card calls missing".to_owned());
-    };
-    let [context] = direct_calls(image, *card, 0x80, true)?[..] else {
+fn profile_at(image: &Image, api: usize, card: usize) -> Result<Profile, String> {
+    let [context] = direct_calls(image, card, 0x80, true)?[..] else {
         return Err("profile context missing".to_owned());
     };
     let (args, _) = abi(image);

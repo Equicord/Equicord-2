@@ -234,6 +234,11 @@ pub fn enable_local() {
     LOCAL_READY.store(true, Ordering::Relaxed);
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub fn local_waits() -> bool {
+    LOCAL_PENDING.load(Ordering::Acquire)
+}
+
 #[cfg(test)]
 pub fn reset_local() {
     LOCAL.lock().unwrap_or_else(|err| err.into_inner()).clear();

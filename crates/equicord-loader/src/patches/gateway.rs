@@ -201,7 +201,8 @@ extern "C" fn eq_gateway_deadline_detour(session: *mut u8, next: *mut [u64; 2]) 
     let [some, at] = found;
     let at = match (some, NOW.load(Ordering::Relaxed)) {
         (0, _) | (_, 0) => at,
-        (_, now) => at.min(now.saturating_add(LOCAL_WAKE)),
+        (_, now) if gateway::local_waits() => at.min(now.saturating_add(LOCAL_WAKE)),
+        _ => at,
     };
     // SAFETY: next is the pair of stack slots the entry reserved.
     unsafe { *next = [some, at] };
@@ -670,9 +671,9 @@ impl Woken {
             Woken::Tick { tick, refusal } => format!(
                 "local events wait for the session tick or the next frame (tick at {tick:#x}, deadline not hooked: {refusal})"
             ),
-            Woken::Deadline { tick, deadline } => {
-                format!("local events land within {LOCAL_WAKE} ms (tick at {tick:#x}, deadline at {deadline:#x})")
-            }
+            Woken::Deadline { tick, deadline } => format!(
+                "local events wait for the session tick or the next frame, a sleep that starts with one waiting ends within {LOCAL_WAKE} ms (tick at {tick:#x}, deadline at {deadline:#x})"
+            ),
         }
     }
 }
@@ -1135,6 +1136,10 @@ pub fn install(image: &Image) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "aarch64"))]
+    use crate::api::gateway;
+    #[cfg(not(target_arch = "aarch64"))]
+    use crate::api::settings_model::tests::LOCK;
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Address, Count, Pins};
 
@@ -1231,11 +1236,29 @@ mod tests {
     #[cfg(not(target_arch = "aarch64"))]
     #[test]
     fn the_deadline_entry_forwards_the_session_and_returns_the_tag_and_the_time() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        gateway::reset_local();
         assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 0), [1, 100_000]);
         assert_eq!(next_deadline(eq_test_deadline_none, &100_000, 0), [0, 77]);
         assert_eq!(next_deadline(eq_test_deadline_none, &100_000, 1000), [0, 77]);
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn the_deadline_is_pulled_in_only_while_a_local_event_waits() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        gateway::reset_local();
+        gateway::enable_local();
+        assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 1000), [1, 100_000]);
+        gateway::dispatch_local("TYPING_START", "{}").unwrap();
         assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 1000), [1, 1500]);
         assert_eq!(next_deadline(eq_test_deadline_some, &1200, 1000), [1, 1200]);
+        assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 0), [1, 100_000]);
+        assert_eq!(next_deadline(eq_test_deadline_none, &100_000, 1000), [0, 77]);
+        assert!(gateway::inbound(br#"{"t":"TEST_EVENT","s":7,"op":0,"d":{}}"#).is_none());
+        assert_eq!(gateway::local_frames().len(), 1);
+        assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 1000), [1, 100_000]);
+        gateway::reset_local();
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -1260,7 +1283,7 @@ mod tests {
                 deadline: 0x2000,
             }
             .describe(),
-            "local events land within 500 ms (tick at 0x1000, deadline at 0x2000)"
+            "local events wait for the session tick or the next frame, a sleep that starts with one waiting ends within 500 ms (tick at 0x1000, deadline at 0x2000)"
         );
     }
 

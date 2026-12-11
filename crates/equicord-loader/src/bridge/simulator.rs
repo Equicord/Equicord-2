@@ -236,7 +236,7 @@ impl PhoenixMirror {
     #[allow(dead_code)]
     fn send_gateway(&mut self, op: u8, d: Value) -> Option<Value> {
         let wire = json!({ "op": op, "d": d }).to_string();
-        let Some(dispatch) = gateway::outbound(wire.as_bytes()) else {
+        let Some(dispatch) = gateway::outbound(wire.as_bytes(), gateway::Drops::Honored) else {
             return Some(json!({ "op": op, "d": d }));
         };
         let out = match &dispatch.verdict {

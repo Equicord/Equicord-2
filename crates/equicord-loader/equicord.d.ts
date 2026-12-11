@@ -199,7 +199,9 @@ declare namespace Equicord {
         gatewayBefore?: Record<string, Interceptor>;
         /** Outbound gateway observers keyed by opcode name/number (e.g. "PRESENCE_UPDATE", "VOICE_STATE_UPDATE", "IDENTIFY", "*"). */
         gatewaySend?: Record<string, (data: any, frame: OutboundGatewayFrame) => void>;
-        /** Outbound gateway interceptors keyed by opcode name/number. Return modified data, false to drop, or void. */
+        /** Outbound gateway interceptors keyed by opcode name/number. Return modified data, false to drop, or void.
+         * A drop only works on builds whose send queue is hooked. Elsewhere the frame is still sent and the log says so
+         * once per opcode. */
         gatewaySendBefore?: Record<string, (data: any, frame: OutboundGatewayFrame) => any | false>;
         /** Runs before a message is sent. Change message.content to rewrite it, return { cancel: true } to stop it. */
         onBeforeMessageSend?(channelId: string, message: Equicord.OutgoingMessage): void | Equicord.Cancel;
@@ -658,7 +660,9 @@ declare const equicord: {
     readonly gateway: {
         on(event: string, handler: Equicord.Listener): () => void;
         before(event: string, handler: Equicord.Interceptor): () => void;
-        /** Intercepts outgoing Discord Gateway frames (IDENTIFY, PRESENCE_UPDATE, VOICE_STATE_UPDATE, etc.). */
+        /** Intercepts outgoing Discord Gateway frames (IDENTIFY, PRESENCE_UPDATE, VOICE_STATE_UPDATE, etc.). Returning
+         * false drops the frame only on builds whose send queue is hooked. Elsewhere it is still sent and the log says
+         * so once per opcode. */
         beforeSend(
             opOrName: string | number,
             handler: (data: any, frame: Equicord.OutboundGatewayFrame) => any | false,

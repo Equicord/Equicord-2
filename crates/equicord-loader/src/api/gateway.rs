@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -548,6 +548,27 @@ pub enum OutboundVerdict {
     Drop,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drops {
+    Honored,
+    Unavailable,
+}
+
+static DROPS_REFUSED: Mutex<BTreeSet<u8>> = Mutex::new(BTreeSet::new());
+
+fn refuse_drop(op: u8, name: &str) {
+    if DROPS_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).insert(op) {
+        log(&format!(
+            "gateway: a plugin asked to drop {name} (op {op}), which the outbound hook of this build cannot do, so it was sent"
+        ));
+    }
+}
+
+#[cfg(test)]
+pub fn drop_refused(op: u8) -> bool {
+    DROPS_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).contains(&op)
+}
+
 pub struct OutboundDispatch {
     event: String,
     payload: String,
@@ -574,7 +595,7 @@ pub fn outbound_op(bytes: &[u8]) -> Option<u8> {
 
 // Runs outbound before/after handlers on a JSON wire frame `{"op":N,"d":...}`.
 // None means nobody listens to outbound frames for this op.
-pub fn outbound(frame: &[u8]) -> Option<OutboundDispatch> {
+pub fn outbound(frame: &[u8], drops: Drops) -> Option<OutboundDispatch> {
     if !has_outbound_listeners() {
         return None;
     }
@@ -597,6 +618,7 @@ pub fn outbound(frame: &[u8]) -> Option<OutboundDispatch> {
             Handler::After(handler) => after.push(handler),
             Handler::Before(handler) => match handler(&key, &make_payload(&current_d)) {
                 Verdict::Pass => {}
+                Verdict::Drop if drops == Drops::Unavailable => refuse_drop(op, name),
                 Verdict::Drop => {
                     return Some(OutboundDispatch {
                         event: key,
@@ -824,7 +846,7 @@ mod tests {
     fn outbound_frames_rewrite_drop_and_observe() {
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let wire = br#"{"op":3,"d":{"status":"online","activities":[],"afk":false}}"#;
-        assert!(outbound(wire).is_none());
+        assert!(outbound(wire, Drops::Honored).is_none());
 
         let owner = Owner::new();
         let seen = Arc::new(Mutex::new(String::new()));
@@ -838,7 +860,7 @@ mod tests {
             *sink.lock().unwrap() = data.to_owned();
         });
 
-        let dispatch = outbound(wire).unwrap();
+        let dispatch = outbound(wire, Drops::Honored).unwrap();
         let OutboundVerdict::Replace(rewritten) = &dispatch.verdict else {
             panic!("expected Replace");
         };
@@ -852,10 +874,47 @@ mod tests {
 
         remove(id_before);
         let id_drop = before(owner, "equicord:out:PRESENCE_UPDATE", |_, _| Verdict::Drop);
-        let dropped = outbound(wire).unwrap();
+        let dropped = outbound(wire, Drops::Honored).unwrap();
         assert!(matches!(dropped.verdict, OutboundVerdict::Drop));
+        seen.lock().unwrap().clear();
+        dropped.finish();
+        assert_eq!(*seen.lock().unwrap(), "");
         remove(id_drop);
         remove(id_after);
-        assert!(outbound(wire).is_none());
+        assert!(outbound(wire, Drops::Honored).is_none());
+    }
+
+    #[test]
+    fn a_drop_the_hook_cannot_do_is_refused_by_name_and_the_frame_counts_as_sent() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let wire = br#"{"op":18,"d":{"type":"guild","guild_id":"1","channel_id":"2"}}"#;
+        let owner = Owner::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let ids = [
+            before(owner, "equicord:out:STREAM_CREATE", |_, _| Verdict::Drop),
+            before(Owner::new(), "equicord:out:STREAM_CREATE", |_, data| {
+                Verdict::Replace(data.replace(r#""channel_id":"2""#, r#""channel_id":"3""#))
+            }),
+            after(owner, "equicord:out:STREAM_CREATE", move |_, data| {
+                sink.lock().unwrap().push(data.to_owned())
+            }),
+        ];
+        assert!(!drop_refused(18));
+        let dispatch = outbound(wire, Drops::Unavailable).unwrap();
+        assert!(drop_refused(18));
+        let OutboundVerdict::Replace(sent) = &dispatch.verdict else {
+            panic!("expected the frame to go out as the next handler left it");
+        };
+        assert_eq!(
+            sent,
+            r#"{"d":{"type":"guild","guild_id":"1","channel_id":"3"},"op":18}"#
+        );
+        dispatch.finish();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [r#"{"op":18,"name":"STREAM_CREATE","d":{"type":"guild","guild_id":"1","channel_id":"3"}}"#]
+        );
+        ids.into_iter().for_each(remove);
     }
 }

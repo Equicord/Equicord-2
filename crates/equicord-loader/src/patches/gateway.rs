@@ -14,7 +14,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, Instruction, OpKind, Register};
 #[cfg(not(target_arch = "aarch64"))]
 use iced_x86::{FlowControl, Mnemonic};
 
-use crate::api::gateway::{self, OutboundVerdict};
+use crate::api::gateway::{self, Drops, OutboundVerdict};
 use crate::log;
 use crate::utils::arguments::{self, Abi};
 use crate::utils::arm64::{self, Addressing, Ins};
@@ -51,7 +51,6 @@ static LOCAL_REFUSED: AtomicBool = AtomicBool::new(false);
 
 static OUT_PUSH_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static QUEUE_HOOKED: AtomicBool = AtomicBool::new(false);
-static DROP_REFUSED: AtomicBool = AtomicBool::new(false);
 static OUT_ENCODE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static EVENTS_PUSH: AtomicUsize = AtomicUsize::new(0);
 static PHOENIX_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -297,7 +296,7 @@ extern "C-unwind" fn push_fg_detour(queue: *mut u8, text: *mut [usize; 3]) {
     }
     // SAFETY: `text` is a valid Phoenix `String` being pushed into `SendQueue`.
     let bytes = unsafe { phoenix_string_bytes(text) };
-    let Some(dispatch) = catch_unwind(|| gateway::outbound(bytes)).ok().flatten() else {
+    let Some(dispatch) = catch_unwind(|| gateway::outbound(bytes, Drops::Honored)).ok().flatten() else {
         original(queue, text);
         unsafe { drain_into_push_fg(queue, original) };
         return;
@@ -339,9 +338,6 @@ fn should_intercept_at_encode(bytes: &[u8]) -> bool {
 unsafe fn rewrite_at_encode(text: *mut [usize; 3], verdict: &OutboundVerdict) {
     match verdict {
         OutboundVerdict::Replace(next) => replace_phoenix_string(text, next),
-        OutboundVerdict::Drop if !DROP_REFUSED.swap(true, Ordering::Relaxed) => {
-            log("gateway: a plugin asked to drop an outbound frame, which the encoder hook cannot do");
-        }
         OutboundVerdict::Drop | OutboundVerdict::Pass => {}
     }
 }
@@ -376,7 +372,10 @@ extern "C-unwind" fn eq_gateway_encode_detour(
     if !should_intercept_at_encode(bytes) {
         return call();
     }
-    let Some(dispatch) = catch_unwind(|| gateway::outbound(bytes)).ok().flatten() else {
+    let Some(dispatch) = catch_unwind(|| gateway::outbound(bytes, Drops::Unavailable))
+        .ok()
+        .flatten()
+    else {
         return call();
     };
     // SAFETY: `text` is the String the encoder is about to send, and install set the allocator and the drop.
@@ -398,7 +397,10 @@ extern "C-unwind" fn encode_detour(out: *mut u8, session: *const u8, text: *mut 
     if !should_intercept_at_encode(bytes) {
         return original(out, session, text);
     }
-    let Some(dispatch) = catch_unwind(|| gateway::outbound(bytes)).ok().flatten() else {
+    let Some(dispatch) = catch_unwind(|| gateway::outbound(bytes, Drops::Unavailable))
+        .ok()
+        .flatten()
+    else {
         return original(out, session, text);
     };
     // SAFETY: `text` is the String the encoder is about to send, and install set the allocator and the drop.
@@ -1259,6 +1261,49 @@ mod tests {
         assert_eq!(gateway::local_frames().len(), 1);
         assert_eq!(next_deadline(eq_test_deadline_some, &100_000, 1000), [1, 100_000]);
         gateway::reset_local();
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    static ENCODED: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+    #[cfg(not(target_arch = "aarch64"))]
+    extern "C-unwind" fn counting_encode(out: *mut u8, _session: *const u8, text: *mut [usize; 3]) -> *mut u8 {
+        // SAFETY: the test passes a live String shape.
+        let sent = unsafe { super::phoenix_string_bytes(text) }.to_vec();
+        ENCODED.lock().unwrap().push(sent);
+        out
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn a_drop_at_the_encoder_still_sends_the_frame_and_runs_the_after_handlers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::OUT_ENCODE_TRAMP.store(counting_encode as *const () as usize, Ordering::Release);
+        ENCODED.lock().unwrap().clear();
+        let owner = gateway::Owner::new();
+        let observed = Arc::new(AtomicUsize::new(0));
+        let sink = observed.clone();
+        let ids = [
+            gateway::before(owner, "equicord:out:VOICE_STATE_UPDATE", |_, _| gateway::Verdict::Drop),
+            gateway::after(owner, "equicord:out:VOICE_STATE_UPDATE", move |_, _| {
+                sink.fetch_add(1, Ordering::Relaxed);
+            }),
+        ];
+        let wire = br#"{"op":4,"d":{"guild_id":"1","channel_id":"2","self_mute":false,"self_deaf":false}}"#;
+        let mut text = [wire.len(), wire.as_ptr() as usize, wire.len()];
+        let mut out = 0u8;
+        for _ in 0..2 {
+            assert_eq!(
+                super::encode_detour(&mut out, std::ptr::null(), &mut text),
+                &raw mut out
+            );
+        }
+        ids.into_iter().for_each(gateway::remove);
+        assert_eq!(*ENCODED.lock().unwrap(), [wire.to_vec(), wire.to_vec()]);
+        assert_eq!(observed.load(Ordering::Relaxed), 2);
+        assert!(gateway::drop_refused(4));
     }
 
     #[cfg(not(target_arch = "aarch64"))]

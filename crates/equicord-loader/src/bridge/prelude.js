@@ -668,16 +668,38 @@
         message: (channelId, messageId) => queryStore("message", String(channelId), String(messageId)),
     });
 
-    const sendBotMessage = (_channelId, opts) => {
+    const sendBotMessage = (channelId, opts) => {
         const title = typeof opts === "string" ? "" : (opts?.title ?? "");
         let body = typeof opts === "string" ? opts : (opts?.content ?? "");
-        if (!body && opts && Array.isArray(opts.embeds) && opts.embeds.length > 0) {
-            const e = opts.embeds[0];
+        const embeds = opts && Array.isArray(opts.embeds) ? opts.embeds : [];
+        if (!body && embeds.length > 0) {
+            const e = embeds[0];
             const parts = [e?.title, e?.description].filter(Boolean);
             body = parts.join(" — ");
         }
         const text = title && body ? `${title}: ${body}` : (body || title);
-        if (text) native.showToast?.(text);
+        if (!text) return;
+        const guildId = channelId == null ? undefined : stores.channel(String(channelId))?.guild_id;
+        const error = channelId == null ? "no channel" : host.dispatch("MESSAGE_CREATE", JSON.stringify({
+            id: String((BigInt(Date.now()) - 1420070400000n) << 22n),
+            channel_id: String(channelId),
+            ...guildId && { guild_id: guildId },
+            type: 0,
+            content: text,
+            flags: 64,
+            timestamp: new Date().toISOString(),
+            edited_timestamp: null,
+            tts: false,
+            mention_everyone: false,
+            mentions: [],
+            mention_roles: [],
+            attachments: [],
+            embeds,
+            components: [],
+            pinned: false,
+            author: { id: "1", username: "Equicord", discriminator: "0000", global_name: null, avatar: null, bot: true },
+        }));
+        if (error) native.showToast?.(text);
     };
 
     const registeredCommands = new Map();
@@ -812,6 +834,10 @@
             onSend: (opOrName, handler) => listen("after")(outboundKey(opOrName), frame => {
                 handler(frame.d, frame);
             }),
+            dispatch(event, data) {
+                const error = host.dispatch(String(event), JSON.stringify(data));
+                if (error) throw new Error(error);
+            },
             send(op, d = null) {
                 const res = JSON.parse(host.sendGateway(Number(op) | 0, JSON.stringify(d === undefined ? null : d)));
                 if (res.error !== undefined) throw new Error(res.error);

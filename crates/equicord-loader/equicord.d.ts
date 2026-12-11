@@ -668,6 +668,11 @@ declare const equicord: {
             opOrName: string | number,
             handler: (data: any, frame: Equicord.OutboundGatewayFrame) => void,
         ): () => void;
+        /** Hands Phoenix an event as if the gateway had sent it, so its stores and the UI take it. It lands within half a
+         * second, or with the next frame Phoenix gets when the session tick is not hooked. Only MESSAGE_CREATE,
+         * MESSAGE_UPDATE, MESSAGE_DELETE, MESSAGE_DELETE_BULK, MESSAGE_REACTION_ADD, MESSAGE_REACTION_REMOVE, TYPING_START
+         * and PRESENCE_UPDATE. Throws when local events are not available or 64 events are already waiting. */
+        dispatch(event: string, data: Record<string, any>): void;
         /** Queues an outgoing Discord Gateway frame `{"op": op, "d": d}` to send on the live session. */
         send(op: number, d?: any): void;
     };
@@ -691,7 +696,8 @@ declare const equicord: {
         onBeforeEdit(
             handler: (channelId: string, messageId: string, message: Equicord.EditedMessage) => void | Equicord.Cancel,
         ): () => void;
-        /** Delivers an ephemeral local bot/system message in the channel (currently routed via toast). */
+        /** Shows a message only this client sees in the channel, from the bot "Equicord". It goes through
+         * gateway.dispatch, and falls back to a toast where local events are not available. */
         sendBotMessage(channelId: string, message: string | { title?: string; content: string; }): void;
         /** Patches a cached message in shared stores and notifies local MESSAGE_UPDATE listeners. */
         updateMessage(channelId: string, messageId: string, patch: Record<string, any>): boolean;

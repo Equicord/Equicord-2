@@ -15,6 +15,7 @@ devtools.render_branch = 0x5d1efbf
 devtools.resolver = 0x5eb97a5
 gate.access = 0x68a11a1
 gateway.frame_handler = 0xf14d5a0
+gateway_wake.wire_count = 0
 gpui.builders.allocate = 0x1d0934
 gpui.builders.button_new = 0x88167ff
 gpui.builders.div_child = 0xc4601c0

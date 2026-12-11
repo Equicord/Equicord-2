@@ -1,5 +1,9 @@
 # Locator pins for linux build 1bbb78e71769ddf86159727e803a7863dd1673e2.
 # Written by the loader tests with EQUICORD_UPDATE_PINS=1, review the diff.
+gateway.frame_handler = 0x1607d530
+gateway_wake.deadline = 0x1607d040
+gateway_wake.tick = 0x160820f0
+gateway_wake.wire_count = 1
 notrack.gate = 0x16ef027e
 notrack.tracker = 0x16eeb24c
 notrack.tracker_arguments = 13

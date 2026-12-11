@@ -198,6 +198,102 @@ pub fn local(event: &str, data: String) -> Option<Verdict> {
     Some(if changed { Verdict::Replace(data) } else { Verdict::Pass })
 }
 
+pub const LOCAL_EVENTS: [&str; 8] = [
+    "MESSAGE_CREATE",
+    "MESSAGE_UPDATE",
+    "MESSAGE_DELETE",
+    "MESSAGE_DELETE_BULK",
+    "MESSAGE_REACTION_ADD",
+    "MESSAGE_REACTION_REMOVE",
+    "TYPING_START",
+    "PRESENCE_UPDATE",
+];
+const LOCAL_QUEUE: usize = 64;
+
+static LOCAL: Mutex<VecDeque<(&'static str, String)>> = Mutex::new(VecDeque::new());
+static LOCAL_READY: AtomicBool = AtomicBool::new(false);
+static LOCAL_PENDING: AtomicBool = AtomicBool::new(false);
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub fn enable_local() {
+    LOCAL_READY.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub fn reset_local() {
+    LOCAL.lock().unwrap_or_else(|err| err.into_inner()).clear();
+    LOCAL_PENDING.store(false, Ordering::Release);
+    LOCAL_READY.store(false, Ordering::Relaxed);
+    SEQUENCE.store(0, Ordering::Relaxed);
+}
+
+pub fn dispatch_local(event: &str, data: &str) -> Result<(), String> {
+    if !LOCAL_READY.load(Ordering::Relaxed) {
+        return Err("local events are not available, the gateway hook is not installed".to_owned());
+    }
+    let Some(event) = LOCAL_EVENTS.into_iter().find(|known| *known == event) else {
+        return Err(format!("{event} cannot be dispatched locally"));
+    };
+    if !serde_json::from_str::<&RawValue>(data).is_ok_and(|raw| raw.get().starts_with('{')) {
+        return Err("the data must be a JSON object".to_owned());
+    }
+    let mut local = LOCAL.lock().map_err(|_| "local events are not available".to_owned())?;
+    if local.len() >= LOCAL_QUEUE {
+        return Err(format!("{LOCAL_QUEUE} local events are already waiting"));
+    }
+    local.push_back((event, data.to_owned()));
+    LOCAL_PENDING.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub fn local_frames() -> Vec<Vec<u8>> {
+    let sequence = SEQUENCE.load(Ordering::Relaxed);
+    if sequence == 0 || !LOCAL_PENDING.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let Ok(mut local) = LOCAL.lock() else {
+        return Vec::new();
+    };
+    LOCAL_PENDING.store(false, Ordering::Release);
+    local
+        .drain(..)
+        .map(|(event, data)| format!(r#"{{"op":0,"s":{sequence},"t":"{event}","d":{data}}}"#).into_bytes())
+        .collect()
+}
+
+fn peek_sequence(frame: &[u8]) -> Option<u64> {
+    if frame.first() != Some(&b'{') {
+        return None;
+    }
+    let (mut depth, mut i) = (0usize, 0);
+    while i < frame.len() {
+        match frame[i] {
+            b'"' => {
+                let start = i + 1;
+                i = start;
+                while i < frame.len() && frame[i] != b'"' {
+                    i += if frame[i] == b'\\' { 2 } else { 1 };
+                }
+                if depth == 1 && frame.get(start..i) == Some(b"s") && frame.get(i + 1) == Some(&b':') {
+                    let digits = frame[i + 2..].trim_ascii_start();
+                    let end = digits
+                        .iter()
+                        .position(|byte| !byte.is_ascii_digit())
+                        .unwrap_or(digits.len());
+                    return std::str::from_utf8(&digits[..end]).ok()?.parse().ok();
+                }
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 // Zero-allocation top-level JSON field peek for `"t"` (dispatch event name).
 // Returns `Some(Some(name))` when `"t":"EVENT"` is found cleanly, `Some(None)` when `"t":null`
 // (e.g. heartbeats/ACKs), or `None` to fall back to full `serde_json` parsing.
@@ -298,6 +394,11 @@ fn peek_top_level_event(frame: &[u8]) -> Option<Option<&str>> {
 // Runs the before handlers on a JSON frame. None means nobody listens, so the
 // original frame goes through untouched.
 pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
+    if LOCAL_READY.load(Ordering::Relaxed) {
+        if let Some(sequence) = peek_sequence(frame) {
+            SEQUENCE.store(sequence, Ordering::Relaxed);
+        }
+    }
     let entries_empty = ENTRIES_COUNT.load(Ordering::Acquire) == 0;
     if let Some(peeked) = peek_top_level_event(frame) {
         let ev = peeked?;
@@ -538,6 +639,59 @@ mod tests {
         assert!(inbound(br#"{"t":null,"s":null,"op":11,"d":null}"#).is_none());
         assert!(inbound(b"\x83not json").is_none());
         remove(id);
+    }
+
+    #[test]
+    fn local_events_are_checked_and_wait_for_a_sequence_to_repeat() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_local();
+        assert_eq!(
+            dispatch_local("MESSAGE_CREATE", "{}").unwrap_err(),
+            "local events are not available, the gateway hook is not installed"
+        );
+        enable_local();
+        assert_eq!(
+            dispatch_local("READY", "{}").unwrap_err(),
+            "READY cannot be dispatched locally"
+        );
+        for data in ["[]", "{broken", "1"] {
+            assert_eq!(
+                dispatch_local("MESSAGE_CREATE", data).unwrap_err(),
+                "the data must be a JSON object"
+            );
+        }
+        dispatch_local("MESSAGE_CREATE", r#"{"id":"1"}"#).unwrap();
+        assert!(local_frames().is_empty());
+        assert!(inbound(br#"{"t":null,"s":null,"op":11,"d":null}"#).is_none());
+        assert!(local_frames().is_empty());
+        assert!(inbound(FRAME).is_none());
+        let frames = local_frames();
+        assert_eq!(frames.len(), 1);
+        let frame: Value = serde_json::from_slice(&frames[0]).unwrap();
+        assert_eq!(
+            frame,
+            json!({ "op": 0, "s": 7, "t": "MESSAGE_CREATE", "d": { "id": "1" } })
+        );
+        assert!(local_frames().is_empty());
+        for _ in 0..LOCAL_QUEUE {
+            dispatch_local("TYPING_START", "{}").unwrap();
+        }
+        assert_eq!(
+            dispatch_local("TYPING_START", "{}").unwrap_err(),
+            "64 local events are already waiting"
+        );
+        reset_local();
+    }
+
+    #[test]
+    fn the_sequence_is_read_from_the_top_level_only() {
+        assert_eq!(peek_sequence(br#"{"t":"A","s":42,"op":0,"d":{}}"#), Some(42));
+        assert_eq!(peek_sequence(br#"{"op":0,"d":{"s":9,"k":"\"s\":8"},"s":5}"#), Some(5));
+        assert_eq!(peek_sequence(br#"{"t":null,"s":null,"op":11,"d":null}"#), None);
+        assert_eq!(peek_sequence(br#"{"d":{"s":3}}"#), None);
+        assert_eq!(peek_sequence(b"\x83\"s\":1"), None);
+        assert_eq!(peek_sequence(br#"{"s":"#), None);
+        assert_eq!(peek_sequence(br#"{"a":"\"#), None);
     }
 
     #[test]

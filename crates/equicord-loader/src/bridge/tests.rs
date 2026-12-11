@@ -6489,3 +6489,73 @@ equicord.definePlugin({
     settings_model::put("plugins.FinalFiveSlotsTest.events", json!(""));
     plugins::unregister("FinalFiveSlotsTest");
 }
+
+#[test]
+fn local_gateway_dispatch_queues_events_and_bot_messages_fall_back_to_a_toast() {
+    static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut rig = Rig::new();
+    plugins::natives::register("showToast", |args| {
+        TOASTS
+            .lock()
+            .unwrap()
+            .push(args[0].as_str().unwrap_or_default().to_owned());
+        Ok(Value::Null)
+    });
+    TOASTS.lock().unwrap().clear();
+    crate::api::gateway::reset_local();
+    rig.load(
+        "TestLocalDispatchOff",
+        r#"equicord.definePlugin({ start() {
+            equicord.messages.sendBotMessage("110", "first");
+            try {
+                equicord.gateway.dispatch("MESSAGE_DELETE", { id: "5", channel_id: "110" });
+            } catch (e) {
+                equicord.storage.set("error", e.message);
+            }
+        } })"#,
+    );
+    rig.pump();
+    assert_eq!(
+        rig.storage("TestLocalDispatchOff")["error"],
+        "local events are not available, the gateway hook is not installed"
+    );
+    assert_eq!(*TOASTS.lock().unwrap(), ["first"]);
+
+    crate::api::gateway::enable_local();
+    rig.load(
+        "TestLocalDispatchOn",
+        r#"equicord.definePlugin({ start() {
+            try {
+                equicord.gateway.dispatch("READY", {});
+            } catch (e) {
+                equicord.storage.set("error", e.message);
+            }
+            equicord.gateway.dispatch("MESSAGE_DELETE", { id: "5", channel_id: "110" });
+            equicord.messages.sendBotMessage("110", { title: "Note", content: "second" });
+        } })"#,
+    );
+    rig.pump();
+    assert_eq!(
+        rig.storage("TestLocalDispatchOn")["error"],
+        "READY cannot be dispatched locally"
+    );
+    assert!(crate::api::gateway::local_frames().is_empty());
+    let _ = crate::api::gateway::inbound(br#"{"t":"TEST_EVENT","s":7,"op":0,"d":{}}"#);
+    let frames: Vec<Value> = crate::api::gateway::local_frames()
+        .iter()
+        .map(|frame| serde_json::from_slice(frame).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        frames[0],
+        json!({ "op": 0, "s": 7, "t": "MESSAGE_DELETE", "d": { "id": "5", "channel_id": "110" } })
+    );
+    assert_eq!(frames[1]["t"], "MESSAGE_CREATE");
+    assert_eq!(frames[1]["s"], 7);
+    assert_eq!(frames[1]["d"]["channel_id"], "110");
+    assert_eq!(frames[1]["d"]["content"], "Note: second");
+    assert_eq!(frames[1]["d"]["flags"], 64);
+    assert_eq!(frames[1]["d"]["author"]["username"], "Equicord");
+    assert_eq!(*TOASTS.lock().unwrap(), ["first"]);
+    crate::api::gateway::reset_local();
+}

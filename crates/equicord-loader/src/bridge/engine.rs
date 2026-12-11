@@ -621,6 +621,12 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         })?,
     )?;
     host.set(
+        "dispatch",
+        Function::new(ctx.clone(), |event: String, data: String| {
+            crate::api::gateway::dispatch_local(&event, &data).err()
+        })?,
+    )?;
+    host.set(
         "updateMessage",
         Function::new(ctx.clone(), |channel_id: String, message_id: String, patch_json: String| {
             let patch: Value = serde_json::from_str(&patch_json).unwrap_or_default();

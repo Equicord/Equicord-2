@@ -4,10 +4,12 @@
 // IDENTIFY/HEARTBEAT/RESUME).
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(not(target_arch = "aarch64"))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(not(target_arch = "aarch64"))]
-use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use crate::api::gateway::{self, OutboundVerdict};
 use crate::log;
@@ -17,7 +19,11 @@ use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 
-type Handle = extern "C-unwind" fn(*mut u8, *mut u8, *const [usize; 2], u64, u8, *mut u8) -> *mut u8;
+type Handle = extern "C-unwind" fn(*mut u8, *mut u8, *const [usize; 2], *const usize, u64, *mut u8) -> *mut u8;
+#[cfg(not(target_arch = "aarch64"))]
+type Tick = extern "C-unwind" fn(*mut u8, *mut u8, u64) -> *mut u8;
+#[cfg(not(target_arch = "aarch64"))]
+type Deadline = fn(*mut u8) -> Option<u64>;
 type PushFg = extern "C-unwind" fn(*mut u8, *mut [usize; 3]);
 type EventsPush = extern "C-unwind" fn(*mut u8, *const [usize; 9]);
 #[cfg(not(target_arch = "aarch64"))]
@@ -27,9 +33,21 @@ type PhoenixDropString = extern "C-unwind" fn(*mut [usize; 3]);
 
 const ARGUMENTS: usize = 6;
 const ACTION_SEND_TAG: usize = 2;
+#[cfg(not(target_arch = "aarch64"))]
+const LOCAL_WAKE: u64 = 500;
+#[cfg(not(target_arch = "aarch64"))]
+const ERROR: u64 = 1 << 63;
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static ETF_SEEN: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_arch = "aarch64"))]
+static TICK: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(target_arch = "aarch64"))]
+static DEADLINE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(target_arch = "aarch64"))]
+static NOW: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "aarch64"))]
+static LOCAL_REFUSED: AtomicBool = AtomicBool::new(false);
 
 static OUT_PUSH_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static OUT_ENCODE_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -42,12 +60,10 @@ extern "C-unwind" fn detour(
     out: *mut u8,
     session: *mut u8,
     frame: *const [usize; 2],
+    wire: *const usize,
     now: u64,
-    compressed: u8,
     events: *mut u8,
 ) -> *mut u8 {
-    // SAFETY: installed while the process is still starting, before any session exists.
-    let original: Handle = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
     // SAFETY: both frame forms stay valid until the original returns.
     let bytes = unsafe {
         let [ptr, len] = *frame;
@@ -66,21 +82,87 @@ extern "C-unwind" fn detour(
     if bytes.first() == Some(&0x83) && !ETF_SEEN.swap(true, Ordering::Relaxed) {
         log("gateway: this session uses ETF, plugins will not see its events");
     }
+    let result = handle(out, session, frame, bytes, wire, now, events);
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        NOW.store(now, Ordering::Relaxed);
+        local(session, now, events);
+    }
+    unsafe { drain_into_events(events) };
+    result
+}
+
+fn handle(
+    out: *mut u8,
+    session: *mut u8,
+    frame: *const [usize; 2],
+    bytes: &[u8],
+    wire: *const usize,
+    now: u64,
+    events: *mut u8,
+) -> *mut u8 {
+    // SAFETY: installed while the process is still starting, before any session exists.
+    let original: Handle = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
     let Some(dispatch) = catch_unwind(|| gateway::inbound(bytes)).ok().flatten() else {
-        let result = original(out, session, frame, now, compressed, events);
-        unsafe { drain_into_events(events) };
-        return result;
+        return original(out, session, frame, wire, now, events);
     };
     let result = match &dispatch.frame {
         Some(bytes) => {
             let frame = [bytes.as_ptr() as usize, bytes.len()];
-            original(out, session, &frame, now, compressed, events)
+            original(out, session, &frame, wire, now, events)
         }
-        None => original(out, session, frame, now, compressed, events),
+        None => original(out, session, frame, wire, now, events),
     };
-    unsafe { drain_into_events(events) };
     let _ = catch_unwind(AssertUnwindSafe(|| dispatch.finish()));
     result
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn local(session: *mut u8, now: u64, events: *mut u8) {
+    if ETF_SEEN.load(Ordering::Relaxed) {
+        return;
+    }
+    for bytes in catch_unwind(gateway::local_frames).unwrap_or_default() {
+        let mut scratch = [0u64; 4];
+        let frame = [bytes.as_ptr() as usize, bytes.len()];
+        let wire = [0, 0, 0, bytes.len(), 1];
+        handle(
+            scratch.as_mut_ptr().cast(),
+            session,
+            &frame,
+            &bytes,
+            wire.as_ptr(),
+            now,
+            events,
+        );
+        if scratch[0] & !0xff == ERROR && !LOCAL_REFUSED.swap(true, Ordering::Relaxed) {
+            log(&format!(
+                "gateway: Phoenix refused a local event (status {:#x})",
+                scratch[0]
+            ));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+extern "C-unwind" fn tick(events: *mut u8, session: *mut u8, now: u64) -> *mut u8 {
+    // SAFETY: set before the entry is patched.
+    let original: Tick = unsafe { std::mem::transmute(TICK.load(Ordering::Acquire)) };
+    let result = original(events, session, now);
+    NOW.store(now, Ordering::Relaxed);
+    local(session, now, events);
+    result
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn deadline(session: *mut u8) -> Option<u64> {
+    // SAFETY: set before the entry is patched.
+    let original: Deadline = unsafe { std::mem::transmute(DEADLINE.load(Ordering::Acquire)) };
+    let next = original(session)?;
+    match NOW.load(Ordering::Relaxed) {
+        0 => Some(next),
+        now => Some(next.min(now.saturating_add(LOCAL_WAKE))),
+    }
 }
 
 // Allocates a Phoenix-owned `String` (`[cap, ptr, len]`) using Phoenix's global allocator.
@@ -305,6 +387,221 @@ fn frame(image: &Image) -> Result<usize, String> {
     Ok(target)
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+fn only(mut found: Vec<usize>, name: &str) -> Result<usize, String> {
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [one] => Ok(one),
+        _ => Err(format!("{name} not unique ({} matches)", found.len())),
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn function_at(image: &Image, start: usize) -> Option<(usize, usize)> {
+    image.function_bounds(start).filter(|&(from, _)| from == start)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn instructions(image: &Image, function: usize) -> Vec<Instruction> {
+    let Some((start, end)) = function_at(image, function) else {
+        return Vec::new();
+    };
+    let bytes = image.read(start, end - start).unwrap_or_default();
+    Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
+        .into_iter()
+        .collect()
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn starts(image: &Image, sites: Vec<usize>) -> Vec<usize> {
+    let mut found: Vec<usize> = sites
+        .into_iter()
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn session_loop(image: &Image, frame: usize) -> Result<usize, String> {
+    let wrappers = starts(image, image.callers(frame));
+    let callers = wrappers
+        .into_iter()
+        .flat_map(|wrapper| image.callers(wrapper))
+        .collect();
+    only(starts(image, callers), "gateway: session loop")
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn calls(image: &Image, function: usize) -> Vec<usize> {
+    instructions(image, function)
+        .iter()
+        .filter(|ins| ins.mnemonic() == Mnemonic::Call)
+        .filter_map(|ins| match ins.op0_kind() {
+            OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
+            OpKind::Memory if ins.is_ip_rel_memory_operand() => image
+                .read(ins.ip_rel_memory_address() as usize, 8)
+                .map(|slot| usize::from_le_bytes(slot.try_into().unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn tick_of(image: &Image, frame: usize, session_loop: usize) -> Result<usize, String> {
+    let (start, end) = function_at(image, frame).ok_or("gateway: no frame handler bounds")?;
+    let mut pushes: Vec<usize> = image
+        .calls_in(start, end)
+        .into_iter()
+        .map(|(_, target)| target)
+        .collect();
+    pushes.sort_unstable();
+    pushes.dedup();
+    let found = pushes
+        .into_iter()
+        .filter_map(|push| match starts(image, image.call_refs(push))[..] {
+            [one, other] if one == frame => Some(other),
+            [one, other] if other == frame => Some(one),
+            _ => None,
+        })
+        .filter(|&other| starts(image, image.callers(other)) == [session_loop])
+        .collect();
+    only(found, "gateway: session tick")
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn deadline_of(image: &Image, session_loop: usize, tick: usize) -> Result<usize, String> {
+    let stack = [Register::RSP, Register::RBP];
+    let mut compared: Vec<u64> = instructions(image, tick)
+        .iter()
+        .filter(|ins| {
+            ins.mnemonic() == Mnemonic::Cmp
+                && ins.op0_kind() == OpKind::Register
+                && ins.op1_kind() == OpKind::Memory
+                && !stack.contains(&ins.memory_base())
+        })
+        .map(|ins| ins.memory_displacement64())
+        .collect();
+    compared.sort_unstable();
+    compared.dedup();
+    if compared.is_empty() {
+        return Err("gateway: the tick compares no deadline".to_owned());
+    }
+    let mut leaves = calls(image, session_loop);
+    leaves.sort_unstable();
+    leaves.dedup();
+    let found = leaves
+        .into_iter()
+        .filter(|&leaf| leaf != tick && function_at(image, leaf).is_some() && calls(image, leaf).is_empty())
+        .filter(|&leaf| {
+            let body = instructions(image, leaf);
+            compared.iter().all(|&offset| {
+                body.iter().any(|ins| {
+                    (ins.op_kinds().any(|kind| kind == OpKind::Memory) && ins.memory_displacement64() == offset)
+                        || ins.op_kinds().any(|kind| kind == OpKind::Immediate32)
+                            && u64::from(ins.immediate32()) == offset
+                })
+            })
+        })
+        .collect();
+    only(found, "gateway: session deadline")
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+const WIRE_REFUSAL: &str = "gateway: the frame handler does not read a wire size through its fourth argument";
+
+#[cfg(not(target_arch = "aarch64"))]
+fn takes_wire(image: &Image, frame: usize) -> Result<(), String> {
+    let wire = match arguments::abi(image).map_err(|refusal| refusal.describe("gateway: frame handler"))? {
+        arguments::Abi::Win64 => Register::R9,
+        arguments::Abi::SysV => Register::RCX,
+        arguments::Abi::Arm64 => return Err("gateway: local events are not ported to arm64".to_owned()),
+    };
+    let mut holders = vec![wire];
+    let (mut size, mut flag) = (false, false);
+    for ins in instructions(image, frame) {
+        if matches!(
+            ins.flow_control(),
+            FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::ConditionalBranch
+                | FlowControl::Return
+        ) {
+            break;
+        }
+        let reads = (0..ins.op_count()).skip(1).any(|op| ins.op_kind(op) == OpKind::Memory)
+            && holders.contains(&ins.memory_base())
+            && ins.memory_index() == Register::None;
+        if reads {
+            match (ins.memory_displacement64(), ins.memory_size().size()) {
+                (0x18, 8) => size = true,
+                (0x20, 1) => flag = true,
+                _ => {}
+            }
+        }
+        if ins.op_count() > 0
+            && ins.op0_kind() == OpKind::Register
+            && !matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
+        {
+            let written = ins.op0_register().full_register();
+            let copies = ins.mnemonic() == Mnemonic::Mov
+                && ins.op1_kind() == OpKind::Register
+                && holders.contains(&ins.op1_register());
+            holders.retain(|&held| held != written);
+            if copies {
+                holders.push(written);
+            }
+        }
+    }
+    if size && flag {
+        Ok(())
+    } else {
+        Err(WIRE_REFUSAL.to_owned())
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[derive(Debug)]
+struct Wake {
+    tick: usize,
+    deadline: usize,
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn wake(image: &Image, frame: usize) -> Result<Wake, String> {
+    let session_loop = session_loop(image, frame)?;
+    let tick = tick_of(image, frame, session_loop)?;
+    let deadline = deadline_of(image, session_loop, tick)?;
+    arguments::forwards(image, tick, 3).map_err(|refusal| refusal.describe("gateway: tick"))?;
+    Ok(Wake { tick, deadline })
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn install_wake(found: Result<Result<Wake, String>, String>) -> String {
+    let found = match found {
+        Ok(found) => found,
+        Err(err) => return format!("local events are off: {err}"),
+    };
+    gateway::enable_local();
+    let installed = found.and_then(|Wake { tick, deadline }| {
+        // SAFETY: tick starts the session's timer tick, which takes the event list, the session and the time.
+        unsafe { Hook::install(tick, self::tick as *const () as usize, &TICK) }
+            .map_err(|err| format!("tick hook failed: {err}"))?;
+        // SAFETY: deadline starts the session's next deadline, a Rust fn of the session returning Option<u64>.
+        unsafe { Hook::install(deadline, self::deadline as *const () as usize, &DEADLINE) }
+            .map_err(|err| format!("deadline hook failed: {err}"))?;
+        Ok(tick)
+    });
+    match installed {
+        Ok(tick) => format!("local events land within {LOCAL_WAKE} ms (tick at {tick:#x})"),
+        Err(err) => format!("local events wait for the next frame: {err}"),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct Outbound {
     encode: usize,
@@ -509,11 +806,17 @@ pub fn install(image: &Image) -> String {
     };
     // Locate outbound targets before patching `target`, while all code bytes are untouched.
     let outbound = locate_outbound(image, target);
+    #[cfg(not(target_arch = "aarch64"))]
+    let wake = takes_wire(image, target).map(|()| wake(image, target));
     // SAFETY: target starts the frame handler and the detour matches its ABI.
-    let inbound_status = match unsafe { Hook::install(target, detour as *const () as usize, &TRAMPOLINE) } {
-        Ok(_) => format!("gateway: hooked at {target:#x}"),
-        Err(err) => return format!("gateway: hook failed: {err}"),
-    };
+    if let Err(err) = unsafe { Hook::install(target, detour as *const () as usize, &TRAMPOLINE) } {
+        return format!("gateway: hook failed: {err}");
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let local_status = install_wake(wake);
+    #[cfg(target_arch = "aarch64")]
+    let local_status = "local events are not ported to arm64";
+    let inbound_status = format!("gateway: hooked at {target:#x}, {local_status}");
     match outbound {
         Ok(out) => {
             PHOENIX_ALLOC.store(out.alloc, Ordering::Release);
@@ -541,6 +844,8 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use crate::utils::image::testing::load;
+    #[cfg(not(target_arch = "aarch64"))]
+    use crate::utils::pins::Count;
     use crate::utils::pins::Pins;
 
     #[test]
@@ -552,6 +857,40 @@ mod tests {
             let frame = super::frame(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
             Pins::open(&image, "gateway").address("frame_handler", frame);
         }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn locates_the_session_tick_and_deadline() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            let frame = super::frame(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
+            let mut pins = Pins::open(&image, "gateway_wake");
+            let wire = super::takes_wire(&image, frame);
+            pins.pin("wire_count", Count(usize::from(wire.is_ok())));
+            if let Err(refusal) = wire {
+                assert_eq!(refusal, super::WIRE_REFUSAL, "{variable}");
+                continue;
+            }
+            let wake = super::wake(&image, frame).unwrap_or_else(|refusal| panic!("{variable}: {refusal}"));
+            pins.address("tick", wake.tick);
+            pins.address("deadline", wake.deadline);
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn refuses_local_events_on_arm64() {
+        let Some((_memory, image)) = load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let frame = super::frame(&image).unwrap_or_else(|refusal| panic!("{refusal}"));
+        assert_eq!(
+            super::takes_wire(&image, frame).unwrap_err(),
+            "gateway: local events are not ported to arm64"
+        );
     }
 
     #[test]

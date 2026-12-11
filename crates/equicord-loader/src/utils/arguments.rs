@@ -82,6 +82,7 @@ pub enum Refusal {
     BranchAfterRestore(usize),
     FramePointerAfterRestore(usize),
     IndexedStackRead(usize),
+    NoStraightCall { at: usize, callee: usize },
     Fewer { found: usize, forwarded: usize },
     More { found: usize, forwarded: usize },
 }
@@ -138,6 +139,9 @@ impl Refusal {
             }
             Refusal::IndexedStackRead(at) => {
                 format!("{what} reads the stack through an index register at {at:#x}.")
+            }
+            Refusal::NoStraightCall { at, callee } => {
+                format!("{what} does not reach a call to {callee:#x} in a straight line, it stops at {at:#x}.")
             }
             Refusal::Fewer { found, forwarded } => {
                 format!("{what} reads {found} arguments, fewer than the {forwarded} its hook passes on.")
@@ -659,6 +663,79 @@ impl Reader<'_> {
     }
 }
 
+// Recognizes LLVM AArch64 machine-outlined prologues:
+//   mov xTmp, x30; bl OUTLINED; mov x30, xTmp
+// where OUTLINED only decrements sp / saves callee-saved registers and returns.
+fn outlined_prologue<'a>(next: &[(usize, u32, Ins)], outlined: &dyn Fn(usize) -> Option<&'a [u8]>) -> Option<Reserved> {
+    let [(_, _, Ins::MovReg { rd: tmp, rm: 30 }), (_, _, Ins::Bl(target)), (_, _, Ins::MovReg { rd: 30, rm: tmp2 }), ..] =
+        next
+    else {
+        return None;
+    };
+    if tmp != tmp2 {
+        return None;
+    }
+    let mut target = *target;
+    for _ in 0..2 {
+        let head = outlined(target)?;
+        if head.len() < 4 {
+            return None;
+        }
+        let word = u32::from_le_bytes(head[..4].try_into().unwrap());
+        if let Ins::B(hop) = arm64::decode(word, target) {
+            target = hop;
+        } else {
+            break;
+        }
+    }
+    let bytes = outlined(target)?;
+    let mut reserved = 0i64;
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        let pc = target + i * 4;
+        let word = u32::from_le_bytes(chunk.try_into().unwrap());
+        match arm64::decode(word, pc) {
+            Ins::Add {
+                rd: 31,
+                rn: 31,
+                imm,
+                flags: false,
+            } if imm < 0 => reserved += -imm,
+            Ins::Store {
+                rn: 31,
+                offset,
+                mode: Addressing::PreIndex,
+                ..
+            }
+            | Ins::StorePair {
+                rn: 31,
+                offset,
+                mode: Addressing::PreIndex,
+                ..
+            } if offset < 0 => reserved += -offset,
+            Ins::Store {
+                rn: 31,
+                offset,
+                mode: Addressing::Offset,
+                ..
+            }
+            | Ins::StorePair {
+                rn: 31,
+                offset,
+                mode: Addressing::Offset,
+                ..
+            } if offset >= 0 => {}
+            Ins::Ret => {
+                return Some(Reserved {
+                    size: reserved,
+                    instructions: 3,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 struct Arm64Reader<'a, 'b> {
     function: Range<usize>,
     targets: HashSet<usize>,
@@ -925,77 +1002,11 @@ impl Arm64Reader<'_, '_> {
         }))
     }
 
-    // Recognizes LLVM AArch64 machine-outlined prologues:
-    //   mov xTmp, x30; bl OUTLINED; mov x30, xTmp
-    // where OUTLINED only decrements sp / saves callee-saved registers and returns.
     fn outlined_prologue(&self, next: &[(usize, u32, Ins)]) -> Option<Reserved> {
-        let [(_, _, Ins::MovReg { rd: tmp, rm: 30 }), (_, _, Ins::Bl(target)), (_, _, Ins::MovReg { rd: 30, rm: tmp2 }), ..] =
-            next
-        else {
-            return None;
-        };
-        if tmp != tmp2 || self.targets.contains(&next[1].0) || self.targets.contains(&next[2].0) {
+        if next.get(1..3)?.iter().any(|(at, ..)| self.targets.contains(at)) {
             return None;
         }
-        let mut target = *target;
-        for _ in 0..2 {
-            let head = (self.outlined)(target)?;
-            if head.len() < 4 {
-                return None;
-            }
-            let word = u32::from_le_bytes(head[..4].try_into().unwrap());
-            if let Ins::B(hop) = arm64::decode(word, target) {
-                target = hop;
-            } else {
-                break;
-            }
-        }
-        let bytes = (self.outlined)(target)?;
-        let mut reserved = 0i64;
-        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-            let pc = target + i * 4;
-            let word = u32::from_le_bytes(chunk.try_into().unwrap());
-            match arm64::decode(word, pc) {
-                Ins::Add {
-                    rd: 31,
-                    rn: 31,
-                    imm,
-                    flags: false,
-                } if imm < 0 => reserved += -imm,
-                Ins::Store {
-                    rn: 31,
-                    offset,
-                    mode: Addressing::PreIndex,
-                    ..
-                }
-                | Ins::StorePair {
-                    rn: 31,
-                    offset,
-                    mode: Addressing::PreIndex,
-                    ..
-                } if offset < 0 => reserved += -offset,
-                Ins::Store {
-                    rn: 31,
-                    offset,
-                    mode: Addressing::Offset,
-                    ..
-                }
-                | Ins::StorePair {
-                    rn: 31,
-                    offset,
-                    mode: Addressing::Offset,
-                    ..
-                } if offset >= 0 => {}
-                Ins::Ret => {
-                    return Some(Reserved {
-                        size: reserved,
-                        instructions: 3,
-                    });
-                }
-                _ => return None,
-            }
-        }
-        None
+        outlined_prologue(next, self.outlined)
     }
 
     fn step(&mut self, next: &[(usize, u32, Ins)]) -> Result<usize, Refusal> {
@@ -1220,17 +1231,11 @@ impl Arm64Reader<'_, '_> {
     }
 }
 
-fn read_arm64<'a>(
-    code: &[u8],
-    start: usize,
-    probe: impl Fn(usize) -> bool,
-    outlined: impl Fn(usize) -> Option<&'a [u8]>,
-) -> Result<usize, Refusal> {
+fn arm64_instructions(code: &[u8], start: usize) -> Result<Vec<(usize, u32, Ins)>, Refusal> {
     if code.len() % 4 != 0 {
         return Err(Refusal::Undecodable(start + (code.len() & !3)));
     }
-    let function = start..start + code.len();
-    let instructions: Vec<(usize, u32, Ins)> = code
+    Ok(code
         .chunks_exact(4)
         .enumerate()
         .map(|(i, bytes)| {
@@ -1238,8 +1243,11 @@ fn read_arm64<'a>(
             let word = u32::from_le_bytes(bytes.try_into().unwrap());
             (at, word, arm64::decode(word, at))
         })
-        .collect();
-    let targets: HashSet<usize> = instructions
+        .collect())
+}
+
+fn arm64_targets(instructions: &[(usize, u32, Ins)], function: &Range<usize>) -> HashSet<usize> {
+    instructions
         .iter()
         .filter_map(|&(_, _, ins)| match ins {
             Ins::B(target) | Ins::BCond { target, .. } | Ins::Cbz { target, .. } | Ins::Tbz { target, .. }
@@ -1249,7 +1257,18 @@ fn read_arm64<'a>(
             }
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn read_arm64<'a>(
+    code: &[u8],
+    start: usize,
+    probe: impl Fn(usize) -> bool,
+    outlined: impl Fn(usize) -> Option<&'a [u8]>,
+) -> Result<usize, Refusal> {
+    let function = start..start + code.len();
+    let instructions = arm64_instructions(code, start)?;
+    let targets = arm64_targets(&instructions, &function);
     let mut reader = Arm64Reader {
         function,
         targets,
@@ -1377,20 +1396,248 @@ pub fn forwards(image: &Image, target: usize, forwarded: usize) -> Result<(), Re
     compare(count(image, target)?, forwarded, abi(image)?)
 }
 
+fn outlined_code<'a>(image: &'a Image) -> impl Fn(usize) -> Option<&'a [u8]> + 'a {
+    let code_range = image.code().map(|c| c.base..c.base + c.size);
+    move |at: usize| {
+        let range = code_range.as_ref()?;
+        if !range.contains(&at) {
+            return None;
+        }
+        let max = (range.end - at).min(64);
+        image.read(at, max)
+    }
+}
+
+fn writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+struct StackRegisters {
+    depth: i64,
+    frame_pointer: Option<i64>,
+}
+
+impl StackRegisters {
+    fn above_entry(&self, base: Register, index: Register, displacement: u64) -> Option<i64> {
+        match (base, index) {
+            (Register::RSP, Register::None) => Some(-self.depth),
+            (Register::RBP, Register::None) => self.frame_pointer,
+            _ => None,
+        }
+        .map(|base| base.wrapping_add(displacement as i64))
+    }
+}
+
+fn handed_x86(
+    code: &[u8],
+    start: usize,
+    abi: Abi,
+    callee: usize,
+    slot: &dyn Fn(usize) -> Option<usize>,
+) -> Result<Vec<Option<usize>>, Refusal> {
+    let registers: &[Register] = match abi {
+        Abi::Win64 => &[Register::RCX, Register::RDX, Register::R8, Register::R9],
+        Abi::SysV => &[
+            Register::RDI,
+            Register::RSI,
+            Register::RDX,
+            Register::RCX,
+            Register::R8,
+            Register::R9,
+        ],
+        Abi::Arm64 => return Err(Refusal::Arm64),
+    };
+    let instructions: Vec<Instruction> = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+        .into_iter()
+        .collect();
+    let targets: HashSet<u64> = instructions
+        .iter()
+        .filter(|ins| ins.op0_kind() == OpKind::NearBranch64 && ins.mnemonic() != Mnemonic::Call)
+        .map(|ins| ins.near_branch_target())
+        .collect();
+    let mut info = InstructionInfoFactory::new();
+    let mut held: HashMap<Register, usize> = registers.iter().copied().zip(0..).collect();
+    let mut stack = StackRegisters {
+        depth: 0,
+        frame_pointer: None,
+    };
+    let mut stack_arguments_written = false;
+    for ins in &instructions {
+        let at = ins.ip() as usize;
+        let stops = Refusal::NoStraightCall { at, callee };
+        if ins.is_invalid() {
+            return Err(Refusal::Undecodable(at));
+        }
+        if at != start && targets.contains(&ins.ip()) {
+            return Err(stops);
+        }
+        if ins.mnemonic() == Mnemonic::Call {
+            let target = match ins.code() {
+                Code::Call_rel32_64 => Some(ins.near_branch_target() as usize),
+                Code::Call_rm64 if ins.is_ip_rel_memory_operand() => slot(ins.ip_rel_memory_address() as usize),
+                _ => None,
+            };
+            return match target == Some(callee) {
+                true => Ok(registers.iter().map(|register| held.get(register).copied()).collect()),
+                false => Err(stops),
+            };
+        }
+        let effect = effect(ins);
+        let sets_frame_pointer = match effect {
+            Effect::PushRegister => {
+                stack.depth += 8;
+                false
+            }
+            Effect::Reserve(size) => {
+                stack.depth += size;
+                false
+            }
+            Effect::FramePointerAt(above) => {
+                stack.frame_pointer = Some(above - stack.depth);
+                true
+            }
+            Effect::FramePointerCopy => {
+                stack.frame_pointer = Some(-stack.depth);
+                true
+            }
+            Effect::Other => {
+                stack_arguments_written |= info.info(ins).used_memory().iter().any(|memory| {
+                    writes(memory.access())
+                        && stack
+                            .above_entry(memory.base(), memory.index(), memory.displacement())
+                            .is_none_or(|offset| {
+                                offset + memory.memory_size().size() as i64 > abi.first_stack_argument()
+                            })
+                });
+                false
+            }
+            Effect::PushValue
+            | Effect::Pop
+            | Effect::Release(_)
+            | Effect::RestoreFromFramePointer
+            | Effect::OtherStackChange => return Err(Refusal::UnknownStackChange(at)),
+            Effect::Jump(_) | Effect::ConditionalJump(_) | Effect::Exit => return Err(stops),
+        };
+        let copied = match (ins.code(), ins.op0_kind(), ins.op1_kind()) {
+            (Code::Mov_r64_rm64 | Code::Mov_rm64_r64, OpKind::Register, OpKind::Register) => {
+                held.get(&ins.op1_register()).copied()
+            }
+            (Code::Mov_r64_rm64, OpKind::Register, OpKind::Memory) if !stack_arguments_written => {
+                let first = abi.first_stack_argument();
+                stack
+                    .above_entry(ins.memory_base(), ins.memory_index(), ins.memory_displacement64())
+                    .filter(|offset| *offset >= first && (offset - first) % 8 == 0)
+                    .map(|offset| abi.registers() + ((offset - first) / 8) as usize)
+            }
+            _ => None,
+        };
+        for used in info.info(ins).used_registers() {
+            if !writes(used.access()) {
+                continue;
+            }
+            let register = used.register().full_register();
+            held.remove(&register);
+            if register == Register::RBP && !sets_frame_pointer {
+                stack.frame_pointer = None;
+            }
+        }
+        if let Some(argument) = copied {
+            held.insert(ins.op0_register(), argument);
+        }
+    }
+    Err(Refusal::NoStraightCall {
+        at: start + code.len(),
+        callee,
+    })
+}
+
+fn handed_arm64<'a>(
+    code: &[u8],
+    start: usize,
+    callee: usize,
+    outlined: &dyn Fn(usize) -> Option<&'a [u8]>,
+) -> Result<Vec<Option<usize>>, Refusal> {
+    let instructions = arm64_instructions(code, start)?;
+    let targets = arm64_targets(&instructions, &(start..start + code.len()));
+    let registers = Abi::Arm64.registers();
+    let mut held: [Option<usize>; 31] = std::array::from_fn(|register| (register < registers).then_some(register));
+    for (index, &(at, word, ins)) in instructions.iter().enumerate() {
+        let stops = Refusal::NoStraightCall { at, callee };
+        if index != 0 && targets.contains(&at) {
+            return Err(stops);
+        }
+        match ins {
+            Ins::Udf => return Err(Refusal::Undecodable(at)),
+            Ins::Bl(target) if target == callee => return Ok(held[..registers].to_vec()),
+            Ins::Bl(_) if index != 0 && outlined_prologue(&instructions[index - 1..], outlined).is_some() => {}
+            Ins::Bl(_)
+            | Ins::B(_)
+            | Ins::Br(_)
+            | Ins::Blr(_)
+            | Ins::BCond { .. }
+            | Ins::Cbz { .. }
+            | Ins::Tbz { .. }
+            | Ins::Ret
+            | Ins::Brk => return Err(stops),
+            Ins::MovReg { rd, rm } if word >> 31 == 1 && rd < 31 && rm < 31 => {
+                held[usize::from(rd)] = held[usize::from(rm)];
+            }
+            Ins::Adrp { .. }
+            | Ins::Adr { .. }
+            | Ins::Add { .. }
+            | Ins::AddReg { .. }
+            | Ins::Load { .. }
+            | Ins::Store { .. }
+            | Ins::LoadIndexed { .. }
+            | Ins::StoreIndexed { .. }
+            | Ins::LoadPair { .. }
+            | Ins::StorePair { .. }
+            | Ins::Mov { .. }
+            | Ins::MovReg { .. }
+            | Ins::And { .. }
+            | Ins::Movk { .. }
+            | Ins::Csel { .. }
+            | Ins::Csinc { .. }
+            | Ins::Csneg { .. }
+            | Ins::Nop
+            | Ins::Other => {
+                for (register, held) in (0u8..).zip(held.iter_mut()) {
+                    if arm64::writes_gpr(word, register) {
+                        *held = None;
+                    }
+                }
+            }
+        }
+    }
+    Err(Refusal::NoStraightCall {
+        at: start + code.len(),
+        callee,
+    })
+}
+
+pub fn handed_to(image: &Image, function: usize, callee: usize) -> Result<Vec<Option<usize>>, Refusal> {
+    let abi = abi(image)?;
+    let (start, end) = image
+        .function_bounds(function)
+        .filter(|&(start, _)| start == function)
+        .ok_or(Refusal::NotAFunctionStart(function))?;
+    let code = image.read(start, end - start).ok_or(Refusal::OutsideImage)?;
+    match abi {
+        Abi::Arm64 => handed_arm64(code, start, callee, &outlined_code(image)),
+        Abi::Win64 | Abi::SysV => handed_x86(code, start, abi, callee, &|slot| {
+            Some(usize::from_le_bytes(image.read(slot, 8)?.try_into().ok()?))
+        }),
+    }
+}
+
 fn slots(image: &Image, abi: Abi, start: usize, end: usize, hops: usize) -> Result<usize, Refusal> {
     let code = image.read(start, end - start).ok_or(Refusal::OutsideImage)?;
     let probe = stack_probe(image, abi);
     if abi == Abi::Arm64 {
-        let code_range = image.code().map(|c| c.base..c.base + c.size);
-        let outlined = |at: usize| {
-            let range = code_range.as_ref()?;
-            if !range.contains(&at) {
-                return None;
-            }
-            let max = (range.end - at).min(64);
-            image.read(at, max)
-        };
-        return read_arm64(code, start, probe, outlined);
+        return read_arm64(code, start, probe, outlined_code(image));
     }
     read_x86(code, start, abi, &probe, &|to| {
         let hops = hops.checked_sub(1)?;
@@ -1427,7 +1674,7 @@ fn slots(image: &Image, abi: Abi, start: usize, end: usize, hops: usize) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{check, read, read_x86, Abi, Refusal};
+    use super::{check, handed_arm64, handed_x86, read, read_x86, Abi, Refusal};
 
     fn no_probe(_: usize) -> bool {
         false
@@ -2262,5 +2509,177 @@ mod tests {
         let site = image.lea_refs(loc[0])[0];
         let entry = image.function_start(site).unwrap();
         assert_eq!(super::forwards(&image, entry, 6), Ok(()));
+    }
+
+    const CALLEE: usize = 0x9000;
+
+    fn no_slot(_: usize) -> Option<usize> {
+        None
+    }
+
+    fn calling(start: usize, body: &[u8], target: usize) -> Vec<u8> {
+        let next = start + body.len() + 5;
+        let relative = (target as i64 - next as i64) as i32;
+        [body, &[0xE8], &relative.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn a_win64_entry_hands_on_register_copies_and_a_stack_argument_read_through_rbp() {
+        let code = calling(
+            0x1000,
+            &[
+                0x55, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x6C, 0x24, 0x20, 0x4C, 0x8B, 0x65, 0x38, 0x48, 0x89, 0xD1,
+                0x4C, 0x89, 0xCA, 0x4D, 0x89, 0xE0,
+            ],
+            CALLEE,
+        );
+        assert_eq!(
+            handed_x86(&code, 0x1000, Abi::Win64, CALLEE, &no_slot),
+            Ok(vec![Some(1), Some(3), Some(4), Some(3)])
+        );
+    }
+
+    #[test]
+    fn a_sysv_entry_hands_on_register_copies_to_a_call_through_a_slot() {
+        let code = [
+            0x48, 0x89, 0xF7, 0x48, 0x89, 0xCE, 0x4C, 0x89, 0xC2, 0xFF, 0x15, 0x00, 0x01, 0x00, 0x00,
+        ];
+        let slot = |at: usize| (at == 0x110F).then_some(CALLEE);
+        assert_eq!(
+            handed_x86(&code, 0x1000, Abi::SysV, CALLEE, &slot),
+            Ok(vec![Some(1), Some(3), Some(4), Some(3), Some(4), Some(5)])
+        );
+    }
+
+    #[test]
+    fn a_register_written_any_other_way_holds_no_argument() {
+        let code = calling(0x1000, &[0xBA, 0x05, 0x00, 0x00, 0x00, 0x89, 0xCE], CALLEE);
+        assert_eq!(
+            handed_x86(&code, 0x1000, Abi::SysV, CALLEE, &no_slot),
+            Ok(vec![Some(0), None, None, Some(3), Some(4), Some(5)])
+        );
+    }
+
+    #[test]
+    fn a_stack_argument_read_after_a_write_that_may_reach_it_holds_no_argument() {
+        let read = [0x4C, 0x8B, 0x44, 0x24, 0x28];
+        let shadow_write = [0x48, 0x89, 0x4C, 0x24, 0x20];
+        let untouched = calling(0x1000, &[&shadow_write[..], &read[..]].concat(), CALLEE);
+        assert_eq!(
+            handed_x86(&untouched, 0x1000, Abi::Win64, CALLEE, &no_slot),
+            Ok(vec![Some(0), Some(1), Some(4), Some(3)])
+        );
+        for write in [&[0x48, 0x89, 0x44, 0x24, 0x28][..], &[0x48, 0x89, 0x08][..]] {
+            let code = calling(0x1000, &[write, &read[..]].concat(), CALLEE);
+            assert_eq!(
+                handed_x86(&code, 0x1000, Abi::Win64, CALLEE, &no_slot),
+                Ok(vec![Some(0), Some(1), None, Some(3)])
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_an_x86_entry_that_branches_calls_elsewhere_or_returns_before_the_call() {
+        let stops = |at| Err(Refusal::NoStraightCall { at, callee: CALLEE });
+        let branching = calling(0x1000, &[0x74, 0x00], CALLEE);
+        assert_eq!(
+            handed_x86(&branching, 0x1000, Abi::Win64, CALLEE, &no_slot),
+            stops(0x1000)
+        );
+        let elsewhere = calling(0x1000, &[0x90], 0x8000);
+        assert_eq!(
+            handed_x86(&elsewhere, 0x1000, Abi::Win64, CALLEE, &no_slot),
+            stops(0x1001)
+        );
+        assert_eq!(handed_x86(&[0xC3], 0x1000, Abi::Win64, CALLEE, &no_slot), stops(0x1000));
+        assert_eq!(handed_x86(&[0x90], 0x1000, Abi::Win64, CALLEE, &no_slot), stops(0x1001));
+        let looping = [&calling(0x1000, &[0x90, 0x90], CALLEE)[..], &[0xEB, 0xF8]].concat();
+        assert_eq!(
+            handed_x86(&looping, 0x1000, Abi::Win64, CALLEE, &no_slot),
+            stops(0x1001)
+        );
+        let popping = calling(0x1000, &[0x58], CALLEE);
+        assert_eq!(
+            handed_x86(&popping, 0x1000, Abi::Win64, CALLEE, &no_slot),
+            Err(Refusal::UnknownStackChange(0x1000))
+        );
+        assert_eq!(
+            handed_x86(&[0x90], 0x1000, Abi::Arm64, CALLEE, &no_slot),
+            Err(Refusal::Arm64)
+        );
+    }
+
+    fn bl(at: usize, target: usize) -> u32 {
+        0x9400_0000 | ((target as i64 - at as i64) / 4) as u32 & 0x03FF_FFFF
+    }
+
+    #[test]
+    fn an_arm64_entry_hands_on_64_bit_register_copies() {
+        let code = arm64_bytes(&[0xAA02_03E1, 0xAA03_03E2, 0x2A05_03E4, bl(0x100C, CALLEE)]);
+        assert_eq!(
+            handed_arm64(&code, 0x1000, CALLEE, &|_| None),
+            Ok(vec![
+                Some(0),
+                Some(2),
+                Some(3),
+                Some(3),
+                None,
+                Some(5),
+                Some(6),
+                Some(7)
+            ])
+        );
+    }
+
+    #[test]
+    fn an_arm64_outlined_prologue_keeps_the_argument_registers() {
+        let helper = arm64_bytes(&[0xA9BF_7BFD, 0xD65F_03C0]);
+        let outlined = |at: usize| (at == 0x8000).then_some(&helper[..]);
+        let code = arm64_bytes(&[
+            0xAA1E_03E9,
+            bl(0x1004, 0x8000),
+            0xAA09_03FE,
+            0xAA02_03E1,
+            bl(0x1010, CALLEE),
+        ]);
+        assert_eq!(
+            handed_arm64(&code, 0x1000, CALLEE, &outlined),
+            Ok(vec![
+                Some(0),
+                Some(2),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7)
+            ])
+        );
+        assert_eq!(
+            handed_arm64(&code, 0x1000, CALLEE, &|_| None),
+            Err(Refusal::NoStraightCall {
+                at: 0x1004,
+                callee: CALLEE
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_an_arm64_entry_that_branches_or_returns_before_the_call() {
+        let stops = |at| Err(Refusal::NoStraightCall { at, callee: CALLEE });
+        let branching = arm64_bytes(&[0xB400_0040, bl(0x1004, CALLEE)]);
+        assert_eq!(handed_arm64(&branching, 0x1000, CALLEE, &|_| None), stops(0x1000));
+        let returning = arm64_bytes(&[0xD65F_03C0]);
+        assert_eq!(handed_arm64(&returning, 0x1000, CALLEE, &|_| None), stops(0x1000));
+        let looping = arm64_bytes(&[0xD503_201F, 0xD503_201F, bl(0x1008, CALLEE), 0x17FF_FFFE]);
+        assert_eq!(handed_arm64(&looping, 0x1000, CALLEE, &|_| None), stops(0x1004));
+        assert_eq!(
+            handed_arm64(&arm64_bytes(&[0xD503_201F]), 0x1000, CALLEE, &|_| None),
+            stops(0x1004)
+        );
+        assert_eq!(
+            handed_arm64(&arm64_bytes(&[0x0000_0000]), 0x1000, CALLEE, &|_| None),
+            Err(Refusal::Undecodable(0x1000))
+        );
     }
 }

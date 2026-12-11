@@ -4025,6 +4025,27 @@ const CHANNEL_LIST_ARGUMENTS: usize = 4;
 const HEADER_BAR_ARGUMENTS: usize = 6;
 
 #[cfg(target_arch = "x86_64")]
+struct PanelTarget(usize);
+
+#[cfg(target_arch = "x86_64")]
+struct PanelDetour(usize);
+
+#[cfg(target_arch = "x86_64")]
+enum ArgumentCheck {
+    Forwards(usize),
+    EntryKeepsEveryArgument,
+}
+
+#[cfg(target_arch = "x86_64")]
+struct PanelHook {
+    name: &'static str,
+    target: PanelTarget,
+    check: ArgumentCheck,
+    detour: PanelDetour,
+    slot: &'static AtomicUsize,
+}
+
+#[cfg(target_arch = "x86_64")]
 extern "C" {
     fn eq_collapse_guild_bar_entry();
 }
@@ -5947,31 +5968,42 @@ pub fn install(image: &Image) -> Vec<String> {
 
     match locate_collapsible_ui(image) {
         Ok(t) => {
-            let panels: [(&str, usize, Option<usize>, usize, &AtomicUsize); 3] = [
-                (
-                    "guild",
-                    t.guild_bar,
-                    None,
-                    eq_collapse_guild_bar_entry as *const () as usize,
-                    &GUILD_BAR_TRAMP,
-                ),
-                (
-                    "channel",
-                    t.channel_list,
-                    Some(CHANNEL_LIST_ARGUMENTS),
-                    collapse_channel_list_detour as *const () as usize,
-                    &CHANNEL_LIST_TRAMP,
-                ),
-                (
-                    "header",
-                    t.header_bar,
-                    Some(HEADER_BAR_ARGUMENTS),
-                    collapse_header_bar_detour as *const () as usize,
-                    &HEADER_BAR_TRAMP,
-                ),
+            let panels = [
+                PanelHook {
+                    name: "guild",
+                    target: PanelTarget(t.guild_bar),
+                    check: ArgumentCheck::EntryKeepsEveryArgument,
+                    detour: PanelDetour(eq_collapse_guild_bar_entry as *const () as usize),
+                    slot: &GUILD_BAR_TRAMP,
+                },
+                PanelHook {
+                    name: "channel",
+                    target: PanelTarget(t.channel_list),
+                    check: ArgumentCheck::Forwards(CHANNEL_LIST_ARGUMENTS),
+                    detour: PanelDetour(collapse_channel_list_detour as *const () as usize),
+                    slot: &CHANNEL_LIST_TRAMP,
+                },
+                PanelHook {
+                    name: "header",
+                    target: PanelTarget(t.header_bar),
+                    check: ArgumentCheck::Forwards(HEADER_BAR_ARGUMENTS),
+                    detour: PanelDetour(collapse_header_bar_detour as *const () as usize),
+                    slot: &HEADER_BAR_TRAMP,
+                },
             ];
-            for (name, target, count, detour, slot) in panels {
-                if let Some(Err(refusal)) = count.map(|count| forwards(image, target, count)) {
+            for PanelHook {
+                name,
+                target: PanelTarget(target),
+                check,
+                detour: PanelDetour(detour),
+                slot,
+            } in panels
+            {
+                let checked = match check {
+                    ArgumentCheck::Forwards(count) => forwards(image, target, count),
+                    ArgumentCheck::EntryKeepsEveryArgument => Ok(()),
+                };
+                if let Err(refusal) = checked {
                     lines.push(refusal.describe(&format!("CollapsibleUI: {name}")));
                     continue;
                 }

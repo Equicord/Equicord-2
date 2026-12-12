@@ -175,6 +175,9 @@ fn main() {
 mod load_config;
 
 #[cfg(windows)]
+use load_config::{BuildStamp, DependentFlags, FileOffset};
+
+#[cfg(windows)]
 #[derive(Debug)]
 enum SetupError {
     NoLocalAppData,
@@ -258,26 +261,11 @@ fn app_dir() -> Result<std::path::PathBuf, SetupError> {
 }
 
 #[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct DependentFlags(u16);
-
-#[cfg(windows)]
-impl DependentFlags {
-    fn allows_app_dir(self) -> bool {
-        self.0 & load_config::APP_DIR != 0
-    }
-
-    fn with_app_dir(self) -> DependentFlags {
-        DependentFlags(self.0 | load_config::APP_DIR)
-    }
-}
-
-#[cfg(windows)]
 #[derive(Debug)]
 struct SavedFlags {
-    offset: u64,
+    offset: FileOffset,
     value: DependentFlags,
-    build: Option<u32>,
+    build: Option<BuildStamp>,
 }
 
 #[cfg(windows)]
@@ -286,9 +274,9 @@ impl SavedFlags {
         let mut fields = text.split_whitespace();
         let (offset, value) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
         Some(SavedFlags {
-            offset,
+            offset: FileOffset(offset),
             value: DependentFlags(value),
-            build: fields.next().and_then(|build| build.parse().ok()),
+            build: fields.next().and_then(|build| build.parse().ok()).map(BuildStamp),
         })
     }
 
@@ -297,7 +285,7 @@ impl SavedFlags {
     }
 
     fn was_patched_into(&self, now: &load_config::LoadFlags) -> bool {
-        self.same_place(now) && !self.value.allows_app_dir() && DependentFlags(now.value) == self.value.with_app_dir()
+        self.same_place(now) && !self.value.allows_app_dir() && now.value == self.value.with_app_dir()
     }
 }
 
@@ -311,9 +299,9 @@ fn open_for_patching(exe: &std::path::Path) -> Result<std::fs::File, SetupError>
 }
 
 #[cfg(windows)]
-fn write_flags(exe: &mut std::fs::File, offset: u64, val: DependentFlags) -> Result<(), SetupError> {
+fn write_flags(exe: &mut std::fs::File, offset: FileOffset, val: DependentFlags) -> Result<(), SetupError> {
     use std::io::{Seek, SeekFrom, Write};
-    exe.seek(SeekFrom::Start(offset))
+    exe.seek(SeekFrom::Start(offset.0))
         .and_then(|_| exe.write_all(&val.0.to_le_bytes()))
         .and_then(|()| exe.sync_all())
         .map_err(|err| SetupError::Write("Discord.exe", err))
@@ -337,7 +325,7 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
         return Err(SetupError::DiscordMissing(exe));
     }
     let flags = load_config::load_flags(&exe).ok_or(SetupError::LoadFlagsNotFound)?;
-    let val = DependentFlags(flags.value);
+    let val = flags.value;
     let mut patching = open_for_patching(&exe)?;
     let staged = app.join("version.dll.new");
     std::fs::copy(loader, &staged)
@@ -379,12 +367,12 @@ fn uninstall(app: &std::path::Path) -> Result<Option<Uninstalled>, SetupError> {
                 write_flags(&mut patching, now.offset, saved.value)?;
                 Some(Uninstalled::Restored(saved.value))
             }
-            Some(now) if (now.offset, DependentFlags(now.value)) == (saved.offset, saved.value) => None,
-            Some(now) if saved.same_place(&now) => Some(Uninstalled::OtherFlags(DependentFlags(now.value))),
+            Some(now) if (now.offset, now.value) == (saved.offset, saved.value) => None,
+            Some(now) if saved.same_place(&now) => Some(Uninstalled::OtherFlags(now.value)),
             Some(_) => Some(Uninstalled::OtherBuild),
             None => return Err(SetupError::LoadFlagsNotFound),
         }
-    } else if load_config::load_flags(&exe).is_some_and(|now| DependentFlags(now.value).allows_app_dir()) {
+    } else if load_config::load_flags(&exe).is_some_and(|now| now.value.allows_app_dir()) {
         Some(Uninstalled::NoRecord)
     } else {
         None

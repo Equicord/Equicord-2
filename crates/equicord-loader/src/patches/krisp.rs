@@ -17,7 +17,7 @@ extern "system" {
     fn GetFinalPathNameByHandleW(h: *mut c_void, buf: *mut u16, len: u32, flags: u32) -> u32;
 }
 
-use super::repatch::pe::APP_DIR;
+use super::repatch::load_config::APP_DIR;
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_WRITECOPY: u32 = 0x08;
 
@@ -47,8 +47,11 @@ static EXE_NAME: OnceLock<String> = OnceLock::new();
 // DependentLoadFlags file offset in Discord.exe and its value before our patch, or
 // None if the file is not patched (signature intact, nothing to spoof).
 fn original_flags() -> Option<(u64, u16)> {
-    let flags = super::repatch::pe::load_flags(&std::env::current_exe().ok()?)?;
-    (flags.value & APP_DIR != 0).then_some((flags.offset, flags.value & !APP_DIR))
+    let flags = super::repatch::load_config::load_flags(&std::env::current_exe().ok()?)?;
+    flags
+        .value
+        .allows_app_dir()
+        .then_some((flags.offset.0, flags.value.0 & !APP_DIR))
 }
 
 fn is_discord_exe(handle: *mut c_void) -> bool {

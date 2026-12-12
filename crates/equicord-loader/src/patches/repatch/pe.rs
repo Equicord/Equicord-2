@@ -1,8 +1,7 @@
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
-use super::load_config::RECORD;
-pub use super::load_config::{load_flags, APP_DIR};
+use super::load_config::{load_flags, RECORD};
 use super::Patched;
 
 // The same steps and record as `equicord-inject --install`, so either can uninstall it.
@@ -10,7 +9,7 @@ pub fn patch(lib: &Path, exe: &Path) -> Result<Patched, String> {
     let dir = exe.parent().ok_or_else(|| format!("{} has no folder", exe.display()))?;
     let live = dir.join("version.dll");
     let flags = load_flags(exe).ok_or_else(|| format!("could not locate DependentLoadFlags in {}", exe.display()))?;
-    if flags.value & APP_DIR != 0 && live.is_file() {
+    if flags.value.allows_app_dir() && live.is_file() {
         return Ok(Patched::Already);
     }
     let mut file = std::fs::OpenOptions::new()
@@ -25,13 +24,13 @@ pub fn patch(lib: &Path, exe: &Path) -> Result<Patched, String> {
             let _ = std::fs::remove_file(&staged);
             format!("could not write {}: {err}", live.display())
         })?;
-    if flags.value & APP_DIR != 0 {
+    if flags.value.allows_app_dir() {
         return Ok(Patched::Now);
     }
     let record = dir.join(RECORD);
     std::fs::write(&record, flags.record()).map_err(|err| format!("could not write {}: {err}", record.display()))?;
-    file.seek(SeekFrom::Start(flags.offset))
-        .and_then(|_| file.write_all(&(flags.value | APP_DIR).to_le_bytes()))
+    file.seek(SeekFrom::Start(flags.offset.0))
+        .and_then(|_| file.write_all(&flags.value.with_app_dir().0.to_le_bytes()))
         .and_then(|()| file.sync_all())
         .map_err(|err| format!("could not write {}: {err}", exe.display()))?;
     Ok(Patched::Now)

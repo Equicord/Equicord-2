@@ -11,7 +11,7 @@ use crate::log;
 #[cfg(target_os = "linux")]
 mod elf;
 #[cfg(windows)]
-mod load_config;
+pub mod load_config;
 #[cfg(target_os = "macos")]
 mod macho;
 pub mod packaging;

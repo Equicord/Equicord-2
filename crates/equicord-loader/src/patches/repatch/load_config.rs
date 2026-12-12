@@ -13,15 +13,34 @@ const LOAD_CONFIG_ENTRY: usize = 112 + 10 * 8;
 const SECTION_HEADER_BYTES: usize = 40;
 const DEPENDENT_LOAD_FLAGS: u64 = 0x4E;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FileOffset(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildStamp(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DependentFlags(pub u16);
+
+impl DependentFlags {
+    pub fn allows_app_dir(self) -> bool {
+        self.0 & APP_DIR != 0
+    }
+
+    pub fn with_app_dir(self) -> DependentFlags {
+        DependentFlags(self.0 | APP_DIR)
+    }
+}
+
 pub struct LoadFlags {
-    pub offset: u64,
-    pub value: u16,
-    pub build: u32,
+    pub offset: FileOffset,
+    pub value: DependentFlags,
+    pub build: BuildStamp,
 }
 
 impl LoadFlags {
     pub fn record(&self) -> String {
-        format!("{} {} {}", self.offset, self.value, self.build)
+        format!("{} {} {}", self.offset.0, self.value.0, self.build.0)
     }
 }
 
@@ -30,17 +49,17 @@ pub fn load_flags(exe: &Path) -> Option<LoadFlags> {
     let mut headers = vec![0u8; HEADERS_BYTES];
     file.read_exact(&mut headers).ok()?;
     let (offset, build) = locate(&headers)?;
-    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.seek(SeekFrom::Start(offset.0)).ok()?;
     let mut value = [0u8; 2];
     file.read_exact(&mut value).ok()?;
     Some(LoadFlags {
         offset,
-        value: u16::from_le_bytes(value),
+        value: DependentFlags(u16::from_le_bytes(value)),
         build,
     })
 }
 
-fn locate(headers: &[u8]) -> Option<(u64, u32)> {
+fn locate(headers: &[u8]) -> Option<(FileOffset, BuildStamp)> {
     let u16_at = |at: usize| {
         Some(u16::from_le_bytes(
             headers.get(at..at.checked_add(2)?)?.try_into().ok()?,
@@ -60,7 +79,7 @@ fn locate(headers: &[u8]) -> Option<(u64, u32)> {
         return None;
     }
     let sections = usize::from(u16_at(pe.checked_add(6)?)?);
-    let build = u32_at(pe.checked_add(8)?)?;
+    let build = BuildStamp(u32_at(pe.checked_add(8)?)?);
     let load_config = u64::from(u32_at(optional.checked_add(LOAD_CONFIG_ENTRY)?)?);
     if load_config == 0 {
         return None;
@@ -75,7 +94,7 @@ fn locate(headers: &[u8]) -> Option<(u64, u32)> {
             let offset = raw
                 .checked_add(load_config - start)?
                 .checked_add(DEPENDENT_LOAD_FLAGS)?;
-            return Some((offset, build));
+            return Some((FileOffset(offset), build));
         }
     }
     None
@@ -110,7 +129,7 @@ pub mod tests {
     #[test]
     fn the_flags_of_a_pe32_plus_exe_are_found() {
         let exe = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
-        assert_eq!(locate(&exe), Some((0x205E, BUILD)));
+        assert_eq!(locate(&exe), Some((FileOffset(0x205E), BuildStamp(BUILD))));
     }
 
     #[test]
@@ -141,9 +160,9 @@ pub mod tests {
     #[test]
     fn the_record_is_offset_value_and_build() {
         let flags = LoadFlags {
-            offset: 0x205E,
-            value: SHIPPED_FLAGS,
-            build: BUILD,
+            offset: FileOffset(0x205E),
+            value: DependentFlags(SHIPPED_FLAGS),
+            build: BuildStamp(BUILD),
         };
         assert_eq!(flags.record(), "8286 2048 1610612737");
     }

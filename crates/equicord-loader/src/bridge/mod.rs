@@ -381,6 +381,13 @@ fn load_meta_cache(path: &PathBuf) -> BTreeMap<String, MetaEntry> {
         .collect()
 }
 
+fn prune_meta_cache(cache: &mut BTreeMap<String, MetaEntry>, sources: &[Source]) -> bool {
+    let names: BTreeSet<&str> = sources.iter().map(|source| source.name.as_str()).collect();
+    let cached = cache.len();
+    cache.retain(|name, _| names.contains(name.as_str()));
+    cache.len() != cached
+}
+
 fn save_meta_cache(path: &PathBuf, cache: &BTreeMap<String, MetaEntry>) {
     let Some(dir) = path.parent() else {
         return;
@@ -566,10 +573,7 @@ pub fn start() {
             let host = has_userplugins.then(Image::host).flatten();
             let cache_path = meta_cache_path();
             let mut meta_cache = load_meta_cache(&cache_path);
-            let cached = meta_cache.len();
-            let names: BTreeSet<&str> = list.iter().map(|source| source.name.as_str()).collect();
-            meta_cache.retain(|name, _| names.contains(name.as_str()));
-            let mut cache_dirty = meta_cache.len() != cached;
+            let mut cache_dirty = prune_meta_cache(&mut meta_cache, &list);
             for source in list {
                 if let (true, Some(host)) = (source.userplugin, &host) {
                     let enabled = source.required

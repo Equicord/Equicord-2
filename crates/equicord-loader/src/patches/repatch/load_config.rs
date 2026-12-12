@@ -5,7 +5,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-pub const APP_DIR: u16 = 0x0200;
+const APP_DIR: u16 = 0x0200;
 pub const RECORD: &str = "equicord-loadcfg.bak";
 const HEADERS_BYTES: usize = 0x2000;
 const PE32_PLUS: u16 = 0x20B;
@@ -30,6 +30,11 @@ impl DependentFlags {
 
     pub fn with_app_dir(self) -> DependentFlags {
         DependentFlags(self.0 | APP_DIR)
+    }
+
+    #[allow(dead_code, reason = "only the loader's krisp patch clears the bit")]
+    pub fn without_app_dir(self) -> DependentFlags {
+        DependentFlags(self.0 & !APP_DIR)
     }
 }
 
@@ -197,6 +202,14 @@ pub mod tests {
         let mut section_past_the_headers = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
         section_past_the_headers[0x94..0x96].copy_from_slice(&u16::MAX.to_le_bytes());
         assert_eq!(locate(&section_past_the_headers), None);
+    }
+
+    #[test]
+    fn the_app_dir_bit_is_set_and_cleared_alone() {
+        assert_eq!(DependentFlags(0x0800).with_app_dir(), DependentFlags(0x0A00));
+        assert_eq!(DependentFlags(0x0A00).without_app_dir(), DependentFlags(0x0800));
+        assert_eq!(DependentFlags(0x0800).without_app_dir(), DependentFlags(0x0800));
+        assert!(DependentFlags(0x0A00).allows_app_dir() && !DependentFlags(0x0800).allows_app_dir());
     }
 
     #[test]

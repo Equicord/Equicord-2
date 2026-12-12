@@ -1044,15 +1044,16 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     } else {
         String::new()
     };
-    let row_author_str = if row_msg_id != 0 && row_ch_id != 0 {
-        crate::api::state::query("message", &row_ch_str, &row_msg_str)["author"]["id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
+    let row_author_id = if row_msg_id != 0 && row_ch_id != 0 {
+        crate::api::state::message_author(&row_ch_str, &row_msg_str).unwrap_or(0)
+    } else {
+        0
+    };
+    let row_author_str = if row_author_id != 0 {
+        row_author_id.to_string()
     } else {
         String::new()
     };
-    let row_author_id = row_author_str.parse::<u64>().unwrap_or(0);
 
     let decorations: Vec<_> = all_decorations
         .into_iter()

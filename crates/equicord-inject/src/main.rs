@@ -44,7 +44,7 @@ fn main() {
             .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
             .join("Applications");
         let copy = apps.join("Equicord Phoenix.app");
-        let exe_rel = bundle_executable(&target).unwrap_or_else(|err| fail(err));
+        let exe_rel = bundle::executable(&target).unwrap_or_else(|err| fail(err));
         let meta = match std::fs::metadata(target.join(&exe_rel)) {
             Ok(meta) => meta,
             Err(err) => fail(format_args!("{} is not Discord Phoenix: {err}", target.display())),
@@ -150,44 +150,7 @@ fn fail(message: impl std::fmt::Display) -> ! {
 mod packaging;
 
 #[cfg(any(target_os = "macos", test))]
-#[derive(Debug)]
-enum BundleError {
-    Packaging(packaging::PackagingError),
-    NotInBundle {
-        exe: std::path::PathBuf,
-        bundle: std::path::PathBuf,
-    },
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl std::fmt::Display for BundleError {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            BundleError::Packaging(err) => write!(f, "{err}"),
-            BundleError::NotInBundle { exe, bundle } => write!(
-                f,
-                "{} names {} as the Discord executable, which is not inside {}",
-                packaging::PACKAGING,
-                exe.display(),
-                bundle.display()
-            ),
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn bundle_executable(bundle: &std::path::Path) -> Result<std::path::PathBuf, BundleError> {
-    let build = bundle.parent().unwrap_or(std::path::Path::new(""));
-    let exe = packaging::runtime_executable(build).map_err(BundleError::Packaging)?;
-    exe.strip_prefix(bundle)
-        .ok()
-        .filter(|inside| inside.components().next().is_some())
-        .map(std::path::Path::to_owned)
-        .ok_or_else(|| BundleError::NotInBundle {
-            exe: exe.clone(),
-            bundle: bundle.to_owned(),
-        })
-}
+mod bundle;
 
 #[cfg(windows)]
 mod branding;
@@ -868,56 +831,5 @@ mod tests {
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);
         assert!(!app.join("version.dll").exists());
         std::fs::remove_dir_all(&app).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod bundle_tests {
-    use super::*;
-    use std::path::{Path, PathBuf};
-
-    fn build_with(name: &str, runtime_executable: &str) -> PathBuf {
-        let build = std::env::temp_dir().join(format!("equicord-inject-bundle-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&build);
-        std::fs::create_dir_all(&build).unwrap();
-        let packaging = serde_json::json!({ "platform": "osx", "runtime_executable": runtime_executable });
-        std::fs::write(build.join(packaging::PACKAGING), packaging.to_string()).unwrap();
-        build
-    }
-
-    #[test]
-    fn a_canary_bundle_runs_its_own_executable() {
-        let build = build_with("canary", "Discord Canary.app/Contents/MacOS/Discord Canary");
-        let found = bundle_executable(&build.join("Discord Canary.app"));
-        assert_eq!(found.unwrap(), Path::new("Contents/MacOS/Discord Canary"));
-        std::fs::remove_dir_all(&build).unwrap();
-    }
-
-    #[test]
-    fn an_executable_outside_the_bundle_is_refused() {
-        for (case, runtime) in ["Discord.app/Contents/MacOS/Discord", "Discord Canary.app"]
-            .into_iter()
-            .enumerate()
-        {
-            let build = build_with(&format!("outside-{case}"), runtime);
-            let found = bundle_executable(&build.join("Discord Canary.app"));
-            assert!(matches!(found, Err(BundleError::NotInBundle { .. })), "{runtime}");
-            std::fs::remove_dir_all(&build).unwrap();
-        }
-    }
-
-    #[test]
-    fn a_bundle_without_packaging_names_the_file() {
-        let build = build_with("missing", "Discord Canary.app/Contents/MacOS/Discord Canary");
-        std::fs::remove_file(build.join(packaging::PACKAGING)).unwrap();
-        let found = bundle_executable(&build.join("Discord Canary.app"));
-        assert!(
-            matches!(&found, Err(BundleError::Packaging(packaging::PackagingError::Missing(path))) if *path == build.join(packaging::PACKAGING))
-        );
-        assert_eq!(
-            found.unwrap_err().to_string(),
-            format!("{} is missing", build.join(packaging::PACKAGING).display())
-        );
-        std::fs::remove_dir_all(&build).unwrap();
     }
 }

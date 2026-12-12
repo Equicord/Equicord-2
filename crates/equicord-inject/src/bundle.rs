@@ -1,0 +1,227 @@
+// The executable inside a macOS .app, from the discord-packaging.json beside the bundle when the
+// build ships one, and from the bundle's own Info.plist otherwise.
+
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use crate::packaging::{self, PackagingError};
+
+const INFO_PLIST: &str = "Contents/Info.plist";
+const EXECUTABLES: &str = "Contents/MacOS";
+const PLIST_MAX_BYTES: u64 = 1 << 20;
+const EXECUTABLE_KEY: &str = "<key>CFBundleExecutable</key>";
+
+#[derive(Debug)]
+pub enum BundleError {
+    Packaging(PackagingError),
+    NotInBundle { exe: PathBuf, bundle: PathBuf },
+    NothingNamesExecutable { packaging: PathBuf, plist: PathBuf },
+    PlistUnreadable(PathBuf, std::io::Error),
+    PlistTooLarge(PathBuf),
+    PlistBinary(PathBuf),
+    PlistNoExecutable(PathBuf),
+    PlistUnsafeExecutable(PathBuf, String),
+}
+
+impl std::fmt::Display for BundleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            BundleError::Packaging(err) => write!(f, "{err}"),
+            BundleError::NotInBundle { exe, bundle } => write!(
+                f,
+                "{} names {} as the Discord executable, which is not inside {}",
+                packaging::PACKAGING,
+                exe.display(),
+                bundle.display()
+            ),
+            BundleError::NothingNamesExecutable { packaging, plist } => write!(
+                f,
+                "neither {} nor {} exists, so the Discord executable is unknown",
+                packaging.display(),
+                plist.display()
+            ),
+            BundleError::PlistUnreadable(path, err) => write!(f, "could not read {}: {err}", path.display()),
+            BundleError::PlistTooLarge(path) => write!(f, "{} is larger than {PLIST_MAX_BYTES} bytes", path.display()),
+            BundleError::PlistBinary(path) => {
+                write!(f, "{} is a binary plist, only XML plists are read", path.display())
+            }
+            BundleError::PlistNoExecutable(path) => write!(f, "{} has no CFBundleExecutable string", path.display()),
+            BundleError::PlistUnsafeExecutable(path, name) => write!(
+                f,
+                "{} names a CFBundleExecutable that is not one file name: {name:?}",
+                path.display()
+            ),
+        }
+    }
+}
+
+pub fn executable(bundle: &Path) -> Result<PathBuf, BundleError> {
+    let build = bundle.parent().unwrap_or(Path::new(""));
+    match packaging::runtime_executable(build) {
+        Ok(exe) => exe
+            .strip_prefix(bundle)
+            .ok()
+            .filter(|inside| inside.components().next().is_some())
+            .map(Path::to_owned)
+            .ok_or_else(|| BundleError::NotInBundle {
+                exe: exe.clone(),
+                bundle: bundle.to_owned(),
+            }),
+        Err(PackagingError::Missing(packaging)) => from_info_plist(bundle, packaging),
+        Err(err) => Err(BundleError::Packaging(err)),
+    }
+}
+
+fn from_info_plist(bundle: &Path, packaging: PathBuf) -> Result<PathBuf, BundleError> {
+    let plist = bundle.join(INFO_PLIST);
+    let file = match std::fs::File::open(&plist) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(BundleError::NothingNamesExecutable { packaging, plist })
+        }
+        Err(err) => return Err(BundleError::PlistUnreadable(plist, err)),
+    };
+    let mut text = Vec::new();
+    if let Err(err) = file.take(PLIST_MAX_BYTES + 1).read_to_end(&mut text) {
+        return Err(BundleError::PlistUnreadable(plist, err));
+    }
+    if text.len() as u64 > PLIST_MAX_BYTES {
+        return Err(BundleError::PlistTooLarge(plist));
+    }
+    if text.starts_with(b"bplist") {
+        return Err(BundleError::PlistBinary(plist));
+    }
+    let Some(name) = std::str::from_utf8(&text).ok().and_then(executable_name) else {
+        return Err(BundleError::PlistNoExecutable(plist));
+    };
+    let mut parts = Path::new(name).components();
+    if !matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)) || name.contains(['/', '\\']) {
+        return Err(BundleError::PlistUnsafeExecutable(plist, name.to_owned()));
+    }
+    Ok(Path::new(EXECUTABLES).join(name))
+}
+
+fn executable_name(plist: &str) -> Option<&str> {
+    let after_key = &plist[plist.find(EXECUTABLE_KEY)? + EXECUTABLE_KEY.len()..];
+    let value = after_key.trim_start().strip_prefix("<string>")?;
+    Some(&value[..value.find("</string>")?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CANARY_PLIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleDisplayName</key>\n\t<string>Discord Canary</string>\n\t<key>CFBundleExecutable</key>\n\t<string>Discord Canary</string>\n</dict>\n</plist>\n";
+
+    fn build_with(name: &str) -> PathBuf {
+        let build = std::env::temp_dir().join(format!("equicord-inject-bundle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&build);
+        std::fs::create_dir_all(build.join("Discord Canary.app/Contents")).unwrap();
+        build
+    }
+
+    fn with_packaging(build: &Path, runtime_executable: &str) {
+        let packaging = serde_json::json!({ "platform": "osx", "runtime_executable": runtime_executable });
+        std::fs::write(build.join(packaging::PACKAGING), packaging.to_string()).unwrap();
+    }
+
+    fn with_plist(build: &Path, plist: &[u8]) {
+        std::fs::write(build.join("Discord Canary.app").join(INFO_PLIST), plist).unwrap();
+    }
+
+    #[test]
+    fn a_canary_bundle_runs_its_own_executable() {
+        let build = build_with("canary");
+        with_packaging(&build, "Discord Canary.app/Contents/MacOS/Discord Canary");
+        let found = executable(&build.join("Discord Canary.app"));
+        assert_eq!(found.unwrap(), Path::new("Contents/MacOS/Discord Canary"));
+        std::fs::remove_dir_all(&build).unwrap();
+    }
+
+    #[test]
+    fn an_executable_outside_the_bundle_is_refused() {
+        for (case, runtime) in ["Discord.app/Contents/MacOS/Discord", "Discord Canary.app"]
+            .into_iter()
+            .enumerate()
+        {
+            let build = build_with(&format!("outside-{case}"));
+            with_packaging(&build, runtime);
+            let found = executable(&build.join("Discord Canary.app"));
+            assert!(matches!(found, Err(BundleError::NotInBundle { .. })), "{runtime}");
+            std::fs::remove_dir_all(&build).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_bundle_without_packaging_reads_its_info_plist() {
+        let build = build_with("plist");
+        with_plist(&build, CANARY_PLIST.as_bytes());
+        let found = executable(&build.join("Discord Canary.app"));
+        assert_eq!(found.unwrap(), Path::new("Contents/MacOS/Discord Canary"));
+        std::fs::remove_dir_all(&build).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_without_packaging_or_plist_names_both_files() {
+        let build = build_with("nothing");
+        let bundle = build.join("Discord Canary.app");
+        let found = executable(&bundle);
+        assert_eq!(
+            found.unwrap_err().to_string(),
+            format!(
+                "neither {} nor {} exists, so the Discord executable is unknown",
+                build.join(packaging::PACKAGING).display(),
+                bundle.join(INFO_PLIST).display()
+            )
+        );
+        std::fs::remove_dir_all(&build).unwrap();
+    }
+
+    #[test]
+    fn a_plist_executable_that_is_not_one_file_name_is_refused() {
+        for (case, name) in ["../../../bin/sh", "MacOS/Discord", "..", ".", "", "a\\b"]
+            .into_iter()
+            .enumerate()
+        {
+            let build = build_with(&format!("hostile-{case}"));
+            with_plist(
+                &build,
+                CANARY_PLIST
+                    .replace(
+                        ">Discord Canary</string>\n</dict>",
+                        &format!(">{name}</string>\n</dict>"),
+                    )
+                    .as_bytes(),
+            );
+            let found = executable(&build.join("Discord Canary.app"));
+            assert!(
+                matches!(&found, Err(BundleError::PlistUnsafeExecutable(_, named)) if named == name),
+                "{name:?} gave {found:?}"
+            );
+            std::fs::remove_dir_all(&build).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_binary_or_oversized_plist_is_refused() {
+        let build = build_with("binary");
+        with_plist(&build, b"bplist00\xd1\x01\x02");
+        assert!(matches!(
+            executable(&build.join("Discord Canary.app")),
+            Err(BundleError::PlistBinary(_))
+        ));
+        let mut huge = CANARY_PLIST.as_bytes().to_vec();
+        huge.resize(PLIST_MAX_BYTES as usize + 1, b' ');
+        with_plist(&build, &huge);
+        assert!(matches!(
+            executable(&build.join("Discord Canary.app")),
+            Err(BundleError::PlistTooLarge(_))
+        ));
+        with_plist(&build, b"<plist><dict></dict></plist>");
+        assert!(matches!(
+            executable(&build.join("Discord Canary.app")),
+            Err(BundleError::PlistNoExecutable(_))
+        ));
+        std::fs::remove_dir_all(&build).unwrap();
+    }
+}

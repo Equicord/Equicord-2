@@ -12,6 +12,7 @@ const PE32_PLUS: u16 = 0x20B;
 const LOAD_CONFIG_ENTRY: usize = 112 + 10 * 8;
 const SECTION_HEADER_BYTES: usize = 40;
 const DEPENDENT_LOAD_FLAGS: u64 = 0x4E;
+const LOAD_CONFIG_MIN_BYTES: u64 = 0x50;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FileOffset(pub u64);
@@ -80,8 +81,10 @@ fn locate(headers: &[u8]) -> Option<(FileOffset, BuildStamp)> {
     }
     let sections = usize::from(u16_at(pe.checked_add(6)?)?);
     let build = BuildStamp(u32_at(pe.checked_add(8)?)?);
-    let load_config = u64::from(u32_at(optional.checked_add(LOAD_CONFIG_ENTRY)?)?);
-    if load_config == 0 {
+    let load_config_entry = optional.checked_add(LOAD_CONFIG_ENTRY)?;
+    let load_config = u64::from(u32_at(load_config_entry)?);
+    let load_config_bytes = u64::from(u32_at(load_config_entry.checked_add(4)?)?);
+    if load_config == 0 || load_config_bytes < LOAD_CONFIG_MIN_BYTES {
         return None;
     }
     let first_section = optional.checked_add(usize::from(u16_at(pe.checked_add(20)?)?))?;
@@ -89,11 +92,14 @@ fn locate(headers: &[u8]) -> Option<(FileOffset, BuildStamp)> {
         let at = first_section.checked_add(index.checked_mul(SECTION_HEADER_BYTES)?)?;
         let size = u64::from(u32_at(at.checked_add(8)?)?);
         let start = u64::from(u32_at(at.checked_add(12)?)?);
+        let raw_size = u64::from(u32_at(at.checked_add(16)?)?);
         let raw = u64::from(u32_at(at.checked_add(20)?)?);
         if start <= load_config && load_config < start.checked_add(size)? {
-            let offset = raw
-                .checked_add(load_config - start)?
-                .checked_add(DEPENDENT_LOAD_FLAGS)?;
+            let into_section = load_config - start;
+            if into_section.checked_add(LOAD_CONFIG_MIN_BYTES)? > raw_size {
+                return None;
+            }
+            let offset = raw.checked_add(into_section)?.checked_add(DEPENDENT_LOAD_FLAGS)?;
             return Some((FileOffset(offset), build));
         }
     }
@@ -119,8 +125,10 @@ pub mod tests {
         put16(&mut exe, 0x98, PE32_PLUS);
         put16(&mut exe, 0x94, 240);
         put32(&mut exe, 0x98 + 192, load_config_rva);
+        put32(&mut exe, 0x98 + 196, 0x140);
         put32(&mut exe, 0x188 + 8, 0x1000);
         put32(&mut exe, 0x188 + 12, 0x3000);
+        put32(&mut exe, 0x188 + 16, 0x1000);
         put32(&mut exe, 0x188 + 20, 0x2000);
         put16(&mut exe, 0x2000 + (load_config_rva as usize - 0x3000) + 0x4E, flags);
         exe
@@ -136,6 +144,20 @@ pub mod tests {
     fn a_pe32_exe_is_refused() {
         let mut exe = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
         exe[0x98..0x9A].copy_from_slice(&0x10Bu16.to_le_bytes());
+        assert_eq!(locate(&exe), None);
+    }
+
+    #[test]
+    fn a_load_config_past_the_section_data_is_refused() {
+        let mut exe = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
+        exe[0x188 + 16..0x188 + 20].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(locate(&exe), None);
+    }
+
+    #[test]
+    fn a_load_config_too_small_for_the_flags_is_refused() {
+        let mut exe = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
+        exe[0x98 + 196..0x98 + 200].copy_from_slice(&0x4Eu32.to_le_bytes());
         assert_eq!(locate(&exe), None);
     }
 

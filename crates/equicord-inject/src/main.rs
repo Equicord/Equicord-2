@@ -208,7 +208,8 @@ fn main() {
 }
 
 #[cfg(windows)]
-const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u16 = 0x0200;
+#[path = "../../equicord-loader/src/patches/repatch/load_config.rs"]
+mod load_config;
 
 #[cfg(windows)]
 #[derive(Debug)]
@@ -295,41 +296,25 @@ fn app_dir() -> Result<std::path::PathBuf, SetupError> {
 
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct FileOffset(u64);
-
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BuildStamp(u32);
-
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq)]
 struct DependentFlags(u16);
 
 #[cfg(windows)]
 impl DependentFlags {
     fn allows_app_dir(self) -> bool {
-        self.0 & LOAD_LIBRARY_SEARCH_APPLICATION_DIR != 0
+        self.0 & load_config::APP_DIR != 0
     }
 
     fn with_app_dir(self) -> DependentFlags {
-        DependentFlags(self.0 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
+        DependentFlags(self.0 | load_config::APP_DIR)
     }
-}
-
-#[cfg(windows)]
-#[derive(Debug, PartialEq)]
-struct LoadFlags {
-    offset: FileOffset,
-    value: DependentFlags,
-    build: BuildStamp,
 }
 
 #[cfg(windows)]
 #[derive(Debug)]
 struct SavedFlags {
-    offset: FileOffset,
+    offset: u64,
     value: DependentFlags,
-    build: Option<BuildStamp>,
+    build: Option<u32>,
 }
 
 #[cfg(windows)]
@@ -338,61 +323,19 @@ impl SavedFlags {
         let mut fields = text.split_whitespace();
         let (offset, value) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
         Some(SavedFlags {
-            offset: FileOffset(offset),
+            offset,
             value: DependentFlags(value),
-            build: fields.next().and_then(|build| build.parse().ok()).map(BuildStamp),
+            build: fields.next().and_then(|build| build.parse().ok()),
         })
     }
 
-    fn same_place(&self, now: &LoadFlags) -> bool {
+    fn same_place(&self, now: &load_config::LoadFlags) -> bool {
         self.offset == now.offset && self.build.is_none_or(|build| build == now.build)
     }
 
-    fn was_patched_into(&self, now: &LoadFlags) -> bool {
-        self.same_place(now) && !self.value.allows_app_dir() && now.value == self.value.with_app_dir()
+    fn was_patched_into(&self, now: &load_config::LoadFlags) -> bool {
+        self.same_place(now) && !self.value.allows_app_dir() && DependentFlags(now.value) == self.value.with_app_dir()
     }
-}
-
-// Discord.exe DependentLoadFlags (load config + 0x4E) and the build's TimeDateStamp.
-#[cfg(windows)]
-fn load_flags(exe: &std::path::Path) -> Option<LoadFlags> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(exe).ok()?;
-    let mut h = vec![0u8; 0x2000];
-    f.read_exact(&mut h).ok()?;
-    let g16 = |o: usize| Some(u16::from_le_bytes(h.get(o..o.checked_add(2)?)?.try_into().ok()?));
-    let g32 = |o: usize| Some(u32::from_le_bytes(h.get(o..o.checked_add(4)?)?.try_into().ok()?));
-    let pe = g32(0x3C)? as usize;
-    const PE32_PLUS: u16 = 0x20B;
-    if !h.starts_with(b"MZ") || h.get(pe..pe.checked_add(4)?)? != b"PE\0\0" || g16(pe.checked_add(24)?)? != PE32_PLUS {
-        return None;
-    }
-    let num_sec = g16(pe.checked_add(6)?)? as usize;
-    let build = g32(pe.checked_add(8)?)?;
-    let opt = pe.checked_add(24)?;
-    let lc_rva = g32(opt + 112 + 10 * 8)? as u64;
-    if lc_rva == 0 {
-        return None;
-    }
-    let sec = opt + g16(pe + 20)? as usize;
-    let mut lc_off = None;
-    for i in 0..num_sec {
-        let o = sec + i * 40;
-        let (vsize, vaddr, raw) = (g32(o + 8)? as u64, g32(o + 12)? as u64, g32(o + 20)? as u64);
-        if vaddr <= lc_rva && lc_rva < vaddr + vsize {
-            lc_off = Some(raw + (lc_rva - vaddr));
-            break;
-        }
-    }
-    let off = lc_off? + 0x4E;
-    f.seek(SeekFrom::Start(off)).ok()?;
-    let mut b = [0u8; 2];
-    f.read_exact(&mut b).ok()?;
-    Some(LoadFlags {
-        offset: FileOffset(off),
-        value: DependentFlags(u16::from_le_bytes(b)),
-        build: BuildStamp(build),
-    })
 }
 
 #[cfg(windows)]
@@ -405,9 +348,9 @@ fn open_for_patching(exe: &std::path::Path) -> Result<std::fs::File, SetupError>
 }
 
 #[cfg(windows)]
-fn write_flags(exe: &mut std::fs::File, off: FileOffset, val: DependentFlags) -> Result<(), SetupError> {
+fn write_flags(exe: &mut std::fs::File, offset: u64, val: DependentFlags) -> Result<(), SetupError> {
     use std::io::{Seek, SeekFrom, Write};
-    exe.seek(SeekFrom::Start(off.0))
+    exe.seek(SeekFrom::Start(offset))
         .and_then(|_| exe.write_all(&val.0.to_le_bytes()))
         .and_then(|()| exe.sync_all())
         .map_err(|err| SetupError::Write("Discord.exe", err))
@@ -430,11 +373,8 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
     if !exe.is_file() {
         return Err(SetupError::DiscordMissing(exe));
     }
-    let LoadFlags {
-        offset: off,
-        value: val,
-        build,
-    } = load_flags(&exe).ok_or(SetupError::LoadFlagsNotFound)?;
+    let flags = load_config::load_flags(&exe).ok_or(SetupError::LoadFlagsNotFound)?;
+    let val = DependentFlags(flags.value);
     let mut patching = open_for_patching(&exe)?;
     let staged = app.join("version.dll.new");
     std::fs::copy(loader, &staged)
@@ -448,13 +388,10 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
         branding::install(app, &exe).map_err(|err| SetupError::Write("Equicord branding", err))?;
         return Ok(Installed::AlreadyAllowsAppDir);
     }
-    std::fs::write(
-        app.join("equicord-loadcfg.bak"),
-        format!("{} {} {}", off.0, val.0, build.0),
-    )
-    .map_err(|err| SetupError::Write("equicord-loadcfg.bak", err))?;
+    std::fs::write(app.join(load_config::RECORD), flags.record())
+        .map_err(|err| SetupError::Write(load_config::RECORD, err))?;
     let patched = val.with_app_dir();
-    write_flags(&mut patching, off, patched)?;
+    write_flags(&mut patching, flags.offset, patched)?;
     drop(patching);
     branding::install(app, &exe).map_err(|err| SetupError::Write("Equicord branding", err))?;
     Ok(Installed::Patched { from: val, to: patched })
@@ -463,7 +400,7 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
 #[cfg(windows)]
 fn uninstall(app: &std::path::Path) -> Result<Option<Uninstalled>, SetupError> {
     let exe = packaging::runtime_executable(app).map_err(SetupError::Packaging)?;
-    let bak = app.join("equicord-loadcfg.bak");
+    let bak = app.join(load_config::RECORD);
     if !exe.is_file() {
         return Err(SetupError::DiscordMissing(exe));
     }
@@ -474,22 +411,22 @@ fn uninstall(app: &std::path::Path) -> Result<Option<Uninstalled>, SetupError> {
     branding::uninstall(app, &mut patching).map_err(|err| SetupError::Write("Equicord branding backup", err))?;
     remove_if_present(&app.join("version.dll"), "version.dll")?;
     let outcome = if let Some(saved) = saved {
-        match load_flags(&exe) {
+        match load_config::load_flags(&exe) {
             Some(now) if saved.was_patched_into(&now) => {
                 write_flags(&mut patching, now.offset, saved.value)?;
                 Some(Uninstalled::Restored(saved.value))
             }
-            Some(now) if (now.offset, now.value) == (saved.offset, saved.value) => None,
-            Some(now) if saved.same_place(&now) => Some(Uninstalled::OtherFlags(now.value)),
+            Some(now) if (now.offset, DependentFlags(now.value)) == (saved.offset, saved.value) => None,
+            Some(now) if saved.same_place(&now) => Some(Uninstalled::OtherFlags(DependentFlags(now.value))),
             Some(_) => Some(Uninstalled::OtherBuild),
             None => return Err(SetupError::LoadFlagsNotFound),
         }
-    } else if load_flags(&exe).is_some_and(|now| now.value.allows_app_dir()) {
+    } else if load_config::load_flags(&exe).is_some_and(|now| DependentFlags(now.value).allows_app_dir()) {
         Some(Uninstalled::NoRecord)
     } else {
         None
     };
-    remove_if_present(&bak, "equicord-loadcfg.bak")?;
+    remove_if_present(&bak, load_config::RECORD)?;
     Ok(outcome)
 }
 
@@ -694,29 +631,10 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
 
-    const SHIPPED_FLAGS: u16 = 0x0800;
-    const BUILD: u32 = 0x6000_0001;
+    use load_config::tests::{discord_exe, BUILD, SHIPPED_FLAGS};
+
     const RECORD: &str = "8286 2048 1610612737";
     const FILE_SHARE_READ: u32 = 1;
-
-    fn discord_exe(build: u32, load_config_rva: u32, flags: u16) -> Vec<u8> {
-        let mut exe = vec![0u8; 0x3000];
-        let put16 = |exe: &mut [u8], at: usize, value: u16| exe[at..at + 2].copy_from_slice(&value.to_le_bytes());
-        let put32 = |exe: &mut [u8], at: usize, value: u32| exe[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        exe[..2].copy_from_slice(b"MZ");
-        put32(&mut exe, 0x3C, 0x80);
-        exe[0x80..0x84].copy_from_slice(b"PE\0\0");
-        put16(&mut exe, 0x86, 1);
-        put32(&mut exe, 0x88, build);
-        put16(&mut exe, 0x98, 0x20B);
-        put16(&mut exe, 0x94, 240);
-        put32(&mut exe, 0x98 + 192, load_config_rva);
-        put32(&mut exe, 0x188 + 8, 0x1000);
-        put32(&mut exe, 0x188 + 12, 0x3000);
-        put32(&mut exe, 0x188 + 20, 0x2000);
-        put16(&mut exe, 0x2000 + (load_config_rva as usize - 0x3000) + 0x4E, flags);
-        exe
-    }
 
     fn shipped() -> Vec<u8> {
         discord_exe(BUILD, 0x3010, SHIPPED_FLAGS)
@@ -761,16 +679,10 @@ mod tests {
         patched[0x205E..0x2060].copy_from_slice(&0x0A00u16.to_le_bytes());
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), patched);
         assert_eq!(std::fs::read(app.join("version.dll")).unwrap(), b"loader bytes");
-        assert_eq!(
-            std::fs::read_to_string(app.join("equicord-loadcfg.bak")).unwrap(),
-            RECORD
-        );
+        assert_eq!(std::fs::read_to_string(app.join(load_config::RECORD)).unwrap(), RECORD);
 
         assert_eq!(install(&app, &loader).unwrap(), Installed::AlreadyAllowsAppDir);
-        assert_eq!(
-            std::fs::read_to_string(app.join("equicord-loadcfg.bak")).unwrap(),
-            RECORD
-        );
+        assert_eq!(std::fs::read_to_string(app.join(load_config::RECORD)).unwrap(), RECORD);
 
         assert_eq!(
             uninstall(&app).unwrap(),
@@ -778,7 +690,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);
         assert!(!app.join("version.dll").exists());
-        assert!(!app.join("equicord-loadcfg.bak").exists());
+        assert!(!app.join(load_config::RECORD).exists());
         std::fs::remove_dir_all(&app).unwrap();
     }
 
@@ -792,7 +704,7 @@ mod tests {
         drop(running);
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);
         assert!(!app.join("version.dll").exists());
-        assert!(!app.join("equicord-loadcfg.bak").exists());
+        assert!(!app.join(load_config::RECORD).exists());
         std::fs::remove_dir_all(&app).unwrap();
     }
 
@@ -804,7 +716,7 @@ mod tests {
 
         assert!(matches!(install(&app, &loader), Err(SetupError::LoaderMissing(_))));
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);
-        assert!(!app.join("equicord-loadcfg.bak").exists());
+        assert!(!app.join(load_config::RECORD).exists());
         std::fs::remove_dir_all(&app).unwrap();
     }
 
@@ -819,13 +731,10 @@ mod tests {
         drop(running);
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), installed);
         assert!(app.join("version.dll").exists());
-        assert_eq!(
-            std::fs::read_to_string(app.join("equicord-loadcfg.bak")).unwrap(),
-            RECORD
-        );
+        assert_eq!(std::fs::read_to_string(app.join(load_config::RECORD)).unwrap(), RECORD);
 
         uninstall(&app).unwrap();
-        assert!(!app.join("equicord-loadcfg.bak").exists());
+        assert!(!app.join(load_config::RECORD).exists());
         std::fs::remove_dir_all(&app).unwrap();
     }
 
@@ -848,7 +757,7 @@ mod tests {
             assert_eq!(uninstall(&app).unwrap(), Some(left_alone), "case {case}");
             assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), updated, "case {case}");
             assert!(!app.join("version.dll").exists());
-            assert!(!app.join("equicord-loadcfg.bak").exists());
+            assert!(!app.join(load_config::RECORD).exists());
             std::fs::remove_dir_all(&app).unwrap();
         }
     }
@@ -899,10 +808,7 @@ mod tests {
         std::fs::write(app.join("Discord.exe"), b"MZ, cut short by an update").unwrap();
 
         assert!(matches!(uninstall(&app), Err(SetupError::LoadFlagsNotFound)));
-        assert_eq!(
-            std::fs::read_to_string(app.join("equicord-loadcfg.bak")).unwrap(),
-            RECORD
-        );
+        assert_eq!(std::fs::read_to_string(app.join(load_config::RECORD)).unwrap(), RECORD);
         std::fs::remove_dir_all(&app).unwrap();
     }
 
@@ -910,7 +816,7 @@ mod tests {
     fn uninstall_restores_from_a_record_without_a_build() {
         let (app, loader) = app_with("old-record", &shipped());
         install(&app, &loader).unwrap();
-        std::fs::write(app.join("equicord-loadcfg.bak"), "8286 2048").unwrap();
+        std::fs::write(app.join(load_config::RECORD), "8286 2048").unwrap();
 
         uninstall(&app).unwrap();
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped());

@@ -1,0 +1,150 @@
+// DependentLoadFlags in the load config of a PE32+ exe, which Windows reads to decide where the
+// exe's DLL imports may load from, and the record kept to put it back. Shared with
+// equicord-inject by #[path].
+
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+pub const APP_DIR: u16 = 0x0200;
+pub const RECORD: &str = "equicord-loadcfg.bak";
+const HEADERS_BYTES: usize = 0x2000;
+const PE32_PLUS: u16 = 0x20B;
+const LOAD_CONFIG_ENTRY: usize = 112 + 10 * 8;
+const SECTION_HEADER_BYTES: usize = 40;
+const DEPENDENT_LOAD_FLAGS: u64 = 0x4E;
+
+pub struct LoadFlags {
+    pub offset: u64,
+    pub value: u16,
+    pub build: u32,
+}
+
+impl LoadFlags {
+    pub fn record(&self) -> String {
+        format!("{} {} {}", self.offset, self.value, self.build)
+    }
+}
+
+pub fn load_flags(exe: &Path) -> Option<LoadFlags> {
+    let mut file = std::fs::File::open(exe).ok()?;
+    let mut headers = vec![0u8; HEADERS_BYTES];
+    file.read_exact(&mut headers).ok()?;
+    let (offset, build) = locate(&headers)?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut value = [0u8; 2];
+    file.read_exact(&mut value).ok()?;
+    Some(LoadFlags {
+        offset,
+        value: u16::from_le_bytes(value),
+        build,
+    })
+}
+
+fn locate(headers: &[u8]) -> Option<(u64, u32)> {
+    let u16_at = |at: usize| {
+        Some(u16::from_le_bytes(
+            headers.get(at..at.checked_add(2)?)?.try_into().ok()?,
+        ))
+    };
+    let u32_at = |at: usize| {
+        Some(u32::from_le_bytes(
+            headers.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    if !headers.starts_with(b"MZ") {
+        return None;
+    }
+    let pe = usize::try_from(u32_at(0x3C)?).ok()?;
+    let optional = pe.checked_add(24)?;
+    if headers.get(pe..pe.checked_add(4)?)? != b"PE\0\0" || u16_at(optional)? != PE32_PLUS {
+        return None;
+    }
+    let sections = usize::from(u16_at(pe.checked_add(6)?)?);
+    let build = u32_at(pe.checked_add(8)?)?;
+    let load_config = u64::from(u32_at(optional.checked_add(LOAD_CONFIG_ENTRY)?)?);
+    if load_config == 0 {
+        return None;
+    }
+    let first_section = optional.checked_add(usize::from(u16_at(pe.checked_add(20)?)?))?;
+    for index in 0..sections {
+        let at = first_section.checked_add(index.checked_mul(SECTION_HEADER_BYTES)?)?;
+        let size = u64::from(u32_at(at.checked_add(8)?)?);
+        let start = u64::from(u32_at(at.checked_add(12)?)?);
+        let raw = u64::from(u32_at(at.checked_add(20)?)?);
+        if start <= load_config && load_config < start.checked_add(size)? {
+            let offset = raw
+                .checked_add(load_config - start)?
+                .checked_add(DEPENDENT_LOAD_FLAGS)?;
+            return Some((offset, build));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub const SHIPPED_FLAGS: u16 = 0x0800;
+    pub const BUILD: u32 = 0x6000_0001;
+
+    pub fn discord_exe(build: u32, load_config_rva: u32, flags: u16) -> Vec<u8> {
+        let mut exe = vec![0u8; 0x3000];
+        let put16 = |exe: &mut [u8], at: usize, value: u16| exe[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        let put32 = |exe: &mut [u8], at: usize, value: u32| exe[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        exe[..2].copy_from_slice(b"MZ");
+        put32(&mut exe, 0x3C, 0x80);
+        exe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut exe, 0x86, 1);
+        put32(&mut exe, 0x88, build);
+        put16(&mut exe, 0x98, PE32_PLUS);
+        put16(&mut exe, 0x94, 240);
+        put32(&mut exe, 0x98 + 192, load_config_rva);
+        put32(&mut exe, 0x188 + 8, 0x1000);
+        put32(&mut exe, 0x188 + 12, 0x3000);
+        put32(&mut exe, 0x188 + 20, 0x2000);
+        put16(&mut exe, 0x2000 + (load_config_rva as usize - 0x3000) + 0x4E, flags);
+        exe
+    }
+
+    #[test]
+    fn the_flags_of_a_pe32_plus_exe_are_found() {
+        let exe = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
+        assert_eq!(locate(&exe), Some((0x205E, BUILD)));
+    }
+
+    #[test]
+    fn a_pe32_exe_is_refused() {
+        let mut exe = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
+        exe[0x98..0x9A].copy_from_slice(&0x10Bu16.to_le_bytes());
+        assert_eq!(locate(&exe), None);
+    }
+
+    #[test]
+    fn a_file_without_the_dos_magic_is_refused() {
+        let mut exe = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
+        exe[..2].copy_from_slice(b"ZM");
+        assert_eq!(locate(&exe), None);
+    }
+
+    #[test]
+    fn offsets_past_the_headers_are_refused() {
+        let mut pe_at_the_end = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
+        pe_at_the_end[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(locate(&pe_at_the_end), None);
+
+        let mut section_past_the_headers = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
+        section_past_the_headers[0x94..0x96].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(locate(&section_past_the_headers), None);
+    }
+
+    #[test]
+    fn the_record_is_offset_value_and_build() {
+        let flags = LoadFlags {
+            offset: 0x205E,
+            value: SHIPPED_FLAGS,
+            build: BUILD,
+        };
+        assert_eq!(flags.record(), "8286 2048 1610612737");
+    }
+}

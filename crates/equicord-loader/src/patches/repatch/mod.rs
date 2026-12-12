@@ -10,6 +10,8 @@ use crate::log;
 
 #[cfg(target_os = "linux")]
 mod elf;
+#[cfg(windows)]
+mod load_config;
 #[cfg(target_os = "macos")]
 mod macho;
 pub mod packaging;
@@ -183,7 +185,11 @@ mod tests {
             r#"{"channel":"canary","runtime_executable":"DiscordCanary.exe"}"#,
         )
         .unwrap();
-        std::fs::write(dir.join("DiscordCanary.exe"), pe::tests::discord_exe(0x0800)).unwrap();
+        std::fs::write(
+            dir.join("DiscordCanary.exe"),
+            load_config::tests::discord_exe(load_config::tests::BUILD, 0x3010, 0x0800),
+        )
+        .unwrap();
         std::fs::write(root.join("lib"), b"loader bytes").unwrap();
         let record = root.join("install-state/phoenix.toml");
         let running = root.join("phoenix-2.0.1");
@@ -212,7 +218,11 @@ mod tests {
             r#"{"runtime_executable":"Discord Canary.app/Contents/MacOS/Discord Canary"}"#,
         )
         .unwrap();
-        std::fs::write(&exe, pe::tests::discord_exe(0x0800)).unwrap();
+        std::fs::write(
+            &exe,
+            load_config::tests::discord_exe(load_config::tests::BUILD, 0x3010, 0x0800),
+        )
+        .unwrap();
         std::fs::write(root.join("lib"), b"loader bytes").unwrap();
 
         assert_eq!(

@@ -113,7 +113,7 @@ pub fn parse_loopback_url(url: &str, scheme: LoopbackScheme) -> Result<(Loopback
 fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), String> {
     let (authority, rest) = parse_loopback_url(url.trim(), LoopbackScheme::Ws).map_err(|error| {
         match error {
-            LoopbackError::Scheme => "localSocket only supports ws://localhost or ws://127.0.0.1 URLs",
+            LoopbackError::Scheme => "localSocket only supports ws://localhost, ws://127.0.0.1 or ws://[::1] URLs",
             LoopbackError::Host => "localSocket refuses non-localhost hosts",
             LoopbackError::Port => "invalid port number",
         }
@@ -618,7 +618,7 @@ mod tests {
         for (url, error) in [
             (
                 "http://localhost:8080/",
-                "localSocket only supports ws://localhost or ws://127.0.0.1 URLs",
+                "localSocket only supports ws://localhost, ws://127.0.0.1 or ws://[::1] URLs",
             ),
             ("ws://127.0.0.1:1@example.com:8080/", "invalid port number"),
             ("ws://::1:8080/", "localSocket refuses non-localhost hosts"),

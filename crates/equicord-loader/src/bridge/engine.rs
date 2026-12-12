@@ -1152,16 +1152,15 @@ impl Engine {
     ) -> Result<(), String> {
         let wanted =
             source.required || settings_model::get_or(&format!("plugins.{}.enabled", source.name), source.enabled);
-        let code_hash = meta_hash(&source.code);
+        let code_hash = (!source.userplugin && meta_cache.is_some()).then(|| meta_hash(&source.code));
         let cached = meta_cache
-            .as_ref()
+            .as_deref()
             .and_then(|cache| cache.get(&source.name))
-            .filter(|entry| entry.code_hash == code_hash)
-            .map(|entry| entry.settings.clone());
+            .filter(|entry| Some(entry.code_hash) == code_hash);
 
         let (defined, live) = if !wanted && !source.userplugin {
-            if let Some(cached) = &cached {
-                (cached.clone(), None)
+            if let Some(entry) = cached {
+                (entry.settings.clone(), None)
             } else {
                 // Probe once in an ephemeral Context to validate + extract settings, then drop immediately.
                 let ephemeral = self.materialize(&source)?;
@@ -1196,8 +1195,9 @@ impl Engine {
                 .unwrap_or(Value::Array(Vec::new()));
             (defined, Some(live))
         };
-        if let (false, Some(cache), Some(dirty)) = (source.userplugin, meta_cache, cache_dirty) {
-            if cached.as_ref() != Some(&defined) {
+        let stale = cached.is_none_or(|entry| entry.settings != defined);
+        if let (Some(cache), Some(dirty), Some(code_hash)) = (meta_cache, cache_dirty, code_hash) {
+            if stale {
                 cache.insert(
                     source.name.clone(),
                     MetaEntry {

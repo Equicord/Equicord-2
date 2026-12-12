@@ -54,7 +54,11 @@ pub fn runtime_executable(build: &Path) -> Result<PathBuf, PackagingError> {
     }
     let parsed: serde_json::Value =
         serde_json::from_slice(&text).map_err(|err| PackagingError::Malformed(packaging.clone(), err))?;
-    let Some(name) = parsed.get("runtime_executable").and_then(serde_json::Value::as_str) else {
+    let Some(name) = parsed
+        .get("runtime_executable")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+    else {
         return Err(PackagingError::NoRuntimeExecutable(packaging));
     };
     let relative = Path::new(name);
@@ -109,7 +113,6 @@ mod tests {
             "Discord Canary.app/../../x",
             "/usr/bin/sh",
             "./DiscordCanary",
-            "",
         ];
         for (case, name) in hostile.into_iter().enumerate() {
             let packaging = serde_json::json!({ "runtime_executable": name }).to_string();
@@ -162,6 +165,8 @@ mod tests {
     #[test]
     fn a_file_without_a_string_runtime_executable_is_refused() {
         let (_, found) = read("no-name", br#"{"runtime_executable": 7}"#);
+        assert!(matches!(found, Err(PackagingError::NoRuntimeExecutable(_))));
+        let (_, found) = read("empty-name", br#"{"runtime_executable": ""}"#);
         assert!(matches!(found, Err(PackagingError::NoRuntimeExecutable(_))));
         let (_, found) = read("not-json", b"runtime_executable = DiscordCanary.exe");
         assert!(matches!(found, Err(PackagingError::Malformed(..))));

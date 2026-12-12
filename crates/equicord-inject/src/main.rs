@@ -182,6 +182,7 @@ use load_config::{BuildStamp, DependentFlags, FileOffset};
 enum SetupError {
     NoLocalAppData,
     NoInstallerPath(std::io::Error),
+    NotInstalled(std::path::PathBuf),
     DiscordMissing(std::path::PathBuf),
     LoaderMissing(std::path::PathBuf),
     Packaging(packaging::PackagingError),
@@ -199,6 +200,10 @@ impl std::fmt::Display for SetupError {
             SetupError::NoInstallerPath(err) => write!(f, "could not find the installer's own path: {err}"),
             SetupError::DiscordMissing(path) => write!(f, "Discord Phoenix not found at {}", path.display()),
             SetupError::LoaderMissing(path) => write!(f, "{} not found next to the installer", path.display()),
+            SetupError::NotInstalled(app) => write!(f, "Discord Phoenix is not installed at {}", app.display()),
+            SetupError::Packaging(packaging::PackagingError::Missing(path)) => {
+                write!(f, "{} is missing. Update or reinstall Discord Phoenix", path.display())
+            }
             SetupError::Packaging(err) => write!(f, "{err}"),
             SetupError::LoadFlagsNotFound(exe) => {
                 write!(f, "could not locate DependentLoadFlags in {}", exe.display())
@@ -273,6 +278,18 @@ fn app_dir() -> Result<std::path::PathBuf, SetupError> {
 }
 
 #[cfg(windows)]
+fn phoenix_exe(app: &std::path::Path) -> Result<std::path::PathBuf, SetupError> {
+    if !app.is_dir() {
+        return Err(SetupError::NotInstalled(app.to_owned()));
+    }
+    let exe = packaging::runtime_executable(app).map_err(SetupError::Packaging)?;
+    if !exe.is_file() {
+        return Err(SetupError::DiscordMissing(exe));
+    }
+    Ok(exe)
+}
+
+#[cfg(windows)]
 #[derive(Debug)]
 struct SavedFlags {
     offset: FileOffset,
@@ -337,10 +354,7 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
     if !loader.is_file() {
         return Err(SetupError::LoaderMissing(loader.to_owned()));
     }
-    let exe = packaging::runtime_executable(app).map_err(SetupError::Packaging)?;
-    if !exe.is_file() {
-        return Err(SetupError::DiscordMissing(exe));
-    }
+    let exe = phoenix_exe(app)?;
     let flags = load_config::load_flags(&exe).ok_or_else(|| SetupError::LoadFlagsNotFound(exe.clone()))?;
     let val = flags.value;
     let mut patching = open_for_patching(&exe)?;
@@ -367,11 +381,8 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
 
 #[cfg(windows)]
 fn uninstall(app: &std::path::Path) -> Result<Option<Uninstalled>, SetupError> {
-    let exe = packaging::runtime_executable(app).map_err(SetupError::Packaging)?;
+    let exe = phoenix_exe(app)?;
     let bak = app.join(load_config::RECORD);
-    if !exe.is_file() {
-        return Err(SetupError::DiscordMissing(exe));
-    }
     let saved = std::fs::read_to_string(&bak)
         .ok()
         .and_then(|text| SavedFlags::parse(&text));
@@ -491,10 +502,7 @@ fn launch_and_inject() {
     );
 
     let app = app_dir().unwrap_or_else(|err| fail(err));
-    let exe = packaging::runtime_executable(&app).unwrap_or_else(|err| fail(SetupError::Packaging(err)));
-    if !exe.exists() {
-        fail(format_args!("Discord Phoenix is not installed at {}", exe.display()));
-    }
+    let exe = phoenix_exe(&app).unwrap_or_else(|err| fail(err));
     if open_for_patching(&exe).is_ok() {
         if let Err(err) = branding::install(&app, &exe) {
             eprintln!("equicord-inject: could not apply Equicord branding: {err}");
@@ -849,13 +857,41 @@ mod tests {
     }
 
     #[test]
+    fn setup_without_an_app_folder_says_phoenix_is_not_installed() {
+        let (app, _) = app_with("not-installed", &shipped());
+        std::fs::remove_dir_all(&app).unwrap();
+        let loader_dir = app.with_file_name(format!("equicord-inject-loader-{}", std::process::id()));
+        std::fs::create_dir_all(&loader_dir).unwrap();
+        let loader_copy = loader_dir.join("equicord.dll");
+        std::fs::write(&loader_copy, b"loader bytes").unwrap();
+
+        for err in [install(&app, &loader_copy).unwrap_err(), uninstall(&app).unwrap_err()] {
+            assert!(matches!(&err, SetupError::NotInstalled(path) if *path == app));
+            assert_eq!(
+                err.to_string(),
+                format!("Discord Phoenix is not installed at {}", app.display())
+            );
+        }
+        assert!(!app.exists());
+        std::fs::remove_dir_all(&loader_dir).unwrap();
+    }
+
+    #[test]
     fn setup_without_packaging_names_the_file_and_changes_nothing() {
         let shipped = shipped();
         let (app, loader) = app_with("no-packaging", &shipped);
         let packaging = app.join(packaging::PACKAGING);
         std::fs::remove_file(&packaging).unwrap();
 
-        let missing = |result| matches!(result, Err(SetupError::Packaging(packaging::PackagingError::Missing(path))) if path == packaging);
+        let missing = |result: Result<(), SetupError>| {
+            let text = result.as_ref().map_err(ToString::to_string).err();
+            matches!(result, Err(SetupError::Packaging(packaging::PackagingError::Missing(path))) if path == packaging)
+                && text
+                    == Some(format!(
+                        "{} is missing. Update or reinstall Discord Phoenix",
+                        packaging.display()
+                    ))
+        };
         assert!(missing(install(&app, &loader).map(|_| ())));
         assert!(missing(uninstall(&app).map(|_| ())));
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::plugins::intern;
 use crate::api::rest::{self, Response};
 use crate::api::settings_model::{self, Literal, TOGGLES};
-use crate::api::{datastore, gateway, styles};
+use crate::api::{datastore, gateway, local_net, styles};
 use crate::components::artwork;
 use crate::components::gpui::{Ask, Choice, Div, Gpui, SharedString};
 use crate::plugin_api::notifications;
@@ -160,11 +160,8 @@ fn origin(url: &str) -> Option<&str> {
     if hostname.is_empty() {
         return None;
     }
-    if is_http {
-        let loopback = hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1" || hostname == "::1";
-        if !loopback {
-            return None;
-        }
+    if is_http && local_net::parse_loopback_authority(host).is_err() {
+        return None;
     }
     Some(&url[..url.len() - rest.len() + host.len()])
 }
@@ -1451,6 +1448,13 @@ mod tests {
             "https://a b/",
         ] {
             assert_eq!(super::origin(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn plain_http_origins_are_loopback_only() {
+        for &(url, expected) in crate::api::local_net::LOOPBACK_HTTP_CASES {
+            assert_eq!(super::origin(url).is_some(), expected, "{url}");
         }
     }
 

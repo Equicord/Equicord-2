@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::local_net::{parse_loopback_url, LoopbackScheme};
+
 pub struct Response {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
@@ -64,19 +66,7 @@ pub fn external_raw(request: &Value, body: Vec<u8>, done: impl FnOnce(Result<Res
 }
 
 fn is_allowed_external_url(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
-    }
-    if let Some(rest) = url.strip_prefix("http://") {
-        let host_port = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        return host_port.eq_ignore_ascii_case("localhost")
-            || host_port.starts_with("localhost:")
-            || host_port == "127.0.0.1"
-            || host_port.starts_with("127.0.0.1:")
-            || host_port == "[::1]"
-            || host_port.starts_with("[::1]:");
-    }
-    false
+    url.starts_with("https://") || parse_loopback_url(url, LoopbackScheme::Http).is_ok()
 }
 
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
@@ -3392,6 +3382,19 @@ mod native {
                 &FETCH_VTABLE as *const FutureVtable<Fetch> as usize,
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod external_url_tests {
+    use crate::api::local_net::LOOPBACK_HTTP_CASES;
+
+    #[test]
+    fn plain_http_reaches_only_loopback_hosts() {
+        for &(url, expected) in LOOPBACK_HTTP_CASES {
+            assert_eq!(super::is_allowed_external_url(url), expected, "{url}");
+        }
+        assert!(super::is_allowed_external_url("https://example.com/"));
     }
 }
 

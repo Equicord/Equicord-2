@@ -46,43 +46,94 @@ fn is_pending_cancelled(owner: &str, gen: u64, id: u64) -> bool {
     with_registry(|r| r.owner_gens.get(owner).copied().unwrap_or(0) != gen || !r.pending.contains_key(&id))
 }
 
-fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), String> {
-    let rest = url
-        .trim()
-        .strip_prefix("ws://")
-        .ok_or_else(|| "localSocket only supports ws://localhost or ws://127.0.0.1 URLs".to_owned())?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+#[derive(Clone, Copy)]
+pub enum LoopbackScheme {
+    Http,
+    Ws,
+}
+
+impl LoopbackScheme {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Http => "http://",
+            Self::Ws => "ws://",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum LoopbackError {
+    Scheme,
+    Host,
+    Port,
+}
+
+pub struct LoopbackAuthority<'a> {
+    pub host: &'a str,
+    pub ip: IpAddr,
+    pub port: Option<u16>,
+}
+
+pub fn parse_loopback_authority(authority: &str) -> Result<LoopbackAuthority<'_>, LoopbackError> {
+    let (host, after_host, ip) = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, after_host) = bracketed.split_once(']').ok_or(LoopbackError::Host)?;
+            (
+                host,
+                after_host,
+                (host == "::1").then_some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            )
+        }
+        None => {
+            let (host, after_host) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            let loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+            (host, after_host, loopback.then_some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+        }
     };
+    let ip = ip.ok_or(LoopbackError::Host)?;
+    let port = match after_host {
+        "" => None,
+        _ => {
+            let digits = after_host.strip_prefix(':').ok_or(LoopbackError::Host)?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(LoopbackError::Port);
+            }
+            Some(digits.parse().map_err(|_| LoopbackError::Port)?)
+        }
+    };
+    Ok(LoopbackAuthority { host, ip, port })
+}
+
+pub fn parse_loopback_url(url: &str, scheme: LoopbackScheme) -> Result<(LoopbackAuthority<'_>, &str), LoopbackError> {
+    let after_scheme = url.strip_prefix(scheme.prefix()).ok_or(LoopbackError::Scheme)?;
+    let (authority, rest) = after_scheme.split_at(after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len()));
+    Ok((parse_loopback_authority(authority)?, rest))
+}
+
+fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), String> {
+    let (authority, rest) = parse_loopback_url(url.trim(), LoopbackScheme::Ws).map_err(|error| {
+        match error {
+            LoopbackError::Scheme => "localSocket only supports ws://localhost or ws://127.0.0.1 URLs",
+            LoopbackError::Host => "localSocket refuses non-localhost hosts",
+            LoopbackError::Port => "invalid port number",
+        }
+        .to_owned()
+    })?;
+    let path = if rest.is_empty() { "/" } else { rest };
     if !path.starts_with('/') || path.chars().any(|c| c.is_whitespace() || c.is_ascii_control()) {
         return Err("invalid path in local ws URL".to_owned());
     }
-    let (host, port_str) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let end = bracketed.find(']').ok_or("invalid IPv6 host in ws URL")?;
-        let h = &bracketed[..end];
-        let p = bracketed[end + 1..]
-            .strip_prefix(':')
-            .ok_or("port is required in local ws URL")?;
-        (h, p)
-    } else {
-        authority.rsplit_once(':').ok_or("port is required in local ws URL")?
-    };
-    let port: u16 = port_str.parse().map_err(|_| "invalid port number")?;
+    let port = authority.port.ok_or("port is required in local ws URL")?;
     if port == 0 {
         return Err("port must be >= 1".to_owned());
     }
-    let ip: IpAddr = match host.to_ascii_lowercase().as_str() {
-        "localhost" | "127.0.0.1" => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        "::1" => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        _ => return Err("localSocket refuses non-localhost hosts".to_owned()),
-    };
+    let host = authority.host;
     let host_header = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
-    Ok((SocketAddr::new(ip, port), host_header, path.to_owned()))
+    Ok((SocketAddr::new(authority.ip, port), host_header, path.to_owned()))
 }
 
 pub fn send_udp(port: u16, payload: &[u8]) -> Result<usize, String> {
@@ -495,4 +546,87 @@ pub fn clear_owner(owner: &str) {
 #[cfg(test)]
 pub fn active_count() -> usize {
     with_registry(|r| r.sockets.len())
+}
+
+#[cfg(test)]
+pub(crate) const LOOPBACK_HTTP_CASES: &[(&str, bool)] = &[
+    ("http://localhost", true),
+    ("http://localhost/", true),
+    ("http://localhost:8080/path?x#y", true),
+    ("http://LOCALHOST/", true),
+    ("http://LocalHost:8080/", true),
+    ("http://localhost:000080/", true),
+    ("http://localhost/@evil.test", true),
+    ("http://127.0.0.1/", true),
+    ("http://127.0.0.1:24050", true),
+    ("http://127.0.0.1?x=1", true),
+    ("http://[::1]:8080/", true),
+    ("http://[::1]#top", true),
+    ("http://127.0.0.1:1@example.com/", false),
+    ("http://localhost@evil.test/", false),
+    ("http://user:pass@localhost/", false),
+    ("http://localhost:80@evil.test/", false),
+    ("http://127.0.0.1.evil.test/", false),
+    ("http://localhost.evil.test/", false),
+    ("http://127.1/", false),
+    ("http://0x7f.0.0.1/", false),
+    ("http://127.0.0.2/", false),
+    ("http://[::2]/", false),
+    ("http://[::1/", false),
+    ("http://::1/", false),
+    ("http://localhost:/", false),
+    ("http://localhost:abc/", false),
+    ("http://localhost:+80/", false),
+    ("http://localhost:65536/", false),
+    ("http://localhost:8080:80/", false),
+    ("http://localhost\\@evil.test/", false),
+    ("HTTP://localhost/", false),
+    ("localhost:8080", false),
+    ("//localhost/", false),
+    ("ws://localhost:8080/", false),
+    ("http://", false),
+    ("", false),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_localhost_ws_url, parse_loopback_url, LoopbackScheme, LOOPBACK_HTTP_CASES};
+
+    #[test]
+    fn loopback_http_urls_match_the_table() {
+        for &(url, expected) in LOOPBACK_HTTP_CASES {
+            assert_eq!(parse_loopback_url(url, LoopbackScheme::Http).is_ok(), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn local_ws_urls_need_a_loopback_host_and_a_port() {
+        let (addr, host_header, path) = parse_localhost_ws_url("ws://[::1]:8080").expect("ipv6 loopback");
+        assert_eq!(
+            (addr.to_string(), host_header, path),
+            ("[::1]:8080".to_owned(), "[::1]:8080".to_owned(), "/".to_owned())
+        );
+        let (addr, host_header, path) = parse_localhost_ws_url(" ws://LOCALHOST:24123/?client=a ").expect("localhost");
+        assert_eq!(
+            (addr.to_string(), host_header, path),
+            (
+                "127.0.0.1:24123".to_owned(),
+                "LOCALHOST:24123".to_owned(),
+                "/?client=a".to_owned()
+            )
+        );
+        for (url, error) in [
+            (
+                "http://localhost:8080/",
+                "localSocket only supports ws://localhost or ws://127.0.0.1 URLs",
+            ),
+            ("ws://127.0.0.1:1@example.com:8080/", "invalid port number"),
+            ("ws://::1:8080/", "localSocket refuses non-localhost hosts"),
+            ("ws://8.8.8.8:8080/", "localSocket refuses non-localhost hosts"),
+            ("ws://localhost/", "port is required in local ws URL"),
+            ("ws://localhost:0/", "port must be >= 1"),
+        ] {
+            assert_eq!(parse_localhost_ws_url(url).err().as_deref(), Some(error), "{url}");
+        }
+    }
 }

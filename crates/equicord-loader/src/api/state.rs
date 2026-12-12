@@ -112,7 +112,7 @@ struct ClientState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedMessage {
     id: String,
-    author_id: Option<u64>,
+    author_id: Option<Box<str>>,
     json: Box<str>,
 }
 
@@ -128,7 +128,7 @@ impl CachedMessage {
     }
 
     fn set(&mut self, msg: &Value) {
-        self.author_id = msg["author"]["id"].as_str().and_then(|id| id.parse().ok());
+        self.author_id = msg["author"]["id"].as_str().map(Box::from);
         self.json = compact(msg);
     }
 }
@@ -925,14 +925,16 @@ pub fn query(op: &str, arg1: &str, arg2: &str) -> Value {
     serde_json::from_str(&query_json(op, arg1, arg2)).unwrap_or(Value::Null)
 }
 
-/// The author of a cached message, without parsing its JSON.
-pub fn message_author(channel_id: &str, message_id: &str) -> Option<u64> {
+/// The raw `author.id` text of a cached message, without parsing its JSON.
+pub fn message_author(channel_id: &str, message_id: &str) -> Option<String> {
     with_state(|s| {
         s.messages
             .get(channel_id)?
             .iter()
             .find(|m| m.id == message_id)?
             .author_id
+            .as_deref()
+            .map(str::to_owned)
     })
     .flatten()
 }
@@ -1434,8 +1436,8 @@ mod tests {
         };
         ingest("MESSAGE_CREATE", &message("300", "390884143749136386"));
         ingest("MESSAGE_CREATE", &message("301", "1"));
-        assert_eq!(message_author("200", "300"), Some(390884143749136386));
-        assert_eq!(message_author("200", "301"), Some(1));
+        assert_eq!(message_author("200", "300").as_deref(), Some("390884143749136386"));
+        assert_eq!(message_author("200", "301").as_deref(), Some("1"));
         assert_eq!(message_author("200", "302"), None);
         assert_eq!(message_author("201", "300"), None);
 
@@ -1443,18 +1445,26 @@ mod tests {
             "MESSAGE_UPDATE",
             &json!({ "id": "300", "channel_id": "200", "content": "edited" }).to_string(),
         );
-        assert_eq!(message_author("200", "300"), Some(390884143749136386));
+        assert_eq!(message_author("200", "300").as_deref(), Some("390884143749136386"));
         assert!(patch_message("200", "300", &json!({ "author": { "id": "1" } })));
-        assert_eq!(message_author("200", "300"), Some(1));
+        assert_eq!(message_author("200", "300").as_deref(), Some("1"));
         ingest("MESSAGE_CREATE", &message("300", "390884143749136386"));
-        assert_eq!(message_author("200", "300"), Some(390884143749136386));
+        assert_eq!(message_author("200", "300").as_deref(), Some("390884143749136386"));
 
         ingest(
             "MESSAGE_DELETE",
             &json!({ "id": "300", "channel_id": "200" }).to_string(),
         );
         assert_eq!(message_author("200", "300"), None);
-        assert_eq!(message_author("200", "301"), Some(1));
+        assert_eq!(message_author("200", "301").as_deref(), Some("1"));
+
+        ingest("MESSAGE_CREATE", &message("303", "+390884143749136386"));
+        assert_eq!(message_author("200", "303").as_deref(), Some("+390884143749136386"));
+        ingest(
+            "MESSAGE_CREATE",
+            &json!({ "id": "304", "channel_id": "200", "content": "hi" }).to_string(),
+        );
+        assert_eq!(message_author("200", "304"), None);
     }
 
     #[test]

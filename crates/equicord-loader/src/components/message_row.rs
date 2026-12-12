@@ -1044,16 +1044,12 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     } else {
         String::new()
     };
-    let row_author_id = if row_msg_id != 0 && row_ch_id != 0 {
-        crate::api::state::message_author(&row_ch_str, &row_msg_str).unwrap_or(0)
-    } else {
-        0
-    };
-    let row_author_str = if row_author_id != 0 {
-        row_author_id.to_string()
+    let row_author_str = if row_msg_id != 0 && row_ch_id != 0 {
+        crate::api::state::message_author(&row_ch_str, &row_msg_str).unwrap_or_default()
     } else {
         String::new()
     };
+    let row_author_id = row_author_str.parse::<u64>().unwrap_or(0);
 
     let [decorations, mut nickname_icons, accessories, popovers] =
         crate::api::extensions::visible_matching(ROW_SLOTS, |e| {

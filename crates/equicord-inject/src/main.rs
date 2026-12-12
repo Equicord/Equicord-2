@@ -44,15 +44,18 @@ fn main() {
             .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
             .join("Applications");
         let copy = apps.join("Equicord Phoenix.app");
-        let exe_rel = ["Contents/MacOS/Discord Development", "Contents/MacOS/Discord"]
-            .into_iter()
-            .find(|rel| target.join(rel).exists())
-            .unwrap_or("Contents/MacOS/Discord");
-        let meta = match std::fs::metadata(target.join(exe_rel)) {
+        let exe_rel = bundle_executable(&target).unwrap_or_else(|err| fail(err));
+        let meta = match std::fs::metadata(target.join(&exe_rel)) {
             Ok(meta) => meta,
             Err(err) => fail(format_args!("{} is not Discord Phoenix: {err}", target.display())),
         };
-        let stamp = format!("{} {} {} {}", meta.size(), meta.mtime(), exe_rel, lib.display());
+        let stamp = format!(
+            "{} {} {} {}",
+            meta.size(),
+            meta.mtime(),
+            exe_rel.display(),
+            lib.display()
+        );
         let stamp_file = copy.join("Contents/Resources/equicord-source");
         let adhoc = Command::new("/usr/bin/codesign")
             .arg("-dv")
@@ -142,6 +145,50 @@ fn fail(message: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
+#[path = "../../equicord-loader/src/patches/repatch/packaging.rs"]
+mod packaging;
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+enum BundleError {
+    Packaging(packaging::PackagingError),
+    NotInBundle {
+        exe: std::path::PathBuf,
+        bundle: std::path::PathBuf,
+    },
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl std::fmt::Display for BundleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            BundleError::Packaging(err) => write!(f, "{err}"),
+            BundleError::NotInBundle { exe, bundle } => write!(
+                f,
+                "{} names {} as the Discord executable, which is not inside {}",
+                packaging::PACKAGING,
+                exe.display(),
+                bundle.display()
+            ),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bundle_executable(bundle: &std::path::Path) -> Result<std::path::PathBuf, BundleError> {
+    let build = bundle.parent().unwrap_or(std::path::Path::new(""));
+    let exe = packaging::runtime_executable(build).map_err(BundleError::Packaging)?;
+    exe.strip_prefix(bundle)
+        .ok()
+        .filter(|inside| inside.components().next().is_some())
+        .map(std::path::Path::to_owned)
+        .ok_or_else(|| BundleError::NotInBundle {
+            exe: exe.clone(),
+            bundle: bundle.to_owned(),
+        })
+}
+
 #[cfg(windows)]
 mod branding;
 
@@ -170,6 +217,7 @@ enum SetupError {
     NoInstallerPath(std::io::Error),
     DiscordMissing(std::path::PathBuf),
     LoaderMissing(std::path::PathBuf),
+    Packaging(packaging::PackagingError),
     LoadFlagsNotFound,
     ExeNotWritable(std::io::Error),
     Write(&'static str, std::io::Error),
@@ -183,6 +231,7 @@ impl std::fmt::Display for SetupError {
             SetupError::NoInstallerPath(err) => write!(f, "could not find the installer's own path: {err}"),
             SetupError::DiscordMissing(path) => write!(f, "Discord Phoenix not found at {}", path.display()),
             SetupError::LoaderMissing(path) => write!(f, "{} not found next to the installer", path.display()),
+            SetupError::Packaging(err) => write!(f, "{err}"),
             SetupError::LoadFlagsNotFound => write!(f, "could not locate DependentLoadFlags in Discord.exe"),
             SetupError::ExeNotWritable(err) => write!(
                 f,
@@ -242,20 +291,6 @@ impl std::fmt::Display for Uninstalled {
 fn app_dir() -> Result<std::path::PathBuf, SetupError> {
     let local = std::env::var_os("LOCALAPPDATA").ok_or(SetupError::NoLocalAppData)?;
     Ok(std::path::PathBuf::from(local).join("DiscordPhoenix").join("app"))
-}
-
-#[cfg(windows)]
-fn phoenix_exe(app: &std::path::Path) -> std::path::PathBuf {
-    [
-        "Discord.exe",
-        "DiscordDevelopment.exe",
-        "DiscordPTB.exe",
-        "DiscordCanary.exe",
-    ]
-    .iter()
-    .map(|name| app.join(name))
-    .find(|exe| exe.is_file())
-    .unwrap_or_else(|| app.join("Discord.exe"))
 }
 
 #[cfg(windows)]
@@ -391,7 +426,7 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
     if !loader.is_file() {
         return Err(SetupError::LoaderMissing(loader.to_owned()));
     }
-    let exe = phoenix_exe(app);
+    let exe = packaging::runtime_executable(app).map_err(SetupError::Packaging)?;
     if !exe.is_file() {
         return Err(SetupError::DiscordMissing(exe));
     }
@@ -427,7 +462,7 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
 
 #[cfg(windows)]
 fn uninstall(app: &std::path::Path) -> Result<Option<Uninstalled>, SetupError> {
-    let exe = phoenix_exe(app);
+    let exe = packaging::runtime_executable(app).map_err(SetupError::Packaging)?;
     let bak = app.join("equicord-loadcfg.bak");
     if !exe.is_file() {
         return Err(SetupError::DiscordMissing(exe));
@@ -551,7 +586,7 @@ fn launch_and_inject() {
     );
 
     let app = app_dir().unwrap_or_else(|err| fail(err));
-    let exe = phoenix_exe(&app);
+    let exe = packaging::runtime_executable(&app).unwrap_or_else(|err| fail(SetupError::Packaging(err)));
     if !exe.exists() {
         fail(format_args!("Discord Phoenix is not installed at {}", exe.display()));
     }
@@ -692,6 +727,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&app);
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(app.join("Discord.exe"), exe).unwrap();
+        std::fs::write(
+            app.join(packaging::PACKAGING),
+            r#"{"runtime_executable": "Discord.exe"}"#,
+        )
+        .unwrap();
         let loader = app.join("equicord.dll");
         std::fs::write(&loader, b"loader bytes").unwrap();
         (app, loader)
@@ -891,15 +931,87 @@ mod tests {
     }
 
     #[test]
-    fn install_patches_a_development_build() {
+    fn install_patches_the_executable_the_packaging_names() {
         let shipped = shipped();
-        let (app, loader) = app_with("development", &shipped);
-        std::fs::rename(app.join("Discord.exe"), app.join("DiscordDevelopment.exe")).unwrap();
+        let (app, loader) = app_with("canary", &shipped);
+        std::fs::write(app.join("DiscordCanary.exe"), &shipped).unwrap();
+        std::fs::write(
+            app.join(packaging::PACKAGING),
+            r#"{"channel": "canary", "runtime_executable": "DiscordCanary.exe"}"#,
+        )
+        .unwrap();
 
         install(&app, &loader).unwrap();
-        assert_ne!(std::fs::read(app.join("DiscordDevelopment.exe")).unwrap(), shipped);
+        assert_ne!(std::fs::read(app.join("DiscordCanary.exe")).unwrap(), shipped);
+        assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);
         uninstall(&app).unwrap();
-        assert_eq!(std::fs::read(app.join("DiscordDevelopment.exe")).unwrap(), shipped);
+        assert_eq!(std::fs::read(app.join("DiscordCanary.exe")).unwrap(), shipped);
         std::fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[test]
+    fn setup_without_packaging_names_the_file_and_changes_nothing() {
+        let shipped = shipped();
+        let (app, loader) = app_with("no-packaging", &shipped);
+        let packaging = app.join(packaging::PACKAGING);
+        std::fs::remove_file(&packaging).unwrap();
+
+        let missing = |result| matches!(result, Err(SetupError::Packaging(packaging::PackagingError::Missing(path))) if path == packaging);
+        assert!(missing(install(&app, &loader).map(|_| ())));
+        assert!(missing(uninstall(&app).map(|_| ())));
+        assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);
+        assert!(!app.join("version.dll").exists());
+        std::fs::remove_dir_all(&app).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn build_with(name: &str, runtime_executable: &str) -> PathBuf {
+        let build = std::env::temp_dir().join(format!("equicord-inject-bundle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&build);
+        std::fs::create_dir_all(&build).unwrap();
+        let packaging = serde_json::json!({ "platform": "osx", "runtime_executable": runtime_executable });
+        std::fs::write(build.join(packaging::PACKAGING), packaging.to_string()).unwrap();
+        build
+    }
+
+    #[test]
+    fn a_canary_bundle_runs_its_own_executable() {
+        let build = build_with("canary", "Discord Canary.app/Contents/MacOS/Discord Canary");
+        let found = bundle_executable(&build.join("Discord Canary.app"));
+        assert_eq!(found.unwrap(), Path::new("Contents/MacOS/Discord Canary"));
+        std::fs::remove_dir_all(&build).unwrap();
+    }
+
+    #[test]
+    fn an_executable_outside_the_bundle_is_refused() {
+        for (case, runtime) in ["Discord.app/Contents/MacOS/Discord", "Discord Canary.app"]
+            .into_iter()
+            .enumerate()
+        {
+            let build = build_with(&format!("outside-{case}"), runtime);
+            let found = bundle_executable(&build.join("Discord Canary.app"));
+            assert!(matches!(found, Err(BundleError::NotInBundle { .. })), "{runtime}");
+            std::fs::remove_dir_all(&build).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_bundle_without_packaging_names_the_file() {
+        let build = build_with("missing", "Discord Canary.app/Contents/MacOS/Discord Canary");
+        std::fs::remove_file(build.join(packaging::PACKAGING)).unwrap();
+        let found = bundle_executable(&build.join("Discord Canary.app"));
+        assert!(
+            matches!(&found, Err(BundleError::Packaging(packaging::PackagingError::Missing(path))) if *path == build.join(packaging::PACKAGING))
+        );
+        assert_eq!(
+            found.unwrap_err().to_string(),
+            format!("{} is missing", build.join(packaging::PACKAGING).display())
+        );
+        std::fs::remove_dir_all(&build).unwrap();
     }
 }

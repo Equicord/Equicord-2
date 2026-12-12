@@ -185,8 +185,9 @@ enum SetupError {
     DiscordMissing(std::path::PathBuf),
     LoaderMissing(std::path::PathBuf),
     Packaging(packaging::PackagingError),
-    LoadFlagsNotFound,
-    ExeNotWritable(std::io::Error),
+    LoadFlagsNotFound(std::path::PathBuf),
+    ExeNotWritable(std::path::PathBuf, std::io::Error),
+    ExeWrite(std::path::PathBuf, std::io::Error),
     Write(&'static str, std::io::Error),
 }
 
@@ -199,11 +200,15 @@ impl std::fmt::Display for SetupError {
             SetupError::DiscordMissing(path) => write!(f, "Discord Phoenix not found at {}", path.display()),
             SetupError::LoaderMissing(path) => write!(f, "{} not found next to the installer", path.display()),
             SetupError::Packaging(err) => write!(f, "{err}"),
-            SetupError::LoadFlagsNotFound => write!(f, "could not locate DependentLoadFlags in Discord.exe"),
-            SetupError::ExeNotWritable(err) => write!(
+            SetupError::LoadFlagsNotFound(exe) => {
+                write!(f, "could not locate DependentLoadFlags in {}", exe.display())
+            }
+            SetupError::ExeNotWritable(exe, err) => write!(
                 f,
-                "could not open Discord.exe for writing ({err}). Close Discord Phoenix if it is running. Nothing was changed"
+                "could not open {} for writing ({err}). Close Discord Phoenix if it is running. Nothing was changed",
+                exe.display()
             ),
+            SetupError::ExeWrite(exe, err) => write!(f, "could not write {}: {err}", exe.display()),
             SetupError::Write(what, err) => write!(f, "could not write {what}: {err}"),
         }
     }
@@ -230,8 +235,13 @@ impl std::fmt::Display for Installed {
 #[derive(Debug, PartialEq)]
 enum Uninstalled {
     Restored(DependentFlags),
-    OtherFlags(DependentFlags),
-    OtherBuild,
+    OtherFlags {
+        exe: std::path::PathBuf,
+        flags: DependentFlags,
+    },
+    OtherBuild {
+        exe: std::path::PathBuf,
+    },
     NoRecord,
 }
 
@@ -240,14 +250,16 @@ impl std::fmt::Display for Uninstalled {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Uninstalled::Restored(flags) => write!(f, "restored DependentLoadFlags to {:#06x}", flags.0),
-            Uninstalled::OtherFlags(flags) => write!(
+            Uninstalled::OtherFlags { exe, flags } => write!(
                 f,
-                "Discord.exe has other DependentLoadFlags ({:#06x}) than the install wrote, left its DependentLoadFlags alone",
+                "{} has other DependentLoadFlags ({:#06x}) than the install wrote, left its DependentLoadFlags alone",
+                exe.display(),
                 flags.0
             ),
-            Uninstalled::OtherBuild => write!(
+            Uninstalled::OtherBuild { exe } => write!(
                 f,
-                "Discord.exe is not the build that was patched, left its DependentLoadFlags alone"
+                "{} is not the build that was patched, left its DependentLoadFlags alone",
+                exe.display()
             ),
             Uninstalled::NoRecord => write!(f, "no install record, left DependentLoadFlags as it is"),
         }
@@ -295,16 +307,21 @@ fn open_for_patching(exe: &std::path::Path) -> Result<std::fs::File, SetupError>
         .read(true)
         .write(true)
         .open(exe)
-        .map_err(SetupError::ExeNotWritable)
+        .map_err(|err| SetupError::ExeNotWritable(exe.to_owned(), err))
 }
 
 #[cfg(windows)]
-fn write_flags(exe: &mut std::fs::File, offset: FileOffset, val: DependentFlags) -> Result<(), SetupError> {
+fn write_flags(
+    exe: &std::path::Path,
+    file: &mut std::fs::File,
+    offset: FileOffset,
+    val: DependentFlags,
+) -> Result<(), SetupError> {
     use std::io::{Seek, SeekFrom, Write};
-    exe.seek(SeekFrom::Start(offset.0))
-        .and_then(|_| exe.write_all(&val.0.to_le_bytes()))
-        .and_then(|()| exe.sync_all())
-        .map_err(|err| SetupError::Write("Discord.exe", err))
+    file.seek(SeekFrom::Start(offset.0))
+        .and_then(|_| file.write_all(&val.0.to_le_bytes()))
+        .and_then(|()| file.sync_all())
+        .map_err(|err| SetupError::ExeWrite(exe.to_owned(), err))
 }
 
 #[cfg(windows)]
@@ -324,7 +341,7 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
     if !exe.is_file() {
         return Err(SetupError::DiscordMissing(exe));
     }
-    let flags = load_config::load_flags(&exe).ok_or(SetupError::LoadFlagsNotFound)?;
+    let flags = load_config::load_flags(&exe).ok_or_else(|| SetupError::LoadFlagsNotFound(exe.clone()))?;
     let val = flags.value;
     let mut patching = open_for_patching(&exe)?;
     let staged = app.join("version.dll.new");
@@ -342,7 +359,7 @@ fn install(app: &std::path::Path, loader: &std::path::Path) -> Result<Installed,
     std::fs::write(app.join(load_config::RECORD), flags.record())
         .map_err(|err| SetupError::Write(load_config::RECORD, err))?;
     let patched = val.with_app_dir();
-    write_flags(&mut patching, flags.offset, patched)?;
+    write_flags(&exe, &mut patching, flags.offset, patched)?;
     drop(patching);
     branding::install(app, &exe).map_err(|err| SetupError::Write("Equicord branding", err))?;
     Ok(Installed::Patched { from: val, to: patched })
@@ -364,13 +381,13 @@ fn uninstall(app: &std::path::Path) -> Result<Option<Uninstalled>, SetupError> {
     let outcome = if let Some(saved) = saved {
         match load_config::load_flags(&exe) {
             Some(now) if saved.was_patched_into(&now) => {
-                write_flags(&mut patching, now.offset, saved.value)?;
+                write_flags(&exe, &mut patching, now.offset, saved.value)?;
                 Some(Uninstalled::Restored(saved.value))
             }
             Some(now) if (now.offset, now.value) == (saved.offset, saved.value) => None,
-            Some(now) if saved.same_place(&now) => Some(Uninstalled::OtherFlags(now.value)),
-            Some(_) => Some(Uninstalled::OtherBuild),
-            None => return Err(SetupError::LoadFlagsNotFound),
+            Some(now) if saved.same_place(&now) => Some(Uninstalled::OtherFlags { exe, flags: now.value }),
+            Some(_) => Some(Uninstalled::OtherBuild { exe }),
+            None => return Err(SetupError::LoadFlagsNotFound(exe)),
         }
     } else if load_config::load_flags(&exe).is_some_and(|now| now.value.allows_app_dir()) {
         Some(Uninstalled::NoRecord)
@@ -651,7 +668,7 @@ mod tests {
         let (app, loader) = app_with("install-locked", &shipped);
         let running = hold_like_a_running_image(&app.join("Discord.exe"));
 
-        assert!(matches!(install(&app, &loader), Err(SetupError::ExeNotWritable(_))));
+        assert!(matches!(install(&app, &loader), Err(SetupError::ExeNotWritable(..))));
         drop(running);
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);
         assert!(!app.join("version.dll").exists());
@@ -678,7 +695,7 @@ mod tests {
         let installed = std::fs::read(app.join("Discord.exe")).unwrap();
         let running = hold_like_a_running_image(&app.join("Discord.exe"));
 
-        assert!(matches!(uninstall(&app), Err(SetupError::ExeNotWritable(_))));
+        assert!(matches!(uninstall(&app), Err(SetupError::ExeNotWritable(..))));
         drop(running);
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), installed);
         assert!(app.join("version.dll").exists());
@@ -692,18 +709,20 @@ mod tests {
     #[test]
     fn uninstall_does_not_write_into_another_build() {
         let later_builds = [
-            (discord_exe(BUILD + 1, 0x3400, SHIPPED_FLAGS), Uninstalled::OtherBuild),
-            (discord_exe(BUILD + 1, 0x3400, 0x0A00), Uninstalled::OtherBuild),
-            (discord_exe(BUILD + 1, 0x3010, 0x0A00), Uninstalled::OtherBuild),
-            (
-                discord_exe(BUILD, 0x3010, 0x0100),
-                Uninstalled::OtherFlags(DependentFlags(0x0100)),
-            ),
+            (discord_exe(BUILD + 1, 0x3400, SHIPPED_FLAGS), None),
+            (discord_exe(BUILD + 1, 0x3400, 0x0A00), None),
+            (discord_exe(BUILD + 1, 0x3010, 0x0A00), None),
+            (discord_exe(BUILD, 0x3010, 0x0100), Some(DependentFlags(0x0100))),
         ];
-        for (case, (updated, left_alone)) in later_builds.into_iter().enumerate() {
+        for (case, (updated, other_flags)) in later_builds.into_iter().enumerate() {
             let (app, loader) = app_with(&format!("updated-{case}"), &shipped());
             install(&app, &loader).unwrap();
             std::fs::write(app.join("Discord.exe"), &updated).unwrap();
+            let exe = app.join("Discord.exe");
+            let left_alone = match other_flags {
+                Some(flags) => Uninstalled::OtherFlags { exe, flags },
+                None => Uninstalled::OtherBuild { exe },
+            };
 
             assert_eq!(uninstall(&app).unwrap(), Some(left_alone), "case {case}");
             assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), updated, "case {case}");
@@ -734,8 +753,13 @@ mod tests {
         );
         let uninstalled: Vec<String> = [
             Uninstalled::Restored(DependentFlags(0x0800)),
-            Uninstalled::OtherFlags(DependentFlags(0x0100)),
-            Uninstalled::OtherBuild,
+            Uninstalled::OtherFlags {
+                exe: PathBuf::from("Discord.exe"),
+                flags: DependentFlags(0x0100),
+            },
+            Uninstalled::OtherBuild {
+                exe: PathBuf::from("Discord.exe"),
+            },
             Uninstalled::NoRecord,
         ]
         .iter()
@@ -758,7 +782,7 @@ mod tests {
         install(&app, &loader).unwrap();
         std::fs::write(app.join("Discord.exe"), b"MZ, cut short by an update").unwrap();
 
-        assert!(matches!(uninstall(&app), Err(SetupError::LoadFlagsNotFound)));
+        assert!(matches!(uninstall(&app), Err(SetupError::LoadFlagsNotFound(exe)) if exe == app.join("Discord.exe")));
         assert_eq!(std::fs::read_to_string(app.join(load_config::RECORD)).unwrap(), RECORD);
         std::fs::remove_dir_all(&app).unwrap();
     }
@@ -803,6 +827,24 @@ mod tests {
         assert_eq!(std::fs::read(app.join("Discord.exe")).unwrap(), shipped);
         uninstall(&app).unwrap();
         assert_eq!(std::fs::read(app.join("DiscordCanary.exe")).unwrap(), shipped);
+        std::fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[test]
+    fn errors_name_the_executable_the_packaging_names() {
+        let (app, loader) = app_with("named", &shipped());
+        std::fs::rename(app.join("Discord.exe"), app.join("DiscordCanary.exe")).unwrap();
+        std::fs::write(
+            app.join(packaging::PACKAGING),
+            r#"{"runtime_executable": "DiscordCanary.exe"}"#,
+        )
+        .unwrap();
+        install(&app, &loader).unwrap();
+        std::fs::write(app.join("DiscordCanary.exe"), b"MZ, cut short by an update").unwrap();
+
+        let err = uninstall(&app).unwrap_err().to_string();
+        assert!(err.contains("DiscordCanary.exe"), "{err}");
+        assert!(!err.contains("Discord.exe"), "{err}");
         std::fs::remove_dir_all(&app).unwrap();
     }
 

@@ -9,7 +9,7 @@ use crate::packaging::{self, PackagingError};
 const INFO_PLIST: &str = "Contents/Info.plist";
 const EXECUTABLES: &str = "Contents/MacOS";
 const PLIST_MAX_BYTES: u64 = 1 << 20;
-const EXECUTABLE_KEY: &str = "<key>CFBundleExecutable</key>";
+const EXECUTABLE_KEY: &str = "CFBundleExecutable";
 
 #[derive(Debug)]
 pub enum PackagingMiss {
@@ -37,6 +37,7 @@ pub enum BundleError {
     PlistUnreadable(PathBuf, std::io::Error),
     PlistTooLarge(PathBuf),
     PlistBinary(PathBuf),
+    PlistNotUtf8(PathBuf),
     PlistNoExecutable(PathBuf),
     PlistUnsafeExecutable(PathBuf, String),
 }
@@ -54,7 +55,10 @@ impl std::fmt::Display for BundleError {
             BundleError::PlistBinary(path) => {
                 write!(f, "{} is a binary plist, only XML plists are read", path.display())
             }
-            BundleError::PlistNoExecutable(path) => write!(f, "{} has no CFBundleExecutable string", path.display()),
+            BundleError::PlistNotUtf8(path) => write!(f, "{} is not UTF-8 text", path.display()),
+            BundleError::PlistNoExecutable(path) => {
+                write!(f, "{} has no readable CFBundleExecutable string", path.display())
+            }
             BundleError::PlistUnsafeExecutable(path, name) => write!(
                 f,
                 "{} names a CFBundleExecutable that is not one file name: {name:?}",
@@ -95,9 +99,13 @@ fn from_info_plist(bundle: &Path, packaging: PackagingMiss) -> Result<PathBuf, B
     if text.starts_with(b"bplist") {
         return Err(BundleError::PlistBinary(plist));
     }
-    let Some(name) = std::str::from_utf8(&text).ok().and_then(executable_name) else {
+    let Ok(text) = std::str::from_utf8(&text) else {
+        return Err(BundleError::PlistNotUtf8(plist));
+    };
+    let Some(name) = executable_name(text) else {
         return Err(BundleError::PlistNoExecutable(plist));
     };
+    let name = name.as_str();
     let mut parts = Path::new(name).components();
     if !matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)) || name.contains(['/', '\\']) {
         return Err(BundleError::PlistUnsafeExecutable(plist, name.to_owned()));
@@ -105,10 +113,61 @@ fn from_info_plist(bundle: &Path, packaging: PackagingMiss) -> Result<PathBuf, B
     Ok(Path::new(EXECUTABLES).join(name))
 }
 
-fn executable_name(plist: &str) -> Option<&str> {
-    let after_key = &plist[plist.find(EXECUTABLE_KEY)? + EXECUTABLE_KEY.len()..];
-    let value = after_key.trim_start().strip_prefix("<string>")?;
-    Some(&value[..value.find("</string>")?])
+fn executable_name(plist: &str) -> Option<String> {
+    let mut rest = plist;
+    let mut depth = 0usize;
+    let mut value_is_executable = false;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            rest = &comment[comment.find("-->")? + "-->".len()..];
+            continue;
+        }
+        let close = rest.find('>')?;
+        let tag = &rest[1..close];
+        rest = &rest[close + 1..];
+        match tag {
+            "dict" | "array" => {
+                if depth == 1 {
+                    value_is_executable = false;
+                }
+                depth += 1;
+            }
+            "/dict" | "/array" => depth = depth.checked_sub(1)?,
+            "key" if depth == 1 => {
+                let end = rest.find("</key>")?;
+                value_is_executable = decode_entities(&rest[..end])? == EXECUTABLE_KEY;
+                rest = &rest[end + "</key>".len()..];
+            }
+            "string" if depth == 1 && value_is_executable => {
+                return decode_entities(&rest[..rest.find("</string>")?]);
+            }
+            _ if depth == 1 && !tag.starts_with(['/', '?', '!']) => value_is_executable = false,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn decode_entities(text: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        decoded.push_str(&rest[..amp]);
+        let entity = &rest[amp + 1..];
+        let end = entity.find(';')?;
+        decoded.push(match &entity[..end] {
+            "lt" => '<',
+            "gt" => '>',
+            "amp" => '&',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => return None,
+        });
+        rest = &entity[end + 1..];
+    }
+    decoded.push_str(rest);
+    Some(decoded)
 }
 
 #[cfg(test)]
@@ -253,6 +312,60 @@ mod tests {
         assert!(matches!(
             executable(&build.join("Discord Canary.app")),
             Err(BundleError::PlistNoExecutable(_))
+        ));
+        std::fs::remove_dir_all(&build).unwrap();
+    }
+
+    fn top_level(entries: &str) -> String {
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n{entries}\n</dict>\n</plist>\n")
+    }
+
+    #[test]
+    fn a_commented_out_key_does_not_win() {
+        let plist = top_level(
+            "<!-- <key>CFBundleExecutable</key><string>Old</string> -->\n<key>CFBundleExecutable</key>\n<string>Discord Canary</string>",
+        );
+        assert_eq!(executable_name(&plist).as_deref(), Some("Discord Canary"));
+    }
+
+    #[test]
+    fn a_nested_dict_key_does_not_win() {
+        let plist = top_level(
+            "<key>Nested</key>\n<dict><key>CFBundleExecutable</key><string>Inner</string></dict>\n<key>CFBundleExecutable</key>\n<string>Discord Canary</string>",
+        );
+        assert_eq!(executable_name(&plist).as_deref(), Some("Discord Canary"));
+        let only_nested =
+            top_level("<key>Nested</key>\n<dict><key>CFBundleExecutable</key><string>Inner</string></dict>");
+        assert_eq!(executable_name(&only_nested), None);
+    }
+
+    #[test]
+    fn the_value_of_another_key_does_not_win() {
+        let plist = top_level(
+            "<key>CFBundleExecutable</key>\n<array><string>Inner</string></array>\n<key>Other</key>\n<string>Other</string>",
+        );
+        assert_eq!(executable_name(&plist), None);
+    }
+
+    #[test]
+    fn entities_are_decoded() {
+        let plist =
+            top_level("<key>CFBundleExecutable</key>\n<string>Discord &amp; &lt;Canary&gt; &quot;&apos;</string>");
+        assert_eq!(executable_name(&plist).as_deref(), Some("Discord & <Canary> \"'"));
+        let unknown = top_level("<key>CFBundleExecutable</key>\n<string>Discord &#47; Canary</string>");
+        assert_eq!(executable_name(&unknown), None);
+    }
+
+    #[test]
+    fn a_plist_that_is_not_utf8_says_so() {
+        let build = build_with("not-utf8");
+        with_plist(
+            &build,
+            b"<plist><dict><key>CFBundleExecutable</key><string>\xff</string></dict></plist>",
+        );
+        assert!(matches!(
+            executable(&build.join("Discord Canary.app")),
+            Err(BundleError::PlistNotUtf8(_))
         ));
         std::fs::remove_dir_all(&build).unwrap();
     }

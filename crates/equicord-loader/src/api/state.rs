@@ -1431,7 +1431,8 @@ mod tests {
         let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
         reset();
         let message = |id: &str, author: &str| {
-            json!({ "id": id, "channel_id": "200", "content": "hi", "author": { "id": author, "username": "prism" } })
+            let username = if author == "1" { "nobody" } else { "prism" };
+            json!({ "id": id, "channel_id": "200", "content": "hi", "author": { "id": author, "username": username } })
                 .to_string()
         };
         ingest("MESSAGE_CREATE", &message("300", "390884143749136386"));

@@ -395,6 +395,51 @@ fn a_late_request_is_skipped() {
     assert!(answer.try_recv().is_err());
 }
 
+fn load_meta_cached(rig: &mut Rig, size: u32, cache: &mut BTreeMap<String, MetaEntry>, dirty: &mut bool) {
+    let code = format!(
+        "// @name TestMeta\nequicord.storage.set('runs', equicord.storage.get('runs', 0) + 1);\nequicord.definePlugin({{ settings: equicord.definePluginSettings({{ size: {{ type: equicord.OptionType.NUMBER, default: {size} }} }}) }});"
+    );
+    plugins::unregister("TestMeta");
+    rig.engine.load_with_cache(parse(&code, false).unwrap(), cache, dirty);
+}
+
+fn meta_default(name: &str) -> Option<f64> {
+    let plugin = plugins::all().into_iter().find(|plugin| plugin.name == name)?;
+    match plugin.settings.first()?.default {
+        crate::api::settings_model::Literal::Number(value) => Some(value),
+        _ => None,
+    }
+}
+
+#[test]
+fn plugin_meta_is_read_again_only_when_its_own_code_changes() {
+    let mut rig = Rig::new();
+    rig.loaded.push("TestMeta".to_owned());
+    let mut cache = BTreeMap::new();
+    let mut dirty = false;
+
+    load_meta_cached(&mut rig, 4, &mut cache, &mut dirty);
+    assert_eq!((rig.storage("TestMeta")["runs"].clone(), dirty), (json!(1), true));
+    assert_eq!(meta_default("TestMeta"), Some(4.0));
+
+    dirty = false;
+    load_meta_cached(&mut rig, 4, &mut cache, &mut dirty);
+    assert_eq!((rig.storage("TestMeta")["runs"].clone(), dirty), (json!(1), false));
+    assert_eq!(meta_default("TestMeta"), Some(4.0));
+
+    load_meta_cached(&mut rig, 5, &mut cache, &mut dirty);
+    assert_eq!((rig.storage("TestMeta")["runs"].clone(), dirty), (json!(2), true));
+    assert_eq!(meta_default("TestMeta"), Some(5.0));
+
+    let path = rig.home.join("cache").join("plugin-meta.json");
+    save_meta_cache(&path, &cache);
+    let mut reread = load_meta_cache(&path);
+    dirty = false;
+    load_meta_cached(&mut rig, 5, &mut reread, &mut dirty);
+    assert_eq!((rig.storage("TestMeta")["runs"].clone(), dirty), (json!(2), false));
+    assert_eq!(meta_default("TestMeta"), Some(5.0));
+}
+
 #[test]
 fn settings_have_types_defaults_and_change_handlers() {
     let mut rig = Rig::new();

@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Persistent, Runtime, Value as JsValue};
 use serde_json::{json, Value};
 
-use super::{Source, Task};
+use super::{MetaEntry, Source, Task};
 use crate::api::gateway::{self, Verdict};
 use crate::api::settings_model::{Choice, Choices, Literal, Setting};
 use crate::api::{audio, rest, settings_model};
@@ -19,6 +20,7 @@ use crate::utils::image::Image;
 use crate::{home, log};
 
 const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude.min.js"));
+static PRELUDE_HASH: LazyLock<u64> = LazyLock::new(|| fnv1a(0xcbf2_9ce4_8422_2325, PRELUDE.as_bytes()));
 const TASK_LIMIT: Duration = Duration::from_secs(2);
 // How long past a time limit the jobs still queued keep being run.
 const FLUSH_LIMIT: Duration = Duration::from_millis(50);
@@ -197,6 +199,16 @@ fn fits(shared: &Shared, owner: &str, full_key: &str, raw_key: &str, value: &Val
         Value::String(text) => text.len() <= settings_model::TEXT_LIMIT,
         Value::Null | Value::Array(_) | Value::Object(_) => false,
     }
+}
+
+fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(state, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn meta_hash(code: &str) -> u64 {
+    fnv1a(*PRELUDE_HASH, code.as_bytes())
 }
 
 fn storage_path(name: &str) -> PathBuf {
@@ -1061,7 +1073,7 @@ impl Engine {
     pub fn load_with_cache(
         &mut self,
         source: Source,
-        meta_cache: &mut BTreeMap<String, Value>,
+        meta_cache: &mut BTreeMap<String, MetaEntry>,
         cache_dirty: &mut bool,
     ) {
         let name = source.name.clone();
@@ -1135,15 +1147,21 @@ impl Engine {
     fn try_load(
         &mut self,
         source: Source,
-        meta_cache: Option<&mut BTreeMap<String, Value>>,
+        meta_cache: Option<&mut BTreeMap<String, MetaEntry>>,
         cache_dirty: Option<&mut bool>,
     ) -> Result<(), String> {
         let wanted =
             source.required || settings_model::get_or(&format!("plugins.{}.enabled", source.name), source.enabled);
+        let code_hash = meta_hash(&source.code);
+        let cached = meta_cache
+            .as_ref()
+            .and_then(|cache| cache.get(&source.name))
+            .filter(|entry| entry.code_hash == code_hash)
+            .map(|entry| entry.settings.clone());
 
         let (defined, live) = if !wanted && !source.userplugin {
-            if let Some(cached) = meta_cache.as_ref().and_then(|c| c.get(&source.name)) {
-                (cached.clone(), None)
+            if let Some(cached) = cached {
+                (cached, None)
             } else {
                 // Probe once in an ephemeral Context to validate + extract settings, then drop immediately.
                 let ephemeral = self.materialize(&source)?;
@@ -1156,7 +1174,13 @@ impl Engine {
                     .unwrap_or(Value::Array(Vec::new()));
                 self.release(&source.name);
                 if let (Some(cache), Some(dirty)) = (meta_cache, cache_dirty) {
-                    cache.insert(source.name.clone(), defined.clone());
+                    cache.insert(
+                        source.name.clone(),
+                        MetaEntry {
+                            code_hash,
+                            settings: defined.clone(),
+                        },
+                    );
                     *dirty = true;
                 }
                 (defined, None)
@@ -1182,8 +1206,14 @@ impl Engine {
                 .unwrap_or(Value::Array(Vec::new()));
             if !source.userplugin {
                 if let (Some(cache), Some(dirty)) = (meta_cache, cache_dirty) {
-                    if cache.get(&source.name) != Some(&defined) {
-                        cache.insert(source.name.clone(), defined.clone());
+                    if cached.as_ref() != Some(&defined) {
+                        cache.insert(
+                            source.name.clone(),
+                            MetaEntry {
+                                code_hash,
+                                settings: defined.clone(),
+                            },
+                        );
                         *dirty = true;
                     }
                 }

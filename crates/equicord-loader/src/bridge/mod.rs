@@ -388,6 +388,21 @@ fn prune_meta_cache(cache: &mut BTreeMap<String, MetaEntry>, sources: &[Source])
     cache.len() != cached
 }
 
+fn meta_cache_json(cache: &BTreeMap<String, MetaEntry>) -> serde_json::Result<Vec<u8>> {
+    let mut out = vec![b'{'];
+    for (index, (name, entry)) in cache.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, name)?;
+        out.extend_from_slice(format!(r#":{{"hash":{},"settings":"#, entry.code_hash).as_bytes());
+        serde_json::to_writer(&mut out, &entry.settings)?;
+        out.push(b'}');
+    }
+    out.push(b'}');
+    Ok(out)
+}
+
 fn save_meta_cache(path: &PathBuf, cache: &BTreeMap<String, MetaEntry>) {
     let Some(dir) = path.parent() else {
         return;
@@ -395,16 +410,7 @@ fn save_meta_cache(path: &PathBuf, cache: &BTreeMap<String, MetaEntry>) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let entries: serde_json::Map<String, Value> = cache
-        .iter()
-        .map(|(name, entry)| {
-            (
-                name.clone(),
-                json!({ "hash": entry.code_hash, "settings": entry.settings }),
-            )
-        })
-        .collect();
-    let Ok(bytes) = serde_json::to_vec(&entries) else {
+    let Ok(bytes) = meta_cache_json(cache) else {
         return;
     };
     let staged = path.with_extension(format!("{}.new", std::process::id()));

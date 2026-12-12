@@ -492,6 +492,40 @@ fn a_meta_entry_without_a_numeric_hash_is_dropped_on_read() {
 }
 
 #[test]
+fn the_meta_cache_reads_back_what_it_saved() {
+    let rig = Rig::new();
+    let path = rig.home.join("cache").join("plugin-meta.json");
+    let cache = BTreeMap::from([
+        (
+            "Test\"Quoted".to_owned(),
+            MetaEntry {
+                code_hash: u64::MAX,
+                settings: json!([{ "key": "a\nb" }]),
+            },
+        ),
+        (
+            "TestPlain".to_owned(),
+            MetaEntry {
+                code_hash: 7,
+                settings: json!([]),
+            },
+        ),
+    ]);
+    save_meta_cache(&path, &cache);
+    let read: Vec<_> = load_meta_cache(&path)
+        .into_iter()
+        .map(|(name, entry)| (name, entry.code_hash, entry.settings))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("Test\"Quoted".to_owned(), u64::MAX, json!([{ "key": "a\nb" }])),
+            ("TestPlain".to_owned(), 7, json!([])),
+        ]
+    );
+}
+
+#[test]
 fn settings_have_types_defaults_and_change_handlers() {
     let mut rig = Rig::new();
     rig.load(

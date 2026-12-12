@@ -1062,6 +1062,18 @@ pub fn hydrate_guild_async(guild_id: u64) {
     }
 }
 
+fn record_message_page(body: &str) {
+    if let Ok(Value::Array(mut msgs)) = serde_json::from_str::<Value>(body) {
+        // Discord returns newest-first; store oldest-first to match MESSAGE_CREATE order.
+        msgs.reverse();
+        with_state_mut(|s| {
+            for m in &msgs {
+                record_message(s, m);
+            }
+        });
+    }
+}
+
 /// Passively hydrate an active channel's metadata, parent guild, and recent messages via
 /// Phoenix's native REST client when opened from local SQLite cache without gateway history.
 pub fn hydrate_channel_async(channel_id: u64) {
@@ -1137,15 +1149,7 @@ pub fn hydrate_channel_async(channel_id: u64) {
             crate::api::rest::send(&req_msgs, move |res| {
                 if let Ok(resp) = res {
                     if (200..300).contains(&resp.status) {
-                        if let Ok(Value::Array(mut msgs)) = serde_json::from_str::<Value>(&resp.text) {
-                            // Discord returns newest-first; store oldest-first to match MESSAGE_CREATE order.
-                            msgs.reverse();
-                            with_state_mut(|s| {
-                                for m in &msgs {
-                                    record_message(s, m);
-                                }
-                            });
-                        }
+                        record_message_page(&resp.text);
                     }
                 }
             });
@@ -1466,6 +1470,27 @@ mod tests {
             &json!({ "id": "304", "channel_id": "200", "content": "hi" }).to_string(),
         );
         assert_eq!(message_author("200", "304"), None);
+
+        ingest(
+            "MESSAGE_DELETE_BULK",
+            &json!({ "ids": ["301", "999"], "channel_id": "200" }).to_string(),
+        );
+        assert_eq!(message_author("200", "301"), None);
+        assert_eq!(message_author("200", "303").as_deref(), Some("+390884143749136386"));
+
+        let page = |id: &str, author: &str| json!({ "id": id, "channel_id": "201", "author": { "id": author } });
+        record_message_page(&json!([page("401", "390884143749136386"), page("400", "1")]).to_string());
+        assert_eq!(message_author("201", "400").as_deref(), Some("1"));
+        assert_eq!(message_author("201", "401").as_deref(), Some("390884143749136386"));
+
+        for i in 0..=MAX_MESSAGES_PER_CHANNEL {
+            let id = (500 + i).to_string();
+            let author = if i == 0 { "1" } else { "390884143749136386" };
+            ingest("MESSAGE_CREATE", &message(&id, author));
+        }
+        assert_eq!(message_author("200", "500"), None);
+        assert_eq!(message_author("200", "501").as_deref(), Some("390884143749136386"));
+        assert_eq!(message_author("200", "600").as_deref(), Some("390884143749136386"));
     }
 
     #[test]

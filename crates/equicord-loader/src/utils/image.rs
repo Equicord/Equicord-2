@@ -33,6 +33,19 @@ struct Build {
     checksum: u32,
 }
 
+impl Build {
+    fn folded(id: &[u8]) -> Build {
+        let mut words = [0u32; 3];
+        for (i, chunk) in id.chunks(4).enumerate() {
+            let mut word = [0; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            words[i % 3] ^= u32::from_le_bytes(word);
+        }
+        let [stamp, size, checksum] = words;
+        Build { stamp, size, checksum }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Query {
     Find(Vec<u8>),
@@ -57,6 +70,14 @@ struct Answers {
 
 #[derive(Debug, PartialEq)]
 pub struct MalformedAnswers;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BuildIdError {
+    Unreadable,
+    BadProgramHeaders { entry_size: usize },
+    NoBuildId,
+    EmptyBuildId,
+}
 
 const ANSWERS_MAGIC: &[u8; 5] = b"EQLA\x01";
 const ANSWERS_MAX: usize = 4096;
@@ -150,7 +171,8 @@ impl Image {
                 .filter(|&(_, end)| end <= size);
             unwind = int(pe + 0xa0, 4).zip(int(pe + 0xa4, 4));
             const MACHINE_AMD64: usize = 0x8664;
-            if int(pe + 4, 2) == Some(MACHINE_AMD64) {
+            const MACHINE_ARM64: usize = 0xaa64;
+            if matches!(int(pe + 4, 2), Some(MACHINE_AMD64 | MACHINE_ARM64)) {
                 build =
                     int(pe + 8, 4)
                         .zip(int(pe + 0x50, 4))
@@ -230,6 +252,13 @@ impl Image {
                 }
             }
             sections.clone_from(&mapped);
+            build = Image {
+                mapped: mapped.clone(),
+                ..Image::new(base, size)
+            }
+            .elf_build_id()
+            .ok()
+            .map(Build::folded);
         } else if int(0, 4) == Some(0xfeedfacf) {
             const LC_SEGMENT_64: usize = 0x19;
             const LC_UUID: usize = 0x1b;
@@ -254,14 +283,10 @@ impl Image {
                     break;
                 }
                 if kind == LC_UUID && len >= 24 {
-                    if let Some(uuid) = base.checked_add(header + 8).and_then(|a| whole.read(a, 16)) {
-                        let word = |i: usize| u32::from_le_bytes(uuid[i..i + 4].try_into().unwrap());
-                        build = Some(Build {
-                            stamp: word(0) ^ word(12),
-                            size: word(4),
-                            checksum: word(8),
-                        });
-                    }
+                    build = base
+                        .checked_add(header + 8)
+                        .and_then(|a| whole.read(a, 16))
+                        .map(Build::folded);
                 }
                 if kind == LC_FUNCTION_STARTS && len >= 16 {
                     starts = int(header + 8, 4).zip(int(header + 12, 4));
@@ -397,6 +422,61 @@ impl Image {
                 build.stamp, build.size, build.checksum
             )
         })
+    }
+
+    pub fn elf_build_id(&self) -> Result<&[u8], BuildIdError> {
+        const PT_NOTE: usize = 4;
+        const NT_GNU_BUILD_ID: usize = 3;
+        const PROGRAM_HEADER: usize = 0x38;
+        let word = |bytes: &[u8], at: usize, len: usize| {
+            Some(
+                bytes
+                    .get(at..at.checked_add(len)?)?
+                    .iter()
+                    .rev()
+                    .fold(0, |value, &byte| value << 8 | byte as usize),
+            )
+        };
+        let read = |offset: usize, len: usize| {
+            self.base
+                .checked_add(offset)
+                .and_then(|at| self.read(at, len))
+                .ok_or(BuildIdError::Unreadable)
+        };
+        let header = read(0, 0x40)?;
+        let field = |offset, len| word(header, offset, len).ok_or(BuildIdError::Unreadable);
+        let (phoff, phentsize, phnum) = (field(0x20, 8)?, field(0x36, 2)?, field(0x38, 2)?);
+        if phentsize < PROGRAM_HEADER {
+            return Err(BuildIdError::BadProgramHeaders { entry_size: phentsize });
+        }
+        for entry in read(phoff, phentsize * phnum)?.chunks_exact(phentsize) {
+            let field = |offset, len| word(entry, offset, len).ok_or(BuildIdError::Unreadable);
+            if field(0, 4)? != PT_NOTE {
+                continue;
+            }
+            let notes = read(field(0x10, 8)?, field(0x20, 8)?)?;
+            let mut cursor = 0;
+            while let (Some(name_size), Some(desc_size), Some(kind)) = (
+                word(notes, cursor, 4),
+                word(notes, cursor + 4, 4),
+                word(notes, cursor + 8, 4),
+            ) {
+                let name_at = cursor + 12;
+                let desc_at = name_at + name_size.next_multiple_of(4);
+                let desc = desc_at
+                    .checked_add(desc_size)
+                    .and_then(|end| notes.get(desc_at..end))
+                    .ok_or(BuildIdError::Unreadable)?;
+                if kind == NT_GNU_BUILD_ID && notes.get(name_at..name_at + name_size) == Some(&b"GNU\0"[..]) {
+                    return match desc {
+                        [] => Err(BuildIdError::EmptyBuildId),
+                        _ => Ok(desc),
+                    };
+                }
+                cursor = desc_at + desc_size.next_multiple_of(4);
+            }
+        }
+        Err(BuildIdError::NoBuildId)
     }
 
     pub fn restore(&self, saved: &[u8]) -> Result<usize, MalformedAnswers> {
@@ -1689,6 +1769,52 @@ mod tests {
         assert_eq!(image.restore(&saved), Ok(2));
         assert_eq!(image.locations_at_column(b"x.rs", 7), [image.base + 0x2640]);
         assert!(image.snapshot().is_some());
+    }
+
+    #[test]
+    fn elf_images_save_answers_under_their_gnu_build_id() {
+        let mut memory = vec![0u8; 0x1000];
+        let mut put = |at: usize, bytes: &[u8]| memory[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, b"\x7fELF");
+        put(0x12, &0x3eu16.to_le_bytes());
+        put(0x20, &0x40u64.to_le_bytes());
+        put(0x36, &0x38u16.to_le_bytes());
+        put(0x38, &2u16.to_le_bytes());
+        put(0x40, &1u32.to_le_bytes());
+        put(0x44, &4u32.to_le_bytes());
+        put(0x68, &0x1000u64.to_le_bytes());
+        put(0x78, &4u32.to_le_bytes());
+        put(0x88, &0x100u64.to_le_bytes());
+        put(0x98, &24u64.to_le_bytes());
+        put(0x100, &[4, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0]);
+        put(0x10c, b"GNU\0");
+        put(0x110, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        put(0x800, b"anchor");
+        let image = super::Image::loaded(memory.as_ptr() as usize, memory.len());
+        assert_eq!(image.elf_build_id(), Ok(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
+        assert!(image.build().unwrap().ends_with("-04030201-08070605-00000000"));
+        assert_eq!(image.find(b"anchor"), [image.base + 0x800]);
+        assert!(image.snapshot().is_some());
+    }
+
+    #[test]
+    fn arm64_pe_images_save_answers_under_their_header() {
+        let mut memory = amd64_image(0x2100);
+        memory[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
+        let image = loaded(&mut memory);
+        assert!(image.build().unwrap().ends_with("-60000001-00003000-00000000"));
+    }
+
+    #[test]
+    fn every_platform_image_saves_its_answers() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            assert!(image.build().is_some(), "{variable} has no build to save answers under");
+            assert!(!image.find(b"typing.rs").is_empty());
+            assert!(image.snapshot().is_some(), "{variable} did not keep its answer");
+        }
     }
 
     #[test]

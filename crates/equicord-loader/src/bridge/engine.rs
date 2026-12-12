@@ -1160,8 +1160,8 @@ impl Engine {
             .map(|entry| entry.settings.clone());
 
         let (defined, live) = if !wanted && !source.userplugin {
-            if let Some(cached) = cached {
-                (cached, None)
+            if let Some(cached) = &cached {
+                (cached.clone(), None)
             } else {
                 // Probe once in an ephemeral Context to validate + extract settings, then drop immediately.
                 let ephemeral = self.materialize(&source)?;
@@ -1173,16 +1173,6 @@ impl Engine {
                     .remove(&source.name)
                     .unwrap_or(Value::Array(Vec::new()));
                 self.release(&source.name);
-                if let (Some(cache), Some(dirty)) = (meta_cache, cache_dirty) {
-                    cache.insert(
-                        source.name.clone(),
-                        MetaEntry {
-                            code_hash,
-                            settings: defined.clone(),
-                        },
-                    );
-                    *dirty = true;
-                }
                 (defined, None)
             }
         } else if !wanted {
@@ -1204,22 +1194,20 @@ impl Engine {
                 .borrow_mut()
                 .remove(&source.name)
                 .unwrap_or(Value::Array(Vec::new()));
-            if !source.userplugin {
-                if let (Some(cache), Some(dirty)) = (meta_cache, cache_dirty) {
-                    if cached.as_ref() != Some(&defined) {
-                        cache.insert(
-                            source.name.clone(),
-                            MetaEntry {
-                                code_hash,
-                                settings: defined.clone(),
-                            },
-                        );
-                        *dirty = true;
-                    }
-                }
-            }
             (defined, Some(live))
         };
+        if let (false, Some(cache), Some(dirty)) = (source.userplugin, meta_cache, cache_dirty) {
+            if cached.as_ref() != Some(&defined) {
+                cache.insert(
+                    source.name.clone(),
+                    MetaEntry {
+                        code_hash,
+                        settings: defined.clone(),
+                    },
+                );
+                *dirty = true;
+            }
+        }
 
         let plugin: &'static Plugin = Box::leak(Box::new(Plugin {
             name: leak(&source.name),

@@ -457,6 +457,16 @@ pub(crate) fn home() -> PathBuf {
     if let Some(dir) = std::env::var_os("EQUICORD_HOME") {
         return PathBuf::from(dir);
     }
+    default_home()
+}
+
+#[cfg(test)]
+fn default_home() -> PathBuf {
+    std::env::temp_dir().join(format!("eq-test-home-{}", std::process::id()))
+}
+
+#[cfg(not(test))]
+fn default_home() -> PathBuf {
     #[cfg(windows)]
     {
         let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
@@ -574,6 +584,27 @@ mod panic_tests {
         assert_eq!(super::panic_text(formatted.as_ref()), "index 7 of 3");
         let other = std::panic::catch_unwind(|| std::panic::panic_any(5u8)).unwrap_err();
         assert_eq!(super::panic_text(other.as_ref()), "no message");
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    #[test]
+    fn a_test_without_a_home_set_stays_in_its_own_temp_folder() {
+        let _lock = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let set = std::env::var_os("EQUICORD_HOME");
+        std::env::remove_var("EQUICORD_HOME");
+        let home = super::home();
+        if let Some(dir) = set {
+            std::env::set_var("EQUICORD_HOME", dir);
+        }
+        assert_eq!(home.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(
+            home.file_name().and_then(|name| name.to_str()),
+            Some(format!("eq-test-home-{}", std::process::id()).as_str())
+        );
     }
 }
 

@@ -418,7 +418,7 @@ declare namespace Equicord {
 
     /** Rust functions registered with plugins::natives. Missing when the patch behind one failed. */
     interface Natives {
-        setSilentTyping?(enabled: boolean): void;
+        setSilentTyping?(enabled: boolean, checkChannel?: boolean): void;
         showToast?(text: string, kind?: number | "info" | "success" | "warning" | "danger" | "critical"): void;
         speak?(text: string, rate?: number, volume?: number, voice?: string): void;
         openExternal?(url: string): void;

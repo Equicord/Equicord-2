@@ -16,7 +16,7 @@ pub mod load_config;
 mod macho;
 pub mod packaging;
 #[cfg(windows)]
-pub mod pe;
+mod pe;
 
 #[cfg(target_os = "linux")]
 use elf::patch;

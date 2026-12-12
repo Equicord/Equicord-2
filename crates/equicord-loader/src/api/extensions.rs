@@ -251,11 +251,8 @@ pub fn has_visible_slot(slot: &str) -> bool {
 }
 
 pub fn visible_for_slot(slot: &str) -> Vec<ExtensionEntry> {
-    if !has_visible_slot(slot) {
-        return Vec::new();
-    }
-    let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
-    reg.iter().filter(|e| e.slot == slot && !e.hidden).cloned().collect()
+    let [found] = visible_matching([slot], |_| true);
+    found
 }
 
 /// The visible entries of each of `slots` that pass `keep`, in registry order, from one registry read.

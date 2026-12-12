@@ -1,5 +1,5 @@
-// The executable inside a macOS .app, from the discord-packaging.json beside the bundle when the
-// build ships one, and from the bundle's own Info.plist otherwise.
+// The executable inside a macOS .app, from the discord-packaging.json beside the bundle when it
+// names a file in this bundle, and from the bundle's own Info.plist otherwise.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -12,10 +12,28 @@ const PLIST_MAX_BYTES: u64 = 1 << 20;
 const EXECUTABLE_KEY: &str = "<key>CFBundleExecutable</key>";
 
 #[derive(Debug)]
+pub enum PackagingMiss {
+    Unusable(PackagingError),
+    OtherBundle(PathBuf),
+}
+
+impl std::fmt::Display for PackagingMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            PackagingMiss::Unusable(err) => write!(f, "{err}"),
+            PackagingMiss::OtherBundle(exe) => write!(
+                f,
+                "the {} beside it names {}, which is not in this bundle",
+                packaging::PACKAGING,
+                exe.display()
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum BundleError {
-    Packaging(PackagingError),
-    NotInBundle { exe: PathBuf, bundle: PathBuf },
-    NothingNamesExecutable { packaging: PathBuf, plist: PathBuf },
+    NoExecutable { plist: PathBuf, packaging: PackagingMiss },
     PlistUnreadable(PathBuf, std::io::Error),
     PlistTooLarge(PathBuf),
     PlistBinary(PathBuf),
@@ -26,18 +44,9 @@ pub enum BundleError {
 impl std::fmt::Display for BundleError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            BundleError::Packaging(err) => write!(f, "{err}"),
-            BundleError::NotInBundle { exe, bundle } => write!(
+            BundleError::NoExecutable { plist, packaging } => write!(
                 f,
-                "{} names {} as the Discord executable, which is not inside {}",
-                packaging::PACKAGING,
-                exe.display(),
-                bundle.display()
-            ),
-            BundleError::NothingNamesExecutable { packaging, plist } => write!(
-                f,
-                "neither {} nor {} exists, so the Discord executable is unknown",
-                packaging.display(),
+                "{} is missing and {packaging}, so the Discord executable is unknown",
                 plist.display()
             ),
             BundleError::PlistUnreadable(path, err) => write!(f, "could not read {}: {err}", path.display()),
@@ -57,27 +66,22 @@ impl std::fmt::Display for BundleError {
 
 pub fn executable(bundle: &Path) -> Result<PathBuf, BundleError> {
     let build = bundle.parent().unwrap_or(Path::new(""));
-    match packaging::runtime_executable(build) {
-        Ok(exe) => exe
-            .strip_prefix(bundle)
-            .ok()
-            .filter(|inside| inside.components().next().is_some())
-            .map(Path::to_owned)
-            .ok_or_else(|| BundleError::NotInBundle {
-                exe: exe.clone(),
-                bundle: bundle.to_owned(),
-            }),
-        Err(PackagingError::Missing(packaging)) => from_info_plist(bundle, packaging),
-        Err(err) => Err(BundleError::Packaging(err)),
-    }
+    let miss = match packaging::runtime_executable(build) {
+        Ok(exe) => match exe.strip_prefix(bundle) {
+            Ok(inside) if inside.components().next().is_some() => return Ok(inside.to_owned()),
+            _ => PackagingMiss::OtherBundle(exe),
+        },
+        Err(err) => PackagingMiss::Unusable(err),
+    };
+    from_info_plist(bundle, miss)
 }
 
-fn from_info_plist(bundle: &Path, packaging: PathBuf) -> Result<PathBuf, BundleError> {
+fn from_info_plist(bundle: &Path, packaging: PackagingMiss) -> Result<PathBuf, BundleError> {
     let plist = bundle.join(INFO_PLIST);
     let file = match std::fs::File::open(&plist) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(BundleError::NothingNamesExecutable { packaging, plist })
+            return Err(BundleError::NoExecutable { plist, packaging })
         }
         Err(err) => return Err(BundleError::PlistUnreadable(plist, err)),
     };
@@ -139,17 +143,45 @@ mod tests {
     }
 
     #[test]
-    fn an_executable_outside_the_bundle_is_refused() {
-        for (case, runtime) in ["Discord.app/Contents/MacOS/Discord", "Discord Canary.app"]
+    fn packaging_for_another_bundle_leaves_it_to_the_info_plist() {
+        for (case, runtime) in ["Other.app/Contents/MacOS/Other", "Discord Canary.app"]
             .into_iter()
             .enumerate()
         {
-            let build = build_with(&format!("outside-{case}"));
+            let build = build_with(&format!("other-{case}"));
             with_packaging(&build, runtime);
+            with_plist(&build, CANARY_PLIST.as_bytes());
             let found = executable(&build.join("Discord Canary.app"));
-            assert!(matches!(found, Err(BundleError::NotInBundle { .. })), "{runtime}");
+            assert_eq!(found.unwrap(), Path::new("Contents/MacOS/Discord Canary"), "{runtime}");
             std::fs::remove_dir_all(&build).unwrap();
         }
+    }
+
+    #[test]
+    fn unusable_packaging_leaves_it_to_the_info_plist() {
+        let build = build_with("unusable");
+        std::fs::write(build.join(packaging::PACKAGING), b"not json").unwrap();
+        with_plist(&build, CANARY_PLIST.as_bytes());
+        let found = executable(&build.join("Discord Canary.app"));
+        assert_eq!(found.unwrap(), Path::new("Contents/MacOS/Discord Canary"));
+        std::fs::remove_dir_all(&build).unwrap();
+    }
+
+    #[test]
+    fn packaging_for_another_bundle_without_a_plist_says_both() {
+        let build = build_with("other-no-plist");
+        with_packaging(&build, "Other.app/Contents/MacOS/Other");
+        let bundle = build.join("Discord Canary.app");
+        assert_eq!(
+            executable(&bundle).unwrap_err().to_string(),
+            format!(
+                "{} is missing and the {} beside it names {}, which is not in this bundle, so the Discord executable is unknown",
+                bundle.join(INFO_PLIST).display(),
+                packaging::PACKAGING,
+                build.join("Other.app/Contents/MacOS/Other").display()
+            )
+        );
+        std::fs::remove_dir_all(&build).unwrap();
     }
 
     #[test]
@@ -169,9 +201,9 @@ mod tests {
         assert_eq!(
             found.unwrap_err().to_string(),
             format!(
-                "neither {} nor {} exists, so the Discord executable is unknown",
-                build.join(packaging::PACKAGING).display(),
-                bundle.join(INFO_PLIST).display()
+                "{} is missing and {} is missing, so the Discord executable is unknown",
+                bundle.join(INFO_PLIST).display(),
+                build.join(packaging::PACKAGING).display()
             )
         );
         std::fs::remove_dir_all(&build).unwrap();

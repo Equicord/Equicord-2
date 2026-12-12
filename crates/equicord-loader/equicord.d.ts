@@ -700,6 +700,7 @@ declare const equicord: {
         readonly messagePopover: Equicord.UiSlotRegistry;
         /** Buttons in the native composer action row. */
         readonly chatBox: Equicord.UiSlotRegistry;
+        readonly expressionPicker: Equicord.UiSlotRegistry;
         /** @deprecated Use chatBox. */
         readonly chatButtons: Equicord.UiSlotRegistry;
         readonly userArea: Equicord.UiSlotRegistry;

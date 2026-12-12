@@ -175,7 +175,7 @@ fn main() {
 mod load_config;
 
 #[cfg(windows)]
-use load_config::{BuildStamp, DependentFlags, FileOffset};
+use load_config::{DependentFlags, FileOffset, SavedFlags};
 
 #[cfg(windows)]
 #[derive(Debug)]
@@ -290,25 +290,7 @@ fn phoenix_exe(app: &std::path::Path) -> Result<std::path::PathBuf, SetupError> 
 }
 
 #[cfg(windows)]
-#[derive(Debug)]
-struct SavedFlags {
-    offset: FileOffset,
-    value: DependentFlags,
-    build: Option<BuildStamp>,
-}
-
-#[cfg(windows)]
 impl SavedFlags {
-    fn parse(text: &str) -> Option<SavedFlags> {
-        let mut fields = text.split_whitespace();
-        let (offset, value) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
-        Some(SavedFlags {
-            offset: FileOffset(offset),
-            value: DependentFlags(value),
-            build: fields.next().and_then(|build| build.parse().ok()).map(BuildStamp),
-        })
-    }
-
     fn same_place(&self, now: &load_config::LoadFlags) -> bool {
         self.offset == now.offset && self.build.is_none_or(|build| build == now.build)
     }

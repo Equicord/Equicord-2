@@ -45,6 +45,26 @@ impl LoadFlags {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub struct SavedFlags {
+    pub offset: FileOffset,
+    pub value: DependentFlags,
+    pub build: Option<BuildStamp>,
+}
+
+impl SavedFlags {
+    #[allow(dead_code, reason = "only equicord-inject reads the record back")]
+    pub fn parse(text: &str) -> Option<SavedFlags> {
+        let mut fields = text.split_whitespace();
+        let (offset, value) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+        Some(SavedFlags {
+            offset: FileOffset(offset),
+            value: DependentFlags(value),
+            build: fields.next().and_then(|build| build.parse().ok()).map(BuildStamp),
+        })
+    }
+}
+
 pub fn load_flags(exe: &Path) -> Option<LoadFlags> {
     let mut file = std::fs::File::open(exe).ok()?;
     let mut headers = vec![0u8; HEADERS_BYTES];
@@ -177,6 +197,36 @@ pub mod tests {
         let mut section_past_the_headers = discord_exe(BUILD, 0x3010, SHIPPED_FLAGS);
         section_past_the_headers[0x94..0x96].copy_from_slice(&u16::MAX.to_le_bytes());
         assert_eq!(locate(&section_past_the_headers), None);
+    }
+
+    #[test]
+    fn a_record_reads_back_what_was_written() {
+        let flags = LoadFlags {
+            offset: FileOffset(0x205E),
+            value: DependentFlags(SHIPPED_FLAGS),
+            build: BuildStamp(BUILD),
+        };
+        assert_eq!(
+            SavedFlags::parse(&flags.record()),
+            Some(SavedFlags {
+                offset: FileOffset(0x205E),
+                value: DependentFlags(SHIPPED_FLAGS),
+                build: Some(BuildStamp(BUILD)),
+            })
+        );
+    }
+
+    #[test]
+    fn a_record_without_a_build_still_reads() {
+        assert_eq!(
+            SavedFlags::parse("8286 2048"),
+            Some(SavedFlags {
+                offset: FileOffset(8286),
+                value: DependentFlags(2048),
+                build: None,
+            })
+        );
+        assert_eq!(SavedFlags::parse("8286"), None);
     }
 
     #[test]

@@ -57,12 +57,20 @@ enum Query {
     Call(u32),
     Column(u32, Vec<u8>),
     Indirect(u32),
+    CallsOver(u32, u32),
+    CallersOver(u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Branch {
     Call,
     CallOrJump,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Bounded {
+    Within(Vec<usize>),
+    Over,
 }
 
 #[derive(Clone, Copy)]
@@ -565,6 +573,8 @@ impl Image {
                 4 => Query::Code(bytes(&mut rest)?),
                 5 => Query::Column(int(&mut rest)?, bytes(&mut rest)?),
                 6 => Query::Indirect(int(&mut rest)?),
+                7 => Query::CallsOver(int(&mut rest)?, int(&mut rest)?),
+                8 => Query::CallersOver(int(&mut rest)?, int(&mut rest)?),
                 _ => return Err(MalformedAnswers),
             };
             let count = int(&mut rest)? as usize;
@@ -641,6 +651,16 @@ impl Image {
                     saved.push(6);
                     saved.extend(slot.to_le_bytes());
                 }
+                Query::CallsOver(target, limit) => {
+                    saved.push(7);
+                    saved.extend(target.to_le_bytes());
+                    saved.extend(limit.to_le_bytes());
+                }
+                Query::CallersOver(target, limit) => {
+                    saved.push(8);
+                    saved.extend(target.to_le_bytes());
+                    saved.extend(limit.to_le_bytes());
+                }
             }
             saved.extend((answer.hits.len() as u32).to_le_bytes());
             saved.extend(answer.hits.iter().flat_map(|hit| hit.to_le_bytes()));
@@ -678,6 +698,7 @@ impl Image {
             Query::Call(_) => within(&code, if self.arm64 { 4 } else { 5 }),
             Query::Column(..) => within(&self.literals, 24),
             Query::Indirect(_) => within(&code, 6),
+            Query::CallsOver(..) | Query::CallersOver(..) => true,
         } {
             return false;
         }
@@ -735,7 +756,29 @@ impl Image {
             Query::Indirect(slot) => self.read(at, 6).is_some_and(|code| {
                 code[0] == 0xFF && matches!(code[1], 0x15 | 0x25) && reaches(at + 6, &code[2..], *slot)
             }),
+            Query::CallsOver(target, _) => self.holds(&Query::Call(*target), at),
+            Query::CallersOver(target, _) => {
+                self.holds(&Query::Call(*target), at) || self.calls_through_slot(at, self.base + *target as usize)
+            }
         }
+    }
+
+    fn calls_through_slot(&self, at: usize, target: usize) -> bool {
+        let inside = |range: (usize, usize), at: usize, len: usize| {
+            self.base + range.0 <= at && at.saturating_add(len) <= self.base + range.1
+        };
+        let Some(code) = self
+            .read(at, 6)
+            .filter(|code| !self.arm64 && code[..2] == [0xFF, 0x15])
+            .filter(|_| self.code.is_some_and(|code| inside(code, at, 6)))
+        else {
+            return false;
+        };
+        let slot = (at + 6).wrapping_add(i32::from_le_bytes([code[2], code[3], code[4], code[5]]) as usize);
+        slot.is_multiple_of(8)
+            && self.literals.iter().any(|&literals| inside(literals, slot, 8))
+            && !self.code.is_some_and(|code| inside(code, slot, 1))
+            && self.read_uint(slot, 8) == Some(target)
     }
 
     fn recall(&self, query: &Query) -> Option<Vec<usize>> {
@@ -758,7 +801,7 @@ impl Image {
             Query::Find(needle) | Query::Code(needle) | Query::Pointed(_, needle) | Query::Column(_, needle) => {
                 needle.len()
             }
-            Query::Lea(_) | Query::Call(_) | Query::Indirect(_) => 0,
+            Query::Lea(_) | Query::Call(_) | Query::Indirect(_) | Query::CallsOver(..) | Query::CallersOver(..) => 0,
         };
         if self.build.is_err()
             || hits.len() > ANSWER_HITS_MAX
@@ -1368,6 +1411,55 @@ impl Image {
         let mut callers = self.call_refs(target);
         callers.extend(self.through_slots(target, Branch::Call));
         callers
+    }
+
+    #[allow(dead_code)]
+    pub fn call_refs_within(&self, target: usize, limit: u32) -> Bounded {
+        self.bounded(Query::CallsOver, target, limit, || self.call_refs(target))
+    }
+
+    #[allow(dead_code)]
+    pub fn callers_within(&self, target: usize, limit: u32) -> Bounded {
+        self.bounded(Query::CallersOver, target, limit, || self.callers(target))
+    }
+
+    #[allow(dead_code)]
+    pub fn only_caller(&self, target: usize) -> Option<usize> {
+        match self.callers_within(target, 1) {
+            Bounded::Within(sites) => sites.first().copied(),
+            Bounded::Over => None,
+        }
+    }
+
+    fn bounded(
+        &self,
+        over: fn(u32, u32) -> Query,
+        target: usize,
+        limit: u32,
+        sites: impl FnOnce() -> Vec<usize>,
+    ) -> Bounded {
+        let limit_sites = limit as usize;
+        let over = target
+            .checked_sub(self.base)
+            .filter(|&rva| rva < self.size)
+            .map(|rva| over(rva as u32, limit));
+        if over
+            .as_ref()
+            .and_then(|over| self.recall(over))
+            .is_some_and(|proof| proof.len() > limit_sites)
+        {
+            return Bounded::Over;
+        }
+        let mut sites = sites();
+        if sites.len() <= limit_sites {
+            return Bounded::Within(sites);
+        }
+        if let Some(over) = over {
+            sites.truncate(limit_sites + 1);
+            sites.sort_unstable();
+            self.remember(over, &sites);
+        }
+        Bounded::Over
     }
 
     // Sorted x86 sites that branch to `target` through a pointer slot holding it, none on arm64.
@@ -1981,6 +2073,87 @@ mod tests {
         assert_eq!(image.restore(&saved), Ok(3));
         assert_eq!(image.callers(image.base + 0x2100), [image.base + 0x1180]);
         assert!(image.snapshot().is_some());
+    }
+
+    fn put_call(memory: &mut [u8], at: usize) {
+        let rel = (0x2100 - (at as i32 + 5)).to_le_bytes();
+        memory[at] = 0xE8;
+        memory[at + 1..at + 5].copy_from_slice(&rel);
+    }
+
+    #[test]
+    fn too_many_direct_calls_are_saved_as_a_proof_the_next_launch_trusts_without_a_table() {
+        use super::Bounded;
+        let mut first = amd64_image(0x2100);
+        for at in [0x1100, 0x1200, 0x1300] {
+            put_call(&mut first, at);
+        }
+        let image = loaded(&mut first);
+        let target = image.base + 0x2100;
+        let at = |offsets: &[usize]| offsets.iter().map(|&offset| image.base + offset).collect::<Vec<_>>();
+        assert_eq!(
+            image.call_refs_within(target, 3),
+            Bounded::Within(at(&[0x1100, 0x1200, 0x1300]))
+        );
+        assert_eq!(image.call_refs_within(target, 2), Bounded::Over);
+        let saved = image.snapshot().unwrap();
+
+        let mut same = amd64_image(0x2100);
+        for at in [0x1100, 0x1200, 0x1300] {
+            put_call(&mut same, at);
+        }
+        let image = loaded(&mut same);
+        assert_eq!(image.restore(&saved), Ok(2));
+        assert_eq!(image.call_refs_within(image.base + 0x2100, 2), Bounded::Over);
+        assert!(image.index.calls.lock().unwrap().is_none());
+
+        let mut fewer = amd64_image(0x2100);
+        for at in [0x1100, 0x1200] {
+            put_call(&mut fewer, at);
+        }
+        let image = loaded(&mut fewer);
+        assert_eq!(image.restore(&saved), Ok(2));
+        assert_eq!(
+            image.call_refs_within(image.base + 0x2100, 2),
+            Bounded::Within(vec![image.base + 0x1100, image.base + 0x1200])
+        );
+    }
+
+    #[test]
+    fn calls_through_a_slot_count_toward_the_bound_and_prove_it_alone() {
+        use super::Bounded;
+        let mut first = amd64_image(0x2100);
+        put_indirect(&mut first, 0x1100, 0x15);
+        put_call(&mut first, 0x1200);
+        let image = loaded(&mut first);
+        assert_eq!(image.callers_within(image.base + 0x2100, 1), Bounded::Over);
+        assert_eq!(image.only_caller(image.base + 0x2100), None);
+
+        let proof_only = [
+            &b"EQLA\x01"[..],
+            &[8],
+            &0x2100u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &2u32.to_le_bytes(),
+            &0x1100u32.to_le_bytes(),
+            &0x1200u32.to_le_bytes(),
+        ]
+        .concat();
+        let mut same = amd64_image(0x2100);
+        put_indirect(&mut same, 0x1100, 0x15);
+        put_call(&mut same, 0x1200);
+        let image = loaded(&mut same);
+        assert_eq!(image.restore(&proof_only), Ok(1));
+        assert_eq!(image.callers_within(image.base + 0x2100, 1), Bounded::Over);
+        assert!(image.index.calls.lock().unwrap().is_none());
+        assert!(image.index.indirect.lock().unwrap().is_none());
+
+        let mut jumps = amd64_image(0x2100);
+        put_indirect(&mut jumps, 0x1100, 0x25);
+        put_call(&mut jumps, 0x1200);
+        let image = loaded(&mut jumps);
+        assert_eq!(image.restore(&proof_only), Ok(1));
+        assert_eq!(image.only_caller(image.base + 0x2100), Some(image.base + 0x1200));
     }
 
     #[test]

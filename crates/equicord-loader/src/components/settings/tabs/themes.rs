@@ -4,8 +4,7 @@ use std::sync::{Arc, Mutex};
 use super::plugins::halves;
 use crate::api::{settings_model, styles};
 use crate::components::artwork;
-use crate::components::gpui::intern;
-use crate::components::gpui::{Div, Gpui, SharedString};
+use crate::components::gpui::{self, Div, Gpui, SharedString};
 use crate::plugin_api::notifications;
 
 const CARD_SURFACE: [f32; 4] = [0.65, 0.08, 0.52, 0.05];
@@ -160,7 +159,6 @@ fn heading(g: &Gpui, title: &'static str, description: &'static str) -> Div {
 }
 
 fn theme_card(g: &Gpui, meta: &styles::ThemeMeta) -> Div {
-    let toggle_id = intern(format!("th-toggle\x1f{}", meta.file));
     let title = g.style(g.text(&meta.name, 16.0, 700.0, CARD_TEXT), |style| {
         style.flex_grow(1.0);
         style.px::<1>(style.layout.min_size, 0.0);
@@ -173,10 +171,14 @@ fn theme_card(g: &Gpui, meta: &styles::ThemeMeta) -> Div {
         style.px::<1>(style.layout.size, 56.0);
         style.flex_shrink(0.0);
     });
-    let switch = g.child(controls, g.switch_row(toggle_id, "", "", meta.enabled, toggle_theme));
+    let switch = match gpui::interned(&format!("th-toggle\x1f{}", meta.file)) {
+        Ok(id) => g.child(controls, g.switch_row(id, "", "", meta.enabled, toggle_theme)),
+        Err(_) => controls,
+    };
     let mut controls = row(g, 0.0, START);
-    if meta.source.starts_with("https://") {
-        let id = intern(format!("th-src\x1f{}\x1f{}", meta.file, meta.source));
+    if meta.source.starts_with("https://")
+        && let Ok(id) = gpui::interned(&format!("th-src\x1f{}\x1f{}", meta.file, meta.source))
+    {
         controls = g.child(
             controls,
             g.slot_icon_button(
@@ -199,23 +201,24 @@ fn theme_card(g: &Gpui, meta: &styles::ThemeMeta) -> Div {
     } else {
         ("Remove theme", CARD_MUTED)
     };
-    let id = intern(format!("th-del\x1f{}", meta.file));
-    let trash = g.slot_icon_button(
-        id,
-        label,
-        "icons/Trash.svg",
-        24.0,
-        16.0,
-        4.0,
-        color,
-        DELETE_RED,
-        None,
-        delete_theme,
-    );
-    let trash = g.style(trash, |style| {
-        style.px::<1>(style.layout.inset + 24, 9.0);
-    });
-    controls = g.child(controls, trash);
+    if let Ok(id) = gpui::interned(&format!("th-del\x1f{}", meta.file)) {
+        let trash = g.slot_icon_button(
+            id,
+            label,
+            "icons/Trash.svg",
+            24.0,
+            16.0,
+            4.0,
+            color,
+            DELETE_RED,
+            None,
+            delete_theme,
+        );
+        let trash = g.style(trash, |style| {
+            style.px::<1>(style.layout.inset + 24, 9.0);
+        });
+        controls = g.child(controls, trash);
+    }
     let controls = g.child(controls, switch);
     let header = g.style(row(g, 8.0, SPACE_BETWEEN), |style| {
         style.px::<1>(style.layout.size + 8, 24.0);

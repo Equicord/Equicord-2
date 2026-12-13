@@ -9,7 +9,6 @@ use crate::api::rest::{self, Response};
 use crate::api::settings_model::{self, Literal, TOGGLES};
 use crate::api::{datastore, gateway, local_net, styles};
 use crate::components::artwork;
-use crate::components::gpui::intern;
 use crate::components::gpui::{Ask, Choice, Div, Gpui, SharedString};
 use crate::plugin_api::notifications;
 use crate::{home, log, plugins};
@@ -81,7 +80,7 @@ const BLUE: [f32; 4] = [0.6, 0.85, 0.62, 1.0];
 const YELLOW: [f32; 4] = [0.11, 0.9, 0.55, 1.0];
 const RED: [f32; 4] = [0.0, 0.8, 0.65, 1.0];
 
-static STATUS: Mutex<Option<&'static str>> = Mutex::new(None);
+static STATUS: Mutex<Option<String>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);
 static ARMED_SETTINGS: AtomicBool = AtomicBool::new(false);
@@ -101,13 +100,12 @@ static FILE: Mutex<()> = Mutex::new(());
 
 fn report(status: String) {
     log(&format!("cloud: {status}"));
-    let interned = intern(status);
     if let Ok(mut slot) = STATUS.lock() {
-        *slot = Some(interned);
+        *slot = Some(status.clone());
     }
     ENABLING.store(false, Ordering::Release);
     BUSY.store(false, Ordering::Release);
-    notifications::show(interned);
+    notifications::show(status);
 }
 
 fn begin() -> bool {
@@ -1059,7 +1057,7 @@ fn backend_icon(_: usize) -> Option<&'static str> {
 
 pub fn render(g: &Gpui) -> Div {
     let busy = BUSY.load(Ordering::Acquire);
-    let status = STATUS.lock().ok().and_then(|status| *status);
+    let status = STATUS.lock().ok().and_then(|status| status.clone());
     let authenticated = settings_model::get_or(AUTHENTICATED, false);
     let sync_on = settings_model::get_or(SYNC, false);
     let sync = authenticated && sync_on;
@@ -1092,7 +1090,7 @@ pub fn render(g: &Gpui) -> Div {
     );
     page = g.child(page, g.notice("icons/CircleInformation.svg", BLUE, about));
     if let Some(status) = status {
-        page = g.child(page, g.text(status, 14.0, 0.0, MUTED));
+        page = g.child(page, g.text(&status, 14.0, 0.0, MUTED));
     }
     page = g.child(
         page,

@@ -242,13 +242,10 @@ fn set_missed(key: &'static str, enabled: bool) {
 }
 
 fn notification_settings(g: &Gpui) -> Div {
-    let current = |key: &str, default: &str| {
-        let value = match settings_model::value(key) {
-            Some(serde_json::Value::String(value)) => value,
-            Some(value) => value.to_string(),
-            None => default.to_owned(),
-        };
-        intern(value)
+    let current = |key: &str, default: &str| match settings_model::value(key) {
+        Some(serde_json::Value::String(value)) => value,
+        Some(value) => value.to_string(),
+        None => default.to_owned(),
     };
     let mut notif = g.stack(12.0);
     for (label, id, choices, value, choose) in [
@@ -282,7 +279,7 @@ fn notification_settings(g: &Gpui) -> Div {
         ),
     ] {
         notif = g.child(notif, g.text(label, 14.0, 600.0, TEXT));
-        notif = g.child(notif, g.select(id, choices, value, false, choose));
+        notif = g.child(notif, g.select(id, choices, &value, false, choose));
     }
     g.child(
         notif,
@@ -612,7 +609,7 @@ pub fn render(g: &Gpui) -> Div {
         );
         let notice_card = g.child(
             notice_card,
-            g.button_for(g.div(), "eq-dismiss-notice", intern(btn), 1, dismiss_top_notice),
+            g.button_for(g.div(), "eq-dismiss-notice", &btn, 1, dismiss_top_notice),
         );
         content = g.child(content, notice_card);
     }

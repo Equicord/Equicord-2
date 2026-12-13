@@ -2298,6 +2298,12 @@ mod tests {
         memory[0x1118] = 0xC3;
         put_rel32(&mut memory, 0x1119, &[0xE9], 0x1500);
         put_rel32(&mut memory, 0x1200, &[0xE8], 0x1600);
+        put_rel32(&mut memory, 0x1800, &[0xE8], 0x1200);
+        memory[0x1805] = 0xC3;
+        put_rel32(&mut memory, 0x1806, &[0xE8], 0x1300);
+        put_rel32(&mut memory, 0x1840, &[0xFF, 0x15], 0x2220);
+        put_rel32(&mut memory, 0x1846, &[0xFF, 0x15], 0x2228);
+        put_rel32(&mut memory, 0x184c, &[0xFF, 0x15], 0x2210);
         memory
     }
 
@@ -2358,6 +2364,39 @@ mod tests {
             image.branches(start, end, until_return),
             at(&[(0x1100, 0x1200), (0x110b, 0x1100)])
         );
+        let (call_ret_call, after) = (image.base + 0x1800, image.base + 0x180b);
+        assert_eq!(
+            image.branches(call_ret_call, after, until_return),
+            at(&[(0x1800, 0x1200)])
+        );
+        assert_eq!(
+            image.branches(call_ret_call, after, Callees::DIRECT),
+            at(&[(0x1800, 0x1200), (0x1806, 0x1300)])
+        );
+        let slot_calls = |slots: Slots| {
+            let rule = Callees {
+                x86: X86Rule {
+                    slots,
+                    ..Callees::CALLS.x86
+                },
+                ..Callees::CALLS
+            };
+            image.branches(image.base + 0x1840, image.base + 0x1852, rule)
+        };
+        assert_eq!(
+            slot_calls(Slots::InImage),
+            at(&[(0x1840, 0x2100), (0x1846, 0x1234), (0x184c, 0x1300)])
+        );
+        assert_eq!(slot_calls(Slots::InCode), at(&[(0x184c, 0x1300)]));
+        assert_eq!(
+            slot_calls(Slots::Unchecked),
+            [
+                (image.base + 0x1840, image.base + 0x2100),
+                (image.base + 0x1846, 0x1234),
+                (image.base + 0x184c, image.base + 0x1300)
+            ]
+        );
+        assert!(slot_calls(Slots::Skipped).is_empty());
         let small_callees_outside = Callees {
             own: Own::Dropped(Follow::SmallCallees),
             ..Callees::DIRECT
@@ -2438,7 +2477,7 @@ mod tests {
 
     #[test]
     fn arm64_callees_count_bl_and_b_and_look_through_outlined_thunks() {
-        use super::{Arm64Jumps, Arm64Rule, Arm64Thunks, Callees, Reach};
+        use super::{Arm64Jumps, Arm64Rule, Arm64Thunks, Callees, Follow, Own, Reach};
         let memory = arm64_callees_image();
         let image = super::Image::loaded(memory.as_ptr() as usize, memory.len());
         assert!(image.arm64);
@@ -2499,6 +2538,23 @@ mod tests {
         assert_eq!(
             image.callees(start, through_thunks),
             [base + 0x1100, base + 0x1400, base + 0x1200, base + 0x1300]
+        );
+        let through_small = Callees {
+            own: Own::Dropped(Follow::SmallCallees),
+            ..Callees::DIRECT
+        };
+        assert_eq!(
+            image.callees(start, through_small),
+            [
+                base + 0x1100,
+                base + 0x1400,
+                base + 0x1200,
+                base + 0x1500,
+                base + 0x1300,
+                base + 0x1100,
+                base + 0x1500,
+                base + 0x1200
+            ]
         );
     }
 

@@ -1168,8 +1168,8 @@ impl Engine {
             context,
             #[cfg(windows)]
             toolbox_labels: _toolbox_labels
-                .into_iter()
-                .map(crate::components::gpui::intern)
+                .iter()
+                .filter_map(|label| crate::components::gpui::interned(label).ok())
                 .collect(),
         })
     }

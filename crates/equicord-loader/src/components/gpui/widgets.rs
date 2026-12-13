@@ -1031,34 +1031,12 @@ impl Gpui {
     }
 
     /// Attach a native GPUI right-click listener to `div` (using `mouse_down_listeners` + AppKit right-click tracking).
-    pub fn attach_right_click(&self, mut div: Div, arg: &'static str, handler: fn(&'static str, *mut c_void)) -> Div {
-        let (Some(&(mouse_down, _, _, _)), Some(&(_, interactivity_off))) = (DISMISS.get(), OVERLAY.get()) else {
-            return div;
-        };
-        // SAFETY: a fresh Div has an empty `mouse_down_listeners` Vec (cap, ptr, len), and gpui
-        // frees both the boxed listener and its Vec buffer with the host allocator.
-        unsafe {
-            let allocate: extern "C" fn(usize, usize) -> *mut [usize; 3] =
-                transmute(CONTROLS.get().unwrap().builders.allocate);
-            let listener = allocate(size_of::<[usize; 3]>(), align_of::<usize>());
-            listener.write([handler as usize, arg.as_ptr() as usize, arg.len()]);
-            let boxed = allocate(size_of::<[usize; 2]>(), align_of::<usize>()).cast::<[usize; 2]>();
-            boxed.write([
-                listener as usize,
-                &RIGHT_CLICK_CALLBACK as *const CallbackVtable as usize,
-            ]);
-            let interactivity = div
-                .0
-                .as_mut_ptr()
-                .add(interactivity_off)
-                .cast::<*mut u8>()
-                .read_unaligned();
-            interactivity
-                .add(mouse_down)
-                .cast::<[usize; 3]>()
-                .write_unaligned([1, boxed as usize, 1]);
-        }
-        div
+    pub fn attach_right_click(&self, div: Div, arg: &'static str, handler: fn(&'static str, *mut c_void)) -> Div {
+        self.attach_mouse_down(
+            div,
+            [handler as usize, arg.as_ptr() as usize, arg.len()],
+            &RIGHT_CLICK_CALLBACK,
+        )
     }
 
     /// Attach a lightweight native GPUI left-click listener to `div` (no heavy Mana Button allocation).
@@ -1083,7 +1061,8 @@ impl Gpui {
         let (Some(&(mouse_down, _, _, _)), Some(&(_, interactivity_off))) = (DISMISS.get(), OVERLAY.get()) else {
             return div;
         };
-        // SAFETY: a fresh Div has an empty `mouse_down_listeners` Vec (cap, ptr, len).
+        // SAFETY: a fresh Div has an empty `mouse_down_listeners` Vec (cap, ptr, len), and gpui
+        // frees both the boxed listener and its Vec buffer with the host allocator.
         unsafe {
             let allocate: extern "C" fn(usize, usize) -> *mut [usize; 3] =
                 transmute(CONTROLS.get().unwrap().builders.allocate);
@@ -1106,33 +1085,8 @@ impl Gpui {
     }
 
     /// Attach a pixel-accurate seek bar click listener to `div` (passes normalized `[0.0, 1.0]` X fraction).
-    pub fn attach_seek_bar(&self, mut div: Div, handler: fn(f32, *mut c_void)) -> Div {
-        let (Some(&(mouse_down, _, _, _)), Some(&(_, interactivity_off))) = (DISMISS.get(), OVERLAY.get()) else {
-            return div;
-        };
-        // SAFETY: a fresh Div has an empty `mouse_down_listeners` Vec (cap, ptr, len).
-        unsafe {
-            let allocate: extern "C" fn(usize, usize) -> *mut [usize; 3] =
-                transmute(CONTROLS.get().unwrap().builders.allocate);
-            let listener = allocate(size_of::<[usize; 3]>(), align_of::<usize>());
-            listener.write([handler as usize, 0, 0]);
-            let boxed = allocate(size_of::<[usize; 2]>(), align_of::<usize>()).cast::<[usize; 2]>();
-            boxed.write([
-                listener as usize,
-                &SEEK_CLICK_CALLBACK as *const CallbackVtable as usize,
-            ]);
-            let interactivity = div
-                .0
-                .as_mut_ptr()
-                .add(interactivity_off)
-                .cast::<*mut u8>()
-                .read_unaligned();
-            interactivity
-                .add(mouse_down)
-                .cast::<[usize; 3]>()
-                .write_unaligned([1, boxed as usize, 1]);
-        }
-        div
+    pub fn attach_seek_bar(&self, div: Div, handler: fn(f32, *mut c_void)) -> Div {
+        self.attach_mouse_down(div, [handler as usize, 0, 0], &SEEK_CLICK_CALLBACK)
     }
 
     /// Track live pointer enter/leave across the full bounds of `div` into `state` via GPUI's

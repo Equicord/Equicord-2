@@ -681,7 +681,7 @@ fn build_card_meta(plugin: &'static Plugin) -> &'static CardMeta {
         artwork::EQUICORD_BADGE
     };
     Box::leak(Box::new(CardMeta {
-        info_id: interned(&format!("{}-info", plugin.name)),
+        info_id: interned(&format!("{}-info", plugin.name)).ok(),
         #[cfg(any(windows, target_os = "macos"))]
         source_badge,
         has_settings: plugin.settings.iter().any(|setting| !setting.hidden),

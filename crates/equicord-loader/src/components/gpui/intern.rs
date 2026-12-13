@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::utils::intern::Interner;
+use crate::utils::intern::{Interner, PoolFull};
 
 const MOST_TEXTS: usize = 16_384;
 const MOST_TEXT_BYTES: usize = 4 << 20;
@@ -34,9 +34,9 @@ impl Pool {
         }
     }
 
-    fn get(&self, text: &str) -> Option<&'static str> {
+    fn get(&self, text: &str) -> Result<&'static str, PoolFull> {
         let interned = self.interner.get(text);
-        if interned.is_none() && !self.full_logged.swap(true, Ordering::Relaxed) {
+        if interned.is_err() && !self.full_logged.swap(true, Ordering::Relaxed) {
             crate::log(&format!(
                 "gpui: the interned {} are full ({} texts or {} bytes), a new {} byte one is left out",
                 self.name,
@@ -49,11 +49,11 @@ impl Pool {
     }
 }
 
-pub fn interned(text: &str) -> Option<&'static str> {
+pub fn interned(text: &str) -> Result<&'static str, PoolFull> {
     TEXTS.get(text)
 }
 
-pub fn interned_asset(path: &str) -> Option<&'static str> {
+pub fn interned_asset(path: &str) -> Result<&'static str, PoolFull> {
     ASSETS.get(path)
 }
 

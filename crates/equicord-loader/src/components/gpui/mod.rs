@@ -2867,7 +2867,7 @@ impl Gpui {
     pub fn valid_icon(&self, meta: &serde_json::Value) -> Option<&'static str> {
         let path = meta["icon"].as_str().filter(|path| self.has_icon(path))?;
         let known = ICON_SET.get().and_then(|set| set.get(path));
-        known.map(String::as_str).or_else(|| interned_asset(path))
+        known.map(String::as_str).or_else(|| interned_asset(path).ok())
     }
 
     /// Resolve Discord-native HSLA `(base, hover, optional_bg)` colors from plugin slot metadata

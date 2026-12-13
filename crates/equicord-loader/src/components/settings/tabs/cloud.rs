@@ -126,7 +126,7 @@ fn url() -> String {
 }
 
 // The scheme and host Equicord keys secrets and API versions by, like URL.origin.
-// Allows https:// for any host, plus http:// for loopback (localhost / 127.0.0.1 / [::1])
+// Allows https:// for any host, plus http:// that local_net::is_loopback_http_url accepts,
 // so self-hosted cloud instances can be tested locally.
 fn origin(url: &str) -> Option<&str> {
     let (rest, is_http) = if let Some(rest) = url.strip_prefix("https://") {

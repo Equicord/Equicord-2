@@ -1,14 +1,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use super::locate::{functions_referencing, read_u32, x86_calls, x86_code};
+use super::locate::{functions_referencing, read_u32, x86_calls, x86_code, FEW_CALLERS_SITES_MAX};
 use crate::api::settings_model;
 use crate::utils::arguments::forwards;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Bounded, Image};
-
-const CHECK_CALLERS_MAX: u32 = 64;
 
 static DOWNLOAD_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static DOMAIN_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -70,7 +68,7 @@ pub fn locate(image: &Image) -> Result<AlwaysTrustTargets, String> {
         if checks.iter().any(|&(check, _)| check == target) {
             continue;
         }
-        let sites = match image.callers_within(target, CHECK_CALLERS_MAX) {
+        let sites = match image.callers_within(target, FEW_CALLERS_SITES_MAX) {
             Bounded::Within(sites) => sites,
             Bounded::Over => continue,
         };

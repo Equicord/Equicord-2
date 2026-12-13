@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
-use super::locate::{read_u32, read_vtable_fn, x86_code};
+use super::locate::{read_u32, read_vtable_fn, x86_code, FEW_CALLERS_SITES_MAX};
 use crate::api::gateway::{self, GatewayOp, OutboundVerdict};
 use crate::log;
 use crate::utils::arguments::{self, Abi};
@@ -38,7 +38,6 @@ type DropCommand = extern "C-unwind" fn(*mut [usize; 12]);
 
 const ARGUMENTS: usize = 6;
 const LOCAL_WAKE: u64 = 500;
-const PUSH_CALLERS_MAX: u32 = 64;
 // The handler's errors are 0x8000000000000000 and up, with the kind in the low byte.
 const ERROR: u64 = 1 << 63;
 const ACTION_SEND_TAG: usize = 2;
@@ -710,7 +709,7 @@ fn wake(image: &Image, frame: usize) -> Result<Wake, String> {
     pushes.dedup();
     let callers: Vec<Vec<usize>> = pushes
         .into_iter()
-        .filter_map(|push| match image.call_refs_within(push, PUSH_CALLERS_MAX) {
+        .filter_map(|push| match image.call_refs_within(push, FEW_CALLERS_SITES_MAX) {
             Bounded::Within(sites) => Some(starts(image, sites)),
             Bounded::Over => None,
         })

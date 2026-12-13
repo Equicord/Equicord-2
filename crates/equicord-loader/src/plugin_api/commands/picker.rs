@@ -3,6 +3,7 @@
 // call-graph anchors (no hex byte signatures) to locate the static `BUILT_IN_COMMANDS`
 // table and `collect_built_in_commands`.
 
+use crate::utils::intern::Interner;
 use std::collections::{BTreeSet, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, Register};
 
-use crate::components::gpui::{self, call_target};
+use crate::components::gpui::call_target;
 use crate::log;
 use crate::plugin_api::commands;
 use crate::utils::arguments;
@@ -93,6 +94,12 @@ struct CachedTable {
 
 static CACHED: Mutex<Option<CachedTable>> = Mutex::new(None);
 
+const MOST_COMMAND_TEXTS: usize = 2048;
+const MOST_COMMAND_TEXT_BYTES: usize = 256 << 10;
+const MOST_OPTION_SETS: usize = 256;
+/// Names and descriptions Phoenix reads from the command table for as long as it runs.
+static COMMAND_TEXTS: Interner = Interner::new("command names", MOST_COMMAND_TEXTS, MOST_COMMAND_TEXT_BYTES);
+
 // Every option is offered as STRING: other kinds carry ranges and choice sets Phoenix reads from its own tables.
 fn options_of(entry: &commands::CommandEntry) -> &'static [BuiltInOption] {
     static OPTIONS: Mutex<Option<std::collections::HashMap<String, &'static [BuiltInOption]>>> = Mutex::new(None);
@@ -118,13 +125,16 @@ fn options_of(entry: &commands::CommandEntry) -> &'static [BuiltInOption] {
     if let Some(&slice) = map.get(&key) {
         return slice;
     }
+    if map.len() >= MOST_OPTION_SETS {
+        return &[];
+    }
     let built: Vec<BuiltInOption> = shown
         .into_iter()
         .filter_map(|(name, description, required)| {
-            let name = gpui::interned(name).ok()?;
+            let name = COMMAND_TEXTS.get(name).ok()?;
             let desc = match description.trim() {
                 "" => name,
-                text => gpui::interned(text).unwrap_or(name),
+                text => COMMAND_TEXTS.get(text).unwrap_or(name),
             };
             Some(BuiltInOption {
                 _reserved: [0; 4],
@@ -187,7 +197,7 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
         if !is_valid_command_name(&cmd.name) || existing_names.contains(&cmd.name) {
             continue;
         }
-        let Ok(name) = gpui::interned(&cmd.name) else {
+        let Ok(name) = COMMAND_TEXTS.get(&cmd.name) else {
             continue;
         };
         existing_names.insert(cmd.name.clone());
@@ -196,7 +206,7 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
         } else {
             format!("{} ({})", cmd.description.trim(), cmd.owner)
         };
-        let desc = gpui::interned(&desc_text).unwrap_or(name);
+        let desc = COMMAND_TEXTS.get(&desc_text).unwrap_or(name);
         let opts = options_of(&cmd);
         let cmd_id = FIRST_EQUICORD_ID + (added % MAX_EQUICORD_COMMANDS) as u8;
         combined.push(BuiltInCommand {

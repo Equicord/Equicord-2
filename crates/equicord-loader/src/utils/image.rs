@@ -986,15 +986,17 @@ impl Image {
                 existing.clone()
             } else {
                 drop(guard);
-                let mut built = Vec::new();
+                let rva = |to: usize| to.checked_sub(self.base).filter(|&to| to < self.size);
+                let mut entries = 0;
+                self.scan(kind, |_, to| entries += usize::from(rva(to).is_some()));
+                let mut built = Vec::with_capacity(entries);
                 self.scan(kind, |site, to| {
-                    if let Some(to) = to.checked_sub(self.base).filter(|&to| to < self.size) {
+                    if let Some(to) = rva(to) {
                         built.push((to as u64) << 32 | (site - self.base) as u64);
                     }
                 });
                 built.sort_unstable();
                 built.dedup();
-                built.shrink_to_fit();
                 let arc = Arc::new(built);
                 let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.get_or_insert_with(|| arc.clone()).clone()

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{Decoration, Icon, Row, clicked, for_row};
 use crate::api::SharedString;
-use crate::components::gpui::{self, Div, Gpui, intern};
+use crate::components::gpui::{self, Div, Gpui};
 use crate::components::theme_engine::hsl_to_rgba_u32;
 use crate::patches::better_activities::{self, Child};
 use crate::patches::{clickable_roles, force_owner_crown};
@@ -128,8 +128,7 @@ unsafe fn member_item(native: &better_activities::Targets, decoration: &Decorati
             }
         }
         Some(Icon::Picture(url)) => {
-            let url = SharedString::new(intern(url.clone()));
-            item = native.push_picture(item, &url, decoration.size * scale);
+            item = native.push_picture(item, &SharedString::owned(url), decoration.size * scale);
         }
         None => {}
     }
@@ -198,16 +197,13 @@ fn dm_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
     });
     match &decoration.icon {
         Some(Icon::Native(path)) => {
-            let icon = g.hover_icon(
-                intern(path.clone()),
-                decoration.size,
-                decoration.color,
-                decoration.color,
-            );
-            item = g.child(item, icon);
+            if let Ok(path) = gpui::interned_asset(path) {
+                let icon = g.hover_icon(path, decoration.size, decoration.color, decoration.color);
+                item = g.child(item, icon);
+            }
         }
         Some(Icon::Picture(url)) => {
-            let picture = g.raster_image(intern(url.clone()), decoration.size, 0.0);
+            let picture = g.raster_image(url, decoration.size, 0.0);
             item = g.child(item, picture);
         }
         None => {}
@@ -216,15 +212,14 @@ fn dm_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
         let text = g.text_shared(SharedString::owned(text), FONT_SIZE, FONT_WEIGHT, decoration.color);
         item = g.child(item, text);
     }
-    if decoration.tooltip.is_some() || decoration.click.is_some() {
-        let id = decoration
-            .click
-            .clone()
-            .map_or_else(|| intern(format!("equicord-member-{index}")), intern);
+    if (decoration.tooltip.is_some() || decoration.click.is_some())
+        && let Ok(id) = gpui::interned(&format!("equicord-member-{index}"))
+    {
         let tooltip = decoration.tooltip.as_deref().unwrap_or_default();
+        let click = decoration.click.as_deref().unwrap_or_default();
         item = g.child(
             item,
-            g.cover_button(id, tooltip, 0, |click| {
+            g.cover_button_owned(id, click, tooltip, 0, |click| {
                 if click.starts_with('{') {
                     clicked(click);
                 }

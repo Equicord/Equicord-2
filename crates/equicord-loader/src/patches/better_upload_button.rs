@@ -8,7 +8,7 @@ use super::locate::{read_u32, x86_code, x86_entry, x86_has_immediate};
 use crate::api::settings_model;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
-use crate::utils::image::Image;
+use crate::utils::image::{Branch, Image};
 
 static UPLOAD_BTN_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
@@ -21,9 +21,7 @@ pub fn locate_better_upload_button(image: &Image) -> Result<usize, String> {
     sites.extend(
         closers
             .iter()
-            .filter(|_| !image.arm64)
-            .flat_map(|&(start, _)| image.pointer_refs(start))
-            .flat_map(|slot| image.indirect_refs(slot)),
+            .flat_map(|&(start, _)| image.through_slots(start, Branch::CallOrJump)),
     );
     let mut matches: Vec<usize> = sites
         .into_iter()

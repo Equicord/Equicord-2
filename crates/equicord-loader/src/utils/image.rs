@@ -59,6 +59,12 @@ enum Query {
     Indirect(u32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Branch {
+    Call,
+    CallOrJump,
+}
+
 #[derive(Clone, Copy)]
 enum Reference {
     Load,
@@ -1017,7 +1023,7 @@ impl Image {
     }
 
     // Every x86 `call [rip + disp]` and `jmp [rip + disp]` that reads its target from `slot`.
-    pub fn indirect_refs(&self, slot: usize) -> Vec<usize> {
+    fn indirect_refs(&self, slot: usize) -> Vec<usize> {
         self.refs(Reference::Indirect, slot)
     }
 
@@ -1358,18 +1364,27 @@ impl Image {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn callers(&self, target: usize) -> Vec<usize> {
         let mut callers = self.call_refs(target);
+        callers.extend(self.through_slots(target, Branch::Call));
+        callers
+    }
+
+    // Sorted x86 sites that branch to `target` through a pointer slot holding it, none on arm64.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn through_slots(&self, target: usize, branch: Branch) -> Vec<usize> {
         if self.arm64 {
-            return callers;
+            return Vec::new();
         }
-        let mut through: Vec<usize> = self
+        let mut sites: Vec<usize> = self
             .pointer_refs(target)
             .into_iter()
             .flat_map(|slot| self.indirect_refs(slot))
-            .filter(|&site| self.read(site, 2) == Some(&[0xFF, 0x15][..]))
+            .filter(|&site| match branch {
+                Branch::Call => self.read(site, 2) == Some(&[0xFF, 0x15][..]),
+                Branch::CallOrJump => true,
+            })
             .collect();
-        through.sort_unstable();
-        callers.extend(through);
-        callers
+        sites.sort_unstable();
+        sites
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]

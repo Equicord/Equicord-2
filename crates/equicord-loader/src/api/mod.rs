@@ -7,9 +7,8 @@ pub mod state;
 pub mod styles;
 pub mod users;
 
-// GPUI's `SharedString`, 0x18 bytes: a tag byte, then the text. A tag below `STATIC_TAG` is the length of
-// text stored inline after it, `STATIC_TAG` a `&'static str` and `ARC_TAG` an `Arc<str>`, both as pointer and
-// length at +8 and +0x10.
+/// GPUI's `SharedString`. A tag below `STATIC_TAG` is the length of text stored inline, `STATIC_TAG` marks a
+/// `&'static str` and `ARC_TAG` an `Arc<str>`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SharedString {
@@ -20,6 +19,9 @@ pub struct SharedString {
 
 const STATIC_TAG: u8 = 0x18;
 const ARC_TAG: u8 = 0x19;
+const INLINE_TEXT: usize = 1;
+const TEXT_PTR: usize = core::mem::offset_of!(SharedString, ptr);
+const TEXT_LEN: usize = core::mem::offset_of!(SharedString, len);
 const ARC_DATA: usize = 0x10;
 
 impl SharedString {
@@ -39,7 +41,7 @@ impl SharedString {
     pub unsafe fn bytes_at<'a>(at: *const u8, max_len: usize) -> Option<&'a [u8]> {
         let tag = at.read();
         let (ptr, len) = match tag {
-            0..STATIC_TAG => (at.add(1), usize::from(tag)),
+            0..STATIC_TAG => (at.add(INLINE_TEXT), usize::from(tag)),
             STATIC_TAG => Self::text_ref(at),
             ARC_TAG => match Self::text_ref(at) {
                 (arc, _) if arc.is_null() => return None,
@@ -55,8 +57,8 @@ impl SharedString {
 
     unsafe fn text_ref(at: *const u8) -> (*const u8, usize) {
         (
-            at.add(8).cast::<*const u8>().read_unaligned(),
-            at.add(0x10).cast::<usize>().read_unaligned(),
+            at.add(TEXT_PTR).cast::<*const u8>().read_unaligned(),
+            at.add(TEXT_LEN).cast::<usize>().read_unaligned(),
         )
     }
 }

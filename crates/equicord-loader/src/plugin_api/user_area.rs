@@ -9,7 +9,9 @@
 //! with compact native Mana buttons placed directly beside Mute/Deafen/Settings.
 
 use core::ffi::c_void;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+#[cfg(target_os = "macos")]
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, OnceLock};
@@ -69,7 +71,6 @@ static SPOTIFY_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 static SPOTIFY_STATE: Mutex<Option<MusicPlayerState>> = Mutex::new(None);
 static EXTERNAL_MUSIC_STATE: Mutex<Option<MusicPlayerState>> = Mutex::new(None);
 static LYRICS_STATE: Mutex<Option<MusicLyricsState>> = Mutex::new(None);
-static MM_SS_CACHE: Mutex<Option<HashMap<u64, &'static str>>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
 static ARTWORK_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
@@ -238,7 +239,7 @@ struct MusicPlayerState {
     title_label: String,
     artist_label: String,
     album_label: String,
-    dur_label: &'static str,
+    dur_label: String,
     link: String,
     artwork_asset: Option<String>,
     playing: bool,
@@ -268,18 +269,9 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn mm_ss_label(ms: u64) -> &'static str {
+fn mm_ss_label(ms: u64) -> String {
     let total_secs = (ms / 1000).min(MAX_TIME_LABEL_SECS);
-    let mut guard = MM_SS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    if let Some(&cached) = map.get(&total_secs) {
-        return cached;
-    }
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    let leaked: &'static str = Box::leak(format!("{mins:02}:{secs:02}").into_boxed_str());
-    map.insert(total_secs, leaked);
-    leaked
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
 }
 
 fn functions_referencing(image: &Image, needle: &[u8]) -> BTreeSet<usize> {
@@ -1305,8 +1297,8 @@ fn build_music_player_div(g: &Gpui, track: MusicPlayerState, show_player: bool, 
             style.put(style.layout.align_items, 4u8);
         });
         let times = g.child(
-            g.child(times, g.text(mm_ss_label(pos_ms), 11.0, 500.0, [0.0, 0.0, 0.85, 1.0])),
-            g.text(track.dur_label, 11.0, 500.0, [0.0, 0.0, 0.85, 1.0]),
+            g.child(times, g.text(&mm_ss_label(pos_ms), 11.0, 500.0, [0.0, 0.0, 0.85, 1.0])),
+            g.text(&track.dur_label, 11.0, 500.0, [0.0, 0.0, 0.85, 1.0]),
         );
         let progress_col = g.child(g.child(g.stack(2.0), bar_wrap), times);
         card = g.child(card, progress_col);
@@ -2000,20 +1992,12 @@ mod tests {
     use crate::utils::pins::{Address, Count, Index, Offset, Pins};
 
     #[test]
-    fn time_labels_are_made_once_per_second_up_to_the_ceiling() {
-        for second in 0..5000 {
-            mm_ss_label(second * 1000);
-        }
-        let first = mm_ss_label(4_999_000);
-        let again = mm_ss_label(4_999_400);
-        assert_eq!(first, "83:19");
-        assert!(core::ptr::eq(first, again));
-        let ceiling = mm_ss_label(35_999_000);
-        assert_eq!(ceiling, "599:59");
-        assert!(core::ptr::eq(ceiling, mm_ss_label(36_000_000)));
-        assert!(core::ptr::eq(ceiling, mm_ss_label(u64::MAX)));
-        let cache = MM_SS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(cache.as_ref().map(HashMap::len), Some(5001));
+    fn time_labels_round_down_to_the_second_and_stop_at_the_ceiling() {
+        assert_eq!(mm_ss_label(0), "00:00");
+        assert_eq!(mm_ss_label(4_999_400), "83:19");
+        assert_eq!(mm_ss_label(35_999_000), "599:59");
+        assert_eq!(mm_ss_label(36_000_000), "599:59");
+        assert_eq!(mm_ss_label(u64::MAX), "599:59");
     }
 
     #[test]

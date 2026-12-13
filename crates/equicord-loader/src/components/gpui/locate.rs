@@ -7,7 +7,7 @@ use iced_x86::{
 };
 
 use crate::utils::arm64::{self, Addressing, Ins};
-use crate::utils::image::{choose, Image, Survivors};
+use crate::utils::image::{choose, Image, Slots, Survivors};
 
 pub static BASICS: OnceLock<Basics> = OnceLock::new();
 pub static PREPARED: OnceLock<bool> = OnceLock::new();
@@ -636,10 +636,7 @@ pub fn branch_target(image: &Image, ins: &Instruction) -> Option<usize> {
     match ins.op0_kind() {
         OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
         OpKind::Memory if ins.is_ip_rel_memory_operand() => {
-            let slot = image.read(ins.ip_rel_memory_address() as usize, 8)?;
-            let target = usize::from_le_bytes(slot.try_into().ok()?);
-            let code = image.code()?;
-            (code.base..code.base + code.size).contains(&target).then_some(target)
+            image.slot(ins.ip_rel_memory_address() as usize, Slots::InCode)
         }
         _ => None,
     }

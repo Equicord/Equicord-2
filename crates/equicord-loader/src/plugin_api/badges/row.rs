@@ -49,6 +49,7 @@ const DONOR_EMOJIS: [&str; 2] = [
 const TRANSLATOR: &str = "Equicord Translator";
 // The settings card grid virtualizes against the settings scroll past 24 rows of two.
 const CARDS_PER_GRID: usize = 48;
+const MOST_PROFILES: usize = 64;
 
 static ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ITEMS_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -56,6 +57,7 @@ static IMAGE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static RESERVE: AtomicUsize = AtomicUsize::new(0);
 static USER_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static MENU: Mutex<Option<&'static str>> = Mutex::new(None);
+static PROFILES: Mutex<Profiles> = Mutex::new(Profiles::new());
 static MODAL_USER: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -63,6 +65,52 @@ thread_local! {
     static PROFILE: RefCell<Option<(u64, String)>> = const { RefCell::new(None) };
     static INJECTED: Cell<bool> = const { Cell::new(false) };
     static HOVERED: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+struct Profiles {
+    slots: Vec<(u64, String, u64)>,
+    builds: u64,
+}
+
+impl Profiles {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            builds: 0,
+        }
+    }
+
+    fn slot(&mut self, user: u64, guild: &str) -> usize {
+        self.builds += 1;
+        let builds = self.builds;
+        if let Some(slot) = self
+            .slots
+            .iter()
+            .position(|(owner, at, _)| *owner == user && at == guild)
+        {
+            self.slots[slot].2 = builds;
+            return slot;
+        }
+        let profile = (user, guild.to_owned(), builds);
+        if self.slots.len() < MOST_PROFILES {
+            self.slots.push(profile);
+            return self.slots.len() - 1;
+        }
+        let oldest = (0..self.slots.len())
+            .min_by_key(|&slot| self.slots[slot].2)
+            .unwrap_or(0);
+        self.slots[oldest] = profile;
+        oldest
+    }
+
+    fn profile(&self, slot: usize) -> Option<(u64, String)> {
+        self.slots.get(slot).map(|(user, guild, _)| (*user, guild.clone()))
+    }
+}
+
+fn token(user: u64, guild: &str, index: usize) -> &'static str {
+    let slot = PROFILES.lock().unwrap_or_else(|err| err.into_inner()).slot(user, guild);
+    gpui::intern(format!("badge\x1f{slot}\x1f{index}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,7 +592,7 @@ extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
             }
             for (slot, &(index, badge, url)) in shown.iter().enumerate() {
                 let slot = if slot < start { slot } else { slot + native };
-                let token = gpui::intern(format!("badge\x1f{user}\x1f{guild}\x1f{index}"));
+                let token = token(user, &guild, index);
                 let name = || SharedString::owned(badge.text("description").unwrap_or_default());
                 let item = items.data.add(slot * ITEM_SIZE);
                 item.write_bytes(0, ITEM_SIZE);
@@ -672,7 +720,7 @@ extern "C" fn eq_badge_row_post(out: *mut [u64; 4], profile: *const u8, app: *mu
 }
 
 fn icon(g: &Gpui, user: u64, guild: &str, index: usize, badge: &ProfileBadge) -> Div {
-    let token = gpui::intern(format!("badge\x1f{user}\x1f{guild}\x1f{index}"));
+    let token = token(user, guild, index);
     let round = match &badge.source {
         Source::EquicordDonor | Source::VencordDonor => true,
         Source::Contributor => badge.text("id") != Some("vencord_contributor_badge"),
@@ -726,9 +774,9 @@ fn menu(g: &Gpui, cell: Div, token: &'static str, badge: &ProfileBadge) -> Div {
 
 fn find(token: &str) -> Option<(u64, String, ProfileBadge)> {
     let mut parts = token.split('\x1f').skip(1);
-    let user: u64 = parts.next()?.parse().ok()?;
-    let guild = parts.next()?.to_owned();
+    let slot: usize = parts.next()?.parse().ok()?;
     let index: usize = parts.next()?.parse().ok()?;
+    let (user, guild) = PROFILES.lock().unwrap_or_else(|err| err.into_inner()).profile(slot)?;
     let badge = badges::for_profile(&user.to_string(), &guild).into_iter().nth(index)?;
     Some((user, guild, badge))
 }
@@ -1005,6 +1053,38 @@ mod tests {
     use super::*;
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Address, Offset, Pins};
+
+    const PRISM: u64 = 390_884_143_749_136_386;
+    const NOBODY: u64 = 1;
+
+    #[test]
+    fn a_profile_keeps_its_slot_while_it_is_shown() {
+        let mut profiles = Profiles::new();
+        let prism = profiles.slot(PRISM, "");
+        for user in 2..100_000 {
+            profiles.slot(user, "");
+            assert_eq!(profiles.slot(PRISM, ""), prism);
+        }
+        assert_eq!(profiles.slots.len(), MOST_PROFILES);
+        assert_eq!(profiles.profile(prism), Some((PRISM, String::new())));
+    }
+
+    #[test]
+    fn the_profile_built_longest_ago_gives_up_its_slot() {
+        let mut profiles = Profiles::new();
+        let nobody = profiles.slot(NOBODY, "");
+        let prism = profiles.slot(PRISM, "");
+        let in_guild = profiles.slot(PRISM, "1");
+        assert_ne!(prism, in_guild);
+        for user in 2..MOST_PROFILES as u64 - 1 {
+            profiles.slot(user, "");
+        }
+        profiles.slot(NOBODY, "");
+        let newcomer = profiles.slot(u64::MAX, "");
+        assert_eq!(newcomer, prism);
+        assert_eq!(profiles.profile(nobody), Some((NOBODY, String::new())));
+        assert_eq!(profiles.profile(newcomer), Some((u64::MAX, String::new())));
+    }
 
     #[test]
     fn locates_the_badge_row_and_its_profile_user() {

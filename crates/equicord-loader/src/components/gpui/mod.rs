@@ -2366,6 +2366,34 @@ impl Gpui {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn button_for_icon_owned(
+        &self,
+        parent: Div,
+        id: &'static str,
+        arg: &str,
+        label: &str,
+        variant: u8,
+        size: u8,
+        icon: Option<&'static str>,
+        click: fn(&str),
+    ) -> Div {
+        let [arg, len] = leaked_text::leak(arg);
+        self.any_button_with(
+            parent,
+            id,
+            label,
+            variant,
+            size,
+            false,
+            icon,
+            false,
+            false,
+            [click as usize, arg, len],
+            &OWNED_BUTTON_FOR_CALLBACK,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn button_for_with(
         &self,
         parent: Div,

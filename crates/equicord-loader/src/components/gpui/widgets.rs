@@ -103,6 +103,10 @@ static SELECT_CALLBACK: CallbackVtable = CallbackVtable::new(on_select as *const
 static DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_dismiss as *const c_void);
 static TOGGLE_CALLBACK: CallbackVtable = CallbackVtable::new(on_toggle as *const c_void);
 static RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<3> as *const c_void);
+static OWNED_RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
+    drop: drop_owned_arg,
+    ..RIGHT_CLICK_CALLBACK
+};
 static MIDDLE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<4> as *const c_void);
 static ANY_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<ANY_BUTTON> as *const c_void);
 const ANY_BUTTON: u8 = u8::MAX;
@@ -193,11 +197,12 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8>(
     if !(left..=left + width).contains(&x) || !(top..=top + height).contains(&y) {
         return;
     }
-    // SAFETY: `listener` holds `[handler_fn, arg_ptr, arg_len]`.
+    // SAFETY: `listener` holds `[handler_fn, arg_ptr, arg_len]` and the arg lives as long as the listener. A
+    // handler that takes a `&'static str` only gets one from `RIGHT_CLICK_CALLBACK` or `MIDDLE_CLICK_CALLBACK`.
     let (handler, arg) = unsafe {
         let [handler, ptr, len] = *listener;
         (
-            transmute::<usize, fn(&'static str, *mut c_void)>(handler),
+            transmute::<usize, fn(&str, *mut c_void)>(handler),
             std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr as *const u8, len)),
         )
     };
@@ -1052,6 +1057,17 @@ impl Gpui {
             div,
             || [handler as usize, arg.as_ptr() as usize, arg.len()],
             &RIGHT_CLICK_CALLBACK,
+        )
+    }
+
+    pub fn attach_right_click_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
+        self.attach_mouse_down(
+            div,
+            || {
+                let [arg, len] = leaked_text::leak(arg);
+                [handler as usize, arg, len]
+            },
+            &OWNED_RIGHT_CLICK_CALLBACK,
         )
     }
 

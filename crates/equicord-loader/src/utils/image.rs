@@ -2227,6 +2227,14 @@ mod tests {
         let image = loaded(&mut first);
         assert_eq!(image.callers_within(image.base + 0x2100, 1), Bounded::Over);
         assert_eq!(image.only_caller(image.base + 0x2100), None);
+        let saved = image.snapshot().unwrap();
+        let mut again = amd64_image(0x2100);
+        let image = loaded(&mut again);
+        image.restore(&saved).unwrap();
+        assert_eq!(
+            image.index.answers.lock().unwrap().known[&super::Query::CallersOver(0x2100, 1)].hits,
+            [0x1100, 0x1200]
+        );
 
         let proof_only = [
             &b"EQLA\x01"[..],

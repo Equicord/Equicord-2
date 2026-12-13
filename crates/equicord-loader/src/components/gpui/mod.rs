@@ -87,6 +87,10 @@ impl CallbackVtable {
 static SWITCH_CALLBACK: CallbackVtable = CallbackVtable::new(on_switch as *const c_void);
 static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const c_void);
 static BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_for as *const c_void);
+static OWNED_BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable {
+    drop: drop_owned_arg,
+    ..BUTTON_FOR_CALLBACK
+};
 static HEADER_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_header_dismiss as *const c_void);
 
 unsafe extern "C" fn drop_owned_arg(action: *mut c_void) {
@@ -140,10 +144,11 @@ unsafe extern "C-unwind" fn on_button_for(
     }
     CLICK_APP.store(app as usize, Ordering::Relaxed);
     let _guard = ClickAppGuard;
-    // SAFETY: our GPUI closure captures a click handler and the &'static str it is called with.
+    // SAFETY: our GPUI closure captures a click handler and the text it is called with, which lives as long as the
+    // closure. A handler that takes a `&'static str` only gets one from `BUTTON_FOR_CALLBACK`.
     unsafe {
         let [click, arg, len] = *action;
-        let click: fn(&'static str) = transmute(click);
+        let click: fn(&str) = transmute(click);
         let arg = std::str::from_utf8_unchecked(std::slice::from_raw_parts(arg as *const u8, len));
         #[cfg(windows)]
         if arg.starts_with("equicord-header-") {
@@ -2931,9 +2936,32 @@ impl Gpui {
 
     /// An invisible button over the whole of the div it is put in, for the tooltip and the click.
     pub fn cover_button(&self, arg: &'static str, tooltip: &str, size: u8, click: fn(&'static str)) -> Div {
+        let action = [click as usize, arg.as_ptr() as usize, arg.len()];
+        self.cover(arg, tooltip, size, action, &BUTTON_FOR_CALLBACK)
+    }
+
+    pub fn cover_button_owned(&self, id: &'static str, arg: &str, tooltip: &str, size: u8, click: fn(&str)) -> Div {
+        let [arg, len] = leaked_text::leak(arg);
+        self.cover(
+            id,
+            tooltip,
+            size,
+            [click as usize, arg, len],
+            &OWNED_BUTTON_FOR_CALLBACK,
+        )
+    }
+
+    fn cover(
+        &self,
+        id: &'static str,
+        tooltip: &str,
+        size: u8,
+        action: [usize; 3],
+        vtable: &'static CallbackVtable,
+    ) -> Div {
         let button = self.any_button_with(
             self.div(),
-            arg,
+            id,
             tooltip,
             1,
             size,
@@ -2941,8 +2969,8 @@ impl Gpui {
             None,
             false,
             !tooltip.is_empty(),
-            [click as usize, arg.as_ptr() as usize, arg.len()],
-            &BUTTON_FOR_CALLBACK,
+            action,
+            vtable,
         );
         self.style(self.flex(button), |style| {
             style.put(style.layout.align_items, 4u8); // Center
@@ -2966,14 +2994,37 @@ impl Gpui {
         bg: Option<[f32; 4]>,
         click: fn(&'static str),
     ) -> Div {
-        let btn_size = if box_size >= 36.0 {
+        let button = self.cover_button(arg, tooltip, Self::cover_size(box_size), click);
+        self.glyph_area(button, glyph, box_size, radius, bg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn slot_glyph_button_owned(
+        &self,
+        id: &'static str,
+        arg: &str,
+        tooltip: &str,
+        glyph: Div,
+        box_size: f32,
+        radius: f32,
+        bg: Option<[f32; 4]>,
+        click: fn(&str),
+    ) -> Div {
+        let button = self.cover_button_owned(id, arg, tooltip, Self::cover_size(box_size), click);
+        self.glyph_area(button, glyph, box_size, radius, bg)
+    }
+
+    fn cover_size(box_size: f32) -> u8 {
+        if box_size >= 36.0 {
             2
         } else if box_size >= 28.0 {
             1
         } else {
             0
-        };
-        let button = self.cover_button(arg, tooltip, btn_size, click);
+        }
+    }
+
+    fn glyph_area(&self, button: Div, glyph: Div, box_size: f32, radius: f32, bg: Option<[f32; 4]>) -> Div {
         let area = self.style(self.flex(self.div()), |style| {
             style.px::<2>(style.layout.size, box_size);
             style.flex_shrink(0.0);
@@ -3382,6 +3433,31 @@ mod tests {
 
     fn change(id: &'static str, checked: bool) {
         SWITCH.store(id.len() * 2 + usize::from(checked), Ordering::Relaxed);
+    }
+
+    static PRESSED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    fn press(arg: &str) {
+        *PRESSED.lock().unwrap() = arg.to_owned();
+    }
+
+    #[test]
+    fn an_owned_button_hands_its_copy_to_the_handler_and_frees_it() {
+        let arg = String::from("remove:390884143749136386");
+        let [text, len] = leaked_text::leak(&arg);
+        let mut action = [press as fn(&str) as usize, text, len];
+        drop(arg);
+        let freed = leaked_text::freed();
+        // SAFETY: the vtable's call and drop take this action, which `leaked_text::leak` filled. The drop runs once,
+        // as Phoenix does when it drops the button.
+        unsafe {
+            let call: unsafe extern "C-unwind" fn(*const [usize; 3], *const c_void, *mut c_void, *mut c_void) =
+                transmute(OWNED_BUTTON_FOR_CALLBACK.call);
+            call(&action, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
+            (OWNED_BUTTON_FOR_CALLBACK.drop)((&raw mut action).cast());
+        }
+        assert_eq!(*PRESSED.lock().unwrap(), "remove:390884143749136386");
+        assert_eq!(leaked_text::freed(), freed + 1);
     }
 
     #[test]

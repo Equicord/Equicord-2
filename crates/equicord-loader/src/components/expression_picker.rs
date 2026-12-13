@@ -690,7 +690,7 @@ fn on_hover(_: u64, _: bool, app: *mut c_void) {
     redraw_on_app(app);
 }
 
-fn on_click(action: &'static str) {
+fn on_click(action: &str) {
     let app = gpui::click_app();
     if let Some(index) = action
         .strip_prefix("filter:")
@@ -718,7 +718,7 @@ fn on_click(action: &'static str) {
     redraw_on_app(app);
 }
 
-fn on_tile_click(action: &'static str, app: *mut c_void) {
+fn on_tile_click(action: &str, app: *mut c_void) {
     #[cfg(windows)]
     {
         #[link(name = "user32")]
@@ -795,7 +795,7 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
     let row = g.child(row, preview);
     let hovered = HOVERED.load(Relaxed) == key;
     let remove_size = if kind == "emoji" { 14.0 } else { 22.0 };
-    let pick = intern(format!("pick:{id}"));
+    let pick = format!("pick:{id}");
     let pick_area = |top: f32, width: f32, height: f32| {
         let target = g.style(g.div(), |s| {
             s.put(s.layout.position, 1u8);
@@ -804,22 +804,21 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
             s.px::<1>(s.layout.size, width);
             s.px::<1>(s.layout.size + 8, height);
         });
-        g.attach_left_click(target, pick, on_tile_click)
+        g.attach_left_click_owned(target, &pick, on_tile_click)
     };
     if !hovered {
         return g.child(row, pick_area(0.0, size, size));
     }
     let row = g.child(row, pick_area(0.0, size - remove_size - 3.0, remove_size + 3.0));
     let row = g.child(row, pick_area(remove_size + 3.0, size, size - remove_size - 3.0));
-    let remove = g.slot_icon_button(
-        intern(format!("remove:{id}")),
+    let glyph = g.hover_icon("icons/XSmall.svg", if kind == "emoji" { 8.0 } else { 12.0 }, TEXT, TEXT);
+    let remove = g.slot_glyph_button_owned(
+        "expression-remove-favourite",
+        &format!("remove:{id}"),
         "Remove favourite",
-        "icons/XSmall.svg",
+        glyph,
         remove_size,
-        if kind == "emoji" { 8.0 } else { 12.0 },
         4.0,
-        TEXT,
-        TEXT,
         Some([0.0, 0.0, 0.10, 0.94]),
         on_click,
     );

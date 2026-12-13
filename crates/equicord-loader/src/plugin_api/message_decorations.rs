@@ -661,7 +661,7 @@ extern "C-unwind" fn eq_message_row_theme_detour(theme_rc_ptr: *const *mut u8, f
     .unwrap_or_else(|_| orig(theme_rc_ptr, flag1, flag2))
 }
 
-fn dispatch_message_slot_event(event: &str, arg: &'static str) {
+fn dispatch_message_slot_event(event: &str, arg: &str) {
     let mut parts = arg.split('\x1f');
     let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return;
@@ -707,7 +707,7 @@ fn on_message_slot_click(arg: &'static str) {
     dispatch_message_slot_event("equicord:extension-click", arg);
 }
 
-fn on_message_slot_left_click(arg: &'static str, _app: *mut c_void) {
+fn on_message_slot_left_click(arg: &str, _app: *mut c_void) {
     dispatch_message_slot_event("equicord:extension-click", arg);
 }
 
@@ -1307,10 +1307,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, rendered);
                 continue;
             }
-            let arg = gpui::intern(format!(
-                "message_accessory\x1f{}\x1f{}\x1f{row_slot}",
-                entry.owner, entry.id
-            ));
+            let arg = format!("message_accessory\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id);
             let icon = g.valid_icon(&entry.meta);
             let body_text = entry.meta["text"].as_str().map(str::trim).filter(|s| !s.is_empty());
             if let Some(raw_text) = body_text {
@@ -1337,7 +1334,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                     style.px::<4>(style.layout.corner_radii, 4.0);
                 });
                 sub = g.hover_background(sub, [0.0, 0.0, 1.0, 0.06]);
-                sub = g.attach_left_click(sub, arg, on_message_slot_left_click);
+                sub = g.attach_left_click_owned(sub, &arg, on_message_slot_left_click);
                 if let Some(icon_path) = icon {
                     let (color, hover, _) = Gpui::slot_icon_colors(&entry.meta);
                     let glyph = g.hover_icon(icon_path, 14.0, color, hover);
@@ -1351,6 +1348,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, sub);
                 continue;
             }
+            let arg = gpui::intern(arg);
             let has_label = entry.meta["label"].as_str().is_some_and(|s| !s.trim().is_empty());
             let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
                 && entry.meta["showLabel"].as_bool() != Some(true);

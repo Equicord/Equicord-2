@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
-use super::locate::{read_u32, read_vtable_fn, x86_code};
+use super::locate::{read_u32, x86_code};
 use crate::api::gateway::{self, GatewayOp, OutboundVerdict};
 use crate::log;
 use crate::utils::arguments::{self, Abi};
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
-use crate::utils::image::Image;
+use crate::utils::image::{Callees, Image, Slots};
 
 type Handle = extern "C-unwind" fn(*mut u8, *mut u8, *const [usize; 2], *const usize, u64, *mut u8) -> *mut u8;
 #[cfg(not(target_arch = "aarch64"))]
@@ -743,19 +743,11 @@ fn wake(image: &Image, frame: usize) -> Result<Wake, String> {
     let (start, end) = image
         .function_bounds(session_loop)
         .ok_or("gateway: no session loop bounds")?;
-    let mut leaves: Vec<usize> = if image.arm64 {
-        image
-            .calls_in(start, end)
-            .into_iter()
-            .map(|(_, target)| target)
-            .collect()
-    } else {
-        x86_code(image, start, end)
-            .iter()
-            .filter(|ins| ins.mnemonic() == Mnemonic::Call)
-            .filter_map(|ins| call_target(image, ins))
-            .collect()
-    };
+    let mut leaves: Vec<usize> = image
+        .branches(start, end, Callees::CALLS)
+        .into_iter()
+        .map(|(_, target)| target)
+        .collect();
     leaves.sort_unstable();
     leaves.dedup();
     leaves.retain(|&leaf| leaf != tick && weighs(image, leaf, &compared));
@@ -812,10 +804,9 @@ struct Commands {
 fn commands(image: &Image, (cmd_start, cmd_end): (usize, usize)) -> Result<Commands, String> {
     let callees = |(start, end): (usize, usize)| -> Vec<usize> {
         image
-            .calls_in(start, end)
+            .branches(start, end, Callees::OUTSIDE_DIRECT)
             .into_iter()
             .map(|(_, target)| target)
-            .filter(|target| !(start..end).contains(target))
             .collect()
     };
     let start_of = |at: usize| image.function_bounds(at).filter(|&(from, _)| from == at);
@@ -924,7 +915,9 @@ fn commands(image: &Image, (cmd_start, cmd_end): (usize, usize)) -> Result<Comma
 fn call_target(image: &Image, ins: &Instruction) -> Option<usize> {
     match ins.op0_kind() {
         OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
-        OpKind::Memory if ins.is_ip_rel_memory_operand() => read_vtable_fn(image, ins.ip_rel_memory_address() as usize),
+        OpKind::Memory if ins.is_ip_rel_memory_operand() => {
+            image.slot(ins.ip_rel_memory_address() as usize, Slots::InImage)
+        }
         _ => None,
     }
 }

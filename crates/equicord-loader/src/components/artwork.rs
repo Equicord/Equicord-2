@@ -1,4 +1,5 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::borrow::Cow;
 use std::sync::RwLock;
 
 use crate::api::settings_model;
@@ -45,7 +46,7 @@ static ASSETS: [(&str, &[u8]); 16] = [
     ),
 ];
 // Images fetched at run time, such as plugin author avatars.
-static RUNTIME: RwLock<Vec<(&str, &[u8])>> = RwLock::new(Vec::new());
+static RUNTIME: RwLock<Vec<(Cow<'static, str>, &[u8])>> = RwLock::new(Vec::new());
 static LOAD: AtomicUsize = AtomicUsize::new(0);
 static MANA_LOAD: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATE: AtomicUsize = AtomicUsize::new(0);
@@ -98,7 +99,7 @@ unsafe extern "C-unwind" fn load(sret: *mut Loaded, path: *const u8, len: usize)
         {
             found = runtime
                 .iter()
-                .find(|&&(name, _)| name.as_bytes() == req)
+                .find(|(name, _)| name.as_bytes() == req)
                 .map(|&(_, asset)| asset);
         }
         if let Some(asset) = found {
@@ -168,7 +169,7 @@ unsafe extern "C-unwind" fn eq_artwork_load(
         {
             found = runtime
                 .iter()
-                .find(|&&(name, _)| name.as_bytes() == req)
+                .find(|(name, _)| name.as_bytes() == req)
                 .map(|&(_, asset)| asset);
         }
         if let Some(asset) = found {
@@ -247,9 +248,9 @@ pub fn has(path: &str) -> bool {
 }
 
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-pub fn add(path: &'static str, bytes: &'static [u8]) {
+pub fn add(path: impl Into<Cow<'static, str>>, bytes: &'static [u8]) {
     if let Ok(mut runtime) = RUNTIME.write() {
-        runtime.push((path, bytes));
+        runtime.push((path.into(), bytes));
     }
 }
 

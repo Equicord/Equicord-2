@@ -1481,8 +1481,9 @@ fn user_area_row(g: &Gpui) -> Option<Div> {
 
 fn user_area_button(g: &Gpui, entry: &crate::plugin_api::extensions::ExtensionEntry) -> Div {
     if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-        let owner = gpui::intern(entry.owner.clone());
-        let id = gpui::intern(entry.id.clone());
+        let Ok((owner, id)) = entry.interned_owner_and_id() else {
+            return g.div();
+        };
         return crate::components::settings::tabs::plugins::render_extension_node(
             g,
             "user_area",
@@ -1491,12 +1492,14 @@ fn user_area_button(g: &Gpui, entry: &crate::plugin_api::extensions::ExtensionEn
             &entry.meta["node"],
         );
     }
-    let arg = gpui::intern(format!("user_area\x1f{}\x1f{}", entry.owner, entry.id));
+    let Ok(arg) = gpui::interned(&format!("user_area\x1f{}\x1f{}", entry.owner, entry.id)) else {
+        return g.div();
+    };
     let icon = g.valid_icon(&entry.meta).or_else(|| {
         entry.meta["icon"]
             .as_str()
             .filter(|path| crate::components::artwork::has(path))
-            .map(|path| gpui::intern(path.to_owned()))
+            .and_then(|path| gpui::interned_asset(path).ok())
     });
     let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
     let slashed = entry.meta["slash"].as_bool().unwrap_or(false);

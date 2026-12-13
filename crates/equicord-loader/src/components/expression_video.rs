@@ -114,7 +114,7 @@ fn load_emoji(url: &str) -> Option<&'static str> {
     }
     let name = url.strip_prefix(EMOJI_ASSETS)?;
     let asset = super::gpui::interned_asset(&format!("equicord/expression/emoji/{name}")).ok()?;
-    crate::components::artwork::add(asset, Box::leak(data.into_boxed_slice()));
+    crate::components::artwork::add(asset, data);
     Some(asset)
 }
 
@@ -224,6 +224,6 @@ fn convert(converter: &std::path::Path, url: &str) -> Option<&'static str> {
         .filter(|out| out.status.success() && out.stdout.starts_with(b"GIF89a"))?
         .stdout;
     let asset = super::gpui::interned_asset(&format!("equicord/expression/{id:x}.gif")).ok()?;
-    crate::components::artwork::add(asset, Box::leak(gif.into_boxed_slice()));
+    crate::components::artwork::add(asset, gif);
     Some(asset)
 }

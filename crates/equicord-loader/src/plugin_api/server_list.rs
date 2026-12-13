@@ -781,7 +781,7 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                         crate::log(&format!("server_list: could not download {url}"));
                         return;
                     };
-                    crate::components::artwork::add(asset, Vec::leak(bytes));
+                    crate::components::artwork::add(asset, bytes);
                     IMAGES
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())

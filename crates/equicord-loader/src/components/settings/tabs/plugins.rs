@@ -163,7 +163,7 @@ fn avatar(id: u64) -> Option<&'static str> {
             let Ok(path) = interned_asset(&format!("equicord/avatars/{id}.png")) else {
                 return settle(id, Avatar::Failed(std::time::Instant::now()));
             };
-            artwork::add(path, Vec::leak(bytes));
+            artwork::add(path, bytes);
             settle(id, Avatar::Ready(path));
             match redraw_view() {
                 Ok(()) | Err(ViewRefusal::NotOpen) => {}

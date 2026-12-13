@@ -72,6 +72,8 @@ static SPOTIFY_STATE: Mutex<Option<MusicPlayerState>> = Mutex::new(None);
 static EXTERNAL_MUSIC_STATE: Mutex<Option<MusicPlayerState>> = Mutex::new(None);
 static LYRICS_STATE: Mutex<Option<MusicLyricsState>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
+const MOST_CACHED_ARTWORK: usize = 64;
+#[cfg(target_os = "macos")]
 static ARTWORK_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 const HOVER_ANIM_SECS: f32 = 0.20;
@@ -761,11 +763,13 @@ fn resolve_artwork_asset(url: &str) -> Option<String> {
     let hash = fnv1a_64(FNV1A_64_OFFSET, url.as_bytes());
     let ext = if bytes.starts_with(b"\x89PNG") { "png" } else { "jpg" };
     let path = format!("equicord/music/art-{hash:016x}.{ext}");
-    crate::components::artwork::add(path.clone(), Vec::leak(bytes));
+    crate::components::artwork::add(path.clone(), bytes);
     let mut guard = ARTWORK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= 64 {
-        map.clear();
+    if map.len() >= MOST_CACHED_ARTWORK {
+        for (_, cached) in map.drain() {
+            crate::components::artwork::remove(&cached);
+        }
     }
     map.insert(url.to_owned(), path.clone());
     Some(path)

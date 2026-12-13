@@ -633,13 +633,7 @@ pub fn call_target(image: &Image, ins: &Instruction) -> Option<usize> {
 }
 
 pub fn branch_target(image: &Image, ins: &Instruction) -> Option<usize> {
-    match ins.op0_kind() {
-        OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
-        OpKind::Memory if ins.is_ip_rel_memory_operand() => {
-            image.slot(ins.ip_rel_memory_address() as usize, Slots::InCode)
-        }
-        _ => None,
-    }
+    image.branch_target(ins, Slots::InCode)
 }
 
 pub(super) fn decode_arm64(image: &Image, start: usize, len: usize) -> Result<Vec<(usize, Ins)>, String> {

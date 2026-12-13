@@ -1230,11 +1230,13 @@ impl Image {
                 X86Jumps::Rel32 => ins.code() == Code::Jmp_rel32_64,
                 X86Jumps::Any => true,
             };
+        counted.then(|| self.branch_target(ins, rule.slots)).flatten()
+    }
+
+    pub fn branch_target(&self, ins: &Instruction, slots: Slots) -> Option<usize> {
         match ins.op0_kind() {
-            OpKind::NearBranch64 if counted => Some(ins.near_branch_target() as usize),
-            OpKind::Memory if counted && ins.is_ip_rel_memory_operand() => {
-                self.slot(ins.ip_rel_memory_address() as usize, rule.slots)
-            }
+            OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
+            OpKind::Memory if ins.is_ip_rel_memory_operand() => self.slot(ins.ip_rel_memory_address() as usize, slots),
             _ => None,
         }
     }

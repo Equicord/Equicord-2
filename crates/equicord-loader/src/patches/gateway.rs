@@ -872,16 +872,14 @@ fn commands(image: &Image, (cmd_start, cmd_end): (usize, usize)) -> Result<Comma
             builders.len()
         ));
     };
-    let serialize = match image.callers(builder)[..] {
-        [site] => image
-            .function_start(site)
-            .ok_or("gateway: command serializer bounds missing")?,
-        ref sites => {
-            return Err(format!(
-                "gateway: command serializer not unique ({} callers)",
-                sites.len()
-            ))
-        }
+    let serialize = match image.callers_within(builder, 1) {
+        Bounded::Within(sites) => match sites[..] {
+            [site] => image
+                .function_start(site)
+                .ok_or("gateway: command serializer bounds missing")?,
+            _ => return Err("gateway: the command payload builder has no callers".to_owned()),
+        },
+        Bounded::Over => return Err("gateway: command serializer not unique (more than one caller)".to_owned()),
     };
     // The client's send wrapper logs op 3 and hands every command to the gateway handle's sender.
     let mut wrappers: Vec<(usize, usize)> = image

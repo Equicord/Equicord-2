@@ -142,6 +142,17 @@ const SEARCH_RULES: u32 = {
 };
 const ANSWER_HITS_MAX: usize = 1 << 16;
 
+/// The unsigned little-endian integer in `bytes[at..at + len]`, or None when the range is out of bounds.
+pub fn little_endian(bytes: &[u8], at: usize, len: usize) -> Option<usize> {
+    Some(
+        bytes
+            .get(at..at.checked_add(len)?)?
+            .iter()
+            .rev()
+            .fold(0, |value, &byte| value << 8 | byte as usize),
+    )
+}
+
 static INDEXES: Mutex<Vec<(usize, usize, Weak<Index>)>> = Mutex::new(Vec::new());
 
 fn arm64_kills_adrp_reg(word: u32, ins: Ins, rd: u8) -> bool {
@@ -202,11 +213,8 @@ impl Image {
     // `base` must start a loaded module whose headers are mapped.
     pub fn loaded(base: usize, size: usize) -> Image {
         let whole = Image::new(base, size);
-        let int = |offset: usize, len: usize| {
-            whole
-                .read(base.checked_add(offset)?, len)
-                .map(|bytes| bytes.iter().rev().fold(0, |v, &b| v << 8 | b as usize))
-        };
+        let int = |offset: usize, len: usize| whole.read_uint(base.checked_add(offset)?, len);
+        let elf = whole.read(base, 4) == Some(&b"\x7fELF"[..]);
         let mut mapped = vec![(0, size)];
         let mut sections = Vec::new();
         let mut code = None;
@@ -250,7 +258,7 @@ impl Image {
                     sections.push((start, end));
                 }
             }
-        } else if whole.read(base, 4) == Some(&b"\x7fELF"[..]) {
+        } else if elf {
             const PT_LOAD: usize = 1;
             const PT_GNU_EH_FRAME: usize = 0x6474e550;
             const PF_X: usize = 1;
@@ -302,13 +310,6 @@ impl Image {
                 }
             }
             sections.clone_from(&mapped);
-            build = Image {
-                mapped: mapped.clone(),
-                ..Image::new(base, size)
-            }
-            .elf_build_id()
-            .map(Build::folded)
-            .map_err(Uncached::Elf);
         } else if int(0, 4) == Some(0xfeedfacf) {
             const LC_SEGMENT_64: usize = 0x19;
             const LC_UUID: usize = 0x1b;
@@ -426,7 +427,7 @@ impl Image {
                 index
             }
         };
-        Image {
+        let mut image = Image {
             base,
             size,
             mapped,
@@ -436,7 +437,11 @@ impl Image {
             arm64,
             build,
             index,
+        };
+        if elf {
+            image.build = image.elf_build_id().map(Build::folded).map_err(Uncached::Elf);
         }
+        image
     }
 
     /// Drop cached scan tables (`calls`, `loads`, `functions`) to reclaim megabytes of RAM after startup.
@@ -461,6 +466,10 @@ impl Image {
         self.slices(&self.mapped)
     }
 
+    pub fn read_uint(&self, addr: usize, len: usize) -> Option<usize> {
+        little_endian(self.read(addr, len)?, 0, len)
+    }
+
     pub fn read(&self, addr: usize, len: usize) -> Option<&[u8]> {
         let end = addr.checked_add(len)?;
         self.segments()
@@ -481,15 +490,6 @@ impl Image {
         const PT_NOTE: usize = 4;
         const NT_GNU_BUILD_ID: usize = 3;
         const PROGRAM_HEADER: usize = 0x38;
-        let word = |bytes: &[u8], at: usize, len: usize| {
-            Some(
-                bytes
-                    .get(at..at.checked_add(len)?)?
-                    .iter()
-                    .rev()
-                    .fold(0, |value, &byte| value << 8 | byte as usize),
-            )
-        };
         let read = |offset: usize, len: usize| {
             self.base
                 .checked_add(offset)
@@ -497,22 +497,22 @@ impl Image {
                 .ok_or(BuildIdError::Unreadable)
         };
         let header = read(0, 0x40)?;
-        let field = |offset, len| word(header, offset, len).ok_or(BuildIdError::Unreadable);
+        let field = |offset, len| little_endian(header, offset, len).ok_or(BuildIdError::Unreadable);
         let (phoff, phentsize, phnum) = (field(0x20, 8)?, field(0x36, 2)?, field(0x38, 2)?);
         if phentsize < PROGRAM_HEADER {
             return Err(BuildIdError::BadProgramHeaders { entry_size: phentsize });
         }
         for entry in read(phoff, phentsize * phnum)?.chunks_exact(phentsize) {
-            let field = |offset, len| word(entry, offset, len).ok_or(BuildIdError::Unreadable);
+            let field = |offset, len| little_endian(entry, offset, len).ok_or(BuildIdError::Unreadable);
             if field(0, 4)? != PT_NOTE {
                 continue;
             }
             let notes = read(field(0x10, 8)?, field(0x20, 8)?)?;
             let mut cursor = 0;
             while let (Some(name_size), Some(desc_size), Some(kind)) = (
-                word(notes, cursor, 4),
-                word(notes, cursor + 4, 4),
-                word(notes, cursor + 8, 4),
+                little_endian(notes, cursor, 4),
+                little_endian(notes, cursor + 4, 4),
+                little_endian(notes, cursor + 8, 4),
             ) {
                 let name_at = cursor + 12;
                 let desc_at = name_at + name_size.next_multiple_of(4);
@@ -1315,10 +1315,7 @@ impl Image {
             return (addr < end).then_some((self.base + starts[i] as usize, end));
         }
         let at = self.base + start;
-        let int = |addr: usize, len: usize| {
-            self.read(addr, len)
-                .map(|bytes| bytes.iter().rev().fold(0, |v, &b| v << 8 | b as usize))
-        };
+        let int = |addr: usize, len: usize| self.read_uint(addr, len);
         let elf = self.read(self.base, 4) == Some(&b"\x7fELF"[..]);
         // .eh_frame_hdr must use the usual pcrel/udata4/datarel sdata4 encodings.
         if elf && self.read(at, 4)? != [1, 0x1b, 0x03, 0x3b] {
@@ -1460,8 +1457,7 @@ pub(crate) mod testing {
         let mut file = std::fs::File::open(path).unwrap();
         let mut head = vec![0u8; 0x10000];
         file.read_exact(&mut head).unwrap();
-        let int =
-            |bytes: &[u8], at: usize, len: usize| bytes[at..at + len].iter().rev().fold(0, |v, &b| v << 8 | b as usize);
+        let int = |bytes: &[u8], at: usize, len: usize| super::little_endian(bytes, at, len).unwrap();
         let (mut pieces, mut dynamic, mut relocs, mut size) = (Vec::new(), None, None, 0);
         let mut fixups = Vec::new();
         if head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {

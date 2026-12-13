@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::utils::image::{BuildIdError, Image};
+use crate::utils::image::{little_endian, BuildIdError, Image};
 
 const ABSENT: &str = "none";
 const BY_HAND: &str = " # by hand";
@@ -396,16 +396,6 @@ fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn word(bytes: &[u8], at: usize, len: usize) -> Option<usize> {
-    Some(
-        bytes
-            .get(at..at.checked_add(len)?)?
-            .iter()
-            .rev()
-            .fold(0, |value, &byte| value << 8 | byte as usize),
-    )
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum IdentityError {
     UnknownFormat,
@@ -450,13 +440,13 @@ impl From<BuildIdError> for IdentityError {
 fn macho_uuid(image: &Image) -> Result<String, IdentityError> {
     const LC_UUID: usize = 0x1b;
     let header = image.read(image.base, 0x20).ok_or(IdentityError::Unreadable)?;
-    let field = |offset, len| word(header, offset, len).ok_or(IdentityError::Unreadable);
+    let field = |offset, len| little_endian(header, offset, len).ok_or(IdentityError::Unreadable);
     let commands = image
         .read(image.base + 0x20, field(0x14, 4)?)
         .ok_or(IdentityError::Unreadable)?;
     let mut cursor = 0;
     for _ in 0..field(0x10, 4)? {
-        let field = |offset| word(commands, cursor + offset, 4).ok_or(IdentityError::Unreadable);
+        let field = |offset| little_endian(commands, cursor + offset, 4).ok_or(IdentityError::Unreadable);
         let (kind, size) = (field(0)?, field(4)?);
         if kind == LC_UUID {
             return commands

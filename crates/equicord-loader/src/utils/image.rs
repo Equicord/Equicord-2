@@ -1436,7 +1436,9 @@ impl Image {
     pub fn callers_within(&self, target: usize, limit: u32) -> Bounded {
         self.bounded(Query::CallersOver, target, limit, |max| {
             let mut sites = self.refs_where(Reference::Call, target, max, |_| true);
-            sites.extend(self.slot_sites(target, Branch::Call, max - sites.len()));
+            let mut through_slots = self.slot_sites(target, Branch::Call, max - sites.len());
+            through_slots.sort_unstable();
+            sites.extend(through_slots);
             sites
         })
     }
@@ -2258,6 +2260,19 @@ mod tests {
         let image = loaded(&mut jumps);
         assert_eq!(image.restore(&proof_only), Ok(1));
         assert_eq!(image.only_caller(image.base + 0x2100), Some(image.base + 0x1200));
+    }
+
+    #[test]
+    fn a_bounded_caller_query_lists_the_sites_in_the_order_of_the_full_one() {
+        use super::Bounded;
+        let mut bytes = amd64_image(0x2100);
+        put_indirect(&mut bytes, 0x1300, 0x15);
+        put_indirect(&mut bytes, 0x1100, 0x15);
+        put_call(&mut bytes, 0x1200);
+        let image = loaded(&mut bytes);
+        let sites = vec![image.base + 0x1200, image.base + 0x1100, image.base + 0x1300];
+        assert_eq!(image.callers(image.base + 0x2100), sites);
+        assert_eq!(image.callers_within(image.base + 0x2100, 3), Bounded::Within(sites));
     }
 
     #[test]

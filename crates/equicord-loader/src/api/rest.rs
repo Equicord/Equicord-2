@@ -3486,7 +3486,13 @@ mod native {
         type IntoMutFn = unsafe extern "C-unwind" fn(usize, usize, usize) -> HostBytesMut;
 
         unsafe extern "C-unwind" fn copy_into_vec(_: *const Body, ptr: usize, len: usize) -> HostVec {
-            let copy = std::mem::ManuallyDrop::new(std::slice::from_raw_parts(ptr as *const u8, len).to_vec());
+            let source_alive = DROPPED.with(|dropped| dropped.get()) == DROPPED_WHEN_SHARED.with(|shared| shared.get());
+            let source = if source_alive {
+                std::slice::from_raw_parts(ptr as *const u8, len)
+            } else {
+                &[]
+            };
+            let copy = std::mem::ManuallyDrop::new(source.to_vec());
             HostVec([copy.capacity(), copy.as_ptr() as usize, copy.len()])
         }
 
@@ -3518,6 +3524,7 @@ mod native {
 
         thread_local! {
             static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static DROPPED_WHEN_SHARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         }
 
         impl Drop for Body {
@@ -3544,9 +3551,11 @@ mod native {
 
         fn shared(text: &[u8]) -> (SharedBody, Watch) {
             let body = SharedBody::new(text.to_vec(), vtable());
+            let dropped_before = DROPPED.with(|dropped| dropped.get());
+            DROPPED_WHEN_SHARED.with(|shared| shared.set(dropped_before));
             let watch = Watch {
                 body: Arc::downgrade(&body.0),
-                dropped_before: DROPPED.with(|dropped| dropped.get()),
+                dropped_before,
             };
             (body, watch)
         }
@@ -3621,6 +3630,31 @@ mod native {
             assert_eq!(copied(capacity, ptr, len), text);
             watch.holds(1, 0);
             drop(body);
+            watch.holds(0, 1);
+        }
+
+        #[test]
+        fn turning_the_last_reference_into_a_vec_or_bytes_mut_copies_before_it_frees() {
+            let text = br#"{"id":"390884143749136386","username":"prism"}"#;
+            let (body, watch) = shared(text);
+            let last = body.into_bytes();
+            watch.holds(1, 0);
+            // SAFETY: entry 1 is into_vec_body and the Bytes holds the last counted reference, which it consumes.
+            let HostVec([capacity, ptr, len]) = unsafe {
+                let into: IntoVecFn = std::mem::transmute(entry(last, 1));
+                into(last.data, last.ptr, last.len)
+            };
+            assert_eq!(copied(capacity, ptr, len), text);
+            watch.holds(0, 1);
+
+            let (body, watch) = shared(text);
+            let last = body.into_bytes();
+            // SAFETY: entry 2 is into_mut_body and the Bytes holds the last counted reference, which it consumes.
+            let HostBytesMut([ptr, len, capacity, _]) = unsafe {
+                let into: IntoMutFn = std::mem::transmute(entry(last, 2));
+                into(last.data, last.ptr, last.len)
+            };
+            assert_eq!(copied(capacity, ptr, len), text);
             watch.holds(0, 1);
         }
 

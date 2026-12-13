@@ -3,10 +3,11 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use iced_x86::{Mnemonic, OpKind, Register};
+use iced_x86::{FlowControl, Mnemonic, OpKind, Register};
 
 use super::locate::{calls, functions_referencing, read_u32, x86_code};
 use crate::api::{SharedString, settings_model};
+use crate::components::gpui::locate::{Base, abi, field_load};
 use crate::components::gpui::{self, Gpui};
 #[cfg(any(test, target_arch = "x86_64"))]
 use crate::utils::arguments::forwards;
@@ -14,7 +15,12 @@ use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 
-const CHANNEL_ACCESS_EXPANDED: usize = 0x118;
+const EXPANDED_WINDOW: usize = 0x20;
+const LONGEST_X86: usize = 15;
+const ARM64_INSTRUCTION: usize = 4;
+const BOX_WINDOW: usize = 0x40;
+const MOST_ALIGN: usize = 16;
+const MOST_STATE: usize = 0x10000;
 const TEXT_STYLE_TITLE: u16 = 0x17;
 const ICON_SIZE_PX: f32 = 20.0;
 const ICON_KIND: u32 = 6;
@@ -37,6 +43,8 @@ static SIMPLIFIED_OPEN: AtomicBool = AtomicBool::new(true);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Targets {
     pub state_mut: usize,
+    pub expanded: usize,
+    pub state_size: usize,
     pub advanced_page: usize,
     pub advanced_header: usize,
     pub simple_view_layout: usize,
@@ -125,6 +133,110 @@ fn callees(image: &Image, function: usize) -> Vec<usize> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn locate_expanded(
+    image: &Image,
+    simple_view: usize,
+    state_mut: usize,
+    layout: usize,
+    state_size: usize,
+) -> Result<usize, String> {
+    let (start, end) = image.function_bounds(simple_view).ok_or("simple view has no bounds")?;
+    let sites = calls(image, start, end);
+    let layout_at = sites
+        .iter()
+        .position(|&(_, target)| target == layout)
+        .ok_or("layout call missing")?;
+    let (site, _) = sites[..layout_at]
+        .iter()
+        .rev()
+        .find(|&&(_, target)| target == state_mut)
+        .copied()
+        .ok_or("state getter call missing")?;
+    let after = if image.arm64 {
+        site + ARM64_INSTRUCTION
+    } else {
+        x86_code(image, site, end.min(site + LONGEST_X86))
+            .first()
+            .map(|call| call.next_ip() as usize)
+            .ok_or("state getter call undecodable")?
+    };
+    let returned = Base {
+        x86: Register::RAX,
+        arm64: 0,
+    };
+    field_load(image, after, EXPANDED_WINDOW, returned, size_of::<u8>(), 0..state_size)
+        .map_err(|refusal| refusal.describe("the simple view"))
+}
+
+fn locate_state_size(image: &Image, state_mut: usize) -> Result<usize, String> {
+    let (start, end) = image.function_bounds(state_mut).ok_or("state getter has no bounds")?;
+    let sizes: BTreeSet<usize> = calls(image, start, end)
+        .into_iter()
+        .filter_map(|(_, target)| box_size(image, target))
+        .collect();
+    match sizes.iter().copied().collect::<Vec<_>>()[..] {
+        [size] => Ok(size),
+        _ => Err(format!("state allocation size not unique ({} sizes)", sizes.len())),
+    }
+}
+
+fn valid_box(size: Option<u64>, align: Option<u64>) -> Option<usize> {
+    let (size, align) = (usize::try_from(size?).ok()?, usize::try_from(align?).ok()?);
+    (align.is_power_of_two() && align <= MOST_ALIGN && size > 0 && size <= MOST_STATE && size % align == 0)
+        .then_some(size)
+}
+
+fn box_size(image: &Image, function: usize) -> Option<usize> {
+    let (mut size, mut align) = (None, None);
+    if image.arm64 {
+        let code = image.read(function, BOX_WINDOW)?;
+        for (i, bytes) in code.as_chunks::<4>().0.iter().enumerate() {
+            match arm64::decode(u32::from_le_bytes(*bytes), function + i * ARM64_INSTRUCTION) {
+                Ins::Mov { rd: 0, imm } => size = Some(imm),
+                Ins::Mov { rd: 1, imm } => align = Some(imm),
+                Ins::Bl(_) => {
+                    if let found @ Some(_) = valid_box(size, align) {
+                        return found;
+                    }
+                    (size, align) = (None, None);
+                }
+                Ins::B(_)
+                | Ins::Br(_)
+                | Ins::Blr(_)
+                | Ins::BCond { .. }
+                | Ins::Cbz { .. }
+                | Ins::Tbz { .. }
+                | Ins::Ret => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let (_, arguments) = abi(image);
+    for ins in x86_code(image, function, function + BOX_WINDOW) {
+        match ins.flow_control() {
+            FlowControl::Next if ins.mnemonic() == Mnemonic::Mov && ins.op1_kind() == OpKind::Immediate32 => {
+                if ins.op0_register() == arguments[0] {
+                    size = Some(u64::from(ins.immediate32()));
+                } else if ins.op0_register() == arguments[1] {
+                    align = Some(u64::from(ins.immediate32()));
+                }
+            }
+            FlowControl::Next => {}
+            FlowControl::Call | FlowControl::IndirectCall => {
+                if let found @ Some(_) = valid_box(size, align) {
+                    return found;
+                }
+                (size, align) = (None, None);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn locate_click(image: &Image) -> Result<(usize, usize), String> {
@@ -243,6 +355,9 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
         .copied()
         .filter(|at| adv_calls.contains(at))
         .ok_or("AdvancedPermissions: state getter not before simple view layout")?;
+    let state_size = locate_state_size(image, state_mut).map_err(|err| format!("AdvancedPermissions: {err}"))?;
+    let expanded = locate_expanded(image, simple_view, state_mut, simple_view_layout, state_size)
+        .map_err(|err| format!("AdvancedPermissions: expanded flag {err}"))?;
 
     let perms_adapter = locate_adapter(
         image,
@@ -311,6 +426,8 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
 
     Ok(Targets {
         state_mut,
+        expanded,
+        state_size,
         advanced_page,
         advanced_header,
         simple_view_layout,
@@ -378,9 +495,11 @@ extern "C-unwind" fn state_mut_detour(slot: *mut c_void) -> *mut u8 {
             let collapsed = settings_model::get_or("plugins.AdvancedPermissions.collapsedByDefault", false);
             SIMPLIFIED_OPEN.store(!collapsed, Ordering::Release);
         }
-        if settings_model::get_or("plugins.AdvancedPermissions.enabled", false) {
-            // SAFETY: `state` is a valid `ChannelAccessState` whose `expanded` bool sits at +0x118.
-            unsafe { state.add(CHANNEL_ACCESS_EXPANDED).write(1) };
+        if let Some(targets) = TARGETS.get()
+            && settings_model::get_or("plugins.AdvancedPermissions.enabled", false)
+        {
+            // SAFETY: `state` is a valid `ChannelAccessState` and `expanded` is the bool its simple view reads.
+            unsafe { state.add(targets.expanded).write(1) };
         }
     }
     state
@@ -583,8 +702,10 @@ pub fn install(image: &Image) -> String {
         ])
     } {
         Ok(()) => format!(
-            "AdvancedPermissions: hooked state at {:#x}, page at {:#x}, header at {:#x}, layout at {:#x}, adapter at {:#x}",
+            "AdvancedPermissions: hooked state at {:#x} (expanded at +{:#x} of {:#x}), page at {:#x}, header at {:#x}, layout at {:#x}, adapter at {:#x}",
             targets.state_mut - image.base,
+            targets.expanded,
+            targets.state_size,
             targets.advanced_page - image.base,
             targets.advanced_header - image.base,
             targets.simple_view_layout - image.base,
@@ -600,7 +721,7 @@ mod tests {
 
     #[test]
     fn locates_channel_permissions_hooks() {
-        use crate::utils::pins::{Address, Offset, Pins};
+        use crate::utils::pins::{Address, Offset, Pins, Size};
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
@@ -617,6 +738,8 @@ mod tests {
             let at = |addr: usize| Address(addr - image.base);
             let mut pins = Pins::open(&image, "advanced_permissions");
             pins.pin("state_mut", Some(at(targets.state_mut)));
+            pins.pin("expanded_offset", Some(Offset(targets.expanded)));
+            pins.pin("state_size", Some(Size(targets.state_size)));
             pins.pin("advanced_page", Some(at(targets.advanced_page)));
             pins.pin("advanced_header", Some(at(targets.advanced_header)));
             pins.pin("simple_view_layout", Some(at(targets.simple_view_layout)));

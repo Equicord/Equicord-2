@@ -2717,33 +2717,33 @@ impl Gpui {
         self.child(card, mascot)
     }
 
-    pub fn image(&self, asset: &'static str, size: f32) -> Div {
+    pub fn image(&self, asset: &str, size: f32) -> Div {
         self.raster(asset, [size; 2], 0.0, false, None)
     }
 
-    pub fn rounded_image(&self, asset: &'static str, size: f32) -> Div {
+    pub fn rounded_image(&self, asset: &str, size: f32) -> Div {
         self.raster(asset, [size; 2], size / 2.0, false, None)
     }
 
-    pub fn rounded_image_with_radius(&self, asset: &'static str, size: f32, radius: f32) -> Div {
+    pub fn rounded_image_with_radius(&self, asset: &str, size: f32, radius: f32) -> Div {
         self.raster(asset, [size; 2], radius, false, None)
     }
 
-    pub fn raster_image(&self, asset: &'static str, size: f32, radius: f32) -> Div {
+    pub fn raster_image(&self, asset: &str, size: f32, radius: f32) -> Div {
         self.raster(asset, [size; 2], radius, false, None)
     }
 
-    pub fn animated_cover_image(&self, asset: &'static str, size: f32, radius: f32, id: u64) -> Div {
+    pub fn animated_cover_image(&self, asset: &str, size: f32, radius: f32, id: u64) -> Div {
         self.raster(asset, [size; 2], radius, true, Some(id))
     }
 
-    pub fn wide_image(&self, asset: &'static str, width: f32, height: f32) -> Div {
+    pub fn wide_image(&self, asset: &str, width: f32, height: f32) -> Div {
         self.raster(asset, [width, height], 0.0, false, None)
     }
 
     fn raster(
         &self,
-        asset: &'static str,
+        asset: &str,
         [width, height]: [f32; 2],
         radius: f32,
         cover: bool,
@@ -2769,8 +2769,9 @@ impl Gpui {
         }
         let mut img = Svg([0; 0x600]);
         let mut out = Div([0; 0x88]);
-        // SAFETY: the decoded builders construct and consume the host Img. The last
-        // argument is what the balance card passes there: its Location, or the App.
+        // SAFETY: the decoded builders construct and consume the host Img. The constructor copies the path into the
+        // Img's own image source, so the path only has to live for the call. The last argument is what the balance
+        // card passes there: its Location, or the App.
         unsafe {
             #[cfg(not(target_arch = "aarch64"))]
             {

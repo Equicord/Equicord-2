@@ -15,9 +15,9 @@ use crate::api::{rest, users};
 use crate::bridge;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::artwork;
-use crate::components::gpui::{Ask, Choice, Div, Gpui, MODAL_SIZE_MD, intern, interned, open_custom_view_modal};
+use crate::components::gpui::{Ask, Choice, Div, Gpui, MODAL_SIZE_MD, PoolFull, interned, open_custom_view_modal};
 #[cfg(any(windows, target_os = "macos"))]
-use crate::components::gpui::{ViewRefusal, redraw_view};
+use crate::components::gpui::{ViewRefusal, interned_asset, redraw_view};
 use crate::patches::relaunch;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::plugin_api::badges::recognition;
@@ -160,7 +160,9 @@ fn avatar(id: u64) -> Option<&'static str> {
                 crate::log(&format!("plugins: avatar {id} could not be downloaded"));
                 return settle(id, Avatar::Failed(std::time::Instant::now()));
             };
-            let path = intern(format!("equicord/avatars/{id}.png"));
+            let Ok(path) = interned_asset(&format!("equicord/avatars/{id}.png")) else {
+                return settle(id, Avatar::Failed(std::time::Instant::now()));
+            };
             artwork::add(path, Vec::leak(bytes));
             settle(id, Avatar::Ready(path));
             match redraw_view() {
@@ -287,7 +289,7 @@ fn reset_modal_plugin() {
     let Some(name) = *MODAL_PLUGIN.lock().unwrap_or_else(|err| err.into_inner()) else {
         return;
     };
-    reset_all(intern(format!("{name} defaults")));
+    reset_all(&format!("{name} defaults"));
 }
 
 fn open_link(url: &'static str) {
@@ -338,7 +340,7 @@ fn step(arg: &'static str) {
     });
 }
 
-fn reset_all(arg: &'static str) {
+fn reset_all(arg: &str) {
     let Some(plugin) = plugins::all()
         .into_iter()
         .find(|plugin| Some(plugin.name) == arg.strip_suffix(" defaults"))
@@ -413,7 +415,7 @@ fn info(name: &'static str) -> (&'static str, &'static str) {
     } else if plugin.restart_needed {
         message.push_str("\n\nChanges to this plugin need a restart.");
     }
-    (name, intern(message))
+    (name, interned(&message).unwrap_or(plugin.description))
 }
 
 fn row(g: &Gpui, gap: f32, justify: u8) -> Div {
@@ -436,7 +438,7 @@ pub(super) fn halves(g: &Gpui, left: Div, right: Div) -> Div {
     g.child(g.child(g.flex(g.div()), cell(left, 8)), cell(right, 24))
 }
 
-fn stat(g: &Gpui, label: &'static str, value: &'static str) -> Div {
+fn stat(g: &Gpui, label: &str, value: &str) -> Div {
     let section = g.style(g.stack(4.0), |style| style.put(style.layout.align_items, CENTER));
     g.child(
         g.child(section, g.text(label, 14.0, 600.0, TEXT)),
@@ -742,9 +744,9 @@ fn cached_tags(plugins: &[&'static Plugin]) -> &'static [Choice] {
     list
 }
 
-fn tile(g: &Gpui, sections: &[(&'static str, &'static str)]) -> Div {
+fn tile(g: &Gpui, sections: &[(&str, String)]) -> Div {
     let mut content = row(g, 10.0, SPACE_EVENLY);
-    for (i, &(label, value)) in sections.iter().enumerate() {
+    for (i, (label, value)) in sections.iter().enumerate() {
         if i > 0 {
             let divider = g.style(g.div(), |style| {
                 style.px::<1>(style.layout.size, 1.0);
@@ -999,11 +1001,11 @@ fn grid(
         visible.sort_by_key(|&i| !snap.favs.contains(snap.plugins[i].name));
     }
     let heading = if filtered {
-        intern(format!("{title} ({})", visible.len()))
+        format!("{title} ({})", visible.len())
     } else {
-        title
+        title.to_owned()
     };
-    page = g.child(page, g.text(heading, 16.0, 600.0, TEXT));
+    page = g.child(page, g.text(&heading, 16.0, 600.0, TEXT));
     if visible.is_empty() {
         return g.child(page, g.text("No plugins meet the search criteria.", 14.0, 0.0, MUTED));
     }
@@ -1214,6 +1216,23 @@ pub(crate) fn render_extension_node(
     render_extension_node_at(g, slot, owner, id, node, 0)
 }
 
+/// The one leaked copy of an extension control's id, kept apart from the capped id pool so controls shown once per
+/// message cannot crowd out every other id.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn intern_extension_token(text: String) -> &'static str {
+    static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    let mut texts = TEXTS.lock().unwrap_or_else(|error| error.into_inner());
+    let texts = texts.get_or_insert_default();
+    match texts.get(text.as_str()) {
+        Some(text) => text,
+        None => {
+            let text: &'static str = Box::leak(text.into_boxed_str());
+            texts.insert(text);
+            text
+        }
+    }
+}
+
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn render_extension_node_at(
     g: &Gpui,
@@ -1306,13 +1325,13 @@ fn render_extension_node_at(
                 Some("warn") => ("icons/Warning.svg", YELLOW),
                 _ => ("icons/CircleInformation.svg", LINK),
             };
-            let icon = node["icon"].as_str().map(|s| intern(s.to_owned())).unwrap_or(icon);
+            let icon = g.valid_icon(node).unwrap_or(icon);
             let content = g.rich_text(&[(text, None)], 12.0, color, |_| {});
             g.notice(icon, color, content)
         }
         "switch" => {
             let action = node["action"].as_str().unwrap_or("toggle");
-            let token = intern(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
+            let token = intern_extension_token(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
             let label = node["label"].as_str().unwrap_or_default();
             let desc = node["description"].as_str().unwrap_or_default();
             let value = node["value"].as_bool().unwrap_or(false);
@@ -1321,7 +1340,7 @@ fn render_extension_node_at(
         }
         "button" => {
             let action = node["action"].as_str().unwrap_or("click");
-            let token = intern(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
+            let token = intern_extension_token(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
             let raw_label = node["label"].as_str().unwrap_or_default().trim();
             let icon = g.valid_icon(node);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
@@ -1357,6 +1376,13 @@ fn render_extension_node_at(
             }
         }
         _ => g.div(),
+    }
+}
+
+fn node_token(plugin: &str, key: &str, action: &str, node: &Value) -> Result<&'static str, PoolFull> {
+    match node["id"].as_str().filter(|s| !s.is_empty()) {
+        Some(nid) => interned(&format!("{plugin}\x1f{key}\x1f{action}\x1f{nid}")),
+        None => interned(&format!("{plugin}\x1f{key}\x1f{action}")),
     }
 }
 
@@ -1447,7 +1473,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 Some("warn") => ("icons/Warning.svg", YELLOW),
                 _ => ("icons/CircleInformation.svg", LINK),
             };
-            let icon = node["icon"].as_str().map(|s| intern(s.to_owned())).unwrap_or(icon);
+            let icon = g.valid_icon(node).unwrap_or(icon);
             let content = g.rich_text(&[(text, None)], 13.0, color, |_| {});
             g.notice(icon, color, content)
         }
@@ -1455,14 +1481,12 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             let action = node["action"].as_str().unwrap_or_default();
             let value = node["value"].as_str().unwrap_or_default();
             let disabled = node["disabled"].as_bool().unwrap_or(false);
-            let placeholder = intern(node["placeholder"].as_str().unwrap_or_default().to_owned());
-            let token = match node["id"].as_str().filter(|s| !s.is_empty()) {
-                Some(nid) => intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{nid}")),
-                None => intern(format!("{plugin}\x1f{key}\x1f{action}")),
-            };
-            if disabled {
+            let placeholder =
+                crate::components::gpui::interned(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
+            let token = node_token(plugin, key, action, node);
+            let (false, Ok(token)) = (disabled, token) else {
                 return g.text(value, 13.0, 0.0, MUTED);
-            }
+            };
             let holder = || {
                 g.style(g.div(), |style| {
                     style.flex_grow(1.0);
@@ -1472,7 +1496,9 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED))
         }
         "select" => {
-            let id = intern(format!("{plugin}-{key}-{}", node["id"].as_str().unwrap_or("select")));
+            let Ok(id) = interned(&format!("{plugin}-{key}-{}", node["id"].as_str().unwrap_or("select"))) else {
+                return g.div();
+            };
             let action = node["action"].as_str().unwrap_or_default();
             let scalar_str = |v: &Value| -> Option<String> {
                 match v {
@@ -1489,17 +1515,17 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 .into_iter()
                 .flatten()
                 .filter_map(|opt| {
-                    let label = intern(opt["label"].as_str()?.to_owned());
+                    let label = interned(opt["label"].as_str()?).ok()?;
                     let val = scalar_str(&opt["value"])?;
                     Some(Choice {
                         label,
-                        value: intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{val}")),
+                        value: interned(&format!("{plugin}\x1f{key}\x1f{action}\x1f{val}")).ok()?,
                         icon: None,
                     })
                 })
                 .collect();
-            let current = intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{value}"));
-            let select = g.select(id, &choices, current, disabled, component_select);
+            let current = format!("{plugin}\x1f{key}\x1f{action}\x1f{value}");
+            let select = g.select(id, &choices, &current, disabled, component_select);
             if node["grow"].as_bool().unwrap_or(false) {
                 let holder = g.style(g.div(), |style| {
                     style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
@@ -1511,9 +1537,8 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
         }
         "switch" => {
             let action = node["action"].as_str().unwrap_or_default();
-            let token = match node["id"].as_str().filter(|s| !s.is_empty()) {
-                Some(nid) => intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{nid}")),
-                None => intern(format!("{plugin}\x1f{key}\x1f{action}")),
+            let Ok(token) = node_token(plugin, key, action, node) else {
+                return g.div();
             };
             let label = node["label"].as_str().unwrap_or_default();
             let desc = node["description"].as_str().unwrap_or_default();
@@ -1523,9 +1548,8 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
         }
         "button" => {
             let action = node["action"].as_str().unwrap_or_default();
-            let token = match node["id"].as_str().filter(|s| !s.is_empty()) {
-                Some(nid) => intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{nid}")),
-                None => intern(format!("{plugin}\x1f{key}\x1f{action}")),
+            let Ok(token) = node_token(plugin, key, action, node) else {
+                return g.div();
             };
             let raw_label = node["label"].as_str().unwrap_or_default().trim();
             let icon = g.valid_icon(node);
@@ -1575,7 +1599,7 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
         return match bridge::render_ui(plugin_name, short_key) {
             Some(tree) => render_ui_node(g, plugin_name, short_key, &tree, 0),
             None => g.text(
-                intern(format!("Enable {plugin_name} to configure this section.")),
+                &format!("Enable {plugin_name} to configure this section."),
                 13.0,
                 0.0,
                 MUTED,
@@ -1619,28 +1643,26 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
     let list = setting.choices.list();
     match setting.choices {
         Choices::Options(_) if list.len() > 3 => {
+            let Ok(id) = interned(&format!("setting-{}", setting.key)) else {
+                return content;
+            };
             let choices: Vec<Choice> = list
                 .iter()
                 .enumerate()
-                .map(|(index, choice)| Choice {
-                    label: choice.label,
-                    value: intern(format!("{} {index}", setting.key)),
-                    icon: None,
+                .filter_map(|(index, choice)| {
+                    Some(Choice {
+                        label: choice.label,
+                        value: interned(&format!("{} {index}", setting.key)).ok()?,
+                        icon: None,
+                    })
                 })
                 .collect();
             let current = list
                 .iter()
-                .enumerate()
-                .find(|(_, choice)| choice.value.is(&value))
-                .map(|(index, _)| intern(format!("{} {index}", setting.key)))
-                .unwrap_or("");
-            let select = g.select(
-                intern(format!("setting-{}", setting.key)),
-                &choices,
-                current,
-                false,
-                choose,
-            );
+                .position(|choice| choice.value.is(&value))
+                .map(|index| format!("{} {index}", setting.key))
+                .unwrap_or_default();
+            let select = g.select(id, &choices, &current, false, choose);
             return g.child(content, select);
         }
         Choices::Options(_) => {
@@ -1649,7 +1671,9 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
             });
             for (index, choice) in list.iter().enumerate() {
                 let variant = if choice.value.is(&value) { PRIMARY } else { SECONDARY };
-                let arg = intern(format!("{} {index}", setting.key));
+                let Ok(arg) = interned(&format!("{} {index}", setting.key)) else {
+                    continue;
+                };
                 controls = g.child(controls, g.button_for(g.div(), arg, choice.label, variant, choose));
             }
             return g.child(content, controls);
@@ -1660,7 +1684,9 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
             });
             for (index, choice) in list.iter().enumerate() {
                 let variant = if choice.value.is(&value) { PRIMARY } else { SECONDARY };
-                let arg = intern(format!("{} {index}", setting.key));
+                let Ok(arg) = interned(&format!("{} {index}", setting.key)) else {
+                    continue;
+                };
                 marks = g.child(marks, g.button_for(g.div(), arg, choice.label, variant, choose));
             }
             content = g.child(content, marks);
@@ -1677,16 +1703,9 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
             } else {
                 fine = g.child(fine, g.text(&format!("Current: {current_str}"), 12.0, 0.0, MUTED));
             }
-            fine = g.child(
-                fine,
-                g.button_for(
-                    g.div(),
-                    intern(format!("{} reset", setting.key)),
-                    "Reset",
-                    SECONDARY,
-                    reset,
-                ),
-            );
+            if let Ok(id) = interned(&format!("{} reset", setting.key)) {
+                fine = g.child(fine, g.button_for(g.div(), id, "Reset", SECONDARY, reset));
+            }
             return g.child(content, fine);
         }
         _ => {}
@@ -1698,14 +1717,9 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
         (_, Value::String(text)) => (text.clone(), false),
         (_, other) => (other.as_f64().unwrap_or_default().to_string(), true),
     };
-    let button = |label, action: &str, click| {
-        g.button_for(
-            g.div(),
-            intern(format!("{} {action}", setting.key)),
-            label,
-            SECONDARY,
-            click,
-        )
+    let button = |label, action: &str, click| match interned(&format!("{} {action}", setting.key)) {
+        Ok(id) => g.button_for(g.div(), id, label, SECONDARY, click),
+        Err(_) => g.div(),
     };
     let input = || {
         g.style(g.div(), |style| {
@@ -1802,14 +1816,15 @@ pub(crate) fn modal(g: &Gpui, name: &'static str) -> Div {
             });
             let pill = match image {
                 Some(image) => {
-                    let id = intern(format!("{name}-author-{}", author.id));
+                    let id = interned(&format!("{name}-author-{}", author.id));
                     let refused = REFUSED
                         .lock()
                         .unwrap_or_else(|err| err.into_inner())
                         .contains(&author.id);
-                    let image = match (!refused)
-                        .then(|| g.profile_button(|| g.div(), id, author.name, author.id))
-                        .flatten()
+                    let image = match id
+                        .ok()
+                        .filter(|_| !refused)
+                        .and_then(|id| g.profile_button(|| g.div(), id, author.name, author.id))
                     {
                         Some(button) => overlay(g, button, image),
                         None => image,
@@ -1839,10 +1854,10 @@ pub(crate) fn modal(g: &Gpui, name: &'static str) -> Div {
     let footer = if plugin.userplugin {
         g.div()
     } else {
-        let source_url = intern(format!("{REPO_URL}/search?q={}", plugin.name));
+        let source_url = interned(&format!("{REPO_URL}/search?q={}", plugin.name)).ok();
         g.rich_text(
             &[
-                ("View Source on GitHub", Some(source_url)),
+                ("View Source on GitHub", source_url),
                 (" • ", None),
                 ("Equicord Repository", Some(REPO_URL)),
             ],
@@ -1874,14 +1889,9 @@ pub(crate) fn modal(g: &Gpui, name: &'static str) -> Div {
             false,
             &RESET_MODAL_ASK,
         )
-        .unwrap_or_else(|| {
-            g.button_for(
-                row(g, 0.0, START),
-                intern(format!("{name} defaults")),
-                "Reset Settings",
-                DANGER,
-                reset_all,
-            )
+        .unwrap_or_else(|| match interned(&format!("{name} defaults")) {
+            Ok(id) => g.button_for(row(g, 0.0, START), id, "Reset Settings", DANGER, reset_all),
+            Err(_) => row(g, 0.0, START),
         });
     g.child(g.child(g.child(body, settings), reset), footer)
 }
@@ -1932,10 +1942,12 @@ fn ui_elements_modal(g: &Gpui, _title: &'static str) -> Div {
         }
         let any_icon = owners.iter().any(|(_, icon, _)| icon.is_some());
         for (owner, icon, visible) in owners {
-            let token = intern(format!("{slot}\x1f{owner}"));
+            let Ok(token) = interned(&format!("{slot}\x1f{owner}")) else {
+                continue;
+            };
             let mut label = row(g, 16.0, START);
             if let Some(icon) = icon {
-                label = g.child(label, g.hover_icon(intern(icon.to_owned()), 20.0, TEXT, TEXT));
+                label = g.child(label, g.hover_icon(icon, 20.0, TEXT, TEXT));
             } else if any_icon {
                 label = g.child(label, g.style(g.div(), |style| style.px::<2>(style.layout.size, 20.0)));
             }
@@ -2001,7 +2013,7 @@ pub fn render(g: &Gpui) -> Div {
             .collect();
         (flags, favs)
     });
-    let count = |n: usize| intern(n.to_string());
+    let count = |n: usize| n.to_string();
     let mut stock_total = 0usize;
     let mut enabled = 0usize;
     let mut user = 0usize;

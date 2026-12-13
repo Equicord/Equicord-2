@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::components::artwork;
 use crate::utils::arm64::{self, Addressing, Ins};
 use crate::utils::image::{Image, Survivors, choose};
+pub use crate::utils::intern::PoolFull;
 use crate::utils::leaked_text;
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 pub use intern::{intern, interned, interned_asset};

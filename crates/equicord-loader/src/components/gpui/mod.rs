@@ -86,6 +86,22 @@ static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const
 static BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_for as *const c_void);
 static HEADER_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_header_dismiss as *const c_void);
 
+fn owned_arg(arg: &str) -> [usize; 2] {
+    let arg: &mut str = Box::leak(arg.into());
+    [arg.as_ptr() as usize, arg.len()]
+}
+
+unsafe extern "C" fn drop_owned_arg(action: *mut c_void) {
+    // SAFETY: the action of an owning callback is its handler and the pointer and length `owned_arg` leaked, and
+    // Phoenix drops the action once.
+    unsafe {
+        let [_, arg, len] = action.cast::<[usize; 3]>().read();
+        drop(Box::from_raw(
+            core::ptr::slice_from_raw_parts_mut(arg as *mut u8, len) as *mut str
+        ));
+    }
+}
+
 unsafe extern "C-unwind" fn on_switch(
     action: *const [usize; 3],
     checked: bool,

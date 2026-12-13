@@ -189,7 +189,7 @@ fn on_modal_button(token: &'static str) {
     dispatch_modal_action(token, None);
 }
 
-fn on_modal_click(token: &'static str, _app: *mut c_void) {
+fn on_modal_click(token: &str, _app: *mut c_void) {
     dispatch_modal_action(token, None);
 }
 
@@ -494,7 +494,7 @@ fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> Div {
         div = g.hover_background(div, HOVER_PILL);
     }
     if let Some(action) = node["action"].as_str().filter(|s| !s.is_empty()) {
-        div = g.attach_left_click(div, intern(action.to_owned()), on_modal_click);
+        div = g.attach_left_click_owned(div, action, on_modal_click);
     }
     div
 }

@@ -425,22 +425,25 @@ unsafe extern "C-unwind" fn on_menu_click(action: *const MenuAction, _window: *m
 
 fn callback_for(target: &str, owner: &str, id: &str, label: &str, value: Option<&str>) -> *const RcMenuCallback {
     #[allow(clippy::type_complexity)]
-    static CACHE: Mutex<Option<HashMap<(String, String, String, String, Option<String>), usize>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<HashMap<(String, String, String, Option<String>), usize>>> = Mutex::new(None);
     let key = (
         target.to_owned(),
         owner.to_owned(),
         id.to_owned(),
-        label.to_owned(),
         value.map(str::to_owned),
     );
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if let Some(&ptr) = map.get(&key) {
         let cb = ptr as *mut RcMenuCallback;
-        // SAFETY: cb is a leaked RcMenuCallback owned for process lifetime.
+        // SAFETY: cb is a leaked RcMenuCallback owned for process lifetime, and menus are built and clicked on the
+        // one UI thread, so nothing reads its action while the label is replaced.
         unsafe {
             if (*cb).strong < (1usize << 30) {
                 (*cb).strong = 1usize << 40;
+            }
+            if (*cb).action.label != label {
+                (*cb).action.label = label.to_owned();
             }
         }
         return ptr as *const RcMenuCallback;

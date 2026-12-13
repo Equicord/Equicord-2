@@ -1115,6 +1115,19 @@ mod tests {
     }
 
     #[test]
+    fn a_badge_item_frees_its_own_argument_when_phoenix_drops_it() {
+        let [text, len] = leaked_text::leak(&badge_arg(PRISM, "", 0));
+        let mut data = [text, len];
+        // SAFETY: the data is a live leaked argument, as in the items we build.
+        assert_eq!(unsafe { item_arg(&data) }, "390884143749136386\x1f\x1f0");
+        leaked_text::take_freed();
+        let drop = CLICK.drop.unwrap();
+        // SAFETY: Phoenix drops the closure data of an item once, as here.
+        unsafe { drop((&raw mut data).cast()) };
+        assert_eq!(leaked_text::take_freed(), [[text, len]]);
+    }
+
+    #[test]
     fn a_badge_click_names_its_own_profile_after_the_slot_is_reused() {
         let mut profiles = Profiles::new();
         let slot = profiles.slot(PRISM, "1");

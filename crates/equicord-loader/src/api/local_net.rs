@@ -68,11 +68,12 @@ impl LoopbackScheme {
     }
 }
 
-#[derive(Debug)]
-enum LoopbackError {
+enum LoopbackError<'a> {
     Scheme,
-    Host,
-    Port,
+    Userinfo(&'a str),
+    Bracket(&'a str),
+    Host(&'a str),
+    Port(&'a str),
 }
 
 struct LoopbackAuthority<'a> {
@@ -90,10 +91,16 @@ impl LoopbackAuthority<'_> {
     }
 }
 
-fn parse_loopback_authority(authority: &str, scheme: LoopbackScheme) -> Result<LoopbackAuthority<'_>, LoopbackError> {
+fn parse_loopback_authority(
+    authority: &str,
+    scheme: LoopbackScheme,
+) -> Result<LoopbackAuthority<'_>, LoopbackError<'_>> {
+    if authority.contains('@') {
+        return Err(LoopbackError::Userinfo(authority));
+    }
     let (host, after_host, ipv6) = match authority.strip_prefix('[') {
         Some(bracketed) => {
-            let (host, after_host) = bracketed.split_once(']').ok_or(LoopbackError::Host)?;
+            let (host, after_host) = bracketed.split_once(']').ok_or(LoopbackError::Bracket(authority))?;
             (host, after_host, true)
         }
         None if scheme.takes_bare_ipv6_loopback() && authority.starts_with("::1:") => {
@@ -111,22 +118,22 @@ fn parse_loopback_authority(authority: &str, scheme: LoopbackScheme) -> Result<L
         host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
     };
     if !loopback {
-        return Err(LoopbackError::Host);
+        return Err(LoopbackError::Host(authority));
     }
     let port = match after_host {
         "" => None,
         _ => {
-            let digits = after_host.strip_prefix(':').ok_or(LoopbackError::Host)?;
+            let digits = after_host.strip_prefix(':').ok_or(LoopbackError::Bracket(authority))?;
             if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(LoopbackError::Port);
+                return Err(LoopbackError::Port(authority));
             }
-            Some(digits.parse().map_err(|_| LoopbackError::Port)?)
+            Some(digits.parse().map_err(|_| LoopbackError::Port(authority))?)
         }
     };
     Ok(LoopbackAuthority { host, port })
 }
 
-fn parse_loopback_url(url: &str, scheme: LoopbackScheme) -> Result<(LoopbackAuthority<'_>, &str), LoopbackError> {
+fn parse_loopback_url(url: &str, scheme: LoopbackScheme) -> Result<(LoopbackAuthority<'_>, &str), LoopbackError<'_>> {
     let after_scheme = url.strip_prefix(scheme.prefix()).ok_or(LoopbackError::Scheme)?;
     let (authority, rest) = after_scheme.split_at(after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len()));
     Ok((parse_loopback_authority(authority, scheme)?, rest))
@@ -137,13 +144,14 @@ pub fn is_loopback_http_url(url: &str) -> bool {
 }
 
 fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), String> {
-    let (authority, rest) = parse_loopback_url(url.trim(), LoopbackScheme::Ws).map_err(|error| {
-        match error {
-            LoopbackError::Scheme => "localSocket only supports ws://localhost, ws://127.0.0.1 or ws://[::1] URLs",
-            LoopbackError::Host => "localSocket refuses non-localhost hosts",
-            LoopbackError::Port => "invalid port number",
+    let (authority, rest) = parse_loopback_url(url.trim(), LoopbackScheme::Ws).map_err(|error| match error {
+        LoopbackError::Scheme => {
+            "localSocket only supports ws://localhost, ws://127.0.0.1 or ws://[::1] URLs".to_owned()
         }
-        .to_owned()
+        LoopbackError::Userinfo(authority) => format!("localSocket refuses a user name or password in {authority}"),
+        LoopbackError::Bracket(authority) => format!("localSocket found a malformed IPv6 address in {authority}"),
+        LoopbackError::Host(authority) => format!("localSocket refuses the non-localhost host {authority}"),
+        LoopbackError::Port(authority) => format!("invalid port number in {authority}"),
     })?;
     let path = if rest.is_empty() { "/" } else { rest };
     if !path.starts_with('/') || path.chars().any(|c| c.is_whitespace() || c.is_ascii_control()) {
@@ -656,12 +664,30 @@ mod tests {
                 "http://localhost:8080/",
                 "localSocket only supports ws://localhost, ws://127.0.0.1 or ws://[::1] URLs",
             ),
-            ("ws://127.0.0.1:1@example.com:8080/", "invalid port number"),
-            ("ws://::2:8080/", "localSocket refuses non-localhost hosts"),
-            ("ws://::1:8080@evil.test/", "invalid port number"),
-            ("ws://::1/", "localSocket refuses non-localhost hosts"),
-            ("ws://localhost:+8080/", "invalid port number"),
-            ("ws://8.8.8.8:8080/", "localSocket refuses non-localhost hosts"),
+            (
+                "ws://127.0.0.1:1@example.com:8080/",
+                "localSocket refuses a user name or password in 127.0.0.1:1@example.com:8080",
+            ),
+            ("ws://::2:8080/", "localSocket refuses the non-localhost host ::2:8080"),
+            (
+                "ws://::1:8080@evil.test/",
+                "localSocket refuses a user name or password in ::1:8080@evil.test",
+            ),
+            ("ws://::1/", "localSocket refuses the non-localhost host ::1"),
+            (
+                "ws://[::1:8080/",
+                "localSocket found a malformed IPv6 address in [::1:8080",
+            ),
+            (
+                "ws://[::1]x:8080/",
+                "localSocket found a malformed IPv6 address in [::1]x:8080",
+            ),
+            ("ws://localhost:99999/", "invalid port number in localhost:99999"),
+            ("ws://localhost:+8080/", "invalid port number in localhost:+8080"),
+            (
+                "ws://8.8.8.8:8080/",
+                "localSocket refuses the non-localhost host 8.8.8.8:8080",
+            ),
             ("ws://localhost/", "port is required in local ws URL"),
             ("ws://localhost:0/", "port must be >= 1"),
         ] {

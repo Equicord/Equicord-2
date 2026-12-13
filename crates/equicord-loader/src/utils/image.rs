@@ -1011,17 +1011,22 @@ impl Image {
     }
 
     fn refs(&self, kind: Reference, target: usize) -> Vec<usize> {
-        let mut out = Vec::new();
+        self.refs_where(kind, target, usize::MAX, |_| true)
+    }
+
+    fn refs_where(&self, kind: Reference, target: usize, max: usize, keep: impl Fn(usize) -> bool) -> Vec<usize> {
         if self.code.is_none() {
+            let mut out = Vec::new();
             self.scan(kind, |site, to| {
-                if to == target {
+                if to == target && keep(site) {
                     out.push(site);
                 }
             });
+            out.truncate(max);
             return out;
         }
         let Some(rva) = target.checked_sub(self.base).filter(|&rva| rva < self.size) else {
-            return out;
+            return Vec::new();
         };
         let (query, slot) = match kind {
             Reference::Load => (Query::Lea(rva as u32), &self.index.loads),
@@ -1029,7 +1034,7 @@ impl Image {
             Reference::Indirect => (Query::Indirect(rva as u32), &self.index.indirect),
         };
         if let Some(hits) = self.recall(&query) {
-            return hits;
+            return hits.into_iter().filter(|&site| keep(site)).take(max).collect();
         }
         let table = {
             let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1054,14 +1059,14 @@ impl Image {
             }
         };
         let from = table.partition_point(|&entry| entry >> 32 < rva as u64);
-        out.extend(
-            table[from..]
-                .iter()
-                .take_while(|&&entry| entry >> 32 == rva as u64)
-                .map(|&entry| self.base + (entry as u32) as usize),
-        );
-        self.remember(query, &out);
-        out
+        let to = table.partition_point(|&entry| entry >> 32 <= rva as u64);
+        let sites = table[from..to].iter().map(|&entry| self.base + (entry as u32) as usize);
+        if to - from > max {
+            return sites.filter(|&site| keep(site)).take(max).collect();
+        }
+        let all: Vec<usize> = sites.collect();
+        self.remember(query, &all);
+        all.into_iter().filter(|&site| keep(site)).collect()
     }
 
     // Every `lea reg, [rip + disp]` whose effective address is `target`. On arm64 every `adr`, and
@@ -1073,11 +1078,6 @@ impl Image {
     #[allow(dead_code)]
     pub fn call_refs(&self, target: usize) -> Vec<usize> {
         self.refs(Reference::Call, target)
-    }
-
-    // Every x86 `call [rip + disp]` and `jmp [rip + disp]` that reads its target from `slot`.
-    fn indirect_refs(&self, slot: usize) -> Vec<usize> {
-        self.refs(Reference::Indirect, slot)
     }
 
     #[allow(dead_code)]
@@ -1422,12 +1422,18 @@ impl Image {
 
     #[allow(dead_code)]
     pub fn call_refs_within(&self, target: usize, limit: u32) -> Bounded {
-        self.bounded(Query::CallsOver, target, limit, || self.call_refs(target))
+        self.bounded(Query::CallsOver, target, limit, |max| {
+            self.refs_where(Reference::Call, target, max, |_| true)
+        })
     }
 
     #[allow(dead_code)]
     pub fn callers_within(&self, target: usize, limit: u32) -> Bounded {
-        self.bounded(Query::CallersOver, target, limit, || self.callers(target))
+        self.bounded(Query::CallersOver, target, limit, |max| {
+            let mut sites = self.refs_where(Reference::Call, target, max, |_| true);
+            sites.extend(self.slot_sites(target, Branch::Call, max - sites.len()));
+            sites
+        })
     }
 
     #[allow(dead_code)]
@@ -1443,7 +1449,7 @@ impl Image {
         over: fn(u32, u32) -> Query,
         target: usize,
         limit: u32,
-        sites: impl FnOnce() -> Vec<usize>,
+        sites: impl FnOnce(usize) -> Vec<usize>,
     ) -> Bounded {
         let limit_sites = limit as usize;
         let over = target
@@ -1457,12 +1463,11 @@ impl Image {
         {
             return Bounded::Over;
         }
-        let mut sites = sites();
+        let mut sites = sites(limit_sites + 1);
         if sites.len() <= limit_sites {
             return Bounded::Within(sites);
         }
         if let Some(over) = over {
-            sites.truncate(limit_sites + 1);
             sites.sort_unstable();
             self.remember(over, &sites);
         }
@@ -1472,16 +1477,25 @@ impl Image {
     // Sorted x86 sites that branch to `target` through a pointer slot holding it, none on arm64.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn through_slots(&self, target: usize, branch: Branch) -> Vec<usize> {
-        if self.arm64 {
-            return Vec::new();
-        }
-        let mut sites: Vec<usize> = self
-            .pointer_refs(target)
-            .into_iter()
-            .flat_map(|slot| self.indirect_refs(slot))
-            .filter(|&site| self.slot_branch(site, branch).is_some())
-            .collect();
+        let mut sites = self.slot_sites(target, branch, usize::MAX);
         sites.sort_unstable();
+        sites
+    }
+
+    fn slot_sites(&self, target: usize, branch: Branch, max: usize) -> Vec<usize> {
+        let mut sites = Vec::new();
+        if self.arm64 {
+            return sites;
+        }
+        for slot in self.pointer_refs(target) {
+            let left = max - sites.len();
+            if left == 0 {
+                break;
+            }
+            sites.extend(self.refs_where(Reference::Indirect, slot, left, |site| {
+                self.slot_branch(site, branch).is_some()
+            }));
+        }
         sites
     }
 
@@ -2058,7 +2072,10 @@ mod tests {
         put_indirect(&mut first, 0x1200, 0x25);
         let image = loaded(&mut first);
         let (slot, target) = (image.base + 0x2208, image.base + 0x2100);
-        assert_eq!(image.indirect_refs(slot), [image.base + 0x1100, image.base + 0x1200]);
+        assert_eq!(
+            image.refs(super::Reference::Indirect, slot),
+            [image.base + 0x1100, image.base + 0x1200]
+        );
         assert_eq!(image.callers(target), [image.base + 0x1100]);
         let saved = image.snapshot().unwrap();
 
@@ -2121,6 +2138,20 @@ mod tests {
             image.call_refs_within(image.base + 0x2100, 2),
             Bounded::Within(vec![image.base + 0x1100, image.base + 0x1200])
         );
+    }
+
+    #[test]
+    fn a_query_past_its_limit_keeps_only_the_proof_and_not_every_site() {
+        use super::{Bounded, Query};
+        let mut memory = amd64_image(0x2100);
+        for at in [0x1100, 0x1200, 0x1300] {
+            put_call(&mut memory, at);
+        }
+        let image = loaded(&mut memory);
+        assert_eq!(image.call_refs_within(image.base + 0x2100, 1), Bounded::Over);
+        let answers = image.index.answers.lock().unwrap();
+        assert!(!answers.known.contains_key(&Query::Call(0x2100)));
+        assert_eq!(answers.known[&Query::CallsOver(0x2100, 1)].hits, [0x1100, 0x1200]);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use iced_x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
-use super::locate::{calls, functions_referencing, read_u32, x86_code};
+use super::locate::{OUTSIDE_DIRECT_AND_SLOT_CALLS, functions_referencing, read_u32, x86_code};
 use crate::api::{SharedString, settings_model};
 use crate::components::gpui::locate::{Base, abi, field_load};
 use crate::components::gpui::{self, Gpui};
@@ -13,7 +13,7 @@ use crate::components::gpui::{self, Gpui};
 use crate::utils::arguments::forwards;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
-use crate::utils::image::Image;
+use crate::utils::image::{Callees, Image};
 
 const EXPANDED_WINDOW: usize = 0x20;
 const LONGEST_X86: usize = 15;
@@ -122,19 +122,6 @@ fn unique(found: BTreeSet<usize>, what: &str) -> Result<usize, String> {
     }
 }
 
-fn callees(image: &Image, function: usize) -> Vec<usize> {
-    image
-        .function_bounds(function)
-        .map(|(start, end)| {
-            calls(image, start, end)
-                .into_iter()
-                .map(|(_, at)| at)
-                .filter(|&at| at < start || at >= end)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn locate_expanded(
     image: &Image,
     simple_view: usize,
@@ -143,7 +130,7 @@ fn locate_expanded(
     state_size: usize,
 ) -> Result<usize, String> {
     let (start, end) = image.function_bounds(simple_view).ok_or("simple view has no bounds")?;
-    let sites = calls(image, start, end);
+    let sites = image.branches(start, end, Callees::DIRECT_AND_SLOT_CALLS);
     let layout_at = sites
         .iter()
         .position(|&(_, target)| target == layout)
@@ -171,7 +158,8 @@ fn locate_expanded(
 }
 
 fn locate_state_size(image: &Image, start: usize, end: usize) -> Result<usize, String> {
-    let sizes: BTreeSet<usize> = calls(image, start, end)
+    let sizes: BTreeSet<usize> = image
+        .branches(start, end, Callees::DIRECT_AND_SLOT_CALLS)
         .into_iter()
         .filter_map(|(_, target)| box_size(image, target))
         .collect();
@@ -345,7 +333,10 @@ fn locate_adapter(image: &Image, message: &[u8]) -> Result<usize, String> {
             .filter(|&caller| {
                 let mut reached = vec![caller];
                 for _ in 0..3 {
-                    reached = reached.into_iter().flat_map(|at| callees(image, at)).collect();
+                    reached = reached
+                        .into_iter()
+                        .flat_map(|at| image.callees(at, OUTSIDE_DIRECT_AND_SLOT_CALLS))
+                        .collect();
                 }
                 callers.iter().any(|other| *other != caller && reached.contains(other))
             })
@@ -366,8 +357,11 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
     )?;
     let simple_view = unique(functions_referencing(image, b"csp-simple-view"), "simple view")?;
     let advanced_page = unique(functions_referencing(image, b"csp-advanced"), "advanced page")?;
-    let sv_calls = callees(image, simple_view);
-    let adv_calls: BTreeSet<usize> = callees(image, advanced_page).into_iter().collect();
+    let sv_calls = image.callees(simple_view, OUTSIDE_DIRECT_AND_SLOT_CALLS);
+    let adv_calls: BTreeSet<usize> = image
+        .callees(advanced_page, OUTSIDE_DIRECT_AND_SLOT_CALLS)
+        .into_iter()
+        .collect();
     let layout_idx = sv_calls
         .iter()
         .position(|&at| at == simple_view_layout)
@@ -398,7 +392,8 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
         .ok_or("AdvancedPermissions: no box_pool.rs make_mut")?;
     let click = locate_click(image).ok();
     let drop_slow = unique(
-        callees(image, make_mut)
+        image
+            .callees(make_mut, OUTSIDE_DIRECT_AND_SLOT_CALLS)
             .into_iter()
             .filter(|&at| {
                 let callers = image.callers(at).len();
@@ -416,17 +411,17 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
                     && image
                         .function_bounds(at)
                         .is_some_and(|(s, e)| (0x30..0x80).contains(&(e - s)))
-                    && !callees(image, at).is_empty()
+                    && !image.callees(at, OUTSIDE_DIRECT_AND_SLOT_CALLS).is_empty()
                     && returns
             })
             .collect(),
         "Rc drop_slow",
     )?;
 
-    let svl_calls = callees(image, simple_view_layout);
-    let ah_calls = callees(image, advanced_header);
+    let svl_calls = image.callees(simple_view_layout, OUTSIDE_DIRECT_AND_SLOT_CALLS);
+    let ah_calls = image.callees(advanced_header, OUTSIDE_DIRECT_AND_SLOT_CALLS);
     // Newer builds build the icon props in two calls before the icon push.
-    let split = if ah_calls.get(12) == Some(&svl_calls[0]) { 0 } else { 2 };
+    let split = if ah_calls.get(12) == svl_calls.first() { 0 } else { 2 };
     if svl_calls.len() < 11 || ah_calls.len() < 14 + split {
         return Err("AdvancedPermissions: unexpected call list length".to_owned());
     }

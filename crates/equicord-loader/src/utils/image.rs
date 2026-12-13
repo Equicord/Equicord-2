@@ -1982,27 +1982,54 @@ mod tests {
     }
 
     #[test]
-    fn indirect_refs_match_a_full_pass_over_the_code() {
+    fn slot_branches_are_found_up_to_the_last_offset_of_the_code() {
+        let mut memory = amd64_image(0x2100);
+        put_indirect(&mut memory, 0x1100, 0x15);
+        put_indirect(&mut memory, 0x1200, 0x25);
+        put_indirect(&mut memory, 0x1ffa, 0x15);
+        memory[0x1300..0x1302].copy_from_slice(&[0xFF, 0x15]);
+        memory[0x1302..0x1306].copy_from_slice(&(0x2300 - 0x1306i32).to_le_bytes());
+        let image = loaded(&mut memory);
+        let target = image.base + 0x2100;
+        let at = |offsets: &[usize]| offsets.iter().map(|&offset| image.base + offset).collect::<Vec<_>>();
+        assert_eq!(
+            image.through_slots(target, super::Branch::CallOrJump),
+            at(&[0x1100, 0x1200, 0x1ffa])
+        );
+        assert_eq!(image.through_slots(target, super::Branch::Call), at(&[0x1100, 0x1ffa]));
+        assert_eq!(image.callers(target), at(&[0x1100, 0x1ffa]));
+    }
+
+    #[test]
+    fn slot_branches_match_a_full_pass_over_the_code() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
-            let sibling = image.functions_at_column(b"build_expiry.rs", 49)[0].0;
+            let &(sibling, _) = image
+                .functions_at_column(b"build_expiry.rs", 49)
+                .first()
+                .unwrap_or_else(|| panic!("{variable}: no function at build_expiry.rs column 49"));
             let slots = image.pointer_refs(sibling);
-            let code = image.code().unwrap();
-            let bytes = code.read(code.base, code.size).unwrap();
-            let full_pass: Vec<usize> = (0..bytes.len() - 6)
-                .filter(|&at| bytes[at] == 0xFF && matches!(bytes[at + 1], 0x15 | 0x25))
-                .filter(|&at| {
-                    let rel = i32::from_le_bytes(bytes[at + 2..at + 6].try_into().unwrap());
+            let code = image.code().unwrap_or_else(|| panic!("{variable}: no code section"));
+            let bytes = code
+                .read(code.base, code.size)
+                .unwrap_or_else(|| panic!("{variable}: code section unreadable"));
+            let full_pass: Vec<usize> = bytes
+                .windows(6)
+                .enumerate()
+                .filter(|(_, window)| window[0] == 0xFF && matches!(window[1], 0x15 | 0x25))
+                .filter(|&(at, window)| {
+                    let rel = i32::from_le_bytes([window[2], window[3], window[4], window[5]]);
                     slots.contains(&(code.base + at + 6).wrapping_add(rel as usize))
                 })
-                .map(|at| code.base + at)
+                .map(|(at, _)| code.base + at)
                 .collect();
-            let indexed: Vec<usize> = slots.iter().flat_map(|&slot| image.indirect_refs(slot)).collect();
-            assert_eq!(indexed, full_pass, "{variable}");
-            let through_got = full_pass.iter().any(|&at| image.read(at, 2) == Some(&[0xFF, 0x15][..]));
-            assert_eq!(through_got, variable == "EQUICORD_TEST_ELF", "{variable}");
+            assert_eq!(
+                image.through_slots(sibling, super::Branch::CallOrJump),
+                full_pass,
+                "{variable}"
+            );
         }
     }
 

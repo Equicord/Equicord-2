@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 
 use super::gpui::{
-    Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, close_view_modal, intern,
+    Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, close_view_modal, interned,
     open_custom_view_modal, redraw_view, set_view_modal_meta,
 };
 
@@ -213,7 +213,7 @@ fn emit_modal_close(closed: Option<ActivePluginModal>) {
 
 pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, body: Value, footer: Vec<Value>) -> bool {
     let modal_size = parse_size(size);
-    let title_static = intern(title.clone());
+    let shown_title = title.clone();
     let prev = ACTIVE_MODAL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -226,7 +226,7 @@ pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, bo
         });
     emit_modal_close(prev);
     Gpui::reset_scroll_boxes();
-    if !open_custom_view_modal(title_static, modal_size, render_active_modal) {
+    if !open_custom_view_modal(shown_title, modal_size, render_active_modal) {
         *ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return false;
     }
@@ -261,7 +261,7 @@ pub fn update_custom(
     if let Some(f) = footer {
         active.footer = f;
     }
-    let next_title = intern(active.title.clone());
+    let next_title = active.title.clone();
     let next_size = active.size;
     drop(guard);
     set_view_modal_meta(next_title, Some(next_size));
@@ -327,7 +327,7 @@ pub fn open_scrollable_alert(title: String, message: String) -> bool {
         "variant": "primary",
         "action": "__eq_close__",
     })];
-    let title_static = intern(title.clone());
+    let shown_title = title.clone();
     let prev = ACTIVE_MODAL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -340,7 +340,7 @@ pub fn open_scrollable_alert(title: String, message: String) -> bool {
         });
     emit_modal_close(prev);
     Gpui::reset_scroll_boxes();
-    if !open_custom_view_modal(title_static, MODAL_SIZE_LG, render_active_modal) {
+    if !open_custom_view_modal(shown_title, MODAL_SIZE_LG, render_active_modal) {
         *ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return false;
     }
@@ -381,7 +381,7 @@ pub fn open_scrollable_confirm(id: u64, owner: String, title: String, message: S
             "action": "__eq_confirm__",
         }),
     ];
-    let title_static = intern(title.clone());
+    let shown_title = title.clone();
     let prev = ACTIVE_MODAL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -394,7 +394,7 @@ pub fn open_scrollable_confirm(id: u64, owner: String, title: String, message: S
         });
     emit_modal_close(prev);
     Gpui::reset_scroll_boxes();
-    if !open_custom_view_modal(title_static, MODAL_SIZE_LG, render_active_modal) {
+    if !open_custom_view_modal(shown_title, MODAL_SIZE_LG, render_active_modal) {
         *ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return false;
     }
@@ -499,7 +499,7 @@ fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> Div {
     div
 }
 
-fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
+fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
     if depth >= MAX_NODE_DEPTH {
         return g.div();
     }
@@ -528,7 +528,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
             }
             stack = apply_box_style(g, stack, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_node(g, modal_id, child, depth + 1));
+                stack = g.child(stack, render_node(g, child, depth + 1));
             }
             stack
         }
@@ -558,15 +558,14 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
             });
             container = apply_box_style(g, container, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_node(g, modal_id, child, depth + 1));
+                container = g.child(container, render_node(g, child, depth + 1));
             }
             container
         }
         "scroll" => {
-            let id = intern(format!(
-                "modal-scroll-{modal_id}-{}",
-                node["id"].as_str().unwrap_or("main")
-            ));
+            let Ok(id) = interned(&format!("modal-scroll-{}", node["id"].as_str().unwrap_or("main"))) else {
+                return g.div();
+            };
             let gap = node["gap"].as_f64().unwrap_or(4.0) as f32;
             let mut inner = g.stack(gap);
             inner = g.style(inner, |style| {
@@ -583,7 +582,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
                 }
             });
             for child in node["children"].as_array().into_iter().flatten() {
-                inner = g.child(inner, render_node(g, modal_id, child, depth + 1));
+                inner = g.child(inner, render_node(g, child, depth + 1));
             }
             let height = node["height"].as_f64().map(|v| v as f32);
             let max_height = node["maxHeight"].as_f64().map(|v| v as f32);
@@ -604,7 +603,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
             });
             for item in node["items"].as_array().into_iter().flatten() {
                 let item_id = item["id"].as_str().unwrap_or_default();
-                let label = intern(item["label"].as_str().unwrap_or(item_id).to_owned());
+                let label = item["label"].as_str().unwrap_or(item_id);
                 let is_active = item_id == active_id;
                 let text_color = if is_active { BRAND } else { MUTED };
                 let tab_text = g.text(label, 14.0, if is_active { 600.0 } else { 500.0 }, text_color);
@@ -626,8 +625,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
                 if !is_active {
                     tab = g.hover_background(tab, HOVER_PILL);
                 }
-                let tok = intern(format!("{action_prefix}:{item_id}"));
-                tab = g.attach_left_click(tab, tok, on_modal_click);
+                tab = g.attach_left_click_owned(tab, &format!("{action_prefix}:{item_id}"), on_modal_click);
                 bar = g.child(bar, tab);
             }
             bar
@@ -639,7 +637,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
             let mut container = g.card(gap, padding, SURFACE, bordered);
             container = apply_box_style(g, container, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_node(g, modal_id, child, depth + 1));
+                container = g.child(container, render_node(g, child, depth + 1));
             }
             container
         }
@@ -718,7 +716,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
         }
         "avatar" => {
             let uid: u64 = node["userId"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let name = intern(node["name"].as_str().unwrap_or("?").to_owned());
+            let name = node["name"].as_str().unwrap_or("?");
             let px = node["size"].as_f64().unwrap_or(36.0) as f32;
             let mana_size: u8 = if px <= 18.0 {
                 0
@@ -732,17 +730,17 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
                 4
             };
             if uid != 0
+                && let Ok(name) = interned(name)
                 && let Some(av) = g.native_avatar(uid, name, mana_size)
             {
                 return g.style(av, |style| style.flex_shrink(0.0));
             }
             // Fallback circular initial badge when user is not cached in Phoenix's user store.
-            let initial = intern(
-                name.chars()
-                    .next()
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_else(|| "?".to_owned()),
-            );
+            let initial = name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_owned());
             let bg = parse_color(node["fallbackColor"].as_str(), BRAND);
             let circle = g.style(g.flex(g.div()), |style| {
                 style.put(style.layout.align_items, CENTER);
@@ -752,7 +750,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
                 style.flex_shrink(0.0);
                 style.background(bg);
             });
-            g.child(circle, g.text(initial, (px * 0.44).max(10.0), 700.0, TEXT))
+            g.child(circle, g.text(&initial, (px * 0.44).max(10.0), 700.0, TEXT))
         }
         "perm_icon" => {
             let allowed = node["state"].as_str() != Some("denied");
@@ -775,11 +773,9 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
             g.child(box_div, g.hover_icon(icon_path, 14.0, color, color))
         }
         "info_icon" => {
-            let tooltip = intern(node["tooltip"].as_str().unwrap_or_default().to_owned());
-            let id = intern(format!("info-{modal_id}-{}", node["id"].as_str().unwrap_or(tooltip)));
-            if tooltip.is_empty() {
-                g.hover_icon("icons/CircleInformation.svg", 16.0, MUTED, TEXT)
-            } else {
+            let tooltip = node["tooltip"].as_str().unwrap_or_default();
+            let id = interned(&format!("info-{}", node["id"].as_str().unwrap_or(tooltip)));
+            if let (false, Ok(id)) = (tooltip.is_empty(), id) {
                 g.slot_icon_button(
                     id,
                     tooltip,
@@ -792,6 +788,8 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
                     None,
                     on_noop_button,
                 )
+            } else {
+                g.hover_icon("icons/CircleInformation.svg", 16.0, MUTED, TEXT)
             }
         }
         "icon" => {
@@ -804,7 +802,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
             }
         }
         "image" => {
-            let src = intern(node["src"].as_str().unwrap_or_default().to_owned());
+            let src = node["src"].as_str().unwrap_or_default();
             let size = node["size"].as_f64().unwrap_or(48.0) as f32;
             let radius = node["radius"].as_f64().unwrap_or(8.0) as f32;
             if src.is_empty() {
@@ -820,16 +818,19 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
                 Some("warn") => ("icons/Warning.svg", YELLOW),
                 _ => ("icons/CircleInformation.svg", LINK),
             };
-            let icon = node["icon"].as_str().map(|s| intern(s.to_owned())).unwrap_or(icon);
+            let icon = g.valid_icon(node).unwrap_or(icon);
             let content = g.rich_text(&[(text, None)], 13.0, color, |_| {});
             g.notice(icon, color, content)
         }
         "input" => {
             let action = node["action"].as_str().unwrap_or("input");
             let value = node["value"].as_str().unwrap_or_default();
-            let placeholder = intern(node["placeholder"].as_str().unwrap_or_default().to_owned());
+            let placeholder =
+                crate::components::gpui::interned(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
             let field_id = node["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(action);
-            let token = intern(format!("modal-{modal_id}-{field_id}\x1f{action}"));
+            let Ok(token) = interned(&format!("modal-{field_id}\x1f{action}")) else {
+                return g.text(value, 13.0, 0.0, MUTED);
+            };
             let holder = || {
                 g.style(g.div(), |style| {
                     style.flex_grow(1.0);
@@ -839,7 +840,9 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
                 .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED))
         }
         "button" => {
-            let action = intern(node["action"].as_str().unwrap_or("click").to_owned());
+            let Ok(action) = interned(node["action"].as_str().unwrap_or("click")) else {
+                return g.div();
+            };
             let label = node["label"].as_str().unwrap_or_default();
             let variant = parse_variant(node["variant"].as_str());
             let size = match node["size"].as_str() {
@@ -863,11 +866,6 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
     let Some(modal) = snapshot else {
         return g.div();
     };
-    let modal_id = match modal.mode {
-        ModalMode::Custom { id, .. } | ModalMode::ScrollableConfirm { id, .. } => id,
-        ModalMode::ScrollableAlert => 0,
-    };
-
     let min_width: Option<f32> = match modal.size {
         MODAL_SIZE_XL => Some(740.0),
         MODAL_SIZE_LG => Some(620.0),
@@ -882,7 +880,7 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
         });
     }
 
-    let body_div = render_node(g, modal_id, &modal.body, 0);
+    let body_div = render_node(g, &modal.body, 0);
     root = g.child(root, body_div);
 
     if !modal.footer.is_empty() {
@@ -896,8 +894,10 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
             style.put(style.layout.border_color + 4, DIVIDER);
         });
         for btn in &modal.footer {
-            let action = intern(btn["action"].as_str().unwrap_or("click").to_owned());
-            let label = intern(btn["label"].as_str().unwrap_or_default().to_owned());
+            let Ok(action) = interned(btn["action"].as_str().unwrap_or("click")) else {
+                continue;
+            };
+            let label = btn["label"].as_str().unwrap_or_default();
             let variant = parse_variant(btn["variant"].as_str());
             let disabled = btn["disabled"].as_bool().unwrap_or(false);
             let icon = g.valid_icon(btn);

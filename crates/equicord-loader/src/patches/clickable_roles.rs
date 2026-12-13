@@ -14,6 +14,7 @@ use crate::components::gpui::{self, Div, Gpui, MODAL_SIZE_SM, open_custom_view_m
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
+use crate::utils::leaked_text;
 
 const MESSAGE_TYPES: [&[u8]; 2] = [
     b"discord_desktop_profile_view::roles::RolesMsg",
@@ -63,13 +64,13 @@ struct TypeId(u64, u64);
 
 #[repr(C)]
 struct AnyVtable {
-    drop: extern "C" fn(*mut u8),
+    drop: unsafe extern "C" fn(*mut u8),
     size: usize,
     align: usize,
     type_id: extern "C" fn(*const u8) -> TypeId,
 }
 
-extern "C" fn drop_message(_: *mut u8) {}
+unsafe extern "C" fn drop_message(_: *mut u8) {}
 
 extern "C" fn message_type(_: *const u8) -> TypeId {
     TypeId(0x4571_7569_636f_7264, 0x436c_6963_6b52_6f6c)
@@ -86,15 +87,9 @@ extern "C" fn decoration_type(_: *const u8) -> TypeId {
     TypeId(0x4571_7569_636f_7264, 0x4d65_6d62_6572_4465)
 }
 
-extern "C" fn drop_decoration(click: *mut u8) {
-    // SAFETY: a decoration's Rc holds the pointer and length `make_decoration_clickable` leaked, and Phoenix
-    // drops it once.
-    unsafe {
-        let [text, len] = click.cast::<[usize; 2]>().read();
-        drop(Box::from_raw(
-            std::ptr::slice_from_raw_parts_mut(text as *mut u8, len) as *mut str
-        ));
-    }
+unsafe extern "C" fn drop_decoration(click: *mut u8) {
+    // SAFETY: a decoration's Rc holds the text `make_decoration_clickable` leaked, and Phoenix drops it once.
+    unsafe { leaked_text::free(click.cast::<[usize; 2]>().read()) }
 }
 
 static DECORATION: AnyVtable = AnyVtable {
@@ -241,30 +236,37 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
 }
 
 pub fn make_decoration_clickable(node: &mut usize, click: &str) {
-    make_clickable(node, &DECORATION, || {
-        let click: &mut str = Box::leak(click.into());
-        [click.as_ptr() as u64, click.len() as u64]
-    });
+    make_clickable(node, &DECORATION, || leaked_text::leak(click));
 }
 
-fn make_clickable(node: &mut usize, message: &'static AnyVtable, words: impl FnOnce() -> [u64; 2]) {
+fn make_clickable(node: &mut usize, message: &'static AnyVtable, words: impl FnOnce() -> [usize; 2]) {
     let Some(click) = CLICK.get() else { return };
-    // SAFETY: make_mut is leyline's `Rc::make_mut` for an element and returns the element; the click
-    // message is an `Option<Rc<dyn Any>>` at `field`, and Phoenix frees our Rc with its own allocator.
-    unsafe {
+    // SAFETY: make_mut is leyline's `Rc::make_mut` for an element and returns the element, and the click message is
+    // an `Option<Rc<dyn Any>>` at `field`. Phoenix frees the Rc `fill` puts there with the allocator it is given.
+    let field = unsafe {
         let make_mut: extern "C" fn(*mut usize) -> *mut u8 = std::mem::transmute(click.make_mut);
-        let field = make_mut(node).add(click.field).cast::<[usize; 2]>();
-        if (*field)[0] != 0 {
-            return;
-        }
-        let rc = gpui::allocate(8, 32).cast::<u64>();
-        if rc.is_null() {
-            return;
-        }
-        let [first, second] = words();
-        rc.cast::<[u64; 4]>().write([1, 1, first, second]);
-        field.write([rc as usize, message as *const AnyVtable as usize]);
+        &mut *make_mut(node).add(click.field).cast::<[usize; 2]>()
+    };
+    fill(field, message, || gpui::allocate(8, 32), words);
+}
+
+fn fill(
+    field: &mut [usize; 2],
+    message: &'static AnyVtable,
+    allocate: impl FnOnce() -> *mut u8,
+    words: impl FnOnce() -> [usize; 2],
+) {
+    if field[0] != 0 {
+        return;
     }
+    let rc = allocate().cast::<[usize; 4]>();
+    if rc.is_null() {
+        return;
+    }
+    let [first, second] = words();
+    // SAFETY: `allocate` returned 32 bytes aligned to 8, which become `Rc<dyn Any>` with two words of data.
+    unsafe { rc.write([1, 1, first, second]) };
+    *field = [rc as usize, message as *const AnyVtable as usize];
 }
 
 extern "C-unwind" fn pill_detour(a: usize, b: usize, role: *const u64, d: usize, e: usize, f: usize) -> usize {
@@ -277,7 +279,7 @@ extern "C-unwind" fn pill_detour(a: usize, b: usize, role: *const u64, d: usize,
         // SAFETY: the pill builder formats "role-{}" from the role it borrows, whose id comes first.
         let role = unsafe { role.read() };
         if crate::plugin_api::extensions::is_snowflake(guild) && crate::plugin_api::extensions::is_snowflake(role) {
-            make_clickable(&mut node, &MESSAGE, || [guild, role]);
+            make_clickable(&mut node, &MESSAGE, || [guild as usize, role as usize]);
         }
     }
     node
@@ -314,7 +316,7 @@ extern "C-unwind" fn row_detour(out: *mut usize, scale: f32, captures: *const *c
         };
         let guild = crate::plugin_api::extensions::live_context().guild_id;
         if crate::plugin_api::extensions::is_snowflake(guild) && *out != 0 {
-            make_clickable(&mut *out, &MESSAGE, || [guild, role]);
+            make_clickable(&mut *out, &MESSAGE, || [guild as usize, role as usize]);
         }
     }
     ret
@@ -674,15 +676,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_node_left_alone_takes_no_click_payload() {
-        let mut node = 0;
+    fn a_taken_click_field_or_a_failed_allocation_takes_no_payload() {
         let mut taken = false;
-        make_clickable(&mut node, &DECORATION, || {
+        let mut field = [7, 0];
+        fill(
+            &mut field,
+            &DECORATION,
+            || unreachable!(),
+            || {
+                taken = true;
+                [0, 0]
+            },
+        );
+        assert_eq!(field, [7, 0]);
+        let mut field = [0, 0];
+        fill(&mut field, &DECORATION, std::ptr::null_mut, || {
             taken = true;
             [0, 0]
         });
+        assert_eq!(field, [0, 0]);
         assert!(!taken);
-        assert_eq!(node, 0);
+    }
+
+    #[test]
+    fn a_decoration_click_owns_its_payload_until_phoenix_drops_it() {
+        let mut rc = Box::new([0usize; 4]);
+        let mut field = [0, 0];
+        fill(
+            &mut field,
+            &DECORATION,
+            || rc.as_mut_ptr().cast(),
+            || leaked_text::leak("{\"userId\":\"390884143749136386\"}"),
+        );
+        assert_eq!(field, [rc.as_ptr() as usize, &DECORATION as *const AnyVtable as usize]);
+        assert_eq!(rc[..2], [1, 1]);
+        // SAFETY: the Rc data holds the text `fill` took, which lives until the drop below.
+        let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(rc[2] as *const u8, rc[3])) };
+        assert_eq!(text, "{\"userId\":\"390884143749136386\"}");
+        let freed = leaked_text::freed();
+        // SAFETY: Phoenix drops the data of the Rc once, as here.
+        unsafe { (DECORATION.drop)(rc[2..].as_mut_ptr().cast()) };
+        assert_eq!(leaked_text::freed(), freed + 1);
     }
 
     #[test]

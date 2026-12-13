@@ -425,9 +425,17 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
     state.guilds.insert(gid.to_owned(), compact(&summary));
 }
 
+fn member_user_id(member: &Value) -> Option<&str> {
+    member
+        .get("user")
+        .and_then(|u| u.get("id"))
+        .or_else(|| member.get("user_id"))
+        .and_then(Value::as_str)
+}
+
 fn put_self_member(members: &mut Vec<Value>, me: Value) {
-    let me_id = me.get("user").and_then(|u| u.get("id")).and_then(Value::as_str);
-    members.retain(|m| m.get("user").and_then(|u| u.get("id")).and_then(Value::as_str) != me_id);
+    let me_id = member_user_id(&me).map(str::to_owned);
+    members.retain(|m| member_user_id(m) != me_id.as_deref());
     members.insert(0, me);
     members.truncate(MAX_GUILD_MEMBERS);
 }
@@ -1571,6 +1579,32 @@ mod tests {
             json!([
                 { "user": { "id": "390884143749136386", "username": "prism" }, "roles": ["6000"] },
                 { "user": { "id": "1", "username": "nobody" }, "roles": [] }
+            ])
+        );
+        reset();
+    }
+
+    #[test]
+    fn a_self_member_listed_by_user_id_alone_is_not_kept_twice() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest(
+            "READY",
+            &json!({
+                "user": { "id": "390884143749136386", "username": "prism" },
+                "guilds": [{ "id": "5000", "members": [
+                    { "user_id": "390884143749136386", "roles": ["6001"] },
+                    { "user_id": "1", "roles": [] }
+                ] }],
+                "merged_members": [[{ "user_id": "390884143749136386", "roles": ["6000"] }]]
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            query("guild", "5000", "")["members"],
+            json!([
+                { "user_id": "390884143749136386", "user": { "id": "390884143749136386" }, "roles": ["6000"] },
+                { "user_id": "1", "roles": [] }
             ])
         );
         reset();

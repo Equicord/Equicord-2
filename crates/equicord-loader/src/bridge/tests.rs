@@ -4522,6 +4522,34 @@ fn show_hidden_channels_follows_a_held_role_gaining_and_losing_administrator() {
 }
 
 #[test]
+fn show_hidden_channels_forgets_a_voice_channel_the_filter_skips_on_update() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    settings_model::put("plugins.ShowHiddenChannels.channelFilter", json!(2));
+    rig.builtin("ShowHiddenChannels");
+    let mut voice = shc_channel("7000", vec![shc_everyone_denied()]);
+    voice["type"] = json!(2);
+    let mut guild = shc_guild(SHC_OTHER, vec![voice.clone()]);
+    guild["voice_states"] = json!([{ "user_id": SHC_OTHER, "channel_id": "7000" }]);
+    let ready = shc_ready(guild, Some(&[SHC_STAFF]));
+    assert_eq!(
+        shc_dispatch(&mut rig, "READY", &ready)["guilds"][0]["channels"][0]["name"],
+        "🔒-ticket"
+    );
+    assert!(shc_fetch_cancelled(&mut rig, "7000"));
+    shc_after(
+        &mut rig,
+        "VOICE_STATE_UPDATE",
+        &json!({ "guild_id": SHC_GUILD, "user_id": SHC_OTHER, "channel_id": null }),
+    );
+    voice["permission_overwrites"] = json!([shc_everyone_denied(), shc_overwrite(SHC_STAFF, SHC_ROLE, SHC_VIEW, "0")]);
+    assert_eq!(shc_dispatch(&mut rig, "CHANNEL_UPDATE", &voice)["name"], "ticket");
+    assert!(!shc_fetch_cancelled(&mut rig, "7000"));
+    settings_model::put("plugins.ShowHiddenChannels.channelFilter", json!(0));
+    shc_done();
+}
+
+#[test]
 fn batch4_plus_reacts_search_cancel_friend_and_voice_chat_utils() {
     let mut rig = Rig::new();
     static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());

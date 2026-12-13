@@ -185,6 +185,21 @@ function isPrivateChannel(type: unknown): boolean {
     return type === 1 || type === 3;
 }
 
+function passesChannelFilter(ch: Record<string, any>, occupiedChannels?: Set<string>): boolean {
+    if (!ch || isPrivateChannel(ch.type) || !Array.isArray(ch.permission_overwrites)) return false;
+    const isVoice = isVoiceChannel(ch.type);
+    const filter = Number(settings.store.channelFilter) || ChannelFilter.All;
+    if (filter === ChannelFilter.VoiceChannels) return isVoice;
+    if (filter === ChannelFilter.VoiceChannelsWithUsers) {
+        if (!isVoice) return false;
+        const chId = String(ch.id ?? "");
+        return occupiedChannels
+            ? occupiedChannels.has(chId)
+            : stores.voiceChannelUsers(chId).length > 0;
+    }
+    return true;
+}
+
 function revealChannel(
     ch: Record<string, any>,
     guildId?: string,
@@ -192,20 +207,12 @@ function revealChannel(
     guild?: Record<string, any>,
     selfId?: string,
 ): boolean {
-    if (!ch || isPrivateChannel(ch.type) || !Array.isArray(ch.permission_overwrites)) return false;
-    const isVoice = isVoiceChannel(ch.type);
-    const filter = Number(settings.store.channelFilter) || ChannelFilter.All;
-    if (filter === ChannelFilter.VoiceChannels && !isVoice) return false;
-    if (filter === ChannelFilter.VoiceChannelsWithUsers) {
-        if (!isVoice) return false;
-        const chId = String(ch.id ?? "");
-        const hasUsers = occupiedChannels
-            ? occupiedChannels.has(chId)
-            : stores.voiceChannelUsers(chId).length > 0;
-        if (!hasUsers) return false;
+    const id = String(ch?.id ?? "");
+    if (!passesChannelFilter(ch, occupiedChannels)) {
+        if (id) hiddenChannels.delete(id);
+        return false;
     }
 
-    const id = String(ch.id ?? "");
     const gId = String(guildId ?? guild?.id ?? ch.guild_id ?? "");
     const gObj = guild ?? (gId ? stores.guild(gId) : undefined);
 

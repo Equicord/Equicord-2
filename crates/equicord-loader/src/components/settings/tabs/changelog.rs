@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 
 use super::REPO_URL;
 use crate::api::rest;
-use crate::components::gpui::interned;
 use crate::components::gpui::{Ask, Div, Gpui, SharedString};
 use crate::plugin_api::notifications;
 use crate::{home, log, plugins};
@@ -445,7 +444,9 @@ pub fn render(g: &Gpui) -> Div {
         })
     };
     let commit = |commit: &Commit, scope: Option<&str>| {
-        let target = interned(&format!("{}\x1f{}", scope.unwrap_or("recent"), commit.url)).ok();
+        let target = super::LOG_IDS
+            .get(&format!("{}\x1f{}", scope.unwrap_or("recent"), commit.url))
+            .ok();
         let header = g.rich_text(&[(&commit.short, target), (&commit.by, None)], 12.0, LINK, link);
         let card = g.child(g.card(4.0, 12.0, SURFACE, true), header);
         g.child(card, g.text(&commit.message, 14.0, 0.0, TEXT))
@@ -601,9 +602,9 @@ pub fn render(g: &Gpui) -> Div {
                 meta.push_str(&format!(" • {} new {unit}", log.plugins.len()));
             }
             let (Ok(title_id), Ok(toggle_id), Ok(clear_id)) = (
-                interned(&format!("title\x1f{}", log.id)),
-                interned(&format!("toggle\x1f{}", log.id)),
-                interned(&format!("{} clear", log.id)),
+                super::LOG_IDS.get(&format!("title\x1f{}", log.id)),
+                super::LOG_IDS.get(&format!("toggle\x1f{}", log.id)),
+                super::LOG_IDS.get(&format!("{} clear", log.id)),
             ) else {
                 continue;
             };

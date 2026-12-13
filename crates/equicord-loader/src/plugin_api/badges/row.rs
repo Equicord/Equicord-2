@@ -909,7 +909,7 @@ fn special_modal(
     g.child(body, g.button(centered(g, 0.0), button, 0, click))
 }
 
-fn donor_modal(g: &Gpui, title: &'static str) -> Div {
+fn donor_modal(g: &Gpui, title: &str) -> Div {
     let images = [(DONOR_EMOJIS[0], 64.0), (DONOR_EMOJIS[1], 64.0)];
     if title == "Equicord Donor" {
         special_modal(
@@ -936,7 +936,7 @@ fn donor_modal(g: &Gpui, title: &'static str) -> Div {
     }
 }
 
-fn translator_modal(g: &Gpui, _: &'static str) -> Div {
+fn translator_modal(g: &Gpui, _: &str) -> Div {
     special_modal(
         g,
         &[("https://badge.equicord.org/translator.png", 96.0)],
@@ -946,7 +946,7 @@ fn translator_modal(g: &Gpui, _: &'static str) -> Div {
     )
 }
 
-fn contributor_modal(g: &Gpui, name: &'static str) -> Div {
+fn contributor_modal(g: &Gpui, name: &str) -> Div {
     let user = MODAL_USER.load(Ordering::Relaxed);
     let mut authored: Vec<_> = plugins::all()
         .into_iter()
@@ -957,7 +957,10 @@ fn contributor_modal(g: &Gpui, name: &'static str) -> Div {
         style.put(style.layout.align_items, 4u8);
         style.px::<2>(style.layout.gap, 12.0);
     });
-    if let Some(avatar) = g.native_avatar(user, name, 4) {
+    if let Some(avatar) = gpui::interned(name)
+        .ok()
+        .and_then(|name| g.native_avatar(user, name, 4))
+    {
         header = g.child(header, avatar);
     }
     header = g.child(header, g.text(name, 20.0, 700.0, TEXT));

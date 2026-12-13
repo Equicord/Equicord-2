@@ -261,7 +261,7 @@ fn dismiss_for_modal() -> bool {
     true
 }
 
-fn notification_log(g: &Gpui, _: &'static str) -> Div {
+fn notification_log(g: &Gpui, _: &str) -> Div {
     dismiss_for_modal();
     let entries = notifications::log_entries();
     let Some(entries) = entries.as_array() else {
@@ -287,17 +287,17 @@ fn notification_log(g: &Gpui, _: &'static str) -> Div {
     g.child(body, g.menu_scroll(log, "toolbox-notification-log", 420.0))
 }
 
-fn manage_themes(g: &Gpui, _: &'static str) -> Div {
+fn manage_themes(g: &Gpui, _: &str) -> Div {
     dismiss_for_modal();
     g.menu_scroll(theme_settings::render(g), "toolbox-theme-settings", 480.0)
 }
 
-fn manage_plugins(g: &Gpui, _: &'static str) -> Div {
+fn manage_plugins(g: &Gpui, _: &str) -> Div {
     dismiss_for_modal();
     g.menu_scroll(plugin_settings::render(g), "toolbox-plugin-settings", 480.0)
 }
 
-fn open_settings(g: &Gpui, name: &'static str) -> Div {
+fn open_settings(g: &Gpui, name: &str) -> Div {
     dismiss_for_modal();
     g.menu_scroll(plugin_settings::modal(g, name), "toolbox-plugin-details", 480.0)
 }
@@ -392,7 +392,7 @@ fn plugin_menu(g: &Gpui, enabled: &[&'static Plugin], selected: Option<&str>) ->
     }
 }
 
-fn heading(g: &Gpui, label: &'static str) -> Div {
+fn heading(g: &Gpui, label: &str) -> Div {
     let heading = g.style(g.flex(g.div()), |style| {
         style.px::<1>(style.layout.size + 8, ROW_HEIGHT);
         style.px::<1>(style.layout.padding + 24, 8.0);

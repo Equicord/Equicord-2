@@ -110,7 +110,7 @@ fn open_add_theme_url() {
     }
 }
 
-fn url_modal(g: &Gpui, _: &'static str) -> Div {
+fn url_modal(g: &Gpui, _: &str) -> Div {
     let draft = NEW_LINK.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let panel = g.child(g.stack(10.0), g.text("Theme URL", 14.0, 600.0, CARD_TEXT));
     let Some(input) = g.text_input(

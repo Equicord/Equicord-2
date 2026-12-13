@@ -155,7 +155,7 @@ fn delete_notification(id: &'static str, _: *mut c_void) {
     let _ = redraw_view();
 }
 
-fn notification_log_modal(g: &Gpui, _: &'static str) -> Div {
+fn notification_log_modal(g: &Gpui, _: &str) -> Div {
     let entries = notifications::log_entries();
     let list = entries.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let actions = g.style(g.flex(g.div()), |style| style.px::<2>(style.layout.gap, 8.0));
@@ -293,7 +293,7 @@ fn notification_settings(g: &Gpui) -> Div {
     )
 }
 
-fn notification_settings_modal(g: &Gpui, _: &'static str) -> Div {
+fn notification_settings_modal(g: &Gpui, _: &str) -> Div {
     notification_settings(g)
 }
 

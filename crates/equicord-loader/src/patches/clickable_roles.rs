@@ -528,7 +528,7 @@ fn open(guild: u64, role: u64) {
     });
 }
 
-fn render(g: &Gpui, _: &'static str) -> Div {
+fn render(g: &Gpui, _: &str) -> Div {
     const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
     const MUTED: [f32; 4] = [0.63, 0.06, 0.65, 1.0];
     let row = |gap: f32| {

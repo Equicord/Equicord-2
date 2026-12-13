@@ -858,7 +858,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
     }
 }
 
-fn render_active_modal(g: &Gpui, _title: &'static str) -> Div {
+fn render_active_modal(g: &Gpui, _title: &str) -> Div {
     let snapshot = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(modal) = snapshot else {
         return g.div();

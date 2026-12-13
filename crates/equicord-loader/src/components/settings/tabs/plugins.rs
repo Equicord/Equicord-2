@@ -219,7 +219,7 @@ fn overlay(g: &Gpui, button: Div, icon: Div) -> Div {
     g.child(g.child(area, button), icon)
 }
 
-fn chip(g: &Gpui, text: &'static str) -> Div {
+fn chip(g: &Gpui, text: &str) -> Div {
     let chip = g.style(g.flex(g.div()), |style| {
         style.px::<4>(style.layout.padding, 4.0);
         style.px::<1>(style.layout.padding + 8, 10.0);
@@ -1743,11 +1743,11 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
 }
 
 // The body of Phoenix's modal for a plugin, laid out like Equicord's PluginModal.
-pub(crate) fn modal(g: &Gpui, name: &'static str) -> Div {
-    *MODAL_PLUGIN.lock().unwrap_or_else(|err| err.into_inner()) = Some(name);
+pub(crate) fn modal(g: &Gpui, name: &str) -> Div {
     let Some(plugin) = plugins::all().into_iter().find(|plugin| plugin.name == name) else {
         return g.div();
     };
+    *MODAL_PLUGIN.lock().unwrap_or_else(|err| err.into_inner()) = Some(plugin.name);
     let mut about = g.child(g.stack(8.0), g.text(plugin.description, 16.0, 0.0, TEXT));
     if plugin.required {
         about = g.child(about, g.text("This plugin is required.", 14.0, 0.0, MUTED));
@@ -1907,7 +1907,7 @@ fn toggle_ui_element(token: &'static str, visible: bool) {
     }
 }
 
-fn ui_elements_modal(g: &Gpui, _title: &'static str) -> Div {
+fn ui_elements_modal(g: &Gpui, _title: &str) -> Div {
     let entries = crate::plugin_api::extensions::all_entries();
     let sections = [
         (

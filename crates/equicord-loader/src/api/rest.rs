@@ -2893,11 +2893,10 @@ mod native {
 
     // Bytes is {vtable, ptr, len, data}; its vtable drop is at +0x20.
     pub unsafe fn take_bytes(bytes: *mut u64) -> String {
-        let [vtable, ptr, len] = [*bytes, *bytes.add(1), *bytes.add(2)].map(|word| word as usize);
+        let [vtable, ptr, len, data] = [*bytes, *bytes.add(1), *bytes.add(2), *bytes.add(3)].map(|word| word as usize);
         let text = String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, len)).into_owned();
-        let drop: extern "C-unwind" fn(*mut u64, usize, usize) =
-            std::mem::transmute(*((vtable + 0x20) as *const usize));
-        drop(bytes.add(3), ptr, len);
+        let drop: extern "C-unwind" fn(usize, usize, usize) = std::mem::transmute(*((vtable + 0x20) as *const usize));
+        drop(data, ptr, len);
         text
     }
 
@@ -3412,6 +3411,22 @@ mod tests {
         assert!(ran.load(std::sync::atomic::Ordering::Acquire));
         super::native::settle(None, Err("the request failed".to_owned()));
     }
+
+    #[test]
+    fn take_bytes_hands_the_data_word_itself_to_the_vtable_drop() {
+        static DROPPED: std::sync::Mutex<Vec<[usize; 3]>> = std::sync::Mutex::new(Vec::new());
+        extern "C-unwind" fn record(data: usize, ptr: usize, len: usize) {
+            DROPPED.lock().unwrap().push([data, ptr, len]);
+        }
+        let vtable = [0, 0, 0, 0, record as *const () as usize];
+        let text = b"{\"id\":\"390884143749136386\",\"username\":\"prism\"}";
+        let mut bytes = [vtable.as_ptr() as u64, text.as_ptr() as u64, text.len() as u64, 0x5150];
+        // SAFETY: the Bytes points at a live slice and its vtable drop only records its arguments.
+        let taken = unsafe { super::native::take_bytes(bytes.as_mut_ptr()) };
+        assert_eq!(taken.as_bytes(), text);
+        assert_eq!(*DROPPED.lock().unwrap(), [[0x5150, text.as_ptr() as usize, text.len()]]);
+    }
+
     #[cfg(windows)]
     use std::ffi::c_void;
 

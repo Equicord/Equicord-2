@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use iced_x86::{MemorySize, Mnemonic, OpKind, Register};
 
 use super::locate::{
-    address_loads, external_callees_of, functions_referencing, last_external_b, lea_sites_in, read_u32, x86_body,
-    x86_code, x86_entry, BL_CALLS,
+    BL_CALLS, address_loads, external_callees_of, functions_referencing, last_external_b, lea_sites_in, read_u32,
+    x86_body, x86_code, x86_entry,
 };
 use crate::api::settings_model;
 use crate::utils::arm64::{self, Ins};
@@ -167,12 +167,12 @@ pub fn locate_alt_krisp_switch(image: &Image) -> Result<AltKrispSwitchTargets, S
         };
         for (_, vt) in address_loads(image, cs, ce) {
             // Closure vtable slot 4 (+0x20) is `FnMut::call_mut`.
-            if let Some(call_mut) = image.slot(vt + 32, Slots::InImage) {
-                if image.function_bounds(call_mut).is_some() {
-                    let target = follow_wrapper_tail_b(image, call_mut);
-                    if image.callees(target, BL_CALLS).iter().any(|f| voice_fns.contains(f)) {
-                        switch_handlers.push((target, target == call_mut));
-                    }
+            if let Some(call_mut) = image.slot(vt + 32, Slots::InImage)
+                && image.function_bounds(call_mut).is_some()
+            {
+                let target = follow_wrapper_tail_b(image, call_mut);
+                if image.callees(target, BL_CALLS).iter().any(|f| voice_fns.contains(f)) {
+                    switch_handlers.push((target, target == call_mut));
                 }
             }
         }

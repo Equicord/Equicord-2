@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::Mnemonic;
 
-use super::locate::{functions_referencing, x86_code, x86_entry, BL_CALLS};
+use super::locate::{BL_CALLS, functions_referencing, x86_code, x86_entry};
 use crate::api::settings_model;
 use crate::utils::hook::Hook;
 use crate::utils::image::{Arm64Jumps, Arm64Rule, Callees, Image, Reach, Slots};
@@ -189,29 +189,29 @@ pub fn install(image: &Image) -> Vec<String> {
                     std::mem::forget(ha);
                     std::mem::forget(hb);
                     let mut extra = String::new();
-                    if let Some(cv) = targets.calls_visibility_update {
-                        if let Ok(hc) = unsafe {
+                    if let Some(cv) = targets.calls_visibility_update
+                        && let Ok(hc) = unsafe {
                             Hook::install(
                                 cv,
                                 calls_visibility_update_detour as *const () as usize,
                                 &CALLS_VIS_TRAMP,
                             )
-                        } {
-                            std::mem::forget(hc);
-                            extra.push_str(&format!(", calls_vis={:#x}", cv - image.base));
                         }
+                    {
+                        std::mem::forget(hc);
+                        extra.push_str(&format!(", calls_vis={:#x}", cv - image.base));
                     }
-                    if let Some(vp) = targets.video_policy_set_app_visible {
-                        if let Ok(hv) = unsafe {
+                    if let Some(vp) = targets.video_policy_set_app_visible
+                        && let Ok(hv) = unsafe {
                             Hook::install(
                                 vp,
                                 video_policy_set_app_visible_detour as *const () as usize,
                                 &VIDEO_POLICY_VIS_TRAMP,
                             )
-                        } {
-                            std::mem::forget(hv);
-                            extra.push_str(&format!(", video_policy={:#x}", vp - image.base));
                         }
+                    {
+                        std::mem::forget(hv);
+                        extra.push_str(&format!(", video_policy={:#x}", vp - image.base));
                     }
                     lines.push(format!(
                         "NeverPausePreviews: hooked set_app_visible at {:#x} and set_window_visible at {:#x}{extra}",

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::{Mnemonic, OpKind, Register};
 
-use super::locate::{external_callees_of, functions_referencing, read_u32, x86_code, x86_entry, OUTSIDE_CALLS};
+use super::locate::{OUTSIDE_CALLS, external_callees_of, functions_referencing, read_u32, x86_code, x86_entry};
 use crate::api::settings_model;
 use crate::utils::arguments::{self, Abi};
 use crate::utils::arm64::{self, Ins};
@@ -359,7 +359,7 @@ core::arch::global_asm!(
 );
 
 #[cfg(target_arch = "aarch64")]
-extern "C" {
+unsafe extern "C" {
     fn eq_no_mosaic_entry();
     fn eq_call_no_mosaic_tramp(
         tramp: usize,
@@ -371,7 +371,7 @@ extern "C" {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn eq_no_mosaic_detour(ratios: *const f32, len: usize, sret: *mut RawVec<MosaicRow>, max_width: f32) {
     let tramp = NO_MOSAIC_TRAMP.load(Ordering::Acquire);
     // SAFETY: the trampoline keeps layout_mosaic's signature, the shim moves the sret pointer into x8.

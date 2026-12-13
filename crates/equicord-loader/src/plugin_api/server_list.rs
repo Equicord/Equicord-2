@@ -4,15 +4,15 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 #[cfg(target_arch = "x86_64")]
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
 
 use serde_json::json;
 
 use crate::components::gpui::{self, Gpui};
-use crate::components::plugin_modal::{parse_color, RED};
+use crate::components::plugin_modal::{RED, parse_color};
 use crate::utils::arguments;
 use crate::utils::image::Image;
 
@@ -158,7 +158,18 @@ fn wrap(out: *mut [u64; 4], position: &str) {
             );
             g.slot_glyph_button(arg, tooltip, node, 40.0, radius, bg, on_server_list_click)
         } else if let (Some(icon), false) = (icon, entry.meta["showLabel"].as_bool().unwrap_or(false)) {
-            g.slot_icon_button(arg, tooltip, icon, 40.0, 20.0, radius, color, hover, bg, on_server_list_click)
+            g.slot_icon_button(
+                arg,
+                tooltip,
+                icon,
+                40.0,
+                20.0,
+                radius,
+                color,
+                hover,
+                bg,
+                on_server_list_click,
+            )
         } else {
             let label = intern(&short_label(entry, 12));
             let variant = Gpui::slot_button_variant(&entry.meta);
@@ -237,7 +248,7 @@ extern "C" fn eq_rail_add_post(out: *mut [u64; 4], kind: u32) {
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" {
+unsafe extern "C" {
     fn eq_rail_item_entry();
     fn eq_rail_add_entry();
 }
@@ -351,8 +362,20 @@ pub fn install(image: &Image) -> String {
     let detours = [item_detour as *const () as usize, add_detour as *const () as usize];
     let mut status = Vec::new();
     for (name, anchor, count, detour, trampoline) in [
-        ("rail item renderer", b"rail-home".as_slice(), ITEM_ARGUMENTS, detours[0], &ITEM_TRAMP),
-        ("add button", b"rail-add-menu".as_slice(), ADD_ARGUMENTS, detours[1], &ADD_TRAMP),
+        (
+            "rail item renderer",
+            b"rail-home".as_slice(),
+            ITEM_ARGUMENTS,
+            detours[0],
+            &ITEM_TRAMP,
+        ),
+        (
+            "add button",
+            b"rail-add-menu".as_slice(),
+            ADD_ARGUMENTS,
+            detours[1],
+            &ADD_TRAMP,
+        ),
     ] {
         let target = match entry(image, anchor, count) {
             Ok(target) => target,
@@ -386,7 +409,11 @@ mod tests {
                 continue;
             };
             let mut pins = Pins::open(&image, "server_list");
-            let found = |anchor, count| super::entry(&image, anchor, count).ok().map(|at| Address(at - image.base));
+            let found = |anchor, count| {
+                super::entry(&image, anchor, count)
+                    .ok()
+                    .map(|at| Address(at - image.base))
+            };
             pins.pin("item_renderer", found(b"rail-home", super::ITEM_ARGUMENTS));
             pins.pin("renderer", found(b"rail-add-menu", super::ADD_ARGUMENTS));
         }

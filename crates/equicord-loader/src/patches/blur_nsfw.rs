@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::Mnemonic;
 
-use super::locate::{last_external_b, read_u32, x86_body, x86_entry, x86_has_immediate, OUTSIDE_CALLS};
+use super::locate::{OUTSIDE_CALLS, last_external_b, read_u32, x86_body, x86_entry, x86_has_immediate};
 use crate::api::settings_model;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
-use crate::utils::image::{Image, Slots, SMALL_CALLEE_MAX_BYTES};
+use crate::utils::image::{Image, SMALL_CALLEE_MAX_BYTES, Slots};
 
 static BLUR_NSFW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 

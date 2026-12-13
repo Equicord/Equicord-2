@@ -59,6 +59,13 @@ impl LoopbackScheme {
             Self::Ws => "ws://",
         }
     }
+
+    fn takes_bare_ipv6_loopback(self) -> bool {
+        match self {
+            Self::Http => false,
+            Self::Ws => true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -83,10 +90,14 @@ impl LoopbackAuthority<'_> {
     }
 }
 
-fn parse_loopback_authority(authority: &str) -> Result<LoopbackAuthority<'_>, LoopbackError> {
+fn parse_loopback_authority(authority: &str, scheme: LoopbackScheme) -> Result<LoopbackAuthority<'_>, LoopbackError> {
     let (host, after_host, ipv6) = match authority.strip_prefix('[') {
         Some(bracketed) => {
             let (host, after_host) = bracketed.split_once(']').ok_or(LoopbackError::Host)?;
+            (host, after_host, true)
+        }
+        None if scheme.takes_bare_ipv6_loopback() && authority.starts_with("::1:") => {
+            let (host, after_host) = authority.split_at("::1".len());
             (host, after_host, true)
         }
         None => {
@@ -118,7 +129,7 @@ fn parse_loopback_authority(authority: &str) -> Result<LoopbackAuthority<'_>, Lo
 fn parse_loopback_url(url: &str, scheme: LoopbackScheme) -> Result<(LoopbackAuthority<'_>, &str), LoopbackError> {
     let after_scheme = url.strip_prefix(scheme.prefix()).ok_or(LoopbackError::Scheme)?;
     let (authority, rest) = after_scheme.split_at(after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len()));
-    Ok((parse_loopback_authority(authority)?, rest))
+    Ok((parse_loopback_authority(authority, scheme)?, rest))
 }
 
 pub fn is_loopback_http_url(url: &str) -> bool {
@@ -630,13 +641,26 @@ mod tests {
                 "/?client=a".to_owned()
             )
         );
+        let (addr, host_header, path) =
+            parse_localhost_ws_url("ws://::1:24050/websocket/v2").expect("bare ipv6 loopback");
+        assert_eq!(
+            (addr.to_string(), host_header, path),
+            (
+                "[::1]:24050".to_owned(),
+                "[::1]:24050".to_owned(),
+                "/websocket/v2".to_owned()
+            )
+        );
         for (url, error) in [
             (
                 "http://localhost:8080/",
                 "localSocket only supports ws://localhost, ws://127.0.0.1 or ws://[::1] URLs",
             ),
             ("ws://127.0.0.1:1@example.com:8080/", "invalid port number"),
-            ("ws://::1:8080/", "localSocket refuses non-localhost hosts"),
+            ("ws://::2:8080/", "localSocket refuses non-localhost hosts"),
+            ("ws://::1:8080@evil.test/", "invalid port number"),
+            ("ws://::1/", "localSocket refuses non-localhost hosts"),
+            ("ws://localhost:+8080/", "invalid port number"),
             ("ws://8.8.8.8:8080/", "localSocket refuses non-localhost hosts"),
             ("ws://localhost/", "port is required in local ws URL"),
             ("ws://localhost:0/", "port must be >= 1"),

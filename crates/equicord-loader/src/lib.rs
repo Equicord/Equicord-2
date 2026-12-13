@@ -461,8 +461,29 @@ pub(crate) fn home() -> PathBuf {
 }
 
 #[cfg(test)]
+static TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(test)]
 fn default_home() -> PathBuf {
-    std::env::temp_dir().join(format!("eq-test-home-{}", std::process::id()))
+    extern "C" {
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+    extern "C" fn remove_test_home() {
+        if let Some(home) = TEST_HOME.get() {
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+    TEST_HOME
+        .get_or_init(|| {
+            let started = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            // SAFETY: atexit comes from the C runtime every target links, and the callback takes no arguments.
+            unsafe { atexit(remove_test_home) };
+            std::env::temp_dir().join(format!("eq-test-home-{}-{started}", std::process::id()))
+        })
+        .clone()
 }
 
 #[cfg(not(test))]
@@ -589,8 +610,9 @@ mod panic_tests {
 
 #[cfg(test)]
 mod home_tests {
-    #[test]
-    fn a_test_without_a_home_set_stays_in_its_own_temp_folder() {
+    use std::path::PathBuf;
+
+    fn home_without_the_variable() -> PathBuf {
         let _lock = crate::api::settings_model::tests::LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -600,10 +622,30 @@ mod home_tests {
         if let Some(dir) = set {
             std::env::set_var("EQUICORD_HOME", dir);
         }
+        home
+    }
+
+    #[test]
+    fn a_test_without_a_home_set_stays_in_its_own_temp_folder() {
+        let home = home_without_the_variable();
         assert_eq!(home.parent(), Some(std::env::temp_dir().as_path()));
-        assert_eq!(
-            home.file_name().and_then(|name| name.to_str()),
-            Some(format!("eq-test-home-{}", std::process::id()).as_str())
+        assert!(home
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(&format!("eq-test-home-{}-", std::process::id()))));
+    }
+
+    #[test]
+    fn a_settings_file_left_by_an_earlier_process_with_the_same_pid_is_not_read() {
+        let earlier = std::env::temp_dir().join(format!("eq-test-home-{}", std::process::id()));
+        std::fs::create_dir_all(earlier.join("settings")).unwrap();
+        std::fs::write(earlier.join("settings").join("settings.json"), r#"{ "stale": true }"#).unwrap();
+        let home = home_without_the_variable();
+        std::fs::remove_dir_all(&earlier).unwrap();
+        assert!(
+            !home.starts_with(&earlier),
+            "{} is the folder an earlier process left",
+            home.display()
         );
     }
 }

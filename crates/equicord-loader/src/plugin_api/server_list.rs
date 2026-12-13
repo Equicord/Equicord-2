@@ -61,20 +61,8 @@ static BADGE_TEXT: OnceLock<usize> = OnceLock::new();
 static TAGS: Mutex<[(u32, u32, f64, u8); 3]> = Mutex::new([(0, 0, 0.0, 0); 3]);
 
 static IMAGES: Mutex<Option<HashMap<String, Option<&'static str>>>> = Mutex::new(None);
-static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
 static HOVERED: AtomicU64 = AtomicU64::new(0);
 static HOVER_ARGS: Mutex<Option<HashMap<u64, &'static str>>> = Mutex::new(None);
-
-fn intern(s: &str) -> &'static str {
-    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(HashSet::new);
-    if let Some(&existing) = set.get(s) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
-    set.insert(leaked);
-    leaked
-}
 
 fn only_loader(image: &Image, anchor: &[u8]) -> Result<usize, String> {
     let mut hits: Vec<usize> = image
@@ -759,18 +747,18 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
     }
 
     for entry in &entries {
-        let owner = intern(&entry.owner);
-        let id = intern(&entry.id);
-        let arg = intern(&format!("server_list\x1f{owner}\x1f{id}"));
+        let owner = gpui::intern(entry.owner.clone());
+        let id = gpui::intern(entry.id.clone());
+        let arg = gpui::intern(format!("server_list\x1f{owner}\x1f{id}"));
         let tooltip = match entry.meta["tooltip"].as_str().map(str::trim) {
-            Some(tooltip) if !tooltip.is_empty() => intern(tooltip),
-            _ => intern(&short_label(entry, 100)),
+            Some(tooltip) if !tooltip.is_empty() => tooltip.to_owned(),
+            _ => short_label(entry, 100),
         };
         let selected = entry.meta["selected"].as_bool().unwrap_or(false);
         let unread = entry.meta["unread"].as_bool().unwrap_or(false);
         let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
         let bg = bg.or(Some([0.65, 0.08, 0.22, 0.72]));
-        let icon = g.valid_icon(&entry.meta).map(intern);
+        let icon = g.valid_icon(&entry.meta);
         let image = entry.meta["imageUrl"]
             .as_str()
             .filter(|url| url.starts_with("https://"))
@@ -789,7 +777,7 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                     };
                     let mut hasher = DefaultHasher::new();
                     url.hash(&mut hasher);
-                    let asset = intern(&format!("equicord/server_list/{:x}", hasher.finish()));
+                    let asset = gpui::intern(format!("equicord/server_list/{:x}", hasher.finish()));
                     crate::components::artwork::add(asset, Vec::leak(bytes));
                     IMAGES
                         .lock()
@@ -808,10 +796,10 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                 id,
                 &entry.meta["node"],
             );
-            g.slot_glyph_button(arg, tooltip, node, 40.0, 12.0, bg, on_server_list_click)
+            g.slot_glyph_button(arg, &tooltip, node, 40.0, 12.0, bg, on_server_list_click)
         } else if let Some(image) = image {
             let image = g.animated_cover_image(image, 40.0, 12.0, 0);
-            g.slot_glyph_button(arg, tooltip, image, 40.0, 12.0, bg, on_server_list_click)
+            g.slot_glyph_button(arg, &tooltip, image, 40.0, 12.0, bg, on_server_list_click)
         } else if let (Some(icon), false) = (icon, entry.meta["showLabel"].as_bool().unwrap_or(false))
             && let (Some(&face), Some(glyph), true) = (FACE.get(), Gpui::icon_id(icon), app != 0)
         {
@@ -828,7 +816,7 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
             };
             let mut area = g.group(face(arg, selected), FACE_GROUP);
             if !selected {
-                let hover = g.style(face(intern(&format!("{arg}\x1fhover")), true), |style| {
+                let hover = g.style(face(gpui::intern(format!("{arg}\x1fhover")), true), |style| {
                     style.put(style.layout.position, 1u8); // Absolute
                     style.px::<4>(style.layout.inset, 0.0);
                     style.put(style.layout.opacity, 1u32);
@@ -842,11 +830,11 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                     }),
                 );
             }
-            g.child(area, g.cover_button(arg, tooltip, 2, on_server_list_click))
+            g.child(area, g.cover_button(arg, &tooltip, 2, on_server_list_click))
         } else if let (Some(icon), false) = (icon, entry.meta["showLabel"].as_bool().unwrap_or(false)) {
             g.slot_icon_button(
                 arg,
-                tooltip,
+                &tooltip,
                 icon,
                 40.0,
                 20.0,
@@ -857,7 +845,7 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                 on_server_list_click,
             )
         } else {
-            let label = intern(&short_label(entry, 12));
+            let label = &short_label(entry, 12);
             let variant = Gpui::slot_button_variant(&entry.meta);
             g.button_for_icon(g.div(), arg, label, variant, 0, icon, on_server_list_click)
         };
@@ -895,8 +883,8 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                         }
                         text
                     }
-                    None if count < 1000 => SharedString::new(intern(&count.to_string())),
-                    None => SharedString::new(intern(&format!("{}k+", (count / 1000).min(9)))),
+                    None if count < 1000 => SharedString::new(gpui::intern(count.to_string())),
+                    None => SharedString::new(gpui::intern(format!("{}k+", (count / 1000).min(9)))),
                 };
                 let width = match count {
                     ..10 => 16.0,
@@ -905,7 +893,9 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                 };
                 (text, Some(width))
             }),
-            serde_json::Value::String(text) if !text.is_empty() => Some((SharedString::new(intern(text)), None)),
+            serde_json::Value::String(text) if !text.is_empty() => {
+                Some((SharedString::new(gpui::intern(text.clone())), None))
+            }
             _ => None,
         };
         if let Some((badge, width)) = badge {

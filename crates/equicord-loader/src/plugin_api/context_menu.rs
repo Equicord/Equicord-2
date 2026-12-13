@@ -158,12 +158,12 @@ impl MenuChild {
         if item_new == 0 {
             return None;
         }
-        let action = intern_str(id);
+        let action = gpui::intern(id.to_owned());
         let mut actions = PATCH_ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
         actions.retain(|(other, _)| *other != action);
         actions.push((action, run));
         // SAFETY: `item_new` is the located row constructor.
-        let entry = unsafe { build_action_entry(item_new, "", "", action, intern_str(label), meta) };
+        let entry = unsafe { build_action_entry(item_new, "", "", action, gpui::intern(label.to_owned()), meta) };
         Some(MenuChild {
             id: Some(id.to_owned()),
             label: Some(label.to_owned()),
@@ -421,18 +421,6 @@ unsafe extern "C-unwind" fn on_menu_click(action: *const MenuAction, _window: *m
     bridge::dispatch_event("equicord:context-menu-click", payload);
 }
 
-fn intern_str(s: &str) -> &'static str {
-    static STRINGS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut guard = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(HashSet::new);
-    if let Some(&existing) = set.get(s) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
-    set.insert(leaked);
-    leaked
-}
-
 fn callback_for(
     target: &'static str,
     owner: &str,
@@ -467,10 +455,10 @@ fn callback_for(
         weak: 1,
         action: MenuAction {
             target,
-            owner: intern_str(owner),
-            id: intern_str(id),
-            label: intern_str(label),
-            value: value.map(intern_str).unwrap_or(""),
+            owner: gpui::intern(owner.to_owned()),
+            id: gpui::intern(id.to_owned()),
+            label: gpui::intern(label.to_owned()),
+            value: value.map(|s| gpui::intern(s.to_owned())).unwrap_or(""),
             has_value: value.is_some(),
         },
     });
@@ -506,9 +494,13 @@ fn submenu_callback_for(
         weak: 1,
         action: SubmenuAction {
             target,
-            owner: intern_str(owner),
-            id: intern_str(id),
-            path: if path.is_empty() { "" } else { intern_str(path) },
+            owner: gpui::intern(owner.to_owned()),
+            id: gpui::intern(id.to_owned()),
+            path: if path.is_empty() {
+                ""
+            } else {
+                gpui::intern(path.to_owned())
+            },
             depth,
         },
     });
@@ -1150,7 +1142,7 @@ fn submenu_rows(act: &SubmenuAction, mut push: impl FnMut(Option<SubmenuRow>)) {
         });
         push(Some(SubmenuRow {
             id: child_id,
-            label: intern_str(label),
+            label: gpui::intern(label.to_owned()),
             meta: child,
             path,
         }));
@@ -1443,11 +1435,11 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<(&
                 None
             };
             let label = dynamic_label.unwrap_or_else(|| entry_label(&ext));
-            let label_static = intern_str(label);
+            let label_static = gpui::intern(label.to_owned());
             let cb_target = if ext.target.is_empty() {
                 target
             } else {
-                intern_str(&ext.target)
+                gpui::intern(ext.target.clone())
             };
             let is_submenu = ext.meta["children"].as_array().is_some_and(|c| !c.is_empty());
             let entry = if is_submenu {
@@ -3537,11 +3529,11 @@ extern "C-unwind" fn eq_guild_menu_x86(out: usize, a1: usize, guild_id: u64, a3:
             if i > 0 && ext.meta["separatorBefore"].as_bool() == Some(true) {
                 push_leyline_row(leyline, out, None);
             }
-            let label = intern_str(entry_label(&ext));
+            let label = gpui::intern(entry_label(&ext).to_owned());
             let target = if ext.target.is_empty() {
                 "guild-context"
             } else {
-                intern_str(&ext.target)
+                gpui::intern(ext.target.clone())
             };
             let action =
                 if leyline.submenu_flag.is_some() && ext.meta["children"].as_array().is_some_and(|c| !c.is_empty()) {
@@ -3676,11 +3668,11 @@ extern "C" fn guild_header_rows(out: Rows, guild: u64) {
         let reserve = unsafe { core::mem::transmute::<usize, extern "C-unwind" fn(Rows, usize)>(header.reserve) };
         reserve(out, entries.len());
         for ext in entries {
-            let label = intern_str(entry_label(&ext));
+            let label = gpui::intern(entry_label(&ext).to_owned());
             let target = if ext.target.is_empty() {
                 "guild-header-popout"
             } else {
-                intern_str(&ext.target)
+                gpui::intern(ext.target.clone())
             };
             let id = leyline_id(LeylineAction::Click(callback_for(
                 target,

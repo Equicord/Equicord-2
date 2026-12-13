@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, Register};
 
-use crate::components::gpui::call_target;
+use crate::components::gpui::{self, call_target};
 use crate::log;
 use crate::plugin_api::commands;
 use crate::utils::arguments;
@@ -93,18 +93,6 @@ struct CachedTable {
 
 static CACHED: Mutex<Option<CachedTable>> = Mutex::new(None);
 
-fn intern_str(s: &str) -> &'static str {
-    static STRINGS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut guard = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(HashSet::new);
-    if let Some(&existing) = set.get(s) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
-    set.insert(leaked);
-    leaked
-}
-
 // Every option is offered as STRING: other kinds carry ranges and choice sets Phoenix reads from its own tables.
 fn options_of(entry: &commands::CommandEntry) -> &'static [BuiltInOption] {
     static OPTIONS: Mutex<Option<std::collections::HashMap<String, &'static [BuiltInOption]>>> = Mutex::new(None);
@@ -133,12 +121,15 @@ fn options_of(entry: &commands::CommandEntry) -> &'static [BuiltInOption] {
     let built: Vec<BuiltInOption> = shown
         .into_iter()
         .map(|(name, description, required)| {
-            let name = intern_str(name);
-            let desc = intern_str(if description.trim().is_empty() {
-                name
-            } else {
-                description.trim()
-            });
+            let name = gpui::intern(name.to_owned());
+            let desc = gpui::intern(
+                if description.trim().is_empty() {
+                    name
+                } else {
+                    description.trim()
+                }
+                .to_owned(),
+            );
             BuiltInOption {
                 _reserved: [0; 4],
                 name_ptr: name.as_ptr(),
@@ -201,13 +192,13 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
             continue;
         }
         existing_names.insert(cmd.name.clone());
-        let name = intern_str(&cmd.name);
+        let name = gpui::intern(cmd.name.clone());
         let desc_text = if cmd.description.trim().is_empty() {
             format!("[Equicord: {}]", cmd.owner)
         } else {
             format!("{} ({})", cmd.description.trim(), cmd.owner)
         };
-        let desc = intern_str(&desc_text);
+        let desc = gpui::intern(desc_text);
         let opts = options_of(&cmd);
         let cmd_id = FIRST_EQUICORD_ID + (added % MAX_EQUICORD_COMMANDS) as u8;
         combined.push(BuiltInCommand {

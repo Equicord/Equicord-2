@@ -3,8 +3,6 @@
 //! Hooks the wrapper around Phoenix's frame notices. While a plugin has a notice queued it takes
 //! the place of Phoenix's own notices, which stay mounted but hidden.
 
-use std::collections::HashSet;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 #[cfg(target_arch = "x86_64")]
 use std::sync::atomic::Ordering;
@@ -24,19 +22,6 @@ struct FrameNotices {
     ptr: *mut [u64; 4],
     len: usize,
     shown: bool,
-}
-
-static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-
-fn intern(s: &str) -> &'static str {
-    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(HashSet::new);
-    if let Some(&existing) = set.get(s) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
-    set.insert(leaked);
-    leaked
 }
 
 // The renderer returns `(Vec<AnyElement>, bool)` through a wrapper with one caller.
@@ -98,10 +83,10 @@ fn hide(bar: Div, elements: &[[u64; 4]]) -> Div {
 fn notice_bar(notice: &crate::plugin_api::notices::Notice) -> Div {
     let g = Gpui;
     let bg = banner_bg(&notice.color);
-    let label = intern(&notice.message);
-    let action_label = intern(&notice.button_text);
-    let action_id = intern(&notice.id);
-    let dismiss_id = intern(&format!("dismiss:{}", notice.id));
+    let label = &notice.message;
+    let action_label = &notice.button_text;
+    let action_id = gpui::intern(notice.id.clone());
+    let dismiss_id = gpui::intern(format!("dismiss:{}", notice.id));
 
     let bar = g.style(g.flex(g.div()), |style| {
         style.width(1.0);

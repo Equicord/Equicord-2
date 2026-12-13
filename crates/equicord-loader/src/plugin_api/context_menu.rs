@@ -23,6 +23,7 @@ use crate::plugin_api::extensions;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Bounded, Callees, Follow, Image, Own};
+use crate::utils::intern::Interner;
 
 const ENTRY_LIMIT: usize = 0x400;
 const ITEM_OFFSET: usize = 0x20;
@@ -82,6 +83,9 @@ enum LeylineAction {
 const LEYLINE_ROW_LIMIT: usize = 0x800;
 const LEYLINE_ID_PREFIX: &str = "equicord-menu-";
 
+const MOST_HEADER_LABELS: usize = 256;
+const MOST_HEADER_LABEL_BYTES: usize = 16 << 10;
+static HEADER_LABELS: Interner = Interner::new("guild header menu labels", MOST_HEADER_LABELS, MOST_HEADER_LABEL_BYTES);
 static MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static MENU_EXTEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static TEXTAREA_MENU: AtomicUsize = AtomicUsize::new(0);
@@ -158,12 +162,11 @@ impl MenuChild {
         if item_new == 0 {
             return None;
         }
-        let label_static = gpui::interned(label).ok()?;
         let mut actions = PATCH_ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
         actions.retain(|(other, _)| other != id);
         actions.push((id.to_owned(), run));
         // SAFETY: `item_new` is the located row constructor.
-        let entry = unsafe { build_action_entry(item_new, "", "", id, label_static, meta) };
+        let entry = unsafe { build_action_entry(item_new, "", "", id, label, meta) };
         Some(MenuChild {
             id: Some(id.to_owned()),
             label: Some(label.to_owned()),
@@ -894,7 +897,7 @@ fn entry_matches_context(
     }
 }
 
-unsafe fn build_menu_item(item_new: usize, label_static: &'static str, meta: &serde_json::Value, item_buf: *mut u8) {
+unsafe fn build_menu_item(item_new: usize, label: &str, meta: &serde_json::Value, item_buf: *mut u8) {
     // MenuItem::new(&label, kind, checked) where kind: 0 = plain action, 1 = checkbox, 2 = radio.
     let (kind, checked): (u8, u8) = if let Some(b) = meta["checked"].as_bool() {
         let k = if meta["radio"].as_bool() == Some(true) { 2 } else { 1 };
@@ -902,7 +905,7 @@ unsafe fn build_menu_item(item_new: usize, label_static: &'static str, meta: &se
     } else {
         (0, 0)
     };
-    let shared = SharedString::new(label_static);
+    let shared = SharedString::owned(label);
     // SAFETY: item_new initializes a MenuItem of `ENTRY_STRIDE - SUBMENU_ITEM_OFFSET` bytes at `item_buf`.
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -965,10 +968,10 @@ unsafe fn build_action_entry(
     cb_target: &str,
     owner: &str,
     id: &str,
-    label_static: &'static str,
+    label: &str,
     meta: &serde_json::Value,
 ) -> MenuEntry {
-    let cb_ptr = callback_for(cb_target, owner, id, label_static, action_value(meta).as_deref());
+    let cb_ptr = callback_for(cb_target, owner, id, label, action_value(meta).as_deref());
     let mut entry = MenuEntry([0u8; ENTRY_LIMIT]);
     entry.0[0..8].copy_from_slice(&2u64.to_le_bytes()); // MenuEntry::Action
     entry.0[8..16].copy_from_slice(&0u64.to_le_bytes()); // Rc callback variant
@@ -977,7 +980,7 @@ unsafe fn build_action_entry(
         .copy_from_slice(&(&MENU_CALLBACK_VTABLE as *const MenuCallbackVtable as usize as u64).to_le_bytes());
     let item_buf = entry.0[ITEM_OFFSET..].as_mut_ptr();
     // SAFETY: `item_buf` is aligned inside `MenuEntry`, which holds the `ENTRY_STRIDE` bytes the item needs.
-    unsafe { build_menu_item(item_new, label_static, meta, item_buf) };
+    unsafe { build_menu_item(item_new, label, meta, item_buf) };
     entry
 }
 
@@ -989,7 +992,7 @@ unsafe fn build_submenu_entry(
     id: &str,
     path: &str,
     depth: u8,
-    label_static: &'static str,
+    label: &str,
     meta: &serde_json::Value,
 ) -> MenuEntry {
     let sub_ptr = submenu_callback_for(cb_target, owner, id, path, depth);
@@ -1001,7 +1004,7 @@ unsafe fn build_submenu_entry(
     entry.0[24..32].copy_from_slice(&2u64.to_le_bytes()); // Option<ActionCallback>::None
     let item_buf = entry.0[SUBMENU_ITEM_OFFSET..].as_mut_ptr();
     // SAFETY: `item_buf` is aligned inside `MenuEntry` at +0x30, and the item ends at `ENTRY_STRIDE`.
-    unsafe { build_menu_item(item_new, label_static, meta, item_buf) };
+    unsafe { build_menu_item(item_new, label, meta, item_buf) };
     entry
 }
 
@@ -1064,7 +1067,7 @@ extern "C" fn eq_submenu_call_detour(action: *const SubmenuAction, out: *mut Raw
 
 struct SubmenuRow<'a> {
     id: &'a str,
-    label: &'static str,
+    label: &'a str,
     meta: &'a serde_json::Value,
     path: Option<String>,
 }
@@ -1115,9 +1118,6 @@ fn submenu_rows(act: &SubmenuAction, mut push: impl FnMut(Option<SubmenuRow>)) {
             continue;
         };
         let child_id = child["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(label);
-        let Ok(label) = gpui::interned(label) else {
-            continue;
-        };
         if pending_sep {
             push(None);
             pending_sep = false;
@@ -1425,15 +1425,12 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<(&
                 None
             };
             let label = dynamic_label.unwrap_or_else(|| entry_label(&ext));
-            let Ok(label_static) = gpui::interned(label) else {
-                continue;
-            };
             let cb_target = if ext.target.is_empty() { target } else { &ext.target };
             let is_submenu = ext.meta["children"].as_array().is_some_and(|c| !c.is_empty());
             let entry = if is_submenu {
-                unsafe { build_submenu_entry(item_new, cb_target, &ext.owner, &ext.id, "", 0, label_static, &ext.meta) }
+                unsafe { build_submenu_entry(item_new, cb_target, &ext.owner, &ext.id, "", 0, label, &ext.meta) }
             } else {
-                unsafe { build_action_entry(item_new, cb_target, &ext.owner, &ext.id, label_static, &ext.meta) }
+                unsafe { build_action_entry(item_new, cb_target, &ext.owner, &ext.id, label, &ext.meta) }
             };
 
             let after = anchor_labels(&ext.meta["after"]);
@@ -3452,7 +3449,7 @@ fn click_leyline_row(id: &str, guild: u64) -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn push_leyline_row(leyline: &Leyline, out: usize, row: Option<(LeylineAction, &'static str, &serde_json::Value)>) {
+fn push_leyline_row(leyline: &Leyline, out: usize, row: Option<(LeylineAction, &str, &serde_json::Value)>) {
     let push = |row: *const u8| {
         // SAFETY: out is the server menu's Vec of rows and grow is the grow_one its staff report row push calls.
         unsafe {
@@ -3517,9 +3514,7 @@ extern "C-unwind" fn eq_guild_menu_x86(out: usize, a1: usize, guild_id: u64, a3:
             if i > 0 && ext.meta["separatorBefore"].as_bool() == Some(true) {
                 push_leyline_row(leyline, out, None);
             }
-            let Ok(label) = gpui::interned(entry_label(&ext)) else {
-                continue;
-            };
+            let label = entry_label(&ext);
             let target = if ext.target.is_empty() {
                 "guild-context"
             } else {
@@ -3660,7 +3655,7 @@ extern "C" fn guild_header_rows(out: Rows, guild: u64) {
         let reserve = unsafe { core::mem::transmute::<usize, extern "C-unwind" fn(Rows, usize)>(header.reserve) };
         reserve(out, entries.len());
         for ext in entries {
-            let Ok(label) = gpui::interned(entry_label(&ext)) else {
+            let Ok(label) = HEADER_LABELS.get(entry_label(&ext)) else {
                 continue;
             };
             let target = if ext.target.is_empty() {

@@ -444,7 +444,7 @@ macro_rules! gateway_ops {
                 }
             }
 
-            pub fn name(self) -> &'static str {
+            fn name(self) -> &'static str {
                 match self {
                     $(GatewayOp::$op => $name,)*
                 }

@@ -690,12 +690,8 @@ pub fn ingest(event: &str, data_json: &str) {
                         if existing.len() >= MAX_GUILD_MEMBERS {
                             break;
                         }
-                        let uid = m.get("user").and_then(|u| u.get("id")).and_then(Value::as_str);
-                        if let Some(uid) = uid {
-                            if let Some(slot) = existing
-                                .iter_mut()
-                                .find(|e| e.get("user").and_then(|u| u.get("id")).and_then(Value::as_str) == Some(uid))
-                            {
+                        if let Some(uid) = member_user_id(m) {
+                            if let Some(slot) = existing.iter_mut().find(|e| member_user_id(e) == Some(uid)) {
                                 *slot = m.clone();
                             } else {
                                 existing.push(m.clone());
@@ -1606,6 +1602,30 @@ mod tests {
                 { "user_id": "390884143749136386", "user": { "id": "390884143749136386" }, "roles": ["6000"] },
                 { "user_id": "1", "roles": [] }
             ])
+        );
+        reset();
+    }
+
+    #[test]
+    fn a_member_chunk_replaces_a_member_stored_by_user_id_alone() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest(
+            "READY",
+            &json!({
+                "user": { "id": "390884143749136386", "username": "prism" },
+                "guilds": [{ "id": "5000", "members": [{ "user_id": "1", "roles": [] }] }]
+            })
+            .to_string(),
+        );
+        ingest(
+            "GUILD_MEMBERS_CHUNK",
+            &json!({ "guild_id": "5000", "members": [{ "user": { "id": "1", "username": "nobody" }, "roles": ["6001"] }] })
+                .to_string(),
+        );
+        assert_eq!(
+            query("guild", "5000", "")["members"],
+            json!([{ "user": { "id": "1", "username": "nobody" }, "roles": ["6001"] }])
         );
         reset();
     }

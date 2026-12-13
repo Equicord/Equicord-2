@@ -90,8 +90,12 @@ pub fn resolve_enabled(required: bool, enabled_by_default: bool, stored: Option<
 
 /// [`resolve_enabled`] with the value the settings store holds for `name`.
 pub fn is_enabled(name: &str, required: bool, enabled_by_default: bool) -> bool {
-    let stored = settings_model::value(&enabled_key(name));
-    resolve_enabled(required, enabled_by_default, stored.as_ref())
+    required
+        || resolve_enabled(
+            false,
+            enabled_by_default,
+            settings_model::value(&enabled_key(name)).as_ref(),
+        )
 }
 
 static PLUGINS: RwLock<Vec<&'static Plugin>> = RwLock::new(Vec::new());

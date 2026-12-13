@@ -65,7 +65,6 @@ pub enum Branch {
     CallOrJump,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum X86Jumps {
     Skipped,
@@ -73,7 +72,6 @@ pub enum X86Jumps {
     Any,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slots {
     Skipped,
@@ -88,7 +86,6 @@ pub struct X86Rule {
     pub slots: Slots,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arm64Jumps {
     Skipped,
@@ -96,7 +93,6 @@ pub enum Arm64Jumps {
     EndWalkOutside,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arm64Thunks {
     Kept,
@@ -110,7 +106,6 @@ pub struct Arm64Rule {
     pub thunks: Arm64Thunks,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Follow {
     Nothing,
@@ -123,7 +118,6 @@ pub enum Own {
     Dropped(Follow),
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     Body,
@@ -151,12 +145,10 @@ impl Callees {
         own: Own::Kept,
         reach: Reach::Body,
     };
-    #[allow(dead_code)]
     pub const OUTSIDE_DIRECT: Callees = Callees {
         own: Own::Dropped(Follow::Nothing),
         ..Callees::DIRECT
     };
-    #[allow(dead_code)]
     pub const CALLS: Callees = Callees {
         x86: X86Rule {
             jumps: X86Jumps::Skipped,
@@ -164,7 +156,6 @@ impl Callees {
         },
         ..Callees::DIRECT
     };
-    #[allow(dead_code)]
     pub const DIRECT_AND_SLOT_CALLS: Callees = Callees {
         x86: X86Rule {
             slots: Slots::InImage,
@@ -172,7 +163,6 @@ impl Callees {
         },
         ..Callees::DIRECT
     };
-    #[allow(dead_code)]
     pub const CODE_CALLS: Callees = Callees {
         x86: X86Rule {
             slots: Slots::InCode,

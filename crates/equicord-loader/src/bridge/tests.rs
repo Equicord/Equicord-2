@@ -7671,7 +7671,7 @@ fn plugins_see_the_outbound_opcode_names_they_always_saw() {
             equicord.storage.set("seen", seen);
         };
         equicord.definePlugin({ start() {
-            for (const code of [1, 2, 3, 4, 5, 6, 8, 13, 14, 18, 19, 20, 21, 22, 28, 30, 31, 34, 35, 37, 38, 39, 41, 0, 7, 42, 255]) {
+            for (let code = 0; code <= 255; code++) {
                 equicord.gateway.onSend(code, note(code));
                 equicord.gateway.onSend(` ${code} `, note(`'${code}'`));
             }
@@ -7693,8 +7693,11 @@ fn plugins_see_the_outbound_opcode_names_they_always_saw() {
     }
     crate::api::gateway::outbound(br#"{"op":7,"d":null}"#).unwrap().finish();
     rig.pump();
-    for tag in ["0", "'0'", "7", "'7'", "42", "'42'", "255", "'255'", "1.5", "256"] {
-        expected.push(format!("{tag}>7:UNKNOWN"));
+    for code in (0..=u8::MAX).filter(|code| NAMED.iter().all(|(named, _)| named != code)) {
+        expected.push(format!("{code}>7:UNKNOWN"));
+        expected.push(format!("'{code}'>7:UNKNOWN"));
     }
+    expected.push("1.5>7:UNKNOWN".to_owned());
+    expected.push("256>7:UNKNOWN".to_owned());
     assert_eq!(rig.storage("TestOpcodeNames")["seen"], json!(expected));
 }

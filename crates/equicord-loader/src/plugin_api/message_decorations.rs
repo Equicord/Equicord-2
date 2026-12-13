@@ -9,7 +9,7 @@
 //! below the message row, both dispatching `equicord:extension-click` on click.
 
 use core::ffi::c_void;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -75,19 +75,6 @@ fn on_row_hover_change(msg_id: u64, entered: bool, app: *mut c_void) {
 
 static ROW_MSG_ARC_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
-
-static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-
-fn intern(s: &str) -> &'static str {
-    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(HashSet::new);
-    if let Some(&existing) = set.get(s) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
-    set.insert(leaked);
-    leaked
-}
 
 pub fn locate_message_row_render(image: &Image) -> Result<usize, String> {
     match image.functions_at_column(b"chat/message_row.rs", 32)[..] {
@@ -856,19 +843,19 @@ fn render_edit_history_lines(g: &Gpui, lines: &[crate::api::state::EditHistoryLi
                     row = g.child(row, br);
                     continue;
                 }
-                let span = g.text(intern(chunk), 15.0, 400.0, color);
+                let span = g.text(chunk, 15.0, 400.0, color);
                 row = g.child(row, span);
             }
         }
         if !line.suffix.is_empty() {
-            let suffix_label = intern(&format!(" {}", line.suffix));
+            let suffix_label = format!(" {}", line.suffix);
             let marker = g.style(g.flex(g.div()), |style| {
                 style.px::<1>(style.layout.padding + 24, 2.0);
                 style.px::<4>(style.layout.corner_radii, 3.0);
             });
             let marker = g.hover_background(marker, [0.0, 0.0, 1.0, 0.06]);
             let marker = attach_row_click(g, marker, click, on_edit_history_click);
-            let marker = g.child(marker, g.text(suffix_label, 12.0, 400.0, [0.61, 0.06, 0.56, 1.0]));
+            let marker = g.child(marker, g.text(&suffix_label, 12.0, 400.0, [0.61, 0.06, 0.56, 1.0]));
             row = g.child(row, marker);
         }
         col = g.child(col, row);
@@ -1144,8 +1131,8 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         });
         for entry in nickname_icons.iter().take(MAX_NICKNAME_ICONS) {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-                let owner = intern(&entry.owner);
-                let id = intern(&entry.id);
+                let owner = gpui::intern(entry.owner.clone());
+                let id = gpui::intern(entry.id.clone());
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
                     "nickname_icon",
@@ -1156,11 +1143,11 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, rendered);
                 continue;
             }
-            let arg = intern(&format!(
+            let arg = gpui::intern(format!(
                 "nickname_icon\x1f{}\x1f{}\x1f{row_slot}",
                 entry.owner, entry.id
             ));
-            let icon = g.valid_icon(&entry.meta).map(intern);
+            let icon = g.valid_icon(&entry.meta);
             let has_label = entry.meta["label"]
                 .as_str()
                 .or_else(|| entry.meta["text"].as_str())
@@ -1168,11 +1155,11 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
                 && entry.meta["showLabel"].as_bool() != Some(true);
             if let (Some(icon_path), true) = (icon, icon_only) {
-                let tooltip = intern(&short_label(entry, 32));
+                let tooltip = short_label(entry, 32);
                 let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
                 let btn = g.slot_icon_button(
                     arg,
-                    tooltip,
+                    &tooltip,
                     icon_path,
                     20.0,
                     14.0,
@@ -1184,15 +1171,15 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 );
                 strip = g.child(strip, btn);
             } else {
-                let label = intern(&short_label(entry, 18));
+                let label = short_label(entry, 18);
                 let variant = Gpui::slot_button_variant(&entry.meta);
-                strip = g.button_for_icon(strip, arg, label, variant, 0, icon, on_message_slot_click);
+                strip = g.button_for_icon(strip, arg, &label, variant, 0, icon, on_message_slot_click);
             }
         }
         for entry in decorations.iter().take(MAX_DECORATIONS) {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-                let owner = intern(&entry.owner);
-                let id = intern(&entry.id);
+                let owner = gpui::intern(entry.owner.clone());
+                let id = gpui::intern(entry.id.clone());
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
                     "message_decoration",
@@ -1203,11 +1190,11 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, rendered);
                 continue;
             }
-            let arg = intern(&format!(
+            let arg = gpui::intern(format!(
                 "message_decoration\x1f{}\x1f{}\x1f{row_slot}",
                 entry.owner, entry.id
             ));
-            let icon = g.valid_icon(&entry.meta).map(intern);
+            let icon = g.valid_icon(&entry.meta);
             let has_label = entry.meta["label"]
                 .as_str()
                 .or_else(|| entry.meta["text"].as_str())
@@ -1215,11 +1202,11 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
                 && entry.meta["showLabel"].as_bool() != Some(true);
             if let (Some(icon_path), true) = (icon, icon_only) {
-                let tooltip = intern(&short_label(entry, 32));
+                let tooltip = short_label(entry, 32);
                 let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
                 let btn = g.slot_icon_button(
                     arg,
-                    tooltip,
+                    &tooltip,
                     icon_path,
                     22.0,
                     14.0,
@@ -1231,9 +1218,9 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 );
                 strip = g.child(strip, btn);
             } else {
-                let label = intern(&short_label(entry, 18));
+                let label = short_label(entry, 18);
                 let variant = Gpui::slot_button_variant(&entry.meta);
-                strip = g.button_for_icon(strip, arg, label, variant, 0, icon, on_message_slot_click);
+                strip = g.button_for_icon(strip, arg, &label, variant, 0, icon, on_message_slot_click);
             }
         }
         outer = g.child(outer, strip);
@@ -1254,12 +1241,9 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 text_card,
                 g.text_block(
                     &gpui::SharedString::new("Media Hidden"),
-                    &gpui::SharedString::new(
-                        ov.content
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(intern)
-                            .unwrap_or("Attachments and embeds hidden locally by HideMedia."),
+                    &ov.content.as_deref().filter(|s| !s.is_empty()).map_or_else(
+                        || gpui::SharedString::new("Attachments and embeds hidden locally by HideMedia."),
+                        gpui::SharedString::owned,
                     ),
                 ),
             );
@@ -1290,10 +1274,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 let card = g.card(2.0, 8.0, [0.64, 0.08, 0.16, 0.72], true);
                 let card = g.child(
                     card,
-                    g.text_block(
-                        &gpui::SharedString::new(intern(title)),
-                        &gpui::SharedString::new(intern(body)),
-                    ),
+                    g.text_block(&gpui::SharedString::owned(title), &gpui::SharedString::owned(body)),
                 );
                 wrap = g.child(wrap, card);
                 outer = g.child(outer, wrap);
@@ -1314,8 +1295,8 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         });
         for entry in accessories.iter().take(MAX_ACCESSORIES) {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-                let owner = intern(&entry.owner);
-                let id = intern(&entry.id);
+                let owner = gpui::intern(entry.owner.clone());
+                let id = gpui::intern(entry.id.clone());
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
                     "message_accessory",
@@ -1326,11 +1307,11 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, rendered);
                 continue;
             }
-            let arg = intern(&format!(
+            let arg = gpui::intern(format!(
                 "message_accessory\x1f{}\x1f{}\x1f{row_slot}",
                 entry.owner, entry.id
             ));
-            let icon = g.valid_icon(&entry.meta).map(intern);
+            let icon = g.valid_icon(&entry.meta);
             let body_text = entry.meta["text"].as_str().map(str::trim).filter(|s| !s.is_empty());
             if let Some(raw_text) = body_text {
                 // Render text-bearing accessories (Translate, Translate+, VoiceMessageTranscriber,
@@ -1362,13 +1343,10 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                     let glyph = g.hover_icon(icon_path, 14.0, color, hover);
                     sub = g.child(sub, glyph);
                 }
-                let txt = g.style(
-                    g.text(intern(&display), 12.5, 400.0, [0.65, 0.06, 0.72, 1.0]),
-                    |style| {
-                        style.flex_shrink(1.0);
-                        style.px::<1>(style.layout.min_size, 0.0);
-                    },
-                );
+                let txt = g.style(g.text(&display, 12.5, 400.0, [0.65, 0.06, 0.72, 1.0]), |style| {
+                    style.flex_shrink(1.0);
+                    style.px::<1>(style.layout.min_size, 0.0);
+                });
                 sub = g.child(sub, txt);
                 strip = g.child(strip, sub);
                 continue;
@@ -1377,11 +1355,11 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             let icon_only = entry.meta["iconOnly"].as_bool().unwrap_or(!has_label)
                 && entry.meta["showLabel"].as_bool() != Some(true);
             if let (Some(icon_path), true) = (icon, icon_only) {
-                let tooltip = intern(&short_label(entry, 32));
+                let tooltip = short_label(entry, 32);
                 let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
                 let btn = g.slot_icon_button(
                     arg,
-                    tooltip,
+                    &tooltip,
                     icon_path,
                     24.0,
                     16.0,
@@ -1393,9 +1371,9 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 );
                 strip = g.child(strip, btn);
             } else {
-                let label = intern(&short_label(entry, 24));
+                let label = short_label(entry, 24);
                 let variant = Gpui::slot_button_variant(&entry.meta);
-                strip = g.button_for_icon(strip, arg, label, variant, 0, icon, on_message_slot_click);
+                strip = g.button_for_icon(strip, arg, &label, variant, 0, icon, on_message_slot_click);
             }
         }
         outer = g.child(outer, strip);
@@ -1422,8 +1400,8 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         bar = g.block_mouse(bar);
         for entry in popovers.iter().take(6) {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-                let owner = intern(&entry.owner);
-                let id = intern(&entry.id);
+                let owner = gpui::intern(entry.owner.clone());
+                let id = gpui::intern(entry.id.clone());
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
                     "message_popover",
@@ -1435,17 +1413,17 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 continue;
             }
             let arg = if entry.target.is_empty() {
-                intern(&format!(
+                gpui::intern(format!(
                     "message_popover\x1f{}\x1f{}\x1f{row_slot}",
                     entry.owner, entry.id
                 ))
             } else {
-                intern(&format!(
+                gpui::intern(format!(
                     "message_popover\x1f{}\x1f{}\x1f{row_slot}\x1f{}",
                     entry.owner, entry.id, entry.target
                 ))
             };
-            let icon = g.valid_icon(&entry.meta).map(intern);
+            let icon = g.valid_icon(&entry.meta);
             let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
             if let (Some(icon_path), false) = (icon, show_label) {
                 let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
@@ -1468,9 +1446,9 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                     g.attach_right_click(g.child(g.div(), g.child(btn, glyph)), arg, on_message_slot_right_click);
                 bar = g.child(bar, wrap);
             } else {
-                let label = intern(&short_label(entry, 16));
+                let label = short_label(entry, 16);
                 let variant = Gpui::slot_button_variant(&entry.meta);
-                let btn = g.button_for_icon(g.div(), arg, label, variant, 0, icon, on_message_slot_click);
+                let btn = g.button_for_icon(g.div(), arg, &label, variant, 0, icon, on_message_slot_click);
                 let btn = g.attach_right_click(btn, arg, on_message_slot_right_click);
                 bar = g.child(bar, btn);
             }

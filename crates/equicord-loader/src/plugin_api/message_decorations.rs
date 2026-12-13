@@ -722,28 +722,26 @@ fn on_message_slot_right_click(arg: &'static str, _app: *mut c_void) {
     dispatch_message_slot_event("equicord:extension-context", arg);
 }
 
-fn on_toggle_collapsed_deleted(arg: &'static str, app: *mut c_void) {
-    if let Ok(msg_id) = arg.parse::<u64>() {
-        crate::api::state::toggle_deleted_collapsed(msg_id);
-        Gpui::notify_current_view(app);
-    }
+fn on_toggle_collapsed_deleted([msg_id, _]: [u64; 2], app: *mut c_void) {
+    crate::api::state::toggle_deleted_collapsed(msg_id);
+    Gpui::notify_current_view(app);
 }
 
-fn on_edit_history_click(arg: &'static str, _app: *mut c_void) {
-    let mut parts = arg.split('\x1f');
-    let (Some(msg_id), Some(ch_id)) = (parts.next(), parts.next()) else {
-        return;
-    };
+fn on_edit_history_click(ids: [u64; 2], _app: *mut c_void) {
+    crate::bridge::dispatch_event("equicord:extension-click", edit_history_payload(ids));
+}
+
+fn edit_history_payload([msg_id, ch_id]: [u64; 2]) -> serde_json::Value {
     let mut payload = json!({
         "slot": "message_edit_history",
         "owner": "MessageLogger",
         "id": "open-history-modal",
-        "messageId": msg_id,
+        "messageId": msg_id.to_string(),
     });
-    if !ch_id.is_empty() && ch_id != "0" {
-        payload["channelId"] = json!(ch_id);
+    if ch_id != 0 {
+        payload["channelId"] = json!(ch_id.to_string());
     }
-    crate::bridge::dispatch_event("equicord:extension-click", payload);
+    payload
 }
 
 /// Split a diff segment's text into word/whitespace runs so GPUI `flex_wrap: Wrap` wraps
@@ -788,7 +786,6 @@ fn render_edit_history_lines(
     row_msg_id: u64,
     row_ch_id: u64,
 ) -> gpui::Div {
-    let click_arg = intern(&format!("{row_msg_id}\x1f{row_ch_id}"));
     let mut col = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.width(1.0);
         style.px::<1>(style.layout.padding + 24, 72.0); // align with message body column
@@ -833,7 +830,7 @@ fn render_edit_history_lines(
                 style.px::<4>(style.layout.corner_radii, 3.0);
             });
             let marker = g.hover_background(marker, [0.0, 0.0, 1.0, 0.06]);
-            let marker = g.attach_left_click(marker, click_arg, on_edit_history_click);
+            let marker = g.attach_left_click_ids(marker, [row_msg_id, row_ch_id], on_edit_history_click);
             let marker = g.child(marker, g.text(suffix_label, 12.0, 400.0, [0.61, 0.06, 0.56, 1.0]));
             row = g.child(row, marker);
         }
@@ -993,7 +990,6 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         }
         if ov.deleted && ov.collapsed && !ov.collapsed_expanded {
             let g = Gpui;
-            let toggle_arg = intern(&row_msg_id.to_string());
             let mut bar = g.style(g.flex(g.div()), |style| {
                 style.width(1.0);
                 style.px::<1>(style.layout.padding + 24, 72.0);
@@ -1003,7 +999,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 style.put(style.layout.align_items, 4u8);
             });
             bar = g.hover_background(bar, [0.0, 0.0, 1.0, 0.04]);
-            bar = g.attach_left_click(bar, toggle_arg, on_toggle_collapsed_deleted);
+            bar = g.attach_left_click_ids(bar, [row_msg_id, 0], on_toggle_collapsed_deleted);
             bar = g.child(bar, g.text("1 deleted message", 13.0, 500.0, [0.0, 0.85, 0.61, 0.9]));
             bar = g.child(bar, g.text("— Show message", 13.0, 400.0, [0.61, 0.06, 0.62, 1.0]));
             let mut wrap = g.style(g.flex_col(g.flex(g.div())), |style| {
@@ -1628,6 +1624,29 @@ mod tests {
             meta,
             hidden: false,
         }
+    }
+
+    #[test]
+    fn edit_history_click_names_the_message_and_its_channel() {
+        assert_eq!(
+            edit_history_payload([1234, 5678]),
+            json!({
+                "slot": "message_edit_history",
+                "owner": "MessageLogger",
+                "id": "open-history-modal",
+                "messageId": "1234",
+                "channelId": "5678",
+            })
+        );
+        assert_eq!(
+            edit_history_payload([1234, 0]),
+            json!({
+                "slot": "message_edit_history",
+                "owner": "MessageLogger",
+                "id": "open-history-modal",
+                "messageId": "1234",
+            })
+        );
     }
 
     #[test]

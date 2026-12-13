@@ -104,6 +104,7 @@ static DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_dismiss as *con
 static TOGGLE_CALLBACK: CallbackVtable = CallbackVtable::new(on_toggle as *const c_void);
 static RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_right_click_event as *const c_void);
 static LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_left_click_event as *const c_void);
+static ID_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event as *const c_void);
 static SEEK_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_seek_click_event as *const c_void);
 static HOVER_MOVE_CALLBACK: CallbackVtable = CallbackVtable::new(on_hover_move_event as *const c_void);
 static HOVER_ID_CALLBACK: CallbackVtable = CallbackVtable::new(on_hover_id_event as *const c_void);
@@ -188,6 +189,19 @@ unsafe extern "C-unwind" fn on_right_click_event(
     handler(arg, app);
 }
 
+unsafe fn is_left_press_inside(event: *const [f32; 2], phase: u8, hitbox: *const u8) -> bool {
+    if phase != 0 {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if crate::patches::macos_appkit::is_recent_right_click() {
+        return false;
+    }
+    // SAFETY: MouseDownEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
+    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
+    (left..=left + width).contains(&x) && (top..=top + height).contains(&y)
+}
+
 unsafe extern "C-unwind" fn on_left_click_event(
     listener: *const [usize; 3],
     event: *const [f32; 2],
@@ -196,16 +210,8 @@ unsafe extern "C-unwind" fn on_left_click_event(
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    if phase != 0 {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    if crate::patches::macos_appkit::is_recent_right_click() {
-        return;
-    }
-    // SAFETY: MouseDownEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
-    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
-    if !(left..=left + width).contains(&x) || !(top..=top + height).contains(&y) {
+    // SAFETY: gpui passes the MouseDownEvent and the Hitbox of the listening element.
+    if !unsafe { is_left_press_inside(event, phase, hitbox) } {
         return;
     }
     // SAFETY: `listener` holds `[handler_fn, arg_ptr, arg_len]`.
@@ -217,6 +223,25 @@ unsafe extern "C-unwind" fn on_left_click_event(
         )
     };
     handler(arg, app);
+}
+
+unsafe extern "C-unwind" fn on_id_click_event(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    _window: *mut c_void,
+    app: *mut c_void,
+) {
+    // SAFETY: gpui passes the MouseDownEvent and the Hitbox of the listening element.
+    if !unsafe { is_left_press_inside(event, phase, hitbox) } {
+        return;
+    }
+    // SAFETY: `listener` holds `[handler_fn, first_id, second_id]`.
+    let [handler, first, second] = unsafe { *listener };
+    // SAFETY: `attach_left_click_ids` stores a `fn([u64; 2], *mut c_void)` in the first word.
+    let handler = unsafe { transmute::<usize, fn([u64; 2], *mut c_void)>(handler) };
+    handler([first as u64, second as u64], app);
 }
 
 unsafe extern "C-unwind" fn on_seek_click_event(
@@ -1037,7 +1062,24 @@ impl Gpui {
     }
 
     /// Attach a lightweight native GPUI left-click listener to `div` (no heavy Mana Button allocation).
-    pub fn attach_left_click(&self, mut div: Div, arg: &'static str, handler: fn(&'static str, *mut c_void)) -> Div {
+    pub fn attach_left_click(&self, div: Div, arg: &'static str, handler: fn(&'static str, *mut c_void)) -> Div {
+        self.attach_mouse_down(
+            div,
+            [handler as usize, arg.as_ptr() as usize, arg.len()],
+            &LEFT_CLICK_CALLBACK,
+        )
+    }
+
+    /// Attach a left-click listener that hands `handler` two ids, so per-row ids need no `&'static str`.
+    pub fn attach_left_click_ids(&self, div: Div, ids: [u64; 2], handler: fn([u64; 2], *mut c_void)) -> Div {
+        self.attach_mouse_down(
+            div,
+            [handler as usize, ids[0] as usize, ids[1] as usize],
+            &ID_CLICK_CALLBACK,
+        )
+    }
+
+    fn attach_mouse_down(&self, mut div: Div, words: [usize; 3], callback: &'static CallbackVtable) -> Div {
         let (Some(&(mouse_down, _, _, _)), Some(&(_, interactivity_off))) = (DISMISS.get(), OVERLAY.get()) else {
             return div;
         };
@@ -1046,12 +1088,9 @@ impl Gpui {
             let allocate: extern "C" fn(usize, usize) -> *mut [usize; 3] =
                 transmute(CONTROLS.get().unwrap().builders.allocate);
             let listener = allocate(size_of::<[usize; 3]>(), align_of::<usize>());
-            listener.write([handler as usize, arg.as_ptr() as usize, arg.len()]);
+            listener.write(words);
             let boxed = allocate(size_of::<[usize; 2]>(), align_of::<usize>()).cast::<[usize; 2]>();
-            boxed.write([
-                listener as usize,
-                &LEFT_CLICK_CALLBACK as *const CallbackVtable as usize,
-            ]);
+            boxed.write([listener as usize, callback as *const CallbackVtable as usize]);
             let interactivity = div
                 .0
                 .as_mut_ptr()

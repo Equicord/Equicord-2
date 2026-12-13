@@ -833,6 +833,13 @@ impl Image {
         }
     }
 
+    fn forget(&self, query: &Query) {
+        let mut answers = self.index.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        if answers.known.remove(query).is_some() {
+            answers.changed = true;
+        }
+    }
+
     fn answered(&self, query: Query, search: impl FnOnce() -> Vec<usize>) -> Vec<usize> {
         self.recall(&query).unwrap_or_else(|| {
             let hits = search();
@@ -1454,7 +1461,7 @@ impl Image {
         let limit_sites = limit as usize;
         let over = target
             .checked_sub(self.base)
-            .filter(|&rva| rva < self.size)
+            .filter(|&rva| rva < self.size && self.code.is_some())
             .map(|rva| over(rva as u32, limit));
         if over
             .as_ref()
@@ -1465,6 +1472,9 @@ impl Image {
         }
         let mut sites = sites(limit_sites + 1);
         if sites.len() <= limit_sites {
+            if let Some(over) = over {
+                self.forget(&over);
+            }
             return Bounded::Within(sites);
         }
         if let Some(over) = over {
@@ -2138,6 +2148,60 @@ mod tests {
             image.call_refs_within(image.base + 0x2100, 2),
             Bounded::Within(vec![image.base + 0x1100, image.base + 0x1200])
         );
+    }
+
+    #[test]
+    fn a_proof_the_bytes_no_longer_hold_is_dropped_and_not_saved_again() {
+        use super::{Bounded, Query};
+        let mut first = amd64_image(0x2100);
+        for at in [0x1100, 0x1200, 0x1300] {
+            put_call(&mut first, at);
+        }
+        let image = loaded(&mut first);
+        assert_eq!(image.call_refs_within(image.base + 0x2100, 2), Bounded::Over);
+        let saved = image.snapshot().unwrap();
+
+        let mut fewer = amd64_image(0x2100);
+        for at in [0x1100, 0x1200] {
+            put_call(&mut fewer, at);
+        }
+        let image = loaded(&mut fewer);
+        image.restore(&saved).unwrap();
+        assert!(matches!(
+            image.call_refs_within(image.base + 0x2100, 2),
+            Bounded::Within(_)
+        ));
+        assert!(!image
+            .index
+            .answers
+            .lock()
+            .unwrap()
+            .known
+            .contains_key(&Query::CallsOver(0x2100, 2)));
+        let resaved = image.snapshot().unwrap();
+        let image = loaded(&mut fewer);
+        image.restore(&resaved).unwrap();
+        assert!(!image
+            .index
+            .answers
+            .lock()
+            .unwrap()
+            .known
+            .contains_key(&Query::CallsOver(0x2100, 2)));
+    }
+
+    #[test]
+    fn an_image_without_a_code_range_saves_no_proof() {
+        use super::Bounded;
+        let mut memory = amd64_image(0x2100);
+        memory[0x9c..0xa0].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        for at in [0x1100, 0x1200, 0x1300] {
+            put_call(&mut memory, at);
+        }
+        let image = loaded(&mut memory);
+        assert!(image.code.is_none() && image.build().is_ok());
+        assert_eq!(image.call_refs_within(image.base + 0x2100, 2), Bounded::Over);
+        assert!(image.index.answers.lock().unwrap().known.is_empty());
     }
 
     #[test]

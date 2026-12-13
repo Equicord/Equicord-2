@@ -125,7 +125,6 @@ static OVERLAY_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_overlay
 static SCROLL: AtomicUsize = AtomicUsize::new(0);
 // Independent per-id Rc<RefCell<Point<Pixels>>> scroll handles for scrollable modal panes.
 static SCROLL_BOXES: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
-static JOINED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 // The EntityId of the view that rendered the last open select.
 static VIEW: AtomicU64 = AtomicU64::new(0);
 // The EntityId of the view that rendered `UserPanels` (bottom-left account bar).
@@ -710,16 +709,7 @@ impl Gpui {
             (Some(placeholder), []) => self.text(placeholder, 14.0, 0.0, PLACEHOLDER),
             (Some(_), picked) => {
                 let joined = picked.iter().map(|choice| choice.label).collect::<Vec<_>>().join(", ");
-                let mut texts = JOINED.lock().unwrap_or_else(|err| err.into_inner());
-                let joined = match texts.get(joined.as_str()) {
-                    Some(&text) => text,
-                    None => {
-                        let text: &'static str = String::leak(joined);
-                        texts.insert(text);
-                        text
-                    }
-                };
-                self.text(joined, 14.0, 0.0, TEXT)
+                self.text(&joined, 14.0, 0.0, TEXT)
             }
             (None, picked) => self.text(picked.first().map_or("None", |choice| choice.label), 14.0, 0.0, TEXT),
         };

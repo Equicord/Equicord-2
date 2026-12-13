@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::Mnemonic;
 
-use super::locate::{last_external_b, read_u32, x86_body, x86_entry, x86_has_immediate};
+use super::locate::{last_external_b, read_u32, x86_body, x86_entry, x86_has_immediate, OUTSIDE_CALLS};
 use crate::api::settings_model;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
-use crate::utils::image::{Callees, Follow, Image, Own, Slots, SMALL_CALLEE_MAX_BYTES};
+use crate::utils::image::{Image, Slots, SMALL_CALLEE_MAX_BYTES};
 
 static BLUR_NSFW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
@@ -17,15 +17,7 @@ pub fn locate_blur_nsfw(image: &Image) -> Result<usize, String> {
     if checks.is_empty() {
         return Err("forwarding.rs:44 not found".to_owned());
     }
-    let rule = Callees {
-        own: if image.arm64 {
-            Own::Dropped(Follow::Nothing)
-        } else {
-            Own::Kept
-        },
-        ..Callees::CALLS
-    };
-    let callees = |func: usize| image.callees(func, rule);
+    let callees = |func: usize| image.callees(func, OUTSIDE_CALLS);
     let tail = |func: usize| -> Option<usize> {
         if image.arm64 {
             return last_external_b(image, func);

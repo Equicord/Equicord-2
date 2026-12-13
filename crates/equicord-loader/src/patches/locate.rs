@@ -13,6 +13,11 @@ pub(super) const BL_CALLS: Callees = Callees {
     ..Callees::CALLS
 };
 
+pub(super) const OUTSIDE_CALLS: Callees = Callees {
+    own: Own::Dropped(Follow::Nothing),
+    ..Callees::CALLS
+};
+
 pub(super) const OUTSIDE_DIRECT_AND_SLOT_CALLS: Callees = Callees {
     own: Own::Dropped(Follow::Nothing),
     ..Callees::DIRECT_AND_SLOT_CALLS

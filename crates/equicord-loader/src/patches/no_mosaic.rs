@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::{Mnemonic, OpKind, Register};
 
-use super::locate::{external_callees_of, functions_referencing, read_u32, x86_code, x86_entry};
+use super::locate::{external_callees_of, functions_referencing, read_u32, x86_code, x86_entry, OUTSIDE_CALLS};
 use crate::api::settings_model;
 use crate::utils::arguments::{self, Abi};
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
-use crate::utils::image::{Callees, Follow, Image, Own, Slots};
+use crate::utils::image::{Image, Slots};
 
 static NO_MOSAIC_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static NO_MOSAIC_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -153,15 +153,7 @@ pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
     if notices.is_empty() {
         return Err("clip-message-notice not found".to_owned());
     }
-    let rule = Callees {
-        own: if image.arm64 {
-            Own::Dropped(Follow::Nothing)
-        } else {
-            Own::Kept
-        },
-        ..Callees::CALLS
-    };
-    let callees = |func: usize| image.callees(func, rule);
+    let callees = |func: usize| image.callees(func, OUTSIDE_CALLS);
     let switches_on_four = |func: usize| -> bool {
         let Some((start, end)) = image.function_bounds(func) else {
             return false;

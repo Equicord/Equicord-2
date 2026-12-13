@@ -1206,13 +1206,7 @@ const MAX_UI_NODE_DEPTH: usize = 32;
 /// Render a declarative `Equicord.UiNode` tree inline inside any live GPUI extension slot
 /// (`profile_sections`, `member_list`, `message_row`, `user_area`, `header_bar`, `server_list`, `chat_bar`).
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-pub(crate) fn render_extension_node(
-    g: &Gpui,
-    slot: &'static str,
-    owner: &'static str,
-    id: &'static str,
-    node: &Value,
-) -> Div {
+pub(crate) fn render_extension_node(g: &Gpui, slot: &'static str, owner: &str, id: &str, node: &Value) -> Div {
     render_extension_node_at(g, slot, owner, id, node, 0)
 }
 
@@ -1234,14 +1228,7 @@ fn intern_extension_token(text: String) -> &'static str {
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-fn render_extension_node_at(
-    g: &Gpui,
-    slot: &'static str,
-    owner: &'static str,
-    id: &'static str,
-    node: &Value,
-    depth: usize,
-) -> Div {
+fn render_extension_node_at(g: &Gpui, slot: &'static str, owner: &str, id: &str, node: &Value, depth: usize) -> Div {
     if depth >= MAX_UI_NODE_DEPTH {
         return g.div();
     }

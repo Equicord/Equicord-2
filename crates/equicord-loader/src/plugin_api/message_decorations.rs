@@ -1261,9 +1261,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         });
         for (index, entry) in nickname_icons.iter().take(RowKind::NicknameIcon.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-                let Ok((owner, id)) = entry.interned_owner_and_id() else {
-                    continue;
-                };
+                let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
                     RowKind::NicknameIcon.slot(),
@@ -1286,9 +1284,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         }
         for (index, entry) in decorations.iter().take(RowKind::Decoration.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-                let Ok((owner, id)) = entry.interned_owner_and_id() else {
-                    continue;
-                };
+                let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
                     RowKind::Decoration.slot(),
@@ -1381,9 +1377,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         });
         for (index, entry) in accessories.iter().take(RowKind::Accessory.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-                let Ok((owner, id)) = entry.interned_owner_and_id() else {
-                    continue;
-                };
+                let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
                     RowKind::Accessory.slot(),
@@ -1471,9 +1465,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         bar = g.block_mouse(bar);
         for (index, entry) in popovers.iter().take(RowKind::Popover.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-                let Ok((owner, id)) = entry.interned_owner_and_id() else {
-                    continue;
-                };
+                let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
                     RowKind::Popover.slot(),

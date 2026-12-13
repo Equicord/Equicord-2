@@ -215,9 +215,7 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
         }
 
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let Ok((owner, id)) = entry.interned_owner_and_id() else {
-                continue;
-            };
+            let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 &g,
                 "member_list",

@@ -1481,9 +1481,7 @@ fn user_area_row(g: &Gpui) -> Option<Div> {
 
 fn user_area_button(g: &Gpui, entry: &crate::plugin_api::extensions::ExtensionEntry) -> Div {
     if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-        let Ok((owner, id)) = entry.interned_owner_and_id() else {
-            return g.div();
-        };
+        let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
         return crate::components::settings::tabs::plugins::render_extension_node(
             g,
             "user_area",

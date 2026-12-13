@@ -747,9 +747,7 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
     }
 
     for entry in &entries {
-        let Ok((owner, id)) = entry.interned_owner_and_id() else {
-            continue;
-        };
+        let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
         let Ok(arg) = gpui::interned(&format!("server_list\x1f{owner}\x1f{id}")) else {
             continue;
         };

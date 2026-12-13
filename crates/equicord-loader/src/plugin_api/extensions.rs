@@ -12,8 +12,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use crate::components::gpui;
-
 static LAST_PROFILE_USER_ID: AtomicU64 = AtomicU64::new(0);
 static LAST_MESSAGE_ID: AtomicU64 = AtomicU64::new(0);
 static LAST_CHANNEL_ID: AtomicU64 = AtomicU64::new(0);
@@ -123,12 +121,6 @@ pub struct ExtensionEntry {
     pub owner: String,
     pub meta: Value,
     pub hidden: bool,
-}
-
-impl ExtensionEntry {
-    pub fn interned_owner_and_id(&self) -> Result<(&'static str, &'static str), gpui::PoolFull> {
-        Ok((gpui::interned(&self.owner)?, gpui::interned(&self.id)?))
-    }
 }
 
 static REGISTRY: RwLock<Vec<ExtensionEntry>> = RwLock::new(Vec::new());

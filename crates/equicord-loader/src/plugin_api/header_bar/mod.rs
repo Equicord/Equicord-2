@@ -142,9 +142,7 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
             Button::Js(entry) => entry,
         };
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let Ok((owner, id)) = entry.interned_owner_and_id() else {
-                continue;
-            };
+            let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 g,
                 "header_bar",

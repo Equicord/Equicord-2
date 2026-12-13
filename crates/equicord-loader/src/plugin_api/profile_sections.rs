@@ -202,9 +202,7 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::plugin_api::extensions
     let mut row: Option<Div> = None;
     for entry in entries.iter().take(MAX_PROFILE_SECTIONS) {
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let Ok((owner, id)) = entry.interned_owner_and_id() else {
-                continue;
-            };
+            let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 g,
                 "profile_section",

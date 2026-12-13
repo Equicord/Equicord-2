@@ -73,9 +73,7 @@ fn display_label(entry: &ExtensionEntry) -> String {
 fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
     for entry in entries {
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let Ok((owner, id)) = entry.interned_owner_and_id() else {
-                continue;
-            };
+            let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 g,
                 "chat_button",

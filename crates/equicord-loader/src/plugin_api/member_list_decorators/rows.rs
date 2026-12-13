@@ -142,7 +142,7 @@ unsafe fn member_item(native: &better_activities::Targets, decoration: &Decorati
             transmute(tooltip);
         item = tooltip(item, &SharedString::owned(text), 0, 0, 0);
     }
-    if let Some(click) = decoration.click {
+    if let Some(click) = &decoration.click {
         clickable_roles::make_decoration_clickable(&mut item, click);
     }
     item
@@ -219,8 +219,9 @@ fn dm_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
     if decoration.tooltip.is_some() || decoration.click.is_some() {
         let id = decoration
             .click
-            .unwrap_or_else(|| intern(format!("equicord-member-{index}")));
-        let tooltip = decoration.tooltip.clone().map_or("", intern);
+            .clone()
+            .map_or_else(|| intern(format!("equicord-member-{index}")), intern);
+        let tooltip = decoration.tooltip.as_deref().unwrap_or_default();
         item = g.child(
             item,
             g.cover_button(id, tooltip, 0, |click| {

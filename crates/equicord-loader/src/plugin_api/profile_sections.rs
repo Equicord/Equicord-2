@@ -24,12 +24,9 @@ static CARD_USER: AtomicUsize = AtomicUsize::new(0);
 const MAX_PROFILE_SECTIONS: usize = 8;
 #[cfg(target_arch = "x86_64")]
 const HOST_DIV_SIZE: usize = 0x88;
-#[cfg(target_arch = "x86_64")]
 const BODY_ARGUMENTS: usize = 5;
-#[cfg(all(target_arch = "x86_64", windows))]
-const ABOUT_ARGUMENTS: usize = 5;
-#[cfg(all(target_arch = "x86_64", not(windows)))]
-const ABOUT_ARGUMENTS: usize = 8;
+const WINDOWS_ABOUT_ARGUMENTS: usize = 5;
+const SYSV_ABOUT_ARGUMENTS: usize = 8;
 
 static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
 
@@ -70,6 +67,31 @@ fn function_using(image: &Image, needle: &[u8]) -> Result<usize, String> {
         ));
     };
     Ok(function)
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn hookable(image: &Image, bodies: &ProfileBodies) -> Result<(), String> {
+    if image.arm64 {
+        return Ok(());
+    }
+    use crate::utils::arguments::{Abi, abi};
+
+    let about_arguments = if abi(image) == Ok(Abi::Win64) {
+        WINDOWS_ABOUT_ARGUMENTS
+    } else {
+        SYSV_ABOUT_ARGUMENTS
+    };
+    for (target, what, count) in [
+        (bodies.popout_any, "popout body", BODY_ARGUMENTS),
+        (bodies.about_div, "about section", about_arguments),
+    ] {
+        // A body that reads fewer arguments than its detour forwards ignores the rest.
+        match crate::utils::arguments::forwards(image, target, count) {
+            Ok(()) | Err(crate::utils::arguments::Refusal::Fewer { .. }) => {}
+            Err(refusal) => return Err(refusal.describe(&format!("profile_sections: {what}"))),
+        }
+    }
+    Ok(())
 }
 
 pub fn locate_profile_bodies(image: &Image) -> Result<ProfileBodies, String> {
@@ -540,15 +562,8 @@ pub fn install(image: &Image) -> String {
         Ok(bodies) => bodies,
         Err(err) => return format!("profile_sections: {err}"),
     };
-    for (target, what, count) in [
-        (bodies.popout_any, "popout body", BODY_ARGUMENTS),
-        (bodies.about_div, "about section", ABOUT_ARGUMENTS),
-    ] {
-        // A body that reads fewer arguments than its detour forwards ignores the rest.
-        match crate::utils::arguments::forwards(image, target, count) {
-            Ok(()) | Err(crate::utils::arguments::Refusal::Fewer { .. }) => {}
-            Err(refusal) => return refusal.describe(&format!("profile_sections: {what}")),
-        }
+    if let Err(refusal) = hookable(image, &bodies) {
+        return refusal;
     }
     CARD_USER.store(bodies.card_user, Ordering::Relaxed);
     // SAFETY: both targets start the builders found by their strings, return their element in the sret

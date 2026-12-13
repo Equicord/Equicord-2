@@ -205,6 +205,7 @@ pub fn interested(event: &str) -> bool {
             | "GUILD_ROLE_UPDATE"
             | "GUILD_ROLE_DELETE"
             | "GUILD_MEMBERS_CHUNK"
+            | "GUILD_MEMBER_UPDATE"
             | "CHANNEL_CREATE"
             | "CHANNEL_UPDATE"
             | "CHANNEL_DELETE"
@@ -403,10 +404,7 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
             .unwrap_or_default(),
     };
     if let Some(me) = self_member {
-        let me_id = me.get("user").and_then(|u| u.get("id")).and_then(Value::as_str);
-        members.retain(|m| m.get("user").and_then(|u| u.get("id")).and_then(Value::as_str) != me_id);
-        members.insert(0, me);
-        members.truncate(MAX_GUILD_MEMBERS);
+        put_self_member(&mut members, me);
     }
     let summary = json!({
         "id": gid,
@@ -425,6 +423,13 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
         state.guild_owners.insert(id, owner);
     }
     state.guilds.insert(gid.to_owned(), compact(&summary));
+}
+
+fn put_self_member(members: &mut Vec<Value>, me: Value) {
+    let me_id = me.get("user").and_then(|u| u.get("id")).and_then(Value::as_str);
+    members.retain(|m| m.get("user").and_then(|u| u.get("id")).and_then(Value::as_str) != me_id);
+    members.insert(0, me);
+    members.truncate(MAX_GUILD_MEMBERS);
 }
 
 fn ready_self_member(ready: &Value, guild_index: usize, me_id: &str) -> Option<Value> {
@@ -691,6 +696,23 @@ pub fn ingest(event: &str, data_json: &str) {
                     }
                     *raw = compact(&g);
                 }
+            }
+        }
+        "GUILD_MEMBER_UPDATE" => {
+            let uid = data.get("user").and_then(|u| u.get("id")).and_then(Value::as_str);
+            if uid.is_some()
+                && uid == state.me_id.as_deref()
+                && let Some(gid) = data.get("guild_id").and_then(Value::as_str)
+                && let Some(raw) = state.guilds.get_mut(gid)
+                && let Ok(mut g) = serde_json::from_str::<Value>(raw)
+                && let Some(members) = g.get_mut("members").and_then(Value::as_array_mut)
+            {
+                let mut me = data.clone();
+                if let Some(fields) = me.as_object_mut() {
+                    fields.remove("guild_id");
+                }
+                put_self_member(members, me);
+                *raw = compact(&g);
             }
         }
         "USER_UPDATE" => {
@@ -1519,6 +1541,38 @@ mod tests {
         assert_eq!(query("guild", "5001", "")["members"], json!([]));
         ingest("GUILD_UPDATE", &json!({ "id": "5000", "name": "Renamed" }).to_string());
         assert_eq!(query("guild", "5000", "")["members"][0]["roles"], json!(["6000"]));
+        reset();
+    }
+
+    #[test]
+    fn a_self_member_update_replaces_the_self_roles_and_ignores_other_members() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest(
+            "READY",
+            &json!({
+                "user": { "id": "390884143749136386", "username": "prism" },
+                "guilds": [{ "id": "5000", "members": [{ "user": { "id": "1", "username": "nobody" }, "roles": [] }] }],
+                "merged_members": [[{ "user_id": "390884143749136386", "roles": [] }]]
+            })
+            .to_string(),
+        );
+        ingest(
+            "GUILD_MEMBER_UPDATE",
+            &json!({ "guild_id": "5000", "user": { "id": "390884143749136386", "username": "prism" }, "roles": ["6000"] })
+                .to_string(),
+        );
+        ingest(
+            "GUILD_MEMBER_UPDATE",
+            &json!({ "guild_id": "5000", "user": { "id": "1", "username": "nobody" }, "roles": ["6001"] }).to_string(),
+        );
+        assert_eq!(
+            query("guild", "5000", "")["members"],
+            json!([
+                { "user": { "id": "390884143749136386", "username": "prism" }, "roles": ["6000"] },
+                { "user": { "id": "1", "username": "nobody" }, "roles": [] }
+            ])
+        );
         reset();
     }
 

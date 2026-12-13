@@ -315,12 +315,12 @@ impl Image {
                         _ => mapped.push((start, end)),
                     }
                 }
-                if flags & PF_X != 0 && code.is_none() {
-                    if let Some(code_end) = vaddr.checked_add(memsz).map(|v| v.min(size)) {
-                        if vaddr < code_end {
-                            code = Some((vaddr, code_end));
-                        }
-                    }
+                if flags & PF_X != 0
+                    && code.is_none()
+                    && let Some(code_end) = vaddr.checked_add(memsz).map(|v| v.min(size))
+                    && vaddr < code_end
+                {
+                    code = Some((vaddr, code_end));
                 }
             }
             sections.clone_from(&mapped);
@@ -2170,23 +2170,27 @@ mod tests {
             image.call_refs_within(image.base + 0x2100, 2),
             Bounded::Within(_)
         ));
-        assert!(!image
-            .index
-            .answers
-            .lock()
-            .unwrap()
-            .known
-            .contains_key(&Query::CallsOver(0x2100, 2)));
+        assert!(
+            !image
+                .index
+                .answers
+                .lock()
+                .unwrap()
+                .known
+                .contains_key(&Query::CallsOver(0x2100, 2))
+        );
         let resaved = image.snapshot().unwrap();
         let image = loaded(&mut fewer);
         image.restore(&resaved).unwrap();
-        assert!(!image
-            .index
-            .answers
-            .lock()
-            .unwrap()
-            .known
-            .contains_key(&Query::CallsOver(0x2100, 2)));
+        assert!(
+            !image
+                .index
+                .answers
+                .lock()
+                .unwrap()
+                .known
+                .contains_key(&Query::CallsOver(0x2100, 2))
+        );
     }
 
     #[test]
@@ -2329,7 +2333,7 @@ mod tests {
 
     #[test]
     fn the_chooser_names_each_outcome() {
-        use super::{choose, Chosen, Survivors};
+        use super::{Chosen, Survivors, choose};
         let check = |n: u32| {
             if n.is_multiple_of(2) {
                 Ok(n / 2)

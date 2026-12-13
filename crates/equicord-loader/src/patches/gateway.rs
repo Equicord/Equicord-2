@@ -3,12 +3,12 @@
 // (for client commands) and `encode_outbound_message` (for all frames including
 // IDENTIFY/HEARTBEAT/RESUME).
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
-use super::locate::{read_u32, read_vtable_fn, x86_code, FEW_CALLERS_SITES_MAX};
+use super::locate::{FEW_CALLERS_SITES_MAX, read_u32, read_vtable_fn, x86_code};
 use crate::api::gateway::{self, GatewayOp, OutboundVerdict};
 use crate::log;
 use crate::utils::arguments::{self, Abi};
@@ -172,12 +172,12 @@ core::arch::global_asm!(
 );
 
 #[cfg(target_arch = "aarch64")]
-extern "C-unwind" {
+unsafe extern "C-unwind" {
     fn eq_gateway_tick_entry();
 }
 
 #[cfg(target_arch = "aarch64")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C-unwind" fn eq_gateway_tick_detour(session: *mut u8, now: u64, events: *mut u8) -> arm64::Pair {
     // SAFETY: set before the entry is patched, the tick takes the session and the time and fills `x8`.
     let result = unsafe {
@@ -321,10 +321,10 @@ pub fn send_queued() {
     let handle = [channel, 0, 0, 0];
     for wire in gateway::drain_queued_sends() {
         // SAFETY: the channel is kept alive by the reference `send_detour` took.
-        if let Some(mut command) = unsafe { raw_command(&wire) } {
-            if !send(&handle, &mut command) {
-                log("gateway: a plugin frame was dropped, the gateway session is closed");
-            }
+        if let Some(mut command) = unsafe { raw_command(&wire) }
+            && !send(&handle, &mut command)
+        {
+            log("gateway: a plugin frame was dropped, the gateway session is closed");
         }
     }
 }
@@ -522,12 +522,12 @@ core::arch::global_asm!(
 );
 
 #[cfg(target_arch = "aarch64")]
-extern "C-unwind" {
+unsafe extern "C-unwind" {
     fn eq_gateway_encode_entry();
 }
 
 #[cfg(target_arch = "aarch64")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C-unwind" fn eq_gateway_encode_detour(session: *const u8, text: *mut [usize; 3], out: *mut u8) -> arm64::Pair {
     let tramp = OUT_ENCODE_TRAMP.load(Ordering::Acquire);
     let call = || unsafe { arm64::call_sret(tramp, out, [session as usize, text as usize, 0, 0, 0, 0, 0, 0]) };

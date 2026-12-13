@@ -1417,7 +1417,7 @@ extern "C" fn eq_transform_menu_extend(dst: *mut RawVecMenuEntry, src: *mut RawV
 extern "C" fn record_chat_message_menu_ids(ctx_ptr: *const u8) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let addr = ctx_ptr as usize;
-        if !(0x10000..0x0001_0000_0000_0000).contains(&addr) || (addr & 7) != 0 {
+        if !crate::utils::sys::is_plausible_ptr(addr) {
             return;
         }
         // Verified in `build_chat_message_context_menu` (`0x103ccc65c` ldp, `0x103cce950` Copy Message ID,

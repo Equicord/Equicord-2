@@ -11,19 +11,18 @@
 use core::ffi::c_void;
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 use serde_json::json;
 
-use crate::components::gpui::{self, Div, Gpui, PoolFull};
+use crate::components::gpui::{self, Div, Gpui};
 use crate::plugin_api::extensions::ExtensionEntry;
 use crate::utils::arguments::Abi;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 use crate::utils::image::{Callees, Image};
-use crate::utils::intern::Interner;
 use crate::utils::sys::is_plausible_ptr;
 
 static MESSAGE_ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -39,14 +38,50 @@ const MAX_NICKNAME_ICONS: usize = 4;
 const MAX_ACCESSORIES: usize = 4;
 const MAX_POPOVERS: usize = 6;
 const MOST_ROW_BUTTONS: usize = MAX_DECORATIONS + MAX_NICKNAME_ICONS + MAX_ACCESSORIES + MAX_POPOVERS;
-const MOST_ROW_BUTTON_ID_BYTES: usize = 32;
 const ROW_ID_SLOTS: usize = 1024;
 const ROW_SLOTS: [&str; 4] = [
-    "message_decoration",
-    "nickname_icon",
-    "message_accessory",
-    "message_popover",
+    RowKind::Decoration.slot(),
+    RowKind::NicknameIcon.slot(),
+    RowKind::Accessory.slot(),
+    RowKind::Popover.slot(),
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKind {
+    Decoration,
+    NicknameIcon,
+    Accessory,
+    Popover,
+}
+
+impl RowKind {
+    const fn slot(self) -> &'static str {
+        match self {
+            RowKind::Decoration => "message_decoration",
+            RowKind::NicknameIcon => "nickname_icon",
+            RowKind::Accessory => "message_accessory",
+            RowKind::Popover => "message_popover",
+        }
+    }
+
+    const fn most(self) -> usize {
+        match self {
+            RowKind::Decoration => MAX_DECORATIONS,
+            RowKind::NicknameIcon => MAX_NICKNAME_ICONS,
+            RowKind::Accessory => MAX_ACCESSORIES,
+            RowKind::Popover => MAX_POPOVERS,
+        }
+    }
+
+    const fn first_button(self) -> usize {
+        match self {
+            RowKind::Decoration => 0,
+            RowKind::NicknameIcon => MAX_DECORATIONS,
+            RowKind::Accessory => MAX_DECORATIONS + MAX_NICKNAME_ICONS,
+            RowKind::Popover => MAX_DECORATIONS + MAX_NICKNAME_ICONS + MAX_ACCESSORIES,
+        }
+    }
+}
 
 static ROW_MSG_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
 static ROW_CH_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
@@ -672,10 +707,15 @@ struct RowIds {
     author: u64,
 }
 
-fn slot_arg(kind: &str, entry: &ExtensionEntry, row: RowIds) -> String {
+fn slot_arg(kind: RowKind, entry: &ExtensionEntry, row: RowIds) -> String {
     format!(
-        "{kind}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
-        entry.owner, entry.id, row.message, row.channel, row.author
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        kind.slot(),
+        entry.owner,
+        entry.id,
+        row.message,
+        row.channel,
+        row.author
     )
 }
 
@@ -945,10 +985,8 @@ fn truncate_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
-static ROW_BUTTON_IDS: Interner = Interner::new(
-    ROW_ID_SLOTS * MOST_ROW_BUTTONS,
-    ROW_ID_SLOTS * MOST_ROW_BUTTONS * MOST_ROW_BUTTON_ID_BYTES,
-);
+static ROW_BUTTON_IDS: [[OnceLock<&'static str>; MOST_ROW_BUTTONS]; ROW_ID_SLOTS] =
+    [const { [const { OnceLock::new() }; MOST_ROW_BUTTONS] }; ROW_ID_SLOTS];
 
 #[derive(Clone, Copy)]
 struct SlotSize {
@@ -973,21 +1011,25 @@ const ACCESSORY_SIZE: SlotSize = SlotSize {
     label_chars: 24,
 };
 
-fn row_button_id(kind: &str, index: usize, row_slot: usize) -> Result<&'static str, PoolFull> {
-    ROW_BUTTON_IDS.get(&format!("{kind}\x1f{index}\x1f{row_slot}"))
+fn row_button_id(kind: RowKind, index: usize, row_slot: usize) -> Option<&'static str> {
+    if index >= kind.most() {
+        return None;
+    }
+    let cell = ROW_BUTTON_IDS.get(row_slot)?.get(kind.first_button() + index)?;
+    Some(cell.get_or_init(|| Box::leak(format!("{}\x1f{index}\x1f{row_slot}", kind.slot()).into_boxed_str())))
 }
 
 fn slot_button(
     g: &Gpui,
     parent: Div,
-    kind: &str,
+    kind: RowKind,
     index: usize,
     row: (usize, RowIds),
     entry: &ExtensionEntry,
     size: SlotSize,
 ) -> Div {
     let (row_slot, row) = row;
-    let Ok(id) = row_button_id(kind, index, row_slot) else {
+    let Some(id) = row_button_id(kind, index, row_slot) else {
         return parent;
     };
     let arg = slot_arg(kind, entry, row);
@@ -1217,14 +1259,14 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             }
             style.put(style.layout.align_items, 4u8);
         });
-        for (index, entry) in nickname_icons.iter().take(MAX_NICKNAME_ICONS).enumerate() {
+        for (index, entry) in nickname_icons.iter().take(RowKind::NicknameIcon.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
                 let Ok((owner, id)) = entry.interned_owner_and_id() else {
                     continue;
                 };
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
-                    "nickname_icon",
+                    RowKind::NicknameIcon.slot(),
                     owner,
                     id,
                     &entry.meta["node"],
@@ -1235,21 +1277,21 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             strip = slot_button(
                 &g,
                 strip,
-                "nickname_icon",
+                RowKind::NicknameIcon,
                 index,
                 (row_slot, row),
                 entry,
                 NICKNAME_ICON_SIZE,
             );
         }
-        for (index, entry) in decorations.iter().take(MAX_DECORATIONS).enumerate() {
+        for (index, entry) in decorations.iter().take(RowKind::Decoration.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
                 let Ok((owner, id)) = entry.interned_owner_and_id() else {
                     continue;
                 };
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
-                    "message_decoration",
+                    RowKind::Decoration.slot(),
                     owner,
                     id,
                     &entry.meta["node"],
@@ -1260,7 +1302,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             strip = slot_button(
                 &g,
                 strip,
-                "message_decoration",
+                RowKind::Decoration,
                 index,
                 (row_slot, row),
                 entry,
@@ -1337,14 +1379,14 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             style.px::<1>(style.layout.padding + 16, 2.0);
             style.put(style.layout.align_items, 4u8);
         });
-        for (index, entry) in accessories.iter().take(MAX_ACCESSORIES).enumerate() {
+        for (index, entry) in accessories.iter().take(RowKind::Accessory.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
                 let Ok((owner, id)) = entry.interned_owner_and_id() else {
                     continue;
                 };
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
-                    "message_accessory",
+                    RowKind::Accessory.slot(),
                     owner,
                     id,
                     &entry.meta["node"],
@@ -1379,7 +1421,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 sub = g.hover_background(sub, [0.0, 0.0, 1.0, 0.06]);
                 sub = g.attach_left_click_owned(
                     sub,
-                    &slot_arg("message_accessory", entry, row),
+                    &slot_arg(RowKind::Accessory, entry, row),
                     on_message_slot_left_click,
                 );
                 if let Some(icon_path) = g.valid_icon(&entry.meta) {
@@ -1398,7 +1440,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             strip = slot_button(
                 &g,
                 strip,
-                "message_accessory",
+                RowKind::Accessory,
                 index,
                 (row_slot, row),
                 entry,
@@ -1427,14 +1469,14 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             style.border();
         });
         bar = g.block_mouse(bar);
-        for (index, entry) in popovers.iter().take(MAX_POPOVERS).enumerate() {
+        for (index, entry) in popovers.iter().take(RowKind::Popover.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
                 let Ok((owner, id)) = entry.interned_owner_and_id() else {
                     continue;
                 };
                 let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                     &g,
-                    "message_popover",
+                    RowKind::Popover.slot(),
                     owner,
                     id,
                     &entry.meta["node"],
@@ -1442,7 +1484,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 bar = g.child(bar, rendered);
                 continue;
             }
-            let mut arg = slot_arg("message_popover", entry, row);
+            let mut arg = slot_arg(RowKind::Popover, entry, row);
             if !entry.target.is_empty() {
                 arg.push('\x1f');
                 arg.push_str(&entry.target);
@@ -1473,7 +1515,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 );
                 bar = g.child(bar, wrap);
             } else {
-                let Ok(id) = row_button_id("message_popover", index, row_slot) else {
+                let Some(id) = row_button_id(RowKind::Popover, index, row_slot) else {
                     continue;
                 };
                 let label = short_label(entry, 16);
@@ -1648,7 +1690,7 @@ mod tests {
             author: 390_884_143_749_136_386,
         };
         let entry = entry("message_decoration", "", "pin", serde_json::Value::Null);
-        let first = slot_arg("message_decoration", &entry, row(5));
+        let first = slot_arg(RowKind::Decoration, &entry, row(5));
         assert_eq!(5 % ROW_ID_SLOTS, 1029 % ROW_ID_SLOTS);
         ROW_MSG_IDS[5].store(1029, Ordering::Relaxed);
         let live = crate::plugin_api::extensions::LiveUiContext::default();
@@ -1658,7 +1700,7 @@ mod tests {
         assert_eq!(payload["userId"], "390884143749136386");
         assert_eq!(payload["owner"], "TestPlugin");
         assert!(payload.get("target").is_none());
-        let mut popover = slot_arg("message_popover", &entry, row(5));
+        let mut popover = slot_arg(RowKind::Popover, &entry, row(5));
         popover.push_str("\x1fnobody");
         assert_eq!(slot_payload(&popover, &live).unwrap()["target"], "nobody");
         assert_eq!(
@@ -1668,29 +1710,28 @@ mod tests {
     }
 
     #[test]
-    fn every_row_button_id_fits_its_pool() {
-        let places = [
-            ("message_decoration", MAX_DECORATIONS),
-            ("nickname_icon", MAX_NICKNAME_ICONS),
-            ("message_accessory", MAX_ACCESSORIES),
-            ("message_popover", MAX_POPOVERS),
+    fn every_row_button_has_one_id_of_its_own() {
+        let kinds = [
+            RowKind::Decoration,
+            RowKind::NicknameIcon,
+            RowKind::Accessory,
+            RowKind::Popover,
         ];
-        for (kind, most) in places {
-            for index in 0..most {
-                for row_slot in 0..ROW_ID_SLOTS {
-                    assert!(
-                        row_button_id(kind, index, row_slot).is_ok(),
-                        "{kind} {index} {row_slot} was refused"
-                    );
+        let mut seen = std::collections::HashSet::new();
+        for kind in kinds {
+            for index in 0..kind.most() {
+                for row_slot in [0, 5, ROW_ID_SLOTS - 1] {
+                    let id = row_button_id(kind, index, row_slot).unwrap();
+                    assert!(core::ptr::eq(id, row_button_id(kind, index, row_slot).unwrap()));
+                    assert!(seen.insert(id), "{id} was given twice");
                 }
             }
+            assert_eq!(row_button_id(kind, kind.most(), 0), None);
         }
-        let first = row_button_id("message_popover", MAX_POPOVERS - 1, ROW_ID_SLOTS - 1).unwrap();
-        let again = row_button_id("message_popover", MAX_POPOVERS - 1, ROW_ID_SLOTS - 1).unwrap();
-        assert!(core::ptr::eq(first, again));
+        assert_eq!(row_button_id(RowKind::Popover, 0, ROW_ID_SLOTS), None);
         assert_eq!(
-            row_button_id("message_popover", MAX_POPOVERS, ROW_ID_SLOTS),
-            Err(PoolFull)
+            row_button_id(RowKind::NicknameIcon, 3, 5),
+            Some("nickname_icon\x1f3\x1f5")
         );
     }
 

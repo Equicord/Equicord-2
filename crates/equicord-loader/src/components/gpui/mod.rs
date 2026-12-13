@@ -16,7 +16,7 @@ use crate::utils::image::{Image, Survivors, choose};
 pub use crate::utils::intern::PoolFull;
 use crate::utils::leaked_text;
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
-pub use intern::{intern, interned, interned_asset};
+pub use intern::{Places, intern, interned, interned_asset};
 use locate::{BASICS, Basics, Builders, PREPARED, RasterArg, Style};
 #[cfg(target_arch = "x86_64")]
 pub use locate::{SectionView, abi};

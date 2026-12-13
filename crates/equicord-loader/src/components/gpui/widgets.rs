@@ -430,8 +430,8 @@ unsafe extern "C-unwind" fn on_toggle(
     redraw(app);
 }
 
-pub struct Choice {
-    pub label: &'static str,
+pub struct Choice<'a> {
+    pub label: &'a str,
     pub value: &'static str,
     pub icon: Option<&'static str>,
 }

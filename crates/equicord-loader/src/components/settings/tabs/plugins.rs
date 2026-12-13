@@ -1,6 +1,4 @@
-#[cfg(any(windows, target_os = "macos"))]
-use std::collections::BTreeMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -15,7 +13,9 @@ use crate::api::{rest, users};
 use crate::bridge;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::artwork;
-use crate::components::gpui::{Ask, Choice, Div, Gpui, MODAL_SIZE_MD, PoolFull, interned, open_custom_view_modal};
+use crate::components::gpui::{
+    Ask, Choice, Div, Gpui, MODAL_SIZE_MD, Places, PoolFull, interned, open_custom_view_modal,
+};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::gpui::{ViewRefusal, interned_asset, redraw_view};
 use crate::patches::relaunch;
@@ -720,7 +720,7 @@ fn card_meta_batch(plugins: &[&'static Plugin]) -> Vec<&'static CardMeta> {
     out
 }
 
-fn cached_tags(plugins: &[&'static Plugin]) -> &'static [Choice] {
+fn cached_tags(plugins: &[&'static Plugin]) -> &'static [Choice<'static>] {
     if let Ok(guard) = TAG_CHOICES_CACHE.read()
         && guard.0 == plugins.len()
         && !guard.1.is_empty()
@@ -1136,13 +1136,10 @@ fn component_input(token: &'static str, text: &str) {
     }
 }
 
-fn component_select(token: &'static str) {
-    let mut parts = token.splitn(4, '\x1f');
-    if let (Some(plugin), Some(key), Some(action), Some(value)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    {
-        bridge::ui_action(plugin, key, action, Some(value.to_owned()));
-        maybe_mark_component_restart(plugin, key);
+fn component_select(place: &'static str) {
+    if let Some(pick) = picked(place) {
+        bridge::ui_action(&pick.plugin, &pick.key, &pick.action, Some(pick.value));
+        maybe_mark_component_restart(&pick.plugin, &pick.key);
     }
 }
 
@@ -1202,6 +1199,94 @@ fn ext_node_switch(token: &'static str, checked: bool) {
 }
 
 const MAX_UI_NODE_DEPTH: usize = 32;
+const MOST_SELECTS: usize = 256;
+const MOST_SELECT_OPTIONS: usize = 64;
+static OPTION_PLACES: Places<{ MOST_SELECTS * MOST_SELECT_OPTIONS }> = Places::new();
+static SELECTS: Mutex<Selects> = Mutex::new(Selects {
+    slots: BTreeMap::new(),
+    picks: BTreeMap::new(),
+    full_logged: false,
+});
+
+/// What picking one option of an extension select sends.
+#[derive(Clone, Debug, PartialEq)]
+struct SelectPick {
+    plugin: String,
+    key: String,
+    action: String,
+    value: String,
+}
+
+/// A slot for each select ever shown, so its options get places of their own, and what each option place picks.
+struct Selects {
+    slots: BTreeMap<&'static str, usize>,
+    picks: BTreeMap<&'static str, SelectPick>,
+    full_logged: bool,
+}
+
+impl Selects {
+    fn slot(&mut self, select: &'static str) -> Option<usize> {
+        if let Some(&slot) = self.slots.get(select) {
+            return Some(slot);
+        }
+        if self.slots.len() >= MOST_SELECTS {
+            if !std::mem::replace(&mut self.full_logged, true) {
+                crate::log(&format!(
+                    "plugins: all {MOST_SELECTS} select slots are taken, {select:?} shows no options"
+                ));
+            }
+            return None;
+        }
+        let slot = self.slots.len();
+        self.slots.insert(select, slot);
+        Some(slot)
+    }
+}
+
+/// The choices of the select `select`, each at a place of its own, and the place of the one picked now.
+fn select_choices<'a>(
+    select: &'static str,
+    pick: &SelectPick,
+    options: &'a [Value],
+    scalar: impl Fn(&Value) -> Option<String>,
+) -> (Vec<Choice<'a>>, &'static str) {
+    let mut selects = SELECTS.lock().unwrap_or_else(|err| err.into_inner());
+    let Some(slot) = selects.slot(select) else {
+        return (Vec::new(), "");
+    };
+    let mut current = "";
+    let choices = options
+        .iter()
+        .take(MOST_SELECT_OPTIONS)
+        .enumerate()
+        .filter_map(|(index, option)| {
+            let label = option["label"].as_str()?;
+            let value = scalar(&option["value"])?;
+            let place = OPTION_PLACES.get(slot * MOST_SELECT_OPTIONS + index, || {
+                format!("select\x1f{slot}\x1f{index}")
+            })?;
+            if value == pick.value {
+                current = place;
+            }
+            selects.picks.insert(place, SelectPick { value, ..pick.clone() });
+            Some(Choice {
+                label,
+                value: place,
+                icon: None,
+            })
+        })
+        .collect();
+    (choices, current)
+}
+
+fn picked(place: &str) -> Option<SelectPick> {
+    SELECTS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .picks
+        .get(place)
+        .cloned()
+}
 
 /// Render a declarative `Equicord.UiNode` tree inline inside any live GPUI extension slot
 /// (`profile_sections`, `member_list`, `message_row`, `user_area`, `header_bar`, `server_list`, `chat_bar`).
@@ -1497,22 +1582,15 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             };
             let value = scalar_str(&node["value"]).unwrap_or_default();
             let disabled = node["disabled"].as_bool().unwrap_or(false);
-            let choices: Vec<Choice> = node["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|opt| {
-                    let label = interned(opt["label"].as_str()?).ok()?;
-                    let val = scalar_str(&opt["value"])?;
-                    Some(Choice {
-                        label,
-                        value: interned(&format!("{plugin}\x1f{key}\x1f{action}\x1f{val}")).ok()?,
-                        icon: None,
-                    })
-                })
-                .collect();
-            let current = format!("{plugin}\x1f{key}\x1f{action}\x1f{value}");
-            let select = g.select(id, &choices, &current, disabled, component_select);
+            let pick = SelectPick {
+                plugin: plugin.to_owned(),
+                key: key.to_owned(),
+                action: action.to_owned(),
+                value,
+            };
+            let options = node["options"].as_array().map_or(&[][..], Vec::as_slice);
+            let (choices, current) = select_choices(id, &pick, options, scalar_str);
+            let select = g.select(id, &choices, current, disabled, component_select);
             if node["grow"].as_bool().unwrap_or(false) {
                 let holder = g.style(g.div(), |style| {
                     style.put(style.layout.flex_grow, (u64::from(1.0f32.to_bits()) << 32) | 1);
@@ -2138,6 +2216,32 @@ pub fn render(g: &Gpui) -> Div {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pick_in_one_select_sends_its_own_value_when_another_shares_its_action() {
+        use serde_json::json;
+        let scalar = |value: &Value| value.as_str().map(str::to_owned);
+        let pick = |value: &str| SelectPick {
+            plugin: "nobody".to_owned(),
+            key: "language".to_owned(),
+            action: "set".to_owned(),
+            value: value.to_owned(),
+        };
+        let from = [
+            json!({ "label": "English", "value": "en" }),
+            json!({ "label": "French", "value": "fr" }),
+        ];
+        let to = [
+            json!({ "label": "German", "value": "de" }),
+            json!({ "label": "Spanish", "value": "es" }),
+        ];
+        let (from_choices, from_current) = super::select_choices("nobody-from", &pick("fr"), &from, scalar);
+        let (to_choices, _) = super::select_choices("nobody-to", &pick("de"), &to, scalar);
+        assert_eq!(from_current, from_choices[1].value);
+        assert_ne!(from_choices[0].value, to_choices[0].value);
+        assert_eq!(super::picked(from_choices[0].value), Some(pick("en")));
+        assert_eq!(super::picked(to_choices[1].value), Some(pick("es")));
+    }
+
     use super::*;
 
     #[cfg(any(windows, target_os = "macos"))]

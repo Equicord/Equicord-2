@@ -3,6 +3,8 @@
 // that is only shown goes to Phoenix as an owned `SharedString` instead. Ids and arguments come from small fixed sets,
 // asset paths and image addresses come from what is shown, so each has its own pool and one cannot crowd out the other.
 
+use std::sync::OnceLock;
+
 use crate::utils::intern::{Interner, PoolFull};
 
 const MOST_TEXTS: usize = 16_384;
@@ -32,5 +34,37 @@ pub fn intern(text: String) -> &'static str {
             texts.insert(text);
             text
         }
+    }
+}
+
+/// Element ids for a fixed number of places, each leaked once when first used, so ids chosen by position never grow a
+/// pool however often they are rendered.
+pub struct Places<const N: usize>([OnceLock<&'static str>; N]);
+
+impl<const N: usize> Places<N> {
+    pub const fn new() -> Self {
+        Self([const { OnceLock::new() }; N])
+    }
+
+    /// The id of place `index`, named by `name` the first time it is used. `None` past the last place.
+    pub fn get(&self, index: usize, name: impl FnOnce() -> String) -> Option<&'static str> {
+        Some(self.0.get(index)?.get_or_init(|| String::leak(name())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Places;
+
+    #[test]
+    fn a_place_is_named_once_and_the_last_place_ends_the_set() {
+        static PLACES: Places<2> = Places::new();
+        let first = PLACES.get(1, || "nobody 1".to_owned()).unwrap();
+        let again = PLACES
+            .get(1, || unreachable!("a named place is not named again"))
+            .unwrap();
+        assert_eq!(first, "nobody 1");
+        assert!(core::ptr::eq(first, again));
+        assert_eq!(PLACES.get(2, || "nobody 2".to_owned()), None);
     }
 }

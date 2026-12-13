@@ -9,10 +9,11 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 
 use super::gpui::{
-    Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, close_view_modal, interned,
-    open_custom_view_modal, redraw_view, set_view_modal_meta,
+    Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, close_view_modal, forget_text_inputs,
+    interned, open_custom_view_modal, redraw_view, set_view_modal_meta,
 };
 
+const MODAL_FIELD_PREFIX: &str = "modal\x1f";
 const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
 const MUTED: [f32; 4] = [0.63, 0.06, 0.65, 1.0];
 pub(crate) const RED: [f32; 4] = [0.996, 0.87, 0.60, 1.0];
@@ -402,6 +403,7 @@ pub fn open_scrollable_confirm(id: u64, owner: String, title: String, message: S
 }
 
 pub fn on_closed() {
+    forget_text_inputs(MODAL_FIELD_PREFIX);
     let closed = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner()).take();
     emit_modal_close(closed);
 }
@@ -499,7 +501,7 @@ fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> Div {
     div
 }
 
-fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
+fn render_node(g: &Gpui, owner: &str, node: &Value, depth: usize) -> Div {
     if depth >= MAX_NODE_DEPTH {
         return g.div();
     }
@@ -528,7 +530,7 @@ fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             }
             stack = apply_box_style(g, stack, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_node(g, child, depth + 1));
+                stack = g.child(stack, render_node(g, owner, child, depth + 1));
             }
             stack
         }
@@ -558,7 +560,7 @@ fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             });
             container = apply_box_style(g, container, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_node(g, child, depth + 1));
+                container = g.child(container, render_node(g, owner, child, depth + 1));
             }
             container
         }
@@ -582,7 +584,7 @@ fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 }
             });
             for child in node["children"].as_array().into_iter().flatten() {
-                inner = g.child(inner, render_node(g, child, depth + 1));
+                inner = g.child(inner, render_node(g, owner, child, depth + 1));
             }
             let height = node["height"].as_f64().map(|v| v as f32);
             let max_height = node["maxHeight"].as_f64().map(|v| v as f32);
@@ -637,7 +639,7 @@ fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let mut container = g.card(gap, padding, SURFACE, bordered);
             container = apply_box_style(g, container, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_node(g, child, depth + 1));
+                container = g.child(container, render_node(g, owner, child, depth + 1));
             }
             container
         }
@@ -828,7 +830,7 @@ fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let placeholder =
                 crate::components::gpui::interned(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
             let field_id = node["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(action);
-            let Ok(token) = interned(&format!("modal-{field_id}\x1f{action}")) else {
+            let Ok(token) = interned(&format!("{MODAL_FIELD_PREFIX}{owner}\x1f{field_id}\x1f{action}")) else {
                 return g.text(value, 13.0, 0.0, MUTED);
             };
             let holder = || {
@@ -880,7 +882,11 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
         });
     }
 
-    let body_div = render_node(g, &modal.body, 0);
+    let owner = match &modal.mode {
+        ModalMode::Custom { owner, .. } | ModalMode::ScrollableConfirm { owner, .. } => owner.as_str(),
+        ModalMode::ScrollableAlert => "",
+    };
+    let body_div = render_node(g, owner, &modal.body, 0);
     root = g.child(root, body_div);
 
     if !modal.footer.is_empty() {

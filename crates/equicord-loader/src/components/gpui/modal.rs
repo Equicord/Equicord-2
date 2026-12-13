@@ -183,6 +183,14 @@ struct Field {
     oversize_reported: bool,
 }
 static FIELDS: Mutex<BTreeMap<&'static str, Field>> = Mutex::new(BTreeMap::new());
+
+/// Forget the text inputs whose id starts with `prefix`, so the next view that shows one starts it afresh.
+pub fn forget_text_inputs(prefix: &str) {
+    FIELDS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .retain(|id, _| !id.starts_with(prefix));
+}
 #[repr(C, align(16))]
 struct InputBuffer([u8; 0x400]);
 #[repr(C, align(16))]
@@ -6048,6 +6056,24 @@ impl Gpui {
 mod tests {
     use super::*;
     use crate::utils::pins::{Offset, Pins, Size};
+
+    #[test]
+    fn forgetting_modal_inputs_keeps_the_others() {
+        let field = || Field {
+            handle: [0; 0x20],
+            text: String::new(),
+            value: None,
+            oversize_reported: false,
+        };
+        let mut fields = FIELDS.lock().unwrap();
+        fields.insert("modal\x1fnobody\x1fname\x1finput", field());
+        fields.insert("settings nobody", field());
+        drop(fields);
+        forget_text_inputs("modal\x1f");
+        let fields = FIELDS.lock().unwrap();
+        assert!(!fields.contains_key("modal\x1fnobody\x1fname\x1finput"));
+        assert!(fields.contains_key("settings nobody"));
+    }
 
     fn locates(variable: &str) {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {

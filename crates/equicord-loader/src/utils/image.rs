@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use iced_x86::{Code, Decoder, DecoderOptions};
@@ -14,7 +15,7 @@ pub struct Image {
     code: Option<(usize, usize)>,
     unwind: Option<(usize, usize)>,
     pub arm64: bool,
-    build: Option<Build>,
+    build: Result<Build, Uncached>,
     index: Arc<Index>,
 }
 
@@ -80,12 +81,46 @@ struct Answers {
 #[derive(Debug, PartialEq)]
 pub struct MalformedAnswers;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildIdError {
     Unreadable,
     BadProgramHeaders { entry_size: usize },
     NoBuildId,
     EmptyBuildId,
+}
+
+impl fmt::Display for BuildIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuildIdError::Unreadable => write!(f, "its program headers or notes run past the mapped image"),
+            BuildIdError::BadProgramHeaders { entry_size } => {
+                write!(f, "its program headers are {entry_size} bytes each, too small to read")
+            }
+            BuildIdError::NoBuildId => write!(f, "it has no GNU build-id note"),
+            BuildIdError::EmptyBuildId => write!(f, "its GNU build-id note is empty"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uncached {
+    NotLoaded,
+    UnknownFormat,
+    PeHeaderUnreadable,
+    Elf(BuildIdError),
+    NoMachoUuid,
+}
+
+impl fmt::Display for Uncached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Uncached::NotLoaded => write!(f, "the image was not read from a loaded module"),
+            Uncached::UnknownFormat => write!(f, "the image is not PE, ELF or Mach-O"),
+            Uncached::PeHeaderUnreadable => write!(f, "the PE header has no readable timestamp, size and checksum"),
+            Uncached::Elf(error) => write!(f, "the ELF image has no build id, {error}"),
+            Uncached::NoMachoUuid => write!(f, "the Mach-O image has no readable LC_UUID"),
+        }
+    }
 }
 
 const ANSWERS_MAGIC: &[u8; 5] = b"EQLA\x01";
@@ -150,7 +185,7 @@ impl Image {
             code: None,
             unwind: None,
             arm64: false,
-            build: None,
+            build: Err(Uncached::NotLoaded),
             index: Arc::default(),
         }
     }
@@ -172,7 +207,7 @@ impl Image {
         let mut code = None;
         let mut unwind = None;
         let mut arm64 = false;
-        let mut build = None;
+        let mut build = Err(Uncached::UnknownFormat);
         if let Some(pe) = int(0x3c, 4).filter(|&pe| whole.read(base + pe, 4) == Some(&b"PE\0\0"[..])) {
             code = int(pe + 0x2c, 4)
                 .zip(int(pe + 0x1c, 4))
@@ -181,17 +216,19 @@ impl Image {
             unwind = int(pe + 0xa0, 4).zip(int(pe + 0xa4, 4));
             const MACHINE_AMD64: usize = 0x8664;
             const MACHINE_ARM64: usize = 0xaa64;
-            if matches!(int(pe + 4, 2), Some(MACHINE_AMD64 | MACHINE_ARM64)) {
-                build =
-                    int(pe + 8, 4)
-                        .zip(int(pe + 0x50, 4))
-                        .zip(int(pe + 0x58, 4))
-                        .map(|((stamp, size), checksum)| Build {
-                            stamp: stamp as u32,
-                            size: size as u32,
-                            checksum: checksum as u32,
-                        });
-            }
+            build = if matches!(int(pe + 4, 2), Some(MACHINE_AMD64 | MACHINE_ARM64)) {
+                int(pe + 8, 4)
+                    .zip(int(pe + 0x50, 4))
+                    .zip(int(pe + 0x58, 4))
+                    .map(|((stamp, size), checksum)| Build {
+                        stamp: stamp as u32,
+                        size: size as u32,
+                        checksum: checksum as u32,
+                    })
+                    .ok_or(Uncached::PeHeaderUnreadable)
+            } else {
+                Err(Uncached::PeHeaderUnreadable)
+            };
             const MEM_EXECUTE: usize = 0x2000_0000;
             const NEVER_LITERALS: [&[u8; 8]; 4] = [b".pdata\0\0", b".xdata\0\0", b".reloc\0\0", b".rsrc\0\0\0"];
             let table = pe + 0x18 + int(pe + 0x14, 2).unwrap_or(0);
@@ -266,14 +303,15 @@ impl Image {
                 ..Image::new(base, size)
             }
             .elf_build_id()
-            .ok()
-            .map(Build::folded);
+            .map(Build::folded)
+            .map_err(Uncached::Elf);
         } else if int(0, 4) == Some(0xfeedfacf) {
             const LC_SEGMENT_64: usize = 0x19;
             const LC_UUID: usize = 0x1b;
             const LC_FUNCTION_STARTS: usize = 0x26;
             mapped.clear();
             arm64 = int(4, 4) == Some(0x0100000c);
+            build = Err(Uncached::NoMachoUuid);
             let ncmds = int(0x10, 4).unwrap_or(0);
             let sizeofcmds = int(0x14, 4).unwrap_or(0);
             let cmds_end = 0x20usize.checked_add(sizeofcmds).map(|e| e.min(size)).unwrap_or(0x20);
@@ -295,7 +333,8 @@ impl Image {
                     build = base
                         .checked_add(header + 8)
                         .and_then(|a| whole.read(a, 16))
-                        .map(Build::folded);
+                        .map(Build::folded)
+                        .ok_or(Uncached::NoMachoUuid);
                 }
                 if kind == LC_FUNCTION_STARTS && len >= 16 {
                     starts = int(header + 8, 4).zip(int(header + 12, 4));
@@ -425,7 +464,7 @@ impl Image {
             .map(|(start, bytes)| &bytes[addr - start..end - start])
     }
 
-    pub fn build(&self) -> Option<String> {
+    pub fn build(&self) -> Result<String, Uncached> {
         self.build.map(|build| {
             format!(
                 "{SEARCH_RULES:08x}-{:08x}-{:08x}-{:08x}",
@@ -690,7 +729,7 @@ impl Image {
     }
 
     fn recall(&self, query: &Query) -> Option<Vec<usize>> {
-        self.build?;
+        self.build.ok()?;
         let saved = {
             let mut answers = self.index.answers.lock().unwrap_or_else(PoisonError::into_inner);
             let answer = answers.known.get_mut(query)?;
@@ -711,7 +750,7 @@ impl Image {
             }
             Query::Lea(_) | Query::Call(_) | Query::Indirect(_) => 0,
         };
-        if self.build.is_none()
+        if self.build.is_err()
             || hits.len() > ANSWER_HITS_MAX
             || needle > ANSWER_NEEDLE_MAX
             || !hits.is_sorted_by(|a, b| a < b)
@@ -743,7 +782,7 @@ impl Image {
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn find(&self, needle: &[u8]) -> Vec<usize> {
-        if self.build.is_none() || needle.is_empty() {
+        if self.build.is_err() || needle.is_empty() {
             return self.search(needle);
         }
         let pointer = needle
@@ -760,7 +799,7 @@ impl Image {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn find_code(&self, needle: &[u8]) -> Option<Vec<usize>> {
         let code = self.code()?;
-        Some(if self.build.is_none() || needle.is_empty() {
+        Some(if self.build.is_err() || needle.is_empty() {
             code.search(needle)
         } else {
             self.answered(Query::Code(needle.to_vec()), || code.search(needle))
@@ -1030,7 +1069,7 @@ impl Image {
             }
             out
         };
-        if self.build.is_none() {
+        if self.build.is_err() {
             return search();
         }
         self.answered(Query::Column(col, file.to_vec()), search)
@@ -1816,15 +1855,14 @@ mod tests {
         assert!(image.snapshot().is_some());
     }
 
-    #[test]
-    fn elf_images_save_answers_under_their_gnu_build_id() {
+    fn elf_image(notes: u16) -> Vec<u8> {
         let mut memory = vec![0u8; 0x1000];
         let mut put = |at: usize, bytes: &[u8]| memory[at..at + bytes.len()].copy_from_slice(bytes);
         put(0, b"\x7fELF");
         put(0x12, &0x3eu16.to_le_bytes());
         put(0x20, &0x40u64.to_le_bytes());
         put(0x36, &0x38u16.to_le_bytes());
-        put(0x38, &2u16.to_le_bytes());
+        put(0x38, &(1 + notes).to_le_bytes());
         put(0x40, &1u32.to_le_bytes());
         put(0x44, &4u32.to_le_bytes());
         put(0x68, &0x1000u64.to_le_bytes());
@@ -1835,11 +1873,31 @@ mod tests {
         put(0x10c, b"GNU\0");
         put(0x110, &[1, 2, 3, 4, 5, 6, 7, 8]);
         put(0x800, b"anchor");
+        memory
+    }
+
+    #[test]
+    fn elf_images_save_answers_under_their_gnu_build_id() {
+        let memory = elf_image(1);
         let image = super::Image::loaded(memory.as_ptr() as usize, memory.len());
         assert_eq!(image.elf_build_id(), Ok(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
         assert!(image.build().unwrap().ends_with("-04030201-08070605-00000000"));
         assert_eq!(image.find(b"anchor"), [image.base + 0x800]);
         assert!(image.snapshot().is_some());
+    }
+
+    #[test]
+    fn an_elf_image_without_a_build_id_says_why_it_saves_nothing() {
+        let memory = elf_image(0);
+        let image = super::Image::loaded(memory.as_ptr() as usize, memory.len());
+        let uncached = image.build().unwrap_err();
+        assert_eq!(uncached, super::Uncached::Elf(super::BuildIdError::NoBuildId));
+        assert_eq!(
+            uncached.to_string(),
+            "the ELF image has no build id, it has no GNU build-id note"
+        );
+        assert_eq!(image.find(b"anchor"), [image.base + 0x800]);
+        assert_eq!(image.snapshot(), None);
     }
 
     #[test]
@@ -1856,7 +1914,7 @@ mod tests {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
-            assert!(image.build().is_some(), "{variable} has no build to save answers under");
+            assert!(image.build().is_ok(), "{variable} has no build to save answers under");
             assert!(!image.find(b"typing.rs").is_empty());
             assert!(image.snapshot().is_some(), "{variable} did not keep its answer");
         }

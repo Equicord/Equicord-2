@@ -475,7 +475,7 @@ fn macho_uuid(image: &Image) -> Result<String, IdentityError> {
 pub fn identity(image: &Image) -> Result<Identity, IdentityError> {
     let magic = image.read(image.base, 4).ok_or(IdentityError::Unreadable)?;
     let (platform, build) = if magic.starts_with(b"MZ") {
-        let build = image.build().ok_or(IdentityError::NoPeBuild)?;
+        let build = image.build().map_err(|_| IdentityError::NoPeBuild)?;
         let (_, build) = build.split_once('-').ok_or(IdentityError::NoPeBuild)?;
         (Platform::Windows, build.to_owned())
     } else if magic == b"\x7fELF" {

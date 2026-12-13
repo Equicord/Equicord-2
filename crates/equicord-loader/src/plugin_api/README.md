@@ -1,11 +1,5 @@
-### Missing Stuff
-
-AudioPlayer - addAudioProcessor, removeAudioProcessor, defaultAudioNames
-Commands - sendBotMessage, findOption
-
 ### Not Parity/Needs Chcked
 
-ContextMenu
 MemberListDecorators
 MessageDecorations
 MessagePopover

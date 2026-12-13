@@ -157,9 +157,12 @@
         return new Uint8Array(out);
     };
 
-    const isAllowedFetchUrl = url =>
-        /^https:\/\/[^/?#\\]/.test(url)
-        || /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(url);
+    const loopbackHttpHost = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?(?:[/?#]|$)/i;
+    const isAllowedFetchUrl = url => {
+        if (/^https:\/\/[^/?#\\]/.test(url)) return true;
+        const loopback = url.startsWith("http://") ? loopbackHttpHost.exec(url) : null;
+        return loopback !== null && (loopback[1] === undefined || Number(loopback[1]) <= 65535);
+    };
 
     const fetch = (input, init = {}) => new Promise((resolve, reject) => {
         const url = String(input);
@@ -729,52 +732,14 @@
         message: (channelId, messageId) => queryStore("message", String(channelId), String(messageId)),
     });
 
-    const DISCORD_EPOCH = 1420070400000n;
-    let lastSnowflake = 0n;
-    const generateId = () => {
-        const now = BigInt(Date.now()) - DISCORD_EPOCH << 22n;
-        lastSnowflake = now > lastSnowflake ? now : lastSnowflake + 1n;
-        return String(lastSnowflake);
-    };
+    const generateId = () => host.generateId();
 
     const dispatchLocal = (event, data) => {
         const error = host.dispatchLocal(String(event), JSON.stringify(data));
         if (error !== undefined) throw new Error(error);
     };
 
-    const sendBotMessage = (channelId, options) => {
-        const { title, ...message } = typeof options === "string" ? { content: options } : options ?? {};
-        if (title) message.content = message.content ? `**${title}**\n${message.content}` : title;
-        const guildId = stores.channel(String(channelId))?.guild_id;
-        const full = {
-            id: generateId(),
-            channel_id: String(channelId),
-            ...guildId && { guild_id: guildId },
-            type: 0,
-            content: "",
-            flags: 64,
-            timestamp: new Date().toISOString(),
-            edited_timestamp: null,
-            tts: false,
-            mention_everyone: false,
-            mentions: [],
-            mention_roles: [],
-            attachments: [],
-            embeds: [],
-            components: [],
-            pinned: false,
-            ...message,
-            author: { id: "1", username: "Equicord", discriminator: "0000", global_name: null, avatar: null, bot: true, ...message.author },
-        };
-        try {
-            if (!/^\d+$/.test(full.channel_id)) throw new Error("no channel");
-            dispatchLocal("MESSAGE_CREATE", full);
-        } catch {
-            const text = full.content || [full.embeds[0]?.title, full.embeds[0]?.description].filter(Boolean).join(": ");
-            if (text) native.showToast?.(text);
-        }
-        return full;
-    };
+    const sendBotMessage = (channelId, options) => JSON.parse(host.sendBotMessage(String(channelId), JSON.stringify(options ?? {})));
 
     const ApplicationCommandType = Object.freeze({ CHAT_INPUT: 1, USER: 2, MESSAGE: 3, PRIMARY_ENTRY_POINT: 4 });
     const ApplicationCommandInputType = Object.freeze({ BUILT_IN: 0, BUILT_IN_TEXT: 1, BUILT_IN_INTEGRATION: 2, BOT: 3, PLACEHOLDER: 4 });
@@ -1002,38 +967,12 @@
         RequiredMessageOption: Object.freeze({ name: "message", description: "Your message", type: Opt.STRING, required: true }),
     });
 
-    const OUTBOUND_OP_NAMES = {
-        1: "HEARTBEAT",
-        2: "IDENTIFY",
-        3: "PRESENCE_UPDATE",
-        4: "VOICE_STATE_UPDATE",
-        5: "VOICE_SERVER_PING",
-        6: "RESUME",
-        8: "REQUEST_GUILD_MEMBERS",
-        13: "CALL_CONNECT",
-        14: "LAZY_REQUEST",
-        18: "STREAM_CREATE",
-        19: "STREAM_DELETE",
-        20: "STREAM_WATCH",
-        21: "STREAM_PING",
-        22: "STREAM_SET_PAUSED",
-        28: "REQUEST_FORUM_UNREADS",
-        30: "REMOTE_COMMAND",
-        31: "REQUEST_SOUNDBOARD_SOUNDS",
-        34: "REQUEST_LAST_MESSAGES",
-        35: "SEARCH_RECENT_MEMBERS",
-        37: "GUILD_SUBSCRIPTIONS_BULK",
-        38: "GUILD_CHANNELS_RESYNC",
-        39: "REQUEST_CHANNEL_MEMBER_COUNT",
-        41: "UPDATE_TIME_SPENT_SESSION_ID",
-    };
-
     const outboundKey = opOrName => {
         if (opOrName === "*" || opOrName === undefined || opOrName === null) return "equicord:out:*";
-        if (typeof opOrName === "number") return `equicord:out:${OUTBOUND_OP_NAMES[opOrName] ?? "UNKNOWN"}`;
+        if (typeof opOrName === "number") return `equicord:out:${host.gatewayOpName(opOrName)}`;
         const str = String(opOrName).trim();
         if (str === "*") return "equicord:out:*";
-        if (/^\d+$/.test(str)) return `equicord:out:${OUTBOUND_OP_NAMES[Number(str)] ?? "UNKNOWN"}`;
+        if (/^\d+$/.test(str)) return `equicord:out:${host.gatewayOpName(Number(str))}`;
         return `equicord:out:${str.toUpperCase()}`;
     };
 

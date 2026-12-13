@@ -81,13 +81,7 @@ pub fn locate_alt_krisp_switch(image: &Image) -> Result<AltKrispSwitchTargets, S
                     .into_iter()
                     .take_while(|ins| !matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Ret))
                     .find(|ins| ins.mnemonic() == Mnemonic::Jmp);
-                let target = jump.and_then(|ins| match ins.op0_kind() {
-                    OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
-                    OpKind::Memory if ins.is_ip_rel_memory_operand() => {
-                        image.slot(ins.ip_rel_memory_address() as usize, Slots::InImage)
-                    }
-                    _ => None,
-                });
+                let target = jump.and_then(|ins| image.branch_target(&ins, Slots::InImage));
                 if let Some(target) = target.filter(|&t| t >= call_mut + 0x20 || t < call_mut) {
                     handlers.push((target, false));
                 } else if image

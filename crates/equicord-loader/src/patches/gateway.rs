@@ -6,7 +6,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use iced_x86::{Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
 use super::locate::{read_u32, x86_code};
 use crate::api::gateway::{self, GatewayOp, OutboundVerdict};
@@ -912,16 +912,6 @@ fn commands(image: &Image, (cmd_start, cmd_end): (usize, usize)) -> Result<Comma
     })
 }
 
-fn call_target(image: &Image, ins: &Instruction) -> Option<usize> {
-    match ins.op0_kind() {
-        OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
-        OpKind::Memory if ins.is_ip_rel_memory_operand() => {
-            image.slot(ins.ip_rel_memory_address() as usize, Slots::InImage)
-        }
-        _ => None,
-    }
-}
-
 // Every call in `ranges` in order, and whether its first argument still holds the caller's argument `arg`.
 fn x86_calls(image: &Image, ranges: &[(usize, usize)], arg: usize) -> Vec<(usize, bool)> {
     let (args, preserved): (&[Register], &[Register]) = match arguments::abi(image) {
@@ -966,7 +956,7 @@ fn x86_calls(image: &Image, ranges: &[(usize, usize)], arg: usize) -> Vec<(usize
         for ins in Decoder::with_ip(64, bytes, from as u64, DecoderOptions::NONE) {
             match ins.mnemonic() {
                 Mnemonic::Call => {
-                    if let Some(target) = call_target(image, &ins) {
+                    if let Some(target) = image.branch_target(&ins, Slots::InImage) {
                         out.push((target, held.contains(&args[0])));
                     }
                     held.retain(|reg| preserved.contains(reg));
@@ -1055,7 +1045,7 @@ fn locate_alloc_in_encode_wire(image: &Image, (start, end): (usize, usize)) -> R
             if ins.mnemonic() != Mnemonic::Call {
                 continue;
             }
-            let Some(target) = call_target(image, ins) else {
+            let Some(target) = image.branch_target(ins, Slots::InImage) else {
                 continue;
             };
             if (start..end).contains(&target) {

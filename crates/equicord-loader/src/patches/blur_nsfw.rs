@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use iced_x86::{Mnemonic, OpKind};
+use iced_x86::Mnemonic;
 
 use super::locate::{last_external_b, read_u32, x86_body, x86_entry, x86_has_immediate};
 use crate::api::settings_model;
@@ -34,13 +34,7 @@ pub fn locate_blur_nsfw(image: &Image) -> Result<usize, String> {
         body.iter()
             .rev()
             .find(|ins| ins.mnemonic() == Mnemonic::Jmp)
-            .and_then(|ins| match ins.op0_kind() {
-                OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
-                OpKind::Memory if ins.is_ip_rel_memory_operand() => {
-                    image.slot(ins.ip_rel_memory_address() as usize, Slots::InImage)
-                }
-                _ => None,
-            })
+            .and_then(|ins| image.branch_target(ins, Slots::InImage))
             .filter(|&target| target < start || target >= end)
     };
     let returns_reasons = |leaf: usize| -> bool {

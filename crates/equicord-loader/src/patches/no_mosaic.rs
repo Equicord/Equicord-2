@@ -98,13 +98,7 @@ fn x86_host_calls(image: &Image, abi: Abi, start: usize, end: usize) -> Vec<(Hos
                 }
             }
             Mnemonic::Call => {
-                let target = match ins.op0_kind() {
-                    OpKind::NearBranch64 => Some(ins.near_branch_target() as usize),
-                    OpKind::Memory if ins.is_ip_rel_memory_operand() => {
-                        image.slot(ins.ip_rel_memory_address() as usize, Slots::InImage)
-                    }
-                    _ => None,
-                };
+                let target = image.branch_target(&ins, Slots::InImage);
                 let value = |reg: Register| known.get(&reg).copied();
                 if let Some(target) = target {
                     if value(args[0]) == Some(ALIGN as u64) && value(args[1]).is_some() {

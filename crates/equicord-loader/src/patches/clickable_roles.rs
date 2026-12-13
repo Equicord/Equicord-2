@@ -247,10 +247,16 @@ fn make_clickable(node: &mut usize, message: &'static AnyVtable, words: impl FnO
         let make_mut: extern "C" fn(*mut usize) -> *mut u8 = std::mem::transmute(click.make_mut);
         &mut *make_mut(node).add(click.field).cast::<[usize; 2]>()
     };
-    fill(field, message, || gpui::allocate(8, 32), words);
+    // SAFETY: Phoenix's allocator returns 32 bytes aligned to 8 or null, and `message` takes two words of data.
+    unsafe { fill(field, message, || gpui::allocate(8, 32), words) };
 }
 
-fn fill(
+/// Put a new `Rc<dyn Any>` holding the two words `words` gives into an empty click `field`.
+///
+/// # Safety
+/// `allocate` returns null or 32 writable bytes aligned to 8 that whoever drops the field frees with the same
+/// allocator, and `message` is the vtable of a value made of exactly those two words.
+unsafe fn fill(
     field: &mut [usize; 2],
     message: &'static AnyVtable,
     allocate: impl FnOnce() -> *mut u8,
@@ -264,7 +270,7 @@ fn fill(
         return;
     }
     let [first, second] = words();
-    // SAFETY: `allocate` returned 32 bytes aligned to 8, which become `Rc<dyn Any>` with two words of data.
+    // SAFETY: the caller promises `allocate` gave 32 bytes aligned to 8, which become `Rc<dyn Any>` with two words.
     unsafe { rc.write([1, 1, first, second]) };
     *field = [rc as usize, message as *const AnyVtable as usize];
 }
@@ -679,21 +685,27 @@ mod tests {
     fn a_taken_click_field_or_a_failed_allocation_takes_no_payload() {
         let mut taken = false;
         let mut field = [7, 0];
-        fill(
-            &mut field,
-            &DECORATION,
-            || unreachable!(),
-            || {
-                taken = true;
-                [0, 0]
-            },
-        );
+        // SAFETY: the field is taken, so nothing is allocated.
+        unsafe {
+            fill(
+                &mut field,
+                &DECORATION,
+                || unreachable!(),
+                || {
+                    taken = true;
+                    [0, 0]
+                },
+            )
+        };
         assert_eq!(field, [7, 0]);
         let mut field = [0, 0];
-        fill(&mut field, &DECORATION, std::ptr::null_mut, || {
-            taken = true;
-            [0, 0]
-        });
+        // SAFETY: the allocation fails, so nothing is written.
+        unsafe {
+            fill(&mut field, &DECORATION, std::ptr::null_mut, || {
+                taken = true;
+                [0, 0]
+            })
+        };
         assert_eq!(field, [0, 0]);
         assert!(!taken);
     }
@@ -702,12 +714,15 @@ mod tests {
     fn a_decoration_click_owns_its_payload_until_phoenix_drops_it() {
         let mut rc = Box::new([0usize; 4]);
         let mut field = [0, 0];
-        fill(
-            &mut field,
-            &DECORATION,
-            || rc.as_mut_ptr().cast(),
-            || leaked_text::leak("{\"userId\":\"390884143749136386\"}"),
-        );
+        // SAFETY: the box is 32 bytes aligned to 8 and the payload is the two words `DECORATION` takes.
+        unsafe {
+            fill(
+                &mut field,
+                &DECORATION,
+                || rc.as_mut_ptr().cast(),
+                || leaked_text::leak("{\"userId\":\"390884143749136386\"}"),
+            )
+        };
         assert_eq!(field, [rc.as_ptr() as usize, &DECORATION as *const AnyVtable as usize]);
         assert_eq!(rc[..2], [1, 1]);
         // SAFETY: the Rc data holds the text `fill` took, which lives until the drop below.

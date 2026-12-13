@@ -22,6 +22,7 @@ pub struct Image {
 struct Index {
     calls: Mutex<Option<Arc<Vec<u64>>>>,
     loads: Mutex<Option<Arc<Vec<u64>>>>,
+    indirect: Mutex<Option<Arc<Vec<u64>>>>,
     functions: Mutex<Option<Arc<Vec<u32>>>>,
     answers: Mutex<Answers>,
 }
@@ -54,6 +55,14 @@ enum Query {
     Lea(u32),
     Call(u32),
     Column(u32, Vec<u8>),
+    Indirect(u32),
+}
+
+#[derive(Clone, Copy)]
+enum Reference {
+    Load,
+    Call,
+    Indirect,
 }
 
 struct Answer {
@@ -392,6 +401,7 @@ impl Image {
     pub fn release_tables(&self) {
         *self.index.calls.lock().unwrap_or_else(PoisonError::into_inner) = None;
         *self.index.loads.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.index.indirect.lock().unwrap_or_else(PoisonError::into_inner) = None;
         *self.index.functions.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
@@ -505,6 +515,7 @@ impl Image {
                 3 => Query::Pointed(int(&mut rest)?, bytes(&mut rest)?),
                 4 => Query::Code(bytes(&mut rest)?),
                 5 => Query::Column(int(&mut rest)?, bytes(&mut rest)?),
+                6 => Query::Indirect(int(&mut rest)?),
                 _ => return Err(MalformedAnswers),
             };
             let count = int(&mut rest)? as usize;
@@ -577,6 +588,10 @@ impl Image {
                     saved.extend(col.to_le_bytes());
                     put(&mut saved, file);
                 }
+                Query::Indirect(slot) => {
+                    saved.push(6);
+                    saved.extend(slot.to_le_bytes());
+                }
             }
             saved.extend((answer.hits.len() as u32).to_le_bytes());
             saved.extend(answer.hits.iter().flat_map(|hit| hit.to_le_bytes()));
@@ -613,6 +628,7 @@ impl Image {
             Query::Lea(_) => within(&code, if self.arm64 { 4 } else { 7 }),
             Query::Call(_) => within(&code, if self.arm64 { 4 } else { 5 }),
             Query::Column(..) => within(&self.literals, 24),
+            Query::Indirect(_) => within(&code, 6),
         } {
             return false;
         }
@@ -667,6 +683,9 @@ impl Image {
                 .read(at, 5)
                 .is_some_and(|code| matches!(code[0], 0xE8 | 0xE9) && reaches(at + 5, &code[1..], *target)),
             Query::Column(col, file) => self.is_location(at, file, *col),
+            Query::Indirect(slot) => self.read(at, 6).is_some_and(|code| {
+                code[0] == 0xFF && matches!(code[1], 0x15 | 0x25) && reaches(at + 6, &code[2..], *slot)
+            }),
         }
     }
 
@@ -690,7 +709,7 @@ impl Image {
             Query::Find(needle) | Query::Code(needle) | Query::Pointed(_, needle) | Query::Column(_, needle) => {
                 needle.len()
             }
-            Query::Lea(_) | Query::Call(_) => 0,
+            Query::Lea(_) | Query::Call(_) | Query::Indirect(_) => 0,
         };
         if self.build.is_none()
             || hits.len() > ANSWER_HITS_MAX
@@ -819,11 +838,16 @@ impl Image {
         })
     }
 
-    fn scan(&self, calls: bool, mut found: impl FnMut(usize, usize)) {
+    fn scan(&self, kind: Reference, mut found: impl FnMut(usize, usize)) {
         let code = self.code();
         let image = code.as_ref().unwrap_or(self);
         for (base, h) in image.segments() {
             if self.arm64 {
+                let calls = match kind {
+                    Reference::Call => true,
+                    Reference::Load => false,
+                    Reference::Indirect => continue,
+                };
                 let word = |i: usize| u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().unwrap());
                 for i in 0..h.len() / 4 {
                     let at = base + i * 4;
@@ -848,32 +872,48 @@ impl Image {
                         _ => {}
                     }
                 }
-            } else if calls {
-                let Some(opcodes) = h.get(..h.len().saturating_sub(4)) else {
-                    continue;
-                };
-                for i in memchr::memchr2_iter(0xE8, 0xE9, opcodes) {
-                    let rel = i32::from_le_bytes([h[i + 1], h[i + 2], h[i + 3], h[i + 4]]);
-                    found(base + i, (base + i).wrapping_add(5).wrapping_add(rel as usize));
+                continue;
+            }
+            match kind {
+                Reference::Call => {
+                    let Some(opcodes) = h.get(..h.len().saturating_sub(4)) else {
+                        continue;
+                    };
+                    for i in memchr::memchr2_iter(0xE8, 0xE9, opcodes) {
+                        let rel = i32::from_le_bytes([h[i + 1], h[i + 2], h[i + 3], h[i + 4]]);
+                        found(base + i, (base + i).wrapping_add(5).wrapping_add(rel as usize));
+                    }
                 }
-            } else {
-                let Some(opcodes) = h.get(1..h.len().saturating_sub(6)) else {
-                    continue;
-                };
-                for i in memchr::memchr_iter(0x8D, opcodes) {
-                    if (h[i] == 0x48 || h[i] == 0x4C) && h[i + 2] & 0xC7 == 0x05 {
-                        let rel = i32::from_le_bytes([h[i + 3], h[i + 4], h[i + 5], h[i + 6]]);
-                        found(base + i, (base + i).wrapping_add(7).wrapping_add(rel as usize));
+                Reference::Load => {
+                    let Some(opcodes) = h.get(1..h.len().saturating_sub(6)) else {
+                        continue;
+                    };
+                    for i in memchr::memchr_iter(0x8D, opcodes) {
+                        if (h[i] == 0x48 || h[i] == 0x4C) && h[i + 2] & 0xC7 == 0x05 {
+                            let rel = i32::from_le_bytes([h[i + 3], h[i + 4], h[i + 5], h[i + 6]]);
+                            found(base + i, (base + i).wrapping_add(7).wrapping_add(rel as usize));
+                        }
+                    }
+                }
+                Reference::Indirect => {
+                    let Some(opcodes) = h.get(..h.len().saturating_sub(5)) else {
+                        continue;
+                    };
+                    for i in memchr::memchr_iter(0xFF, opcodes) {
+                        if matches!(h[i + 1], 0x15 | 0x25) {
+                            let rel = i32::from_le_bytes([h[i + 2], h[i + 3], h[i + 4], h[i + 5]]);
+                            found(base + i, (base + i).wrapping_add(6).wrapping_add(rel as usize));
+                        }
                     }
                 }
             }
         }
     }
 
-    fn refs(&self, calls: bool, target: usize) -> Vec<usize> {
+    fn refs(&self, kind: Reference, target: usize) -> Vec<usize> {
         let mut out = Vec::new();
         if self.code.is_none() {
-            self.scan(calls, |site, to| {
+            self.scan(kind, |site, to| {
                 if to == target {
                     out.push(site);
                 }
@@ -883,15 +923,14 @@ impl Image {
         let Some(rva) = target.checked_sub(self.base).filter(|&rva| rva < self.size) else {
             return out;
         };
-        let query = if calls {
-            Query::Call(rva as u32)
-        } else {
-            Query::Lea(rva as u32)
+        let (query, slot) = match kind {
+            Reference::Load => (Query::Lea(rva as u32), &self.index.loads),
+            Reference::Call => (Query::Call(rva as u32), &self.index.calls),
+            Reference::Indirect => (Query::Indirect(rva as u32), &self.index.indirect),
         };
         if let Some(hits) = self.recall(&query) {
             return hits;
         }
-        let slot = if calls { &self.index.calls } else { &self.index.loads };
         let table = {
             let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = guard.as_ref() {
@@ -899,7 +938,7 @@ impl Image {
             } else {
                 drop(guard);
                 let mut built = Vec::new();
-                self.scan(calls, |site, to| {
+                self.scan(kind, |site, to| {
                     if let Some(to) = to.checked_sub(self.base).filter(|&to| to < self.size) {
                         built.push((to as u64) << 32 | (site - self.base) as u64);
                     }
@@ -926,12 +965,17 @@ impl Image {
     // Every `lea reg, [rip + disp]` whose effective address is `target`. On arm64 every `adr`, and
     // every `adrp` (the reported site) followed by an `add`/`ldr`/`str` on its register.
     pub fn lea_refs(&self, target: usize) -> Vec<usize> {
-        self.refs(false, target)
+        self.refs(Reference::Load, target)
     }
 
     #[allow(dead_code)]
     pub fn call_refs(&self, target: usize) -> Vec<usize> {
-        self.refs(true, target)
+        self.refs(Reference::Call, target)
+    }
+
+    // Every x86 `call [rip + disp]` and `jmp [rip + disp]` that reads its target from `slot`.
+    pub fn indirect_refs(&self, slot: usize) -> Vec<usize> {
+        self.refs(Reference::Indirect, slot)
     }
 
     #[allow(dead_code)]
@@ -1273,17 +1317,18 @@ impl Image {
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn callers(&self, target: usize) -> Vec<usize> {
-        let slots = self.pointer_refs(target);
         let mut callers = self.call_refs(target);
-        if let Some(code) = self.code().filter(|_| !slots.is_empty() && !self.arm64) {
-            let bytes = code.read(code.base, code.size).unwrap_or_default();
-            for at in memchr::memchr_iter(0xFF, &bytes[..bytes.len().saturating_sub(5)]) {
-                let rel = i32::from_le_bytes([bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5]]) as usize;
-                if bytes[at + 1] == 0x15 && slots.contains(&(code.base + at + 6).wrapping_add(rel)) {
-                    callers.push(code.base + at);
-                }
-            }
+        if self.arm64 {
+            return callers;
         }
+        let mut through: Vec<usize> = self
+            .pointer_refs(target)
+            .into_iter()
+            .flat_map(|slot| self.indirect_refs(slot))
+            .filter(|&site| self.read(site, 2) == Some(&[0xFF, 0x15][..]))
+            .collect();
+        through.sort_unstable();
+        callers.extend(through);
         callers
     }
 
@@ -1814,6 +1859,65 @@ mod tests {
             assert!(image.build().is_some(), "{variable} has no build to save answers under");
             assert!(!image.find(b"typing.rs").is_empty());
             assert!(image.snapshot().is_some(), "{variable} did not keep its answer");
+        }
+    }
+
+    fn put_indirect(memory: &mut [u8], at: usize, opcode: u8) {
+        let rel = (0x2208 - (at as i32 + 6)).to_le_bytes();
+        memory[at..at + 2].copy_from_slice(&[0xFF, opcode]);
+        memory[at + 2..at + 6].copy_from_slice(&rel);
+    }
+
+    #[test]
+    fn indirect_calls_are_indexed_and_saved_while_the_bytes_still_agree() {
+        let mut first = amd64_image(0x2100);
+        put_indirect(&mut first, 0x1100, 0x15);
+        put_indirect(&mut first, 0x1200, 0x25);
+        let image = loaded(&mut first);
+        let (slot, target) = (image.base + 0x2208, image.base + 0x2100);
+        assert_eq!(image.indirect_refs(slot), [image.base + 0x1100, image.base + 0x1200]);
+        assert_eq!(image.callers(target), [image.base + 0x1100]);
+        let saved = image.snapshot().unwrap();
+
+        let mut same = amd64_image(0x2100);
+        put_indirect(&mut same, 0x1100, 0x15);
+        put_indirect(&mut same, 0x1200, 0x25);
+        let image = loaded(&mut same);
+        assert_eq!(image.restore(&saved), Ok(3));
+        assert_eq!(image.callers(image.base + 0x2100), [image.base + 0x1100]);
+        assert!(image.index.indirect.lock().unwrap().is_none());
+        assert_eq!(image.snapshot(), None);
+
+        let mut moved = amd64_image(0x2100);
+        put_indirect(&mut moved, 0x1180, 0x15);
+        let image = loaded(&mut moved);
+        assert_eq!(image.restore(&saved), Ok(3));
+        assert_eq!(image.callers(image.base + 0x2100), [image.base + 0x1180]);
+        assert!(image.snapshot().is_some());
+    }
+
+    #[test]
+    fn indirect_refs_match_a_full_pass_over_the_code() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            let sibling = image.functions_at_column(b"build_expiry.rs", 49)[0].0;
+            let slots = image.pointer_refs(sibling);
+            let code = image.code().unwrap();
+            let bytes = code.read(code.base, code.size).unwrap();
+            let full_pass: Vec<usize> = (0..bytes.len() - 6)
+                .filter(|&at| bytes[at] == 0xFF && matches!(bytes[at + 1], 0x15 | 0x25))
+                .filter(|&at| {
+                    let rel = i32::from_le_bytes(bytes[at + 2..at + 6].try_into().unwrap());
+                    slots.contains(&(code.base + at + 6).wrapping_add(rel as usize))
+                })
+                .map(|at| code.base + at)
+                .collect();
+            let indexed: Vec<usize> = slots.iter().flat_map(|&slot| image.indirect_refs(slot)).collect();
+            assert_eq!(indexed, full_pass, "{variable}");
+            let through_got = full_pass.iter().any(|&at| image.read(at, 2) == Some(&[0xFF, 0x15][..]));
+            assert_eq!(through_got, variable == "EQUICORD_TEST_ELF", "{variable}");
         }
     }
 

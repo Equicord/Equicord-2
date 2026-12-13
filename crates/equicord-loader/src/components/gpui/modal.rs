@@ -8,6 +8,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 
 use super::locate::{abi, branch_target, call_target, decode_arm64, unwrap_arm64_call};
 use super::{anchor, direct_calls, Button, Callback, CallbackVtable, Div, Gpui, SharedString, BASICS, CONTROLS};
+use crate::api::SharedStringRefusal;
 #[cfg(target_arch = "aarch64")]
 use crate::utils::arm64;
 use crate::utils::arm64::{Addressing, Ins};
@@ -181,6 +182,7 @@ struct Field {
     handle: [u8; 0x20],
     text: String,
     value: Option<String>,
+    oversize_reported: bool,
 }
 static FIELDS: Mutex<BTreeMap<&'static str, Field>> = Mutex::new(BTreeMap::new());
 #[repr(C, align(16))]
@@ -5531,6 +5533,7 @@ fn create_field(inputs: &Inputs, app: usize, window: usize, value: &str, placeho
             handle,
             text: value.to_owned(),
             value: Some(value.to_owned()),
+            oversize_reported: false,
         })
     }
 }
@@ -5711,11 +5714,20 @@ impl Gpui {
                 if state.is_null() {
                     return None;
                 }
-                let text = String::from_utf8_lossy(SharedString::bytes_at(
-                    state.add(inputs.value_at),
-                    MAX_FIELD_TEXT_BYTES,
-                )?)
-                .into_owned();
+                let text = match SharedString::bytes_at(state.add(inputs.value_at), MAX_FIELD_TEXT_BYTES) {
+                    Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                    Err(SharedStringRefusal::TooLong { len }) => {
+                        let first = !std::mem::replace(&mut field.oversize_reported, true);
+                        drop(fields);
+                        if first {
+                            crate::log(&format!(
+                                "settings: text input {id} not drawn, its text is {len} bytes, over the {MAX_FIELD_TEXT_BYTES} byte cap"
+                            ));
+                        }
+                        return None;
+                    }
+                    Err(SharedStringRefusal::UnknownTag | SharedStringRefusal::NullPointer) => return None,
+                };
                 if text != field.text {
                     field.text = text.clone();
                     field.value = None;

@@ -565,7 +565,7 @@ fn select_menu_entries(
 }
 
 unsafe fn read_shared_string(at: *const u8) -> Option<String> {
-    let bytes = unsafe { SharedString::bytes_at(at, MAX_LABEL_BYTES) }?;
+    let bytes = unsafe { SharedString::bytes_at(at, MAX_LABEL_BYTES) }.ok()?;
     if bytes.is_empty() {
         return None;
     }

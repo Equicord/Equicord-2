@@ -66,6 +66,25 @@ impl SharedString {
         string
     }
 
+    /// The words of a second owner of the `SharedString` whose words are `words`, for a field Phoenix drops on its
+    /// own. Inline and static text is copied as is, an `Arc<str>` gets one more strong count. `None` for an unknown
+    /// tag, and then nothing changes.
+    ///
+    /// # Safety
+    /// `words` are the words of a live `SharedString`.
+    pub unsafe fn second_owner(words: [usize; 3]) -> Option<[usize; 3]> {
+        match words[0] as u8 {
+            0..=STATIC_TAG => Some(words),
+            ARC_TAG => {
+                // SAFETY: a live `Arc<str>` starts with its strong count, and the caller keeps it alive while we add one.
+                unsafe { core::sync::atomic::AtomicUsize::from_ptr(words[1] as *mut usize) }
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                Some(words)
+            }
+            _ => None,
+        }
+    }
+
     /// The bytes of the `SharedString` at `at`, refused for an unknown tag, a null pointer or text longer than
     /// `max_len`. No slice is built before the length passes.
     ///
@@ -162,6 +181,22 @@ mod tests {
             unsafe { SharedString::bytes_at(memory.as_ptr(), 256) },
             Ok(&b"Copy"[..])
         );
+    }
+
+    #[test]
+    fn a_second_owner_of_an_arc_str_counts_once_more() {
+        let mut arc = [1usize, 1, 0];
+        let words = [0x19, arc.as_mut_ptr() as usize, 6];
+        // SAFETY: `arc` is laid out as a live ArcInner with one strong count.
+        assert_eq!(unsafe { SharedString::second_owner(words) }, Some(words));
+        assert_eq!(arc[..2], [2, 1]);
+        let fixed = [0x18, 0x1000, 6];
+        // SAFETY: static and inline text holds no count, an unknown tag is refused before it is read.
+        unsafe {
+            assert_eq!(SharedString::second_owner(fixed), Some(fixed));
+            assert_eq!(SharedString::second_owner([6, 0, 0]), Some([6, 0, 0]));
+            assert_eq!(SharedString::second_owner([0xff, 0, 0]), None);
+        }
     }
 
     #[test]

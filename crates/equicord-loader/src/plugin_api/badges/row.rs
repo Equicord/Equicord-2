@@ -448,21 +448,21 @@ extern "C-unwind" fn image_detour(
     let source = unsafe { url.cast::<[usize; 3]>().read() };
     let node = original(group, group_len, index, url, disabled, tinted, tint);
     // SAFETY: the node was just built and has one owner. Its only child is an image box when the kind matches, and
-    // the box holds the URL we passed at the offset we know before we write the fields next to it.
+    // the box holds the URL we passed at the offset we know before we write the fields next to it. The box keeps the
+    // URL alive while the id becomes its second owner, which Phoenix drops with the box.
     unsafe {
         let child = node.add(NODE_CHILD);
-        if source[0] as u8 == 0x18
-            && node.add(NODE_CHILDREN).cast::<usize>().read() == 1
-            && child.cast::<u32>().read() == IMAGE_NODE
-        {
+        if node.add(NODE_CHILDREN).cast::<usize>().read() == 1 && child.cast::<u32>().read() == IMAGE_NODE {
             let image = child.add(0x10).cast::<*mut u8>().read();
             if image as usize > 0x10000
-                && image.add(IMAGE_URL).cast::<[usize; 3]>().read()[1..] == source[1..]
+                && let url = image.add(IMAGE_URL).cast::<[usize; 3]>().read()
+                && (url[0] as u8, &url[1..]) == (source[0] as u8, &source[1..])
                 && image.add(IMAGE_ID).read() == 0xff
                 && image.add(IMAGE_HAS_ID).read() == 0
                 && image.add(IMAGE_ANIMATED).read() == 0
+                && let Some(id) = SharedString::second_owner(source)
             {
-                image.add(IMAGE_ID).cast::<[usize; 3]>().write(source);
+                image.add(IMAGE_ID).cast::<[usize; 3]>().write(id);
                 image.add(IMAGE_HAS_ID).write(1);
                 image.add(IMAGE_ANIMATED).write(1);
             }

@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use iced_x86::{FlowControl, Mnemonic, OpKind, Register};
+use iced_x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
 use super::locate::{calls, functions_referencing, read_u32, x86_code};
 use crate::api::{SharedString, settings_model};
@@ -192,7 +192,8 @@ fn box_size(image: &Image, function: usize) -> Option<usize> {
     if image.arm64 {
         let code = image.read(function, BOX_WINDOW)?;
         for (i, bytes) in code.as_chunks::<4>().0.iter().enumerate() {
-            match arm64::decode(u32::from_le_bytes(*bytes), function + i * ARM64_INSTRUCTION) {
+            let word = u32::from_le_bytes(*bytes);
+            match arm64::decode(word, function + i * ARM64_INSTRUCTION) {
                 Ins::Mov { rd: 0, imm } => size = Some(imm),
                 Ins::Mov { rd: 1, imm } => align = Some(imm),
                 Ins::Bl(_) => {
@@ -210,22 +211,44 @@ fn box_size(image: &Image, function: usize) -> Option<usize> {
                 | Ins::Ret => {
                     return None;
                 }
-                _ => {}
+                _ => {
+                    if arm64::writes_gpr(word, 0) {
+                        size = None;
+                    }
+                    if arm64::writes_gpr(word, 1) {
+                        align = None;
+                    }
+                }
             }
         }
         return None;
     }
     let (_, arguments) = abi(image);
+    let mut info = InstructionInfoFactory::new();
     for ins in x86_code(image, function, function + BOX_WINDOW) {
         match ins.flow_control() {
-            FlowControl::Next if ins.mnemonic() == Mnemonic::Mov && ins.op1_kind() == OpKind::Immediate32 => {
-                if ins.op0_register() == arguments[0] {
-                    size = Some(u64::from(ins.immediate32()));
-                } else if ins.op0_register() == arguments[1] {
-                    align = Some(u64::from(ins.immediate32()));
+            FlowControl::Next => {
+                let immediate = (ins.mnemonic() == Mnemonic::Mov && ins.op1_kind() == OpKind::Immediate32)
+                    .then(|| u64::from(ins.immediate32()));
+                let written: Vec<Register> = info
+                    .info(&ins)
+                    .used_registers()
+                    .iter()
+                    .filter(|used| {
+                        matches!(
+                            used.access(),
+                            OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                        )
+                    })
+                    .map(|used| used.register().full_register())
+                    .collect();
+                if written.contains(&arguments[0].full_register()) {
+                    size = immediate.filter(|_| ins.op0_register() == arguments[0]);
+                }
+                if written.contains(&arguments[1].full_register()) {
+                    align = immediate.filter(|_| ins.op0_register() == arguments[1]);
                 }
             }
-            FlowControl::Next => {}
             FlowControl::Call | FlowControl::IndirectCall => {
                 if let found @ Some(_) = valid_box(size, align) {
                     return found;
@@ -864,6 +887,47 @@ mod tests {
         let mut image = Image::new(code.as_ptr() as usize, code.len());
         image.arm64 = true;
         assert_eq!(box_size(&image, image.base + FIRST_BOX), None);
+    }
+
+    #[test]
+    fn box_size_forgets_an_argument_written_again_before_the_call() {
+        // ASM: mov ecx, 0x160, mov edx, 8, mov rcx, rsi, then call +0 and ret
+        let body = [
+            &STATE.to_le_bytes()[..],
+            &ALIGN.to_le_bytes(),
+            &[0x48, 0x89, 0xf1, 0xe8, 0, 0, 0, 0, 0xc3],
+        ]
+        .concat();
+        let code = x86_code_with_boxes(PE, PE_ARGUMENTS, &[&body]);
+        assert_eq!(
+            state_size(&code, false, 1),
+            Err("state allocation size not unique (0 sizes)".to_owned())
+        );
+        // ASM: mov edi, 0x160, mov esi, 8, xor esi, esi, then call +0 and ret
+        let body = [
+            &STATE.to_le_bytes()[..],
+            &ALIGN.to_le_bytes(),
+            &[0x31, 0xf6, 0xe8, 0, 0, 0, 0, 0xc3],
+        ]
+        .concat();
+        let code = x86_code_with_boxes(ELF, SYSV_ARGUMENTS, &[&body]);
+        assert_eq!(
+            state_size(&code, false, 1),
+            Err("state allocation size not unique (0 sizes)".to_owned())
+        );
+        // ASM: mov w0, #0x160, mov w1, #8, mov x0, x19, then bl +0 and ret
+        let body = vec![
+            arm64::encode_movz(0, 0x160, false).unwrap(),
+            arm64::encode_movz(1, 8, false).unwrap(),
+            0xaa13_03e0,
+            0x9400_0000,
+            ARM64_RET,
+        ];
+        let code = arm64_code_with_boxes(&[body]);
+        assert_eq!(
+            state_size(&code, true, 1),
+            Err("state allocation size not unique (0 sizes)".to_owned())
+        );
     }
 
     #[test]

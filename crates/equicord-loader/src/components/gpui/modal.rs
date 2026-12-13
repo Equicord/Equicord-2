@@ -5710,19 +5710,7 @@ impl Gpui {
                 if state.is_null() {
                     return None;
                 }
-                // SharedString: inline below tag 0x18, then &'static str, then Arc<str>.
-                let at = state.add(inputs.value_at);
-                let (ptr, len) = (
-                    at.add(8).cast::<*const u8>().read_unaligned(),
-                    at.add(0x10).cast::<usize>().read_unaligned(),
-                );
-                let (ptr, len) = match *at {
-                    tag @ 0..0x18 => (at.add(1).cast_const(), usize::from(tag)),
-                    0x18 => (ptr, len),
-                    0x19 => (ptr.add(0x10), len),
-                    _ => return None,
-                };
-                let text = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned();
+                let text = String::from_utf8_lossy(SharedString::bytes_at(state.add(inputs.value_at))?).into_owned();
                 if text != field.text {
                     field.text = text.clone();
                     field.value = None;

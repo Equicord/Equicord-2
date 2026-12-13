@@ -564,30 +564,11 @@ fn select_menu_entries(
 }
 
 unsafe fn read_shared_string(at: *const u8) -> Option<String> {
-    // GPUI SharedString: tag < 0x18 => inline bytes at at+1; 0x18 => &'static str; 0x19 => Arc<str>.
-    let tag = unsafe { *at };
-    let (ptr, len) = match tag {
-        0..0x18 => (unsafe { at.add(1) }, usize::from(tag)),
-        0x18 => {
-            let ptr = unsafe { at.add(8).cast::<*const u8>().read_unaligned() };
-            let len = unsafe { at.add(16).cast::<usize>().read_unaligned() };
-            (ptr, len)
-        }
-        0x19 => {
-            let arc = unsafe { at.add(8).cast::<*const u8>().read_unaligned() };
-            let len = unsafe { at.add(16).cast::<usize>().read_unaligned() };
-            if arc.is_null() {
-                return None;
-            }
-            (unsafe { arc.add(16) }, len)
-        }
-        _ => return None,
-    };
-    if ptr.is_null() || len == 0 || len > 256 {
+    let bytes = unsafe { SharedString::bytes_at(at) }?;
+    if bytes.is_empty() || bytes.len() > 256 {
         return None;
     }
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    std::str::from_utf8(slice).ok().map(str::to_owned)
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
 unsafe fn read_slice_labels(ptr: *const u8, len: usize) -> Vec<String> {

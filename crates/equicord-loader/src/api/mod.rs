@@ -7,7 +7,9 @@ pub mod state;
 pub mod styles;
 pub mod users;
 
-// GPUI's `SharedString` (`&'static str` variant: tag = 0x18).
+// GPUI's `SharedString`, 0x18 bytes: a tag byte, then the text. A tag below `STATIC_TAG` is the length of
+// text stored inline after it, `STATIC_TAG` a `&'static str` and `ARC_TAG` an `Arc<str>`, both as pointer and
+// length at +8 and +0x10.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SharedString {
@@ -16,12 +18,97 @@ pub struct SharedString {
     len: usize,
 }
 
+const STATIC_TAG: u8 = 0x18;
+const ARC_TAG: u8 = 0x19;
+const ARC_DATA: usize = 0x10;
+
 impl SharedString {
     pub fn new(text: &'static str) -> SharedString {
         SharedString {
-            tag: 0x18,
+            tag: STATIC_TAG.into(),
             ptr: text.as_ptr(),
             len: text.len(),
         }
+    }
+
+    /// The bytes of the `SharedString` at `at`, or `None` for an unknown tag or a null pointer.
+    ///
+    /// # Safety
+    /// `at` points at a live `SharedString` whose text outlives `'a`.
+    pub unsafe fn bytes_at<'a>(at: *const u8) -> Option<&'a [u8]> {
+        let tag = at.read();
+        let ptr = at.add(8).cast::<*const u8>().read_unaligned();
+        let len = at.add(0x10).cast::<usize>().read_unaligned();
+        let (ptr, len) = match tag {
+            0..STATIC_TAG => (at.add(1), usize::from(tag)),
+            STATIC_TAG => (ptr, len),
+            ARC_TAG if !ptr.is_null() => (ptr.add(ARC_DATA), len),
+            _ => return None,
+        };
+        (!ptr.is_null()).then(|| std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SharedString;
+
+    fn shared(tag: u8, ptr: *const u8, len: usize) -> [u8; 0x18] {
+        let mut memory = [0u8; 0x18];
+        memory[0] = tag;
+        memory[8..0x10].copy_from_slice(&(ptr as usize).to_le_bytes());
+        memory[0x10..].copy_from_slice(&len.to_le_bytes());
+        memory
+    }
+
+    #[test]
+    fn reads_inline_text_by_the_length_in_its_tag() {
+        let mut memory = [0u8; 0x18];
+        memory[0] = 5;
+        memory[1..6].copy_from_slice(b"Reply");
+        memory[6..].fill(b'x');
+        // SAFETY: `memory` is laid out as a SharedString and holds its own text.
+        assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr()) }, Some(&b"Reply"[..]));
+    }
+
+    #[test]
+    fn reads_a_static_str_through_its_pointer() {
+        let text = b"Copy Message ID";
+        let memory = shared(0x18, text.as_ptr(), 4);
+        // SAFETY: `memory` is laid out as a SharedString pointing into `text`.
+        assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr()) }, Some(&b"Copy"[..]));
+    }
+
+    #[test]
+    fn reads_an_arc_str_after_its_two_counts() {
+        let mut arc = [0u8; 0x10 + 6];
+        arc[..0x10].fill(0xAA);
+        arc[0x10..].copy_from_slice(b"nobody");
+        let memory = shared(0x19, arc.as_ptr(), 6);
+        // SAFETY: `memory` is laid out as a SharedString pointing at `arc`, laid out as an ArcInner<str>.
+        assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr()) }, Some(&b"nobody"[..]));
+    }
+
+    #[test]
+    fn refuses_an_unknown_tag_and_null_pointers() {
+        let text = b"Report";
+        for memory in [
+            shared(0x1a, text.as_ptr(), 6),
+            shared(0x18, core::ptr::null(), 6),
+            shared(0x19, core::ptr::null(), 6),
+        ] {
+            // SAFETY: `memory` is laid out as a SharedString, and no pointer is followed for these tags.
+            assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr()) }, None);
+        }
+    }
+
+    #[test]
+    fn new_writes_the_static_tag_pointer_and_length() {
+        let text = "Close";
+        let string = SharedString::new(text);
+        // SAFETY: `string` is a SharedString over a `&'static str`.
+        let bytes = unsafe { SharedString::bytes_at((&raw const string).cast()) };
+        assert_eq!(bytes, Some(&b"Close"[..]));
+        assert_eq!(bytes.map(<[u8]>::as_ptr), Some(text.as_ptr()));
     }
 }

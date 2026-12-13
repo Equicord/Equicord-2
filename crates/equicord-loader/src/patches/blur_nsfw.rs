@@ -8,7 +8,7 @@ use super::locate::{last_external_b, read_u32, x86_body, x86_entry, x86_has_imme
 use crate::api::settings_model;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
-use crate::utils::image::{Callees, Follow, Image, Own, Slots};
+use crate::utils::image::{Callees, Follow, Image, Own, Slots, SMALL_CALLEE_MAX_BYTES};
 
 static BLUR_NSFW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
@@ -67,7 +67,9 @@ pub fn locate_blur_nsfw(image: &Image) -> Result<usize, String> {
                 if !seen.insert(callee) {
                     continue;
                 }
-                if image.function_bounds(callee).is_some_and(|(s, e)| e - s <= 0x40)
+                if image
+                    .function_bounds(callee)
+                    .is_some_and(|(s, e)| e - s <= SMALL_CALLEE_MAX_BYTES)
                     && tail(callee).is_some_and(returns_reasons)
                 {
                     hits.insert(callee);

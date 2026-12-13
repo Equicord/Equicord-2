@@ -18,6 +18,7 @@ use crate::api::gateway::Verdict;
 use crate::api::settings_model;
 use crate::patches::declared;
 use crate::plugins::{self, Dev};
+use crate::utils::fnv::{fnv1a_64, FNV1A_64_OFFSET, FNV1A_64_PRIME};
 use crate::utils::image::Image;
 use crate::{home, log};
 
@@ -356,18 +357,10 @@ fn parse_static(code: &'static str) -> Result<Source, String> {
 }
 
 fn builtin_fingerprint() -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = FNV1A_64_OFFSET;
     for &(label, code) in BUILTIN {
-        for &b in label.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h ^= code.len() as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        for &b in code.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+        h = (fnv1a_64(h, label.as_bytes()) ^ code.len() as u64).wrapping_mul(FNV1A_64_PRIME);
+        h = fnv1a_64(h, code.as_bytes());
     }
     h
 }

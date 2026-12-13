@@ -52,7 +52,12 @@ const settings = definePluginSettings({
     },
 });
 
-const hiddenChannelIds = new Map<string, string>(); // channelId -> guildId
+interface HiddenChannel {
+    guild_id: string;
+    permission_overwrites: Record<string, any>[];
+}
+
+const hiddenChannels = new Map<string, HiddenChannel>();
 const selfRolesByGuild = new Map<string, Set<string>>();
 const unknownAccessGuilds = new Set<string>();
 let cachedSelfId = "";
@@ -210,7 +215,7 @@ function revealChannel(
     const baseLacksView = everyoneRole ? (toBigInt(everyoneRole.permissions) & VIEW_CHANNEL) === 0n : false;
 
     if (!hasViewDeny && !baseLacksView) {
-        if (id) hiddenChannelIds.delete(id);
+        if (id) hiddenChannels.delete(id);
         return false;
     }
 
@@ -219,13 +224,14 @@ function revealChannel(
             break;
         case Access.Unknown:
             warnUnknownAccess(gId);
-            if (id) hiddenChannelIds.delete(id);
+            if (id) hiddenChannels.delete(id);
             return false;
         case Access.Visible:
-            if (id) hiddenChannelIds.delete(id);
+            if (id) hiddenChannels.delete(id);
             return false;
     }
 
+    const originalOverwrites = ch.permission_overwrites.filter(Boolean).map((ow: Record<string, any>) => ({ ...ow }));
     let clearedDeny = false;
     for (const ow of ch.permission_overwrites) {
         if (!ow) continue;
@@ -249,7 +255,7 @@ function revealChannel(
         }
     }
 
-    if (id && gId) hiddenChannelIds.set(id, gId);
+    if (id && gId) hiddenChannels.set(id, { guild_id: gId, permission_overwrites: originalOverwrites });
     if (typeof ch.name === "string" && !ch.name.includes("🔒") && !ch.name.includes("👁")) {
         const mode = Number(settings.store.showMode) || ShowMode.LockIcon;
         ch.name = mode === ShowMode.LockIcon
@@ -294,7 +300,7 @@ definePlugin({
     settings,
 
     stop() {
-        hiddenChannelIds.clear();
+        hiddenChannels.clear();
         selfRolesByGuild.clear();
         unknownAccessGuilds.clear();
         cachedSelfId = "";
@@ -303,21 +309,29 @@ definePlugin({
     onBeforeRestRequest(request) {
         if (request.method !== "GET") return;
         const match = request.url.match(/\/channels\/(\d+)\/messages\b/);
-        if (match && hiddenChannelIds.has(match[1])) {
-            return { cancel: true };
+        const hidden = match ? hiddenChannels.get(match[1]) : undefined;
+        if (!hidden) return;
+        switch (channelAccess(hidden)) {
+            case Access.Hidden:
+                return { cancel: true };
+            case Access.Unknown:
+                warnUnknownAccess(hidden.guild_id);
+                return;
+            case Access.Visible:
+                return;
         }
     },
 
     gateway: {
         CHANNEL_DELETE(ch: Record<string, any>) {
-            if (ch?.id) hiddenChannelIds.delete(String(ch.id));
+            if (ch?.id) hiddenChannels.delete(String(ch.id));
         },
         GUILD_DELETE(g: Record<string, any>) {
             const guildId = String(g?.id ?? "");
             if (!guildId) return;
             selfRolesByGuild.delete(guildId);
-            for (const [chId, gId] of hiddenChannelIds) {
-                if (gId === guildId) hiddenChannelIds.delete(chId);
+            for (const [chId, hidden] of hiddenChannels) {
+                if (hidden.guild_id === guildId) hiddenChannels.delete(chId);
             }
         },
         GUILD_MEMBER_UPDATE(m: Record<string, any>) {

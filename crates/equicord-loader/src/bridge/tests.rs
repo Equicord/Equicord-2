@@ -4475,6 +4475,52 @@ fn show_hidden_channels_fails_open_when_the_self_roles_are_unknown() {
     shc_done();
 }
 
+fn shc_after(rig: &mut Rig, event: &str, data: &Value) {
+    let raw = data.to_string();
+    crate::api::state::ingest(event, &raw);
+    rig.after(event, &raw);
+}
+
+fn shc_self_roles(roles: &[&str]) -> Value {
+    json!({ "guild_id": SHC_GUILD, "user": { "id": SHC_SELF, "username": "prism" }, "roles": roles })
+}
+
+#[test]
+fn show_hidden_channels_follows_a_self_role_granted_and_taken_after_ready() {
+    let mut rig = shc_rig();
+    let general = shc_channel(
+        "7000",
+        vec![shc_everyone_denied(), shc_overwrite(SHC_STAFF, SHC_ROLE, SHC_VIEW, "0")],
+    );
+    let ready = shc_ready(shc_guild(SHC_OTHER, vec![general]), Some(&[]));
+    assert_eq!(
+        shc_dispatch(&mut rig, "READY", &ready)["guilds"][0]["channels"][0]["name"],
+        "🔒-ticket"
+    );
+    assert!(shc_fetch_cancelled(&mut rig, "7000"));
+    shc_after(&mut rig, "GUILD_MEMBER_UPDATE", &shc_self_roles(&[SHC_STAFF]));
+    assert!(!shc_fetch_cancelled(&mut rig, "7000"));
+    shc_after(&mut rig, "GUILD_MEMBER_UPDATE", &shc_self_roles(&[]));
+    assert!(shc_fetch_cancelled(&mut rig, "7000"));
+    shc_done();
+}
+
+#[test]
+fn show_hidden_channels_follows_a_held_role_gaining_and_losing_administrator() {
+    let mut rig = shc_rig();
+    let ticket = shc_channel("7000", vec![shc_everyone_denied()]);
+    let ready = shc_ready(shc_guild(SHC_OTHER, vec![ticket]), Some(&[SHC_STAFF]));
+    shc_dispatch(&mut rig, "READY", &ready);
+    assert!(shc_fetch_cancelled(&mut rig, "7000"));
+    let role =
+        |permissions: &str| json!({ "guild_id": SHC_GUILD, "role": { "id": SHC_STAFF, "permissions": permissions } });
+    shc_after(&mut rig, "GUILD_ROLE_UPDATE", &role("8"));
+    assert!(!shc_fetch_cancelled(&mut rig, "7000"));
+    shc_after(&mut rig, "GUILD_ROLE_UPDATE", &role("0"));
+    assert!(shc_fetch_cancelled(&mut rig, "7000"));
+    shc_done();
+}
+
 #[test]
 fn batch4_plus_reacts_search_cancel_friend_and_voice_chat_utils() {
     let mut rig = Rig::new();

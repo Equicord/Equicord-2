@@ -65,6 +65,8 @@ pub fn external_raw(request: &Value, body: Vec<u8>, done: impl FnOnce(Result<Res
     fetch(request, Some((body, "application/octet-stream")), Box::new(done));
 }
 
+const EXTERNAL_URL_REFUSED: &str = "url must be https:// or http:// to localhost, 127.0.0.1 or [::1]";
+
 fn is_allowed_external_url(url: &str) -> bool {
     url.starts_with("https://") || is_loopback_http_url(url)
 }
@@ -72,7 +74,7 @@ fn is_allowed_external_url(url: &str) -> bool {
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
 fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
     if !is_allowed_external_url(request["path"].as_str().unwrap_or_default()) {
-        return done(Err("url must start with https://".to_owned()));
+        return done(Err(EXTERNAL_URL_REFUSED.to_owned()));
     }
     #[cfg(test)]
     {
@@ -236,7 +238,7 @@ mod macos_http {
             }
         });
         if !super::is_allowed_external_url(url) {
-            return Err("url must start with https://".to_owned());
+            return Err(super::EXTERNAL_URL_REFUSED.to_owned());
         }
         let url_c = CString::new(url).map_err(|_| "url contains NUL byte".to_owned())?;
         if method.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0') {

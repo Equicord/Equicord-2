@@ -50,7 +50,6 @@ const ROW_SLOTS: [&str; 4] = [
 
 static ROW_MSG_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
 static ROW_CH_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
-static ROW_AUTHOR_IDS: [AtomicU64; ROW_ID_SLOTS] = [const { AtomicU64::new(0) }; ROW_ID_SLOTS];
 static HOVERED_ROW_MSG_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the snowflake of the `MessageRow` currently under the pointer, or `0` when none.
@@ -666,25 +665,34 @@ extern "C-unwind" fn eq_message_row_theme_detour(theme_rc_ptr: *const *mut u8, f
     .unwrap_or_else(|_| orig(theme_rc_ptr, flag1, flag2))
 }
 
-fn dispatch_message_slot_event(event: &str, arg: &str) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowIds {
+    message: u64,
+    channel: u64,
+    author: u64,
+}
+
+fn slot_arg(kind: &str, entry: &ExtensionEntry, row: RowIds) -> String {
+    format!(
+        "{kind}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        entry.owner, entry.id, row.message, row.channel, row.author
+    )
+}
+
+fn slot_payload(arg: &str, ctx: &crate::plugin_api::extensions::LiveUiContext) -> Option<serde_json::Value> {
     let mut parts = arg.split('\x1f');
-    let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
-        return;
+    let (slot, owner, id) = (parts.next()?, parts.next()?, parts.next()?);
+    let mut row_id = || parts.next()?.parse::<u64>().ok();
+    let row = RowIds {
+        message: row_id()?,
+        channel: row_id()?,
+        author: row_id()?,
     };
-    let row_slot = parts.next().and_then(|s| s.parse::<usize>().ok());
     let target = parts.next().unwrap_or("");
-    let ctx = crate::plugin_api::extensions::live_context();
-    let (row_msg_id, row_ch_id, row_author_id) = match row_slot {
-        Some(idx) if idx < ROW_ID_SLOTS => (
-            ROW_MSG_IDS[idx].load(Ordering::Relaxed),
-            ROW_CH_IDS[idx].load(Ordering::Relaxed),
-            ROW_AUTHOR_IDS[idx].load(Ordering::Relaxed),
-        ),
-        _ => (0, 0, 0),
-    };
-    let msg_id = if row_msg_id != 0 { row_msg_id } else { ctx.message_id };
-    let ch_id = if row_ch_id != 0 { row_ch_id } else { ctx.channel_id };
-    let user_id = if row_author_id != 0 { row_author_id } else { ctx.user_id };
+    let or_live = |row: u64, live: u64| if row != 0 { row } else { live };
+    let msg_id = or_live(row.message, ctx.message_id);
+    let ch_id = or_live(row.channel, ctx.channel_id);
+    let user_id = or_live(row.author, ctx.user_id);
     let mut payload = json!({
         "slot": slot,
         "owner": owner,
@@ -705,7 +713,13 @@ fn dispatch_message_slot_event(event: &str, arg: &str) {
     if user_id != 0 {
         payload["userId"] = json!(user_id.to_string());
     }
-    crate::bridge::dispatch_event(event, payload);
+    Some(payload)
+}
+
+fn dispatch_message_slot_event(event: &str, arg: &str) {
+    if let Some(payload) = slot_payload(arg, &crate::plugin_api::extensions::live_context()) {
+        crate::bridge::dispatch_event(event, payload);
+    }
 }
 
 fn on_message_slot_click(arg: &str) {
@@ -963,23 +977,20 @@ fn row_button_id(kind: &str, index: usize, row_slot: usize) -> Result<&'static s
     ROW_BUTTON_IDS.get(&format!("{kind}\x1f{index}\x1f{row_slot}"))
 }
 
-fn slot_arg(kind: &str, entry: &ExtensionEntry, row_slot: usize) -> String {
-    format!("{kind}\x1f{}\x1f{}\x1f{row_slot}", entry.owner, entry.id)
-}
-
 fn slot_button(
     g: &Gpui,
     parent: Div,
     kind: &str,
     index: usize,
-    row_slot: usize,
+    row: (usize, RowIds),
     entry: &ExtensionEntry,
     size: SlotSize,
 ) -> Div {
+    let (row_slot, row) = row;
     let Ok(id) = row_button_id(kind, index, row_slot) else {
         return parent;
     };
-    let arg = slot_arg(kind, entry, row_slot);
+    let arg = slot_arg(kind, entry, row);
     let icon = g.valid_icon(&entry.meta);
     let has_label = entry.meta["label"]
         .as_str()
@@ -1161,7 +1172,11 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     };
     ROW_MSG_IDS[row_slot].store(row_msg_id, Ordering::Relaxed);
     ROW_CH_IDS[row_slot].store(row_ch_id, Ordering::Relaxed);
-    ROW_AUTHOR_IDS[row_slot].store(row_author_id, Ordering::Relaxed);
+    let row = RowIds {
+        message: row_msg_id,
+        channel: row_ch_id,
+        author: row_author_id,
+    };
 
     let g = Gpui;
     let is_overlay_deleted = msg_override
@@ -1217,7 +1232,15 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, rendered);
                 continue;
             }
-            strip = slot_button(&g, strip, "nickname_icon", index, row_slot, entry, NICKNAME_ICON_SIZE);
+            strip = slot_button(
+                &g,
+                strip,
+                "nickname_icon",
+                index,
+                (row_slot, row),
+                entry,
+                NICKNAME_ICON_SIZE,
+            );
         }
         for (index, entry) in decorations.iter().take(MAX_DECORATIONS).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
@@ -1234,7 +1257,15 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, rendered);
                 continue;
             }
-            strip = slot_button(&g, strip, "message_decoration", index, row_slot, entry, DECORATION_SIZE);
+            strip = slot_button(
+                &g,
+                strip,
+                "message_decoration",
+                index,
+                (row_slot, row),
+                entry,
+                DECORATION_SIZE,
+            );
         }
         outer = g.child(outer, strip);
     }
@@ -1348,7 +1379,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 sub = g.hover_background(sub, [0.0, 0.0, 1.0, 0.06]);
                 sub = g.attach_left_click_owned(
                     sub,
-                    &slot_arg("message_accessory", entry, row_slot),
+                    &slot_arg("message_accessory", entry, row),
                     on_message_slot_left_click,
                 );
                 if let Some(icon_path) = g.valid_icon(&entry.meta) {
@@ -1364,7 +1395,15 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 strip = g.child(strip, sub);
                 continue;
             }
-            strip = slot_button(&g, strip, "message_accessory", index, row_slot, entry, ACCESSORY_SIZE);
+            strip = slot_button(
+                &g,
+                strip,
+                "message_accessory",
+                index,
+                (row_slot, row),
+                entry,
+                ACCESSORY_SIZE,
+            );
         }
         outer = g.child(outer, strip);
     }
@@ -1403,9 +1442,10 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 bar = g.child(bar, rendered);
                 continue;
             }
-            let mut arg = slot_arg("message_popover", entry, row_slot);
+            let mut arg = slot_arg("message_popover", entry, row);
             if !entry.target.is_empty() {
-                arg = format!("{arg}\x1f{}", entry.target);
+                arg.push('\x1f');
+                arg.push_str(&entry.target);
             }
             let icon = g.valid_icon(&entry.meta);
             let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
@@ -1599,6 +1639,33 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::*;
     use crate::utils::pins::{Address, Offset, Pins, Size};
+
+    #[test]
+    fn a_slot_click_names_its_own_message_when_two_rows_share_a_slot() {
+        let row = |message| RowIds {
+            message,
+            channel: 7,
+            author: 390_884_143_749_136_386,
+        };
+        let entry = entry("message_decoration", "", "pin", serde_json::Value::Null);
+        let first = slot_arg("message_decoration", &entry, row(5));
+        assert_eq!(5 % ROW_ID_SLOTS, 1029 % ROW_ID_SLOTS);
+        ROW_MSG_IDS[5].store(1029, Ordering::Relaxed);
+        let live = crate::plugin_api::extensions::LiveUiContext::default();
+        let payload = slot_payload(&first, &live).unwrap();
+        assert_eq!(payload["messageId"], "5");
+        assert_eq!(payload["channelId"], "7");
+        assert_eq!(payload["userId"], "390884143749136386");
+        assert_eq!(payload["owner"], "TestPlugin");
+        assert!(payload.get("target").is_none());
+        let mut popover = slot_arg("message_popover", &entry, row(5));
+        popover.push_str("\x1fnobody");
+        assert_eq!(slot_payload(&popover, &live).unwrap()["target"], "nobody");
+        assert_eq!(
+            slot_payload("message_decoration\x1fTestPlugin\x1fpin\x1f5", &live),
+            None
+        );
+    }
 
     #[test]
     fn every_row_button_id_fits_its_pool() {

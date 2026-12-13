@@ -991,10 +991,7 @@ fn contributor_modal(g: &Gpui, name: &str) -> Div {
         style.put(style.layout.align_items, 4u8);
         style.px::<2>(style.layout.gap, 12.0);
     });
-    if let Some(avatar) = gpui::interned(name)
-        .ok()
-        .and_then(|name| g.native_avatar(user, name, 4))
-    {
+    if let Some(avatar) = g.native_avatar(user, name, 4) {
         header = g.child(header, avatar);
     }
     header = g.child(header, g.text(name, 20.0, 700.0, TEXT));

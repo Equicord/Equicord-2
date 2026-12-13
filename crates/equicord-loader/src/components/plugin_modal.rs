@@ -732,7 +732,6 @@ fn render_node(g: &Gpui, owner: &str, node: &Value, depth: usize) -> Div {
                 4
             };
             if uid != 0
-                && let Ok(name) = interned(name)
                 && let Some(av) = g.native_avatar(uid, name, mana_size)
             {
                 return g.style(av, |style| style.flex_shrink(0.0));

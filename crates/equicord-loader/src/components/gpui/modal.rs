@@ -15,6 +15,7 @@ use crate::utils::arm64;
 use crate::utils::arm64::{Addressing, Ins};
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 use crate::utils::image::{Image, Survivors, choose};
+use crate::utils::intern::Interner;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EntityLookup {
@@ -144,6 +145,7 @@ enum AvatarOutcome {
     OutsideRender,
     NoSession,
     NotCached,
+    NameRefused,
     Built,
 }
 impl AvatarOutcome {
@@ -154,11 +156,15 @@ impl AvatarOutcome {
             AvatarOutcome::OutsideRender => "refused, no app or workspace while rendering",
             AvatarOutcome::NoSession => "refused, no session for the workspace account",
             AvatarOutcome::NotCached => "refused, the user is not cached and has no member entry",
+            AvatarOutcome::NameRefused => "refused, the avatar names are full",
             AvatarOutcome::Built => "built from the user store",
         }
     }
 }
 static AVATAR_OUTCOMES: AtomicU8 = AtomicU8::new(0);
+const MOST_AVATAR_NAMES: usize = 1024;
+const MOST_AVATAR_NAME_BYTES: usize = 64 << 10;
+static AVATAR_NAMES: Interner = Interner::new("avatar names", MOST_AVATAR_NAMES, MOST_AVATAR_NAME_BYTES);
 // The EntityId of the view our modal last rendered in, for redraw_view.
 static MODAL_VIEW: AtomicU64 = AtomicU64::new(0);
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
@@ -5565,8 +5571,11 @@ fn create_field(inputs: &Inputs, app: usize, window: usize, value: &str, placeho
 impl Gpui {
     // Phoenix's own avatar for a user it has cached, at a Mana size index (1 = 20px).
     // Only inside our modal's render, which provides the app.
-    pub fn native_avatar(&self, user: u64, name: &'static str, size: u8) -> Option<Div> {
-        let built = self.build_native_avatar(user, name, size);
+    pub fn native_avatar(&self, user: u64, name: &str, size: u8) -> Option<Div> {
+        let built = match AVATAR_NAMES.get(name) {
+            Ok(name) => self.build_native_avatar(user, name, size),
+            Err(_) => Err(AvatarOutcome::NameRefused),
+        };
         let outcome = built.as_ref().map_or_else(|&outcome| outcome, |_| AvatarOutcome::Built);
         let bit = 1u8 << outcome as u8;
         if AVATAR_OUTCOMES.fetch_or(bit, Ordering::Relaxed) & bit == 0 {

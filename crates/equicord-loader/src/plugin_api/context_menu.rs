@@ -31,6 +31,7 @@ const ITEM_LABEL_OFFSET: usize = 0x90;
 const ITEM_ICON_NAME_TAG: u64 = 5;
 const ITEM_LEADING_ICON_OFFSET: usize = 0x8;
 const MAX_INJECTED_ITEMS: usize = 24;
+const MAX_LABEL_BYTES: usize = 256;
 const MAX_SUBMENU_DEPTH: u8 = 4;
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -564,8 +565,8 @@ fn select_menu_entries(
 }
 
 unsafe fn read_shared_string(at: *const u8) -> Option<String> {
-    let bytes = unsafe { SharedString::bytes_at(at) }?;
-    if bytes.is_empty() || bytes.len() > 256 {
+    let bytes = unsafe { SharedString::bytes_at(at, MAX_LABEL_BYTES) }?;
+    if bytes.is_empty() {
         return None;
     }
     std::str::from_utf8(bytes).ok().map(str::to_owned)

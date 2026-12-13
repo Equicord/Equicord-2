@@ -31,21 +31,33 @@ impl SharedString {
         }
     }
 
-    /// The bytes of the `SharedString` at `at`, or `None` for an unknown tag or a null pointer.
+    /// The bytes of the `SharedString` at `at`, or `None` for an unknown tag, a null pointer or text longer
+    /// than `max_len`. No slice is built before the length passes.
     ///
     /// # Safety
     /// `at` points at a live `SharedString` whose text outlives `'a`.
-    pub unsafe fn bytes_at<'a>(at: *const u8) -> Option<&'a [u8]> {
+    pub unsafe fn bytes_at<'a>(at: *const u8, max_len: usize) -> Option<&'a [u8]> {
         let tag = at.read();
-        let ptr = at.add(8).cast::<*const u8>().read_unaligned();
-        let len = at.add(0x10).cast::<usize>().read_unaligned();
         let (ptr, len) = match tag {
             0..STATIC_TAG => (at.add(1), usize::from(tag)),
-            STATIC_TAG => (ptr, len),
-            ARC_TAG if !ptr.is_null() => (ptr.add(ARC_DATA), len),
+            STATIC_TAG => Self::text_ref(at),
+            ARC_TAG => match Self::text_ref(at) {
+                (arc, _) if arc.is_null() => return None,
+                (arc, len) => (arc.add(ARC_DATA), len),
+            },
             _ => return None,
         };
-        (!ptr.is_null()).then(|| std::slice::from_raw_parts(ptr, len))
+        if ptr.is_null() || len > max_len {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr, len))
+    }
+
+    unsafe fn text_ref(at: *const u8) -> (*const u8, usize) {
+        (
+            at.add(8).cast::<*const u8>().read_unaligned(),
+            at.add(0x10).cast::<usize>().read_unaligned(),
+        )
     }
 }
 
@@ -68,7 +80,41 @@ mod tests {
         memory[1..6].copy_from_slice(b"Reply");
         memory[6..].fill(b'x');
         // SAFETY: `memory` is laid out as a SharedString and holds its own text.
-        assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr()) }, Some(&b"Reply"[..]));
+        assert_eq!(
+            unsafe { SharedString::bytes_at(memory.as_ptr(), 256) },
+            Some(&b"Reply"[..])
+        );
+    }
+
+    #[test]
+    fn reads_inline_text_without_touching_the_pointer_fields() {
+        let mut memory = shared(3, usize::MAX as *const u8, usize::MAX);
+        memory[1..4].copy_from_slice(b"Pin");
+        // SAFETY: `memory` is laid out as a SharedString and holds its own text.
+        assert_eq!(
+            unsafe { SharedString::bytes_at(memory.as_ptr(), 256) },
+            Some(&b"Pin"[..])
+        );
+    }
+
+    #[test]
+    fn refuses_a_length_over_the_cap_without_building_a_slice() {
+        let text = [b'a'; 257];
+        for memory in [
+            shared(0x18, text.as_ptr(), 257),
+            shared(0x18, text.as_ptr(), usize::MAX),
+        ] {
+            // SAFETY: `memory` is laid out as a SharedString, and its pointer is never followed past the cap.
+            assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr(), 256) }, None);
+        }
+    }
+
+    #[test]
+    fn takes_a_length_exactly_at_the_cap() {
+        let text = [b'a'; 256];
+        let memory = shared(0x18, text.as_ptr(), 256);
+        // SAFETY: `memory` is laid out as a SharedString pointing at `text`.
+        assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr(), 256) }, Some(&text[..]));
     }
 
     #[test]
@@ -76,7 +122,10 @@ mod tests {
         let text = b"Copy Message ID";
         let memory = shared(0x18, text.as_ptr(), 4);
         // SAFETY: `memory` is laid out as a SharedString pointing into `text`.
-        assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr()) }, Some(&b"Copy"[..]));
+        assert_eq!(
+            unsafe { SharedString::bytes_at(memory.as_ptr(), 256) },
+            Some(&b"Copy"[..])
+        );
     }
 
     #[test]
@@ -86,7 +135,10 @@ mod tests {
         arc[0x10..].copy_from_slice(b"nobody");
         let memory = shared(0x19, arc.as_ptr(), 6);
         // SAFETY: `memory` is laid out as a SharedString pointing at `arc`, laid out as an ArcInner<str>.
-        assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr()) }, Some(&b"nobody"[..]));
+        assert_eq!(
+            unsafe { SharedString::bytes_at(memory.as_ptr(), 256) },
+            Some(&b"nobody"[..])
+        );
     }
 
     #[test]
@@ -98,7 +150,7 @@ mod tests {
             shared(0x19, core::ptr::null(), 6),
         ] {
             // SAFETY: `memory` is laid out as a SharedString, and no pointer is followed for these tags.
-            assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr()) }, None);
+            assert_eq!(unsafe { SharedString::bytes_at(memory.as_ptr(), 256) }, None);
         }
     }
 
@@ -107,7 +159,7 @@ mod tests {
         let text = "Close";
         let string = SharedString::new(text);
         // SAFETY: `string` is a SharedString over a `&'static str`.
-        let bytes = unsafe { SharedString::bytes_at((&raw const string).cast()) };
+        let bytes = unsafe { SharedString::bytes_at((&raw const string).cast(), 256) };
         assert_eq!(bytes, Some(&b"Close"[..]));
         assert_eq!(bytes.map(<[u8]>::as_ptr), Some(text.as_ptr()));
     }

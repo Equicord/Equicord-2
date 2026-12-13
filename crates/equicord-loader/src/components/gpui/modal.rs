@@ -20,6 +20,7 @@ struct EntityLookup {
 }
 
 const ENTITY_MAP_MAX: usize = 0x1000;
+const MAX_FIELD_TEXT_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EntityRead {
@@ -5710,7 +5711,11 @@ impl Gpui {
                 if state.is_null() {
                     return None;
                 }
-                let text = String::from_utf8_lossy(SharedString::bytes_at(state.add(inputs.value_at))?).into_owned();
+                let text = String::from_utf8_lossy(SharedString::bytes_at(
+                    state.add(inputs.value_at),
+                    MAX_FIELD_TEXT_BYTES,
+                )?)
+                .into_owned();
                 if text != field.text {
                     field.text = text.clone();
                     field.value = None;

@@ -504,7 +504,6 @@ extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
             return;
         }
         let native = items.len;
-        let text = |text: &str| SharedString::new(gpui::intern(text.to_owned()));
         // SAFETY: Phoenix's own growth for a Vec of these sizes, its allocator frees both Vecs later.
         unsafe {
             let reserve: extern "C-unwind" fn(*mut RawVec, usize, usize, usize, usize) =
@@ -546,27 +545,30 @@ extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
             for (slot, &(index, badge, url)) in shown.iter().enumerate() {
                 let slot = if slot < start { slot } else { slot + native };
                 let token = gpui::intern(format!("badge\x1f{user}\x1f{guild}\x1f{index}"));
-                let name = text(badge.text("description").unwrap_or_default());
+                let name = || SharedString::owned(badge.text("description").unwrap_or_default());
                 let item = items.data.add(slot * ITEM_SIZE);
                 item.write_bytes(0, ITEM_SIZE);
                 // Phoenix's badge tooltip starts the item. Its first word, zero, says the image is a URL.
                 item.add(TOOLTIP_IMAGE)
                     .cast::<SharedString>()
-                    .write(text(badge.text("largeIconSrc").unwrap_or(url)));
+                    .write(SharedString::owned(badge.text("largeIconSrc").unwrap_or(url)));
                 item.add(0x44).write(2);
-                item.add(TOOLTIP_TITLE).cast::<SharedString>().write(name);
+                item.add(TOOLTIP_TITLE).cast::<SharedString>().write(name());
                 item.add(0x60).write(0xff);
                 match badge.text("infoLabel") {
-                    Some(info) => item.add(TOOLTIP_INFO).cast::<SharedString>().write(text(info)),
+                    Some(info) => item
+                        .add(TOOLTIP_INFO)
+                        .cast::<SharedString>()
+                        .write(SharedString::owned(info)),
                     None => item.add(TOOLTIP_INFO).write(0xff),
                 }
-                item.add(0x90).cast::<SharedString>().write(name);
+                item.add(0x90).cast::<SharedString>().write(name());
                 item.add(0xa8).write(0xff);
                 item.add(0xc8).cast::<f32>().write(1.5);
                 item.add(0xd2).write(0xff);
-                item.add(ITEM_NAME).cast::<SharedString>().write(name);
+                item.add(ITEM_NAME).cast::<SharedString>().write(name());
                 item.add(ITEM_LINK).write(0xff);
-                item.add(ITEM_LABEL).cast::<SharedString>().write(name);
+                item.add(ITEM_LABEL).cast::<SharedString>().write(name());
                 for (field, vtable) in [(ITEM_CLICK, &CLICK), (ITEM_HOVER, &HOVER)] {
                     let closure = gpui::allocate(8, 32).cast::<[usize; 4]>();
                     if !closure.is_null() {
@@ -580,7 +582,7 @@ extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
                     .data
                     .add(slot * IMAGE_SIZE)
                     .cast::<SharedString>()
-                    .write(text(url));
+                    .write(SharedString::owned(url));
             }
         }
         items.len += shown.len();
@@ -681,7 +683,7 @@ fn icon(g: &Gpui, user: u64, guild: &str, index: usize, badge: &ProfileBadge) ->
         Some(url) => g.raster_image(gpui::intern(url.to_owned()), 20.0, 0.0),
         None => g.div(),
     };
-    let tooltip = gpui::intern(badge.text("description").unwrap_or_default().to_owned());
+    let tooltip = badge.text("description").unwrap_or_default();
     let cell = g.slot_glyph_button(token, tooltip, image, 22.0, 4.0, None, on_click);
     let cell = g.attach_right_click(cell, token, on_context);
     if *MENU.lock().unwrap_or_else(|err| err.into_inner()) != Some(token) {

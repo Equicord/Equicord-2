@@ -107,6 +107,7 @@ pub enum Uncached {
     NotLoaded,
     UnknownFormat,
     PeHeaderUnreadable,
+    PeMachine(usize),
     Elf(BuildIdError),
     NoMachoUuid,
 }
@@ -117,6 +118,10 @@ impl fmt::Display for Uncached {
             Uncached::NotLoaded => write!(f, "the image was not read from a loaded module"),
             Uncached::UnknownFormat => write!(f, "the image is not PE, ELF or Mach-O"),
             Uncached::PeHeaderUnreadable => write!(f, "the PE header has no readable timestamp, size and checksum"),
+            Uncached::PeMachine(machine) => write!(
+                f,
+                "PE machine {machine:#06x} is not x86-64, and only x86-64 code is read on Windows"
+            ),
             Uncached::Elf(error) => write!(f, "the ELF image has no build id, {error}"),
             Uncached::NoMachoUuid => write!(f, "the Mach-O image has no readable LC_UUID"),
         }
@@ -215,9 +220,8 @@ impl Image {
                 .filter(|&(_, end)| end <= size);
             unwind = int(pe + 0xa0, 4).zip(int(pe + 0xa4, 4));
             const MACHINE_AMD64: usize = 0x8664;
-            const MACHINE_ARM64: usize = 0xaa64;
-            build = if matches!(int(pe + 4, 2), Some(MACHINE_AMD64 | MACHINE_ARM64)) {
-                int(pe + 8, 4)
+            build = match int(pe + 4, 2) {
+                Some(MACHINE_AMD64) => int(pe + 8, 4)
                     .zip(int(pe + 0x50, 4))
                     .zip(int(pe + 0x58, 4))
                     .map(|((stamp, size), checksum)| Build {
@@ -225,9 +229,9 @@ impl Image {
                         size: size as u32,
                         checksum: checksum as u32,
                     })
-                    .ok_or(Uncached::PeHeaderUnreadable)
-            } else {
-                Err(Uncached::PeHeaderUnreadable)
+                    .ok_or(Uncached::PeHeaderUnreadable),
+                Some(machine) => Err(Uncached::PeMachine(machine)),
+                None => Err(Uncached::PeHeaderUnreadable),
             };
             const MEM_EXECUTE: usize = 0x2000_0000;
             const NEVER_LITERALS: [&[u8; 8]; 4] = [b".pdata\0\0", b".xdata\0\0", b".reloc\0\0", b".rsrc\0\0\0"];
@@ -1901,11 +1905,23 @@ mod tests {
     }
 
     #[test]
-    fn arm64_pe_images_save_answers_under_their_header() {
+    fn arm64_pe_images_are_refused_a_build_and_save_nothing() {
         let mut memory = amd64_image(0x2100);
+        memory[..2].copy_from_slice(b"MZ");
         memory[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
         let image = loaded(&mut memory);
-        assert!(image.build().unwrap().ends_with("-60000001-00003000-00000000"));
+        let uncached = image.build().unwrap_err();
+        assert_eq!(uncached, super::Uncached::PeMachine(0xaa64));
+        assert_eq!(
+            uncached.to_string(),
+            "PE machine 0xaa64 is not x86-64, and only x86-64 code is read on Windows"
+        );
+        assert_eq!(image.find(b"anchor"), [image.base + 0x2100]);
+        assert_eq!(image.snapshot(), None);
+        assert_eq!(
+            crate::utils::pins::identity(&image).map(|identity| identity.build),
+            Err(crate::utils::pins::IdentityError::NoPeBuild)
+        );
     }
 
     #[test]

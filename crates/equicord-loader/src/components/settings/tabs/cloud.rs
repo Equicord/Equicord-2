@@ -160,7 +160,7 @@ fn origin(url: &str) -> Option<&str> {
     if hostname.is_empty() {
         return None;
     }
-    if is_http && local_net::parse_loopback_authority(host).is_err() {
+    if is_http && !local_net::is_loopback_http_url(url) {
         return None;
     }
     Some(&url[..url.len() - rest.len() + host.len()])

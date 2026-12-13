@@ -47,7 +47,7 @@ fn is_pending_cancelled(owner: &str, gen: u64, id: u64) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub enum LoopbackScheme {
+enum LoopbackScheme {
     Http,
     Ws,
 }
@@ -62,35 +62,46 @@ impl LoopbackScheme {
 }
 
 #[derive(Debug)]
-pub enum LoopbackError {
+enum LoopbackError {
     Scheme,
     Host,
     Port,
 }
 
-pub struct LoopbackAuthority<'a> {
-    pub host: &'a str,
-    pub ip: IpAddr,
-    pub port: Option<u16>,
+struct LoopbackAuthority<'a> {
+    host: &'a str,
+    port: Option<u16>,
 }
 
-pub fn parse_loopback_authority(authority: &str) -> Result<LoopbackAuthority<'_>, LoopbackError> {
-    let (host, after_host, ip) = match authority.strip_prefix('[') {
+impl LoopbackAuthority<'_> {
+    fn ip(&self) -> IpAddr {
+        if self.host == "::1" {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        }
+    }
+}
+
+fn parse_loopback_authority(authority: &str) -> Result<LoopbackAuthority<'_>, LoopbackError> {
+    let (host, after_host, ipv6) = match authority.strip_prefix('[') {
         Some(bracketed) => {
             let (host, after_host) = bracketed.split_once(']').ok_or(LoopbackError::Host)?;
-            (
-                host,
-                after_host,
-                (host == "::1").then_some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            )
+            (host, after_host, true)
         }
         None => {
             let (host, after_host) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
-            let loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
-            (host, after_host, loopback.then_some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            (host, after_host, false)
         }
     };
-    let ip = ip.ok_or(LoopbackError::Host)?;
+    let loopback = if ipv6 {
+        host == "::1"
+    } else {
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+    };
+    if !loopback {
+        return Err(LoopbackError::Host);
+    }
     let port = match after_host {
         "" => None,
         _ => {
@@ -101,13 +112,17 @@ pub fn parse_loopback_authority(authority: &str) -> Result<LoopbackAuthority<'_>
             Some(digits.parse().map_err(|_| LoopbackError::Port)?)
         }
     };
-    Ok(LoopbackAuthority { host, ip, port })
+    Ok(LoopbackAuthority { host, port })
 }
 
-pub fn parse_loopback_url(url: &str, scheme: LoopbackScheme) -> Result<(LoopbackAuthority<'_>, &str), LoopbackError> {
+fn parse_loopback_url(url: &str, scheme: LoopbackScheme) -> Result<(LoopbackAuthority<'_>, &str), LoopbackError> {
     let after_scheme = url.strip_prefix(scheme.prefix()).ok_or(LoopbackError::Scheme)?;
     let (authority, rest) = after_scheme.split_at(after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len()));
     Ok((parse_loopback_authority(authority)?, rest))
+}
+
+pub fn is_loopback_http_url(url: &str) -> bool {
+    parse_loopback_url(url, LoopbackScheme::Http).is_ok()
 }
 
 fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), String> {
@@ -133,7 +148,7 @@ fn parse_localhost_ws_url(url: &str) -> Result<(SocketAddr, String, String), Str
     } else {
         format!("{host}:{port}")
     };
-    Ok((SocketAddr::new(authority.ip, port), host_header, path.to_owned()))
+    Ok((SocketAddr::new(authority.ip(), port), host_header, path.to_owned()))
 }
 
 pub fn send_udp(port: u16, payload: &[u8]) -> Result<usize, String> {

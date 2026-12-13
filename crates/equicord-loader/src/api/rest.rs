@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::local_net::{parse_loopback_url, LoopbackScheme};
+use super::local_net::is_loopback_http_url;
 
 pub struct Response {
     pub status: u16,
@@ -66,7 +66,7 @@ pub fn external_raw(request: &Value, body: Vec<u8>, done: impl FnOnce(Result<Res
 }
 
 fn is_allowed_external_url(url: &str) -> bool {
-    url.starts_with("https://") || parse_loopback_url(url, LoopbackScheme::Http).is_ok()
+    url.starts_with("https://") || is_loopback_http_url(url)
 }
 
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]

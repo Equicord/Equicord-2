@@ -52,11 +52,11 @@ pub struct Click {
 struct Shown {
     guild: u64,
     role: u64,
-    name: &'static str,
+    name: String,
     color: [f32; 4],
-    members: Option<Vec<(u64, &'static str, &'static str)>>,
-    count: &'static str,
-    more: Option<&'static str>,
+    members: Option<Vec<(u64, String, &'static str)>>,
+    count: String,
+    more: Option<String>,
 }
 
 #[repr(C)]
@@ -393,6 +393,12 @@ fn user_name(id: u64) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn member_button_id(index: usize) -> Option<&'static str> {
+    static IDS: [OnceLock<&'static str>; MAX_VISIBLE_MEMBERS] = [const { OnceLock::new() }; MAX_VISIBLE_MEMBERS];
+    let id = IDS.get(index)?;
+    Some(id.get_or_init(|| String::leak(format!("clickable-roles-{index}"))))
+}
+
 fn show_members(guild: u64, role: u64, ids: &[u64]) {
     let visible = &ids[..ids.len().min(MAX_VISIBLE_MEMBERS)];
     let missing: Vec<String> = visible
@@ -408,10 +414,8 @@ fn show_members(guild: u64, role: u64, ids: &[u64]) {
     }
     let members = visible
         .iter()
-        .filter_map(|&id| {
-            let name: &'static str = Box::leak(user_name(id)?.into_boxed_str());
-            Some((id, name, &*Box::leak(format!("clickable-roles-{id}").into_boxed_str())))
-        })
+        .enumerate()
+        .filter_map(|(index, &id)| Some((id, user_name(id)?, member_button_id(index)?)))
         .collect();
     if let Some(shown) = SHOWN
         .lock()
@@ -420,9 +424,8 @@ fn show_members(guild: u64, role: u64, ids: &[u64]) {
         .filter(|shown| shown.guild == guild && shown.role == role)
     {
         shown.members = Some(members);
-        shown.count = Box::leak(ids.len().to_string().into_boxed_str());
-        shown.more = (ids.len() > MAX_VISIBLE_MEMBERS)
-            .then(|| &*Box::leak(format!("and {} more", ids.len() - MAX_VISIBLE_MEMBERS).into_boxed_str()));
+        shown.count = ids.len().to_string();
+        shown.more = (ids.len() > MAX_VISIBLE_MEMBERS).then(|| format!("and {} more", ids.len() - MAX_VISIBLE_MEMBERS));
     }
     let _ = redraw_view();
 }
@@ -448,13 +451,7 @@ fn open(guild: u64, role: u64) {
         })
         .cloned()
         .unwrap_or(Value::Null);
-    let name: &'static str = Box::leak(
-        info["name"]
-            .as_str()
-            .unwrap_or("Unknown Role")
-            .to_owned()
-            .into_boxed_str(),
-    );
+    let name = info["name"].as_str().unwrap_or("Unknown Role").to_owned();
     let color = info["color"]
         .as_u64()
         .filter(|&c| c != 0)
@@ -482,10 +479,10 @@ fn open(guild: u64, role: u64) {
     *SHOWN.lock().unwrap_or_else(|err| err.into_inner()) = Some(Shown {
         guild,
         role,
-        name,
+        name: name.clone(),
         color,
         members: None,
-        count: "",
+        count: String::new(),
         more: None,
     });
     open_custom_view_modal(name, MODAL_SIZE_SM, render);
@@ -554,15 +551,16 @@ fn render(g: &Gpui, _: &str) -> Div {
         style.background(shown.color);
     });
     let header = g.child(
-        g.child(g.child(row(6.0), dot), g.text(shown.name, 14.0, 600.0, TEXT)),
-        g.text(shown.count, 12.0, 0.0, MUTED),
+        g.child(g.child(row(6.0), dot), g.text(&shown.name, 14.0, 600.0, TEXT)),
+        g.text(&shown.count, 12.0, 0.0, MUTED),
     );
     let mut body = g.child(g.stack(8.0), header);
     match &shown.members {
         None => body = g.child(body, g.text("Loading members...", 14.0, 0.0, MUTED)),
         Some(members) if members.is_empty() => body = g.child(body, g.text("No members found.", 14.0, 0.0, MUTED)),
         Some(members) => {
-            for &(id, name, key) in members {
+            for (id, name, key) in members {
+                let (id, name, key) = (*id, name.as_str(), *key);
                 let avatar = g.native_avatar(id, name, 2).map(|avatar| {
                     let button = g.profile_button(|| g.div(), key, name, id).map(|button| {
                         g.style(g.flex(button), |style| {
@@ -593,7 +591,7 @@ fn render(g: &Gpui, _: &str) -> Div {
             }
         }
     }
-    if let Some(more) = shown.more {
+    if let Some(more) = &shown.more {
         body = g.child(body, g.text(more, 12.0, 0.0, MUTED));
     }
     body
@@ -680,6 +678,14 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_shown_member_reuses_its_place_id_up_to_the_visible_cap() {
+        let first = member_button_id(0).unwrap();
+        assert!(core::ptr::eq(first, member_button_id(0).unwrap()));
+        assert_eq!(member_button_id(MAX_VISIBLE_MEMBERS - 1), Some("clickable-roles-19"));
+        assert_eq!(member_button_id(MAX_VISIBLE_MEMBERS), None);
+    }
 
     #[test]
     fn a_taken_click_field_or_a_failed_allocation_takes_no_payload() {

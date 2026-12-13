@@ -7,8 +7,9 @@ use std::sync::{Mutex, OnceLock};
 use super::modal::RENDER_WINDOW;
 use super::{
     BASICS, BUTTON_FOR_CALLBACK, CONTROLS, CallbackVtable, DISMISS, DIV_VTABLE, Div, GROUP, Gpui, HOVER, OVERLAY,
-    ScrollOffset, SharedString, Style, drop_owned_arg, owned_arg,
+    ScrollOffset, SharedString, Style, drop_owned_arg,
 };
+use crate::utils::leaked_text;
 
 use super::menu_navigation::{self, Item};
 
@@ -1084,7 +1085,7 @@ impl Gpui {
         self.attach_mouse_down(
             div,
             || {
-                let [arg, len] = owned_arg(arg);
+                let [arg, len] = leaked_text::leak(arg);
                 [handler as usize, arg, len]
             },
             &OWNED_LEFT_CLICK_CALLBACK,
@@ -1645,14 +1646,15 @@ mod tests {
     #[test]
     fn owned_left_click_hands_its_copy_to_the_handler_and_frees_it() {
         let arg = String::from("message_accessory\x1fmessageTranslate\x1fmessage-translate-1\x1f3");
-        let [text, len] = owned_arg(&arg);
+        let [text, len] = leaked_text::leak(&arg);
+        let freed = leaked_text::freed();
         let mut listener = [record as fn(&str, *mut c_void) as usize, text, len];
         drop(arg);
         // A MouseDownEvent at (10, 10) whose MouseButton, in the byte at +0x10, is Left (2).
         let event = [10.0f32, 10.0, 0.0, 0.0, f32::from_le_bytes([2, 0, 0, 0]), 0.0];
         let mut hitbox = [0u8; 24];
         hitbox[8..].copy_from_slice(&[0.0f32, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
-        // SAFETY: the vtable's call and drop take this listener, which `owned_arg` filled, and an event inside the
+        // SAFETY: the vtable's call and drop take this listener, which `leaked_text::leak` filled, and an event inside the
         // hitbox. The drop runs once, as Phoenix does when it drops the listener.
         unsafe {
             let call: unsafe extern "C-unwind" fn(
@@ -1677,5 +1679,6 @@ mod tests {
             *CLICKED.lock().unwrap(),
             "message_accessory\x1fmessageTranslate\x1fmessage-translate-1\x1f3"
         );
+        assert_eq!(leaked_text::freed(), freed + 1);
     }
 }

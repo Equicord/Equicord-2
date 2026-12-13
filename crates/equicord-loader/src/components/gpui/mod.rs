@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::components::artwork;
 use crate::utils::arm64::{self, Addressing, Ins};
 use crate::utils::image::{Image, Survivors, choose};
+use crate::utils::leaked_text;
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 pub use intern::{intern, interned, interned_asset};
 use locate::{BASICS, Basics, Builders, PREPARED, RasterArg, Style};
@@ -88,19 +89,12 @@ static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const
 static BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_for as *const c_void);
 static HEADER_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_header_dismiss as *const c_void);
 
-fn owned_arg(arg: &str) -> [usize; 2] {
-    let arg: &mut str = Box::leak(arg.into());
-    [arg.as_ptr() as usize, arg.len()]
-}
-
 unsafe extern "C" fn drop_owned_arg(action: *mut c_void) {
-    // SAFETY: the action of an owning callback is its handler and the pointer and length `owned_arg` leaked, and
-    // Phoenix drops the action once.
+    // SAFETY: the action of an owning callback is its handler and a text `leaked_text::leak` made, and Phoenix drops
+    // the action once.
     unsafe {
-        let [_, arg, len] = action.cast::<[usize; 3]>().read();
-        drop(Box::from_raw(
-            core::ptr::slice_from_raw_parts_mut(arg as *mut u8, len) as *mut str
-        ));
+        let [_, text, len] = action.cast::<[usize; 3]>().read();
+        leaked_text::free([text, len]);
     }
 }
 

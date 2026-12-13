@@ -173,7 +173,7 @@ impl Callees {
 }
 
 const ARM64_THUNK_MAX_BYTES: usize = 48;
-const SMALL_CALLEE_MAX_BYTES: usize = 0x40;
+pub const SMALL_CALLEE_MAX_BYTES: usize = 0x40;
 const SLOT_RVA_MASK: u64 = 0x000f_ffff_ffff;
 
 #[derive(Clone, Copy)]
@@ -1188,6 +1188,7 @@ impl Image {
                 .collect()
         };
         let mut out = Vec::with_capacity(found.len());
+        let mut small_callees: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (site, target) in found {
             let follow = match rule.own {
                 Own::Dropped(_) if (start..end).contains(&target) => continue,
@@ -1202,16 +1203,19 @@ impl Image {
             match follow {
                 Follow::Nothing => {}
                 Follow::SmallCallees => {
-                    if self
-                        .function_bounds(target)
-                        .is_some_and(|(from, to)| to - from <= SMALL_CALLEE_MAX_BYTES)
-                    {
-                        let inner = Callees {
-                            own: Own::Dropped(Follow::Nothing),
-                            ..rule
-                        };
-                        out.extend(self.callees(target, inner).into_iter().map(|callee| (site, callee)));
-                    }
+                    let inner = small_callees
+                        .entry(target)
+                        .or_insert_with(|| match self.function_bounds(target) {
+                            Some((from, to)) if to - from <= SMALL_CALLEE_MAX_BYTES => self.callees(
+                                target,
+                                Callees {
+                                    own: Own::Dropped(Follow::Nothing),
+                                    ..rule
+                                },
+                            ),
+                            _ => Vec::new(),
+                        });
+                    out.extend(inner.iter().map(|&callee| (site, callee)));
                 }
             }
         }

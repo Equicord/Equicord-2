@@ -350,10 +350,7 @@ fn reset_all(arg: &'static str) {
             change(setting.key, |setting| Some(setting.default.value()));
         }
     }
-    crate::plugin_api::notifications::show_with_kind(
-        intern(format!("Settings for {} have been reset.", plugin.name)),
-        1,
-    );
+    crate::plugin_api::notifications::show_with_kind(format!("Settings for {} have been reset.", plugin.name), 1);
 }
 
 fn reset(arg: &'static str) {

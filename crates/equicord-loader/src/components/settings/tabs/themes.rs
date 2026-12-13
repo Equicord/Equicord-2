@@ -37,7 +37,7 @@ fn cached_themes(revision: u64) -> ThemeCards {
 
 fn reload_themes(_: &'static str) {
     if let Err(error) = styles::prepare_themes_folder() {
-        notifications::show_with_kind(intern(format!("Could not prepare themes: {error}")), 3);
+        notifications::show_with_kind(format!("Could not prepare themes: {error}"), 3);
         return;
     }
     styles::reload_themes();
@@ -48,7 +48,7 @@ fn reload_themes(_: &'static str) {
 fn open_themes_folder(_: &'static str) {
     match styles::prepare_themes_folder() {
         Ok(dir) => super::equicord::open(dir.as_os_str()),
-        Err(error) => notifications::show_with_kind(intern(format!("Could not open themes folder: {error}")), 3),
+        Err(error) => notifications::show_with_kind(format!("Could not open themes folder: {error}"), 3),
     }
 }
 
@@ -86,8 +86,8 @@ fn delete_theme(token: &'static str) {
             return;
         }
         match styles::delete_theme(file) {
-            Ok(()) => notifications::show_with_kind(intern(format!("Deleted theme {file}")), 1),
-            Err(e) => notifications::show_with_kind(intern(format!("Delete failed: {e}")), 3),
+            Ok(()) => notifications::show_with_kind(format!("Deleted theme {file}"), 1),
+            Err(e) => notifications::show_with_kind(format!("Delete failed: {e}"), 3),
         }
     } else {
         *armed = Some(file.to_owned());
@@ -141,7 +141,7 @@ fn url_modal(g: &Gpui, _: &'static str) -> Div {
                 Ok(()) => {
                     crate::components::gpui::close_view_modal();
                 }
-                Err(error) => notifications::show_with_kind(intern(error), 3),
+                Err(error) => notifications::show_with_kind(error, 3),
             }
         },
     )

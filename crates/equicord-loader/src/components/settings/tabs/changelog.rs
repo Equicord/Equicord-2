@@ -314,7 +314,7 @@ fn check() {
             changes.loading = false;
             drop(changes);
             let plural = if count == 1 { "" } else { "s" };
-            return notifications::show(intern(format!("Found {count} commit{plural} from repository")));
+            return notifications::show(format!("Found {count} commit{plural} from repository"));
         }
         log_update(move |logged| {
             lock().loading = false;

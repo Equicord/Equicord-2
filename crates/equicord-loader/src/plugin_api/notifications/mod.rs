@@ -30,7 +30,7 @@ static DEFER: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static PENDING: AtomicBool = AtomicBool::new(false);
 pub static CARDS: AtomicBool = AtomicBool::new(false);
-static QUEUE: Mutex<Vec<(&'static str, u8)>> = Mutex::new(Vec::new());
+static QUEUE: Mutex<Vec<(String, u8)>> = Mutex::new(Vec::new());
 static APP_TASKS: Mutex<Vec<AppTask>> = Mutex::new(Vec::new());
 static TASKS: Mutex<Vec<fn(*mut c_void)>> = Mutex::new(Vec::new());
 
@@ -97,7 +97,7 @@ extern "C-unwind" fn show_queued(_closure: *mut u8, app: *mut c_void) {
         let toast: extern "C-unwind" fn(*const [usize; 3], *mut c_void, *const SharedString, u8) =
             unsafe { transmute(toast_fn) };
         for (text, kind) in items {
-            toast(&[0; 3], app, &SharedString::new(text), kind);
+            toast(&[0; 3], app, &SharedString::owned(&text), kind);
         }
     }
     for task in tasks {
@@ -206,33 +206,16 @@ pub fn parse_kind(value: &Value) -> u8 {
     }
 }
 
-pub(crate) fn intern_toast(mut text: String) -> &'static str {
-    const MAX_TOAST_BYTES: usize = 512;
-    const MAX_INTERNED: usize = 256;
-    static INTERNED: Mutex<Option<std::collections::HashSet<&'static str>>> = Mutex::new(None);
-    if text.len() > MAX_TOAST_BYTES {
-        let mut end = MAX_TOAST_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(std::collections::HashSet::new);
-    if let Some(&existing) = set.get(text.as_str()) {
-        return existing;
-    }
-    if set.len() >= MAX_INTERNED {
-        return "Equicord notification";
-    }
-    let leaked: &'static str = Box::leak(text.into_boxed_str());
-    set.insert(leaked);
-    leaked
-}
+const MOST_TOAST_BYTES: usize = 512;
 
-pub fn show_with_kind(text: &'static str, kind: u8) {
+pub fn show_with_kind(text: impl Into<String>, kind: u8) {
+    let mut text = text.into();
     if TRAMPOLINE.load(Ordering::Acquire) == 0 {
         return log(&format!("notification[{kind}]: {text}"));
+    }
+    if text.len() > MOST_TOAST_BYTES {
+        let end = text.floor_char_boundary(MOST_TOAST_BYTES);
+        text.truncate(end);
     }
     QUEUE
         .lock()
@@ -241,7 +224,7 @@ pub fn show_with_kind(text: &'static str, kind: u8) {
     PENDING.store(true, Ordering::Release);
 }
 
-pub fn show(text: &'static str) {
+pub fn show(text: impl Into<String>) {
     show_with_kind(text, 0);
 }
 
@@ -369,7 +352,7 @@ pub fn show_rich(data: &Value) -> Option<u64> {
             (false, true) => title.to_owned(),
             _ => body.to_owned(),
         };
-        show(intern_toast(display));
+        show(display);
         return Some(id);
     }
     let card = card::Card {
@@ -632,7 +615,7 @@ pub fn install(image: &Image) -> String {
             natives::register("showToast", |args| {
                 let text = args[0].as_str().ok_or("expected a string")?;
                 let kind = parse_kind(&args[1]);
-                show_with_kind(intern_toast(text.to_owned()), kind);
+                show_with_kind(text, kind);
                 Ok(Value::Null)
             });
             format!("notifications: hooked at {push_effect:#x}, {}", desktop::install(image))

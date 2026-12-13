@@ -1070,7 +1070,7 @@ impl Gpui {
         )
     }
 
-    /// Attach a left-click listener that hands `handler` two ids, so per-row ids need no `&'static str`.
+    /// Attach a left-click listener that hands `handler` two ids.
     pub fn attach_left_click_ids(&self, div: Div, ids: [u64; 2], handler: fn([u64; 2], *mut c_void)) -> Div {
         self.attach_mouse_down(
             div,

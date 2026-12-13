@@ -1700,6 +1700,28 @@ mod tests {
                 "messageId": "1234",
             })
         );
+        assert_eq!(
+            edit_history_payload(RowClick::of_row(MessageId(1_300_000_000_000_000_001), 0)),
+            json!({
+                "slot": "message_edit_history",
+                "owner": "MessageLogger",
+                "id": "open-history-modal",
+                "messageId": "1300000000000000001",
+            })
+        );
+        assert_eq!(
+            edit_history_payload(RowClick::of_row(
+                MessageId(1_300_000_000_000_000_001),
+                1_300_000_000_000_000_003
+            )),
+            json!({
+                "slot": "message_edit_history",
+                "owner": "MessageLogger",
+                "id": "open-history-modal",
+                "messageId": "1300000000000000001",
+                "channelId": "1300000000000000003",
+            })
+        );
     }
 
     #[test]

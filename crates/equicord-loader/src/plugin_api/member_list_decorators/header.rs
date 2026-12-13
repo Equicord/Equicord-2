@@ -167,7 +167,9 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
     let mut strip: Option<Div> = None;
     let mut rendered_any = false;
     for entry in entries.iter().take(MAX_MEMBER_LIST_ITEMS) {
-        let arg = gpui::intern(format!("member_list\x1f{}\x1f{}", entry.owner, entry.id));
+        let Ok(arg) = gpui::interned(&format!("member_list\x1f{}\x1f{}", entry.owner, entry.id)) else {
+            continue;
+        };
 
         // Render `MemberCount` as compact muted inline text (never a giant gray Mana button).
         if entry.owner == "MemberCount" {
@@ -213,8 +215,9 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
         }
 
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let owner = gpui::intern(entry.owner.clone());
-            let id = gpui::intern(entry.id.clone());
+            let Ok((owner, id)) = entry.interned_owner_and_id() else {
+                continue;
+            };
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 &g,
                 "member_list",

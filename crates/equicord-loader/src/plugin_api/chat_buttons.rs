@@ -73,8 +73,9 @@ fn display_label(entry: &ExtensionEntry) -> String {
 fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
     for entry in entries {
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let owner = gpui::intern(entry.owner.clone());
-            let id = gpui::intern(entry.id.clone());
+            let Ok((owner, id)) = entry.interned_owner_and_id() else {
+                continue;
+            };
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 g,
                 "chat_button",
@@ -85,7 +86,9 @@ fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
             strip = g.child(strip, rendered);
             continue;
         }
-        let arg = gpui::intern(format!("chat_button\x1f{}\x1f{}", entry.owner, entry.id));
+        let Ok(arg) = gpui::interned(&format!("chat_button\x1f{}\x1f{}", entry.owner, entry.id)) else {
+            continue;
+        };
         let icon = g.valid_icon(&entry.meta);
         let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
         let disabled = entry.meta["disabled"].as_bool().unwrap_or(false);

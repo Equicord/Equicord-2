@@ -85,8 +85,6 @@ fn notice_bar(notice: &crate::plugin_api::notices::Notice) -> Div {
     let bg = banner_bg(&notice.color);
     let label = &notice.message;
     let action_label = &notice.button_text;
-    let action_id = gpui::intern(notice.id.clone());
-    let dismiss_id = gpui::intern(format!("dismiss:{}", notice.id));
 
     let bar = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
@@ -103,7 +101,13 @@ fn notice_bar(notice: &crate::plugin_api::notices::Notice) -> Div {
     });
     let bar = g.child(bar, msg);
 
-    let bar = g.button_for_with(bar, action_id, action_label, 1, 0, false, on_notice_action);
+    let bar = match gpui::interned(&notice.id) {
+        Ok(action_id) => g.button_for_with(bar, action_id, action_label, 1, 0, false, on_notice_action),
+        Err(_) => bar,
+    };
+    let Ok(dismiss_id) = gpui::interned(&format!("dismiss:{}", notice.id)) else {
+        return bar;
+    };
 
     let close = g.slot_icon_button(
         dismiss_id,

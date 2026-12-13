@@ -202,8 +202,9 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::plugin_api::extensions
     let mut row: Option<Div> = None;
     for entry in entries.iter().take(MAX_PROFILE_SECTIONS) {
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let owner = gpui::intern(entry.owner.clone());
-            let id = gpui::intern(entry.id.clone());
+            let Ok((owner, id)) = entry.interned_owner_and_id() else {
+                continue;
+            };
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 g,
                 "profile_section",
@@ -214,6 +215,9 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::plugin_api::extensions
             card = g.child(card, rendered);
             continue;
         }
+        let Ok(arg) = gpui::interned(&format!("profile_section\x1f{}\x1f{}", entry.owner, entry.id)) else {
+            continue;
+        };
         let mut r = row.take().unwrap_or_else(|| {
             g.style(g.flex(g.div()), |style| {
                 style.width(1.0);
@@ -222,7 +226,6 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::plugin_api::extensions
                 style.put(style.layout.align_items, 4u8);
             })
         });
-        let arg = gpui::intern(format!("profile_section\x1f{}\x1f{}", entry.owner, entry.id));
         let icon = g.valid_icon(&entry.meta);
         let has_label = entry.meta["title"]
             .as_str()

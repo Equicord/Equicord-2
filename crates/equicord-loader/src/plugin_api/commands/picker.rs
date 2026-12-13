@@ -120,17 +120,13 @@ fn options_of(entry: &commands::CommandEntry) -> &'static [BuiltInOption] {
     }
     let built: Vec<BuiltInOption> = shown
         .into_iter()
-        .map(|(name, description, required)| {
-            let name = gpui::intern(name.to_owned());
-            let desc = gpui::intern(
-                if description.trim().is_empty() {
-                    name
-                } else {
-                    description.trim()
-                }
-                .to_owned(),
-            );
-            BuiltInOption {
+        .filter_map(|(name, description, required)| {
+            let name = gpui::interned(name).ok()?;
+            let desc = match description.trim() {
+                "" => name,
+                text => gpui::interned(text).unwrap_or(name),
+            };
+            Some(BuiltInOption {
                 _reserved: [0; 4],
                 name_ptr: name.as_ptr(),
                 name_len: name.len(),
@@ -139,7 +135,7 @@ fn options_of(entry: &commands::CommandEntry) -> &'static [BuiltInOption] {
                 desc_ptr: desc.as_ptr(),
                 desc_len: desc.len(),
                 flags: 0x0000_0003_0000_0000 | if required { 0x101 } else { 0 },
-            }
+            })
         })
         .collect();
     let leaked: &'static [BuiltInOption] = Box::leak(built.into_boxed_slice());
@@ -191,14 +187,16 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
         if !is_valid_command_name(&cmd.name) || existing_names.contains(&cmd.name) {
             continue;
         }
+        let Ok(name) = gpui::interned(&cmd.name) else {
+            continue;
+        };
         existing_names.insert(cmd.name.clone());
-        let name = gpui::intern(cmd.name.clone());
         let desc_text = if cmd.description.trim().is_empty() {
             format!("[Equicord: {}]", cmd.owner)
         } else {
             format!("{} ({})", cmd.description.trim(), cmd.owner)
         };
-        let desc = gpui::intern(desc_text);
+        let desc = gpui::interned(&desc_text).unwrap_or(name);
         let opts = options_of(&cmd);
         let cmd_id = FIRST_EQUICORD_ID + (added % MAX_EQUICORD_COMMANDS) as u8;
         combined.push(BuiltInCommand {

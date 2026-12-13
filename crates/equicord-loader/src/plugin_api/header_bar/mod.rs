@@ -142,8 +142,9 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
             Button::Js(entry) => entry,
         };
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let owner = gpui::intern(entry.owner.clone());
-            let id = gpui::intern(entry.id.clone());
+            let Ok((owner, id)) = entry.interned_owner_and_id() else {
+                continue;
+            };
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 g,
                 "header_bar",
@@ -154,7 +155,9 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
             row = g.child(row, rendered);
             continue;
         }
-        let arg = gpui::intern(format!("header_bar\x1f{}\x1f{}", entry.owner, entry.id));
+        let Ok(arg) = gpui::interned(&format!("header_bar\x1f{}\x1f{}", entry.owner, entry.id)) else {
+            continue;
+        };
         let icon = g.valid_icon(&entry.meta);
         let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
         let disabled = entry.meta["disabled"].as_bool().unwrap_or(false);

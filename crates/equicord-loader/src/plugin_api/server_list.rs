@@ -747,9 +747,12 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
     }
 
     for entry in &entries {
-        let owner = gpui::intern(entry.owner.clone());
-        let id = gpui::intern(entry.id.clone());
-        let arg = gpui::intern(format!("server_list\x1f{owner}\x1f{id}"));
+        let Ok((owner, id)) = entry.interned_owner_and_id() else {
+            continue;
+        };
+        let Ok(arg) = gpui::interned(&format!("server_list\x1f{owner}\x1f{id}")) else {
+            continue;
+        };
         let tooltip = match entry.meta["tooltip"].as_str().map(str::trim) {
             Some(tooltip) if !tooltip.is_empty() => tooltip.to_owned(),
             _ => short_label(entry, 100),
@@ -771,13 +774,15 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                 images.insert(url.to_owned(), None);
                 let url = url.to_owned();
                 std::thread::spawn(move || {
+                    let mut hasher = DefaultHasher::new();
+                    url.hash(&mut hasher);
+                    let Ok(asset) = gpui::interned_asset(&format!("equicord/server_list/{:x}", hasher.finish())) else {
+                        return;
+                    };
                     let Some(bytes) = crate::plugin_api::badges::recognition::download(&url) else {
                         crate::log(&format!("server_list: could not download {url}"));
                         return;
                     };
-                    let mut hasher = DefaultHasher::new();
-                    url.hash(&mut hasher);
-                    let asset = gpui::intern(format!("equicord/server_list/{:x}", hasher.finish()));
                     crate::components::artwork::add(asset, Vec::leak(bytes));
                     IMAGES
                         .lock()

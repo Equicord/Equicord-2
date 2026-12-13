@@ -1140,7 +1140,6 @@ impl Image {
         self.refs(Reference::Indirect, slot)
     }
 
-    #[allow(dead_code)]
     pub fn calls_in(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
         self.branches(start, end, Callees::DIRECT)
     }

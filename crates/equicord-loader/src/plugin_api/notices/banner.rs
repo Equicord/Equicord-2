@@ -52,11 +52,14 @@ fn entry(image: &Image) -> Result<usize, String> {
     Ok(target)
 }
 
-fn on_notice_action(id: &'static str) {
+const NOTICE_ACTION_ID: &str = "equicord-notice-action";
+const NOTICE_DISMISS_ID: &str = "equicord-notice-dismiss";
+
+fn on_notice_action(id: &str) {
     crate::plugin_api::notices::trigger_action(id);
 }
 
-fn on_notice_dismiss(id: &'static str) {
+fn on_notice_dismiss(id: &str) {
     crate::plugin_api::notices::dismiss(id);
 }
 
@@ -101,25 +104,27 @@ fn notice_bar(notice: &crate::plugin_api::notices::Notice) -> Div {
     });
     let bar = g.child(bar, msg);
 
-    let bar = match gpui::interned(&notice.id) {
-        Ok(action_id) => g.button_for_with(bar, action_id, action_label, 1, 0, false, on_notice_action),
-        Err(_) => bar,
-    };
-    let Ok(dismiss_id) = gpui::interned(&format!("dismiss:{}", notice.id)) else {
-        return bar;
-    };
-
-    let close = g.slot_icon_button(
-        dismiss_id,
-        "Dismiss",
-        "icons/XSmall.svg",
-        24.0,
-        16.0,
-        4.0,
-        [0.0, 0.0, 1.0, 0.7],
-        [0.0, 0.0, 1.0, 1.0],
+    let bar = g.button_for_icon_owned(
+        bar,
+        NOTICE_ACTION_ID,
+        &notice.id,
+        action_label,
+        1,
+        0,
         None,
-        on_notice_dismiss_arg,
+        on_notice_action,
+    );
+
+    let glyph = g.hover_icon("icons/XSmall.svg", 16.0, [0.0, 0.0, 1.0, 0.7], [0.0, 0.0, 1.0, 1.0]);
+    let close = g.slot_glyph_button_owned(
+        NOTICE_DISMISS_ID,
+        &notice.id,
+        "Dismiss",
+        glyph,
+        24.0,
+        4.0,
+        None,
+        on_notice_dismiss,
     );
     let corner = g.style(g.div(), |style| {
         style.put(style.layout.position, 1u8);
@@ -154,11 +159,6 @@ extern "C" fn frame_notices_post(out: *mut FrameNotices) {
     Gpui.into_any(bar, notices.ptr.cast());
     notices.len = 1;
     notices.shown = true;
-}
-
-fn on_notice_dismiss_arg(arg: &'static str) {
-    let id = arg.strip_prefix("dismiss:").unwrap_or(arg);
-    on_notice_dismiss(id);
 }
 
 #[cfg(target_arch = "aarch64")]

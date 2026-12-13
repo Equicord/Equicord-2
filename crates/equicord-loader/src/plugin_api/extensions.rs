@@ -349,6 +349,7 @@ mod tests {
 
     impl Drop for Registered {
         fn drop(&mut self) {
+            set_hidden("chat_button", self.0, "silent-btn", false);
             clear_owner(self.0);
         }
     }

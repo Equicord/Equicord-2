@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use crate::api::settings_model::{self, Choices, Literal, Setting};
 use crate::api::styles;
-use crate::components::gpui::{Div, Gpui, MENU_SURFACE, MenuMark, intern};
+use crate::components::gpui::{Div, Gpui, MENU_SURFACE, MenuMark, interned};
 use crate::components::settings::tabs::{plugins as plugin_settings, themes as theme_settings};
 use crate::plugin_api::header_bar::registry::{HeaderBarButton, HeaderBarButtonData};
 use crate::plugin_api::notifications;
@@ -191,15 +191,10 @@ fn actions(g: &Gpui, mut body: Div, plugin: &Plugin) -> Div {
         .map(|action| action.label)
         .chain(bridge_labels.iter().copied());
     for label in labels {
-        body = row(
-            g,
-            body,
-            intern(format!("{}:{label}", plugin.name)),
-            label,
-            MenuMark::None,
-            false,
-            run_action,
-        );
+        let Ok(id) = interned(&format!("{}:{label}", plugin.name)) else {
+            continue;
+        };
+        body = row(g, body, id, label, MenuMark::None, false, run_action);
     }
     body
 }
@@ -242,7 +237,9 @@ fn theme_menu(g: &Gpui) -> Div {
         body = g.child(body, separator(g));
     }
     for file in list {
-        let file = intern(file);
+        let Ok(file) = interned(&file) else {
+            continue;
+        };
         body = row(
             g,
             body,
@@ -281,12 +278,9 @@ fn notification_log(g: &Gpui, _: &'static str) -> Div {
     let mut log = g.stack(8.0);
     for entry in entries {
         let title = entry["title"].as_str().unwrap_or("");
-        let mut card = g.child(
-            g.card(4.0, 10.0, MENU_SURFACE, true),
-            g.text(intern(title.to_owned()), 14.0, 600.0, TEXT),
-        );
+        let mut card = g.child(g.card(4.0, 10.0, MENU_SURFACE, true), g.text(title, 14.0, 600.0, TEXT));
         if let Some(body) = entry["body"].as_str().filter(|body| !body.is_empty()) {
-            card = g.child(card, g.text(intern(body.to_owned()), 13.0, 0.0, MUTED));
+            card = g.child(card, g.text(body, 13.0, 0.0, MUTED));
         }
         log = g.child(log, card);
     }
@@ -385,14 +379,11 @@ fn plugin_menu(g: &Gpui, enabled: &[&'static Plugin], selected: Option<&str>) ->
             let row = index as f32 * ROW_HEIGHT + g.menu_scroll_offset(PLUGIN_ROWS);
             target = Some((*plugin, header_height + row.clamp(0.0, list_height - ROW_HEIGHT)));
         }
+        let Ok(id) = interned(&format!("toolbox-plugin:{}", plugin.name)) else {
+            continue;
+        };
         let submenu = has_inline_settings.then_some((expanded, (|name| go(Page::Settings(name))) as fn(&'static str)));
-        let item = g.menu_modal_row(
-            intern(format!("toolbox-plugin:{}", plugin.name)),
-            plugin.name,
-            plugin.name,
-            open_settings,
-            submenu,
-        );
+        let item = g.menu_modal_row(id, plugin.name, plugin.name, open_settings, submenu);
         list = g.child(list, item);
     }
     PluginMenu {
@@ -431,10 +422,13 @@ fn plugin_menu_settings(g: &Gpui, plugin: &Plugin, selected: Option<&str>) -> (D
             let mut options = g.stack(0.0);
             let value = setting.value();
             for (index, choice) in setting.choices.list().iter().enumerate() {
+                let Ok(id) = interned(&format!("{} {index}", setting.key)) else {
+                    continue;
+                };
                 options = row(
                     g,
                     options,
-                    intern(format!("{} {index}", setting.key)),
+                    id,
                     choice.label,
                     MenuMark::Radio(choice.value.is(&value)),
                     false,
@@ -538,10 +532,13 @@ fn menu(g: &Gpui) -> Div {
             if selected {
                 action_submenu = Some((*plugin, actions_start + index as f32 * ROW_HEIGHT));
             }
+            let Ok(id) = interned(&format!("toolbox-action-group:{}", plugin.name)) else {
+                continue;
+            };
             main = g.child(
                 main,
                 g.menu_modal_row(
-                    intern(format!("toolbox-action-group:{}", plugin.name)),
+                    id,
                     plugin.name,
                     plugin.name,
                     open_settings,

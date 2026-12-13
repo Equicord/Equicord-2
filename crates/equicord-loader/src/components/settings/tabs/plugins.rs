@@ -15,7 +15,7 @@ use crate::api::{rest, users};
 use crate::bridge;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::artwork;
-use crate::components::gpui::{Ask, Choice, Div, Gpui, MODAL_SIZE_MD, intern, open_custom_view_modal};
+use crate::components::gpui::{Ask, Choice, Div, Gpui, MODAL_SIZE_MD, intern, interned, open_custom_view_modal};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::gpui::{ViewRefusal, redraw_view};
 use crate::patches::relaunch;
@@ -650,14 +650,14 @@ fn is_vencord_plugin(name: &str) -> bool {
 }
 
 struct CardMeta {
-    info_id: &'static str,
+    info_id: Option<&'static str>,
     #[cfg(any(windows, target_os = "macos"))]
     source_badge: &'static str,
     has_settings: bool,
-    enabled_key: &'static str,
-    name_lower: &'static str,
-    acronym_lower: &'static str,
-    desc_lower: &'static str,
+    enabled_key: String,
+    name_lower: String,
+    acronym_lower: String,
+    desc_lower: String,
 }
 
 static CARD_META_CACHE: RwLock<Option<HashMap<usize, &'static CardMeta>>> = RwLock::new(None);
@@ -681,14 +681,14 @@ fn build_card_meta(plugin: &'static Plugin) -> &'static CardMeta {
         artwork::EQUICORD_BADGE
     };
     Box::leak(Box::new(CardMeta {
-        info_id: intern(format!("{}-info", plugin.name)),
+        info_id: interned(&format!("{}-info", plugin.name)),
         #[cfg(any(windows, target_os = "macos"))]
         source_badge,
         has_settings: plugin.settings.iter().any(|setting| !setting.hidden),
-        enabled_key: intern(plugin.key()),
-        name_lower: intern(plugin.name.to_lowercase()),
-        acronym_lower: intern(acronym),
-        desc_lower: intern(plugin.description.to_lowercase()),
+        enabled_key: plugin.key(),
+        name_lower: plugin.name.to_lowercase(),
+        acronym_lower: acronym,
+        desc_lower: plugin.description.to_lowercase(),
     }))
 }
 
@@ -783,12 +783,14 @@ fn card_fast(g: &Gpui, plugin: &'static Plugin, meta: &'static CardMeta, enabled
         ICON,
         TEXT,
     );
-    let button = g.modal_button(|| g.div(), meta.info_id, plugin.name, modal);
-    let button = if button.is_none() && !meta.has_settings {
-        g.info_button(|| g.div(), meta.info_id, plugin.name, info)
-    } else {
-        button
-    };
+    let button = meta.info_id.and_then(|info_id| {
+        let button = g.modal_button(|| g.div(), info_id, plugin.name, modal);
+        if button.is_none() && !meta.has_settings {
+            g.info_button(|| g.div(), info_id, plugin.name, info)
+        } else {
+            button
+        }
+    });
     let icon = match button {
         Some(button) => overlay(g, button, icon),
         None => icon,
@@ -869,7 +871,7 @@ pub(crate) fn plugin_cards_grid(g: &Gpui, plugins: &[&'static Plugin], header_of
         plugins
             .iter()
             .zip(metas.iter())
-            .map(|(p, m)| plugins::resolve_enabled(p.required, p.enabled_by_default, store.get(m.enabled_key)))
+            .map(|(p, m)| plugins::resolve_enabled(p.required, p.enabled_by_default, store.get(&m.enabled_key)))
             .collect::<Vec<bool>>()
     });
     let total_rows = plugins.len().div_ceil(2);
@@ -1991,7 +1993,7 @@ pub fn render(g: &Gpui) -> Div {
         let flags: Vec<bool> = plugins
             .iter()
             .zip(metas.iter())
-            .map(|(p, m)| plugins::resolve_enabled(p.required, p.enabled_by_default, store.get(m.enabled_key)))
+            .map(|(p, m)| plugins::resolve_enabled(p.required, p.enabled_by_default, store.get(&m.enabled_key)))
             .collect();
         let favs: HashSet<String> = store
             .get(FAVORITES_KEY)

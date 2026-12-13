@@ -1,3 +1,4 @@
+mod intern;
 pub(crate) mod locate;
 pub(crate) mod menu_navigation;
 mod modal;
@@ -13,6 +14,7 @@ use crate::components::artwork;
 use crate::utils::arm64::{self, Addressing, Ins};
 use crate::utils::image::{Image, Survivors, choose};
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
+pub use intern::{intern, interned, interned_asset};
 use locate::{BASICS, Basics, Builders, PREPARED, RasterArg, Style};
 #[cfg(target_arch = "x86_64")]
 pub use locate::{SectionView, abi};
@@ -2090,20 +2092,6 @@ fn controls(image: &Image, basics: &Basics) -> Result<Controls, String> {
     })
 }
 
-pub fn intern(text: String) -> &'static str {
-    static TEXTS: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
-    let mut texts = TEXTS.lock().unwrap_or_else(|error| error.into_inner());
-    let texts = texts.get_or_insert_default();
-    match texts.get(text.as_str()) {
-        Some(text) => text,
-        None => {
-            let text: &'static str = Box::leak(text.into_boxed_str());
-            texts.insert(text);
-            text
-        }
-    }
-}
-
 pub struct Gpui;
 
 pub(crate) fn redraw_workspace() {
@@ -2880,7 +2868,7 @@ impl Gpui {
     pub fn valid_icon(&self, meta: &serde_json::Value) -> Option<&'static str> {
         let path = meta["icon"].as_str().filter(|path| self.has_icon(path))?;
         let known = ICON_SET.get().and_then(|set| set.get(path));
-        Some(known.map_or_else(|| intern(path.to_owned()), String::as_str))
+        known.map(String::as_str).or_else(|| interned_asset(path))
     }
 
     /// Resolve Discord-native HSLA `(base, hover, optional_bg)` colors from plugin slot metadata

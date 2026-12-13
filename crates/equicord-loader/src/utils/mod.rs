@@ -3,6 +3,7 @@ pub mod arm64;
 pub mod fnv;
 pub mod hook;
 pub mod image;
+pub mod intern;
 #[cfg(test)]
 pub mod pins;
 pub mod sys;

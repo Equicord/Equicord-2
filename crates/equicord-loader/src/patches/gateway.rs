@@ -14,7 +14,7 @@ use crate::log;
 use crate::utils::arguments::{self, Abi};
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
-use crate::utils::image::Image;
+use crate::utils::image::{Bounded, Image};
 
 type Handle = extern "C-unwind" fn(*mut u8, *mut u8, *const [usize; 2], *const usize, u64, *mut u8) -> *mut u8;
 #[cfg(not(target_arch = "aarch64"))]
@@ -38,6 +38,7 @@ type DropCommand = extern "C-unwind" fn(*mut [usize; 12]);
 
 const ARGUMENTS: usize = 6;
 const LOCAL_WAKE: u64 = 500;
+const PUSH_CALLERS_MAX: u32 = 64;
 // The handler's errors are 0x8000000000000000 and up, with the kind in the low byte.
 const ERROR: u64 = 1 << 63;
 const ACTION_SEND_TAG: usize = 2;
@@ -709,7 +710,10 @@ fn wake(image: &Image, frame: usize) -> Result<Wake, String> {
     pushes.dedup();
     let callers: Vec<Vec<usize>> = pushes
         .into_iter()
-        .map(|push| starts(image, image.call_refs(push)))
+        .filter_map(|push| match image.call_refs_within(push, PUSH_CALLERS_MAX) {
+            Bounded::Within(sites) => Some(starts(image, sites)),
+            Bounded::Over => None,
+        })
         .collect();
     let ticks_with = |count: usize| {
         let mut ticks: Vec<usize> = callers
@@ -897,7 +901,7 @@ fn commands(image: &Image, (cmd_start, cmd_end): (usize, usize)) -> Result<Comma
     };
     let mut sends: Vec<usize> = callees(wrapper)
         .into_iter()
-        .filter(|&target| start_of(target).is_some() && image.callers(target).len() == 1)
+        .filter(|&target| start_of(target).is_some() && image.only_caller(target).is_some())
         .collect();
     sends.sort_unstable();
     sends.dedup();

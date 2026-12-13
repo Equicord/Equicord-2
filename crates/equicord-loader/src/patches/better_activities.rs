@@ -491,10 +491,7 @@ unsafe fn draw(native: &Targets, status: *mut Child, icons: &[Icon], hide_text: 
         let mut list = native.styled(native.line(3.0 * scale), |style| style.flex_shrink(0.0));
         for icon in icons {
             list = match icon {
-                Icon::Picture(url) => {
-                    let url = SharedString::new(gpui::intern(url.clone()));
-                    native.push_picture(list, &url, size * scale)
-                }
+                Icon::Picture(url) => native.push_picture(list, &SharedString::owned(url), size * scale),
                 Icon::Native(name, color) => {
                     let Some(id) = Gpui::icon_id(name) else {
                         continue;

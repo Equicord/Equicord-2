@@ -13,7 +13,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, Register};
 use serde_json::{Value, json};
 
 use crate::{
-    components::gpui::{self, Div, Gpui, intern},
+    components::gpui::{self, Div, Gpui, interned},
     plugin_api::extensions::{self, ExtensionEntry},
     utils::{
         arguments,
@@ -753,7 +753,7 @@ fn tile_gap(kind: &str) -> f32 {
 fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
     let size = tile_size(kind);
     let Some(id) = entry["id"].as_str() else { return g.div() };
-    let name = intern(entry["label"].as_str().unwrap_or("Saved item").to_owned());
+    let name = entry["label"].as_str().unwrap_or("Saved item");
     let media_size = if kind == "emoji" { 32.0 } else { size };
     let key = index as u64 + 1;
     let row = g.style(g.flex(g.div()), |s| {
@@ -786,9 +786,9 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
                 if path.ends_with(".gif") || path.ends_with(".webp") {
                     refresh_gallery();
                 }
-                g.animated_cover_image(intern(src.to_owned()), size, 5.0, hasher.finish())
+                g.animated_cover_image(src, size, 5.0, hasher.finish())
             }
-            Some(src) => g.image(intern(src.to_owned()), media_size),
+            Some(src) => g.image(src, media_size),
             None => g.text(name, if kind == "emoji" { media_size } else { 11.0 }, 500.0, TEXT),
         }
     });
@@ -841,7 +841,9 @@ fn content(g: &Gpui, extension: &ExtensionEntry) -> Div {
     let mut toggles = g.style(g.flex(g.div()), |s| s.px::<2>(s.layout.gap, 6.0));
     for (index, (_, label)) in GROUPS.iter().enumerate() {
         let selected = filters & (1 << index) != 0;
-        let action = intern(format!("filter:{index}"));
+        let Ok(action) = interned(&format!("filter:{index}")) else {
+            continue;
+        };
         let color = if selected { [0.65, 0.72, 0.61, 1.0] } else { MUTED };
         let mut box_view = g.style(g.flex(g.div()), |s| {
             s.px::<2>(s.layout.size, 14.0);
@@ -999,7 +1001,7 @@ unsafe extern "C-unwind" fn render_tabs(out: *mut [u64; 4], row: *mut Div) -> *m
         .then(|| extensions::visible_for_slot(SLOT).into_iter().next())
         .flatten();
     if let Some(entry) = extension {
-        let label = intern(entry.meta["label"].as_str().unwrap_or("Favourite Anything").to_owned());
+        let label = entry.meta["label"].as_str().unwrap_or("Favourite Anything");
         // SAFETY: this conversion consumes the caller's completed navigation Div.
         let parent = unsafe { row.read() };
         let g = Gpui;

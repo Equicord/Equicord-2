@@ -3516,9 +3516,38 @@ mod native {
             unsafe { (*(bytes.vtable as *const [usize; 5]))[at] }
         }
 
-        fn shared(text: &[u8]) -> (SharedBody, Weak<Body>) {
+        thread_local! {
+            static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+
+        impl Drop for Body {
+            fn drop(&mut self) {
+                DROPPED.with(|dropped| dropped.set(dropped.get() + 1));
+            }
+        }
+
+        struct Watch {
+            body: Weak<Body>,
+            dropped_before: usize,
+        }
+
+        impl Watch {
+            fn holds(&self, references: usize, drops: usize) {
+                assert_eq!(self.body.strong_count(), references, "counted references");
+                assert_eq!(
+                    DROPPED.with(|dropped| dropped.get()) - self.dropped_before,
+                    drops,
+                    "payload drops"
+                );
+            }
+        }
+
+        fn shared(text: &[u8]) -> (SharedBody, Watch) {
             let body = SharedBody::new(text.to_vec(), vtable());
-            let watch = Arc::downgrade(&body.0);
+            let watch = Watch {
+                body: Arc::downgrade(&body.0),
+                dropped_before: DROPPED.with(|dropped| dropped.get()),
+            };
             (body, watch)
         }
 
@@ -3539,23 +3568,33 @@ mod native {
         }
 
         fn read(bytes: RawBytes) -> Vec<u8> {
-            // SAFETY: the caller holds a counted reference, so the bytes are alive.
+            // SAFETY: the caller checked a counted reference is still held, so the bytes are alive.
             unsafe { std::slice::from_raw_parts(bytes.ptr as *const u8, bytes.len).to_vec() }
         }
 
         #[test]
-        fn a_clone_phoenix_made_keeps_the_body_alive_after_its_owner_is_dropped() {
+        fn a_body_and_its_clone_free_the_payload_once_whichever_is_dropped_last() {
             let text = br#"{"timestamp":7}"#;
-            let (body, watch) = shared(text);
-            let lent = body.lent();
-            assert_eq!(lent.vtable, vtable() as *const BodyVtable as usize);
-            let clone = phoenix_clone(lent);
-            assert_eq!(clone, lent);
-            drop(body);
-            assert!(watch.upgrade().is_some());
-            assert_eq!(read(clone), text);
-            phoenix_drop(clone);
-            assert!(watch.upgrade().is_none());
+            for owner_first in [true, false] {
+                let (body, watch) = shared(text);
+                let lent = body.lent();
+                assert_eq!(lent.vtable, vtable() as *const BodyVtable as usize);
+                let clone = phoenix_clone(lent);
+                assert_eq!(clone, lent);
+                watch.holds(2, 0);
+                if owner_first {
+                    drop(body);
+                    watch.holds(1, 0);
+                    assert_eq!(read(clone), text);
+                    phoenix_drop(clone);
+                } else {
+                    phoenix_drop(clone);
+                    watch.holds(1, 0);
+                    assert_eq!(read(lent), text);
+                    drop(body);
+                }
+                watch.holds(0, 1);
+            }
         }
 
         #[test]
@@ -3564,7 +3603,7 @@ mod native {
             let (body, watch) = shared(text);
             let into_vec = phoenix_clone(body.lent());
             let into_mut = phoenix_clone(body.lent());
-            assert_eq!(watch.strong_count(), 3);
+            watch.holds(3, 0);
             // SAFETY: entry 1 is into_vec_body and the Bytes holds one counted reference, which it consumes.
             let HostVec([capacity, ptr, len]) = unsafe {
                 let into: IntoVecFn = std::mem::transmute(entry(into_vec, 1));
@@ -3572,7 +3611,7 @@ mod native {
             };
             assert_ne!(ptr, into_vec.ptr);
             assert_eq!(copied(capacity, ptr, len), text);
-            assert_eq!(watch.strong_count(), 2);
+            watch.holds(2, 0);
             // SAFETY: entry 2 is into_mut_body and the Bytes holds one counted reference, which it consumes.
             let HostBytesMut([ptr, len, capacity, data]) = unsafe {
                 let into: IntoMutFn = std::mem::transmute(entry(into_mut, 2));
@@ -3580,31 +3619,36 @@ mod native {
             };
             assert_eq!(data, 0x5150);
             assert_eq!(copied(capacity, ptr, len), text);
-            assert_eq!(watch.strong_count(), 1);
+            watch.holds(1, 0);
             drop(body);
-            assert_eq!(watch.strong_count(), 0);
+            watch.holds(0, 1);
         }
 
         #[test]
         fn a_body_with_no_clone_is_freed_with_its_owner() {
             let (body, watch) = shared(b"{}");
+            watch.holds(1, 0);
             drop(body);
-            assert!(watch.upgrade().is_none());
+            watch.holds(0, 1);
         }
 
         #[test]
-        fn a_body_handed_to_phoenix_is_freed_by_phoenixs_last_drop() {
-            let (body, watch) = shared(br#"{"username":"prism"}"#);
-            let owned = body.into_bytes();
-            let clone = phoenix_clone(owned);
-            phoenix_drop(owned);
-            assert!(watch.upgrade().is_some());
-            phoenix_drop(clone);
-            assert!(watch.upgrade().is_none());
+        fn a_body_handed_to_phoenix_is_freed_by_phoenixs_last_drop_in_either_order() {
+            for handed_first in [true, false] {
+                let (body, watch) = shared(br#"{"username":"prism"}"#);
+                let owned = body.into_bytes();
+                let clone = phoenix_clone(owned);
+                watch.holds(2, 0);
+                let [first, last] = if handed_first { [owned, clone] } else { [clone, owned] };
+                phoenix_drop(first);
+                watch.holds(1, 0);
+                phoenix_drop(last);
+                watch.holds(0, 1);
+            }
         }
 
         #[test]
-        fn phoenix_dropping_a_request_frees_its_body_once_no_clone_is_left() {
+        fn a_request_keeps_its_body_until_phoenix_drops_it_and_its_clones_are_gone() {
             static LAYOUT: OnceLock<Layout> = OnceLock::new();
             let layout = LAYOUT.get_or_init(|| Layout {
                 size: 0,
@@ -3615,9 +3659,11 @@ mod native {
                 headers: 0,
                 flags: 0,
             });
-            for cloned in [false, true] {
-                let (body, watch) = shared(br#"{"content":"made-up message"}"#);
-                let clone = cloned.then(|| phoenix_clone(body.lent()));
+            let text = br#"{"content":"made-up message"}"#;
+            for clones in [0, 2] {
+                let (body, watch) = shared(text);
+                let lent = body.lent();
+                let cloned: Vec<RawBytes> = (0..clones).map(|_| phoenix_clone(lent)).collect();
                 let settled = Arc::new(AtomicBool::new(false));
                 let seen = settled.clone();
                 let request = Box::into_raw(Box::new(Request {
@@ -3635,14 +3681,17 @@ mod native {
                         seen.store(true, std::sync::atomic::Ordering::Release);
                     })),
                 }));
+                watch.holds(1 + clones, 0);
+                assert_eq!(read(lent), text);
                 // SAFETY: the request was boxed here and never handed to Phoenix, so this is its only drop.
                 unsafe { drop_request(request) };
                 assert!(settled.load(std::sync::atomic::Ordering::Acquire));
-                assert_eq!(watch.upgrade().is_some(), cloned);
-                if let Some(clone) = clone {
+                watch.holds(clones, usize::from(clones == 0));
+                for (left, clone) in cloned.into_iter().enumerate().rev() {
                     phoenix_drop(clone);
+                    watch.holds(left, usize::from(left == 0));
                 }
-                assert!(watch.upgrade().is_none());
+                watch.holds(0, 1);
             }
         }
     }

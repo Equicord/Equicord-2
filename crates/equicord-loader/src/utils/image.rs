@@ -2458,7 +2458,7 @@ mod tests {
         put(0xbc, &16u32.to_le_bytes());
         put(0xc0, &0x2000u32.to_le_bytes());
         put(0xc4, &16u32.to_le_bytes());
-        put(0x2000, &[0x80, 0x20, 0x80, 0x02, 0x80, 0x02, 0x80, 0x02, 0]);
+        put(0x2000, &[0x80, 0x20, 0x80, 0x02, 0x80, 0x02, 0x80, 0x02, 0x80, 0x06, 0]);
         put(0x1000, &arm64_branch(0x1000, 0x1100, BL));
         put(0x1004, &arm64_branch(0x1004, 0x1200, BL));
         put(0x1008, &arm64_branch(0x1008, 0x1004, B));
@@ -2472,6 +2472,11 @@ mod tests {
         put(0x1304, &arm64_branch(0x1304, 0x1500, B));
         put(0x1308, &arm64_branch(0x1308, 0x1200, BL));
         put(0x130c, &RET.to_le_bytes());
+        put(0x1600, &arm64_branch(0x1600, 0x1200, BL));
+        put(0x1604, &arm64_branch(0x1604, 0x1600, B));
+        put(0x1608, &arm64_branch(0x1608, 0x1300, BL));
+        put(0x160c, &arm64_branch(0x160c, 0x1200, BL));
+        put(0x1610, &RET.to_le_bytes());
         memory
     }
 
@@ -2528,6 +2533,12 @@ mod tests {
         );
         assert_eq!(image.callees(exit, before_exit), [base + 0x1100]);
         assert_eq!(image.callees(start, before_exit), [base + 0x1100, base + 0x1200]);
+        let inner_jump = base + 0x1600;
+        assert_eq!(image.function_bounds(inner_jump), Some((inner_jump, base + 0x1614)));
+        assert_eq!(
+            image.callees(inner_jump, before_exit),
+            [base + 0x1200, base + 0x1300, base + 0x1200]
+        );
         let through_thunks = Callees {
             arm64: Arm64Rule {
                 thunks: Arm64Thunks::LookedThrough,
@@ -2555,6 +2566,19 @@ mod tests {
                 base + 0x1500,
                 base + 0x1200
             ]
+        );
+        assert_eq!(
+            image.branches_of(inner_jump, through_small),
+            at(&[
+                (0x1600, 0x1200),
+                (0x1600, 0x1500),
+                (0x1608, 0x1300),
+                (0x1608, 0x1100),
+                (0x1608, 0x1500),
+                (0x1608, 0x1200),
+                (0x160c, 0x1200),
+                (0x160c, 0x1500)
+            ])
         );
     }
 

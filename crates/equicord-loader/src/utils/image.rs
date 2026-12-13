@@ -758,27 +758,35 @@ impl Image {
             }),
             Query::CallsOver(target, _) => self.holds(&Query::Call(*target), at),
             Query::CallersOver(target, _) => {
-                self.holds(&Query::Call(*target), at) || self.calls_through_slot(at, self.base + *target as usize)
+                self.holds(&Query::Call(*target), at)
+                    || self
+                        .slot_branch(at, Branch::Call)
+                        .is_some_and(|slot| self.is_pointer_slot(slot, self.base + *target as usize))
             }
         }
     }
 
-    fn calls_through_slot(&self, at: usize, target: usize) -> bool {
-        let inside = |range: (usize, usize), at: usize, len: usize| {
-            self.base + range.0 <= at && at.saturating_add(len) <= self.base + range.1
-        };
-        let Some(code) = self
-            .read(at, 6)
-            .filter(|code| !self.arm64 && code[..2] == [0xFF, 0x15])
-            .filter(|_| self.code.is_some_and(|code| inside(code, at, 6)))
-        else {
-            return false;
-        };
-        let slot = (at + 6).wrapping_add(i32::from_le_bytes([code[2], code[3], code[4], code[5]]) as usize);
+    fn inside(&self, (start, end): (usize, usize), at: usize, len: usize) -> bool {
+        self.base + start <= at && at.saturating_add(len) <= self.base + end
+    }
+
+    fn is_pointer_slot(&self, slot: usize, target: usize) -> bool {
         slot.is_multiple_of(8)
-            && self.literals.iter().any(|&literals| inside(literals, slot, 8))
-            && !self.code.is_some_and(|code| inside(code, slot, 1))
+            && self.literals.iter().any(|&literals| self.inside(literals, slot, 8))
+            && !self.code.is_some_and(|code| self.inside(code, slot, 1))
             && self.read_uint(slot, 8) == Some(target)
+    }
+
+    fn slot_branch(&self, site: usize, branch: Branch) -> Option<usize> {
+        let code = self
+            .read(site, 6)
+            .filter(|_| !self.arm64 && self.code.is_some_and(|code| self.inside(code, site, 6)))?;
+        let opcode_matches = match branch {
+            Branch::Call => code[1] == 0x15,
+            Branch::CallOrJump => matches!(code[1], 0x15 | 0x25),
+        };
+        (code[0] == 0xFF && opcode_matches)
+            .then(|| (site + 6).wrapping_add(i32::from_le_bytes([code[2], code[3], code[4], code[5]]) as usize))
     }
 
     fn recall(&self, query: &Query) -> Option<Vec<usize>> {
@@ -1100,10 +1108,9 @@ impl Image {
 
     #[allow(dead_code)]
     pub fn pointer_refs(&self, target: usize) -> Vec<usize> {
-        let code = self.code.map(|(start, end)| self.base + start..self.base + end);
         self.find(&target.to_le_bytes())
             .into_iter()
-            .filter(|&at| at % 8 == 0 && !code.as_ref().is_some_and(|code| code.contains(&at)))
+            .filter(|&at| self.is_pointer_slot(at, target))
             .collect()
     }
 
@@ -1472,10 +1479,7 @@ impl Image {
             .pointer_refs(target)
             .into_iter()
             .flat_map(|slot| self.indirect_refs(slot))
-            .filter(|&site| match branch {
-                Branch::Call => self.read(site, 2) == Some(&[0xFF, 0x15][..]),
-                Branch::CallOrJump => true,
-            })
+            .filter(|&site| self.slot_branch(site, branch).is_some())
             .collect();
         sites.sort_unstable();
         sites

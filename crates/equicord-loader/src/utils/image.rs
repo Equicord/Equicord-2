@@ -1427,14 +1427,12 @@ impl Image {
         callers
     }
 
-    #[allow(dead_code)]
     pub fn call_refs_within(&self, target: usize, limit: u32) -> Bounded {
         self.bounded(Query::CallsOver, target, limit, |max| {
             self.refs_where(Reference::Call, target, max, |_| true)
         })
     }
 
-    #[allow(dead_code)]
     pub fn callers_within(&self, target: usize, limit: u32) -> Bounded {
         self.bounded(Query::CallersOver, target, limit, |max| {
             let mut sites = self.refs_where(Reference::Call, target, max, |_| true);
@@ -1443,7 +1441,6 @@ impl Image {
         })
     }
 
-    #[allow(dead_code)]
     pub fn only_caller(&self, target: usize) -> Option<usize> {
         match self.callers_within(target, 1) {
             Bounded::Within(sites) => sites.first().copied(),

@@ -10,7 +10,6 @@ pub mod users;
 /// GPUI's `SharedString`. A tag below `STATIC_TAG` is the length of text stored inline, `STATIC_TAG` marks a
 /// `&'static str` and `ARC_TAG` an `Arc<str>`.
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct SharedString {
     tag: u64,
     ptr: *const u8,

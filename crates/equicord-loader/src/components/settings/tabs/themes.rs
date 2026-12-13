@@ -156,7 +156,7 @@ fn row(g: &Gpui, gap: f32, justify: u8) -> Div {
 }
 
 fn heading(g: &Gpui, title: &'static str, description: &'static str) -> Div {
-    g.text_block(&SharedString::new(title), &SharedString::new(description))
+    g.text_block(SharedString::new(title), SharedString::new(description))
 }
 
 fn theme_card(g: &Gpui, meta: &styles::ThemeMeta) -> Div {

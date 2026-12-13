@@ -541,8 +541,8 @@ pub fn render(g: &Gpui) -> Div {
     let page = g.child(
         g.stack(16.0),
         g.heading(
-            &SharedString::new("Update Preferences"),
-            &SharedString::new("Control how Equicord keeps itself up to date. You can choose to update automatically in the background or be notified when new updates are available."),
+            SharedString::new("Update Preferences"),
+            SharedString::new("Control how Equicord keeps itself up to date. You can choose to update automatically in the background or be notified when new updates are available."),
         ),
     );
     let page = g.child(
@@ -594,8 +594,8 @@ pub fn render(g: &Gpui) -> Div {
     let page = g.child(
         page,
         g.heading(
-            &SharedString::new("Repository"),
-            &SharedString::new(if cfg!(feature = "dev") {
+            SharedString::new("Repository"),
+            SharedString::new(if cfg!(feature = "dev") {
                 "This is the source checkout Equicord rebuilds from."
             } else {
                 "This is the GitHub repository where Equicord fetches updates from."
@@ -620,10 +620,7 @@ pub fn render(g: &Gpui) -> Div {
         State::Updated => "Successfully updated. Restart now to apply the changes?",
         State::Failed(_) => "Could not complete the update check.",
     };
-    let page = g.child(
-        page,
-        g.heading(&SharedString::new("Updates"), &SharedString::new(status)),
-    );
+    let page = g.child(page, g.heading(SharedString::new("Updates"), SharedString::new(status)));
     let page = if let State::Failed(message) = &state {
         let notice = g.rich_text(&[(message, None)], 14.0, RED, open_url);
         g.child(page, g.notice("icons/Warning.svg", RED, notice))

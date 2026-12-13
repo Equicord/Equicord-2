@@ -3030,10 +3030,10 @@ impl Gpui {
     }
 
     pub fn text(&self, text: &str, size: f32, weight: f32, color: [f32; 4]) -> Div {
-        self.text_shared(&SharedString::owned(text), size, weight, color)
+        self.text_shared(SharedString::owned(text), size, weight, color)
     }
 
-    pub fn text_shared(&self, text: &SharedString, size: f32, weight: f32, color: [f32; 4]) -> Div {
+    pub fn text_shared(&self, mut text: SharedString, size: f32, weight: f32, color: [f32; 4]) -> Div {
         let mut line = self.style(self.div(), |style| {
             style.px::<1>(style.layout.font_size, size);
             if weight > 0.0 {
@@ -3044,14 +3044,13 @@ impl Gpui {
             style.put(style.layout.text_color + 4, color);
         });
         let mut out = Div([0; 0x88]);
-        let mut child = *text;
         // SAFETY: the native builder appends the borrowed string element and moves the Div to out.
         unsafe {
             #[cfg(not(target_arch = "aarch64"))]
             {
                 let add: extern "C" fn(*mut u8, *mut u8, *mut SharedString) =
                     transmute(BASICS.get().unwrap().div_child_text);
-                add(out.0.as_mut_ptr(), line.0.as_mut_ptr(), &mut child);
+                add(out.0.as_mut_ptr(), line.0.as_mut_ptr(), &mut text);
             }
             #[cfg(target_arch = "aarch64")]
             arm64::call_sret(
@@ -3059,7 +3058,7 @@ impl Gpui {
                 out.0.as_mut_ptr(),
                 [
                     line.0.as_mut_ptr() as usize,
-                    &mut child as *mut SharedString as usize,
+                    &mut text as *mut SharedString as usize,
                     0,
                     0,
                     0,
@@ -3273,7 +3272,7 @@ impl Gpui {
         out
     }
 
-    pub fn text_block(&self, title: &SharedString, subtitle: &SharedString) -> Div {
+    pub fn text_block(&self, title: SharedString, subtitle: SharedString) -> Div {
         if !cfg!(windows) {
             let mut block = self.stack(4.0);
             block = self.child(block, self.text_shared(title, 16.0, 700.0, [0.0, 0.0, 1.0, 1.0]));
@@ -3287,15 +3286,15 @@ impl Gpui {
             {
                 let f: extern "C" fn(*mut u8, *const SharedString, *const SharedString) -> *mut u8 =
                     transmute(BASICS.get().unwrap().text_block);
-                f(out.0.as_mut_ptr(), title, subtitle);
+                f(out.0.as_mut_ptr(), &title, &subtitle);
             }
             #[cfg(target_arch = "aarch64")]
             arm64::call_sret(
                 BASICS.get().unwrap().text_block,
                 out.0.as_mut_ptr(),
                 [
-                    title as *const SharedString as usize,
-                    subtitle as *const SharedString as usize,
+                    &title as *const SharedString as usize,
+                    &subtitle as *const SharedString as usize,
                     0,
                     0,
                     0,

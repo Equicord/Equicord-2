@@ -630,7 +630,7 @@ impl Gpui {
         self.child(self.child(notice, icon), content)
     }
 
-    pub fn heading(&self, title: &super::SharedString, text: &super::SharedString) -> Div {
+    pub fn heading(&self, title: super::SharedString, text: super::SharedString) -> Div {
         let block = self.child(self.stack(4.0), self.text_shared(title, 16.0, 500.0, TEXT));
         self.child(block, self.text_shared(text, 14.0, 0.0, MUTED))
     }

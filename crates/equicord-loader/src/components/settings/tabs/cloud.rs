@@ -1065,7 +1065,7 @@ pub fn render(g: &Gpui) -> Div {
     let sync = authenticated && sync_on;
     let url = url();
     let direction = direction();
-    let heading = |title, text| g.heading(&SharedString::new(title), &SharedString::new(text));
+    let heading = |title, text| g.heading(SharedString::new(title), SharedString::new(text));
     let section = |page: Div, title, text| g.child(g.child(page, g.divider()), heading(title, text));
 
     let mut page = g.child(

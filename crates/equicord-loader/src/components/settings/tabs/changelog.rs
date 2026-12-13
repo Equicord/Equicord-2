@@ -432,7 +432,7 @@ pub fn render(g: &Gpui) -> Div {
         start();
     }
     let changes = lock().clone();
-    let heading = |title, text| g.heading(&SharedString::new(title), &SharedString::new(text));
+    let heading = |title, text| g.heading(SharedString::new(title), SharedString::new(text));
     let row = |justify: u8| {
         g.style(g.flex(g.div()), |style| {
             style.px::<2>(style.layout.gap, 8.0);

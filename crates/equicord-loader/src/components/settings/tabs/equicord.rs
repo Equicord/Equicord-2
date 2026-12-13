@@ -402,7 +402,7 @@ const LOG_LIMIT_CHOICES: [Choice; 6] = [
 ];
 
 pub fn render(g: &Gpui) -> Div {
-    let text = |title, description| g.heading(&SharedString::new(title), &SharedString::new(description));
+    let text = |title, description| g.heading(SharedString::new(title), SharedString::new(description));
     let flags = recognition::flags();
     let equicord_donor = flags & recognition::EQUICORD_DONOR != 0;
     let vencord_donor = flags & recognition::VENCORD_DONOR != 0;

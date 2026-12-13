@@ -213,7 +213,7 @@ fn dm_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
         None => {}
     }
     if let Some(text) = &decoration.text {
-        let text = g.text_shared(&SharedString::owned(text), FONT_SIZE, FONT_WEIGHT, decoration.color);
+        let text = g.text_shared(SharedString::owned(text), FONT_SIZE, FONT_WEIGHT, decoration.color);
         item = g.child(item, text);
     }
     if decoration.tooltip.is_some() || decoration.click.is_some() {

@@ -900,7 +900,7 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
         };
         if let Some((badge, width)) = badge {
             let text = parse_color(entry.meta["badgeTextColor"].as_str(), [0.0, 0.0, 1.0, 1.0]);
-            let badge = g.flex(g.text_shared(&badge, 11.0, 700.0, text));
+            let badge = g.flex(g.text_shared(badge, 11.0, 700.0, text));
             let color = parse_color(entry.meta["badgeColor"].as_str(), RED);
             let badge = g.style(badge, |style| {
                 style.put(style.layout.position, 1u8); // Absolute

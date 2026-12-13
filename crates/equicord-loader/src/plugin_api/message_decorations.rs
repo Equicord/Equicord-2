@@ -1240,8 +1240,8 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             let text_card = g.child(
                 text_card,
                 g.text_block(
-                    &gpui::SharedString::new("Media Hidden"),
-                    &ov.content.as_deref().filter(|s| !s.is_empty()).map_or_else(
+                    gpui::SharedString::new("Media Hidden"),
+                    ov.content.as_deref().filter(|s| !s.is_empty()).map_or_else(
                         || gpui::SharedString::new("Attachments and embeds hidden locally by HideMedia."),
                         gpui::SharedString::owned,
                     ),
@@ -1274,7 +1274,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 let card = g.card(2.0, 8.0, [0.64, 0.08, 0.16, 0.72], true);
                 let card = g.child(
                     card,
-                    g.text_block(&gpui::SharedString::owned(title), &gpui::SharedString::owned(body)),
+                    g.text_block(gpui::SharedString::owned(title), gpui::SharedString::owned(body)),
                 );
                 wrap = g.child(wrap, card);
                 outer = g.child(outer, wrap);

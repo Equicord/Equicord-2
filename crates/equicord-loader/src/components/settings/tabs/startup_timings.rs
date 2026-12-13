@@ -363,7 +363,7 @@ pub fn render(g: &Gpui) -> Div {
             })
             .clone()
     };
-    let heading = g.heading(&SharedString::new("Startup Timings"), &SharedString::new(summary));
+    let heading = g.heading(SharedString::new("Startup Timings"), SharedString::new(summary));
     let mut actions = g.style(g.flex(g.div()), |style| {
         style.px::<2>(style.layout.gap, 8.0);
         style.put(style.layout.align_items, CENTER);

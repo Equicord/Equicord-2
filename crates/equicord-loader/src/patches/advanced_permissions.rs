@@ -279,7 +279,7 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
     let svl_calls = image.callees(simple_view_layout, OUTSIDE_DIRECT_AND_SLOT_CALLS);
     let ah_calls = image.callees(advanced_header, OUTSIDE_DIRECT_AND_SLOT_CALLS);
     // Newer builds build the icon props in two calls before the icon push.
-    let split = if ah_calls.get(12) == Some(&svl_calls[0]) { 0 } else { 2 };
+    let split = if ah_calls.get(12) == svl_calls.first() { 0 } else { 2 };
     if svl_calls.len() < 11 || ah_calls.len() < 14 + split {
         return Err("AdvancedPermissions: unexpected call list length".to_owned());
     }

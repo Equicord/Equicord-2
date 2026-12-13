@@ -9,17 +9,17 @@ pub fn leak(text: &str) -> [usize; 2] {
 /// `text` came from `leak` and is freed once.
 pub unsafe fn free([text, len]: [usize; 2]) {
     #[cfg(test)]
-    FREED.set(FREED.get() + 1);
+    FREED.with_borrow_mut(|freed| freed.push([text, len]));
     // SAFETY: `leak` boxed exactly these bytes.
     drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(text as *mut u8, len) as *mut str) });
 }
 
 #[cfg(test)]
 thread_local! {
-    static FREED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static FREED: core::cell::RefCell<Vec<[usize; 2]>> = const { core::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
-pub fn freed() -> usize {
-    FREED.get()
+pub fn take_freed() -> Vec<[usize; 2]> {
+    FREED.take()
 }

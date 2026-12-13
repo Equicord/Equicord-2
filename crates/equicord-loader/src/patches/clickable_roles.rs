@@ -713,10 +713,11 @@ mod tests {
         // SAFETY: the Rc data holds the text `fill` took, which lives until the drop below.
         let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(rc[2] as *const u8, rc[3])) };
         assert_eq!(text, "{\"userId\":\"390884143749136386\"}");
-        let freed = leaked_text::freed();
+        let leaked = [rc[2], rc[3]];
+        leaked_text::take_freed();
         // SAFETY: Phoenix drops the data of the Rc once, as here.
         unsafe { (DECORATION.drop)(rc[2..].as_mut_ptr().cast()) };
-        assert_eq!(leaked_text::freed(), freed + 1);
+        assert_eq!(leaked_text::take_freed(), [leaked]);
     }
 
     #[test]

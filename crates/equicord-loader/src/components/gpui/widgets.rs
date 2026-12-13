@@ -1663,7 +1663,7 @@ mod tests {
     fn owned_left_click_hands_its_copy_to_the_handler_and_frees_it() {
         let arg = String::from("message_accessory\x1fmessageTranslate\x1fmessage-translate-1\x1f3");
         let [text, len] = leaked_text::leak(&arg);
-        let freed = leaked_text::freed();
+        leaked_text::take_freed();
         let mut listener = [record as fn(&str, *mut c_void) as usize, text, len];
         drop(arg);
         // A MouseDownEvent at (10, 10) whose MouseButton, in the byte at +0x10, is Left (2).
@@ -1695,6 +1695,6 @@ mod tests {
             *CLICKED.lock().unwrap(),
             "message_accessory\x1fmessageTranslate\x1fmessage-translate-1\x1f3"
         );
-        assert_eq!(leaked_text::freed(), freed + 1);
+        assert_eq!(leaked_text::take_freed(), [[text, len]]);
     }
 }

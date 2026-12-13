@@ -3477,7 +3477,7 @@ mod tests {
         let [text, len] = leaked_text::leak(&arg);
         let mut action = [press as fn(&str) as usize, text, len];
         drop(arg);
-        let freed = leaked_text::freed();
+        leaked_text::take_freed();
         // SAFETY: the vtable's call and drop take this action, which `leaked_text::leak` filled. The drop runs once,
         // as Phoenix does when it drops the button.
         unsafe {
@@ -3487,7 +3487,7 @@ mod tests {
             (OWNED_BUTTON_FOR_CALLBACK.drop)((&raw mut action).cast());
         }
         assert_eq!(*PRESSED.lock().unwrap(), "remove:390884143749136386");
-        assert_eq!(leaked_text::freed(), freed + 1);
+        assert_eq!(leaked_text::take_freed(), [[text, len]]);
     }
 
     #[test]

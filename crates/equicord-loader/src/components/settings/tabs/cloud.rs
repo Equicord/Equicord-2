@@ -1189,7 +1189,7 @@ pub fn render(g: &Gpui) -> Div {
         reauthorize,
     );
     page = g.child(page, row);
-    if INVALID.load(Ordering::Relaxed) {
+    if INVALID.load(Ordering::Relaxed) || current_origin.is_none() {
         page = g.child(page, g.text("Invalid URL", 14.0, 0.0, RED));
     }
 

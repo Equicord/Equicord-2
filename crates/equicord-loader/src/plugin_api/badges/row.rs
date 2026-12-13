@@ -508,6 +508,20 @@ unsafe fn drop_item_arg(data: *mut u8) {
     unsafe { leaked_text::free(data.cast::<[usize; 2]>().read()) };
 }
 
+/// An `Rc` of one item closure holding its own copy of `arg`, or null when `memory` is.
+///
+/// # Safety
+/// `memory` is null or 32 writable bytes aligned to 8.
+unsafe fn item_closure(memory: *mut u8, arg: &str) -> *mut [usize; 4] {
+    let closure = memory.cast::<[usize; 4]>();
+    if !closure.is_null() {
+        let [text, len] = leaked_text::leak(arg);
+        // SAFETY: the caller hands 32 writable bytes aligned to 8.
+        unsafe { closure.write([1, 1, text, len]) };
+    }
+    closure
+}
+
 fn item_clicked(data: *const [usize; 2], _: usize, _: usize, _: usize) {
     // SAFETY: only our items carry this vtable.
     let _ = catch_unwind(|| on_click(unsafe { item_arg(data) }));
@@ -630,10 +644,8 @@ extern "C" fn eq_badge_items_pre(items: *mut RawVec, images: *mut RawVec) {
                 item.add(ITEM_LINK).write(0xff);
                 item.add(ITEM_LABEL).cast::<SharedString>().write(name());
                 for (field, vtable) in [(ITEM_CLICK, &CLICK), (ITEM_HOVER, &HOVER)] {
-                    let closure = gpui::allocate(8, 32).cast::<[usize; 4]>();
+                    let closure = item_closure(gpui::allocate(8, 32), &arg);
                     if !closure.is_null() {
-                        let [text, len] = leaked_text::leak(&arg);
-                        closure.write([1, 1, text, len]);
                         item.add(field)
                             .cast::<[usize; 2]>()
                             .write([closure as usize, vtable as *const ItemVtable as usize]);
@@ -1131,14 +1143,22 @@ mod tests {
     fn a_badge_click_names_its_own_profile_after_the_slot_is_reused() {
         let mut profiles = Profiles::new();
         let slot = profiles.slot(PRISM, "1");
-        let arg = badge_arg(PRISM, "1", 2);
-        for user in 2..MOST_PROFILES as u64 + 2 {
+        let mut memory = [0usize; 4];
+        // SAFETY: `memory` is 32 bytes aligned to 8.
+        let closure = unsafe { item_closure(memory.as_mut_ptr().cast(), &badge_arg(PRISM, "1", 2)) };
+        for user in 2..=MOST_PROFILES as u64 + 1 {
             profiles.slot(user, "");
         }
+        assert_eq!(profiles.builds, MOST_PROFILES as u64 + 1);
         assert_ne!(profiles.slots[slot].0, PRISM);
-        assert_eq!(parse_arg(&arg), Some((PRISM, "1", 2)));
+        // SAFETY: the closure data is the badge argument `item_closure` leaked.
+        let data = unsafe { closure.cast::<[usize; 2]>().add(1) };
+        // SAFETY: the data holds a live leaked argument.
+        assert_eq!(parse_arg(unsafe { item_arg(data) }), Some((PRISM, "1", 2)));
+        // SAFETY: freed once, as Phoenix drops the closure.
+        unsafe { drop_item_arg(data.cast()) };
         assert_eq!(parse_arg(&badge_arg(NOBODY, "", 0)), Some((NOBODY, "", 0)));
-        assert_eq!(parse_arg(&format!("{arg}\x1fname")), None);
+        assert_eq!(parse_arg(&format!("{}\x1fname", badge_arg(PRISM, "1", 2))), None);
         assert_eq!(parse_arg("badge\x1f3\x1f0"), None);
     }
 

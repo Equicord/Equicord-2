@@ -911,7 +911,7 @@ impl Gpui {
         let &address = handles.get(key)?;
         // SAFETY: the map owns the scroll ref, and the menu callback runs on the GPUI thread.
         unsafe {
-            let offset = ScrollOffset::new(address as *mut u8);
+            let mut offset = ScrollOffset::new(address as *mut u8);
             if offset.borrow() != 0 {
                 return None;
             }

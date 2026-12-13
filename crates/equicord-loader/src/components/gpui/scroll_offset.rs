@@ -6,44 +6,52 @@ const BORROW: usize = 0x10;
 const POINT: usize = 0x18;
 const Y: usize = 0x1c;
 
-/// A pointer to an `RcBox<RefCell<Point<Pixels>>>`. Every method reads or writes through it, so each call needs
-/// the box to be live (or, for `init`, the allocation to be `[usize; 4]` and writable) on the GPUI thread.
-#[derive(Clone, Copy)]
+/// A live `RcBox<RefCell<Point<Pixels>>>`, read and written only through this handle.
 pub(crate) struct ScrollOffset(*mut u8);
 
 impl ScrollOffset {
-    pub(crate) fn new(rc: *mut u8) -> ScrollOffset {
+    /// # Safety
+    /// `rc` points at a GPUI scroll offset box that stays live while the handle is used, and the handle is used
+    /// only on the GPUI thread that owns it. A fresh allocation of `[usize; 4]` counts as one once `init` ran.
+    pub(crate) unsafe fn new(rc: *mut u8) -> ScrollOffset {
         ScrollOffset(rc)
     }
 
     /// Lays out a fresh box: one strong and one weak count, not borrowed, at the origin.
-    pub(crate) unsafe fn init(self) {
-        self.0.cast::<[usize; 4]>().write([1, 1, 0, 0]);
+    pub(crate) fn init(&self) {
+        // SAFETY: `new`'s contract makes the box `[usize; 4]` of writable memory.
+        unsafe { self.0.cast::<[usize; 4]>().write([1, 1, 0, 0]) };
     }
 
-    pub(crate) unsafe fn strong(self) -> usize {
-        self.0.add(STRONG).cast::<usize>().read()
+    pub(crate) fn strong(&self) -> usize {
+        // SAFETY: `new`'s contract keeps the box live on this thread.
+        unsafe { self.0.add(STRONG).cast::<usize>().read() }
     }
 
-    pub(crate) unsafe fn retain(self) {
-        self.0.add(STRONG).cast::<usize>().write(self.strong() + 1);
+    pub(crate) fn retain(&self) {
+        // SAFETY: `new`'s contract keeps the box live on this thread.
+        unsafe { self.0.add(STRONG).cast::<usize>().write(self.strong() + 1) };
     }
 
-    pub(crate) unsafe fn borrow(self) -> isize {
-        self.0.add(BORROW).cast::<isize>().read()
+    pub(crate) fn borrow(&self) -> isize {
+        // SAFETY: `new`'s contract keeps the box live on this thread.
+        unsafe { self.0.add(BORROW).cast::<isize>().read() }
     }
 
-    pub(crate) unsafe fn reset(self) {
-        self.0.add(POINT).cast::<[f32; 2]>().write([0.0; 2]);
+    pub(crate) fn reset(&self) {
+        // SAFETY: `new`'s contract keeps the box live on this thread.
+        unsafe { self.0.add(POINT).cast::<[f32; 2]>().write([0.0; 2]) };
     }
 
-    pub(crate) unsafe fn y(self) -> f32 {
-        self.0.add(Y).cast::<f32>().read()
+    pub(crate) fn y(&self) -> f32 {
+        // SAFETY: `new`'s contract keeps the box live on this thread.
+        unsafe { self.0.add(Y).cast::<f32>().read() }
     }
 
     #[cfg(windows)]
-    pub(crate) unsafe fn y_mut<'a>(self) -> &'a mut f32 {
-        &mut *self.0.add(Y).cast::<f32>()
+    pub(crate) fn y_mut(&mut self) -> &mut f32 {
+        // SAFETY: `new`'s contract keeps the box live on this thread, and the borrow is tied to this handle.
+        unsafe { &mut *self.0.add(Y).cast::<f32>() }
     }
 }
 
@@ -59,13 +67,11 @@ mod tests {
     #[test]
     fn reads_the_counts_the_borrow_flag_and_y_from_their_own_fields() {
         let mut memory = rc_box(2, 1, -1, 12.5, -40.0);
-        let offset = ScrollOffset::new(memory.as_mut_ptr().cast());
-        // SAFETY: `memory` is laid out as the RcBox and outlives every read.
-        unsafe {
-            assert_eq!(offset.strong(), 2);
-            assert_eq!(offset.borrow(), -1);
-            assert_eq!(offset.y(), -40.0);
-        }
+        // SAFETY: `memory` is laid out as the RcBox and outlives the handle.
+        let offset = unsafe { ScrollOffset::new(memory.as_mut_ptr().cast()) };
+        assert_eq!(offset.strong(), 2);
+        assert_eq!(offset.borrow(), -1);
+        assert_eq!(offset.y(), -40.0);
     }
 
     #[test]
@@ -97,7 +103,7 @@ mod tests {
     fn y_mut_writes_only_y() {
         let mut memory = rc_box(2, 1, 0, 12.5, -40.0);
         // SAFETY: `memory` is laid out as the RcBox and outlives the borrow.
-        unsafe { *ScrollOffset::new(memory.as_mut_ptr().cast()).y_mut() = -8.0 };
+        *unsafe { ScrollOffset::new(memory.as_mut_ptr().cast()) }.y_mut() = -8.0;
         assert_eq!(memory, rc_box(2, 1, 0, 12.5, -8.0));
     }
 }

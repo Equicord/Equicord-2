@@ -23,6 +23,8 @@ pub(super) const OUTSIDE_DIRECT_AND_SLOT_CALLS: Callees = Callees {
     ..Callees::DIRECT_AND_SLOT_CALLS
 };
 
+pub const FEW_CALLERS_SITES_MAX: u32 = 1024;
+
 pub(super) fn read_u32(image: &Image, addr: usize) -> Option<u32> {
     Some(u32::from_le_bytes(image.read(addr, 4)?.try_into().ok()?))
 }

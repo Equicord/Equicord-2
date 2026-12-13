@@ -86,7 +86,19 @@ extern "C" fn decoration_type(_: *const u8) -> TypeId {
     TypeId(0x4571_7569_636f_7264, 0x4d65_6d62_6572_4465)
 }
 
+extern "C" fn drop_decoration(click: *mut u8) {
+    // SAFETY: a decoration's Rc holds the pointer and length `make_decoration_clickable` leaked, and Phoenix
+    // drops it once.
+    unsafe {
+        let [text, len] = click.cast::<[usize; 2]>().read();
+        drop(Box::from_raw(
+            std::ptr::slice_from_raw_parts_mut(text as *mut u8, len) as *mut str
+        ));
+    }
+}
+
 static DECORATION: AnyVtable = AnyVtable {
+    drop: drop_decoration,
     type_id: decoration_type,
     ..MESSAGE
 };
@@ -228,11 +240,14 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
     })
 }
 
-pub fn make_decoration_clickable(node: &mut usize, click: &'static str) {
-    make_clickable(node, &DECORATION, [click.as_ptr() as u64, click.len() as u64]);
+pub fn make_decoration_clickable(node: &mut usize, click: &str) {
+    make_clickable(node, &DECORATION, || {
+        let click: &mut str = Box::leak(click.into());
+        [click.as_ptr() as u64, click.len() as u64]
+    });
 }
 
-fn make_clickable(node: &mut usize, message: &'static AnyVtable, [first, second]: [u64; 2]) {
+fn make_clickable(node: &mut usize, message: &'static AnyVtable, words: impl FnOnce() -> [u64; 2]) {
     let Some(click) = CLICK.get() else { return };
     // SAFETY: make_mut is leyline's `Rc::make_mut` for an element and returns the element; the click
     // message is an `Option<Rc<dyn Any>>` at `field`, and Phoenix frees our Rc with its own allocator.
@@ -246,6 +261,7 @@ fn make_clickable(node: &mut usize, message: &'static AnyVtable, [first, second]
         if rc.is_null() {
             return;
         }
+        let [first, second] = words();
         rc.cast::<[u64; 4]>().write([1, 1, first, second]);
         field.write([rc as usize, message as *const AnyVtable as usize]);
     }
@@ -261,7 +277,7 @@ extern "C-unwind" fn pill_detour(a: usize, b: usize, role: *const u64, d: usize,
         // SAFETY: the pill builder formats "role-{}" from the role it borrows, whose id comes first.
         let role = unsafe { role.read() };
         if crate::plugin_api::extensions::is_snowflake(guild) && crate::plugin_api::extensions::is_snowflake(role) {
-            make_clickable(&mut node, &MESSAGE, [guild, role]);
+            make_clickable(&mut node, &MESSAGE, || [guild, role]);
         }
     }
     node
@@ -298,7 +314,7 @@ extern "C-unwind" fn row_detour(out: *mut usize, scale: f32, captures: *const *c
         };
         let guild = crate::plugin_api::extensions::live_context().guild_id;
         if crate::plugin_api::extensions::is_snowflake(guild) && *out != 0 {
-            make_clickable(&mut *out, &MESSAGE, [guild, role]);
+            make_clickable(&mut *out, &MESSAGE, || [guild, role]);
         }
     }
     ret
@@ -320,7 +336,8 @@ fn takes(message: *const [usize; 2]) -> bool {
     let Some((click, len)) = ours(&DECORATION) else {
         return false;
     };
-    // SAFETY: `make_decoration_clickable` took both from a `&'static str`.
+    // SAFETY: both come from the string `make_decoration_clickable` leaked, which lives until Phoenix drops the Rc
+    // that hands it here.
     let click = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(click as *const u8, len as usize)) };
     crate::plugin_api::member_list_decorators::clicked(click);
     true
@@ -655,6 +672,18 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_left_alone_takes_no_click_payload() {
+        let mut node = 0;
+        let mut taken = false;
+        make_clickable(&mut node, &DECORATION, || {
+            taken = true;
+            [0, 0]
+        });
+        assert!(!taken);
+        assert_eq!(node, 0);
+    }
 
     #[test]
     fn locates_the_role_pill_the_member_row_and_the_adapters() {

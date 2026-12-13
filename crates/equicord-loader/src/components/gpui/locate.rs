@@ -904,6 +904,7 @@ pub struct Base {
 enum FieldRead {
     Load { at: usize, offset: usize, size: usize },
     Other { at: usize },
+    Escape { at: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -919,6 +920,9 @@ pub enum FieldRefusal {
         reads: usize,
     },
     NotALoad {
+        at: usize,
+    },
+    Escape {
         at: usize,
     },
     Width {
@@ -949,6 +953,9 @@ impl FieldRefusal {
             FieldRefusal::NotALoad { at } => {
                 format!("{what} reads its base at {at:#x} with an instruction that is not a plain load.")
             }
+            FieldRefusal::Escape { at } => {
+                format!("{what} passes its base on at {at:#x} in a way the scan cannot follow.")
+            }
             FieldRefusal::Width { at, loaded, expected } => {
                 format!("{what} loads {loaded} bytes at {at:#x}, not {expected}.")
             }
@@ -966,7 +973,10 @@ const SETTER_WINDOW: usize = 0x150;
 const ARM64_LOAD_STORE_MASK: u32 = 0x0A00_0000;
 const ARM64_LOAD_STORE: u32 = 0x0800_0000;
 const ARM64_RN_SHIFT: u32 = 5;
+const ARM64_RM_SHIFT: u32 = 16;
 const ARM64_REGISTER: u8 = 31;
+const ARM64_HINT_MASK: u32 = 0xFFFF_E000;
+const ARM64_HINT: u32 = 0xD503_2000;
 const POINTER: usize = size_of::<usize>();
 
 fn setter_self(image: &Image) -> Base {
@@ -995,6 +1005,9 @@ pub fn field_load(
         field_reads_x86(image, start, len, base.x86)
     }
     .ok_or(FieldRefusal::OutsideImage { start })?;
+    if let Some(&FieldRead::Escape { at }) = reads.last() {
+        return Err(FieldRefusal::Escape { at });
+    }
     let (at, offset, loaded) = match reads[..] {
         [] => return Err(FieldRefusal::NoRead { start }),
         [FieldRead::Load { at, offset, size }] => (at, offset, size),
@@ -1034,13 +1047,28 @@ fn field_reads_x86(image: &Image, start: usize, len: usize, base: Register) -> O
         let at = ins.ip() as usize;
         let through = |register: Register| register != Register::None && copies.contains(&register);
         let facts = info.info(&ins);
-        let reads_base = facts.used_memory().iter().any(|memory| {
-            (through(memory.base()) || through(memory.index()))
-                && matches!(
-                    memory.access(),
-                    OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-                )
-        });
+        let copied = (ins.code() == Code::Mov_r64_rm64 || ins.code() == Code::Mov_rm64_r64)
+            && ins.op0_kind() == OpKind::Register
+            && ins.op1_kind() == OpKind::Register
+            && through(ins.op1_register());
+        let tracked_reads = facts
+            .used_registers()
+            .iter()
+            .filter(|used| reading(used.access()) && through(used.register().full_register()))
+            .count();
+        let base_uses = facts
+            .used_memory()
+            .iter()
+            .filter(|memory| through(memory.base()))
+            .count();
+        if tracked_reads > base_uses + usize::from(copied) {
+            reads.push(FieldRead::Escape { at });
+            break;
+        }
+        let reads_base = facts
+            .used_memory()
+            .iter()
+            .any(|memory| through(memory.base()) && reading(memory.access()));
         if reads_base {
             let plain = matches!(ins.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx)
                 && ins.op0_kind() == OpKind::Register
@@ -1068,10 +1096,6 @@ fn field_reads_x86(image: &Image, start: usize, len: usize, base: Register) -> O
             })
             .map(|used| used.register().full_register())
             .collect();
-        let copied = (ins.code() == Code::Mov_r64_rm64 || ins.code() == Code::Mov_rm64_r64)
-            && ins.op0_kind() == OpKind::Register
-            && ins.op1_kind() == OpKind::Register
-            && through(ins.op1_register());
         copies.retain(|copy| !written.contains(copy));
         if copied {
             copies.push(ins.op0_register());
@@ -1113,8 +1137,11 @@ fn field_reads_arm64(image: &Image, start: usize, len: usize, base: u8) -> Optio
                 offset: offset as usize,
                 size: usize::from(size),
             }),
-            Ins::Load { rn, .. } | Ins::LoadPair { rn, .. } if copies.contains(&rn) => Some(FieldRead::Other { at }),
-            Ins::LoadIndexed { rn, rm, .. } if copies.contains(&rn) || copies.contains(&rm) => {
+            _ if arm64_escapes(word, ins, &copies) => {
+                reads.push(FieldRead::Escape { at });
+                break;
+            }
+            Ins::Load { rn, .. } | Ins::LoadPair { rn, .. } | Ins::LoadIndexed { rn, .. } if copies.contains(&rn) => {
                 Some(FieldRead::Other { at })
             }
             Ins::Other
@@ -1126,7 +1153,7 @@ fn field_reads_arm64(image: &Image, start: usize, len: usize, base: u8) -> Optio
             _ => None,
         };
         reads.extend(read);
-        let copied = matches!(ins, Ins::MovReg { rd, rm } if rd < 31 && copies.contains(&rm));
+        let copied = arm64_copies(ins, &copies);
         copies.retain(|&copy| !arm64::writes_gpr(word, copy));
         if let (true, Ins::MovReg { rd, .. }) = (copied, ins) {
             copies.push(rd);
@@ -1136,6 +1163,59 @@ fn field_reads_arm64(image: &Image, start: usize, len: usize, base: u8) -> Optio
         }
     }
     Some(reads)
+}
+
+fn reading(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+fn arm64_copies(ins: Ins, copies: &[u8]) -> bool {
+    matches!(ins, Ins::MovReg { rd, rm } if rd < ARM64_REGISTER && copies.contains(&rm))
+}
+
+fn arm64_escapes(word: u32, ins: Ins, copies: &[u8]) -> bool {
+    let tracked = |register: u8| copies.contains(&register);
+    match ins {
+        Ins::MovReg { rm, .. } => tracked(rm) && !arm64_copies(ins, copies),
+        Ins::Add { rn, .. } | Ins::And { rn, .. } => tracked(rn),
+        Ins::Movk { rd, .. } => tracked(rd),
+        Ins::AddReg { rn, rm, .. }
+        | Ins::Csel { rn, rm, .. }
+        | Ins::Csinc { rn, rm, .. }
+        | Ins::Csneg { rn, rm, .. } => tracked(rn) || tracked(rm),
+        Ins::LoadIndexed { rm, .. } => tracked(rm),
+        Ins::StoreIndexed { rt, rm, simd, .. } => (!simd && tracked(rt)) || tracked(rm),
+        Ins::Store { rt, simd, .. } => !simd && tracked(rt),
+        Ins::StorePair { rt, rt2, simd, .. } => !simd && (tracked(rt) || tracked(rt2)),
+        Ins::Other if word & ARM64_HINT_MASK == ARM64_HINT => false,
+        Ins::Other if word & ARM64_LOAD_STORE_MASK == ARM64_LOAD_STORE => {
+            tracked(word as u8 & ARM64_REGISTER) || tracked((word >> ARM64_RM_SHIFT) as u8 & ARM64_REGISTER)
+        }
+        Ins::Other => {
+            tracked((word >> ARM64_RN_SHIFT) as u8 & ARM64_REGISTER)
+                || tracked((word >> ARM64_RM_SHIFT) as u8 & ARM64_REGISTER)
+        }
+        Ins::Adrp { .. }
+        | Ins::Adr { .. }
+        | Ins::Load { .. }
+        | Ins::LoadPair { .. }
+        | Ins::Mov { .. }
+        | Ins::MoviBytes { .. }
+        | Ins::Bl(_)
+        | Ins::B(_)
+        | Ins::Br(_)
+        | Ins::Blr(_)
+        | Ins::BCond { .. }
+        | Ins::Cbz { .. }
+        | Ins::Tbz { .. }
+        | Ins::Ret
+        | Ins::Brk
+        | Ins::Udf
+        | Ins::Nop => false,
+    }
 }
 
 fn immediate(image: &Image, func: usize, register: Register) -> Result<usize, String> {
@@ -3259,6 +3339,41 @@ mod tests {
         let code = [&[0x80, 0x78, 0x40, 0x00][..], &X86_LOAD[..]].concat();
         let (base, found) = read_x86(&code, code.len(), 1);
         assert_eq!(found, Err(FieldRefusal::SeveralReads { start: base, reads: 2 }));
+    }
+
+    #[test]
+    fn x86_field_load_refuses_a_base_that_escapes_the_scan() {
+        // ASM: lea rbx, [rax+0x150], then mov cl, [rax+0x40], then mov dl, [rbx+8]
+        let code = [
+            0x48, 0x8d, 0x98, 0x50, 0x01, 0x00, 0x00, 0x8a, 0x48, 0x40, 0x8a, 0x53, 0x08,
+        ];
+        let (base, found) = read_x86(&code, code.len(), 1);
+        assert_eq!(found, Err(FieldRefusal::Escape { at: base }));
+        // ASM: mov ebx, eax, test rax, rax and push rax, each before mov al, [rax+0x158]
+        for escape in [&[0x89, 0xc3][..], &[0x48, 0x85, 0xc0][..], &[0x50][..]] {
+            let code = [escape, &X86_LOAD[..]].concat();
+            let (base, found) = read_x86(&code, code.len(), 1);
+            assert_eq!(found, Err(FieldRefusal::Escape { at: base }), "{escape:02x?}");
+        }
+        // ASM: mov cl, [rax+0x40], then lea rbx, [rax+0x150]
+        let code = [0x8a, 0x48, 0x40, 0x48, 0x8d, 0x98, 0x50, 0x01, 0x00, 0x00];
+        let (base, found) = read_x86(&code, code.len(), 1);
+        assert_eq!(found, Err(FieldRefusal::Escape { at: base + 3 }));
+    }
+
+    #[test]
+    fn arm64_field_load_refuses_a_base_that_escapes_the_scan() {
+        // ASM: add x8, x0, #0x150, then ldrb w9, [x0, #0x40], then ldrb w10, [x8, #8]
+        let (base, found) = read_arm64(&[0x9105_4008, 0x3941_0009, 0x3940_210a], 12, 1);
+        assert_eq!(found, Err(FieldRefusal::Escape { at: base }));
+        // ASM: str x0, [sp, #8] and ldrb w8, [x1, x0], each before ldrb w8, [x19, #0x158]
+        for escape in [0xf900_07e0, 0x3860_6828] {
+            let (base, found) = read_arm64(&[escape, 0x3945_6268], 8, 1);
+            assert_eq!(found, Err(FieldRefusal::Escape { at: base }), "{escape:#x}");
+        }
+        // ASM: ldrb w9, [x0, #0x40], then add x8, x0, #0x150
+        let (base, found) = read_arm64(&[0x3941_0009, 0x9105_4008], 8, 1);
+        assert_eq!(found, Err(FieldRefusal::Escape { at: base + 4 }));
     }
 
     #[test]

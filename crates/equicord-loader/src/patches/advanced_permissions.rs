@@ -170,8 +170,7 @@ fn locate_expanded(
         .map_err(|refusal| refusal.describe("the simple view"))
 }
 
-fn locate_state_size(image: &Image, state_mut: usize) -> Result<usize, String> {
-    let (start, end) = image.function_bounds(state_mut).ok_or("state getter has no bounds")?;
+fn locate_state_size(image: &Image, start: usize, end: usize) -> Result<usize, String> {
     let sizes: BTreeSet<usize> = calls(image, start, end)
         .into_iter()
         .filter_map(|(_, target)| box_size(image, target))
@@ -355,7 +354,11 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
         .copied()
         .filter(|at| adv_calls.contains(at))
         .ok_or("AdvancedPermissions: state getter not before simple view layout")?;
-    let state_size = locate_state_size(image, state_mut).map_err(|err| format!("AdvancedPermissions: {err}"))?;
+    let (state_start, state_end) = image
+        .function_bounds(state_mut)
+        .ok_or("AdvancedPermissions: state getter has no bounds")?;
+    let state_size =
+        locate_state_size(image, state_start, state_end).map_err(|err| format!("AdvancedPermissions: {err}"))?;
     let expanded = locate_expanded(image, simple_view, state_mut, simple_view_layout, state_size)
         .map_err(|err| format!("AdvancedPermissions: expanded flag {err}"))?;
 
@@ -718,6 +721,150 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PE: &[u8] = b"MZ";
+    const ELF: &[u8] = b"\x7fELF";
+    // ASM: mov ecx, imm32 and mov edx, imm32
+    const PE_ARGUMENTS: [u8; 2] = [0xb9, 0xba];
+    // ASM: mov edi, imm32 and mov esi, imm32
+    const SYSV_ARGUMENTS: [u8; 2] = [0xbf, 0xbe];
+    const GETTER: usize = 0x10;
+    const FIRST_BOX: usize = 0x40;
+    const BOX_STRIDE: usize = 0x60;
+    const STATE: u32 = 0x160;
+    const ALIGN: u32 = 8;
+    // ASM: ret
+    const ARM64_RET: u32 = 0xd65f_03c0;
+
+    fn x86_code_with_boxes(header: &[u8], arguments: [u8; 2], boxes: &[&[u8]]) -> Vec<u8> {
+        let mut code = vec![0xcc; FIRST_BOX + boxes.len() * BOX_STRIDE + BOX_WINDOW];
+        code[..header.len()].copy_from_slice(header);
+        for (i, body) in boxes.iter().enumerate() {
+            let (call, callee) = (GETTER + i * 5, FIRST_BOX + i * BOX_STRIDE);
+            let relative = (callee as i32 - (call + 5) as i32).to_le_bytes();
+            // ASM: call callee
+            code[call..call + 5].copy_from_slice(&[0xe8, relative[0], relative[1], relative[2], relative[3]]);
+            let body = [&[arguments[0]][..], &body[..4], &[arguments[1]], &body[4..]].concat();
+            code[callee..callee + body.len()].copy_from_slice(&body);
+        }
+        // ASM: ret
+        code[GETTER + boxes.len() * 5] = 0xc3;
+        code
+    }
+
+    // ASM: size and align as the two immediates, then call +0 and ret
+    fn x86_box(size: u32, align: u32) -> Vec<u8> {
+        [&size.to_le_bytes()[..], &align.to_le_bytes(), &[0xe8, 0, 0, 0, 0, 0xc3]].concat()
+    }
+
+    fn arm64_code_with_boxes(boxes: &[Vec<u32>]) -> Vec<u8> {
+        let mut words = vec![arm64::NOP; (FIRST_BOX + boxes.len() * BOX_STRIDE + BOX_WINDOW) / ARM64_INSTRUCTION];
+        for (i, body) in boxes.iter().enumerate() {
+            let (call, callee) = (GETTER + i * ARM64_INSTRUCTION, FIRST_BOX + i * BOX_STRIDE);
+            // ASM: bl callee
+            words[call / ARM64_INSTRUCTION] = 0x9400_0000 | ((callee - call) / ARM64_INSTRUCTION) as u32;
+            let first = callee / ARM64_INSTRUCTION;
+            words[first..first + body.len()].copy_from_slice(body);
+        }
+        words[GETTER / ARM64_INSTRUCTION + boxes.len()] = ARM64_RET;
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    // ASM: mov w0, #size, mov w1, #align, bl +0 and ret
+    fn arm64_box(size: u16, align: u16) -> Vec<u32> {
+        vec![
+            arm64::encode_movz(0, size, false).unwrap(),
+            arm64::encode_movz(1, align, false).unwrap(),
+            0x9400_0000,
+            ARM64_RET,
+        ]
+    }
+
+    fn state_size(code: &[u8], arm64: bool, boxes: usize) -> Result<usize, String> {
+        let mut image = Image::new(code.as_ptr() as usize, code.len());
+        image.arm64 = arm64;
+        let calls = if arm64 { ARM64_INSTRUCTION } else { 5 };
+        locate_state_size(&image, image.base + GETTER, image.base + GETTER + boxes * calls)
+    }
+
+    #[test]
+    fn state_size_takes_the_one_box_allocation_on_each_abi() {
+        let boxed = x86_box(STATE, ALIGN);
+        assert_eq!(
+            state_size(&x86_code_with_boxes(PE, PE_ARGUMENTS, &[&boxed]), false, 1),
+            Ok(0x160)
+        );
+        assert_eq!(
+            state_size(&x86_code_with_boxes(ELF, SYSV_ARGUMENTS, &[&boxed]), false, 1),
+            Ok(0x160)
+        );
+        assert_eq!(
+            state_size(&arm64_code_with_boxes(&[arm64_box(0x160, 8)]), true, 1),
+            Ok(0x160)
+        );
+        assert_eq!(
+            state_size(&x86_code_with_boxes(PE, PE_ARGUMENTS, &[&boxed, &boxed]), false, 2),
+            Ok(0x160)
+        );
+    }
+
+    #[test]
+    fn state_size_refuses_no_box_and_two_different_boxes() {
+        let refusal = |count: usize| Err(format!("state allocation size not unique ({count} sizes)"));
+        let boxed = x86_box(STATE, ALIGN);
+        assert_eq!(
+            state_size(&x86_code_with_boxes(PE, SYSV_ARGUMENTS, &[&boxed]), false, 1),
+            refusal(0)
+        );
+        assert_eq!(
+            state_size(&x86_code_with_boxes(ELF, PE_ARGUMENTS, &[&boxed]), false, 1),
+            refusal(0)
+        );
+        let other = x86_box(0x180, ALIGN);
+        assert_eq!(
+            state_size(&x86_code_with_boxes(PE, PE_ARGUMENTS, &[&boxed, &other]), false, 2),
+            refusal(2)
+        );
+        assert_eq!(
+            state_size(
+                &arm64_code_with_boxes(&[arm64_box(0x160, 8), arm64_box(0x180, 8)]),
+                true,
+                2
+            ),
+            refusal(2)
+        );
+    }
+
+    #[test]
+    fn valid_box_refuses_each_bad_size_and_align() {
+        assert_eq!(valid_box(Some(0x160), Some(8)), Some(0x160));
+        assert_eq!(valid_box(Some(0x10000), Some(16)), Some(0x10000));
+        assert_eq!(valid_box(None, Some(8)), None);
+        assert_eq!(valid_box(Some(0x160), None), None);
+        assert_eq!(valid_box(Some(0x160), Some(0)), None);
+        assert_eq!(valid_box(Some(0x160), Some(3)), None);
+        assert_eq!(valid_box(Some(0x160), Some(32)), None);
+        assert_eq!(valid_box(Some(0x164), Some(8)), None);
+        assert_eq!(valid_box(Some(0), Some(8)), None);
+        assert_eq!(valid_box(Some(0x10010), Some(16)), None);
+        assert_eq!(valid_box(Some(u64::MAX), Some(8)), None);
+    }
+
+    #[test]
+    fn box_size_refuses_a_bad_box_and_a_branch_before_the_call() {
+        let code = x86_code_with_boxes(PE, PE_ARGUMENTS, &[&x86_box(0x164, ALIGN)]);
+        let image = Image::new(code.as_ptr() as usize, code.len());
+        assert_eq!(box_size(&image, image.base + FIRST_BOX), None);
+        // ASM: mov ecx, 0x160, mov edx, 8, then jmp short +0
+        let body = [&STATE.to_le_bytes()[..], &ALIGN.to_le_bytes(), &[0xeb, 0x00]].concat();
+        let code = x86_code_with_boxes(PE, PE_ARGUMENTS, &[&body]);
+        let image = Image::new(code.as_ptr() as usize, code.len());
+        assert_eq!(box_size(&image, image.base + FIRST_BOX), None);
+        let code = arm64_code_with_boxes(&[arm64_box(0x160, 3)]);
+        let mut image = Image::new(code.as_ptr() as usize, code.len());
+        image.arm64 = true;
+        assert_eq!(box_size(&image, image.base + FIRST_BOX), None);
+    }
 
     #[test]
     fn locates_channel_permissions_hooks() {

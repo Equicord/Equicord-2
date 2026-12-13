@@ -975,6 +975,7 @@ const ARM64_LOAD_STORE: u32 = 0x0800_0000;
 const ARM64_RN_SHIFT: u32 = 5;
 const ARM64_RM_SHIFT: u32 = 16;
 const ARM64_REGISTER: u8 = 31;
+const ARM64_WIDE: u32 = 1 << 31;
 const ARM64_HINT_MASK: u32 = 0xFFFF_E000;
 const ARM64_HINT: u32 = 0xD503_2000;
 const POINTER: usize = size_of::<usize>();
@@ -1153,7 +1154,7 @@ fn field_reads_arm64(image: &Image, start: usize, len: usize, base: u8) -> Optio
             _ => None,
         };
         reads.extend(read);
-        let copied = arm64_copies(ins, &copies);
+        let copied = arm64_copies(word, ins, &copies);
         copies.retain(|&copy| !arm64::writes_gpr(word, copy));
         if let (true, Ins::MovReg { rd, .. }) = (copied, ins) {
             copies.push(rd);
@@ -1172,14 +1173,14 @@ fn reading(access: OpAccess) -> bool {
     )
 }
 
-fn arm64_copies(ins: Ins, copies: &[u8]) -> bool {
-    matches!(ins, Ins::MovReg { rd, rm } if rd < ARM64_REGISTER && copies.contains(&rm))
+fn arm64_copies(word: u32, ins: Ins, copies: &[u8]) -> bool {
+    matches!(ins, Ins::MovReg { rd, rm } if rd < ARM64_REGISTER && word & ARM64_WIDE != 0 && copies.contains(&rm))
 }
 
 fn arm64_escapes(word: u32, ins: Ins, copies: &[u8]) -> bool {
     let tracked = |register: u8| copies.contains(&register);
     match ins {
-        Ins::MovReg { rm, .. } => tracked(rm) && !arm64_copies(ins, copies),
+        Ins::MovReg { rm, .. } => tracked(rm) && !arm64_copies(word, ins, copies),
         Ins::Add { rn, .. } | Ins::And { rn, .. } => tracked(rn),
         Ins::Movk { rd, .. } => tracked(rd),
         Ins::AddReg { rn, rm, .. }
@@ -3366,8 +3367,8 @@ mod tests {
         // ASM: add x8, x0, #0x150, then ldrb w9, [x0, #0x40], then ldrb w10, [x8, #8]
         let (base, found) = read_arm64(&[0x9105_4008, 0x3941_0009, 0x3940_210a], 12, 1);
         assert_eq!(found, Err(FieldRefusal::Escape { at: base }));
-        // ASM: str x0, [sp, #8] and ldrb w8, [x1, x0], each before ldrb w8, [x19, #0x158]
-        for escape in [0xf900_07e0, 0x3860_6828] {
+        // ASM: mov w19, w0, str x0, [sp, #8] and ldrb w8, [x1, x0], each before ldrb w8, [x19, #0x158]
+        for escape in [0x2a00_03f3, 0xf900_07e0, 0x3860_6828] {
             let (base, found) = read_arm64(&[escape, 0x3945_6268], 8, 1);
             assert_eq!(found, Err(FieldRefusal::Escape { at: base }), "{escape:#x}");
         }

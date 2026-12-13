@@ -644,6 +644,7 @@ pub(crate) fn log(message: &str) {
 #[cfg(test)]
 mod startup_timing_tests {
     use super::{Duration, StartupStep, StartupTimings};
+    use crate::api::settings_model::tests::Home;
 
     #[test]
     fn the_summary_names_each_step_with_its_duration_in_milliseconds() {
@@ -659,9 +660,12 @@ mod startup_timing_tests {
 
     #[test]
     fn a_step_that_panics_is_still_timed() {
+        let home = Home::new("startup-timings");
         let mut timings = StartupTimings::new(Duration::ZERO);
         timings.run(StartupStep::HookSelfTest, || panic!("self test failed"));
         assert!(matches!(timings.steps.as_slice(), [_, (StartupStep::HookSelfTest, _)]));
+        let log = std::fs::read_to_string(home.join("equicord.log")).unwrap_or_default();
+        assert!(log.contains("[loader] startup step `hook::self_test` panicked: self test failed (pid "));
     }
 }
 

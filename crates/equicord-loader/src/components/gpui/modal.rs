@@ -197,6 +197,24 @@ pub fn forget_text_inputs(prefix: &str) {
         .unwrap_or_else(|err| err.into_inner())
         .retain(|id, _| !id.starts_with(prefix));
 }
+
+#[cfg(test)]
+pub fn remember_text_input(id: &'static str) {
+    FIELDS.lock().unwrap_or_else(|err| err.into_inner()).insert(
+        id,
+        Field {
+            handle: [0; 0x20],
+            text: String::new(),
+            value: None,
+            oversize_reported: false,
+        },
+    );
+}
+
+#[cfg(test)]
+pub fn has_text_input(id: &str) -> bool {
+    FIELDS.lock().unwrap_or_else(|err| err.into_inner()).contains_key(id)
+}
 #[repr(C, align(16))]
 struct InputBuffer([u8; 0x400]);
 #[repr(C, align(16))]

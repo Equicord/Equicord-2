@@ -32,6 +32,8 @@ pub use modal::{
     open_custom_view_modal, open_plugin_confirm, open_plugin_info, prepare_modals, redraw_view, remember_workspace,
     render_app, set_view_modal_meta,
 };
+#[cfg(test)]
+pub use modal::{has_text_input, remember_text_input};
 pub(crate) use scroll_offset::ScrollOffset;
 pub use widgets::Choice;
 #[cfg(windows)]

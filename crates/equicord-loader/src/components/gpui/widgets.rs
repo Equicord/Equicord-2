@@ -579,7 +579,7 @@ impl Gpui {
     // and it doubles as the element ID.
     pub fn rich_text(
         &self,
-        parts: &[(&'static str, Option<&'static str>)],
+        parts: &[(&str, Option<&'static str>)],
         size: f32,
         link: [f32; 4],
         click: fn(&'static str),

@@ -2193,14 +2193,7 @@ impl Gpui {
     }
 
     // arg doubles as the element ID, so it must be unique on the page.
-    pub fn button_for(
-        &self,
-        parent: Div,
-        arg: &'static str,
-        label: &'static str,
-        variant: u8,
-        click: fn(&'static str),
-    ) -> Div {
+    pub fn button_for(&self, parent: Div, arg: &'static str, label: &str, variant: u8, click: fn(&'static str)) -> Div {
         let action = [click as usize, arg.as_ptr() as usize, arg.len()];
         self.any_button(parent, arg, label, variant, action, &BUTTON_FOR_CALLBACK)
     }
@@ -2346,7 +2339,7 @@ impl Gpui {
         &self,
         parent: Div,
         arg: &'static str,
-        label: &'static str,
+        label: &str,
         variant: u8,
         size: u8,
         icon: Option<&'static str>,
@@ -2373,7 +2366,7 @@ impl Gpui {
         &self,
         parent: Div,
         arg: &'static str,
-        label: &'static str,
+        label: &str,
         variant: u8,
         size: u8,
         disabled: bool,
@@ -2399,7 +2392,7 @@ impl Gpui {
         &self,
         parent: Div,
         id: &'static str,
-        label: &'static str,
+        label: &str,
         variant: u8,
         action: [usize; 3],
         vtable: &'static CallbackVtable,
@@ -2412,7 +2405,7 @@ impl Gpui {
         &self,
         mut parent: Div,
         id: &'static str,
-        label: &'static str,
+        label: &str,
         variant: u8,
         size: u8,
         wide: bool,
@@ -2426,7 +2419,7 @@ impl Gpui {
         let builders = &controls.builders;
         let mut button = Button([0; 0x400]);
         let mut out = Div([0; 0x88]);
-        let text = SharedString::new(label);
+        let text = SharedString::owned(label);
         let icon = icon.and_then(|path| ICONS.get()?.iter().find(|(name, _)| name == path).map(|&(_, id)| id));
         // SAFETY: prepared builders consume native button and div buffers. The icon,
         // disabled and full width offsets were checked against the button size.
@@ -2868,8 +2861,10 @@ impl Gpui {
         })
     }
 
-    pub fn valid_icon<'a>(&self, meta: &'a serde_json::Value) -> Option<&'a str> {
-        meta["icon"].as_str().filter(|path| self.has_icon(path))
+    pub fn valid_icon(&self, meta: &serde_json::Value) -> Option<&'static str> {
+        let path = meta["icon"].as_str().filter(|path| self.has_icon(path))?;
+        let known = ICON_SET.get().and_then(|set| set.get(path));
+        Some(known.map_or_else(|| intern(path.to_owned()), String::as_str))
     }
 
     /// Resolve Discord-native HSLA `(base, hover, optional_bg)` colors from plugin slot metadata
@@ -2922,7 +2917,7 @@ impl Gpui {
     pub fn slot_icon_button(
         &self,
         arg: &'static str,
-        tooltip: &'static str,
+        tooltip: &str,
         icon: &'static str,
         box_size: f32,
         icon_size: f32,
@@ -2937,7 +2932,7 @@ impl Gpui {
     }
 
     /// An invisible button over the whole of the div it is put in, for the tooltip and the click.
-    pub fn cover_button(&self, arg: &'static str, tooltip: &'static str, size: u8, click: fn(&'static str)) -> Div {
+    pub fn cover_button(&self, arg: &'static str, tooltip: &str, size: u8, click: fn(&'static str)) -> Div {
         let button = self.any_button_with(
             self.div(),
             arg,
@@ -2966,7 +2961,7 @@ impl Gpui {
     pub fn slot_glyph_button(
         &self,
         arg: &'static str,
-        tooltip: &'static str,
+        tooltip: &str,
         glyph: Div,
         box_size: f32,
         radius: f32,
@@ -3003,7 +2998,7 @@ impl Gpui {
     pub fn slot_icon_button_slashed(
         &self,
         arg: &'static str,
-        tooltip: &'static str,
+        tooltip: &str,
         icon: &'static str,
         slashed: bool,
         box_size: f32,
@@ -3025,7 +3020,7 @@ impl Gpui {
         area
     }
 
-    pub fn card_text(&self, text: &'static str, size: f32, bold: bool, dark: bool) -> Div {
+    pub fn card_text(&self, text: &str, size: f32, bold: bool, dark: bool) -> Div {
         let color = [0.0, 0.0, if dark { 0.10 } else { 1.0 }, 1.0];
         let line = self.text(
             text,
@@ -3036,8 +3031,8 @@ impl Gpui {
         self.style(line, |style| style.width(0.80))
     }
 
-    pub fn text(&self, text: &'static str, size: f32, weight: f32, color: [f32; 4]) -> Div {
-        self.text_shared(&SharedString::new(text), size, weight, color)
+    pub fn text(&self, text: &str, size: f32, weight: f32, color: [f32; 4]) -> Div {
+        self.text_shared(&SharedString::owned(text), size, weight, color)
     }
 
     pub fn text_shared(&self, text: &SharedString, size: f32, weight: f32, color: [f32; 4]) -> Div {
@@ -3171,8 +3166,8 @@ impl Gpui {
     pub fn switch_row(
         &self,
         id: &'static str,
-        title: &'static str,
-        description: &'static str,
+        title: &str,
+        description: &str,
         checked: bool,
         change: fn(&'static str, bool),
     ) -> Div {
@@ -3183,8 +3178,8 @@ impl Gpui {
     pub fn switch_with(
         &self,
         id: &'static str,
-        title: &'static str,
-        description: &'static str,
+        title: &str,
+        description: &str,
         checked: bool,
         disabled: bool,
         change: fn(&'static str, bool),
@@ -3211,10 +3206,10 @@ impl Gpui {
             if !title.is_empty() {
                 ptr.add(controls.switch_label)
                     .cast::<SharedString>()
-                    .write_unaligned(SharedString::new(title));
+                    .write_unaligned(SharedString::owned(title));
                 ptr.add(controls.switch_description)
                     .cast::<SharedString>()
-                    .write_unaligned(SharedString::new(description));
+                    .write_unaligned(SharedString::owned(description));
             }
             if let (true, Some(&at)) = (disabled, SWITCH_DISABLED.get()) {
                 *ptr.add(at) = 1;

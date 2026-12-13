@@ -286,9 +286,7 @@ fn mm_ss_label(ms: u64) -> &'static str {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     let leaked: &'static str = Box::leak(format!("{mins:02}:{secs:02}").into_boxed_str());
-    if map.len() < 4096 {
-        map.insert(total_secs, leaked);
-    }
+    map.insert(total_secs, leaked);
     leaked
 }
 
@@ -2076,6 +2074,19 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::*;
     use crate::utils::pins::{Address, Count, Index, Pins};
+
+    #[test]
+    fn a_time_label_past_the_first_4096_seconds_is_made_once() {
+        for second in 0..5000 {
+            mm_ss_label(second * 1000);
+        }
+        let first = mm_ss_label(4_999_000);
+        let again = mm_ss_label(4_999_400);
+        assert_eq!(first, "83:19");
+        assert!(core::ptr::eq(first, again));
+        let cache = MM_SS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cache.as_ref().map(HashMap::len), Some(5000));
+    }
 
     #[test]
     fn locates_user_area_hook() {

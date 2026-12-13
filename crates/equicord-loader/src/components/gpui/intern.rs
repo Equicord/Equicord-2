@@ -1,7 +1,9 @@
 // Leaked copies of the texts Phoenix keeps as a `&'static str`: element ids, click arguments and asset paths. Phoenix
 // keeps the id of an element by pointer and builds an image from a `&'static str`, so these can never be freed. Text
-// that is only shown goes to Phoenix as an owned `SharedString` instead. Ids and arguments come from small fixed sets,
-// asset paths and image addresses come from what is shown, so each has its own pool and one cannot crowd out the other.
+// that is only shown goes to Phoenix as an owned `SharedString` instead. Ids and arguments here are built only from the
+// names of installed plugins, settings, extensions and themes. Text from users, messages or the network takes a fixed
+// positional id with an owned argument, or a pool of its own. Asset paths have their own pool so neither crowds out the
+// other.
 
 use std::sync::OnceLock;
 

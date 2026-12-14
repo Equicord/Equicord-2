@@ -1,4 +1,5 @@
 use core::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
@@ -12,9 +13,33 @@ const MOST_ROWS: usize = 64;
 const ROW_PREFIX: &str = "button_menu\x1f";
 
 /// One id per row position. Menu rows stay in keyboard navigation after the menu is gone, so their click argument
-/// has to be static, and the row it names is looked up in the open menu when it is clicked.
+/// has to be static, and the row it names is looked up in the menu last drawn when it is clicked.
 static ROWS: Places<MOST_ROWS> = Places::new();
 static ROWS_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
+
+/// The menu last drawn: whose it is, and the item id of each row by position (`None` for a row with no click).
+struct Drawn {
+    slot: String,
+    target: String,
+    owner: String,
+    id: String,
+    rows: Vec<Option<String>>,
+}
+
+fn drawn() -> std::sync::MutexGuard<'static, Option<Drawn>> {
+    DRAWN.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn record_drawn(entry: &ExtensionEntry, rows: Vec<Option<String>>) {
+    *drawn() = Some(Drawn {
+        slot: entry.slot.clone(),
+        target: entry.target.clone(),
+        owner: entry.owner.clone(),
+        id: entry.id.clone(),
+        rows,
+    });
+}
 
 fn row_id(index: usize) -> Option<&'static str> {
     ROWS.get(index, || format!("{ROW_PREFIX}{index}"))
@@ -33,6 +58,7 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
     };
     g.begin_menu_navigation();
     let mut panel = g.menu_panel(WIDTH);
+    let mut rows = Vec::with_capacity(items.len().min(MOST_ROWS));
     for (index, item) in items.iter().enumerate() {
         let Some(item_id) = item["id"].as_str() else {
             continue;
@@ -40,8 +66,11 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
         let label = item["label"].as_str().unwrap_or(item_id);
         let mark = item["checked"].as_bool().map_or(MenuMark::None, MenuMark::Checkbox);
         let row = if item["disabled"].as_bool() == Some(true) {
+            rows.push(None);
             g.disabled_menu_row(label, mark)
         } else if let Some(id) = row_id(index) {
+            rows.resize(index, None);
+            rows.push(Some(item_id.to_owned()));
             g.menu_row(id, label, mark, false, on_item)
         } else {
             if !ROWS_FULL_LOGGED.swap(true, Ordering::Relaxed) {
@@ -54,6 +83,7 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
         };
         panel = g.child(panel, row);
     }
+    record_drawn(entry, rows);
     let layer = g.style(panel, |style| {
         style.put(style.layout.position, 1u8);
         match placement {
@@ -81,15 +111,22 @@ fn on_item(row: &'static str) {
     else {
         return;
     };
-    let menus: Vec<ExtensionEntry> = extensions::all_entries()
+    let Some((slot, target, owner, id)) = drawn().as_ref().and_then(|menu| {
+        menu.rows.get(index)?.as_ref()?;
+        Some((
+            menu.slot.clone(),
+            menu.target.clone(),
+            menu.owner.clone(),
+            menu.id.clone(),
+        ))
+    }) else {
+        return;
+    };
+    let Some(entry) = extensions::all_entries()
         .into_iter()
-        .filter(|entry| entry.meta["menu"].is_array())
-        .collect();
-    let [entry] = &menus[..] else {
-        return crate::log(&format!(
-            "button_menu: a row was clicked while {} menus are open, it is left alone",
-            menus.len()
-        ));
+        .find(|entry| entry.slot == slot && entry.target == target && entry.owner == owner && entry.id == id)
+    else {
+        return;
     };
     let (slot, target, owner, id) = (&entry.slot, &entry.target, &entry.owner, &entry.id);
     let Some(mut items) = entry.meta["menu"].as_array().cloned() else {
@@ -120,6 +157,7 @@ fn on_item(row: &'static str) {
 }
 
 fn dismiss(app: *mut c_void) {
+    *drawn() = None;
     for entry in extensions::all_entries() {
         if entry.meta["menu"].is_array() {
             extensions::update(
@@ -138,8 +176,42 @@ fn dismiss(app: *mut c_void) {
 mod tests {
     use serde_json::json;
 
-    use super::{MOST_ROWS, on_item, row_id};
+    use std::sync::Mutex;
+
+    use super::{MOST_ROWS, on_item, record_drawn, row_id};
     use crate::plugin_api::extensions;
+
+    static DRAWN_TESTS: Mutex<()> = Mutex::new(());
+
+    fn spotify_menu() -> serde_json::Value {
+        json!([
+            { "id": "vc-toggle-spotify-1", "label": "nobody", "checked": false },
+            { "id": "vc-toggle-spotify-390884143749136386", "label": "prism", "checked": false },
+        ])
+    }
+
+    fn draw(owner: &str) {
+        let entry = extensions::all_entries()
+            .into_iter()
+            .find(|entry| entry.owner == owner)
+            .unwrap();
+        let rows = entry.meta["menu"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().map(str::to_owned))
+            .collect();
+        record_drawn(&entry, rows);
+    }
+
+    fn menu_of(owner: &str) -> serde_json::Value {
+        extensions::all_entries()
+            .into_iter()
+            .find(|entry| entry.owner == owner)
+            .unwrap()
+            .meta["menu"]
+            .clone()
+    }
 
     #[test]
     fn every_row_below_the_cap_has_a_place_named_by_its_position() {
@@ -149,20 +221,18 @@ mod tests {
     }
 
     #[test]
-    fn a_click_runs_the_item_at_its_row_in_the_open_menu() {
-        let owner = "nobody-button-menu";
-        let menu = json!([
-            { "id": "vc-toggle-spotify-1", "label": "nobody", "checked": false },
-            { "id": "vc-toggle-spotify-390884143749136386", "label": "prism", "checked": false },
-        ]);
-        extensions::register(owner, "user_area", "", "button", json!({ "menu": menu })).unwrap();
+    fn a_click_goes_to_the_drawn_menu_while_another_entry_has_a_menu() {
+        let _serial = DRAWN_TESTS.lock().unwrap_or_else(|err| err.into_inner());
+        let (drawn, other) = ("nobody-drawn-menu", "nobody-other-menu");
+        extensions::register(drawn, "user_area", "", "button", json!({ "menu": spotify_menu() })).unwrap();
+        extensions::register(other, "chat_button", "", "button", json!({ "menu": spotify_menu() })).unwrap();
+        draw(drawn);
         on_item(row_id(1).unwrap());
-        let entry = extensions::all_entries()
-            .into_iter()
-            .find(|entry| entry.owner == owner)
-            .unwrap();
-        extensions::clear_owner(owner);
-        assert_eq!(entry.meta["menu"][0]["checked"], json!(false));
-        assert_eq!(entry.meta["menu"][1]["checked"], json!(true));
+        let (drawn_menu, other_menu) = (menu_of(drawn), menu_of(other));
+        extensions::clear_owner(drawn);
+        extensions::clear_owner(other);
+        assert_eq!(drawn_menu[0]["checked"], json!(false));
+        assert_eq!(drawn_menu[1]["checked"], json!(true));
+        assert_eq!(other_menu, spotify_menu());
     }
 }

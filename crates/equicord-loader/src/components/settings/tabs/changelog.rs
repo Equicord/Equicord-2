@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::REPO_URL;
-use super::plugins::intern;
 use crate::api::rest;
+use crate::components::gpui::intern;
 use crate::components::gpui::{Ask, Div, Gpui, SharedString};
 use crate::plugin_api::notifications;
 use crate::{home, log, plugins};
@@ -611,7 +611,7 @@ pub fn render(g: &Gpui) -> Div {
                     g.stack(2.0),
                     g.rich_text(&[(log.title, Some(title_id))], 14.0, TEXT, expand),
                 ),
-                g.text(intern(meta), 12.0, 0.0, MUTED),
+                g.text(&meta, 12.0, 0.0, MUTED),
             );
             let toggle_label = match expanded {
                 true => "Hide",

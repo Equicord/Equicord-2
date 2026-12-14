@@ -7,9 +7,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::plugins::intern;
 use crate::api::settings_model;
 use crate::components::artwork;
+use crate::components::gpui::intern;
 use crate::components::gpui::{
     Ask, Choice, Div, Gpui, MODAL_SIZE_MD, SharedString, open_custom_view_modal, redraw_view,
 };
@@ -188,9 +188,9 @@ fn notification_log_modal(g: &Gpui, _: &'static str) -> Div {
             style.flex_shrink(1.0);
             style.px::<1>(style.layout.min_size, 0.0);
         });
-        text = g.child(text, g.text(intern(title), 14.0, 600.0, TEXT));
+        text = g.child(text, g.text(&title, 14.0, 600.0, TEXT));
         if let Some(message) = entry["body"].as_str().filter(|text| !text.is_empty()) {
-            text = g.child(text, g.text(intern(message.to_owned()), 13.0, 0.0, MUTED));
+            text = g.child(text, g.text(message, 13.0, 0.0, MUTED));
         }
         let seconds = now.saturating_sub(entry["timestamp"].as_u64().unwrap_or(now)) / 1000;
         let age = match seconds {
@@ -199,7 +199,7 @@ fn notification_log_modal(g: &Gpui, _: &'static str) -> Div {
             3600..86400 => format!("{}h ago", seconds / 3600),
             _ => format!("{}d ago", seconds / 86400),
         };
-        text = g.child(text, g.text(intern(age), 11.0, 0.0, MUTED));
+        text = g.child(text, g.text(&age, 11.0, 0.0, MUTED));
         let mut row = g.style(g.flex(g.div()), |style| style.px::<2>(style.layout.gap, 12.0));
         if let Some(icon) = entry["icon"].as_str().and_then(notifications::loaded_image) {
             row = g.child(row, g.raster_image(icon, 40.0, 6.0));
@@ -606,9 +606,9 @@ pub fn render(g: &Gpui) -> Div {
         let notice_card = g.child(
             g.child(
                 g.card(6.0, 12.0, SURFACE, true),
-                g.text(intern(format!("Active Notice ({kind})")), 16.0, 600.0, TEXT),
+                g.text(&format!("Active Notice ({kind})"), 16.0, 600.0, TEXT),
             ),
-            g.text(intern(msg), 14.0, 0.0, MUTED),
+            g.text(&msg, 14.0, 0.0, MUTED),
         );
         let notice_card = g.child(
             notice_card,

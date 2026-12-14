@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::plugins::intern;
 use crate::api::rest::{self, Response};
 use crate::api::settings_model::{self, Literal, TOGGLES};
 use crate::api::{datastore, gateway, local_net, styles};
 use crate::components::artwork;
+use crate::components::gpui::intern;
 use crate::components::gpui::{Ask, Choice, Div, Gpui, SharedString};
 use crate::plugin_api::notifications;
 use crate::{home, log, plugins};
@@ -1172,7 +1172,7 @@ pub fn render(g: &Gpui) -> Div {
     row = match g.text_input(input, URL, &url, "", edit_url) {
         Some(input) => g.child(row, input),
         None => {
-            let text = g.style(g.text(intern(url.clone()), 14.0, 0.0, MUTED), |style| {
+            let text = g.style(g.text(&url, 14.0, 0.0, MUTED), |style| {
                 style.flex_grow(1.0);
             });
             let row = g.child(row, text);

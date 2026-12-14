@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use super::plugins::intern;
+use crate::components::gpui::intern;
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::plugin_api::notifications;
 use crate::plugins;

@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::plugins::intern;
 use crate::api::settings_model::{self, Literal, TOGGLES};
 use crate::api::{datastore, styles};
+use crate::components::gpui::intern;
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::log;
 use crate::patches::relaunch;

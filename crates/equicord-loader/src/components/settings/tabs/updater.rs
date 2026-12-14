@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use super::REPO_URL;
-use super::plugins::intern;
 use crate::api::{rest, settings_model};
+use crate::components::gpui::intern;
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::log;
 use crate::patches::relaunch;

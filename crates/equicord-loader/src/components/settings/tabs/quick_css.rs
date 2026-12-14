@@ -9,8 +9,8 @@ use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use super::equicord::open as open_target;
-use super::plugins::intern;
 use crate::api::{settings_model, styles};
+use crate::components::gpui::intern;
 use crate::plugin_api::notifications;
 
 const TEXT: &str = "text/plain; charset=utf-8";

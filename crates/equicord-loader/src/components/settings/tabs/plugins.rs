@@ -15,7 +15,7 @@ use crate::api::{rest, users};
 use crate::bridge;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::artwork;
-use crate::components::gpui::{Ask, Choice, Div, Gpui, MODAL_SIZE_MD, open_custom_view_modal};
+use crate::components::gpui::{Ask, Choice, Div, Gpui, MODAL_SIZE_MD, intern, open_custom_view_modal};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::gpui::{ViewRefusal, redraw_view};
 use crate::patches::relaunch;
@@ -102,19 +102,6 @@ static MODAL_PLUGIN: Mutex<Option<&'static str>> = Mutex::new(None);
 static SEARCH: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<&'static str> = Mutex::new(SHOW_ALL);
 static TAGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-
-// Native text borrows its string for as long as Phoenix keeps the element.
-pub(super) fn intern(text: String) -> &'static str {
-    static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut texts = TEXTS.lock().unwrap_or_else(|err| err.into_inner());
-    let texts = texts.get_or_insert_default();
-    if let Some(&existing) = texts.get(text.as_str()) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(text.into_boxed_str());
-    texts.insert(leaked);
-    leaked
-}
 
 // Users whose profile Discord refuses, so Phoenix's profile view would show only the ID.
 static REFUSED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
@@ -1286,7 +1273,6 @@ fn render_extension_node_at(
         "divider" => g.divider(),
         "icon" => {
             if let Some(icon_path) = g.valid_icon(node) {
-                let icon_path = intern(icon_path.to_owned());
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
                 let (color, hover, _) = Gpui::slot_icon_colors(node);
                 g.hover_icon(icon_path, size, color, hover)
@@ -1295,15 +1281,15 @@ fn render_extension_node_at(
             }
         }
         "heading" => {
-            let title = intern(node["title"].as_str().unwrap_or_default().to_owned());
+            let title = node["title"].as_str().unwrap_or_default();
             let mut box_div = g.child(g.stack(2.0), g.text(title, 13.0, 700.0, TEXT));
             if let Some(desc) = node["description"].as_str().filter(|s| !s.is_empty()) {
-                box_div = g.child(box_div, g.text(intern(desc.to_owned()), 12.0, 0.0, MUTED));
+                box_div = g.child(box_div, g.text(desc, 12.0, 0.0, MUTED));
             }
             box_div
         }
         "text" => {
-            let text = intern(node["text"].as_str().unwrap_or_default().to_owned());
+            let text = node["text"].as_str().unwrap_or_default();
             let size = node["size"].as_f64().unwrap_or(12.0) as f32;
             let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
             let color = match node["color"].as_str() {
@@ -1315,7 +1301,7 @@ fn render_extension_node_at(
             g.text(text, size, weight, color)
         }
         "notice" => {
-            let text = intern(node["text"].as_str().unwrap_or_default().to_owned());
+            let text = node["text"].as_str().unwrap_or_default();
             let (icon, color) = match node["color"].as_str() {
                 Some("danger") => ("icons/Warning.svg", RED),
                 Some("warn") => ("icons/Warning.svg", YELLOW),
@@ -1328,8 +1314,8 @@ fn render_extension_node_at(
         "switch" => {
             let action = node["action"].as_str().unwrap_or("toggle");
             let token = intern(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
-            let label = intern(node["label"].as_str().unwrap_or_default().to_owned());
-            let desc = intern(node["description"].as_str().unwrap_or_default().to_owned());
+            let label = node["label"].as_str().unwrap_or_default();
+            let desc = node["description"].as_str().unwrap_or_default();
             let value = node["value"].as_bool().unwrap_or(false);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             g.switch_with(token, label, desc, value, disabled, ext_node_switch)
@@ -1338,16 +1324,10 @@ fn render_extension_node_at(
             let action = node["action"].as_str().unwrap_or("click");
             let token = intern(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
             let raw_label = node["label"].as_str().unwrap_or_default().trim();
-            let icon = g.valid_icon(node).map(|s| intern(s.to_owned()));
+            let icon = g.valid_icon(node);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             if let (Some(icon_path), true, false) = (icon, raw_label.is_empty(), disabled) {
-                let tooltip = intern(
-                    node["tooltip"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(action)
-                        .to_owned(),
-                );
+                let tooltip = node["tooltip"].as_str().filter(|s| !s.is_empty()).unwrap_or(action);
                 let (color, hover, bg) = Gpui::slot_icon_colors(node);
                 g.slot_icon_button(
                     token,
@@ -1362,7 +1342,7 @@ fn render_extension_node_at(
                     ext_node_button,
                 )
             } else {
-                let label = intern(raw_label.to_owned());
+                let label = raw_label;
                 let variant = match node["variant"].as_str() {
                     Some("primary") => PRIMARY,
                     Some("danger") => DANGER,
@@ -1425,7 +1405,6 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
         "divider" => g.divider(),
         "icon" => {
             if let Some(icon_path) = g.valid_icon(node) {
-                let icon_path = intern(icon_path.to_owned());
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
                 let (color, hover, _) = Gpui::slot_icon_colors(node);
                 g.hover_icon(icon_path, size, color, hover)
@@ -1434,15 +1413,15 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             }
         }
         "heading" => {
-            let title = intern(node["title"].as_str().unwrap_or_default().to_owned());
+            let title = node["title"].as_str().unwrap_or_default();
             let mut box_div = g.child(g.stack(4.0), g.text(title, 16.0, 500.0, TEXT));
             if let Some(desc) = node["description"].as_str().filter(|s| !s.is_empty()) {
-                box_div = g.child(box_div, g.text(intern(desc.to_owned()), 14.0, 0.0, MUTED));
+                box_div = g.child(box_div, g.text(desc, 14.0, 0.0, MUTED));
             }
             box_div
         }
         "text" => {
-            let text = intern(node["text"].as_str().unwrap_or_default().to_owned());
+            let text = node["text"].as_str().unwrap_or_default();
             let size = node["size"].as_f64().unwrap_or(13.0) as f32;
             let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
             let color = match node["color"].as_str() {
@@ -1463,7 +1442,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             }
         }
         "notice" => {
-            let text = intern(node["text"].as_str().unwrap_or_default().to_owned());
+            let text = node["text"].as_str().unwrap_or_default();
             let (icon, color) = match node["color"].as_str() {
                 Some("danger") => ("icons/Warning.svg", RED),
                 Some("warn") => ("icons/Warning.svg", YELLOW),
@@ -1483,7 +1462,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 None => intern(format!("{plugin}\x1f{key}\x1f{action}")),
             };
             if disabled {
-                return g.text(intern(value.to_owned()), 13.0, 0.0, MUTED);
+                return g.text(value, 13.0, 0.0, MUTED);
             }
             let holder = || {
                 g.style(g.div(), |style| {
@@ -1491,7 +1470,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 })
             };
             g.text_input(holder, token, value, placeholder, component_input)
-                .unwrap_or_else(|| g.text(intern(value.to_owned()), 13.0, 0.0, MUTED))
+                .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED))
         }
         "select" => {
             let id = intern(format!("{plugin}-{key}-{}", node["id"].as_str().unwrap_or("select")));
@@ -1537,8 +1516,8 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 Some(nid) => intern(format!("{plugin}\x1f{key}\x1f{action}\x1f{nid}")),
                 None => intern(format!("{plugin}\x1f{key}\x1f{action}")),
             };
-            let label = intern(node["label"].as_str().unwrap_or_default().to_owned());
-            let desc = intern(node["description"].as_str().unwrap_or_default().to_owned());
+            let label = node["label"].as_str().unwrap_or_default();
+            let desc = node["description"].as_str().unwrap_or_default();
             let value = node["value"].as_bool().unwrap_or(false);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             g.switch_with(token, label, desc, value, disabled, component_switch)
@@ -1550,16 +1529,10 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                 None => intern(format!("{plugin}\x1f{key}\x1f{action}")),
             };
             let raw_label = node["label"].as_str().unwrap_or_default().trim();
-            let icon = g.valid_icon(node).map(|s| intern(s.to_owned()));
+            let icon = g.valid_icon(node);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             if let (Some(icon_path), true, false) = (icon, raw_label.is_empty(), disabled) {
-                let tooltip = intern(
-                    node["tooltip"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(action)
-                        .to_owned(),
-                );
+                let tooltip = node["tooltip"].as_str().filter(|s| !s.is_empty()).unwrap_or(action);
                 let (color, hover, bg) = Gpui::slot_icon_colors(node);
                 g.slot_icon_button(
                     token,
@@ -1574,7 +1547,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
                     component_button,
                 )
             } else {
-                let label = intern(raw_label.to_owned());
+                let label = raw_label;
                 let variant = match node["variant"].as_str() {
                     Some("primary") => PRIMARY,
                     Some("danger") => DANGER,
@@ -1703,10 +1676,7 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
             if let Some(input) = g.text_input(input_holder, setting.key, &current_str, "", edit) {
                 fine = g.child(fine, input);
             } else {
-                fine = g.child(
-                    fine,
-                    g.text(intern(format!("Current: {current_str}")), 12.0, 0.0, MUTED),
-                );
+                fine = g.child(fine, g.text(&format!("Current: {current_str}"), 12.0, 0.0, MUTED));
             }
             fine = g.child(
                 fine,
@@ -1747,10 +1717,10 @@ fn setting_row(g: &Gpui, plugin_name: &'static str, setting: &'static Setting) -
         controls = g.child(controls, input);
     } else if number {
         controls = g.child(controls, button("-", "-1", step));
-        controls = g.child(controls, g.text(intern(text), 14.0, 0.0, TEXT));
+        controls = g.child(controls, g.text(&text, 14.0, 0.0, TEXT));
         controls = g.child(controls, button("+", "1", step));
     } else {
-        controls = g.child(controls, g.text(intern(text), 14.0, 0.0, TEXT));
+        controls = g.child(controls, g.text(&text, 14.0, 0.0, TEXT));
         if g.can_paste() {
             controls = g.child(controls, button("Paste", "paste", paste));
         }
@@ -1970,7 +1940,7 @@ fn ui_elements_modal(g: &Gpui, _title: &'static str) -> Div {
             } else if any_icon {
                 label = g.child(label, g.style(g.div(), |style| style.px::<2>(style.layout.size, 20.0)));
             }
-            label = g.child(label, g.text(intern(owner.to_owned()), 16.0, 600.0, TEXT));
+            label = g.child(label, g.text(owner, 16.0, 600.0, TEXT));
             let line = g.style(row(g, 16.0, SPACE_BETWEEN), |style| {
                 style.width(1.0);
                 style.px::<1>(style.layout.size + 8, 24.0);

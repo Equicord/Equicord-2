@@ -1,9 +1,10 @@
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 
-use super::plugins::{halves, intern};
+use super::plugins::halves;
 use crate::api::{settings_model, styles};
 use crate::components::artwork;
+use crate::components::gpui::intern;
 use crate::components::gpui::{Div, Gpui, SharedString};
 use crate::plugin_api::notifications;
 
@@ -160,7 +161,7 @@ fn heading(g: &Gpui, title: &'static str, description: &'static str) -> Div {
 
 fn theme_card(g: &Gpui, meta: &styles::ThemeMeta) -> Div {
     let toggle_id = intern(format!("th-toggle\x1f{}", meta.file));
-    let title = g.style(g.text(intern(meta.name.clone()), 16.0, 700.0, CARD_TEXT), |style| {
+    let title = g.style(g.text(&meta.name, 16.0, 700.0, CARD_TEXT), |style| {
         style.flex_grow(1.0);
         style.px::<1>(style.layout.min_size, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
@@ -223,26 +224,20 @@ fn theme_card(g: &Gpui, meta: &styles::ThemeMeta) -> Div {
 
     let mut details = g.stack(0.0);
     if meta.author != "Unknown" {
-        let byline = g.style(
-            g.text(intern(format!("By {}", meta.author)), 13.0, 0.0, CARD_MUTED),
-            |style| {
-                style.put(style.layout.white_space, 1u8);
-                style.px::<1>(style.layout.line_height, 16.25);
-            },
-        );
+        let byline = g.style(g.text(&format!("By {}", meta.author), 13.0, 0.0, CARD_MUTED), |style| {
+            style.put(style.layout.white_space, 1u8);
+            style.px::<1>(style.layout.line_height, 16.25);
+        });
         details = g.child(details, byline);
     }
-    let description = g.style(
-        g.text(intern(meta.description.clone()), 13.0, 0.0, CARD_MUTED),
-        |style| {
-            style.px::<1>(style.layout.line_height, 16.25);
-            style.px::<1>(style.layout.size + 8, 34.0);
-            style.put(style.layout.overflow, [2u8; 2]);
-            style.put(style.layout.line_clamp, [1u64, 2]);
-            style.put(style.layout.text_overflow, 0u64);
-            style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
-        },
-    );
+    let description = g.style(g.text(&meta.description, 13.0, 0.0, CARD_MUTED), |style| {
+        style.px::<1>(style.layout.line_height, 16.25);
+        style.px::<1>(style.layout.size + 8, 34.0);
+        style.put(style.layout.overflow, [2u8; 2]);
+        style.put(style.layout.line_clamp, [1u64, 2]);
+        style.put(style.layout.text_overflow, 0u64);
+        style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
+    });
     let details = g.child(details, description);
     g.child(g.child(g.card(6.0, 12.0, CARD_SURFACE, true), header), details)
 }

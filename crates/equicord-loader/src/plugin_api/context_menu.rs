@@ -23,7 +23,6 @@ use crate::plugin_api::extensions;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Bounded, Callees, Follow, Image, Own};
-use crate::utils::intern::Interner;
 
 const ENTRY_LIMIT: usize = 0x400;
 const ITEM_OFFSET: usize = 0x20;
@@ -84,9 +83,6 @@ enum LeylineAction {
 const LEYLINE_ROW_LIMIT: usize = 0x800;
 const LEYLINE_ID_PREFIX: &str = "equicord-menu-";
 
-const MOST_HEADER_LABELS: usize = 256;
-const MOST_HEADER_LABEL_BYTES: usize = 16 << 10;
-static HEADER_LABELS: Interner = Interner::new("guild header menu labels", MOST_HEADER_LABELS, MOST_HEADER_LABEL_BYTES);
 static MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static MENU_EXTEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static TEXTAREA_MENU: AtomicUsize = AtomicUsize::new(0);
@@ -3666,13 +3662,12 @@ extern "C" fn guild_header_rows(out: Rows, guild: u64) {
         }
         *LAST_MENU_CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
         // SAFETY: reserve is `Vec<row>::reserve(&mut rows, additional)` and row_new is the row constructor
-        // `(sret, id ptr, id len, &label)` the rows are collected with. Both were read from the rows collector.
+        // `(sret, id ptr, id len, &label)` the rows are collected with. Both were read from the rows collector. The
+        // constructor copies the id and moves the label out, so each owned label is handed over once.
         let reserve = unsafe { core::mem::transmute::<usize, extern "C-unwind" fn(Rows, usize)>(header.reserve) };
         reserve(out, entries.len());
         for ext in entries {
-            let Ok(label) = HEADER_LABELS.get(entry_label(&ext)) else {
-                continue;
-            };
+            let label = entry_label(&ext);
             let target = if ext.target.is_empty() {
                 "guild-header-popout"
             } else {
@@ -3691,7 +3686,7 @@ extern "C" fn guild_header_rows(out: Rows, guild: u64) {
             unsafe {
                 let row_new: extern "C-unwind" fn(*mut u8, *const u8, usize, *const SharedString) =
                     core::mem::transmute(header.row_new);
-                row_new(row.0.as_mut_ptr(), id.as_ptr(), id.len(), &SharedString::new(label));
+                row_new(row.0.as_mut_ptr(), id.as_ptr(), id.len(), &SharedString::owned(label));
             }
             // SAFETY: as above.
             #[cfg(target_arch = "aarch64")]
@@ -3701,7 +3696,7 @@ extern "C" fn guild_header_rows(out: Rows, guild: u64) {
                     row.0.as_mut_ptr(),
                     id.as_ptr(),
                     id.len(),
-                    &SharedString::new(label),
+                    &SharedString::owned(label),
                 )
             };
             if let Some(icon) = icon_id(&ext.meta) {

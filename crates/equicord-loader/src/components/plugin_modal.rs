@@ -3,15 +3,14 @@
 // sidebars, TextInputs, Avatars, colored role dots, permission checkmark rows, tooltips, and
 // pinned footer action bars.
 
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
 use super::gpui::{
-    Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, close_view_modal, open_custom_view_modal,
-    redraw_view, set_view_modal_meta,
+    Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, close_view_modal, intern,
+    open_custom_view_modal, redraw_view, set_view_modal_meta,
 };
 
 const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
@@ -61,18 +60,6 @@ struct ActivePluginModal {
 }
 
 static ACTIVE_MODAL: Mutex<Option<ActivePluginModal>> = Mutex::new(None);
-
-fn intern(s: String) -> &'static str {
-    static STRINGS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut guard = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(HashSet::new);
-    if let Some(&existing) = set.get(s.as_str()) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(s.into_boxed_str());
-    set.insert(leaked);
-    leaked
-}
 
 fn parse_size(raw: Option<&str>) -> u8 {
     match raw.unwrap_or("lg") {
@@ -671,15 +658,15 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
             }
         }
         "heading" => {
-            let title = intern(node["title"].as_str().unwrap_or_default().to_owned());
+            let title = node["title"].as_str().unwrap_or_default();
             let mut box_div = g.child(g.stack(4.0), g.text(title, 15.0, 700.0, TEXT));
             if let Some(desc) = node["description"].as_str().filter(|s| !s.is_empty()) {
-                box_div = g.child(box_div, g.text(intern(desc.to_owned()), 13.0, 0.0, MUTED));
+                box_div = g.child(box_div, g.text(desc, 13.0, 0.0, MUTED));
             }
             box_div
         }
         "text" => {
-            let text = intern(node["text"].as_str().unwrap_or_default().to_owned());
+            let text = node["text"].as_str().unwrap_or_default();
             let size = node["size"].as_f64().unwrap_or(14.0) as f32;
             let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
             let color = parse_color(node["color"].as_str(), TEXT);
@@ -714,7 +701,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
             })
         }
         "badge" => {
-            let text = intern(node["text"].as_str().unwrap_or_default().to_owned());
+            let text = node["text"].as_str().unwrap_or_default();
             let fg = parse_color(node["color"].as_str(), TEXT);
             let bg = parse_color(node["bg"].as_str(), ACTIVE_PILL);
             let pill = g.style(g.flex(g.div()), |style| {
@@ -809,7 +796,6 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
         }
         "icon" => {
             if let Some(icon_path) = g.valid_icon(node) {
-                let icon_path = intern(icon_path.to_owned());
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
                 let color = parse_color(node["color"].as_str(), MUTED);
                 g.hover_icon(icon_path, size, color, color)
@@ -828,7 +814,7 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
             }
         }
         "notice" => {
-            let text = intern(node["text"].as_str().unwrap_or_default().to_owned());
+            let text = node["text"].as_str().unwrap_or_default();
             let (icon, color) = match node["color"].as_str() {
                 Some("danger") => ("icons/Warning.svg", RED),
                 Some("warn") => ("icons/Warning.svg", YELLOW),
@@ -850,18 +836,18 @@ fn render_node(g: &Gpui, modal_id: u64, node: &Value, depth: usize) -> Div {
                 })
             };
             g.text_input(holder, token, value, placeholder, on_modal_input)
-                .unwrap_or_else(|| g.text(intern(value.to_owned()), 13.0, 0.0, MUTED))
+                .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED))
         }
         "button" => {
             let action = intern(node["action"].as_str().unwrap_or("click").to_owned());
-            let label = intern(node["label"].as_str().unwrap_or_default().to_owned());
+            let label = node["label"].as_str().unwrap_or_default();
             let variant = parse_variant(node["variant"].as_str());
             let size = match node["size"].as_str() {
                 Some("small") => SMALL,
                 _ => MEDIUM,
             };
             let disabled = node["disabled"].as_bool().unwrap_or(false);
-            let icon = g.valid_icon(node).map(|s| intern(s.to_owned()));
+            let icon = g.valid_icon(node);
             if !disabled && icon.is_some() {
                 g.button_for_icon(g.div(), action, label, variant, size, icon, on_modal_button)
             } else {
@@ -914,7 +900,7 @@ fn render_active_modal(g: &Gpui, _title: &'static str) -> Div {
             let label = intern(btn["label"].as_str().unwrap_or_default().to_owned());
             let variant = parse_variant(btn["variant"].as_str());
             let disabled = btn["disabled"].as_bool().unwrap_or(false);
-            let icon = g.valid_icon(btn).map(|s| intern(s.to_owned()));
+            let icon = g.valid_icon(btn);
             let el = if !disabled && icon.is_some() {
                 g.button_for_icon(g.div(), action, label, variant, MEDIUM, icon, on_modal_button)
             } else {

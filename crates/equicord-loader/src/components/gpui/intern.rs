@@ -13,9 +13,12 @@ const MOST_TEXTS: usize = 16_384;
 const MOST_TEXT_BYTES: usize = 4 << 20;
 const MOST_ASSETS: usize = 4_096;
 const MOST_ASSET_BYTES: usize = 4 << 20;
+const MOST_PLACEHOLDERS: usize = 256;
+const MOST_PLACEHOLDER_BYTES: usize = 32 << 10;
 
 static TEXTS: Interner = Interner::new("gpui ids and arguments", MOST_TEXTS, MOST_TEXT_BYTES);
 static ASSETS: Interner = Interner::new("gpui asset paths", MOST_ASSETS, MOST_ASSET_BYTES);
+static PLACEHOLDERS: Interner = Interner::new("gpui input placeholders", MOST_PLACEHOLDERS, MOST_PLACEHOLDER_BYTES);
 
 pub fn interned(text: &str) -> Result<&'static str, PoolFull> {
     TEXTS.get(text)
@@ -37,6 +40,11 @@ pub fn intern(text: String) -> &'static str {
             text
         }
     }
+}
+
+/// A text input placeholder, which Phoenix keeps by pointer for as long as the field lives.
+pub fn interned_placeholder(text: &str) -> Result<&'static str, PoolFull> {
+    PLACEHOLDERS.get(text)
 }
 
 /// Element ids for a fixed number of places, each leaked once when first used, so ids chosen by position never grow a

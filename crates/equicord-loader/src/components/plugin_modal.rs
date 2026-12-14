@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::gpui::{
     Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, Places, close_view_modal,
-    forget_text_inputs, open_custom_view_modal, redraw_view, set_view_modal_meta,
+    forget_text_inputs, interned_placeholder, open_custom_view_modal, redraw_view, set_view_modal_meta,
 };
 
 const MODAL_PLACE_PREFIX: &str = "modal\x1f";
@@ -957,7 +957,7 @@ fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let action = node["action"].as_str().unwrap_or("input");
             let value = node["value"].as_str().unwrap_or_default();
             let placeholder =
-                crate::components::gpui::interned(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
+                interned_placeholder(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
             let id = node["id"].as_str().filter(|id| !id.is_empty()).unwrap_or(action);
             let Some(place) = input_place(id, action) else {
                 return g.text(value, 13.0, 0.0, MUTED);

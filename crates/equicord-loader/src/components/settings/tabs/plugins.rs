@@ -14,7 +14,7 @@ use crate::bridge;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::artwork;
 use crate::components::gpui::{
-    Ask, Choice, Div, Gpui, MODAL_SIZE_MD, Places, PoolFull, interned, open_custom_view_modal,
+    Ask, Choice, Div, Gpui, MODAL_SIZE_MD, Places, PoolFull, interned, interned_placeholder, open_custom_view_modal,
 };
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::gpui::{ViewRefusal, interned_asset, redraw_view};
@@ -1554,7 +1554,7 @@ fn render_ui_node(g: &Gpui, plugin: &'static str, key: &'static str, node: &Valu
             let value = node["value"].as_str().unwrap_or_default();
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             let placeholder =
-                crate::components::gpui::interned(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
+                interned_placeholder(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
             let token = node_token(plugin, key, action, node);
             let (false, Ok(token)) = (disabled, token) else {
                 return g.text(value, 13.0, 0.0, MUTED);

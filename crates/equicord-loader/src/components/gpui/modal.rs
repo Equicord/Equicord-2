@@ -5524,8 +5524,9 @@ pub fn remember_workspace(view: *const u8, app: *mut c_void) {
     }
 }
 
-fn create_field(inputs: &Inputs, app: usize, window: usize, value: &str, placeholder: &str) -> Option<Field> {
-    // SAFETY: the native FieldState is created with the current App and Window and the located setters consume its verified buffer.
+fn create_field(inputs: &Inputs, app: usize, window: usize, value: &str, placeholder: &'static str) -> Option<Field> {
+    // SAFETY: the native FieldState is created with the current App and Window and the located setters consume its
+    // verified buffer. The value setter copies the value, the placeholder setter keeps a pointer, so it is 'static.
     unsafe {
         let mut handle = [0u8; 0x20];
         #[cfg(not(target_arch = "aarch64"))]
@@ -5703,7 +5704,7 @@ impl Gpui {
     // after each change the user makes. Only inside our modal's render, which provides
     // the app and window.
     #[cfg(windows)]
-    pub(crate) fn prepare_text_input(&self, id: &'static str, value: &str, placeholder: &str) {
+    pub(crate) fn prepare_text_input(&self, id: &'static str, value: &str, placeholder: &'static str) {
         let (app, window) = (
             RENDER_APP.load(Ordering::Relaxed),
             RENDER_WINDOW.load(Ordering::Relaxed),
@@ -5736,7 +5737,7 @@ impl Gpui {
         parent: impl FnOnce() -> Div,
         id: &'static str,
         value: &str,
-        placeholder: &str,
+        placeholder: &'static str,
         edited: fn(&'static str, &str),
     ) -> Option<Div> {
         let inputs = INPUTS.get()?;

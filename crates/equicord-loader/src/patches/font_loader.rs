@@ -10,7 +10,7 @@ use crate::api::settings_model;
 use crate::components::gpui;
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
-use crate::utils::intern::PoolFull;
+use crate::utils::intern::{Interner, PoolFull};
 
 const MOST_FONT_FAMILIES: usize = 32;
 const MOST_FONT_FAMILY_BYTES: usize = 128;
@@ -19,6 +19,11 @@ static RESOLVE_FONT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static FONT_LOADER_ENABLED: AtomicBool = AtomicBool::new(false);
 static FONT_LOADER_CODE: AtomicBool = AtomicBool::new(false);
 static FONT_LOADER_FAMILY: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
+static FAMILY_NAMES: Interner = Interner::new(
+    "font families",
+    MOST_FONT_FAMILIES,
+    MOST_FONT_FAMILIES * MOST_FONT_FAMILY_BYTES,
+);
 static FONT_FAMILIES: Mutex<Vec<&'static &'static str>> = Mutex::new(Vec::new());
 static FONT_REGISTERED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static FONT_ADD_FONTS: AtomicUsize = AtomicUsize::new(0);
@@ -159,22 +164,29 @@ mod coretext_fonts {
     }
 }
 
-fn publish_font_family(family: &str) -> Result<(), PoolFull> {
+/// Why a font family is not handed to Phoenix.
+#[derive(Debug, PartialEq)]
+enum FamilyRefused {
+    TooLong,
+    Full(PoolFull),
+}
+
+fn publish_font_family(family: &str) -> Result<(), FamilyRefused> {
+    if family.len() > MOST_FONT_FAMILY_BYTES {
+        crate::log(&format!(
+            "font_loader: the family name is {} bytes, longer than the {MOST_FONT_FAMILY_BYTES} kept, pick a shorter one",
+            family.len()
+        ));
+        return Err(FamilyRefused::TooLong);
+    }
+    let name = FAMILY_NAMES.get(family).map_err(FamilyRefused::Full)?;
     let mut families = FONT_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
-    let cell = match families.iter().find(|&&&known| known == family) {
+    let cell = match families.iter().find(|&&&known| std::ptr::eq(known, name)) {
         Some(&cell) => cell,
-        None if families.len() < MOST_FONT_FAMILIES && family.len() <= MOST_FONT_FAMILY_BYTES => {
-            let text: &'static str = Box::leak(Box::<str>::from(family));
-            let cell: &'static &'static str = Box::leak(Box::new(text));
+        None => {
+            let cell: &'static &'static str = Box::leak(Box::new(name));
             families.push(cell);
             cell
-        }
-        None => {
-            crate::log(&format!(
-                "font_loader: {family} is left out, only {MOST_FONT_FAMILIES} families of at most \
-                 {MOST_FONT_FAMILY_BYTES} bytes are kept until restart"
-            ));
-            return Err(PoolFull);
         }
     };
     FONT_LOADER_FAMILY.store((cell as *const &'static str).cast_mut(), Ordering::Release);
@@ -473,8 +485,14 @@ mod tests {
         }
         assert_eq!(publish_font_family("nobody sans"), Ok(()));
         assert_eq!(FONT_LOADER_FAMILY.load(Ordering::Acquire), first);
-        assert_eq!(publish_font_family("nobody serif"), Err(PoolFull));
+        assert_eq!(publish_font_family("nobody serif"), Err(FamilyRefused::Full(PoolFull)));
         assert_eq!(FONT_FAMILIES.lock().unwrap().len(), MOST_FONT_FAMILIES);
+    }
+
+    #[test]
+    fn a_family_name_that_is_too_long_is_refused_as_too_long() {
+        let name = "n".repeat(MOST_FONT_FAMILY_BYTES + 1);
+        assert_eq!(publish_font_family(&name), Err(FamilyRefused::TooLong));
     }
 
     #[test]

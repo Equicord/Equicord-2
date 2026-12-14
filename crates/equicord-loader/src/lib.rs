@@ -215,7 +215,6 @@ fn on_attach() {
         status.push(patches::always_expand_roles::install(host));
         status.extend(patches::always_trust::install(host));
         status.push(patches::mic_loopback_tester::install(host));
-        status.extend(patches::collapsible_ui::install(host));
         status.push(patches::font_loader::install(host));
         status.extend(patches::native_audio::install(host));
         status.push(patches::message_alerts::install(host));
@@ -234,6 +233,9 @@ fn on_attach() {
         || "notrack: host image not found".to_owned(),
         plugins::notrack::events::install,
     ));
+    if let Some(image) = host.as_ref() {
+        status.push(crate::plugin_api::server_list::install_rail_fit(image));
+    }
     // Install the sidebar before Phoenix can open settings.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let settings = host.as_ref().map(components::settings::install);

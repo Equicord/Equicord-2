@@ -1820,11 +1820,6 @@ extern "C-unwind" fn host_detour(out: *mut Div, host: *mut Div, child: usize) ->
             return;
         }
         let g = Gpui;
-        if let Some(hidden) = crate::patches::collapsible_ui::hidden_user_area(&g) {
-            // SAFETY: the original wrote the host Div to `out`, and it moves into the hidden wrapper written back.
-            unsafe { out.write_unaligned(g.child(hidden, out.read_unaligned())) };
-            return;
-        }
         if let Some(row) = user_area_row(&g).filter(|_| INLINE.get().is_none()) {
             // SAFETY: the original wrote the host Div to `out`, and it moves through `g.child` back into it.
             unsafe { out.write_unaligned(g.child(out.read_unaligned(), row)) };
@@ -1843,12 +1838,6 @@ extern "C-unwind" fn panels_child_detour(out: *mut Div, host: *mut Div, child: u
     if PANELS_CHILD_LEFT.try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1)) == Ok(1) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if !gpui::is_ready() {
-                return;
-            }
-            let g = Gpui;
-            if let Some(hidden) = crate::patches::collapsible_ui::hidden_user_area(&g) {
-                // SAFETY: the original wrote the Div to `out`, and it moves into the hidden wrapper written back.
-                unsafe { out.write_unaligned(g.child(hidden, out.read_unaligned())) };
                 return;
             }
             attach_overlays(out);

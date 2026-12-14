@@ -11,9 +11,7 @@ pub mod registry;
 pub mod title_bar;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicUsize;
-#[cfg(target_arch = "x86_64")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 

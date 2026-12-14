@@ -37,14 +37,35 @@ const MAX_DECORATIONS: usize = 6;
 const MAX_NICKNAME_ICONS: usize = 4;
 const MAX_ACCESSORIES: usize = 4;
 const MAX_POPOVERS: usize = 6;
-const MOST_ROW_BUTTONS: usize = MAX_DECORATIONS + MAX_NICKNAME_ICONS + MAX_ACCESSORIES + MAX_POPOVERS;
 const ROW_ID_SLOTS: usize = 1024;
-const ROW_SLOTS: [&str; 4] = [
-    RowKind::Decoration.slot(),
-    RowKind::NicknameIcon.slot(),
-    RowKind::Accessory.slot(),
-    RowKind::Popover.slot(),
+/// Every row kind, in the order their buttons take places in a row.
+const ROW_KINDS: [RowKind; 4] = [
+    RowKind::Decoration,
+    RowKind::NicknameIcon,
+    RowKind::Accessory,
+    RowKind::Popover,
 ];
+const ROW_SLOTS: [&str; ROW_KINDS.len()] = {
+    let mut slots = [""; ROW_KINDS.len()];
+    let mut at = 0;
+    while at < ROW_KINDS.len() {
+        slots[at] = ROW_KINDS[at].slot();
+        at += 1;
+    }
+    slots
+};
+const MOST_ROW_BUTTONS: usize = buttons_before(ROW_KINDS.len());
+
+/// How many buttons the first `count` kinds of `ROW_KINDS` take in a row.
+const fn buttons_before(count: usize) -> usize {
+    let mut buttons = 0;
+    let mut at = 0;
+    while at < count {
+        buttons += ROW_KINDS[at].most();
+        at += 1;
+    }
+    buttons
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowKind {
@@ -74,12 +95,7 @@ impl RowKind {
     }
 
     const fn first_button(self) -> usize {
-        match self {
-            RowKind::Decoration => 0,
-            RowKind::NicknameIcon => MAX_DECORATIONS,
-            RowKind::Accessory => MAX_DECORATIONS + MAX_NICKNAME_ICONS,
-            RowKind::Popover => MAX_DECORATIONS + MAX_NICKNAME_ICONS + MAX_ACCESSORIES,
-        }
+        buttons_before(self as usize)
     }
 }
 
@@ -1706,14 +1722,9 @@ mod tests {
 
     #[test]
     fn every_row_button_has_one_id_of_its_own() {
-        let kinds = [
-            RowKind::Decoration,
-            RowKind::NicknameIcon,
-            RowKind::Accessory,
-            RowKind::Popover,
-        ];
         let mut seen = std::collections::HashSet::new();
-        for kind in kinds {
+        for (at, kind) in ROW_KINDS.into_iter().enumerate() {
+            assert_eq!(kind as usize, at, "ROW_KINDS follows the declaration order");
             for index in 0..kind.most() {
                 for row_slot in [0, 5, ROW_ID_SLOTS - 1] {
                     let id = row_button_id(kind, index, row_slot).unwrap();

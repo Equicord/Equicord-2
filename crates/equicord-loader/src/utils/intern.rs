@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// The pool holds its most texts or bytes, so a new text was left out.
@@ -6,9 +7,11 @@ use std::sync::{Mutex, PoisonError};
 pub struct PoolFull;
 
 pub struct Interner {
+    name: &'static str,
     most_texts: usize,
     most_bytes: usize,
     interned: Mutex<Interned>,
+    full_logged: AtomicBool,
 }
 
 struct Interned {
@@ -17,15 +20,33 @@ struct Interned {
 }
 
 impl Interner {
-    pub const fn new(most_texts: usize, most_bytes: usize) -> Interner {
+    pub const fn new(name: &'static str, most_texts: usize, most_bytes: usize) -> Interner {
         Interner {
+            name,
             most_texts,
             most_bytes,
             interned: Mutex::new(Interned { texts: None, bytes: 0 }),
+            full_logged: AtomicBool::new(false),
         }
     }
 
+    /// The one leaked copy of `text`, or `PoolFull` once the pool holds its most texts or bytes. The first refusal
+    /// is logged.
     pub fn get(&self, text: &str) -> Result<&'static str, PoolFull> {
+        let interned = self.get_quiet(text);
+        if interned.is_err() && !self.full_logged.swap(true, Ordering::Relaxed) {
+            crate::log(&format!(
+                "intern: the {} are full ({} texts or {} bytes), a new {} byte one is left out",
+                self.name,
+                self.most_texts,
+                self.most_bytes,
+                text.len()
+            ));
+        }
+        interned
+    }
+
+    fn get_quiet(&self, text: &str) -> Result<&'static str, PoolFull> {
         let mut interned = self.interned.lock().unwrap_or_else(PoisonError::into_inner);
         let Interned { texts, bytes } = &mut *interned;
         let texts = texts.get_or_insert_default();
@@ -54,7 +75,7 @@ mod tests {
 
     #[test]
     fn returns_one_copy_per_text() {
-        let interner = Interner::new(4, 64);
+        let interner = Interner::new("nobody texts", 4, 64);
         let first = interner.get("nobody").unwrap();
         let again = interner.get(&String::from("nobody")).unwrap();
         assert_eq!(first, "nobody");
@@ -64,7 +85,7 @@ mod tests {
 
     #[test]
     fn stays_under_the_text_cap_for_100000_distinct_texts() {
-        let interner = Interner::new(256, 1 << 20);
+        let interner = Interner::new("nobody texts", 256, 1 << 20);
         let refused = (0..100_000)
             .filter(|index| interner.get(&format!("edited message {index}")) == Err(PoolFull))
             .count();
@@ -74,7 +95,7 @@ mod tests {
 
     #[test]
     fn stays_under_the_byte_cap() {
-        let interner = Interner::new(100, 10);
+        let interner = Interner::new("nobody texts", 100, 10);
         assert_eq!(interner.get("12345"), Ok("12345"));
         assert_eq!(interner.get("123456"), Err(PoolFull));
         assert_eq!(interner.get("67890"), Ok("67890"));
@@ -84,7 +105,7 @@ mod tests {
 
     #[test]
     fn a_full_pool_refuses_new_texts_and_keeps_every_known_id_and_arg() {
-        let interner = Interner::new(64, 1 << 20);
+        let interner = Interner::new("nobody texts", 64, 1 << 20);
         let fixed = [
             "chat_button\x1fFavGifs\x1fopen",
             "settings-reset",

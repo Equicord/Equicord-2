@@ -9,6 +9,7 @@
 //! below the message row, both dispatching `equicord:extension-click` on click.
 
 use core::ffi::c_void;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
 use std::sync::Mutex;
@@ -18,6 +19,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 use serde_json::json;
 
 use crate::components::gpui::{self, Div, Gpui, Places};
+use crate::components::settings::tabs::plugins::MOST_NODE_CONTROLS;
 use crate::plugin_api::extensions::ExtensionEntry;
 use crate::utils::arguments::Abi;
 use crate::utils::arm64::{self, Ins};
@@ -1026,6 +1028,17 @@ const ACCESSORY_SIZE: SlotSize = SlotSize {
     label_chars: 24,
 };
 
+/// The id of the `control`-th button or switch across the extension nodes of row `row_slot`.
+fn node_control_id(row_slot: usize, control: usize) -> Option<&'static str> {
+    static IDS: Places<{ ROW_ID_SLOTS * MOST_NODE_CONTROLS }> = Places::new();
+    if row_slot >= ROW_ID_SLOTS || control >= MOST_NODE_CONTROLS {
+        return None;
+    }
+    IDS.get(row_slot * MOST_NODE_CONTROLS + control, || {
+        format!("message_row\x1fnode\x1f{control}\x1f{row_slot}")
+    })
+}
+
 fn row_button_id(kind: RowKind, index: usize, row_slot: usize) -> Option<&'static str> {
     if index >= kind.most() {
         return None;
@@ -1233,6 +1246,8 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     };
     ROW_MSG_IDS[row_slot].store(row_msg_id, Ordering::Relaxed);
     ROW_CH_IDS[row_slot].store(row_ch_id, Ordering::Relaxed);
+    let row_controls = Cell::new(0);
+    let next_control = || node_control_id(row_slot, row_controls.replace(row_controls.get() + 1));
     let row = RowIds {
         message: row_msg_id,
         channel: row_ch_id,
@@ -1281,12 +1296,13 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         for (index, entry) in nickname_icons.iter().take(RowKind::NicknameIcon.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
                 let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
-                let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                let rendered = crate::components::settings::tabs::plugins::render_placed_extension_node(
                     &g,
                     RowKind::NicknameIcon.slot(),
                     owner,
                     id,
                     &entry.meta["node"],
+                    &next_control,
                 );
                 strip = g.child(strip, rendered);
                 continue;
@@ -1304,12 +1320,13 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         for (index, entry) in decorations.iter().take(RowKind::Decoration.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
                 let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
-                let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                let rendered = crate::components::settings::tabs::plugins::render_placed_extension_node(
                     &g,
                     RowKind::Decoration.slot(),
                     owner,
                     id,
                     &entry.meta["node"],
+                    &next_control,
                 );
                 strip = g.child(strip, rendered);
                 continue;
@@ -1397,12 +1414,13 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         for (index, entry) in accessories.iter().take(RowKind::Accessory.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
                 let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
-                let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                let rendered = crate::components::settings::tabs::plugins::render_placed_extension_node(
                     &g,
                     RowKind::Accessory.slot(),
                     owner,
                     id,
                     &entry.meta["node"],
+                    &next_control,
                 );
                 strip = g.child(strip, rendered);
                 continue;
@@ -1485,12 +1503,13 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
         for (index, entry) in popovers.iter().take(RowKind::Popover.most()).enumerate() {
             if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
                 let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
-                let rendered = crate::components::settings::tabs::plugins::render_extension_node(
+                let rendered = crate::components::settings::tabs::plugins::render_placed_extension_node(
                     &g,
                     RowKind::Popover.slot(),
                     owner,
                     id,
                     &entry.meta["node"],
+                    &next_control,
                 );
                 bar = g.child(bar, rendered);
                 continue;
@@ -1718,6 +1737,33 @@ mod tests {
             slot_payload("message_decoration\x1fTestPlugin\x1fpin\x1f5", &live),
             None
         );
+    }
+
+    #[test]
+    fn a_message_row_has_a_place_for_every_control_below_the_cap() {
+        assert!((0..MOST_NODE_CONTROLS).all(|control| node_control_id(0, control).is_some()));
+        assert!((0..MOST_NODE_CONTROLS).all(|control| node_control_id(ROW_ID_SLOTS - 1, control).is_some()));
+        assert_eq!(node_control_id(0, MOST_NODE_CONTROLS), None);
+        assert_eq!(node_control_id(ROW_ID_SLOTS, 0), None);
+    }
+
+    #[test]
+    fn a_songlink_node_with_21_buttons_per_song_for_three_songs_fits_one_row() {
+        let button = serde_json::json!({ "type": "button", "label": "nobody", "action": "open" });
+        let card = serde_json::json!({ "type": "card", "children": [{ "type": "row", "children": vec![button; 21] }] });
+        let node = serde_json::json!({ "type": "stack", "children": [card.clone(), card.clone(), card] });
+        fn controls(node: &serde_json::Value) -> usize {
+            let own = usize::from(matches!(node["type"].as_str(), Some("button" | "switch")));
+            own + node["children"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(controls)
+                .sum::<usize>()
+        }
+        let count = controls(&node);
+        assert_eq!(count, 63);
+        assert!((0..count).all(|control| node_control_id(5, control).is_some()));
     }
 
     #[test]

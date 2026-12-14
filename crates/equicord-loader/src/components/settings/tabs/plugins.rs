@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +15,8 @@ use crate::bridge;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::artwork;
 use crate::components::gpui::{
-    Ask, Choice, Div, Gpui, MODAL_SIZE_MD, Places, PoolFull, interned, interned_placeholder, open_custom_view_modal,
+    Ask, Choice, Div, Gpui, MODAL_SIZE_MD, Places, PoolFull, SwitchAction, interned, interned_placeholder,
+    open_custom_view_modal,
 };
 #[cfg(any(windows, target_os = "macos"))]
 use crate::components::gpui::{ViewRefusal, interned_asset, redraw_view};
@@ -1182,7 +1184,46 @@ fn dispatch_ext_action(slot: &str, owner: &str, id: &str, action: &str, value: O
     bridge::dispatch_event("equicord:extension-click", payload);
 }
 
-fn ext_node_button(token: &'static str) {
+/// The most buttons and switches one extension node shows, and one message row shows across its nodes.
+pub(crate) const MOST_NODE_CONTROLS: usize = 64;
+
+/// Hands out the element id of each next button or switch of an extension node, or `None` once its places run out.
+type NextPlace<'a> = &'a dyn Fn() -> Option<&'static str>;
+
+/// The id and the `slot\x1fowner\x1fid\x1faction` text of the next control. The control owns its text, so a
+/// control left at a reused place still sends its own action, and the id never carries the action.
+fn control(next: NextPlace, slot: &str, owner: &str, id: &str, action: &str) -> Option<(&'static str, String)> {
+    static FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+    let Some(place) = next() else {
+        if !FULL_LOGGED.swap(true, Ordering::Relaxed) {
+            crate::log(&format!(
+                "plugins: the {owner} node {id} in {slot} has more controls than its {MOST_NODE_CONTROLS} places, \
+                 the rest are left out"
+            ));
+        }
+        return None;
+    };
+    Some((place, format!("{slot}\x1f{owner}\x1f{id}\x1f{action}")))
+}
+
+/// Places for the controls of one entry's node, named by the entry and the control's index, so they come from a set
+/// as small as the installed entries however the node builds its actions.
+fn entry_places<'a>(slot: &'a str, owner: &'a str, id: &'a str) -> impl Fn() -> Option<&'static str> + 'a {
+    let controls = Cell::new(0);
+    move || {
+        let control = controls.replace(controls.get() + 1);
+        (control < MOST_NODE_CONTROLS)
+            .then(|| interned(&format!("{slot}\x1f{owner}\x1f{id}\x1f{control}")).ok())
+            .flatten()
+    }
+}
+
+/// What a node switch hands its handler: its own copy of the text it sends.
+fn node_switch(place: &'static str, token: &str) -> (&'static str, SwitchAction) {
+    (place, SwitchAction::owned(token, ext_node_switch))
+}
+
+fn ext_node_button(token: &str) {
     let mut parts = token.splitn(4, '\x1f');
     if let (Some(slot), Some(owner), Some(id), Some(action)) = (parts.next(), parts.next(), parts.next(), parts.next())
     {
@@ -1190,7 +1231,7 @@ fn ext_node_button(token: &'static str) {
     }
 }
 
-fn ext_node_switch(token: &'static str, checked: bool) {
+fn ext_node_switch(token: &str, checked: bool) {
     let mut parts = token.splitn(4, '\x1f');
     if let (Some(slot), Some(owner), Some(id), Some(action)) = (parts.next(), parts.next(), parts.next(), parts.next())
     {
@@ -1292,28 +1333,33 @@ fn picked(place: &str) -> Option<SelectPick> {
 /// (`profile_sections`, `member_list`, `message_row`, `user_area`, `header_bar`, `server_list`, `chat_bar`).
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(crate) fn render_extension_node(g: &Gpui, slot: &'static str, owner: &str, id: &str, node: &Value) -> Div {
-    render_extension_node_at(g, slot, owner, id, node, 0)
+    render_extension_node_at(g, &entry_places(slot, owner, id), slot, owner, id, node, 0)
 }
 
-/// The one leaked copy of an extension control's id, kept apart from the capped id pool so controls shown once per
-/// message cannot crowd out every other id.
+/// Render an extension node shown once per message: its controls take their ids from `next`, which hands out the
+/// places of the message row.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-fn intern_extension_token(text: String) -> &'static str {
-    static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut texts = TEXTS.lock().unwrap_or_else(|error| error.into_inner());
-    let texts = texts.get_or_insert_default();
-    match texts.get(text.as_str()) {
-        Some(text) => text,
-        None => {
-            let text: &'static str = Box::leak(text.into_boxed_str());
-            texts.insert(text);
-            text
-        }
-    }
+pub(crate) fn render_placed_extension_node(
+    g: &Gpui,
+    slot: &'static str,
+    owner: &str,
+    id: &str,
+    node: &Value,
+    next: NextPlace,
+) -> Div {
+    render_extension_node_at(g, next, slot, owner, id, node, 0)
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-fn render_extension_node_at(g: &Gpui, slot: &'static str, owner: &str, id: &str, node: &Value, depth: usize) -> Div {
+fn render_extension_node_at(
+    g: &Gpui,
+    next: NextPlace,
+    slot: &'static str,
+    owner: &str,
+    id: &str,
+    node: &Value,
+    depth: usize,
+) -> Div {
     if depth >= MAX_UI_NODE_DEPTH {
         return g.div();
     }
@@ -1323,7 +1369,10 @@ fn render_extension_node_at(g: &Gpui, slot: &'static str, owner: &str, id: &str,
             let gap = node["gap"].as_f64().unwrap_or(6.0) as f32;
             let mut stack = g.stack(gap);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_extension_node_at(g, slot, owner, id, child, depth + 1));
+                stack = g.child(
+                    stack,
+                    render_extension_node_at(g, next, slot, owner, id, child, depth + 1),
+                );
             }
             stack
         }
@@ -1342,7 +1391,7 @@ fn render_extension_node_at(g: &Gpui, slot: &'static str, owner: &str, id: &str,
             for child in node["children"].as_array().into_iter().flatten() {
                 container = g.child(
                     container,
-                    render_extension_node_at(g, slot, owner, id, child, depth + 1),
+                    render_extension_node_at(g, next, slot, owner, id, child, depth + 1),
                 );
             }
             container
@@ -1355,7 +1404,7 @@ fn render_extension_node_at(g: &Gpui, slot: &'static str, owner: &str, id: &str,
             for child in node["children"].as_array().into_iter().flatten() {
                 container = g.child(
                     container,
-                    render_extension_node_at(g, slot, owner, id, child, depth + 1),
+                    render_extension_node_at(g, next, slot, owner, id, child, depth + 1),
                 );
             }
             container
@@ -1403,48 +1452,41 @@ fn render_extension_node_at(g: &Gpui, slot: &'static str, owner: &str, id: &str,
         }
         "switch" => {
             let action = node["action"].as_str().unwrap_or("toggle");
-            let token = intern_extension_token(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
+            let Some((place, token)) = control(next, slot, owner, id, action) else {
+                return g.div();
+            };
             let label = node["label"].as_str().unwrap_or_default();
             let desc = node["description"].as_str().unwrap_or_default();
             let value = node["value"].as_bool().unwrap_or(false);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
-            g.switch_with(token, label, desc, value, disabled, ext_node_switch)
+            let (place, change) = node_switch(place, &token);
+            g.switch_with_action(place, label, desc, value, disabled, change)
         }
         "button" => {
             let action = node["action"].as_str().unwrap_or("click");
-            let token = intern_extension_token(format!("{slot}\x1f{owner}\x1f{id}\x1f{action}"));
-            let raw_label = node["label"].as_str().unwrap_or_default().trim();
+            let Some((place, token)) = control(next, slot, owner, id, action) else {
+                return g.div();
+            };
+            let label = node["label"].as_str().unwrap_or_default().trim();
             let icon = g.valid_icon(node);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
-            if let (Some(icon_path), true, false) = (icon, raw_label.is_empty(), disabled) {
+            if let (Some(icon_path), true, false) = (icon, label.is_empty(), disabled) {
                 let tooltip = node["tooltip"].as_str().filter(|s| !s.is_empty()).unwrap_or(action);
                 let (color, hover, bg) = Gpui::slot_icon_colors(node);
-                g.slot_icon_button(
-                    token,
-                    tooltip,
-                    icon_path,
-                    26.0,
-                    16.0,
-                    4.0,
-                    color,
-                    hover,
-                    bg,
-                    ext_node_button,
-                )
+                let glyph = g.hover_icon(icon_path, 16.0, color, hover);
+                return g.slot_glyph_button_owned(place, &token, tooltip, glyph, 26.0, 4.0, bg, ext_node_button);
+            }
+            let variant = match node["variant"].as_str() {
+                Some("primary") => PRIMARY,
+                Some("danger") => DANGER,
+                Some("danger_secondary") => DANGER_SECONDARY,
+                Some("positive") => POSITIVE,
+                _ => SECONDARY,
+            };
+            if disabled {
+                g.button_for_with(g.div(), place, label, variant, SMALL, true, ext_node_button)
             } else {
-                let label = raw_label;
-                let variant = match node["variant"].as_str() {
-                    Some("primary") => PRIMARY,
-                    Some("danger") => DANGER,
-                    Some("danger_secondary") => DANGER_SECONDARY,
-                    Some("positive") => POSITIVE,
-                    _ => SECONDARY,
-                };
-                if !disabled && icon.is_some() {
-                    g.button_for_icon(g.div(), token, label, variant, SMALL, icon, ext_node_button)
-                } else {
-                    g.button_for_with(g.div(), token, label, variant, SMALL, disabled, ext_node_button)
-                }
+                g.button_for_icon_owned(g.div(), place, &token, label, variant, SMALL, icon, ext_node_button)
             }
         }
         _ => g.div(),
@@ -2216,6 +2258,43 @@ pub fn render(g: &Gpui) -> Div {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn controls_with_20000_distinct_actions_leave_the_shared_pool_alone() {
+        let before = crate::components::gpui::interned_count();
+        let mut tokens = Vec::new();
+        for tab in 0..20_000u64 {
+            let next = super::entry_places("header_bar", "nobody", "tabs");
+            let action = format!("visit:{tab}");
+            tokens.push(super::control(&next, "header_bar", "nobody", "tabs", &action).unwrap());
+        }
+        let grown = crate::components::gpui::interned_count() - before;
+        assert!(grown < 1000, "the shared pool grew by {grown} texts");
+        assert_eq!(tokens[0].0, "header_bar\x1fnobody\x1ftabs\x1f0");
+        assert!(core::ptr::eq(tokens[0].0, tokens[19_999].0));
+        assert_eq!(tokens[19_999].1, "header_bar\x1fnobody\x1ftabs\x1fvisit:19999");
+    }
+
+    #[test]
+    fn an_entry_node_gets_a_place_for_every_control_below_the_cap() {
+        let next = super::entry_places("profile_sections", "nobody", "links");
+        assert!((0..super::MOST_NODE_CONTROLS).all(|_| next().is_some()));
+        assert_eq!(next(), None);
+    }
+
+    #[test]
+    fn a_switch_left_at_a_reused_place_sends_its_own_row() {
+        let place = "message_accessory\x1f0\x1f0";
+        let older_token = "message_accessory\x1fnobody\x1fsonglink-1\x1fopen";
+        let newer_token = "message_accessory\x1fnobody\x1fsonglink-2\x1fopen";
+        let (older_place, older) = super::node_switch(place, older_token);
+        let (newer_place, newer) = super::node_switch(place, newer_token);
+        assert_eq!((older_place, newer_place), (place, place));
+        assert_eq!(older.text(), older_token);
+        assert_eq!(newer.text(), newer_token);
+        older.release();
+        newer.release();
+    }
+
     #[test]
     fn a_pick_in_one_select_sends_its_own_value_when_another_shares_its_action() {
         use serde_json::json;

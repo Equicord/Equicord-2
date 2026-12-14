@@ -16,6 +16,8 @@ use crate::utils::image::{Image, Survivors, choose};
 pub use crate::utils::intern::PoolFull;
 use crate::utils::leaked_text;
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
+#[cfg(test)]
+pub use intern::interned_count;
 pub use intern::{Places, intern, interned, interned_asset, interned_placeholder};
 use locate::{BASICS, Basics, Builders, PREPARED, RasterArg, Style};
 #[cfg(target_arch = "x86_64")]
@@ -94,6 +96,50 @@ static OWNED_BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
     ..BUTTON_FOR_CALLBACK
 };
+static OWNED_SWITCH_CALLBACK: CallbackVtable = CallbackVtable {
+    drop: drop_owned_arg,
+    ..SWITCH_CALLBACK
+};
+/// What a switch calls when it changes: a handler and the text it hands the handler.
+pub struct SwitchAction {
+    action: [usize; 3],
+    vtable: &'static CallbackVtable,
+}
+
+impl SwitchAction {
+    /// Calls `change` with `id` itself.
+    pub fn fixed(id: &'static str, change: fn(&'static str, bool)) -> SwitchAction {
+        SwitchAction {
+            action: [change as usize, id.as_ptr() as usize, id.len()],
+            vtable: &SWITCH_CALLBACK,
+        }
+    }
+
+    /// Calls `change` with a copy of `arg` that the switch owns and frees with itself.
+    pub fn owned(arg: &str, change: fn(&str, bool)) -> SwitchAction {
+        let [arg, len] = leaked_text::leak(arg);
+        SwitchAction {
+            action: [change as usize, arg, len],
+            vtable: &OWNED_SWITCH_CALLBACK,
+        }
+    }
+
+    /// The text the handler gets.
+    #[cfg(test)]
+    pub fn text(&self) -> &str {
+        let [_, text, len] = self.action;
+        // SAFETY: the action holds a 'static text or a copy it owns until release.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(text as *const u8, len)) }
+    }
+
+    /// Drops the action the way Phoenix does when it drops the switch.
+    #[cfg(test)]
+    pub fn release(mut self) {
+        // SAFETY: the action was never handed to a switch, so this is its only drop.
+        unsafe { (self.vtable.drop)((&raw mut self.action).cast()) }
+    }
+}
+
 static HEADER_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_header_dismiss as *const c_void);
 
 unsafe extern "C" fn drop_owned_arg(action: *mut c_void) {
@@ -111,7 +157,8 @@ unsafe extern "C-unwind" fn on_switch(
     _window: *mut c_void,
     _app: *mut c_void,
 ) {
-    // SAFETY: our GPUI closure captures a change handler and the &'static str id it is called with.
+    // SAFETY: our GPUI closure captures a change handler and the text it is called with, which is either 'static or
+    // owned by the closure and handed to a handler that takes any lifetime, so it outlives the call.
     unsafe {
         let [change, id, len] = *action;
         let change: fn(&'static str, bool) = transmute(change);
@@ -3264,7 +3311,42 @@ impl Gpui {
         disabled: bool,
         change: fn(&'static str, bool),
     ) -> Div {
-        let change: fn(&'static str, bool) = if disabled { |_, _| {} } else { change };
+        self.switch_with_action(
+            id,
+            title,
+            description,
+            checked,
+            disabled,
+            SwitchAction::fixed(id, change),
+        )
+    }
+
+    /// A switch that calls `change` when it is not disabled. A disabled switch never calls it.
+    pub fn switch_with_action(
+        &self,
+        id: &'static str,
+        title: &str,
+        description: &str,
+        checked: bool,
+        disabled: bool,
+        mut change: SwitchAction,
+    ) -> Div {
+        if disabled {
+            change.action[0] = (|_, _| {}) as fn(&str, bool) as usize;
+        }
+        self.any_switch(id, title, description, checked, disabled, change)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn any_switch(
+        &self,
+        id: &'static str,
+        title: &str,
+        description: &str,
+        checked: bool,
+        disabled: bool,
+        change: SwitchAction,
+    ) -> Div {
         let controls = CONTROLS.get().unwrap();
         let mut switch = Switch([0; 0x258]);
         let mut out = Div([0; 0x88]);
@@ -3294,11 +3376,7 @@ impl Gpui {
             if let (true, Some(&at)) = (disabled, SWITCH_DISABLED.get()) {
                 *ptr.add(at) = 1;
             }
-            self.callback(
-                ptr.add(controls.builders.switch_change),
-                [change as usize, id.as_ptr() as usize, id.len()],
-                &SWITCH_CALLBACK,
-            );
+            self.callback(ptr.add(controls.builders.switch_change), change.action, change.vtable);
             #[cfg(not(target_arch = "aarch64"))]
             {
                 let into_div: extern "C" fn(*mut u8, *mut u8) -> *mut u8 = transmute(controls.builders.switch_into_div);

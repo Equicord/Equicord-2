@@ -42,6 +42,11 @@ pub fn intern(text: String) -> &'static str {
     }
 }
 
+#[cfg(test)]
+pub fn interned_count() -> usize {
+    TEXTS.usage().0
+}
+
 /// A text input placeholder, which Phoenix keeps by pointer for as long as the field lives.
 pub fn interned_placeholder(text: &str) -> Result<&'static str, PoolFull> {
     PLACEHOLDERS.get(text)

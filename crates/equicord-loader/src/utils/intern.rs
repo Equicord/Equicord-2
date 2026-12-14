@@ -63,7 +63,7 @@ impl Interner {
     }
 
     #[cfg(test)]
-    fn usage(&self) -> (usize, usize) {
+    pub(crate) fn usage(&self) -> (usize, usize) {
         let interned = self.interned.lock().unwrap_or_else(PoisonError::into_inner);
         (interned.texts.as_ref().map_or(0, HashSet::len), interned.bytes)
     }

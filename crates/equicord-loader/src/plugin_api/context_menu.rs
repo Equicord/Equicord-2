@@ -35,6 +35,7 @@ const ITEM_LEADING_ICON_OFFSET: usize = 0x8;
 const MAX_INJECTED_ITEMS: usize = 24;
 const MAX_LABEL_BYTES: usize = 256;
 const MAX_SUBMENU_DEPTH: u8 = 4;
+const MOST_LABELS_PER_ROW: usize = 8;
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,9 +424,11 @@ unsafe extern "C-unwind" fn on_menu_click(action: *const MenuAction, _window: *m
     bridge::dispatch_event("equicord:context-menu-click", payload);
 }
 
+/// The click callback of one row, one per label the row has shown, so rows that differ only in their label report
+/// their own. A row keeps its newest `MOST_LABELS_PER_ROW` labels, the oldest callback is relabeled past that.
 fn callback_for(target: &str, owner: &str, id: &str, label: &str, value: Option<&str>) -> *const RcMenuCallback {
     #[allow(clippy::type_complexity)]
-    static CACHE: Mutex<Option<HashMap<(String, String, String, Option<String>), usize>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<HashMap<(String, String, String, Option<String>), Vec<usize>>>> = Mutex::new(None);
     let key = (
         target.to_owned(),
         owner.to_owned(),
@@ -433,20 +436,29 @@ fn callback_for(target: &str, owner: &str, id: &str, label: &str, value: Option<
         value.map(str::to_owned),
     );
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    if let Some(&ptr) = map.get(&key) {
-        let cb = ptr as *mut RcMenuCallback;
-        // SAFETY: cb is a leaked RcMenuCallback owned for process lifetime, and menus are built and clicked on the
-        // one UI thread, so nothing reads its action while the label is replaced.
-        unsafe {
+    let callbacks = guard.get_or_insert_with(HashMap::new).entry(key).or_default();
+    // SAFETY: every cached pointer is a leaked RcMenuCallback owned for process lifetime, and menus are built and
+    // clicked on the one UI thread, so nothing reads an action while its label is replaced.
+    unsafe {
+        let known = callbacks
+            .iter()
+            .position(|&ptr| (*(ptr as *const RcMenuCallback)).action.label == label);
+        let reused = match known {
+            Some(at) => Some(callbacks.remove(at)),
+            None if callbacks.len() >= MOST_LABELS_PER_ROW => Some(callbacks.remove(0)),
+            None => None,
+        };
+        if let Some(ptr) = reused {
+            let cb = ptr as *mut RcMenuCallback;
             if (*cb).strong < (1usize << 30) {
                 (*cb).strong = 1usize << 40;
             }
             if (*cb).action.label != label {
                 (*cb).action.label = label.to_owned();
             }
+            callbacks.push(ptr);
+            return cb;
         }
-        return ptr as *const RcMenuCallback;
     }
     let boxed = Box::new(RcMenuCallback {
         strong: 1usize << 40,
@@ -459,9 +471,9 @@ fn callback_for(target: &str, owner: &str, id: &str, label: &str, value: Option<
             value: value.map(str::to_owned),
         },
     });
-    let ptr = Box::into_raw(boxed) as usize;
-    map.insert(key, ptr);
-    ptr as *const RcMenuCallback
+    let ptr = Box::into_raw(boxed);
+    callbacks.push(ptr as usize);
+    ptr
 }
 
 fn submenu_callback_for(target: &str, owner: &str, id: &str, path: &str, depth: u8) -> *const RcSubmenuCallback {
@@ -3971,6 +3983,23 @@ pub fn install(image: &Image) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rows_that_differ_only_in_their_label_report_their_own() {
+        // SAFETY: callback_for hands out leaked callbacks that live for the whole process.
+        let label_of = |cb: *const super::RcMenuCallback| unsafe { (*cb).action.label.clone() };
+        let pin = super::callback_for("message", "nobody", "pin", "Pin", None);
+        let unpin = super::callback_for("message", "nobody", "pin", "Unpin", None);
+        assert_ne!(pin, unpin);
+        assert_eq!(label_of(pin), "Pin");
+        assert_eq!(label_of(unpin), "Unpin");
+        assert_eq!(super::callback_for("message", "nobody", "pin", "Pin", None), pin);
+        for count in 0..100 {
+            super::callback_for("message", "nobody", "count", &count.to_string(), None);
+        }
+        let shown = super::callback_for("message", "nobody", "count", "99", None);
+        assert_eq!(label_of(shown), "99");
+    }
+
     use super::*;
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Address, Offset, Pins, Size};

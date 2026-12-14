@@ -43,9 +43,13 @@ impl Style {
     }
 
     pub fn border(&self) {
+        self.border_with_color([0.65, 0.05, 0.65, 0.18]);
+    }
+
+    pub(crate) fn border_with_color(&self, color: [f32; 4]) {
         self.px::<4>(self.layout.border_widths, 1.0);
         self.put(self.layout.border_color, 1u32);
-        self.put(self.layout.border_color + 4, [0.65f32, 0.05, 0.65, 0.18]);
+        self.put(self.layout.border_color + 4, color);
     }
 
     pub fn background(&self, color: [f32; 4]) {
@@ -314,8 +318,7 @@ impl SvgBuilders {
             .find(b"features_ui/platform-spotify.svg")
             .into_iter()
             .flat_map(|address| image.lea_refs(address));
-        choose(sites, Survivors::Agree, |site| Self::resolve_x64(image, limit, site))
-            .named("SVG builders")
+        choose(sites, Survivors::Agree, |site| Self::resolve_x64(image, limit, site)).named("SVG builders")
     }
 
     fn resolve_x64(image: &Image, limit: usize, spotify: usize) -> Result<Self, String> {
@@ -568,7 +571,7 @@ impl Layout {
         Ok(fields)
     }
 
-    fn resolve(image: &Image) -> Result<Self, String> {
+    pub(super) fn resolve(image: &Image) -> Result<Self, String> {
         let formatter = anchor(image, b"StyleRefinement")?;
         let fields = Self::fields(image, formatter)?;
         let at = |field: &[u8]| {

@@ -7,7 +7,6 @@
 //! `equicord:extension-click`.
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Register};
@@ -24,25 +23,9 @@ static CARD_USER: AtomicUsize = AtomicUsize::new(0);
 const MAX_PROFILE_SECTIONS: usize = 8;
 #[cfg(target_arch = "x86_64")]
 const HOST_DIV_SIZE: usize = 0x88;
-#[cfg(target_arch = "x86_64")]
 const BODY_ARGUMENTS: usize = 5;
-#[cfg(all(target_arch = "x86_64", windows))]
-const ABOUT_ARGUMENTS: usize = 5;
-#[cfg(all(target_arch = "x86_64", not(windows)))]
-const ABOUT_ARGUMENTS: usize = 8;
-
-static INTERNED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-
-fn intern(s: &str) -> &'static str {
-    let mut guard = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(HashSet::new);
-    if let Some(&existing) = set.get(s) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
-    set.insert(leaked);
-    leaked
-}
+const WINDOWS_ABOUT_ARGUMENTS: usize = 5;
+const SYSV_ABOUT_ARGUMENTS: usize = 8;
 
 fn functions_referencing(image: &Image, needle: &[u8]) -> BTreeSet<usize> {
     image
@@ -70,6 +53,31 @@ fn function_using(image: &Image, needle: &[u8]) -> Result<usize, String> {
         ));
     };
     Ok(function)
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn hookable(image: &Image, bodies: &ProfileBodies) -> Result<(), String> {
+    if image.arm64 {
+        return Ok(());
+    }
+    use crate::utils::arguments::{Abi, abi};
+
+    let about_arguments = if abi(image) == Ok(Abi::Win64) {
+        WINDOWS_ABOUT_ARGUMENTS
+    } else {
+        SYSV_ABOUT_ARGUMENTS
+    };
+    for (target, what, count) in [
+        (bodies.popout_any, "popout body", BODY_ARGUMENTS),
+        (bodies.about_div, "about section", about_arguments),
+    ] {
+        // A body that reads fewer arguments than its detour forwards ignores the rest.
+        match crate::utils::arguments::forwards(image, target, count) {
+            Ok(()) | Err(crate::utils::arguments::Refusal::Fewer { .. }) => {}
+            Err(refusal) => return Err(refusal.describe(&format!("profile_sections: {what}"))),
+        }
+    }
+    Ok(())
 }
 
 pub fn locate_profile_bodies(image: &Image) -> Result<ProfileBodies, String> {
@@ -216,8 +224,7 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::plugin_api::extensions
     let mut row: Option<Div> = None;
     for entry in entries.iter().take(MAX_PROFILE_SECTIONS) {
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let owner = intern(&entry.owner);
-            let id = intern(&entry.id);
+            let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(
                 g,
                 "profile_section",
@@ -228,6 +235,9 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::plugin_api::extensions
             card = g.child(card, rendered);
             continue;
         }
+        let Ok(arg) = gpui::interned(&format!("profile_section\x1f{}\x1f{}", entry.owner, entry.id)) else {
+            continue;
+        };
         let mut r = row.take().unwrap_or_else(|| {
             g.style(g.flex(g.div()), |style| {
                 style.width(1.0);
@@ -236,8 +246,7 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::plugin_api::extensions
                 style.put(style.layout.align_items, 4u8);
             })
         });
-        let arg = intern(&format!("profile_section\x1f{}\x1f{}", entry.owner, entry.id));
-        let icon = g.valid_icon(&entry.meta).map(intern);
+        let icon = g.valid_icon(&entry.meta);
         let has_label = entry.meta["title"]
             .as_str()
             .or_else(|| entry.meta["label"].as_str())
@@ -246,7 +255,7 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::plugin_api::extensions
         let icon_only =
             entry.meta["iconOnly"].as_bool().unwrap_or(!has_label) && entry.meta["showLabel"].as_bool() != Some(true);
         if let (Some(icon_path), true) = (icon, icon_only) {
-            let tooltip = intern(&short_label(entry, 32));
+            let tooltip = &short_label(entry, 32);
             let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
             let btn = g.slot_icon_button(
                 arg,
@@ -262,7 +271,7 @@ fn build_profile_sections_div(g: &Gpui, entries: &[crate::plugin_api::extensions
             );
             r = g.child(r, btn);
         } else {
-            let label = intern(&short_label(entry, 24));
+            let label = &short_label(entry, 24);
             let variant = Gpui::slot_button_variant(&entry.meta);
             r = g.button_for_icon(r, arg, label, variant, 0, icon, on_profile_section_click);
         }
@@ -540,15 +549,8 @@ pub fn install(image: &Image) -> String {
         Ok(bodies) => bodies,
         Err(err) => return format!("profile_sections: {err}"),
     };
-    for (target, what, count) in [
-        (bodies.popout_any, "popout body", BODY_ARGUMENTS),
-        (bodies.about_div, "about section", ABOUT_ARGUMENTS),
-    ] {
-        // A body that reads fewer arguments than its detour forwards ignores the rest.
-        match crate::utils::arguments::forwards(image, target, count) {
-            Ok(()) | Err(crate::utils::arguments::Refusal::Fewer { .. }) => {}
-            Err(refusal) => return refusal.describe(&format!("profile_sections: {what}")),
-        }
+    if let Err(refusal) = hookable(image, &bodies) {
+        return refusal;
     }
     CARD_USER.store(bodies.card_user, Ordering::Relaxed);
     // SAFETY: both targets start the builders found by their strings, return their element in the sret

@@ -41,9 +41,15 @@ impl SharedString {
     }
 
     /// Text that is freed with the `SharedString`, for what changes too often to leak. Hand it to Phoenix once, a
-    /// copy of it is a second owner.
+    /// copy of it is a second owner. Empty when Phoenix's allocator gives no memory.
     #[must_use]
     pub fn owned(text: &str) -> SharedString {
+        SharedString::try_owned(text).unwrap_or_else(|| SharedString::new(""))
+    }
+
+    /// `owned`, or `None` when text too long to keep inline finds no memory in Phoenix's allocator.
+    #[must_use]
+    pub fn try_owned(text: &str) -> Option<SharedString> {
         let mut string = SharedString::new("");
         let at = (&raw mut string).cast::<u8>();
         // SAFETY: short text goes inline after its length, the rest into an `Arc<str>` from Phoenix's allocator,
@@ -52,11 +58,11 @@ impl SharedString {
             if text.len() < usize::from(STATIC_TAG) {
                 at.write(text.len() as u8);
                 at.add(INLINE_TEXT).copy_from_nonoverlapping(text.as_ptr(), text.len());
-                return string;
+                return Some(string);
             }
             let arc = crate::components::gpui::allocate(8, (ARC_DATA + text.len()).next_multiple_of(8));
             if arc.is_null() {
-                return string;
+                return None;
             }
             arc.cast::<[usize; 2]>().write([1, 1]);
             arc.add(ARC_DATA).copy_from_nonoverlapping(text.as_ptr(), text.len());
@@ -64,7 +70,7 @@ impl SharedString {
             at.add(TEXT_PTR).cast::<*const u8>().write(arc);
             at.add(TEXT_LEN).cast::<usize>().write(text.len());
         }
-        string
+        Some(string)
     }
 
     /// The words of a second owner of the `SharedString` whose words are `words`, for a field Phoenix drops on its

@@ -1916,8 +1916,7 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
         }
         let nav = code
             .into_iter()
-            .take(4)
-            .find(|ins| ins.mnemonic() == Mnemonic::Call)
+            .find(|ins| ins.flow_control() != FlowControl::Next)
             .and_then(|ins| call_target(image, &ins))
             .ok_or_else(|| format!("no call after the page store at {store:#x}"))?;
         if page_read(image, nav, args[0]) != Some(page_at) {

@@ -111,13 +111,13 @@ fn on_item(row: &'static str) {
     else {
         return;
     };
-    let Some((slot, target, owner, id)) = drawn().as_ref().and_then(|menu| {
-        menu.rows.get(index)?.as_ref()?;
+    let Some((slot, target, owner, id, drawn_item)) = drawn().as_ref().and_then(|menu| {
         Some((
             menu.slot.clone(),
             menu.target.clone(),
             menu.owner.clone(),
             menu.id.clone(),
+            menu.rows.get(index)?.clone()?,
         ))
     }) else {
         return;
@@ -141,6 +141,11 @@ fn on_item(row: &'static str) {
     let Some(item_id) = item["id"].as_str().map(str::to_owned) else {
         return;
     };
+    if item_id != drawn_item {
+        return crate::log(&format!(
+            "button_menu: row {index} of the {owner} menu {id} changed from {drawn_item} to {item_id} since it was drawn, the click is left alone"
+        ));
+    }
     let open = match item["checked"].as_bool() {
         Some(checked) => {
             item["checked"] = json!(!checked);
@@ -234,5 +239,19 @@ mod tests {
         assert_eq!(drawn_menu[0]["checked"], json!(false));
         assert_eq!(drawn_menu[1]["checked"], json!(true));
         assert_eq!(other_menu, spotify_menu());
+    }
+
+    #[test]
+    fn a_click_after_the_items_reorder_is_refused() {
+        let _serial = DRAWN_TESTS.lock().unwrap_or_else(|err| err.into_inner());
+        let owner = "nobody-reordered-menu";
+        extensions::register(owner, "user_area", "", "button", json!({ "menu": spotify_menu() })).unwrap();
+        draw(owner);
+        let reordered = json!([spotify_menu()[1], spotify_menu()[0]]);
+        extensions::update(owner, "user_area", "", "button", json!({ "menu": reordered }));
+        on_item(row_id(1).unwrap());
+        let menu = menu_of(owner);
+        extensions::clear_owner(owner);
+        assert_eq!(menu, reordered);
     }
 }

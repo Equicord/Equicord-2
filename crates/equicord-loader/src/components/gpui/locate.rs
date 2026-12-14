@@ -276,6 +276,7 @@ fn reads_before_call(image: &Image, function: usize, register: Register) -> Resu
         .any(|ins| ins.op_count() > 1 && ins.op1_kind() == OpKind::Register && ins.op1_register() == register))
 }
 
+#[derive(PartialEq)]
 pub struct SvgBuilders {
     pub new: usize,
     pub path: usize,
@@ -309,8 +310,16 @@ impl SvgBuilders {
                 style_box,
             });
         }
+        let sites = image
+            .find(b"features_ui/platform-spotify.svg")
+            .into_iter()
+            .flat_map(|address| image.lea_refs(address));
+        choose(sites, Survivors::Agree, |site| Self::resolve_x64(image, limit, site))
+            .named("SVG builders")
+    }
+
+    fn resolve_x64(image: &Image, limit: usize, spotify: usize) -> Result<Self, String> {
         let (_, args32) = abi(image);
-        let spotify = anchor(image, b"features_ui/platform-spotify.svg")?;
         let new = (5..=6)
             .find_map(|len| {
                 let call = decode(image, spotify - len, len).ok()?.decode();
@@ -3706,7 +3715,7 @@ mod tests {
     fn located(variable: &str) -> Option<(Vec<u64>, Image, Builders)> {
         let (memory, image) = load(variable)?;
         let basics = basics(&image).unwrap();
-        let builders = builders(&image, &basics, 0x258, 0x400, 0x600).unwrap();
+        let builders = builders(&image, &basics, size_of::<super::super::Switch>(), 0x400, 0x600).unwrap();
         let sidebar = sidebar(&image, &SIDEBAR_ICONS).unwrap();
         let (svg, raster) = (builders.svg.as_ref().unwrap(), builders.raster.as_ref().unwrap());
         assert!(sidebar.last_native_page > 0 && sidebar.last_native_page < 100);

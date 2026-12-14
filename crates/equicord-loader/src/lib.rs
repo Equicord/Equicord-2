@@ -277,13 +277,16 @@ fn on_attach() {
                     log(&installed.status);
                     crate::plugin_api::badges::recognition::start();
                     api::styles::sync_online_themes_async();
-                    api::styles::start_watcher();
                     components::settings::tabs::updater::start();
                     components::settings::tabs::cloud::start();
                 }
                 Some(Err(err)) => log(&format!("settings: {err}")),
                 None => {}
             });
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if host.is_some() {
+                api::styles::start_watcher();
+            }
             #[cfg(not(target_os = "linux"))]
             timings.run(StartupStep::Notrack, || log(&plugins::notrack::install()));
             #[cfg(target_os = "macos")]
@@ -295,7 +298,9 @@ fn on_attach() {
                 taskbar_icon::start();
             });
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            if let (Some(host), Some(Ok(_))) = (&host, &settings) {
+            if let Some(host) = host.as_ref().filter(|_| {
+                cfg!(all(windows, target_arch = "x86_64")) || matches!(&settings, Some(Ok(_)))
+            }) {
                 timings.run(StartupStep::GpuiPrepare, || {
                     if let Err(err) = components::gpui::prepare(host) {
                         log(&format!("settings: GPUI controls unavailable: {err}"));

@@ -46,7 +46,7 @@ pub(crate) use widgets::MenuMark;
 pub struct Div([u8; 0x88]);
 
 #[repr(C, align(8))]
-struct Switch([u8; 0x258]);
+struct Switch([u8; 0x260]);
 
 #[repr(C, align(16))]
 struct Button([u8; 0x400]);
@@ -3348,7 +3348,7 @@ impl Gpui {
         change: SwitchAction,
     ) -> Div {
         let controls = CONTROLS.get().unwrap();
-        let mut switch = Switch([0; 0x258]);
+        let mut switch = Switch([0; size_of::<Switch>()]);
         let mut out = Div([0; 0x88]);
         let ptr = switch.0.as_mut_ptr();
         // SAFETY: the identified optional strings and callback are empty in Switch::new.

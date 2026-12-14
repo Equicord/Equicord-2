@@ -10,24 +10,8 @@ const MOST_TEXT_BYTES: usize = 4 << 20;
 const MOST_ASSETS: usize = 4_096;
 const MOST_ASSET_BYTES: usize = 4 << 20;
 
-static TEXTS: Pool = Pool::new("gpui ids and arguments", MOST_TEXTS, MOST_TEXT_BYTES);
-static ASSETS: Pool = Pool::new("gpui asset paths", MOST_ASSETS, MOST_ASSET_BYTES);
-
-struct Pool {
-    interner: Interner,
-}
-
-impl Pool {
-    const fn new(name: &'static str, most_texts: usize, most_bytes: usize) -> Pool {
-        Pool {
-            interner: Interner::new(name, most_texts, most_bytes),
-        }
-    }
-
-    fn get(&self, text: &str) -> Result<&'static str, PoolFull> {
-        self.interner.get(text)
-    }
-}
+static TEXTS: Interner = Interner::new("gpui ids and arguments", MOST_TEXTS, MOST_TEXT_BYTES);
+static ASSETS: Interner = Interner::new("gpui asset paths", MOST_ASSETS, MOST_ASSET_BYTES);
 
 pub fn interned(text: &str) -> Result<&'static str, PoolFull> {
     TEXTS.get(text)

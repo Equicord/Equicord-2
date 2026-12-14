@@ -156,15 +156,15 @@ impl AvatarOutcome {
             AvatarOutcome::OutsideRender => "refused, no app or workspace while rendering",
             AvatarOutcome::NoSession => "refused, no session for the workspace account",
             AvatarOutcome::NotCached => "refused, the user is not cached and has no member entry",
-            AvatarOutcome::NameRefused => "refused, the user names are full",
+            AvatarOutcome::NameRefused => "refused, the avatar names are full",
             AvatarOutcome::Built => "built from the user store",
         }
     }
 }
 static AVATAR_OUTCOMES: AtomicU8 = AtomicU8::new(0);
-const MOST_USER_NAMES: usize = 1024;
-const MOST_USER_NAME_BYTES: usize = 64 << 10;
-static USER_NAMES: Interner = Interner::new("avatar and profile user names", MOST_USER_NAMES, MOST_USER_NAME_BYTES);
+const MOST_AVATAR_NAMES: usize = 1024;
+const MOST_AVATAR_NAME_BYTES: usize = 64 << 10;
+static AVATAR_NAMES: Interner = Interner::new("avatar alt names", MOST_AVATAR_NAMES, MOST_AVATAR_NAME_BYTES);
 // The EntityId of the view our modal last rendered in, for redraw_view.
 static MODAL_VIEW: AtomicU64 = AtomicU64::new(0);
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
@@ -5590,7 +5590,7 @@ impl Gpui {
     // Phoenix's own avatar for a user it has cached, at a Mana size index (1 = 20px).
     // Only inside our modal's render, which provides the app.
     pub fn native_avatar(&self, user: u64, name: &str, size: u8) -> Option<Div> {
-        let built = match USER_NAMES.get(name) {
+        let built = match AVATAR_NAMES.get(name) {
             Ok(name) => self.build_native_avatar(user, name, size),
             Err(_) => Err(AvatarOutcome::NameRefused),
         };
@@ -5834,7 +5834,6 @@ impl Gpui {
     // Shows the user's name as a tooltip and opens their profile on click.
     pub fn profile_button(&self, parent: impl FnOnce() -> Div, id: &'static str, text: &str, user: u64) -> Option<Div> {
         let &(tooltip, position) = TOOLTIP.get()?;
-        let text = USER_NAMES.get(text).ok()?;
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
         if tooltip + size_of::<SharedString>() > builders.button_size || position >= builders.button_size {
@@ -5844,7 +5843,8 @@ impl Gpui {
         let mut out = Div([0; 0x88]);
         let label = SharedString::new("\u{2003}");
         // SAFETY: prepared builders consume native button and div buffers. On a fresh
-        // button both tooltip fields are None, so writing them drops nothing.
+        // button both tooltip fields are None, so writing them drops nothing. The tooltip
+        // text field is an owned Option<SharedString> the button drops, so it takes ours.
         unsafe {
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -5871,7 +5871,7 @@ impl Gpui {
                 .as_mut_ptr()
                 .add(tooltip)
                 .cast::<SharedString>()
-                .write_unaligned(SharedString::new(text));
+                .write_unaligned(SharedString::owned(text));
             button.0[position] = 0;
             button.0[builders.button_variant] = 3;
             button.0[controls.button_scale] = 1;

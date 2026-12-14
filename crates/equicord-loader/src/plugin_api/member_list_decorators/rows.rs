@@ -128,7 +128,7 @@ unsafe fn member_item(native: &better_activities::Targets, decoration: &Decorati
             }
         }
         Some(Icon::Picture(url)) => {
-            item = native.push_picture(item, &SharedString::owned(url), decoration.size * scale);
+            item = native.push_picture(item, SharedString::owned(url), decoration.size * scale);
         }
         None => {}
     }

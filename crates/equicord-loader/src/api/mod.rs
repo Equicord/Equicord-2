@@ -42,6 +42,7 @@ impl SharedString {
 
     /// Text that is freed with the `SharedString`, for what changes too often to leak. Hand it to Phoenix once, a
     /// copy of it is a second owner.
+    #[must_use]
     pub fn owned(text: &str) -> SharedString {
         let mut string = SharedString::new("");
         let at = (&raw mut string).cast::<u8>();

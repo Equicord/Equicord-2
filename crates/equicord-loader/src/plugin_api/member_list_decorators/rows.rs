@@ -183,6 +183,11 @@ extern "C-unwind" fn name_detour(
     }
 }
 
+fn member_item_id(index: usize) -> Option<&'static str> {
+    static IDS: gpui::Places<{ super::MOST_ITEMS }> = gpui::Places::new();
+    IDS.get(index, || format!("equicord-member-{index}"))
+}
+
 fn dm_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
     let mut item = g.style(g.flex(g.div()), |style| {
         style.flex_shrink(0.0);
@@ -213,7 +218,7 @@ fn dm_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
         item = g.child(item, text);
     }
     if (decoration.tooltip.is_some() || decoration.click.is_some())
-        && let Ok(id) = gpui::interned(&format!("equicord-member-{index}"))
+        && let Some(id) = member_item_id(index)
     {
         let tooltip = decoration.tooltip.as_deref().unwrap_or_default();
         let click = decoration.click.as_deref().unwrap_or_default();

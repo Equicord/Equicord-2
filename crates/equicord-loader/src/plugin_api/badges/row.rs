@@ -51,6 +51,7 @@ const TRANSLATOR: &str = "Equicord Translator";
 // The settings card grid virtualizes against the settings scroll past 24 rows of two.
 const CARDS_PER_GRID: usize = 48;
 const MOST_PROFILES: usize = 64;
+const MOST_SHOWN_BADGES: usize = 32;
 
 static ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ITEMS_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -105,9 +106,15 @@ impl Profiles {
     }
 }
 
-fn element_id(user: u64, guild: &str, index: usize) -> Result<&'static str, gpui::PoolFull> {
+fn element_id(user: u64, guild: &str, index: usize) -> Option<&'static str> {
+    static IDS: gpui::Places<{ MOST_PROFILES * MOST_SHOWN_BADGES }> = gpui::Places::new();
+    if index >= MOST_SHOWN_BADGES {
+        return None;
+    }
     let slot = PROFILES.lock().unwrap_or_else(|err| err.into_inner()).slot(user, guild);
-    gpui::interned(&format!("badge\x1f{slot}\x1f{index}"))
+    IDS.get(slot * MOST_SHOWN_BADGES + index, || {
+        format!("badge\x1f{slot}\x1f{index}")
+    })
 }
 
 fn badge_arg(user: u64, guild: &str, index: usize) -> String {
@@ -745,7 +752,7 @@ extern "C" fn eq_badge_row_post(out: *mut [u64; 4], profile: *const u8, app: *mu
 }
 
 fn icon(g: &Gpui, user: u64, guild: &str, index: usize, badge: &ProfileBadge) -> Div {
-    let Ok(id) = element_id(user, guild, index) else {
+    let Some(id) = element_id(user, guild, index) else {
         return g.div();
     };
     let arg = badge_arg(user, guild, index);

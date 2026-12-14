@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::locate::{functions_referencing, read_u32, x86_code};
 use crate::api::gateway::GatewayOp;
 use crate::api::settings_model;
-use crate::components::gpui::{self, Div, Gpui, MODAL_SIZE_SM, open_custom_view_modal, redraw_view};
+use crate::components::gpui::{self, Div, Gpui, MODAL_SIZE_SM, Places, open_custom_view_modal, redraw_view};
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
@@ -394,9 +394,8 @@ fn user_name(id: u64) -> Option<String> {
 }
 
 fn member_button_id(index: usize) -> Option<&'static str> {
-    static IDS: [OnceLock<&'static str>; MAX_VISIBLE_MEMBERS] = [const { OnceLock::new() }; MAX_VISIBLE_MEMBERS];
-    let id = IDS.get(index)?;
-    Some(id.get_or_init(|| String::leak(format!("clickable-roles-{index}"))))
+    static IDS: Places<MAX_VISIBLE_MEMBERS> = Places::new();
+    IDS.get(index, || format!("clickable-roles-{index}"))
 }
 
 fn show_members(guild: u64, role: u64, ids: &[u64]) {

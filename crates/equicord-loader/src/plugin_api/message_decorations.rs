@@ -11,13 +11,13 @@
 use core::ffi::c_void;
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 use serde_json::json;
 
-use crate::components::gpui::{self, Div, Gpui};
+use crate::components::gpui::{self, Div, Gpui, Places};
 use crate::plugin_api::extensions::ExtensionEntry;
 use crate::utils::arguments::Abi;
 use crate::utils::arm64::{self, Ins};
@@ -985,8 +985,7 @@ fn truncate_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
-static ROW_BUTTON_IDS: [[OnceLock<&'static str>; MOST_ROW_BUTTONS]; ROW_ID_SLOTS] =
-    [const { [const { OnceLock::new() }; MOST_ROW_BUTTONS] }; ROW_ID_SLOTS];
+static ROW_BUTTON_IDS: Places<{ ROW_ID_SLOTS * MOST_ROW_BUTTONS }> = Places::new();
 
 #[derive(Clone, Copy)]
 struct SlotSize {
@@ -1015,8 +1014,12 @@ fn row_button_id(kind: RowKind, index: usize, row_slot: usize) -> Option<&'stati
     if index >= kind.most() {
         return None;
     }
-    let cell = ROW_BUTTON_IDS.get(row_slot)?.get(kind.first_button() + index)?;
-    Some(cell.get_or_init(|| Box::leak(format!("{}\x1f{index}\x1f{row_slot}", kind.slot()).into_boxed_str())))
+    if row_slot >= ROW_ID_SLOTS {
+        return None;
+    }
+    ROW_BUTTON_IDS.get(row_slot * MOST_ROW_BUTTONS + kind.first_button() + index, || {
+        format!("{}\x1f{index}\x1f{row_slot}", kind.slot())
+    })
 }
 
 fn slot_button(

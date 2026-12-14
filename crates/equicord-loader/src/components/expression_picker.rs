@@ -13,7 +13,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, Register};
 use serde_json::{Value, json};
 
 use crate::{
-    components::gpui::{self, Div, Gpui, interned},
+    components::gpui::{self, Div, Gpui, Places},
     plugin_api::extensions::{self, ExtensionEntry},
     utils::{
         arguments,
@@ -34,6 +34,7 @@ const TILE_GAP: f32 = 6.0;
 const SECTION_GAP: f32 = 12.0;
 const LABEL_HEIGHT: f32 = 16.0;
 const GROUPS: [(&str, &str); 3] = [("emoji", "Emoji"), ("sticker", "Stickers"), ("gif", "GIFs")];
+static FILTER_IDS: Places<{ GROUPS.len() }> = Places::new();
 const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.75, 1.0];
 const SURFACE: [f32; 4] = [0.0, 0.0, 1.0, 0.08];
@@ -841,7 +842,7 @@ fn content(g: &Gpui, extension: &ExtensionEntry) -> Div {
     let mut toggles = g.style(g.flex(g.div()), |s| s.px::<2>(s.layout.gap, 6.0));
     for (index, (_, label)) in GROUPS.iter().enumerate() {
         let selected = filters & (1 << index) != 0;
-        let Ok(action) = interned(&format!("filter:{index}")) else {
+        let Some(action) = FILTER_IDS.get(index, || format!("filter:{index}")) else {
             continue;
         };
         let color = if selected { [0.65, 0.72, 0.61, 1.0] } else { MUTED };

@@ -1,12 +1,24 @@
 use core::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
-use crate::components::gpui::{Div, Gpui, MenuMark, intern};
+use crate::components::gpui::{Div, Gpui, MenuMark, Places};
 use crate::plugin_api::extensions::{self, ExtensionEntry};
 
 const WIDTH: f32 = 220.0;
 const GAP: f32 = 8.0;
+const MOST_ROWS: usize = 64;
+const ROW_PREFIX: &str = "button_menu\x1f";
+
+/// One id per row position. Menu rows stay in keyboard navigation after the menu is gone, so their click argument
+/// has to be static, and the row it names is looked up in the open menu when it is clicked.
+static ROWS: Places<MOST_ROWS> = Places::new();
+static ROWS_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn row_id(index: usize) -> Option<&'static str> {
+    ROWS.get(index, || format!("{ROW_PREFIX}{index}"))
+}
 
 #[derive(Clone, Copy)]
 pub enum Placement {
@@ -21,20 +33,24 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
     };
     g.begin_menu_navigation();
     let mut panel = g.menu_panel(WIDTH);
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         let Some(item_id) = item["id"].as_str() else {
             continue;
         };
-        let label = intern(item["label"].as_str().unwrap_or(item_id).to_owned());
+        let label = item["label"].as_str().unwrap_or(item_id);
         let mark = item["checked"].as_bool().map_or(MenuMark::None, MenuMark::Checkbox);
         let row = if item["disabled"].as_bool() == Some(true) {
             g.disabled_menu_row(label, mark)
+        } else if let Some(id) = row_id(index) {
+            g.menu_row(id, label, mark, false, on_item)
         } else {
-            let arg = intern(format!(
-                "{}\x1f{}\x1f{}\x1f{}\x1f{item_id}",
-                entry.slot, entry.target, entry.owner, entry.id
-            ));
-            g.menu_row(arg, label, mark, false, on_item)
+            if !ROWS_FULL_LOGGED.swap(true, Ordering::Relaxed) {
+                crate::log(&format!(
+                    "button_menu: the {} menu {} has more rows than its {MOST_ROWS} places, the rest are left out",
+                    entry.owner, entry.id
+                ));
+            }
+            break;
         };
         panel = g.child(panel, row);
     }
@@ -58,23 +74,34 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
     g.deferred_overlay(cell, layer, Some(dismiss))
 }
 
-fn on_item(arg: &'static str) {
-    let mut parts = arg.splitn(5, '\x1f');
-    let (Some(slot), Some(target), Some(owner), Some(id), Some(item_id)) =
-        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+fn on_item(row: &'static str) {
+    let Some(index) = row
+        .strip_prefix(ROW_PREFIX)
+        .and_then(|index| index.parse::<usize>().ok())
     else {
         return;
     };
-    let Some(entry) = extensions::all_entries()
+    let menus: Vec<ExtensionEntry> = extensions::all_entries()
         .into_iter()
-        .find(|entry| entry.slot == slot && entry.target == target && entry.owner == owner && entry.id == id)
-    else {
-        return;
+        .filter(|entry| entry.meta["menu"].is_array())
+        .collect();
+    let [entry] = &menus[..] else {
+        return crate::log(&format!(
+            "button_menu: a row was clicked while {} menus are open, it is left alone",
+            menus.len()
+        ));
     };
+    let (slot, target, owner, id) = (&entry.slot, &entry.target, &entry.owner, &entry.id);
     let Some(mut items) = entry.meta["menu"].as_array().cloned() else {
         return;
     };
-    let Some(item) = items.iter_mut().find(|item| item["id"] == item_id) else {
+    let Some(item) = items
+        .get_mut(index)
+        .filter(|item| item["disabled"].as_bool() != Some(true))
+    else {
+        return;
+    };
+    let Some(item_id) = item["id"].as_str().map(str::to_owned) else {
         return;
     };
     let open = match item["checked"].as_bool() {
@@ -105,4 +132,37 @@ fn dismiss(app: *mut c_void) {
         }
     }
     Gpui::notify_current_view(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{MOST_ROWS, on_item, row_id};
+    use crate::plugin_api::extensions;
+
+    #[test]
+    fn every_row_below_the_cap_has_a_place_named_by_its_position() {
+        assert!((0..MOST_ROWS).all(|row| row_id(row).is_some()));
+        assert_eq!(row_id(MOST_ROWS), None);
+        assert_eq!(row_id(2), Some("button_menu\x1f2"));
+    }
+
+    #[test]
+    fn a_click_runs_the_item_at_its_row_in_the_open_menu() {
+        let owner = "nobody-button-menu";
+        let menu = json!([
+            { "id": "vc-toggle-spotify-1", "label": "nobody", "checked": false },
+            { "id": "vc-toggle-spotify-390884143749136386", "label": "prism", "checked": false },
+        ]);
+        extensions::register(owner, "user_area", "", "button", json!({ "menu": menu })).unwrap();
+        on_item(row_id(1).unwrap());
+        let entry = extensions::all_entries()
+            .into_iter()
+            .find(|entry| entry.owner == owner)
+            .unwrap();
+        extensions::clear_owner(owner);
+        assert_eq!(entry.meta["menu"][0]["checked"], json!(false));
+        assert_eq!(entry.meta["menu"][1]["checked"], json!(true));
+    }
 }

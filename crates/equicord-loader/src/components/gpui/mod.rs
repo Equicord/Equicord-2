@@ -18,7 +18,7 @@ use crate::utils::leaked_text;
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
 #[cfg(test)]
 pub use intern::interned_count;
-pub use intern::{Places, intern, interned, interned_asset, interned_placeholder};
+pub use intern::{Places, interned, interned_asset, interned_placeholder};
 use locate::{BASICS, Basics, Builders, PREPARED, RasterArg, Style};
 #[cfg(target_arch = "x86_64")]
 pub use locate::{SectionView, abi};

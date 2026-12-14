@@ -441,7 +441,7 @@ impl Gpui {
     pub(crate) fn menu_row(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: &str,
         mark: MenuMark,
         selected: bool,
         click: MenuAction,
@@ -491,7 +491,7 @@ impl Gpui {
         }
     }
 
-    pub(crate) fn disabled_menu_row(&self, label: &'static str, mark: MenuMark) -> Div {
+    pub(crate) fn disabled_menu_row(&self, label: &str, mark: MenuMark) -> Div {
         self.style(self.menu_surface(label, &mark, false), |style| {
             style.put(style.layout.opacity, 1u32);
             style.put(style.layout.opacity + 4, 0.5f32);
@@ -512,7 +512,7 @@ impl Gpui {
         }
     }
 
-    fn menu_surface(&self, label: &'static str, mark: &MenuMark, selected: bool) -> Div {
+    fn menu_surface(&self, label: &str, mark: &MenuMark, selected: bool) -> Div {
         // The original menu's selected fill is #35353b at full opacity.
         const SELECTED: [f32; 4] = [2.0 / 3.0, 0.05357, 56.0 / 255.0, 1.0];
         const MARK_BORDER: [f32; 4] = [2.0 / 3.0, 0.02, 113.0 / 255.0, 1.0];

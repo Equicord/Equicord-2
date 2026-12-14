@@ -818,8 +818,8 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                 g.push_any(g.div(), element)
             };
             let mut area = g.group(face(arg, selected), FACE_GROUP);
-            if !selected {
-                let hover = g.style(face(gpui::intern(format!("{arg}\x1fhover")), true), |style| {
+            if !selected && let Ok(hover) = gpui::interned(&format!("{arg}\x1fhover")) {
+                let hover = g.style(face(hover, true), |style| {
                     style.put(style.layout.position, 1u8); // Absolute
                     style.px::<4>(style.layout.inset, 0.0);
                     style.put(style.layout.opacity, 1u32);
@@ -886,8 +886,8 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                         }
                         text
                     }
-                    None if count < 1000 => SharedString::new(gpui::intern(count.to_string())),
-                    None => SharedString::new(gpui::intern(format!("{}k+", (count / 1000).min(9)))),
+                    None if count < 1000 => SharedString::owned(&count.to_string()),
+                    None => SharedString::owned(&format!("{}k+", (count / 1000).min(9))),
                 };
                 let width = match count {
                     ..10 => 16.0,
@@ -896,9 +896,7 @@ fn wrap(out: *mut [u64; 4], position: &str, app: usize) -> usize {
                 };
                 (text, Some(width))
             }),
-            serde_json::Value::String(text) if !text.is_empty() => {
-                Some((SharedString::new(gpui::intern(text.clone())), None))
-            }
+            serde_json::Value::String(text) if !text.is_empty() => Some((SharedString::owned(text), None)),
             _ => None,
         };
         if let Some((badge, width)) = badge {

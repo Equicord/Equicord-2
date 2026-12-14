@@ -28,20 +28,6 @@ pub fn interned_asset(path: &str) -> Result<&'static str, PoolFull> {
     ASSETS.get(path)
 }
 
-pub fn intern(text: String) -> &'static str {
-    static TEXTS: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
-    let mut texts = TEXTS.lock().unwrap_or_else(|error| error.into_inner());
-    let texts = texts.get_or_insert_default();
-    match texts.get(text.as_str()) {
-        Some(text) => text,
-        None => {
-            let text: &'static str = Box::leak(text.into_boxed_str());
-            texts.insert(text);
-            text
-        }
-    }
-}
-
 #[cfg(test)]
 pub fn interned_count() -> usize {
     TEXTS.usage().0

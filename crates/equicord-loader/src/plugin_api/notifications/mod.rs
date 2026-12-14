@@ -16,7 +16,7 @@ use iced_x86::{Code, Decoder, DecoderOptions};
 use serde_json::{Value, json};
 
 use crate::api::{SharedString, datastore, settings_model};
-use crate::components::gpui::intern;
+use crate::components::gpui::interned_asset;
 use crate::log;
 use crate::plugins::natives;
 use crate::utils::arm64::{self, Ins};
@@ -286,9 +286,9 @@ pub fn image_asset(url: &str) -> Option<(&'static str, f32)> {
     if assets.len() >= MOST {
         return None;
     }
-    let path = intern(format!("equicord/notification/{}.{extension}", assets.len()));
+    let path = interned_asset(&format!("equicord/notification/{}.{extension}", assets.len())).ok()?;
     let asset = (path, aspect(&bytes).unwrap_or(9.0 / 16.0));
-    crate::components::artwork::add(path, Vec::leak(bytes));
+    crate::components::artwork::add(path, bytes);
     assets.insert(url.to_owned(), asset);
     Some(asset)
 }
@@ -357,11 +357,11 @@ pub fn show_rich(data: &Value) -> Option<u64> {
     }
     let card = card::Card {
         id,
-        title: intern(title.to_uppercase()),
-        body: intern(body.to_owned()),
+        title: title.to_uppercase(),
+        body: body.to_owned(),
         icon: None,
         image: None,
-        color: color.map(|color| intern(color.to_owned())),
+        color: color.map(str::to_owned),
         permanent: data["permanent"].as_bool().unwrap_or(false),
         dismiss_on_click: data["dismissOnClick"].as_bool().unwrap_or(true),
         click: card::Click::Plugin,

@@ -7965,7 +7965,7 @@ equicord.definePlugin({
     let [card] = &card::drain()[..] else {
         panic!("one card queued");
     };
-    assert_eq!((card.title, card.body), ("TITLE", "Body"));
+    assert_eq!((card.title.as_str(), card.body.as_str()), ("TITLE", "Body"));
     assert!(card.permanent && !card.dismiss_on_click);
     let id = json!({ "id": card.id }).to_string();
     rig.after(card::CLICK_EVENT, &id);

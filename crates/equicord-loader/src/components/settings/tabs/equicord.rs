@@ -9,7 +9,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::settings_model;
 use crate::components::artwork;
-use crate::components::gpui::intern;
 use crate::components::gpui::{
     Ask, Choice, Div, Gpui, MODAL_SIZE_MD, SharedString, open_custom_view_modal, redraw_view,
 };
@@ -150,7 +149,7 @@ const CLEAR_LOG: Ask = Ask {
     action: clear_notification_log,
 };
 
-fn delete_notification(id: &'static str, _: *mut c_void) {
+fn delete_notification(id: &str, _: *mut c_void) {
     notifications::delete_entry(id);
     let _ = redraw_view();
 }
@@ -182,7 +181,6 @@ fn notification_log_modal(g: &Gpui, _: &str) -> Div {
     let mut log = g.stack(8.0);
     for entry in list {
         let title = entry["title"].as_str().unwrap_or("Equicord").to_uppercase();
-        let id = intern(entry["id"].as_str().unwrap_or_default().to_owned());
         let mut text = g.style(g.stack(4.0), |style| {
             style.flex_grow(1.0);
             style.flex_shrink(1.0);
@@ -206,7 +204,10 @@ fn notification_log_modal(g: &Gpui, _: &str) -> Div {
         }
         row = g.child(row, text);
         let cross = g.hover_icon("icons/XSmall.svg", 20.0, MUTED, TEXT);
-        row = g.child(row, g.attach_left_click(cross, id, delete_notification));
+        row = g.child(
+            row,
+            g.attach_left_click_owned(cross, entry["id"].as_str().unwrap_or_default(), delete_notification),
+        );
         log = g.child(log, g.child(g.card(0.0, 12.0, SURFACE, true), row));
     }
     #[cfg(windows)]

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::json;
 
 use super::card::{CLICK_EVENT, Click};
+use crate::api::SharedString;
 use crate::components::gpui;
 use crate::log;
 use crate::utils::hook::Hook;
@@ -81,19 +82,10 @@ extern "C-unwind" fn toast_clicked(launch: *const u8, len: usize, reply: *mut c_
     original(launch, len, reply);
 }
 
-// SmolStr: up to 23 bytes inline after their length, or 0x18 and a &'static str.
+// A SmolStr has the layout of a SharedString, and Phoenix frees the one it moves in with the notification.
 fn smol(text: &str) -> [u8; 24] {
-    let mut out = [0; 24];
-    if text.len() < 24 {
-        out[0] = text.len() as u8;
-        out[1..=text.len()].copy_from_slice(text.as_bytes());
-    } else {
-        let text = gpui::intern(text.to_owned());
-        out[0] = 0x18;
-        out[8..16].copy_from_slice(&(text.as_ptr() as usize).to_le_bytes());
-        out[16..].copy_from_slice(&text.len().to_le_bytes());
-    }
-    out
+    // SAFETY: SharedString is three words with no Drop, so its bytes carry the one owner it holds.
+    unsafe { core::mem::transmute::<SharedString, [u8; 24]>(SharedString::owned(text)) }
 }
 
 // What Phoenix's own restricted hours warning passes: no header, actions, reply or deep link.

@@ -35,6 +35,11 @@ static ROW_THEME_FLAG1_OFF: AtomicUsize = AtomicUsize::new(0x166);
 static ROW_THEME_SIZE: AtomicUsize = AtomicUsize::new(ROW_THEME_RCBOX_SIZE);
 static ROW_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "message_row_accessories.rs"]
+mod native_accessories;
+
 const MAX_DECORATIONS: usize = 6;
 const MAX_NICKNAME_ICONS: usize = 4;
 const MAX_ACCESSORIES: usize = 4;
@@ -2080,6 +2085,20 @@ mod tests {
         let ch_scoped = entry("message_accessory", ch, "phantom", json!({}));
         assert!(entry_matches_row(&ch_scoped, m1, ch, author));
         assert!(!entry_matches_row(&ch_scoped, m1, "555555555555555555", author));
+    }
+
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn locates_native_accessory_builder_after_sticker_render() {
+        let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let row = locate_message_row_render(&image).expect("message row");
+        let builder = native_accessories::locate(&image, row).expect("message accessory builder");
+        assert!(matches!(builder.arguments, 7 | 12), "{builder:?}");
+        let label =
+            native_accessories::locate_sticker_label(&image, builder).expect("native sticker accessibility label");
+        assert!(label.call_site > builder.target);
     }
 
     #[test]

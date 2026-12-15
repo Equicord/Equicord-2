@@ -1389,6 +1389,9 @@ fn callback_layout_arm64(image: &Image, setter: usize) -> Result<(usize, usize),
 }
 
 pub fn install(image: &Image) -> Result<(), String> {
+    if BASICS.get().is_some() {
+        return Ok(());
+    }
     let basics = basics(image)?;
     BASICS
         .set(basics)

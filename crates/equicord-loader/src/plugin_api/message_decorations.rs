@@ -185,6 +185,7 @@ fn on_row_hover_change(msg_id: u64, entered: bool, app: *mut c_void) {
 
 static ROW_MSG_ARC_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static MSG_CONTENT_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
 pub fn locate_message_row_render(image: &Image) -> Result<usize, String> {
     let (nineteen, thirty_four) = (
@@ -211,6 +212,18 @@ pub struct RowFields {
 }
 
 // The render compares the message id with the channel id that follows it (a thread starter).
+fn locate_row_content_offset(image: &Image, render: usize, row: RowFields) -> Result<usize, String> {
+    const ARC_HEADER: usize = 2 * size_of::<usize>();
+    if !matches!(crate::utils::arguments::abi(image), Ok(Abi::Win64)) {
+        return super::message_content_layout::unix_content(image, render, row.id);
+    }
+    let (id, content) = super::message_content_layout::fields(image)?;
+    if row.id != id + ARC_HEADER {
+        return Err("message content locator refers to a different record layout".to_owned());
+    }
+    Ok(content + ARC_HEADER)
+}
+
 pub fn locate_row_fields(image: &Image, row_render: usize) -> Result<RowFields, String> {
     let (from, to) = image
         .function_bounds(row_render)
@@ -1244,24 +1257,49 @@ fn short_label(entry: &ExtensionEntry, max_chars: usize) -> String {
     }
 }
 
+fn row_message_arc(row_self: *const u8) -> Option<*const u8> {
+    if !is_plausible_ptr(row_self as usize) {
+        return None;
+    }
+    // SAFETY: the row render hook holds this row, and install verifies the message field offset.
+    let msg_arc = unsafe { *(row_self.add(ROW_MSG_ARC_OFFSET.load(Ordering::Relaxed)).cast::<usize>()) };
+    is_plausible_ptr(msg_arc).then_some(msg_arc as *const u8)
+}
+
+fn rendered_message_content(row_self: *const u8) -> Option<String> {
+    const ARC_HEADER: usize = 2 * size_of::<usize>();
+    const MAX_CONTENT_BYTES: usize = 64 * 1024;
+    let offset = MSG_CONTENT_OFFSET.load(Ordering::Relaxed);
+    if offset == 0 {
+        return None;
+    }
+    let message = row_message_arc(row_self)?;
+    // SAFETY: the layout locator proves the content is the Arc<str> at this offset, and
+    // the row keeps both the message and its content alive through the native render call.
+    let [arc, len] = unsafe { message.add(offset).cast::<[usize; 2]>().read_unaligned() };
+    if len == 0 {
+        return Some(String::new());
+    }
+    if len > MAX_CONTENT_BYTES || !is_plausible_ptr(arc) {
+        return None;
+    }
+    // SAFETY: the Arc<str> is live and the length comes from its fat pointer.
+    let text = unsafe { std::slice::from_raw_parts((arc + ARC_HEADER) as *const u8, len) };
+    std::str::from_utf8(text).ok().map(str::to_owned)
+}
+
 fn extract_row_ids(row_self: *const u8) -> (u64, u64) {
     let mut row_msg_id = 0u64;
     let mut row_ch_id = 0u64;
-    if is_plausible_ptr(row_self as usize) {
-        // SAFETY: `row_self` is the live `&MessageRow` passed to `MessageRow::render`;
-        // verify 8-byte alignment and canonical user-space address range before dereferencing.
-        let msg_arc = unsafe { *(row_self.add(ROW_MSG_ARC_OFFSET.load(Ordering::Relaxed)).cast::<usize>()) };
-        if is_plausible_ptr(msg_arc) {
-            let msg_ptr = msg_arc as *const u8;
-            let id_off = MSG_ID_OFFSET.load(Ordering::Relaxed);
-            let cand_msg = unsafe { *(msg_ptr.add(id_off).cast::<u64>()) };
-            let cand_ch = unsafe { *(msg_ptr.add(id_off + 8).cast::<u64>()) };
-            if crate::plugin_api::extensions::is_snowflake(cand_msg) {
-                row_msg_id = cand_msg;
-            }
-            if crate::plugin_api::extensions::is_snowflake(cand_ch) {
-                row_ch_id = cand_ch;
-            }
+    if let Some(msg_ptr) = row_message_arc(row_self) {
+        let id_off = MSG_ID_OFFSET.load(Ordering::Relaxed);
+        // SAFETY: the layout locator found the two adjacent snowflake fields in this live Arc.
+        let [cand_msg, cand_ch] = unsafe { msg_ptr.add(id_off).cast::<[u64; 2]>().read_unaligned() };
+        if crate::plugin_api::extensions::is_snowflake(cand_msg) {
+            row_msg_id = cand_msg;
+        }
+        if crate::plugin_api::extensions::is_snowflake(cand_ch) {
+            row_ch_id = cand_ch;
         }
     }
     (row_msg_id, row_ch_id)
@@ -1374,7 +1412,12 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
                 || entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str)
         });
     let mut accessory_children = Vec::new();
-    for child in super::message_accessories::resolve(row_ch_id, row_msg_id, registered_accessories, || None) {
+    for child in super::message_accessories::resolve(row_ch_id, row_msg_id, registered_accessories, || {
+        msg_override
+            .as_ref()
+            .and_then(|row| row.content.clone())
+            .or_else(|| rendered_message_content(row_self))
+    }) {
         let index = accessory_index(accessory_children.len(), child.position);
         accessory_children.insert(index, child.entry);
     }
@@ -1785,6 +1828,9 @@ pub fn install(image: &Image) -> String {
         Ok(fields) => {
             ROW_MSG_ARC_OFFSET.store(fields.message, Ordering::Relaxed);
             MSG_ID_OFFSET.store(fields.id, Ordering::Relaxed);
+            if let Ok(offset) = locate_row_content_offset(image, target, fields) {
+                MSG_CONTENT_OFFSET.store(offset, Ordering::Relaxed);
+            }
         }
         Err(err) => return format!("message_row: {err}"),
     }

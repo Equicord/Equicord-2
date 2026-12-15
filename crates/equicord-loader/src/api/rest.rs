@@ -62,6 +62,18 @@ pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 
     done(Err("RestAPI is not available on this platform yet".to_owned()));
 }
 
+#[cfg(all(
+    not(test),
+    any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
+pub(crate) fn send_history(channel: u64, message: u64, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
+    let request = serde_json::json!({
+        "method": "GET",
+        "path": format!("/channels/{channel}/messages?around={message}&limit=50"),
+    });
+    native::send(&request, false, Box::new(done));
+}
+
 // Our own calls to other hosts, straight to Phoenix's HTTP transport. Only our headers go out.
 pub fn external(request: &Value, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
     let body = (!request["body"].is_null()).then(|| (request["body"].to_string().into_bytes(), "application/json"));

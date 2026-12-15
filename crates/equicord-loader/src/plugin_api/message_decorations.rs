@@ -40,6 +40,25 @@ const MAX_NICKNAME_ICONS: usize = 4;
 const MAX_ACCESSORIES: usize = 4;
 const MAX_POPOVERS: usize = 6;
 const ROW_ID_SLOTS: usize = 1024;
+static RENDERED_ROWS: Mutex<[(u64, u64); ROW_ID_SLOTS]> = Mutex::new([(0, 0); ROW_ID_SLOTS]);
+
+pub(crate) fn was_rendered(channel_id: u64, message_id: u64) -> bool {
+    channel_id != 0
+        && message_id != 0
+        && RENDERED_ROWS
+            .lock()
+            .is_ok_and(|rows| rows[message_id as usize % ROW_ID_SLOTS] == (channel_id, message_id))
+}
+
+pub(crate) fn remember_rendered(channel_id: u64, message_id: u64) {
+    if channel_id != 0
+        && message_id != 0
+        && let Ok(mut rows) = RENDERED_ROWS.lock()
+    {
+        rows[message_id as usize % ROW_ID_SLOTS] = (channel_id, message_id);
+    }
+}
+
 static REDRAW_QUEUED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn request_redraw() {
@@ -1275,6 +1294,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     }
     // Extract this row's own message & channel snowflakes from `MessageRow` (`self + 0x7d0`).
     let (row_msg_id, row_ch_id) = extract_row_ids(row_self);
+    remember_rendered(row_ch_id, row_msg_id);
 
     let msg_override = crate::api::state::message_override(row_msg_id);
     if let Some(ref ov) = msg_override {
@@ -1315,6 +1335,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
 
     let has_visual_override = msg_override.as_ref().is_some_and(|ov| {
         ov.hide_media
+            || ov.media_removed
             || ov.content.is_some()
             || ov.embed_title.is_some()
             || ov.embed_description.is_some()
@@ -1474,7 +1495,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     }
 
     if let Some(ref ov) = msg_override {
-        if ov.hide_media {
+        if ov.hide_media || ov.media_removed {
             // Render a compact "Media Hidden" replacement card instead of the original media-bearing row.
             let mut card = g.style(g.flex(g.div()), |style| {
                 style.width(1.0);

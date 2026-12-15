@@ -37,6 +37,22 @@ pub(crate) fn registry_changed() {
     super::message_decorations::request_redraw();
 }
 
+pub(crate) fn invalidate(channel: &str, message: &str) -> bool {
+    if !crate::plugin_api::extensions::has_visible_slot("message_accessory") {
+        return false;
+    }
+    let (Ok(channel), Ok(message)) = (channel.parse(), message.parse()) else {
+        return false;
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(row) = cache.as_mut().and_then(|cache| cache.rows.get_mut(&(channel, message))) else {
+        return false;
+    };
+    row.sent = None;
+    row.pending.clear();
+    true
+}
+
 pub(crate) struct AccessoryChild {
     pub position: Option<f64>,
     pub entry: Option<ExtensionEntry>,
@@ -108,6 +124,11 @@ pub(crate) fn resolve(
             request["renderedContent"] = Value::String(content);
         }
         crate::bridge::dispatch_event(RENDER_EVENT, request);
+        #[cfg(all(
+            not(test),
+            any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+        ))]
+        crate::api::state::hydrate_accessory_history(channel, message);
     }
     resolved
 }

@@ -1196,7 +1196,7 @@ declare const equicord: {
         /** Shows a message only this client sees. A title is put in bold above the content. */
         sendBotMessage(channelId: string, message: string | Record<string, any>): Record<string, any>;
         /** Patches a cached message in shared stores and notifies local MESSAGE_UPDATE listeners. */
-        updateMessage(channelId: string, messageId: string, patch: Record<string, any>): boolean;
+        updateMessage(channelId: string, messageId: string, patch?: Record<string, any>): boolean;
     };
     /** Users Phoenix has cached, and the signed in user. Undefined for anyone else. */
     readonly users: {

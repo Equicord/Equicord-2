@@ -362,7 +362,6 @@ fn artwork(image: &Image, targets: &mut Targets, unknown_game: u16) -> Result<()
 }
 
 // One per member row builder, in the order `force_owner_crown` hooks them.
-#[cfg(test)]
 pub(crate) fn locate_element_builders(image: &Image) -> Result<(usize, usize), String> {
     let builders: Vec<_> = force_owner_crown::member_row_calls(image)?
         .into_iter()

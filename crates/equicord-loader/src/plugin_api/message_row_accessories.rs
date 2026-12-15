@@ -1355,3 +1355,17 @@ fn unix_message_accessories_use_the_host_box_and_erased_view() {
         assert_eq!(view.callback_offset, 32, "{fixture}");
     }
 }
+
+#[path = "message_native_accessory_runtime.rs"]
+mod runtime;
+
+pub(super) fn install(image: &Image) -> Result<(), String> {
+    runtime::install(image)
+}
+
+pub(super) fn during_row<T>(
+    row: *const u8,
+    render: impl FnOnce() -> T,
+) -> (T, Option<std::rc::Rc<std::cell::Cell<usize>>>) {
+    runtime::during_row(row, render)
+}

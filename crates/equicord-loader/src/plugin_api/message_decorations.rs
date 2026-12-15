@@ -12,6 +12,7 @@ use core::ffi::c_void;
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -27,6 +28,10 @@ use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 use crate::utils::image::{Callees, Image, Survivors, choose};
 use crate::utils::sys::is_plausible_ptr;
 
+#[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "message_row_accessories.rs"]
+mod native_accessories;
+
 static MESSAGE_ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ROW_THEME_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ROW_THEME_PALETTE_OFF: AtomicUsize = AtomicUsize::new(0x50);
@@ -35,14 +40,8 @@ static ROW_THEME_FLAG1_OFF: AtomicUsize = AtomicUsize::new(0x166);
 static ROW_THEME_SIZE: AtomicUsize = AtomicUsize::new(ROW_THEME_RCBOX_SIZE);
 static ROW_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "message_row_accessories.rs"]
-mod native_accessories;
-
 const MAX_DECORATIONS: usize = 6;
 const MAX_NICKNAME_ICONS: usize = 4;
-const MAX_ACCESSORIES: usize = 4;
 const MAX_POPOVERS: usize = 6;
 const ROW_ID_SLOTS: usize = 1024;
 static RENDERED_ROWS: Mutex<[(u64, u64); ROW_ID_SLOTS]> = Mutex::new([(0, 0); ROW_ID_SLOTS]);
@@ -149,7 +148,7 @@ impl RowKind {
         match self {
             RowKind::Decoration => MAX_DECORATIONS,
             RowKind::NicknameIcon => MAX_NICKNAME_ICONS,
-            RowKind::Accessory => MAX_ACCESSORIES,
+            RowKind::Accessory => 0,
             RowKind::Popover => MAX_POPOVERS,
         }
     }
@@ -216,7 +215,6 @@ pub struct RowFields {
     pub id: usize,
 }
 
-// The render compares the message id with the channel id that follows it (a thread starter).
 fn locate_row_content_offset(image: &Image, render: usize, row: RowFields) -> Result<usize, String> {
     const ARC_HEADER: usize = 2 * size_of::<usize>();
     if !matches!(crate::utils::arguments::abi(image), Ok(Abi::Win64)) {
@@ -229,6 +227,7 @@ fn locate_row_content_offset(image: &Image, render: usize, row: RowFields) -> Re
     Ok(content + ARC_HEADER)
 }
 
+// The render compares the message id with the channel id that follows it (a thread starter).
 pub fn locate_row_fields(image: &Image, row_render: usize) -> Result<RowFields, String> {
     let (from, to) = image
         .function_bounds(row_render)
@@ -1326,7 +1325,7 @@ fn eq_message_row_pre(row_self: *const u8) -> bool {
     false
 }
 
-fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
+fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory_controls: Option<Rc<Cell<usize>>>) {
     if out.is_null() || !gpui::is_ready() {
         return;
     }
@@ -1416,6 +1415,10 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
             (e.slot == RowKind::Accessory.slot() && super::message_accessories::is_factory(e))
                 || entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str)
         });
+    let mut registered_accessories = registered_accessories;
+    if native_accessory_controls.is_some() {
+        registered_accessories.retain(|entry| !super::message_accessories::is_factory(entry));
+    }
     let mut accessory_children = Vec::new();
     for child in super::message_accessories::resolve(row_ch_id, row_msg_id, registered_accessories, || {
         msg_override
@@ -1444,7 +1447,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8) {
     };
     ROW_MSG_IDS[row_slot].store(row_msg_id, Ordering::Relaxed);
     ROW_CH_IDS[row_slot].store(row_ch_id, Ordering::Relaxed);
-    let row_controls = Cell::new(0);
+    let row_controls = native_accessory_controls.unwrap_or_else(|| Rc::new(Cell::new(0)));
     let next_control = || node_control_id(row_slot, row_controls.replace(row_controls.get() + 1));
     let row = RowIds {
         message: row_msg_id,
@@ -1716,9 +1719,13 @@ unsafe extern "C-unwind" fn eq_message_row_render_wrapper(out: *mut [u64; 4], ar
     let tramp = MESSAGE_ROW_TRAMP.load(Ordering::Acquire);
     // SAFETY: `tramp` is Phoenix's `MessageRow::render` (zero stack args, `x0..x7`, `x8` sret);
     // `call_sret` tail-branches without pushing a frame, so unwinds drop `override_guard` cleanly.
-    unsafe { crate::utils::arm64::call_sret(tramp, out.cast(), saved) };
+    let render = || unsafe { crate::utils::arm64::call_sret(tramp, out.cast(), saved) };
+    #[cfg(target_os = "macos")]
+    let (_, native_placed) = native_accessories::during_row(row_self, render);
+    #[cfg(not(target_os = "macos"))]
+    let (_, native_placed) = (render(), None);
     drop(override_guard);
-    eq_message_row_post(out, row_self);
+    eq_message_row_post(out, row_self, native_placed);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1757,42 +1764,36 @@ core::arch::global_asm!(
 const ARGUMENTS: usize = 10;
 const THEME_ARGUMENTS: usize = 3;
 
-#[cfg(target_arch = "x86_64")]
-type Render = extern "C-unwind" fn(
-    *mut [u64; 4],
-    *const u8,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-) -> *mut [u64; 4];
+fn render_argument_count(image: &Image, target: usize) -> Result<usize, crate::utils::arguments::Refusal> {
+    use crate::utils::arguments::{Refusal, forwards};
+    match forwards(image, target, ARGUMENTS) {
+        Ok(()) => Ok(ARGUMENTS),
+        Err(Refusal::Fewer { .. }) => Ok(9),
+        Err(err) => Err(err),
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-extern "C-unwind" fn eq_message_row_render_detour(
-    out: *mut [u64; 4],
-    row_self: *const u8,
-    a2: usize,
-    a3: usize,
-    a4: usize,
-    a5: usize,
-    a6: usize,
-    a7: usize,
-    a8: usize,
-    a9: usize,
-) -> *mut [u64; 4] {
-    // SAFETY: set before the entry is patched.
-    let original: Render = unsafe { core::mem::transmute(MESSAGE_ROW_TRAMP.load(Ordering::Acquire)) };
-    let override_guard = DeletedOverrideGuard(eq_message_row_pre(row_self));
-    let ret = original(out, row_self, a2, a3, a4, a5, a6, a7, a8, a9);
-    drop(override_guard);
-    eq_message_row_post(out, row_self);
-    ret
+macro_rules! render_detour {
+    ($name:ident, $($arg:ident: $ty:ty),+) => {
+        #[allow(clippy::too_many_arguments)]
+        extern "C-unwind" fn $name(out: *mut [u64; 4], row_self: *const u8, $($arg: $ty),+) -> *mut [u64; 4] {
+            type Render = extern "C-unwind" fn(*mut [u64; 4], *const u8, $($ty),+) -> *mut [u64; 4];
+            // SAFETY: the matching trampoline is set before this entry is patched.
+            let original: Render = unsafe { core::mem::transmute(MESSAGE_ROW_TRAMP.load(Ordering::Acquire)) };
+            let override_guard = DeletedOverrideGuard(eq_message_row_pre(row_self));
+            let (ret, native_placed) = native_accessories::during_row(row_self, || original(out, row_self, $($arg),+));
+            drop(override_guard);
+            eq_message_row_post(out, row_self, native_placed);
+            ret
+        }
+    };
 }
+
+#[cfg(target_arch = "x86_64")]
+render_detour!(render_nine, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize);
+#[cfg(target_arch = "x86_64")]
+render_detour!(render_ten, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize);
 
 fn hookable(image: &Image, target: usize) -> Result<(), String> {
     if image.arm64 {
@@ -1816,11 +1817,9 @@ fn hookable(image: &Image, target: usize) -> Result<(), String> {
         }
         return Ok(());
     }
-    // Older builds read one argument fewer than the detour forwards.
-    match crate::utils::arguments::forwards(image, target, ARGUMENTS) {
-        Ok(()) | Err(crate::utils::arguments::Refusal::Fewer { .. }) => Ok(()),
-        Err(refusal) => Err(refusal.describe("message_row: MessageRow::render")),
-    }
+    render_argument_count(image, target)
+        .map(|_| ())
+        .map_err(|refusal| refusal.describe("message_row: MessageRow::render"))
 }
 
 pub fn install(image: &Image) -> String {
@@ -1845,7 +1844,11 @@ pub fn install(image: &Image) -> String {
     #[cfg(target_arch = "aarch64")]
     let entry = eq_message_row_entry as *const () as usize;
     #[cfg(target_arch = "x86_64")]
-    let entry = eq_message_row_render_detour as *const () as usize;
+    let entry = if render_argument_count(image, target).ok() == Some(10) {
+        render_ten as *const () as usize
+    } else {
+        render_nine as *const () as usize
+    };
     // SAFETY: `target` is Phoenix's `MessageRow::render` (sret `AnyElement`, no stack arguments on
     // arm64, at most ten arguments on x86_64, checked above); the entry forwards every argument.
     let hook = match unsafe { Hook::install(target, entry, &MESSAGE_ROW_TRAMP) } {
@@ -1854,6 +1857,11 @@ pub fn install(image: &Image) -> String {
     };
     std::mem::forget(hook);
     let mut msg = format!("message_row: hooked MessageRow::render at {:#x}", target - image.base);
+    #[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
+    match native_accessories::install(image) {
+        Ok(()) => msg.push_str(" (+ native accessories)"),
+        Err(err) => msg.push_str(&format!(" (+ native accessories unavailable: {err})")),
+    }
     let theme = locate_message_row_theme_resolve(image, target).ok().filter(|theme_t| {
         image.arm64 || crate::utils::arguments::forwards(image, theme_t.addr, THEME_ARGUMENTS).is_ok()
     });
@@ -2155,6 +2163,7 @@ mod tests {
             if !image.arm64 {
                 assert_eq!(hookable(&image, target), Ok(()), "{variable}");
             }
+            locate_row_content_offset(&image, target, fields).unwrap_or_else(|err| panic!("{variable}: {err}"));
         }
     }
 

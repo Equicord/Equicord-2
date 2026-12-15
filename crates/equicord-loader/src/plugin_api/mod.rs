@@ -8,6 +8,7 @@ pub mod context_menu;
 pub mod extensions;
 pub mod header_bar;
 pub mod member_list_decorators;
+pub(crate) mod message_accessories;
 pub mod message_decorations;
 pub mod message_popover;
 pub mod notices;

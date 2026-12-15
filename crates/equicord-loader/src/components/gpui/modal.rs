@@ -221,7 +221,7 @@ static GPUI_BUSY_DEPTH: AtomicUsize = AtomicUsize::new(0);
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 static REDRAW_CALLBACK: CallbackVtable = CallbackVtable::new(on_redraw_workspace as *const c_void);
 
-pub(super) fn workspace_id() -> u64 {
+pub(crate) fn workspace_id() -> u64 {
     WORKSPACE.load(Ordering::Relaxed)
 }
 

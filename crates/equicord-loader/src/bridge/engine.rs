@@ -851,6 +851,12 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                     payload["target"].as_str().filter(|s| !s.is_empty()),
                 ),
                 "counts" => crate::plugin_api::extensions::counts(),
+                "removeMessageAccessory" => json!({
+                    "ok": crate::plugin_api::extensions::unregister_accessory_factory(payload["id"].as_str().unwrap_or_default())
+                }),
+                "messageAccessoryResult" => json!({
+                    "ok": crate::plugin_api::message_accessories::accept(&owner, &payload)
+                }),
                 "setHidden" => {
                     let slot = payload["slot"].as_str().unwrap_or_default();
                     let target_owner = payload["owner"].as_str().unwrap_or(&owner);

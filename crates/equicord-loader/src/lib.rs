@@ -208,6 +208,8 @@ fn on_attach() {
         status.push(patches::middle_click_tweaks::install(host));
         status.push(patches::blur_nsfw::install(host));
         status.push(patches::better_gif_picker::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(components::gif_picker::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
         status.push(patches::plain_folder_icon::install(host));
         status.push(patches::color_sighted::install(host));
@@ -335,6 +337,10 @@ fn on_attach() {
             #[cfg(any(windows, target_os = "macos"))]
             if let Some(host) = &host {
                 timings.run(StartupStep::UsersPrepare, || api::users::prepare(host));
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Some(host) = &host {
+                components::gif_picker::prepare(host);
             }
             timings.run(StartupStep::BridgeStart, bridge::start);
             if let Some(host) = &host {

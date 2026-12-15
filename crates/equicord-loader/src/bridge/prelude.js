@@ -2104,6 +2104,7 @@
                 messagePopover: makeSlot("message_popover"),
                 chatBox: makeSlot("chat_button"),
                 expressionPicker: makeSlot("expression_picker"),
+                gifPicker: makeSlot("gif_picker"),
                 chatButtons: makeSlot("chat_button"),
                 userArea: makeSlot("user_area"),
                 headerBar: makeSlot("header_bar"),

@@ -111,6 +111,7 @@ pub const VALID_SLOTS: &[&str] = &[
     "nickname_icon",
     "profile_section",
     "expression_picker",
+    "gif_picker",
 ];
 
 #[derive(Clone, Debug)]
@@ -141,6 +142,7 @@ fn slot_bit(slot: &str) -> u32 {
         "nickname_icon" => 1 << 9,
         "profile_section" => 1 << 10,
         "expression_picker" => 1 << 11,
+        "gif_picker" => 1 << 12,
         _ => 0,
     }
 }
@@ -287,6 +289,10 @@ pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> 
         entry.meta = patch;
     }
     drop(reg);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if slot == "gif_picker" {
+        crate::components::gif_picker::redraw();
+    }
     if slot == "expression_picker" {
         crate::components::expression_picker::redraw();
     }

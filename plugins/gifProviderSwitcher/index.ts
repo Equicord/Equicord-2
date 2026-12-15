@@ -1,4 +1,4 @@
-const { OptionType, RestAPI, definePlugin, definePluginSettings, native, storage, userSettings, ui, log } = equicord;
+const { OptionType, RestAPI, definePlugin, definePluginSettings, native, storage, userSettings, ui, messages, log } = equicord;
 
 const providerOptions = [
     { label: "Tenor", value: "tenor" },
@@ -28,7 +28,6 @@ const TENOR_KEY = "3Z0688EVWYKH";
 const GIPHY_KEY = "Gc7131jiJuvI7IdN0HZ1D7nh0ow5BU6g";
 const MAX_PAGE_SIZE = 50;
 const KLIPY_PREVIEW_FORMAT = "tinywebp";
-
 const providerFailures = new Set<string>();
 
 function reportProviderFailure(provider: Provider, error: unknown): void {
@@ -324,6 +323,121 @@ function interleave(settled: PromiseSettledResult<GifItem[]>[], limit: number): 
     return items;
 }
 
+const PICKER_ID = "gif-provider-search";
+type PickerMode = "home" | "loading" | "results" | "empty" | "error";
+let pickerMode: PickerMode = "home";
+let pickerQuery = "";
+let pickerTrending = false;
+let pickerItems: GifItem[] = [];
+let pickerSuggestions: string[] = [];
+let pickerTimer = 0;
+let pickerRequest = 0;
+const pickerCategories = new Map<string, Awaited<ReturnType<typeof fetchCategoryPage>>>();
+let pickerCategoryPage: Awaited<ReturnType<typeof fetchCategoryPage>> = { categories: [] };
+
+function publishPicker(): void {
+    if (!active) return;
+    ui.gifPicker.update(PICKER_ID, {
+        providers: selectedProviders(),
+        query: pickerQuery,
+        trending: pickerTrending,
+        mode: pickerMode,
+        request: pickerRequest,
+        items: pickerItems,
+        suggestions: pickerSuggestions,
+        categories: pickerCategoryPage.categories,
+        trendingPreview: pickerCategoryPage.preview ?? "",
+    });
+}
+
+function queuePickerSearch(delay = 0): void {
+    clearTimeout(pickerTimer);
+    const request = ++pickerRequest;
+    pickerMode = pickerQuery.trim() || pickerTrending ? "loading" : "home";
+    pickerItems = [];
+    pickerSuggestions = [];
+    publishPicker();
+    if (active) pickerTimer = setTimeout(() => void loadPicker(request), delay);
+}
+
+async function loadPicker(request: number): Promise<void> {
+    if (!active || request !== pickerRequest) return;
+    const term = pickerQuery.trim();
+    const chosen = selectedProviders();
+    const primary = primaryProvider();
+    if (pickerMode === "home") {
+        // Keep the selected provider's categories when available. If it is
+        // offline, the other selected providers can still fill the home page.
+        for (const provider of [primary, ...chosen.filter(provider => provider !== primary)]) {
+            const key = provider + ":" + getLocale();
+            const page = pickerCategories.get(key) ?? await fetchCategoryPage(provider);
+            if (!active || request !== pickerRequest) return;
+            if (!page.categories.length) continue;
+            pickerCategories.set(key, page);
+            pickerCategoryPage = page;
+            publishPicker();
+            return;
+        }
+        return;
+    }
+
+    const limit = pickerTrending ? 50 : 100;
+    if (term) {
+        void fetchSuggestions(term, primary).then(items => {
+            if (!active || request !== pickerRequest) return;
+            pickerSuggestions = items;
+            publishPicker();
+        });
+    }
+
+    const settled = await Promise.allSettled(chosen.map(provider => searchProvider(provider, term, limit)));
+    if (!active || request !== pickerRequest) return;
+    for (const [index, page] of settled.entries()) {
+        if (page.status === "rejected") reportProviderFailure(chosen[index], page.reason);
+    }
+    pickerItems = interleave(settled, limit);
+    pickerMode = pickerItems.length ? "results" : settled.every(page => page.status === "rejected") ? "error" : "empty";
+    publishPicker();
+}
+
+async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
+    const action = event.action ?? "";
+    const chosen = selectedProviders();
+    const provider = providerOptions.find(option => action === "provider:" + option.value)?.value;
+    if (provider) {
+        const next = chosen.includes(provider) ? chosen.filter(item => item !== provider) : [...chosen, provider];
+        if (next.length) {
+            storage.set("provider", next);
+            cachedCategories = null;
+            pickerCategoryPage = { categories: [] };
+            queuePickerSearch();
+        }
+        return;
+    }
+
+    if (action === "open" || action === "home" || action === "trending" || action === "clear" || action === "query"
+        || action.startsWith("category:") || action.startsWith("suggestion:")) {
+        const term = ["open", "home", "trending", "clear"].includes(action) ? "" : event.value;
+        if (typeof term !== "string") return;
+        pickerQuery = term;
+        pickerTrending = action === "trending";
+        queuePickerSearch(action === "query" ? 250 : 0);
+        return;
+    }
+
+    if (action !== "pick" || !event.channelId || event.channelId === "0") return;
+    const item = pickerItems.find(item => item.id === event.value);
+    if (!item) return;
+    const term = pickerQuery.trim();
+    try {
+        const res = await RestAPI.post({ url: "/channels/" + event.channelId + "/messages", body: { content: item.url } });
+        if (!res.ok) throw new Error("GIF send failed");
+        registerShare(item, term);
+    } catch {
+        native.showToast?.("Could not send GIF.", "critical");
+    }
+}
+
 async function runSearch(term: string, opts?: { forcedProviders?: Provider[]; showModal?: boolean; limit?: number; }) {
     const request = ++searchId;
     const chosen = opts?.forcedProviders?.length ? opts.forcedProviders : selectedProviders();
@@ -460,6 +574,7 @@ const settings = definePluginSettings({
                 if (next.length) {
                     storage.set("provider", next);
                     cachedCategories = null;
+                    queuePickerSearch();
                     if (active) {
                         void fetchCategories().then(cats => {
                             if (active && cats.length) cachedCategories = cats;
@@ -513,7 +628,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "GifProviderSwitcher",
-    description: "Allows you to use Tenor or Giphy GIF search instead of Klipy",
+    description: "Search Tenor, Giphy, and Klipy together in the GIF picker.",
     tags: ["Media", "Chat", "Emotes"],
     authors: [
         { name: "Lunascape", id: "383365021415243776" },
@@ -523,6 +638,11 @@ definePlugin({
 
     start() {
         active = true;
+        ui.gifPicker.add(PICKER_ID, {
+            label: "GifProviderSwitcher",
+            onAction: onPickerAction,
+        });
+        publishPicker();
         if (primaryProvider() !== "klipy") {
             void fetchCategories().then(cats => {
                 if (active && cats.length) cachedCategories = cats;
@@ -533,10 +653,72 @@ definePlugin({
     stop() {
         active = false;
         searchId++;
+        clearTimeout(pickerTimer);
+        pickerRequest++;
+        pickerQuery = "";
+        pickerTrending = false;
+        pickerMode = "home";
+        pickerItems = [];
+        pickerSuggestions = [];
+        pickerCategories.clear();
+        pickerCategoryPage = { categories: [] };
         results = [];
         cachedCategories = null;
         suggestions = [];
         selected = "0";
         query = "";
     },
+
+    commands: [
+        {
+            name: "gifsearch",
+            usage: "/gifsearch [search term]",
+            description: "Search selected GIF providers, or browse trending GIFs",
+            execute(ctx) {
+                query = ctx.rawArgs.trim();
+                void runSearch(query, { showModal: true });
+                return { cancel: true };
+            },
+        },
+        {
+            name: "gif-tenor",
+            usage: "/gif-tenor <search term>",
+            description: "Search Tenor for GIFs",
+            execute(ctx) {
+                query = ctx.rawArgs.trim();
+                void runSearch(query, { forcedProviders: ["tenor"], showModal: true });
+                return { cancel: true };
+            },
+        },
+        {
+            name: "gif-giphy",
+            usage: "/gif-giphy <search term>",
+            description: "Search Giphy for GIFs",
+            execute(ctx) {
+                query = ctx.rawArgs.trim();
+                void runSearch(query, { forcedProviders: ["giphy"], showModal: true });
+                return { cancel: true };
+            },
+        },
+        {
+            name: "gifcategories",
+            usage: "/gifcategories",
+            description: "List trending GIF categories from your active provider",
+            execute(ctx) {
+                void fetchCategories().then(cats => {
+                    if (!active) return;
+                    cachedCategories = cats;
+                    if (!cats.length) {
+                        messages.sendBotMessage(ctx.channelId, "No trending GIF categories found.");
+                        return;
+                    }
+                    messages.sendBotMessage(
+                        ctx.channelId,
+                        `Trending GIF categories (${primaryProvider()}):\n${cats.slice(0, 15).map(c => `• ${c.name}`).join("\n")}`,
+                    );
+                });
+                return { cancel: true };
+            },
+        },
+    ],
 });

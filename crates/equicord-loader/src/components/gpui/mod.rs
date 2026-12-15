@@ -1866,6 +1866,16 @@ fn prepare_switch_disabled(image: &Image, switch_new: usize, switch_size: usize)
     Ok(disabled)
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn prepare_for_gif_picker(image: &Image) -> Result<(), String> {
+    install(image)?;
+    if !controls_ready() {
+        prepare_controls(image)?;
+    }
+    modal::prepare_picker_inputs(image)?;
+    Ok(())
+}
+
 pub fn prepare(image: &Image) -> Result<(), String> {
     let result = locate::install(image).and_then(|()| prepare_controls(image));
     if result.is_ok()
@@ -2956,6 +2966,11 @@ impl Gpui {
 
     pub fn cover_image(&self, asset: &str, width: f32, height: f32) -> Div {
         self.raster(asset, [width, height], 0.0, true, None)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn animated_cover_rect(&self, asset: &str, width: f32, height: f32, radius: f32, id: u64) -> Div {
+        self.raster(asset, [width, height], radius, true, Some(id))
     }
 
     pub fn wide_image(&self, asset: &str, width: f32, height: f32) -> Div {

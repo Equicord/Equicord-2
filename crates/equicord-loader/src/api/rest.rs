@@ -107,11 +107,117 @@ fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
         }
     }
     #[cfg(windows)]
-    native::external(request, body, done);
+    {
+        let url = request["path"].as_str().unwrap_or_default();
+        if body.is_none()
+            && request["method"].as_str() == Some("GET")
+            && request["headers"].as_object().is_none_or(|headers| headers.is_empty())
+            && !url.contains(['\r', '\n', '\0', '"', '\\'])
+            && (url.starts_with("https://api.tenor.com/v1/") || url.starts_with("https://api.giphy.com/v1/gifs/"))
+        {
+            let url = url.to_owned();
+            native::external(
+                request,
+                body,
+                Box::new(move |result| match result {
+                    Ok(response) => done(Ok(response)),
+                    Err(error)
+                        if matches!(
+                            error.as_str(),
+                            "RestAPI is not available on this Discord build" | "Discord is not ready yet"
+                        ) =>
+                    {
+                        public_gif_get(url, done)
+                    }
+                    Err(error) => done(Err(error)),
+                }),
+            );
+        } else {
+            native::external(request, body, done);
+        }
+    }
     #[cfg(target_os = "macos")]
     macos_http::external(request, body, done);
     #[cfg(not(any(windows, target_os = "macos")))]
     done(Err("RestAPI is not available on this platform yet".to_owned()));
+}
+
+#[cfg(windows)]
+fn public_gif_get(url: String, done: Done) {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LIMIT: usize = 4 << 20;
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    if ACTIVE
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < 8).then_some(count + 1)
+        })
+        .is_err()
+    {
+        return done(Err("too many GIF provider requests".to_owned()));
+    }
+
+    std::thread::spawn(move || {
+        let result = (|| {
+            let curl = std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .ok_or("Windows system directory is unavailable")?
+                .join("System32")
+                .join("curl.exe");
+            let limit = LIMIT.to_string();
+            let mut process = Command::new(curl)
+                .creation_flags(0x08000000)
+                .args([
+                    "-q",
+                    "--silent",
+                    "--proto",
+                    "=https",
+                    "--max-time",
+                    "12",
+                    "--max-filesize",
+                    &limit,
+                    "--write-out",
+                    "%{http_code}",
+                    "--config",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|error| format!("GIF provider HTTP client: {error}"))?;
+            // Keep search terms out of the child process command line.
+            if let Some(mut input) = process.stdin.take() {
+                if writeln!(input, "url = \"{url}\"").is_err() {
+                    let _ = process.kill();
+                }
+            }
+            let response = process
+                .wait_with_output()
+                .map_err(|error| format!("GIF provider HTTP client: {error}"))?;
+            if !response.status.success() || !(3..=LIMIT + 3).contains(&response.stdout.len()) {
+                return Err("GIF provider HTTP request failed".to_owned());
+            }
+            let split = response.stdout.len() - 3;
+            let status = std::str::from_utf8(&response.stdout[split..])
+                .ok()
+                .and_then(|status| status.parse().ok())
+                .ok_or("GIF provider HTTP status is missing")?;
+            let mut bytes = response.stdout;
+            bytes.truncate(split);
+            Ok(Response {
+                status,
+                headers: BTreeMap::new(),
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+                bytes,
+            })
+        })();
+        ACTIVE.fetch_sub(1, Ordering::Release);
+        done(result);
+    });
 }
 
 pub fn download_https(url: &str) -> Option<Vec<u8>> {

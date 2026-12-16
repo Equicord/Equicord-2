@@ -1030,18 +1030,36 @@ unsafe extern "C-unwind" fn render_tabs(out: *mut [u64; 4], row: *mut Div) -> *m
         let parent = unsafe { row.read() };
         let g = Gpui;
         let active = ACTIVE.load(Relaxed);
+        let (fallback_ink, overlay) = if crate::api::styles::host_light_mode() {
+            ([0.0, 0.0, 0.18, 1.0], 0.0)
+        } else {
+            ([0.628, 0.64, 0.88, 1.0], 1.0)
+        };
+        let (_, app) = RENDER_CONTEXT.get();
+        // SAFETY: the picker root supplies the app for this native render.
+        let ink = unsafe { super::theme_engine::active_token(app, "text-default") }.unwrap_or(fallback_ink);
         let tab = g.style(g.flex(g.div()), |s| {
-            s.px::<4>(s.layout.corner_radii, 6.0);
-            s.px::<1>(s.layout.padding + 8, 10.0);
-            s.px::<1>(s.layout.padding + 24, 10.0);
-            s.px::<1>(s.layout.size + 8, 24.0);
+            s.px::<4>(s.layout.corner_radii, 8.0);
+            s.px::<1>(s.layout.padding + 8, 12.0);
+            s.px::<1>(s.layout.padding + 24, 12.0);
+            s.px::<1>(s.layout.size + 8, 30.0);
             s.put(s.layout.align_items, 4u8);
+            s.put(s.layout.justify_content, 4u8);
+            s.put(s.layout.white_space, 1u8);
+            s.flex_shrink(0.0);
             if active {
-                s.background([0.0, 0.0, 1.0, 0.12]);
+                s.background([0.0, 0.0, overlay, 0.12]);
             }
         });
-        let tab = g.hover_background(tab, [0.0, 0.0, 1.0, 0.10]);
-        let tab = g.child(tab, g.text(label, 11.0, 500.0, TEXT));
+        let tab = if active {
+            tab
+        } else {
+            g.hover_background(tab, [0.0, 0.0, overlay, 0.08])
+        };
+        let label = g.style(g.text(label, 14.0, 600.0, ink), |s| {
+            s.px::<1>(s.layout.line_height, 18.0);
+        });
+        let tab = g.child(tab, label);
         let mut tabs = g.child(
             parent,
             g.attach_left_click(tab, OPEN, |action, app| {

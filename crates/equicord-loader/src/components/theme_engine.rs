@@ -1132,6 +1132,39 @@ extern "C-unwind" fn mana_theme_wrapper_detour(app: *const c_void) -> *const Man
     themed(theme)
 }
 
+/// # Safety
+/// The app must be borrowed from the current native render callback.
+pub(super) unsafe fn active_token(app: *const c_void, token: &str) -> Option<[f32; 4]> {
+    if app.is_null() || WRAPPER_TRAMP.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let index = TOKEN_NAMES
+        .get()?
+        .binary_search_by(|name| name.as_str().cmp(token))
+        .ok()?;
+    // SAFETY: the checked wrapper returns the live theme for the borrowed app.
+    let theme = unsafe { mana_theme_wrapper_detour(app).as_ref() }?;
+    if theme.palette_tag > 2 || theme.palette_ptr.is_null() || index >= current_layout().color_count() {
+        return None;
+    }
+    // SAFETY: the named token is within the palette borrowed from the live theme.
+    let offset = match theme.palette_tag {
+        1 => 0x10 + current_layout().palette_offset,
+        2 => 0x10,
+        _ => 0,
+    };
+    let rgba = unsafe {
+        theme
+            .palette_ptr
+            .cast::<u8>()
+            .add(offset + index * 4)
+            .cast::<u32>()
+            .read_unaligned()
+    };
+    let (h, s, l, a) = rgba_u32_to_hsl(rgba);
+    Some([h / 360.0, s, l, f32::from(a) / 255.0])
+}
+
 fn themed(orig: *const ManaTheme) -> *const ManaTheme {
     // SAFETY: `orig` is null or the live `&ManaTheme` Phoenix returned.
     let (base, saturation, flags) = unsafe { orig.as_ref() }.map_or((0, 1.0f32.to_bits(), [0; 12]), |o| {

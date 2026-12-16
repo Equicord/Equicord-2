@@ -450,18 +450,21 @@ fn content(g: &Gpui, data: &Value, viewport_height: f32) -> Div {
             interned_placeholder(&placeholder).unwrap_or("Search GIFs"),
             edit_query,
         )
+        .map(|input| {
+            // Center the native text line in the clip that hides Mana's standalone border.
+            g.style(input, |s| {
+                s.put(s.layout.position, 1u8);
+                s.px::<1>(s.layout.inset, -8.0);
+                s.px::<1>(s.layout.inset + 8, -4.0);
+                s.px::<1>(s.layout.inset + 24, -4.0);
+            })
+        })
         .unwrap_or_else(|| g.text("GIF search unavailable", 12.0, 400.0, MUTED));
-    // Crop the standalone input chrome so the icons and editor share one field border.
-    let input = g.style(input, |s| {
-        s.put(s.layout.position, 1u8);
-        s.px::<1>(s.layout.inset, -4.0);
-        s.px::<1>(s.layout.inset + 8, -4.0);
-        s.px::<1>(s.layout.inset + 24, -4.0);
-    });
-    let editor = g.style(g.child(g.div(), input), |s| {
+    let editor = g.style(g.child(g.flex(g.div()), input), |s| {
         s.flex_grow(1.0);
         s.px::<1>(s.layout.min_size, 0.0);
         s.px::<1>(s.layout.size + 8, 24.0);
+        s.put(s.layout.align_items, 4u8);
         s.put(s.layout.overflow, [2u8; 2]);
     });
     let field = g.style(g.flex(g.div()), |s| {

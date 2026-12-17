@@ -58,7 +58,6 @@ declare namespace Equicord {
     interface StringOption extends OptionBase<string> {
         type: "string";
         default?: string;
-        /** Phoenix shows one line. */
         multiline?: boolean;
     }
 
@@ -195,6 +194,17 @@ declare namespace Equicord {
         userId?: string;
     }
 
+    /** A row as a patch sees it. Rows already in the menu carry `native`, they can be moved or removed but not changed. */
+    interface ContextMenuRow extends ContextMenuChildItem {
+        readonly native?: number;
+    }
+
+    /** The menu's rows in groups, a separator between each group. Push a group, or a row into a group, to add one. */
+    type ContextMenuChildren = Array<ContextMenuRow[] | ContextMenuRow | null | undefined>;
+    /** Runs once each time the menu opens, on the JS thread while Phoenix waits up to 100 ms. */
+    type NavContextMenuPatchCallback = (children: ContextMenuChildren, context: ContextMenuContext) => void;
+    type GlobalContextMenuPatchCallback = (navId: string, children: ContextMenuChildren, context: ContextMenuContext) => void;
+
     /** Merged over the row for one opening of the menu. */
     interface ContextMenuPatch {
         label?: string;
@@ -250,6 +260,17 @@ declare namespace Equicord {
 
     type BackupType = "all" | "plugins" | "css" | "datastore";
 
+    interface PluginInfo {
+        readonly name: string;
+        readonly description: string;
+        readonly authors: readonly { readonly name: string; readonly id: string; }[];
+        readonly tags: readonly string[];
+        readonly required: boolean;
+        readonly enabledByDefault: boolean;
+        readonly requiresRestart: boolean;
+        readonly started: boolean;
+    }
+
     /** Event data is the raw gateway payload, not Discord's Flux shape. */
     type Listener = (data: any, event: string) => void | Promise<void>;
     /** Return new data to replace it, false to drop the event, nothing to leave it alone. Answer at once: a promise is ignored. */
@@ -276,6 +297,10 @@ declare namespace Equicord {
         onBeforeMessageEdit?(channelId: string, messageId: string, message: Equicord.EditedMessage): void | Equicord.Cancel;
         /** Renders an accessory for each message. Return null to skip that message. */
         renderMessageAccessory?: Equicord.MessageAccessoryFactory;
+        /** Renders a decoration above each message. Return null to skip that message. */
+        renderMessageDecoration?: Equicord.MessageDecorationFactory;
+        /** Adds a button to the hover bar of each message. render returns null to skip that message. */
+        messagePopoverButton?: { render: Equicord.MessagePopoverButtonFactory; icon?: string };
         /** Labelled quick actions shown in Equicord Toolbox. */
         toolboxActions?: Record<string, () => void>;
         /** Runs before any Discord REST request is sent. Mutate request.body to rewrite JSON, return { cancel: true } to cancel. */
@@ -288,6 +313,11 @@ declare namespace Equicord {
         renderMemberListDecorator?: Equicord.MemberListDecoratorFactory;
         /** Render an icon next to the nickname in a user profile. */
         renderNicknameIcon?: Equicord.NicknameIconFactory;
+        /** Context menu patches by navId, see equicord.ui.contextMenus.addPatch. */
+        contextMenus?: Record<string, Equicord.NavContextMenuPatchCallback>;
+        headerBarButton?: Equicord.HeaderBarButtonData;
+        /** Added near Member Since in user profiles. Higher priorities render first. */
+        renderProfileSection?: { render: Equicord.ProfileSectionFactory; priority?: number; };
     }
 
     /** Values of equicord.commands.ApplicationCommandOptionType: SUB_COMMAND 1, STRING 3, INTEGER 4, BOOLEAN 5,
@@ -305,7 +335,9 @@ declare namespace Equicord {
 
     interface CommandOption {
         name: string;
+        displayName?: string;
         description: string;
+        displayDescription?: string;
         type: ApplicationCommandOptionType;
         required?: boolean;
         choices?: CommandChoice[];
@@ -336,7 +368,9 @@ declare namespace Equicord {
      * of the text. A choice matches its value or name. */
     interface Command {
         name: string;
+        displayName?: string;
         description: string;
+        displayDescription?: string;
         usage?: undefined;
         options?: CommandOption[];
         /** BUILT_IN_TEXT, the default, sends the content execute returns in place of the command. BUILT_IN ignores it. */
@@ -716,6 +750,20 @@ declare namespace Equicord {
         readonly color?: string;
     }
 
+    interface BadgeMouseEvent {
+        readonly type: "click" | "contextmenu";
+        readonly clientX: number;
+        readonly clientY: number;
+        readonly button: number;
+        readonly detail: number;
+        readonly ctrlKey: boolean;
+        readonly altKey: boolean;
+        readonly shiftKey: boolean;
+        readonly metaKey: boolean;
+        preventDefault(): void;
+        stopPropagation(): void;
+    }
+
     interface BadgeUserArgs {
         userId: string;
         guildId: string;
@@ -736,8 +784,8 @@ declare namespace Equicord {
         /** ISO date. */
         obtainedAt?: string;
         rarity?: 1 | 2 | 3 | 5;
-        onClick?(badge: ProfileBadge & BadgeUserArgs, args: BadgeUserArgs): void;
-        onContextMenu?(badge: ProfileBadge & BadgeUserArgs, args: BadgeUserArgs): void;
+        onClick?(event: BadgeMouseEvent, props: ProfileBadge & BadgeUserArgs): void;
+        onContextMenu?(event: BadgeMouseEvent, props: ProfileBadge & BadgeUserArgs): void;
         shouldShow?(args: BadgeUserArgs): boolean;
         /** Returns the badges to show instead of this one. */
         getBadges?(args: BadgeUserArgs): ProfileBadge[];
@@ -914,6 +962,42 @@ declare namespace Equicord {
         removeMessageAccessory(id: string): void;
     }
 
+    interface MessageDecorationProps {
+        readonly author: Readonly<{ nick: string; iconRoleId: string; guildMemberAvatar: string; colorRoleName: string; colorString: string }>;
+        readonly channel?: Readonly<Record<string, any>>;
+        /** Always false. */
+        readonly compact: boolean;
+        readonly decorations: readonly [null, readonly UiNode[]];
+        readonly message: Readonly<{ id: string; channel_id: string; [key: string]: any }>;
+    }
+
+    type MessageDecorationFactory = (props: MessageDecorationProps) => UiNode | readonly UiNode[] | string | number | boolean | null | undefined;
+
+    interface MessageDecorationRegistry extends UiSlotRegistry {
+        addMessageDecoration(id: string, render: MessageDecorationFactory): void;
+        removeMessageDecoration(id: string): boolean;
+    }
+
+    interface MessagePopoverButtonItem {
+        label: string;
+        /** A bundled icon path, such as "icons/Language.svg". */
+        icon?: string;
+        ariaLabel?: string;
+        dangerous?: boolean;
+        disabled?: boolean;
+        onClick?: (event: UiClickEvent) => void;
+        onContextMenu?: (event: UiClickEvent) => void;
+        [key: string]: any;
+    }
+
+    type MessagePopoverButtonFactory = (message: Readonly<{ id: string; channel_id: string; [key: string]: any }>) => MessagePopoverButtonItem | null | undefined;
+
+    interface MessagePopoverRegistry extends UiSlotRegistry {
+        /** icon is shown in the plugin UI elements list. */
+        addMessagePopoverButton(id: string, render: MessagePopoverButtonFactory, icon?: string): void;
+        removeMessagePopoverButton(id: string): boolean;
+    }
+
     interface NicknameIconProps {
         readonly userId: string;
     }
@@ -921,10 +1005,41 @@ declare namespace Equicord {
     type NicknameIcon = UiNode | readonly NicknameIcon[] | string | number | boolean | null | undefined;
     type NicknameIconFactory = (props: NicknameIconProps) => NicknameIcon | Promise<NicknameIcon>;
 
+    /** Returns the button, or null to hide it. Called when added and again at most once a second while the bar is drawn. */
+    type HeaderBarButtonFactory = () => UiSlotMeta | null | undefined;
+
+    interface HeaderBarButtonData {
+        render: HeaderBarButtonFactory;
+        icon?: string;
+        priority?: number;
+        location?: "headerbar" | "channeltoolbar";
+    }
+
+    interface HeaderBarRegistry extends UiSlotRegistry {
+        /** Lower priorities come first. Takes the meta of a static button in place of a factory too. */
+        addHeaderBarButton(id: string, render: HeaderBarButtonFactory | UiSlotMeta, priority?: number): () => void;
+        addChannelToolbarButton(id: string, render: HeaderBarButtonFactory | UiSlotMeta, priority?: number): () => void;
+    }
+
     interface NicknameIconRegistry extends UiSlotRegistry {
         /** Higher priorities render first. The default is zero. */
         addNicknameIcon(id: string, render: NicknameIconFactory, priority?: number): void;
         removeNicknameIcon(id: string): boolean;
+    }
+
+    interface ProfileSectionProps {
+        readonly userId: string;
+        readonly isSideBar: boolean;
+    }
+
+    type ProfileSection = UiNode | readonly ProfileSection[] | string | number | boolean | null | undefined;
+    type ProfileSectionFactory = (props: ProfileSectionProps) => ProfileSection | Promise<ProfileSection>;
+
+    interface ProfileSectionRegistry extends UiSlotRegistry {
+        /** Higher priorities render first. The default is zero. */
+        addProfileSection(id: string, render: ProfileSectionFactory, priority?: number): void;
+        addProfileSection(id: string, meta?: UiSlotMeta, target?: string): () => void;
+        removeProfileSection(id: string, target?: string): boolean;
     }
 
     interface AppNotice {
@@ -971,7 +1086,8 @@ declare const equicord: {
     migrateOldSettingToNewPlugin(newPlugin: string, newSetting: string, oldPlugin: string, oldSetting: string): void;
     /** Equicord's @api/SettingsSync. The cloud calls also report what happened in a notification. */
     readonly settingsSync: {
-        importSettings(data: string, type?: Equicord.BackupType): Promise<void>;
+        /** With cloud, an "all" backup without settings is taken too. */
+        importSettings(data: string, type?: Equicord.BackupType, cloud?: boolean): Promise<void>;
         exportSettings(options?: { syncDataStore?: boolean; type?: Equicord.BackupType; minify?: boolean; }): Promise<string>;
         /** Asks where to save it. */
         downloadSettingsBackup(type?: Equicord.BackupType, options?: { minify?: boolean; }): Promise<void>;
@@ -979,6 +1095,8 @@ declare const equicord: {
         uploadSettingsBackup(type?: Equicord.BackupType, showToast?: boolean): Promise<void>;
         status(): Equicord.CloudStatus;
         getCloudUrl(): URL;
+        /** Always true, the cloud is reached from Rust and no CSP applies. */
+        checkCloudUrlCsp(): Promise<boolean>;
         /** Changes not yet pushed go up at the next start. */
         areLocalSettingsDirty(): boolean;
         markLocalSettingsDirty(): void;
@@ -998,6 +1116,16 @@ declare const equicord: {
         getCloudSyncDirection(): string;
         setCloudSyncDirection(direction: "push" | "pull" | "both" | "manual"): void;
         shouldCloudSync(direction: "push" | "pull"): boolean;
+    };
+    /** Equicord's @api/PluginManager. Plugins start and stop with their enabled setting. */
+    readonly PluginManager: {
+        readonly plugins: Readonly<Record<string, Equicord.PluginInfo>>;
+        isPluginEnabled(name: string): boolean;
+        isPluginRequired(name: string): boolean;
+        pluginRequiresRestart(plugin: { requiresRestart?: boolean; }): boolean;
+        isSettingHidden(settings: Equicord.Settings<any>, setting: Equicord.Option): boolean;
+        isSettingDisabled(settings: Equicord.Settings<any>, setting: Equicord.Option): boolean;
+        hasAnyVisibleSettings(plugin: { settings?: Equicord.Settings<any>; }): boolean;
     };
     readonly log: {
         info(...args: unknown[]): void;
@@ -1056,24 +1184,12 @@ declare const equicord: {
         set(key: string, value: Equicord.Json): void;
         delete(key: string): void;
     };
-    /** Persistent file-backed key-value store matching Equicord's @api/DataStore. */
-    readonly dataStore: Equicord.DataStoreHandle & {
-        createStore(dbName: string, storeName: string): Equicord.DataStoreHandle;
-    };
     /** Rich notifications with persistent Notification Log. */
     readonly notifications: {
         show(data: string | Equicord.NotificationData): void;
         getLog(): Equicord.NotificationLogEntry[];
         delete(id: string): boolean;
         clear(): void;
-    };
-    /** Profile badge registry (donor, contributor, and plugin badges). */
-    readonly badges: {
-        readonly BadgePosition: { readonly START: 0; readonly END: 1; };
-        add(badge: Equicord.ProfileBadge): () => void;
-        remove(id: string): boolean;
-        get(userId: string): Equicord.ProfileBadge[];
-        list(): Equicord.ProfileBadge[];
     };
     /** Cloud sync status and manual triggers. */
     readonly cloud: {
@@ -1117,10 +1233,21 @@ declare const equicord: {
             }): boolean;
             remove(navId: string, id: string): boolean;
             list(navId?: string): Equicord.UiExtensionEntry[];
+            addPatch(navId: string | readonly string[], patch: Equicord.NavContextMenuPatchCallback): void;
+            removePatch(navId: string, patch: Equicord.NavContextMenuPatchCallback): boolean;
+            removePatch(navId: readonly string[], patch: Equicord.NavContextMenuPatchCallback): boolean[];
+            addGlobalPatch(patch: Equicord.GlobalContextMenuPatchCallback): void;
+            removeGlobalPatch(patch: Equicord.GlobalContextMenuPatchCallback): boolean;
+            /** The group that holds a row with one of these ids, searching submenus too. */
+            findGroupChildrenByChildId(
+                id: string | readonly string[],
+                children: readonly unknown[],
+                matchSubstring?: boolean,
+            ): Equicord.ContextMenuRow[] | null;
         };
-        readonly messageDecorations: Equicord.UiSlotRegistry;
+        readonly messageDecorations: Equicord.MessageDecorationRegistry;
         readonly messageAccessories: Equicord.MessageAccessoryRegistry;
-        readonly messagePopover: Equicord.UiSlotRegistry;
+        readonly messagePopover: Equicord.MessagePopoverRegistry;
         /** Buttons in the native composer action row. */
         readonly chatBox: Equicord.UiSlotRegistry;
         readonly expressionPicker: Equicord.UiSlotRegistry;
@@ -1128,11 +1255,11 @@ declare const equicord: {
         /** @deprecated Use chatBox. */
         readonly chatButtons: Equicord.UiSlotRegistry;
         readonly userArea: Equicord.UiSlotRegistry;
-        readonly headerBar: Equicord.UiSlotRegistry;
+        readonly headerBar: Equicord.HeaderBarRegistry;
         readonly memberList: Equicord.UiSlotRegistry;
         readonly serverList: Equicord.UiSlotRegistry;
         readonly nicknameIcons: Equicord.NicknameIconRegistry;
-        readonly profileSections: Equicord.UiSlotRegistry;
+        readonly profileSections: Equicord.ProfileSectionRegistry;
         readonly modals: {
             alert(title: string | { title: string; body?: string; message?: string; }, body?: string): boolean;
             confirm(options: string | { title?: string; body?: string; message?: string; confirmText?: string; onConfirm?: (event: { id: number; owner: string; }) => void; }): { id: number; native: boolean; };
@@ -1155,6 +1282,7 @@ declare const equicord: {
         readonly NoticeColors: { readonly [K in Equicord.NoticeColor]: K; };
         /** The button calls callback, which has to dismiss the notice itself. Without one the button dismisses it. */
         show(notice: {
+            id?: string;
             message: string;
             buttonText?: string;
             color?: Equicord.NoticeColor;
@@ -1162,7 +1290,7 @@ declare const equicord: {
         }): string;
         show(message: string, buttonText?: string, callback?: (args: Equicord.NoticeCallbackArgs) => void): string;
         pop(): Equicord.AppNotice | undefined;
-        dismiss(id: string): boolean;
+        dismiss(notice: string | { id: string; }): boolean;
         current(): Equicord.AppNotice | undefined;
         list(): Equicord.AppNotice[];
     };
@@ -1214,6 +1342,8 @@ declare const equicord: {
         findOption<T>(args: Equicord.CommandArgument[], name: string, fallbackValue: T): T;
         /** A snowflake for the current time, never the same twice. */
         generateId(): string;
+        /** Fills displayName and displayDescription from name and description, in options and choices too. */
+        prepareOption<O extends Equicord.CommandOption | Equicord.Command>(opt: O): O;
         readonly ApplicationCommandType: { readonly CHAT_INPUT: 1; readonly USER: 2; readonly MESSAGE: 3; readonly PRIMARY_ENTRY_POINT: 4; };
         readonly ApplicationCommandInputType: {
             readonly BUILT_IN: 0;
@@ -1303,7 +1433,7 @@ declare const equicord: {
     };
     readonly audio: {
         readonly AudioType: typeof Equicord.AudioType;
-        /** audio is a Discord sound name such as "message1", an https or localhost URL, or a base64 data URI. */
+        /** audio is a Discord sound name such as "message1", an https or localhost URL, or a data URI. */
         createAudioPlayer(audio: string, options?: Equicord.AudioPlayerOptions): Equicord.AudioPlayer;
         playAudio(audio: string, options?: Equicord.AudioPlayerOptions): Equicord.AudioPlayer;
         identifyAudioType(audio: string): Equicord.AudioType;

@@ -8,31 +8,29 @@ How the plugins and plugin APIs here compare with Equicord for the web client. C
 
 ## APIs
 
-2 at parity, 17 partial, 9 not ported. Notes for the APIs in the [plugin API README](../crates/equicord-loader/src/plugin_api/README.md) come from it.
+7 at parity, 15 partial, 6 not ported. Gaps that need React, JSX, a DOM or Electron are left out. Notes for the APIs in the [plugin API README](../crates/equicord-loader/src/plugin_api/README.md) come from it.
 
-At parity: DataStore, MessageUpdater.
+At parity: DataStore, HeaderBar, MemberListDecorators, MessageUpdater, Notices, PluginManager, Settings.
 
 | Partial | Missing |
 | --- | --- |
-| AudioPlayer | blob: and file: audio cannot be played, only base64 data URIs are accepted |
-| Badges | component and props badges unsupported; name, detail, obtainedAt and rarity are accepted but never shown (no badge directory modal); onClick and onContextMenu get no mouse event |
+| AudioPlayer | audioProcessorFunctions not exported |
+| Badges | name, detail, obtainedAt and rarity are never shown, upstream adds plugin badges to the Badge Directory and that needs live checks here |
 | ChatButtons | README Not Parity: chat "any" (isAnyChat) does not show in every composer; Vencord Buttons submenu in the textarea context menu not showing. Needs Tested: action row on Linux and macOS |
-| Commands | commands are parsed from typed text, not native slash options; ATTACHMENT options always fail; SUB_COMMAND_GROUP not handled; USER and MESSAGE command types not supported |
-| ContextMenu | no navId callback patches over React children, only declarative rows added to about 13 recognised menus; addGlobalContextMenuPatch, removeGlobalContextMenuPatch and findGroupChildrenByChildId missing; native items cannot be changed or removed |
-| HeaderBar | buttons are static meta changed through update, not a render factory called per render; HeaderBarButton and ChannelToolbarButton components not exported |
-| MemberListDecorators | render returns icon, text or pill data instead of arbitrary JSX; promise results are ignored; rows are asked at most once a second |
-| MessageAccessories | render returns UiNode trees instead of arbitrary JSX; native hook only on Windows and Linux x64 and macOS arm64 |
+| Commands | ATTACHMENT options always fail, Phoenix's option parser has no attachment case; generateId has no leading -, not checked whether Phoenix keeps such ids; native option values not checked live |
+| ContextMenu | relabeling native rows and the native row id field not checked live |
+| MessageAccessories | native hook not on Windows arm64 or Linux arm64; on Intel macOS message content is not passed and it is not checked live |
+| MessageDecorations | README Needs Tested: shown above the message instead of after the name; compact is always false |
+| MessagePopover | README Needs Tested: buttons are in a pill of their own, not inside Phoenix's hover bar; no overflow scroll arrows |
 | NicknameIcons | README Needs Tested: native profile rendering on live Linux x64 and Apple Silicon macOS; account popout and DM sidebar coverage in Phoenix |
-| Notices | message is plain text only, not a ReactNode; custom notice id is ignored; queue capped at 32 |
 | Notifications | README Not Parity: desktop notifications Windows x64 only, no image, onClose never called; card hover pause and close button do not work on Windows. Needs Tested: timeout and log limit sliders; bottom right and card appearing while Phoenix is idle on Linux and macOS |
 | ServerList | README Not Parity: nudgeOnClick; tile shape and colour on hover and when selected on arm64; Questify selected state and Queue All Quests in the right click menu |
-| Settings | useSettings and the settings.use() React hook missing; multiline string settings show one line; componentProps not supported |
-| SettingsSync | checkCloudUrlCsp not ported; importSettings has no cloud argument so cloud payloads without settings are rejected |
-| SurfaceClasses | style only takes properties that map to GPUI style fields, others such as filter and box-shadow are dropped silently |
-| Themes | CSS only reaches Phoenix's palette and the eight SurfaceClasses surfaces, Discord class selectors do not apply; addThemeChangeListener and removeThemeChangeListener only exist as styles.onThemeChange; initQuickCssThemeStore and popout window styling not ported |
+| SettingsSync | logger export missing |
+| SurfaceClasses | box-shadow in style is dropped, Phoenix's BoxShadow layout not mapped yet |
+| Themes | popout windows should get theme CSS through the shared hooks, not checked live |
 | UserArea | README Needs Tested: orangeGlow; removeButtonTooltips on Linux and macOS |
 
-Not ported: MessageDecorations, MessageEvents, MessagePopover, PluginManager, ProfileCollections, ProfileSections, Styles, UserSettingDefinitions, UserSettings. MessageDecorations, MessageEvents, MessagePopover, ProfileSections, Styles and UserSettings still have a reduced module in `plugins/shared/api` that plugins use, so a plugin built on one can be at parity.
+Not ported: MessageEvents, ProfileCollections, ProfileSections, Styles, UserSettingDefinitions, UserSettings. MessageEvents, ProfileSections, Styles and UserSettings still have a reduced module in `plugins/shared/api` that plugins use, so a plugin built on one can be at parity.
 
 ## Plugins
 
@@ -325,7 +323,7 @@ advancedPermissions, altKrispSwitch, alwaysExpandProfiles, alwaysExpandRoles, au
 | vcPanelSettings | settings only, no volume sliders or device and camera selectors in the voice panel |
 | voiceMessages | no recording and no sending of voice messages, no upload of an existing audio file as a voice message; menu item only says native recorder support is needed and toggles noise suppression |
 | voiceMessageTranscriber | no transcription, the button only reports that Whisper inference needs a native runtime; no language selection; model, GPU and quantized settings only shown in text; embed only shows cached results |
-| voiceStats | voice time is tracked and saved but never shown, no Voice Time section in user profiles |
+| voiceStats | Voice Time section shows at the bottom of the profile popout instead of next to Member Since in the DM sidebar and full profile |
 | whitelistedEmojis | emoji autocomplete is not filtered; instead non whitelisted emojis are stripped from incoming live message text, which upstream does not do; whitelist management, context menus and import or export are present |
 | whoReacted | settings only, no reactor avatars on reactions, clickableAvatars unused |
 | whosWatching | settings only, no spectator list on the screenshare icon or under the stream panel |

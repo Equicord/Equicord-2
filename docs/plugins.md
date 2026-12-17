@@ -85,8 +85,8 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Add slash commands, with replies only you see | `commands` in the manifest, or `registerCommand` from `@api/Commands` | `plugins/betterCommands` |
 | Add buttons to the chat input bar | `addChatBarButton` from `@api/ChatButtons` | `plugins/silentMessageToggle` |
 | Add buttons to the expression picker or the GIF picker | `addExpressionPickerButton` from `@api/ExpressionPicker`, `addGifPickerButton` from `@api/GifPicker` | `plugins/favoriteAnything`, `plugins/gifProviderSwitcher` |
-| Add buttons to the bar over a hovered message | `addMessagePopoverButton` from `@api/MessagePopover` | `plugins/baseDecoder` |
-| Add decorations or accessories to messages | `addMessageDecoration` from `@api/MessageDecorations`, `renderMessageAccessory` in the manifest or `addMessageAccessoryButton` from `@api/MessageAccessories` | `plugins/pinIcon`, `plugins/betterYoutubeEmbeds` |
+| Add buttons to the bar over a hovered message | `messagePopoverButton` in the manifest, or `addMessagePopoverButton` from `@api/MessagePopover` | `plugins/baseDecoder` |
+| Add decorations or accessories to messages | `renderMessageDecoration` in the manifest or `addMessageDecoration` from `@api/MessageDecorations`, `renderMessageAccessory` in the manifest or `addMessageAccessoryButton` from `@api/MessageAccessories` | `plugins/pinIcon`, `plugins/betterYoutubeEmbeds` |
 | Add buttons to the title bar, or to the channel header's toolbar with `location: "channeltoolbar"` | `addHeaderBarButton` from `@api/HeaderBar` | `plugins/equiTweaks` |
 | Add buttons to the user area at the bottom of the channel list | `addUserAreaButton` from `@api/UserArea` | `plugins/micLoopbackTester` |
 | Add items to the server list | `addServerListElement` from `@api/ServerList` | `plugins/hideServers` |
@@ -138,7 +138,9 @@ A text input is one line, also with `multiline`. Changes inside a stored object 
 
 Phoenix has no React, so a `COMPONENT` returns a tree of parts from `render()` instead of a React component. A `slider` part sends the picked number to `onAction` as text, a `color` part is a swatch with a text input for the hex value.
 
-`Settings` and the `migratePlugin...` functions come from `@api/Settings` as in Equicord, and `PlainSettings` and `SettingsStore` are on the `equicord` global. A key that is not in the definitions is stored too, as with `withPrivateSettings`. `equicord.settingsSync` is `@api/SettingsSync`: backups as text or files, and the cloud.
+`Settings`, `PlainSettings`, `SettingsStore` and the `migratePlugin...` functions come from `@api/Settings` as in Equicord. A key that is not in the definitions is stored too, as with `withPrivateSettings`. `@api/SettingsSync/offline`, `cloudSync` and `cloudSetup` have Equicord's backups as text or files, and the cloud.
+
+`@api/PluginManager` has `plugins`, `isPluginEnabled` and the setting checks. A plugin starts and stops with its enabled setting, so there is no `startPlugin` or `stopPlugin`, and an entry in `plugins` has the manifest and `started`, not the plugin's code.
 
 ## Modals
 
@@ -170,6 +172,8 @@ A row is `{ id, label, onClick(event) }`, and `event` has the `messageId`, `chan
 
 `children` makes a submenu, with `{ type: "separator" }` for a line, and children can have children of their own. Radio rows show the same check mark as checkboxes. The server menu may show a row with `children` as a plain row.
 
+`addContextMenuPatch(navId, patch)`, or `contextMenus: { [navId]: patch }` in the plugin, works like Equicord's on a list of groups of rows, with a line between groups. It runs once per opening, like `render`, and gets the same `context`. The rows already in the menu carry `native` and can be moved or removed but not changed, rows you add are the rows above. `findGroupChildrenByChildId(id, children)` returns the group that holds a row, and `addGlobalContextMenuPatch(patch)` gets every menu with its `navId` first.
+
 ## Slash commands
 
 The API is Vencord's: `commands: [{ name, description, options, inputType, predicate, execute(args, ctx) }]`, or `registerCommand`, with `findOption`, `sendBotMessage`, `generateId` and the option types from `@api/Commands`. Commands show in Phoenix's command picker with their options, all as text. A message that starts with `/name` is cancelled before it is sent and the command runs with the options parsed from the text: `/name 3 some text` or `/name count:3 text:"some text"`. Words fill the required options first, and a string option with only optional ones after it takes the rest of the text. Content that `execute` returns is sent in place of the command, unless `inputType` is `BUILT_IN`. An error is shown as a bot message. `sendBotMessage` and the removal of the cancelled message go through `dispatchGatewayEvent`, so they show within half a second.
@@ -178,7 +182,7 @@ A command with a `usage` string reads its own text instead: `execute(ctx)` gets 
 
 ## Audio
 
-`@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a base64 data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Each plugin can hold 64 players, and they all stop with the plugin.
+`@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Players stop with the plugin.
 
 A processor gets `{ audio, type, volume, speed }` and changes it in place. The processors of all plugins run in turn for each sound a plugin loads and for each sound Phoenix plays. For Phoenix's sounds they have the same 100 ms as other handlers that run before Phoenix goes on, and Phoenix's volume already includes the user's sound volume. A Discord sound name at speed 1 plays through Phoenix, anything else through the player of the operating system.
 

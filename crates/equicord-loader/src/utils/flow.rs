@@ -63,11 +63,15 @@ pub struct State {
     slots: BTreeMap<i64, Value>,
     abi: Abi,
     flags: Option<Compared<Value>>,
+    float: bool,
 }
 
 // Arguments past the registers sit in 8 byte slots above the return address, after the 32 byte home area on
 // Win64. Apple's arm64 ABI packs smaller ones, which this does not follow.
 const STACK_ARGUMENTS: usize = 8;
+
+const OUTLINED_LENGTH: usize = 16;
+const OUTLINED_DEPTH: u8 = 2;
 
 fn stack_arguments(abi: Abi) -> i64 {
     match abi {
@@ -124,6 +128,7 @@ impl State {
             slots: entry_slots(abi, argument_registers(abi).len()),
             abi,
             flags: None,
+            float: false,
         }
     }
 
@@ -144,6 +149,7 @@ impl State {
             slots,
             abi,
             flags: None,
+            float: false,
         }
     }
 
@@ -167,11 +173,39 @@ impl State {
         self.slots.get(&at).copied().unwrap_or(Value::Unknown)
     }
 
-    /// What a conditional branch or select tests, with the values it compares.
+    /// What a conditional branch or select tests, with the values it compares. None after a float compare, see
+    /// `float_test`.
     pub fn test(&self, insn: &Insn) -> Option<Test> {
         let (compared, cond) = match insn.condition? {
+            Condition::Flags(_) if self.float => return None,
             Condition::Flags(cond) => (self.flags?, cond),
             Condition::Compared(compared, cond) => (self.compared(compared), cond),
+        };
+        Some(Test {
+            lhs: compared.lhs,
+            rhs: compared.rhs,
+            and: compared.and,
+            size: compared.size,
+            cond,
+        })
+    }
+
+    /// What a conditional branch or select on the flags of a float compare tests. Its condition is named for the
+    /// ordered result it takes, the same on both ISAs: x86 `jae` and arm64 `b.ge` or `b.pl` are all
+    /// `GreaterOrEqual`, unordered is `Parity`. Whether an unordered result also takes it is not kept.
+    pub fn float_test(&self, insn: &Insn) -> Option<Test> {
+        let Some(Condition::Flags(cond)) = insn.condition else {
+            return None;
+        };
+        let compared = self.flags.filter(|_| self.float)?;
+        let cond = match (self.abi, cond) {
+            (_, Cond::Above) | (Abi::Arm64, Cond::Greater) => Cond::Greater,
+            (_, Cond::AboveOrEqual) | (Abi::Arm64, Cond::GreaterOrEqual | Cond::NotNegative) => Cond::GreaterOrEqual,
+            (_, Cond::Below) | (Abi::Arm64, Cond::Less | Cond::Negative) => Cond::Less,
+            (_, Cond::BelowOrEqual) | (Abi::Arm64, Cond::LessOrEqual) => Cond::LessOrEqual,
+            (Abi::Arm64, Cond::Overflow) => Cond::Parity,
+            (Abi::Arm64, Cond::NoOverflow) => Cond::NoParity,
+            (_, cond) => cond,
         };
         Some(Test {
             lhs: compared.lhs,
@@ -254,16 +288,26 @@ impl State {
             }
         }
         self.slots.retain(|at, value| other.slots.get(at) == Some(value));
-        if self.flags != other.flags {
+        if self.flags != other.flags || self.float != other.float {
             self.flags = None;
         }
     }
 
+    /// Applies `insn`. A `bl` to an outlined run, see `outlined`, applies the run instead of clobbering the
+    /// caller-saved registers.
     pub fn step(&mut self, image: &Image, insn: &Insn) {
-        let flags = match insn.flags {
-            Flags::Kept => self.flags,
-            Flags::Compared(compared) => Some(self.compared(compared)),
-            Flags::Changed => None,
+        match outlined(image, insn, OUTLINED_DEPTH) {
+            Some(run) => run.iter().for_each(|inner| self.apply(image, inner)),
+            None => self.apply(image, insn),
+        }
+    }
+
+    fn apply(&mut self, image: &Image, insn: &Insn) {
+        let (flags, float) = match insn.flags {
+            Flags::Kept => (self.flags, self.float),
+            Flags::Compared(compared) => (Some(self.compared(compared)), false),
+            Flags::Float(compared) => (Some(self.compared(compared)), true),
+            Flags::Changed => (None, false),
         };
         let mut set: Vec<(Reg, Value)> = Vec::new();
         let written_back = |state: &State, mem: Mem| match (mem.mode, mem.base) {
@@ -394,6 +438,44 @@ impl State {
                 };
                 set.push((second, Value::SecondReturned(callee)));
             }
+            Op::Copy { dst, src, count, size } => {
+                if let (Value::Stack(to), Value::Constant(count)) = (self.value(dst), self.value(count)) {
+                    let length = count.saturating_mul(u64::from(size)).min(i64::MAX as u64) as i64;
+                    let copied: Vec<(i64, Value)> = match self.value(src) {
+                        Value::Stack(from) => self
+                            .slots
+                            .range(from..from.saturating_add(length))
+                            .map(|(&at, &value)| (at - from + to, value))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    self.slots.retain(|&at, _| at < to || at >= to.saturating_add(length));
+                    self.slots.extend(copied);
+                }
+            }
+            Op::LoadIndexed {
+                dst,
+                base,
+                index,
+                shift,
+                offset,
+                size,
+                ..
+            } => {
+                let value = match self.value(index) {
+                    Value::Constant(index) => self.load(
+                        Mem {
+                            base,
+                            offset: offset.wrapping_add((index << (shift & 63)) as i64),
+                            mode: ops::Addressing::Offset,
+                        },
+                        0,
+                        size,
+                    ),
+                    _ => Value::Unknown,
+                };
+                set.push((dst, value));
+            }
             Op::Jump(_) | Op::Branch(_) | Op::Return | Op::Trap | Op::Compare { .. } | Op::Other => {}
         }
         for (reg, value) in self.regs.iter_mut().enumerate() {
@@ -407,7 +489,42 @@ impl State {
             }
         }
         self.flags = flags;
+        self.float = float;
     }
+}
+
+/// The instructions an arm64 `bl` runs when its callee is a short straight run that ends in `ret` or a tail `b`,
+/// as the machine outliner leaves: register moves, constants, loads and stores on the caller's frame. A tail `b`
+/// becomes a call, or the run it reaches when that is one too.
+fn outlined(image: &Image, insn: &Insn, depth: u8) -> Option<Vec<Insn>> {
+    let Op::Call(Target::Direct(at)) = insn.op else {
+        return None;
+    };
+    if depth == 0 || !image.arm64 {
+        return None;
+    }
+    let mut run = ops::code(image, at, (at + 4 * OUTLINED_LENGTH).min(image.base + image.size));
+    let end = run.iter().position(|inner| {
+        inner.writes & Reg(30).bit() != 0
+            || matches!(
+                inner.op,
+                Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Return | Op::Trap
+            )
+    })?;
+    match run[end].op {
+        Op::Return if run[end].reads == Reg(30).bit() => run.truncate(end),
+        Op::Jump(Target::Direct(tail)) => {
+            run[end].op = Op::Call(Target::Direct(tail));
+            run[end].flags = Flags::Changed;
+            run.truncate(end + 1);
+            if let Some(further) = outlined(image, &run[end], depth - 1) {
+                run.pop();
+                run.extend(further);
+            }
+        }
+        _ => return None,
+    }
+    Some(run)
 }
 
 fn offset_by(value: Value, by: i64) -> Value {
@@ -476,6 +593,29 @@ pub fn walk_funclets<T>(
     returns: Returns,
     function: (usize, usize),
     funclets: &[(usize, usize)],
+    visit: impl FnMut(&Insn, &State) -> ControlFlow<T>,
+) -> Option<T> {
+    walk_all(image, returns, function, funclets, false, visit)
+}
+
+/// `walk` that also visits the instructions of each outlined run, see `State::step`, right after its `bl` and
+/// each with the state before it, so stores the run makes are seen.
+pub fn walk_outlined<T>(
+    image: &Image,
+    returns: Returns,
+    start: usize,
+    end: usize,
+    visit: impl FnMut(&Insn, &State) -> ControlFlow<T>,
+) -> Option<T> {
+    walk_all(image, returns, (start, end), &[], true, visit)
+}
+
+fn walk_all<T>(
+    image: &Image,
+    returns: Returns,
+    function: (usize, usize),
+    funclets: &[(usize, usize)],
+    through: bool,
     mut visit: impl FnMut(&Insn, &State) -> ControlFlow<T>,
 ) -> Option<T> {
     let abi = arguments::abi(image).ok()?;
@@ -495,6 +635,7 @@ pub fn walk_funclets<T>(
                 slots: resume.slots.clone(),
                 abi,
                 flags: None,
+                float: false,
             };
             resume = state.clone();
         }
@@ -514,8 +655,17 @@ pub fn walk_funclets<T>(
             if index == 0 && frame.is_none() && !probes && matches!(insn.op, Op::Call(_)) {
                 frame = Some(state.value(Reg::SP));
             }
-            if !probes {
-                state.step(image, &insn);
+            match through.then(|| outlined(image, &insn, OUTLINED_DEPTH)).flatten() {
+                Some(run) => {
+                    for inner in &run {
+                        if let ControlFlow::Break(found) = visit(inner, &state) {
+                            return Some(found);
+                        }
+                        state.apply(image, inner);
+                    }
+                }
+                None if !probes => state.step(image, &insn),
+                None => {}
             }
             if let Op::Branch(target) | Op::Jump(Target::Direct(target)) = insn.op
                 && target > insn.at
@@ -999,6 +1149,70 @@ mod tests {
     }
 
     #[test]
+    fn an_arm64_call_to_an_outlined_run_applies_the_run() {
+        // ASM: mov x19, x1, bl a, bl b, bl c, nop, ret, a: mov x0, x19, mov w2, #5, ret, b: mov x3, x0, b d,
+        // d: ldr x0, [x3, #8], ret, c: ldp x29, x30, [sp], #16, ret
+        let code = words(&[
+            0xaa01_03f3,
+            0x9400_0005,
+            0x9400_0007,
+            0x9400_000a,
+            0xd503_201f,
+            0xd65f_03c0,
+            0xaa13_03e0,
+            0x5280_00a2,
+            0xd65f_03c0,
+            0xaa00_03e3,
+            0x1400_0001,
+            0xf940_0460,
+            0xd65f_03c0,
+            0xa8c1_7bfd,
+            0xd65f_03c0,
+        ]);
+        let (_memory, arm) = image(&code, &[], true);
+        let seen = states(&arm);
+        assert_eq!(seen[2].1.value(Reg(0)), Value::Argument(1));
+        assert_eq!(seen[2].1.value(Reg(2)), Value::Constant(5));
+        let (_, after_tail) = &seen[3];
+        assert_eq!(after_tail.value(Reg(3)), Value::Argument(1));
+        assert_eq!(
+            after_tail.value(Reg(0)),
+            Value::Loaded {
+                from: Holder::Argument(1),
+                offset: 8,
+                size: 8
+            }
+        );
+        assert_eq!(after_tail.value(Reg(2)), Value::Constant(5));
+        let (_, after_epilogue) = &seen[4];
+        assert_eq!(
+            after_epilogue.value(Reg(0)),
+            Value::Returned(Some(arm.base + CODE + 0x34))
+        );
+        assert_eq!(after_epilogue.value(Reg(2)), Value::Unknown);
+        assert_eq!(after_epilogue.value(Reg(19)), Value::Argument(1));
+        let mut visited = Vec::new();
+        walk_outlined::<()>(
+            &arm,
+            Returns::InRegister,
+            arm.base + CODE,
+            arm.base + CODE + 0x18,
+            |insn, state| {
+                visited.push((insn.at - arm.base - CODE, state.value(Reg(3))));
+                ControlFlow::Continue(())
+            },
+        );
+        let ats: Vec<usize> = visited.iter().map(|&(at, _)| at).collect();
+        assert_eq!(ats, [0, 4, 0x18, 0x1c, 8, 0x24, 0x2c, 0xc, 0x10, 0x14]);
+        assert_eq!(visited[6].1, Value::Argument(1));
+        // ASM: call leaf, nop, ret, leaf: mov rax, rcx, ret
+        let code = [0xe8, 0x02, 0x00, 0x00, 0x00, 0x90, 0xc3, 0x48, 0x89, 0xc8, 0xc3];
+        let (_memory, x86) = image(&code, PE, false);
+        let seen = states(&x86);
+        assert_eq!(seen[1].1.value(Reg(0)), Value::Returned(Some(x86.base + CODE + 7)));
+    }
+
+    #[test]
     fn a_call_returns_a_pair_in_its_two_return_registers() {
         // ASM: call +0, mov rcx, [rdx+0x18], call +0
         let code = [
@@ -1029,6 +1243,114 @@ mod tests {
                 offset: 0x18,
                 size: 8
             }
+        );
+    }
+
+    #[test]
+    fn a_string_copy_is_sized_by_its_count_and_moves_stack_slots() {
+        // ASM: mov rbx, rcx, sub rsp, 0x40, mov qword [rsp+0x10], 7, lea rsi, [rsp+0x10], lea rdi, [rsp+0x20],
+        // mov ecx, 8, rep movsb, mov rdx, [rsp+0x20], mov rdi, rbx, mov ecx, 0x30, rep movsq, call +0
+        let code = [
+            0x48, 0x89, 0xcb, 0x48, 0x83, 0xec, 0x40, 0x48, 0xc7, 0x44, 0x24, 0x10, 0x07, 0x00, 0x00, 0x00, 0x48, 0x8d,
+            0x74, 0x24, 0x10, 0x48, 0x8d, 0x7c, 0x24, 0x20, 0xb9, 0x08, 0x00, 0x00, 0x00, 0xf3, 0xa4, 0x48, 0x8b, 0x54,
+            0x24, 0x20, 0x48, 0x89, 0xdf, 0xb9, 0x30, 0x00, 0x00, 0x00, 0xf3, 0x48, 0xa5, 0xe8, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let (_memory, x86) = image(&code, PE, false);
+        let mut copies = Vec::new();
+        let mut call = None;
+        walk_with_output::<()>(&x86, x86.base + CODE, x86.base + x86.size, |insn, state| {
+            match insn.op {
+                Op::Copy { dst, src, count, size } => {
+                    copies.push((state.value(dst), state.value(src), state.value(count), size));
+                }
+                Op::Call(_) => call = Some(state.argument(1)),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        });
+        assert_eq!(
+            copies,
+            [
+                (Value::Stack(-0x20), Value::Stack(-0x30), Value::Constant(8), 1),
+                (Value::Output, Value::Unknown, Value::Constant(0x30), 8),
+            ]
+        );
+        assert_eq!(call, Some(Value::Constant(7)));
+    }
+
+    #[test]
+    fn a_jump_table_entry_at_a_known_index_is_read_from_the_image() {
+        // ASM: lea rcx, [rip+0x20], mov edx, 2, movsxd rax, dword [rcx+rdx*4], call +0
+        let code = [
+            0x48, 0x8d, 0x0d, 0x20, 0x00, 0x00, 0x00, 0xba, 0x02, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x91, 0xe8, 0x00,
+            0x00, 0x00, 0x00,
+        ];
+        let (_memory, x86) = image(&code, PE, false);
+        let (_, call) = states(&x86).pop().unwrap();
+        assert_eq!(call.value(Reg(0)), Value::Static(x86.base + CODE + 7 + 0x20 + 8));
+        // ASM: adr x9, +0x40, mov w8, #2, ldrsw x10, [x9, x8, lsl #2], ldrb w11, [x9, x1], bl +0
+        let code = words(&[0x1000_0209, 0x5280_0048, 0xb8a8_792a, 0x3861_692b, 0x9400_0000]);
+        let (_memory, arm) = image(&code, &[], true);
+        let (_, call) = states(&arm).pop().unwrap();
+        assert_eq!(call.value(Reg(10)), Value::Static(arm.base + CODE + 0x40 + 8));
+        assert_eq!(call.value(Reg(11)), Value::Unknown);
+    }
+
+    #[test]
+    fn a_float_branch_tests_by_its_ordered_meaning_on_both_isas() {
+        let tests = |image: &Image| {
+            let mut tests = Vec::new();
+            walk::<()>(image, image.base + CODE, image.base + image.size, |insn, state| {
+                if let Op::Branch(_) = insn.op {
+                    tests.push((state.test(insn), state.float_test(insn)));
+                }
+                ControlFlow::Continue(())
+            });
+            tests
+        };
+        let test = |rhs, cond| Test {
+            lhs: Value::Unknown,
+            rhs,
+            and: false,
+            size: 4,
+            cond,
+        };
+        // ASM: ucomiss xmm0, [rip+0x20], jae +0, jb +0
+        let code = [0x0f, 0x2e, 0x05, 0x20, 0x00, 0x00, 0x00, 0x73, 0x00, 0x72, 0x00];
+        let (_memory, x86) = image(&code, PE, false);
+        let pool = Value::Static(x86.base + CODE + 7 + 0x20);
+        assert_eq!(
+            tests(&x86),
+            [
+                (None, Some(test(pool, Cond::GreaterOrEqual))),
+                (None, Some(test(pool, Cond::Less))),
+            ]
+        );
+        // ASM: fmov s0, #1.0, fcmp s1, s0, b.ge +0x100, b.mi +0x100, cmp x0, #1, b.eq +8
+        let code = words(&[
+            0x1e2e_1000,
+            0x1e20_2020,
+            0x5400_080a,
+            0x5400_0804,
+            0xf100_041f,
+            0x5400_0040,
+        ]);
+        let (_memory, arm) = image(&code, &[], true);
+        let one = Value::Constant(1.0f32.to_bits().into());
+        let int = Test {
+            lhs: Value::Argument(0),
+            rhs: Value::Constant(1),
+            and: false,
+            size: 8,
+            cond: Cond::Equal,
+        };
+        assert_eq!(
+            tests(&arm),
+            [
+                (None, Some(test(one, Cond::GreaterOrEqual))),
+                (None, Some(test(one, Cond::Less))),
+                (Some(int), None),
+            ]
         );
     }
 }

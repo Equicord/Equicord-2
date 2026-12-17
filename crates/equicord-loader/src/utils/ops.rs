@@ -158,6 +158,24 @@ pub enum Op {
         shift: u8,
         size: u8,
     },
+    /// x86 `rep movs`: copies `count` elements of `size` bytes from where `src` points to where `dst` points.
+    Copy {
+        dst: Reg,
+        src: Reg,
+        count: Reg,
+        size: u8,
+    },
+    /// A load of `size` bytes from `base + (index << shift) + offset`, as a jump table is read. `signed` when it
+    /// is sign-extended.
+    LoadIndexed {
+        dst: Reg,
+        base: Option<Reg>,
+        index: Reg,
+        shift: u8,
+        offset: i64,
+        size: u8,
+        signed: bool,
+    },
     Other,
 }
 
@@ -180,7 +198,7 @@ pub enum Cond {
     NotNegative,
     Overflow,
     NoOverflow,
-    /// x86 only.
+    /// x86, and unordered after a float compare.
     Parity,
     NoParity,
     Always,
@@ -201,6 +219,8 @@ pub struct Compared<T = Operand> {
 pub enum Flags {
     Kept,
     Compared(Compared),
+    /// From a float compare of `lhs` with `rhs`: x86 `ucomiss` and friends, arm64 `fcmp`.
+    Float(Compared),
     /// Set some other way, or left undefined.
     Changed,
 }
@@ -322,6 +342,22 @@ fn x86_flags(ins: &Instruction) -> (Flags, Option<Condition>) {
     if ins.rflags_modified() == 0 && !matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
         return (Flags::Kept, condition);
     }
+    if let (Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Vucomiss | Mnemonic::Vcomiss, Some(lhs), Some(rhs))
+    | (Mnemonic::Ucomisd | Mnemonic::Comisd | Mnemonic::Vucomisd | Mnemonic::Vcomisd, Some(lhs), Some(rhs)) =
+        (ins.mnemonic(), x86_operand(ins, 0), x86_operand(ins, 1))
+    {
+        let size = match ins.mnemonic() {
+            Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Vucomiss | Mnemonic::Vcomiss => 4,
+            _ => 8,
+        };
+        let compared = Compared {
+            lhs,
+            rhs,
+            and: false,
+            size,
+        };
+        return (Flags::Float(compared), condition);
+    }
     let and = match ins.mnemonic() {
         Mnemonic::Cmp | Mnemonic::Sub => false,
         Mnemonic::Test | Mnemonic::And => true,
@@ -355,7 +391,7 @@ fn x86_flags(ins: &Instruction) -> (Flags, Option<Condition>) {
     (Flags::Compared(compared), condition)
 }
 
-fn x86_reg(register: Register) -> Option<Reg> {
+pub fn x86_reg(register: Register) -> Option<Reg> {
     let full = register.full_register();
     if full == Register::RSP {
         return Some(Reg::SP);
@@ -433,6 +469,21 @@ fn x86_op(ins: &Instruction) -> Op {
         FlowControl::Interrupt | FlowControl::Exception => return Op::Trap,
         _ => {}
     }
+    let element = match ins.code() {
+        Code::Movsb_m8_m8 => 1,
+        Code::Movsw_m16_m16 => 2,
+        Code::Movsd_m32_m32 => 4,
+        Code::Movsq_m64_m64 => 8,
+        _ => 0,
+    };
+    if element > 0 && ins.has_rep_prefix() {
+        return Op::Copy {
+            dst: Reg(7),
+            src: Reg(6),
+            count: Reg(1),
+            size: element,
+        };
+    }
     if ins.condition_code() != ConditionCode::None {
         return match (op0, op1) {
             (Some(Operand::Reg(dst)), None) if ins.op0_register().is_gpr8() => Op::Select {
@@ -498,6 +549,22 @@ fn x86_op(ins: &Instruction) -> Op {
             mem,
             size,
         },
+        (Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd, Some(Operand::Reg(dst)), None)
+            if scalar
+                && ins.op1_kind() == OpKind::Memory
+                && ins.segment_prefix() == Register::None
+                && !ins.is_ip_rel_memory_operand() =>
+        {
+            x86_reg(ins.memory_index()).map_or(Op::Other, |index| Op::LoadIndexed {
+                dst,
+                base: x86_reg(ins.memory_base()),
+                index,
+                shift: ins.memory_index_scale().trailing_zeros() as u8,
+                offset: ins.memory_displacement64() as i64,
+                size,
+                signed: matches!(ins.mnemonic(), Mnemonic::Movsx | Mnemonic::Movsxd),
+            })
+        }
         (Mnemonic::Mov, Some(Operand::Reg(dst)), Some(Operand::Reg(src)))
             if ins.op0_register().is_gpr64() && ins.op1_register().is_gpr64() =>
         {
@@ -650,6 +717,11 @@ pub fn arm64_code(bytes: &[u8], start: usize) -> Vec<Insn> {
                 reads: arm64_reads(word, ins),
                 mem: match op {
                     Op::Load { mem, .. } | Op::Store { mem, .. } => Some(mem),
+                    Op::Other if word & ARM64_EXCLUSIVE_MASK == ARM64_EXCLUSIVE => Some(Mem {
+                        base: Some(Reg((word >> 5 & 31) as u8)),
+                        offset: 0,
+                        mode: Addressing::Offset,
+                    }),
                     _ => None,
                 },
                 flags,
@@ -674,9 +746,13 @@ const ARM64_RETURN: u32 = 0xd65f_0000;
 const ARM64_LOAD_STORE_MASK: u32 = 0x0a00_0000;
 const ARM64_LOAD_STORE: u32 = 0x0800_0000;
 const ARM64_LOAD_STORE_SIMD: u32 = 1 << 26;
+const ARM64_EXCLUSIVE_MASK: u32 = 0x3f00_0000;
+const ARM64_EXCLUSIVE: u32 = 0x0800_0000;
 const ARM64_SIMD_MASK: u32 = 0x0e00_0000;
 const ARM64_SIMD: u32 = 0x0e00_0000;
 const ARM64_EXTEND_WIDE: u32 = 0x6000;
+const ARM64_INDEX_SCALED: u32 = 1 << 12;
+const ARM64_LOAD_SIGNED: u32 = 1 << 23;
 const ARM64_MULTIPLY_ADD_MASK: u32 = 0x7fe0_8000;
 const ARM64_MULTIPLY_ADD: u32 = 0x1b00_0000;
 const ARM64_UNSIGNED_BITFIELD_MASK: u32 = 0x7fc0_0000;
@@ -692,6 +768,12 @@ const ARM64_CARRY_FLAGS: u32 = 0x3a00_0000;
 const ARM64_CONDITIONAL_FLAGS: u32 = 0x3a40_0000;
 const ARM64_FLOAT_COMPARE_MASK: u32 = 0xff20_fc07;
 const ARM64_FLOAT_COMPARE: u32 = 0x1e20_2000;
+const ARM64_FLOAT_COMPARE_ZERO: u32 = 1 << 3;
+const ARM64_FLOAT_IMMEDIATE_MASK: u32 = 0xff20_1fe0;
+const ARM64_FLOAT_IMMEDIATE: u32 = 0x1e20_1000;
+const ARM64_FLOAT_MOVE_MASK: u32 = 0x7f3e_fc00;
+const ARM64_FLOAT_MOVE: u32 = 0x1e26_0000;
+const ARM64_FLOAT_MOVE_TO_VECTOR: u32 = 1 << 16;
 const ARM64_FLOAT_CONDITIONAL_COMPARE_MASK: u32 = 0xff20_0c00;
 const ARM64_FLOAT_CONDITIONAL_COMPARE: u32 = 0x1e20_0400;
 const ARM64_MSR_NZCV_MASK: u32 = 0xffff_ffe0;
@@ -821,6 +903,19 @@ fn arm64_op(word: u32, ins: Ins) -> Op {
             },
             size,
         },
+        Ins::LoadIndexed { rt, rn, rm, size, simd } => Op::LoadIndexed {
+            dst: loaded(rt, simd),
+            base: Some(Reg(rn)),
+            index: general(rm),
+            shift: if word & ARM64_INDEX_SCALED != 0 {
+                size.trailing_zeros() as u8
+            } else {
+                0
+            },
+            offset: 0,
+            size,
+            signed: !simd && word & ARM64_LOAD_SIGNED != 0,
+        },
         Ins::LoadPair {
             rt,
             rt2,
@@ -933,6 +1028,33 @@ fn arm64_op(word: u32, ins: Ins) -> Op {
             shift,
             size: if wide { 8 } else { 4 },
         },
+        Ins::Other if word & ARM64_FLOAT_IMMEDIATE_MASK == ARM64_FLOAT_IMMEDIATE && word >> 22 & 3 < 2 => {
+            let imm8 = u64::from(word >> 13 & 0xff);
+            let (sign, high, low, fraction) = (imm8 >> 7, imm8 >> 6 & 1, imm8 >> 4 & 3, imm8 & 15);
+            let value = if word >> 22 & 1 == 0 {
+                sign << 31 | (high ^ 1) << 30 | (high * 0x1f) << 25 | low << 23 | fraction << 19
+            } else {
+                sign << 63 | (high ^ 1) << 62 | (high * 0xff) << 54 | low << 52 | fraction << 48
+            };
+            Op::Immediate {
+                dst: vector((word & 31) as u8),
+                value,
+            }
+        }
+        Ins::Other if word & ARM64_FLOAT_MOVE_MASK == ARM64_FLOAT_MOVE && (word >> 22 & 3) == (word >> 31) => {
+            let (rd, rn) = ((word & 31) as u8, (word >> 5 & 31) as u8);
+            if word & ARM64_FLOAT_MOVE_TO_VECTOR != 0 {
+                Op::Move {
+                    dst: vector(rd),
+                    src: general(rn),
+                }
+            } else {
+                Op::Move {
+                    dst: general(rd),
+                    src: vector(rn),
+                }
+            }
+        }
         Ins::Other if word & ARM64_MULTIPLY_ADD_MASK == ARM64_MULTIPLY_ADD => {
             let ra = (word >> 10 & 31) as u8;
             Op::Multiply {
@@ -1048,6 +1170,20 @@ fn arm64_flags(word: u32, ins: Ins) -> (Flags, Option<Condition>) {
             ),
             None,
         ),
+        _ if word & ARM64_FLOAT_COMPARE_MASK == ARM64_FLOAT_COMPARE && word >> 22 & 3 < 2 => {
+            let rhs = if word & ARM64_FLOAT_COMPARE_ZERO != 0 {
+                Operand::Imm(0)
+            } else {
+                Operand::Reg(vector((word >> 16 & 31) as u8))
+            };
+            let compared = Compared {
+                lhs: Operand::Reg(vector((word >> 5 & 31) as u8)),
+                rhs,
+                and: false,
+                size: if word >> 22 & 1 != 0 { 8 } else { 4 },
+            };
+            (Flags::Float(compared), None)
+        }
         _ if [
             (ARM64_ANDS_REGISTER_MASK & !ARM64_NEGATED, ARM64_ANDS_REGISTER),
             (ARM64_FLAG_SETTING_MASK, ARM64_CARRY_FLAGS),
@@ -1085,8 +1221,11 @@ fn arm64_writes(word: u32, op: Op) -> u64 {
         | Op::ShiftLeft { dst, .. }
         | Op::Index { dst, .. }
         | Op::Select { dst, .. }
-        | Op::Insert { dst, .. } => dst.bit(),
+        | Op::Insert { dst, .. }
+        | Op::LoadIndexed { dst, .. } => dst.bit(),
+        Op::Copy { dst, src, count, .. } => dst.bit() | src.bit() | count.bit(),
         Op::Other if word & ARM64_HINT_MASK == ARM64_HINT || word == arm64::NOP => 0,
+        Op::Other if word & ARM64_FLOAT_COMPARE_MASK == ARM64_FLOAT_COMPARE => 0,
         Op::Other => {
             let fields = [word & 31, word >> 5 & 31, word >> 10 & 31, word >> 16 & 31];
             let general = fields
@@ -1377,8 +1516,8 @@ mod tests {
 
     #[test]
     fn arm64_instructions_outside_the_shared_form_name_what_they_write() {
-        // ASM: csinv x3, x4, x5, eq, ldr x6, [x7, x8], stp x1, x2, [x9], #16
-        let bytes: Vec<u8> = [0xda85_0083u32, 0xf868_68e6, 0xa881_0921]
+        // ASM: csinv x3, x4, x5, eq, rbit x6, x7, stp x1, x2, [x9], #16
+        let bytes: Vec<u8> = [0xda85_0083u32, 0xdac0_00e6, 0xa881_0921]
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();
@@ -1626,7 +1765,7 @@ mod tests {
                 Flags::Compared(compared(Operand::Reg(Reg(0)), Operand::Imm(1), true, 4)),
                 Flags::Compared(compared(Operand::Reg(Reg(1)), Operand::Reg(Reg(2)), true, 8)),
                 Flags::Compared(compared(Operand::Reg(Reg(1)), Operand::Imm(0), false, 8)),
-                Flags::Changed,
+                Flags::Float(compared(Operand::Reg(Reg(32)), Operand::Reg(Reg(33)), false, 4)),
                 Flags::Changed,
                 Flags::Changed,
                 Flags::Kept,
@@ -1827,5 +1966,136 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn x86_rep_movs_decodes_to_a_copy_of_its_element_size() {
+        // ASM: rep movsb, rep movsq, movsb, rep stosb
+        let code = x86_code(&[0xf3, 0xa4, 0xf3, 0x48, 0xa5, 0xa4, 0xf3, 0xaa], AT);
+        let copy = |size| Op::Copy {
+            dst: Reg(7),
+            src: Reg(6),
+            count: Reg(1),
+            size,
+        };
+        let ops: Vec<Op> = code.iter().map(|insn| insn.op).collect();
+        assert_eq!(ops, [copy(1), copy(8), Op::Other, Op::Other]);
+        let pointers = Reg(1).bit() | Reg(6).bit() | Reg(7).bit();
+        assert_eq!(code[0].writes & pointers, pointers);
+        assert_eq!(code[0].reads & pointers, pointers);
+    }
+
+    #[test]
+    fn indexed_loads_decode_with_their_scale_and_sign_on_both_isas() {
+        let indexed = |dst, base, index, shift, offset, size, signed| Op::LoadIndexed {
+            dst: Reg(dst),
+            base: Some(Reg(base)),
+            index: Reg(index),
+            shift,
+            offset,
+            size,
+            signed,
+        };
+        // ASM: movsxd rax, dword [rcx+rdx*4], movzx eax, byte [rcx+rdx], mov eax, [rcx+rdx*4+0x10]
+        let ops = x86(&[0x48, 0x63, 0x04, 0x91, 0x0f, 0xb6, 0x04, 0x11, 0x8b, 0x44, 0x91, 0x10]);
+        assert_eq!(
+            ops,
+            [
+                indexed(0, 1, 2, 2, 0, 4, true),
+                indexed(0, 1, 2, 0, 0, 1, false),
+                indexed(0, 1, 2, 2, 0x10, 4, false),
+            ]
+        );
+        // ASM: ldrsw x9, [x8, x9, lsl #2], ldrb w10, [x9, x8], ldrh w10, [x9, x8, lsl #1]
+        let ops = arm64(&[0xb8a9_7909, 0x3868_692a, 0x7868_792a]);
+        assert_eq!(
+            ops,
+            [
+                indexed(9, 8, 9, 2, 0, 4, true),
+                indexed(10, 9, 8, 0, 0, 1, false),
+                indexed(10, 9, 8, 1, 0, 2, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn float_compares_and_immediates_decode_on_both_isas() {
+        let float = |lhs, rhs, size| {
+            Flags::Float(Compared {
+                lhs,
+                rhs,
+                and: false,
+                size,
+            })
+        };
+        // ASM: ucomiss xmm1, [rip+0x10], comisd xmm0, xmm2
+        let code = x86_code(&[0x0f, 0x2e, 0x0d, 0x10, 0x00, 0x00, 0x00, 0x66, 0x0f, 0x2f, 0xc2], AT);
+        let flags: Vec<Flags> = code.iter().map(|insn| insn.flags).collect();
+        let pool = Mem {
+            base: None,
+            offset: (AT + 7 + 0x10) as i64,
+            mode: Addressing::Offset,
+        };
+        assert_eq!(
+            flags,
+            [
+                float(Operand::Reg(Reg(33)), Operand::Mem(pool), 4),
+                float(Operand::Reg(Reg(32)), Operand::Reg(Reg(34)), 8),
+            ]
+        );
+        // ASM: fcmp s1, s0, fcmp d3, #0.0, fmov s0, #1.0, fmov d1, #-2.5, fmov s2, w8, fmov x9, d1
+        let bytes: Vec<u8> = [
+            0x1e20_2020u32,
+            0x1e60_2068,
+            0x1e2e_1000,
+            0x1e70_9001,
+            0x1e27_0102,
+            0x9e66_0029,
+        ]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+        let code = arm64_code(&bytes, AT);
+        assert_eq!(
+            [code[0].flags, code[1].flags],
+            [
+                float(Operand::Reg(Reg(33)), Operand::Reg(Reg(32)), 4),
+                float(Operand::Reg(Reg(35)), Operand::Imm(0), 8),
+            ]
+        );
+        let ops: Vec<Op> = code[2..].iter().map(|insn| insn.op).collect();
+        assert_eq!(
+            ops,
+            [
+                Op::Immediate {
+                    dst: Reg(32),
+                    value: 1.0f32.to_bits().into()
+                },
+                Op::Immediate {
+                    dst: Reg(33),
+                    value: (-2.5f64).to_bits()
+                },
+                Op::Move {
+                    dst: Reg(34),
+                    src: Reg(8)
+                },
+                Op::Move {
+                    dst: Reg(9),
+                    src: Reg(33)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn atomic_accesses_name_their_memory_on_both_isas() {
+        // ASM: ldar w8, [x0], stlxr w9, x1, [x2]
+        let code = arm64_code(&[0x08, 0xfc, 0xdf, 0x88, 0x41, 0xfc, 0x09, 0xc8], AT);
+        assert_eq!(code[0].op, Op::Other);
+        assert_eq!(code[0].mem, Some(Mem::at(Reg(0), 0)));
+        assert_eq!(code[1].mem, Some(Mem::at(Reg(2), 0)));
+        // ASM: lock xadd [rcx+8], eax
+        let code = x86_code(&[0xf0, 0x0f, 0xc1, 0x41, 0x08], AT);
+        assert_eq!(code[0].mem, Some(Mem::at(Reg(1), 8)));
     }
 }

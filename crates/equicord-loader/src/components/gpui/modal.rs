@@ -178,6 +178,8 @@ struct Inputs {
     input_child: usize,
 }
 static INPUTS: OnceLock<Inputs> = OnceLock::new();
+// TextArea::new and its Div child. The TextArea takes the same FieldState as TextInput.
+static AREAS: OnceLock<[usize; 2]> = OnceLock::new();
 static PLACEHOLDER: OnceLock<usize> = OnceLock::new();
 // The strong FieldState handle is never dropped, so the entity keeps its text and focus.
 struct Field {
@@ -844,126 +846,75 @@ fn profile_drop(profile: &Profile) -> Option<usize> {
 }
 
 fn profile_drop_in(image: &Image, profile: &Profile) -> Option<usize> {
-    if image.arm64 {
-        let mut drops: Vec<usize> = callers(image, profile.wrapper)
-            .into_iter()
-            .filter_map(|at| {
-                let start = image.function_start(at)?;
-                let insns = decode_arm64(image, start, (at + 0x40).saturating_sub(start)).ok()?;
-                let call = insns.iter().position(|&(pc, _)| pc == at)?;
-                let sret = insns[..call].iter().rev().find_map(|&(_, ins)| match ins {
-                    Ins::Add {
-                        rd: 8,
-                        rn,
-                        imm,
-                        flags: false,
-                    } if rn == 29 || rn == 31 => Some((rn, imm)),
-                    _ => None,
-                })?;
-                let after = &insns[call + 1..];
-                let next = after.iter().position(|&(_, ins)| matches!(ins, Ins::Bl(_)))?;
-                let option_guard = next == 3
-                    && matches!(
-                        (after[0].1, after[1].1),
-                        (
-                            Ins::Load {
-                                rt,
-                                rn,
-                                offset,
-                                size: 4,
-                                mode: Addressing::Offset,
-                                simd: false,
-                            },
-                            Ins::Cbz {
-                                rt: crt,
-                                nonzero: false,
-                                ..
-                            }
-                        ) if rt == crt && (rn, offset) == sret
-                    );
-                if next == 0
-                    || (!option_guard
-                        && after[..next]
-                            .iter()
-                            .any(|&(_, ins)| matches!(ins, Ins::BCond { .. } | Ins::Cbz { .. } | Ins::Tbz { .. })))
-                {
-                    return None;
-                }
-                let matches_slot = matches!(
-                    after[next - 1].1,
-                    Ins::Add {
-                        rd: 0,
-                        rn,
-                        imm,
-                        flags: false,
-                    } if (rn, imm) == sret
-                );
-                if !matches_slot {
-                    return None;
-                }
-                let (pc, Ins::Bl(target)) = after[next] else {
-                    return None;
-                };
-                unwrap_arm64_call(image, pc, target)
-            })
-            .collect();
-        drops.sort_unstable();
-        drops.dedup();
-        let same_size = drops.first().and_then(|&first| {
-            let (fs, fe) = image.function_bounds(first)?;
-            drops
-                .iter()
-                .all(|&d| image.function_bounds(d).is_some_and(|(s, e)| e - s == fe - fs))
-                .then_some(first)
-        });
-        if same_size.is_none() {
-            crate::log("settings: profile view drop not found, opened profiles leak their view");
-        }
-        return same_size;
-    }
-    let (args, _) = abi(image);
-    // Other callers pass the view on instead; the drop is the call whose first argument
-    // `lea` names the same stack slot the wrapper returned into. Linux calls through the GOT.
-    let mut drops: Vec<(bool, usize)> = image
-        .callers(profile.wrapper)
+    let abi = arguments::abi(image).ok()?;
+    let (output, first) = (flow::output_register(abi), flow::argument_registers(abi)[0]);
+    // Other callers pass the view on instead; the drop is the next call, its first argument formed right before
+    // it as the stack slot the wrapper returned into. Canary checks the view's tag before the drop, where older
+    // builds check it inside.
+    let mut drops: Vec<(bool, usize)> = callers(image, profile.wrapper)
         .into_iter()
-        .filter(|&at| image.read(at, 1) != Some(&[0xE9][..]))
         .filter_map(|at| {
-            let instructions = code_from(image, image.function_start(at)?, at + 0x40)?;
-            let call = instructions.iter().position(|ins| ins.ip() as usize == at)?;
-            let slot = |ins: &Instruction| {
-                (ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == args[0])
-                    .then(|| (ins.memory_base(), ins.memory_displacement64()))
-            };
-            let sret = instructions[..call].iter().rev().find_map(slot)?;
-            let after = &instructions[call + 1..];
-            let next = after.iter().position(|ins| ins.mnemonic() == Mnemonic::Call)?;
-            if next == 0 || slot(&after[next - 1]) != Some(sret) {
-                return None;
-            }
-            // Canary checks the view's tag before the drop, where older builds check it inside.
-            let mut jumps = after[..next].iter().filter(|ins| ins.is_jcc_short_or_near());
-            let guarded = match (jumps.next(), jumps.next()) {
-                (None, _) => false,
-                (Some(jump), None) if jump.mnemonic() == Mnemonic::Je => {
-                    // Linux pops the stack arguments first.
-                    let tag = after
-                        .iter()
-                        .find(|ins| !matches!(ins.mnemonic(), Mnemonic::Nop | Mnemonic::Add))?;
-                    if tag.mnemonic() != Mnemonic::Cmp
-                        || (tag.memory_base(), tag.memory_displacement64()) != sret
-                        || tag.try_immediate(1).is_ok_and(|imm| imm != 0)
-                    {
-                        return None;
-                    }
-                    true
+            let start = image.function_start(at)?;
+            let (mut slot, mut tag, mut previous) = (None, None, None);
+            let (mut tested, mut guarded) = (false, false);
+            flow::walk(image, start, at + 0x40, |insn, state| {
+                let before = previous.replace(*insn);
+                if insn.at == at {
+                    slot = Some(state.value(output)).filter(|slot| matches!(slot, Value::Stack(_)));
+                    return match (insn.op, slot) {
+                        (Op::Call(_), Some(_)) => ControlFlow::Continue(()),
+                        _ => ControlFlow::Break(None),
+                    };
                 }
-                _ => return None,
-            };
-            let drop = *direct_calls(image, after[next].ip() as usize, after[next].len(), false)
-                .ok()?
-                .first()?;
-            Some((guarded, drop))
+                let Some(slot) = slot else {
+                    return ControlFlow::Continue(());
+                };
+                let of_slot = |operand| match operand {
+                    Operand::Mem(mem) => state.address(mem, 0) == slot,
+                    Operand::Reg(reg) => tag == Some(reg),
+                    Operand::Imm(_) => false,
+                };
+                if let ops::Flags::Compared(compared) = insn.flags {
+                    tested = !compared.and && of_slot(compared.lhs) && compared.rhs == Operand::Imm(0);
+                }
+                match insn.op {
+                    Op::Call(_) => {
+                        if state.argument(0) != slot
+                            || before.is_none_or(|before: ops::Insn| before.writes & first.bit() == 0)
+                        {
+                            return ControlFlow::Break(None);
+                        }
+                        let drop = direct_calls(image, insn.at, insn.len, false)
+                            .ok()
+                            .and_then(|calls| calls.first().copied());
+                        return ControlFlow::Break(drop.map(|drop| (guarded, drop)));
+                    }
+                    Op::Branch(_) => {
+                        let guard = match insn.condition {
+                            Some(ops::Condition::Flags(ops::Cond::Equal)) => tested,
+                            Some(ops::Condition::Compared(compared, ops::Cond::Equal)) => {
+                                !compared.and && of_slot(compared.lhs) && compared.rhs == Operand::Imm(0)
+                            }
+                            _ => false,
+                        };
+                        if !guard || guarded {
+                            return ControlFlow::Break(None);
+                        }
+                        guarded = true;
+                    }
+                    _ => {}
+                }
+                if insn.writes & tag.map_or(0, |tag: ops::Reg| tag.bit()) != 0 {
+                    tag = None;
+                }
+                if let Op::Load { dst, mem, .. } = insn.op
+                    && state.address(mem, 0) == slot
+                {
+                    tag = Some(dst);
+                }
+                ControlFlow::Continue(())
+            })
+            .flatten()
         })
         .collect();
     drops.sort_unstable();
@@ -971,20 +922,20 @@ fn profile_drop_in(image: &Image, profile: &Profile) -> Option<usize> {
     if drops.first().is_some_and(|&(guarded, _)| !guarded) {
         drops.retain(|&(guarded, _)| !guarded);
     }
-    let [(_, drop)] = drops[..] else {
+    let same_size = drops.first().and_then(|&(_, first)| {
+        if drops.len() == 1 {
+            return Some(first);
+        }
+        let (start, end) = image.function_bounds(first)?;
+        drops
+            .iter()
+            .all(|&(_, drop)| image.function_bounds(drop).is_some_and(|(s, e)| e - s == end - start))
+            .then_some(first)
+    });
+    if same_size.is_none() {
         crate::log("settings: profile view drop not found, opened profiles leak their view");
-        return None;
-    };
-    Some(drop)
-}
-
-fn code_from(image: &Image, start: usize, end: usize) -> Option<Vec<Instruction>> {
-    let bytes = image.read(start, end.checked_sub(start)?)?;
-    Some(
-        Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
-            .into_iter()
-            .collect(),
-    )
+    }
+    same_size
 }
 
 extern "C-unwind" fn detour_update_entity(
@@ -2841,6 +2792,34 @@ fn text_input_size(image: &Image, input_child: usize) -> Result<usize, String> {
             _ => None,
         })
         .ok_or_else(|| "TextInput size missing".to_owned())
+}
+
+// The sticker upload form builds its description TextArea right before it names it.
+fn prepare_text_area(image: &Image, inputs: &Inputs) -> Result<[usize; 2], String> {
+    let site = anchor(image, b"sticker-description")?;
+    let (start, end) = image.function_bounds(site).ok_or("sticker form outside a function")?;
+    let area_new = *direct_calls(image, start, site - start, false)?
+        .last()
+        .ok_or("TextArea::new missing")?;
+    if direct_calls(image, area_new, 0x40, true)? != direct_calls(image, inputs.input_new, 0x40, true)? {
+        return Err("TextArea::new does not clone a FieldState like TextInput::new".to_owned());
+    }
+    let into_any: Vec<usize> = hosted_type(image, "text_area::TextArea")?
+        .into_iter()
+        .flat_map(|name| image.lea_refs(name))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    let area_child = direct_calls(image, site, end - site, false)?
+        .into_iter()
+        .find(|&call| {
+            direct_calls(image, call, 0x40, true)
+                .is_ok_and(|calls| calls.first().is_some_and(|first| into_any.contains(first)))
+        })
+        .ok_or("TextArea Div child missing")?;
+    if text_input_size(image, area_child)? > size_of::<InputBuffer>() {
+        return Err("TextArea layout changed".to_owned());
+    }
+    Ok([area_new, area_child])
 }
 
 // Phoenix passes this string to the setter as a field's placeholder.
@@ -5314,6 +5293,12 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
         }
         Err(err) => crate::log(&format!("settings: input placeholders unavailable: {err}")),
     }
+    match prepare_text_area(image, &inputs) {
+        Ok(area) => {
+            let _ = AREAS.set(area);
+        }
+        Err(err) => crate::log(&format!("settings: multiline inputs unavailable: {err}")),
+    }
     INPUTS
         .set(inputs)
         .map_err(|_| "text inputs already prepared".to_owned())
@@ -5661,6 +5646,37 @@ impl Gpui {
         edited: fn(&'static str, &str),
     ) -> Option<Div> {
         let inputs = INPUTS.get()?;
+        self.field_input(
+            parent,
+            id,
+            value,
+            placeholder,
+            edited,
+            [inputs.input_new, inputs.input_child],
+        )
+    }
+
+    pub fn text_area(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        edited: fn(&'static str, &str),
+    ) -> Option<Div> {
+        self.field_input(parent, id, value, placeholder, edited, *AREAS.get()?)
+    }
+
+    fn field_input(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        edited: fn(&'static str, &str),
+        [element_new, element_child]: [usize; 2],
+    ) -> Option<Div> {
+        let inputs = INPUTS.get()?;
         let (app, window) = (
             RENDER_APP.load(Ordering::Relaxed),
             RENDER_WINDOW.load(Ordering::Relaxed),
@@ -5721,20 +5737,20 @@ impl Gpui {
             let mut parent = parent();
             #[cfg(not(target_arch = "aarch64"))]
             {
-                let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(inputs.input_new);
+                let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(element_new);
                 new(input.0.as_mut_ptr(), &fields[id].handle);
-                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(inputs.input_child);
+                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(element_child);
                 child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), input.0.as_mut_ptr());
             }
             #[cfg(target_arch = "aarch64")]
             {
                 arm64::call_sret(
-                    inputs.input_new,
+                    element_new,
                     input.0.as_mut_ptr(),
                     [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
                 );
                 arm64::call_sret(
-                    inputs.input_child,
+                    element_child,
                     out.0.as_mut_ptr(),
                     [
                         parent.0.as_mut_ptr() as usize,
@@ -6745,6 +6761,25 @@ mod tests {
     #[test]
     fn locates_macos_modal_functions() {
         locates("EQUICORD_TEST_MACHO");
+    }
+
+    #[test]
+    fn locates_the_multiline_text_area() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let refused = |what: &str, refusal: String| -> ! { panic!("{variable}: {what}: {refusal}") };
+            let m = modals(&image, super::super::locate::section_renderer(&image).unwrap()).unwrap();
+            let inputs =
+                prepare_inputs(&image, m.entity.unwrap().lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
+            let [area_new, area_child] =
+                prepare_text_area(&image, &inputs).unwrap_or_else(|refusal| refused("text area", refusal));
+            let mut pins = Pins::open(&image, "modal.text_area");
+            pins.address("new", area_new);
+            pins.address("child", area_child);
+            pins.pin("size", Size(text_input_size(&image, area_child).unwrap()));
+        }
     }
 
     #[test]

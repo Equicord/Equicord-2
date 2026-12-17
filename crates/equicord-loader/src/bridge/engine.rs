@@ -17,6 +17,7 @@ use crate::api::settings_model::{Choice, Choices, Literal, Setting};
 use crate::api::{rest, settings_model};
 use crate::patches::declared;
 use crate::plugin_api::audio_player;
+use crate::plugin_api::message_accessories;
 use crate::plugin_api::settings as settings_api;
 use crate::plugins::{self, Plugin};
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
@@ -50,6 +51,7 @@ struct Shared {
     settings: RefCell<HashMap<String, Value>>,
     audio: RefCell<VecDeque<(String, u32, audio_player::Op)>>,
     running: RefCell<HashSet<String>>,
+    scripted: RefCell<HashSet<String>>,
 }
 
 struct LiveContext {
@@ -652,6 +654,12 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         Function::new(ctx.clone(), crate::plugin_api::commands::generate_id)?,
     )?;
     host.set(
+        "takeCommandArgs",
+        Function::new(ctx.clone(), |content: String| {
+            crate::plugin_api::commands::take_native_args(&content)
+        })?,
+    )?;
+    host.set(
         "listCommands",
         Function::new(ctx.clone(), || crate::plugin_api::commands::list().to_string())?,
     )?;
@@ -753,6 +761,34 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 Ok(value) => value,
                 Err(error) => json!({ "error": error }),
             }
+            .to_string()
+        })?,
+    )?;
+    let state = shared.clone();
+    host.set(
+        "pluginInfo",
+        Function::new(ctx.clone(), move |name: Option<String>| {
+            let all = plugins::all();
+            let Some(name) = name else {
+                return json!(all.iter().map(|plugin| plugin.name).collect::<Vec<_>>()).to_string();
+            };
+            let Some(plugin) = all.into_iter().find(|plugin| plugin.name == name) else {
+                return "null".to_owned();
+            };
+            let started = match state.scripted.borrow().contains(plugin.name) {
+                true => state.running.borrow().contains(plugin.name),
+                false => plugin.enabled(),
+            };
+            json!({
+                "name": plugin.name,
+                "description": plugin.description,
+                "authors": plugin.authors.iter().map(|dev| json!({ "name": dev.name, "id": dev.id.to_string() })).collect::<Vec<_>>(),
+                "tags": plugin.tags,
+                "required": plugin.required,
+                "enabledByDefault": plugin.enabled_by_default,
+                "requiresRestart": plugin.restart_needed,
+                "started": started,
+            })
             .to_string()
         })?,
     )?;
@@ -883,11 +919,36 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 "nicknameIconResult" => json!({
                     "ok": crate::plugin_api::nickname_icons::accept(&owner, &payload)
                 }),
+                "addProfileSection" => {
+                    let priority = match payload["priority"].as_str() {
+                        Some("Infinity") => f64::INFINITY,
+                        Some("-Infinity") => f64::NEG_INFINITY,
+                        _ => payload["priority"].as_f64().unwrap_or_default(),
+                    };
+                    crate::plugin_api::profile_sections::register(
+                        &owner,
+                        payload["id"].as_str().unwrap_or_default(),
+                        priority,
+                    );
+                    json!({ "ok": true })
+                }
+                "removeProfileSection" => json!({
+                    "ok": crate::plugin_api::profile_sections::remove(payload["id"].as_str().unwrap_or_default())
+                }),
+                "profileSectionResult" => json!({
+                    "ok": crate::plugin_api::profile_sections::accept(&owner, &payload)
+                }),
                 "removeMessageAccessory" => json!({
                     "ok": crate::plugin_api::extensions::unregister_accessory_factory(payload["id"].as_str().unwrap_or_default())
                 }),
                 "messageAccessoryResult" => json!({
-                    "ok": crate::plugin_api::message_accessories::accept(&owner, &payload)
+                    "ok": message_accessories::accept(message_accessories::ACCESSORY, &owner, &payload)
+                }),
+                "messageDecorationResult" => json!({
+                    "ok": message_accessories::accept(message_accessories::DECORATION, &owner, &payload)
+                }),
+                "messagePopoverResult" => json!({
+                    "ok": message_accessories::accept(message_accessories::POPOVER, &owner, &payload)
                 }),
                 "setHidden" => {
                     let slot = payload["slot"].as_str().unwrap_or_default();
@@ -1185,6 +1246,7 @@ impl Drop for Engine {
             crate::plugin_api::commands::clear_owner(name);
             crate::plugin_api::badges::clear_owner(name);
             crate::plugin_api::nickname_icons::clear_owner(name);
+            crate::plugin_api::profile_sections::clear_owner(name);
             crate::plugin_api::member_list_decorators::clear_owner(name);
             crate::plugin_api::extensions::clear_owner(name);
             crate::plugin_api::notices::clear_owner(name);
@@ -1475,6 +1537,7 @@ impl Engine {
             toolbox_actions: &[],
         }));
         plugins::register(plugin);
+        self.shared.scripted.borrow_mut().insert(source.name.clone());
         self.loaded.push(Loaded {
             plugin,
             source,
@@ -1603,6 +1666,7 @@ impl Engine {
         crate::plugin_api::commands::clear_owner(name);
         crate::plugin_api::badges::clear_owner(name);
         crate::plugin_api::nickname_icons::clear_owner(name);
+        crate::plugin_api::profile_sections::clear_owner(name);
         crate::plugin_api::member_list_decorators::clear_owner(name);
         crate::plugin_api::extensions::clear_owner(name);
         crate::plugin_api::notices::clear_owner(name);

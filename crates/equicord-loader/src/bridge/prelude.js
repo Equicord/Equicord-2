@@ -10,9 +10,20 @@
     const contextMenuHandlers = new Map();
     const contextMenuRenders = new Map();
     let contextMenuOpens = null;
+    const navPatches = new Map();
+    const globalPatches = new Set();
+    const patchRowHandlers = new Map();
+    let contextMenuPatching = false;
+    const headerBarFactories = new Map();
+    let headerBarRendering = false;
     const extensionHandlers = new Map();
     const accessoryFactories = new Map();
     let stopRenderingAccessories;
+    const decorationFactories = new Map();
+    let stopRenderingDecorations;
+    const popoverFactories = new Map();
+    const popoverItems = new Map();
+    let stopRenderingPopover;
     const buttonMenus = new Map();
     const modalConfirmHandlers = new Map();
     const noticeCallbacks = new Map();
@@ -95,7 +106,7 @@
         const args = { userId: String(payload.userId), guildId: String(payload.guildId ?? "") };
         const shown = badge.getBadges ? badgeAnswers.get(`${args.userId}:${args.guildId}:${payload.key}`)?.[payload.index] : badge;
         const handler = payload.context ? shown?.onContextMenu : shown?.onClick;
-        if (typeof handler === "function") guard("badges", () => handler({ ...args, ...shown }, args));
+        if (typeof handler === "function") guard("badges", () => handler({ ...payload.event, preventDefault() {}, stopPropagation() {} }, { ...args, ...shown }));
     };
     const addProfileBadge = badge => {
         if (!badge || typeof badge !== "object") throw new TypeError("addProfileBadge expects a badge");
@@ -918,6 +929,33 @@
     };
     const migrateOldSettingToNewPlugin = (newPlugin, newSetting, oldPlugin, oldSetting) => moveSetting(oldPlugin, oldSetting, newPlugin, newSetting);
 
+    const pluginInfo = name => {
+        const info = JSON.parse(host.pluginInfo(name));
+        return info && Object.freeze({ ...info, authors: Object.freeze(info.authors.map(Object.freeze)), tags: Object.freeze(info.tags) });
+    };
+    const isSettingHidden = (settings, setting) => "hidden" in setting
+        && (typeof setting.hidden === "function" ? Boolean(setting.hidden.call(settings)) : Boolean(setting.hidden));
+    const PluginManager = Object.freeze({
+        plugins: new Proxy({}, {
+            get: (_, key) => typeof key === "string" ? pluginInfo(key) ?? undefined : undefined,
+            set: () => false,
+            deleteProperty: () => false,
+            has: (_, key) => typeof key === "string" && pluginInfo(key) !== null,
+            ownKeys: () => JSON.parse(host.pluginInfo(null)),
+            getOwnPropertyDescriptor(_, key) {
+                const info = typeof key === "string" ? pluginInfo(key) : null;
+                return info ? { enumerable: true, configurable: true, writable: false, value: info } : undefined;
+            },
+        }),
+        isPluginEnabled: name => settingsOp("get", `plugins.${name}.enabled`).value === true,
+        isPluginRequired: name => pluginInfo(String(name))?.required ?? false,
+        pluginRequiresRestart: plugin => plugin.requiresRestart === true,
+        isSettingHidden,
+        isSettingDisabled: (settings, setting) => "disabled" in setting
+            && (typeof setting.disabled === "function" ? Boolean(setting.disabled.call(settings)) : Boolean(setting.disabled)),
+        hasAnyVisibleSettings: ({ settings }) => !!settings && Object.values(settings.def).some(setting => !isSettingHidden(settings, setting)),
+    });
+
     const syncOp = (op, payload) => {
         const res = JSON.parse(host.syncOp(op, JSON.stringify(payload ?? {})));
         if (res.error !== undefined) throw new Error(res.error);
@@ -929,8 +967,8 @@
         host.cloudRequest(op, id, JSON.stringify(payload ?? {}));
     });
     const settingsSync = Object.freeze({
-        async importSettings(data, type = "all") {
-            syncOp("import", { data: String(data), type });
+        async importSettings(data, type = "all", cloud = false) {
+            syncOp("import", { data: String(data), type, cloud: !!cloud });
         },
         async exportSettings({ syncDataStore = true, type = "all", minify = false } = {}) {
             return syncOp("export", { syncDataStore, type, minify });
@@ -943,6 +981,7 @@
         },
         status: () => syncOp("status"),
         getCloudUrl: () => new (getUrlApis().URL)(syncOp("status").url),
+        checkCloudUrlCsp: async () => true,
         areLocalSettingsDirty: () => syncOp("dirty"),
         markLocalSettingsDirty() {
             syncOp("setDirty", { dirty: true });
@@ -996,7 +1035,7 @@
             restartNeeded: !!def.restartNeeded,
             hidden: typeof def.hidden !== "function" && !!def.hidden,
             // The settings page asks the plugin about these, see settingStates and checkSetting.
-            checked: typeof def.hidden === "function" || !!def.disabled || !!def.isValid || !!def.placeholder
+            checked: typeof def.hidden === "function" || !!def.disabled || !!def.isValid || !!def.placeholder || !!def.multiline
                 || def.min !== undefined || def.max !== undefined,
         }));
         host.defineSettings(JSON.stringify(settings));
@@ -1055,6 +1094,16 @@
     const Opt = ApplicationCommandOptionType;
 
     const findOption = (args, name, fallbackValue) => args.find(arg => arg.name === name)?.value ?? fallbackValue;
+
+    const prepareOption = opt => {
+        opt.displayName ||= opt.name;
+        opt.displayDescription ||= opt.description;
+        opt.options?.forEach(option => {
+            option.choices?.forEach(choice => choice.displayName ||= choice.name);
+            prepareOption(option);
+        });
+        return opt;
+    };
 
     const mentions = {
         [Opt.USER]: /^(?:<@!?(\d+)>|(\d+))$/,
@@ -1152,7 +1201,7 @@
         }
     };
 
-    const runCommand = (command, message, text) => {
+    const runCommand = (command, message, text, native) => {
         // `usage` marks a command that reads its own text.
         if (typeof command.usage === "string") {
             return command.execute({
@@ -1176,7 +1225,13 @@
                 target = { ...command, ...sub, name: `${command.name} ${sub.name}`, rootCommand: command };
                 text = text.slice(name.length).trimStart();
             }
-            args = parseOptions(target.options ?? [], text);
+            args = native && target === command
+                ? native.map(({ name, value }) => {
+                    const option = command.options?.find(option => option.name === name) ?? { name, type: Opt.STRING };
+                    const converted = option.choices?.length ? convertOption(option, String(value)) : value;
+                    return { type: option.type, name, value: converted, focused: undefined, options: [] };
+                })
+                : parseOptions(target.options ?? [], text);
         } catch (error) {
             return { reply: `/${target.name}: ${error.message}` };
         }
@@ -1196,7 +1251,8 @@
             }
             return false;
         };
-        const run = () => runCommand(command, message, (match[2] ?? "").trim());
+        const native = JSON.parse(host.takeCommandArgs(message.content) ?? "null");
+        const run = () => runCommand(command, message, (match[2] ?? "").trim(), native);
         if (command.inputType === ApplicationCommandInputType.BUILT_IN && !command.predicate) {
             setTimeout(async () => {
                 try {
@@ -1265,11 +1321,16 @@
         sendBotMessage,
         findOption,
         generateId,
+        prepareOption,
         ApplicationCommandType,
         ApplicationCommandInputType,
         ApplicationCommandOptionType,
-        OptionalMessageOption: Object.freeze({ name: "message", description: "Your message", type: Opt.STRING, required: false }),
-        RequiredMessageOption: Object.freeze({ name: "message", description: "Your message", type: Opt.STRING, required: true }),
+        OptionalMessageOption: Object.freeze({
+            name: "message", displayName: "message", description: "Your message", displayDescription: "Your message", type: Opt.STRING, required: false,
+        }),
+        RequiredMessageOption: Object.freeze({
+            name: "message", displayName: "message", description: "Your message", displayDescription: "Your message", type: Opt.STRING, required: true,
+        }),
     });
 
     const outboundKey = opOrName => {
@@ -1479,6 +1540,7 @@
         migrateSettingsFromPlugin,
         migrateOldSettingToNewPlugin,
         settingsSync,
+        PluginManager,
         log,
         storage,
         SurfaceClasses,
@@ -1978,6 +2040,124 @@
                     forgetAccessoryFactory(key);
                 },
             });
+            const decorationSlot = makeSlot("message_decoration");
+            function renderDecorations({ channelId, messageId, request, factories }) {
+                let props;
+                for (const [owner, id] of factories) {
+                    if (owner !== manifest.name) continue;
+                    const render = decorationFactories.get(id);
+                    if (!render) continue;
+                    if (!props) {
+                        const message = { id: messageId, channel_id: channelId, ...stores.message(channelId, messageId) };
+                        const channel = stores.channel(channelId);
+                        const memberRoles = message.member?.roles ?? [];
+                        const roles = (stores.guild(channel?.guild_id ?? message.guild_id ?? "")?.roles ?? [])
+                            .filter(role => memberRoles.includes(role.id))
+                            .sort((a, b) => b.position - a.position);
+                        const colorRole = roles.find(role => role.color);
+                        props = {
+                            author: {
+                                nick: message.member?.nick ?? message.author?.global_name ?? message.author?.username ?? "",
+                                iconRoleId: roles.find(role => role.icon || role.unicode_emoji)?.id ?? "",
+                                guildMemberAvatar: message.member?.avatar ?? "",
+                                colorRoleName: colorRole?.name ?? "",
+                                colorString: colorRole ? `#${colorRole.color.toString(16).padStart(6, "0")}` : "",
+                            },
+                            channel,
+                            compact: false,
+                            decorations: [null, []],
+                            message,
+                        };
+                    }
+                    const serialized = guard(`messageDecoration:${id}`, () => JSON.stringify(toUiNode(render(props), true)));
+                    host.extensionOp("messageDecorationResult", JSON.stringify({
+                        channelId, messageId, request, id,
+                        node: serialized ? JSON.parse(serialized) : null,
+                    }));
+                }
+            }
+            const messageDecorations = Object.freeze({
+                ...decorationSlot,
+                addMessageDecoration(id, render) {
+                    if (typeof render !== "function") throw new TypeError("expected a message decoration renderer");
+                    const key = String(id);
+                    decorationSlot.add(key, { messageDecorationFactory: true });
+                    decorationFactories.set(key, render);
+                    stopRenderingDecorations ??= listen("after")("equicord:render-message-decorations", renderDecorations);
+                },
+                removeMessageDecoration(id) {
+                    const key = String(id);
+                    if (decorationFactories.delete(key) && !decorationFactories.size) {
+                        stopRenderingDecorations?.();
+                        stopRenderingDecorations = undefined;
+                    }
+                    return decorationSlot.remove(key);
+                },
+            });
+            const popoverSlot = makeSlot("message_popover");
+            function renderPopover({ channelId, messageId, request, factories }) {
+                let message;
+                for (const [owner, id] of factories) {
+                    if (owner !== manifest.name) continue;
+                    const render = popoverFactories.get(id);
+                    if (!render) continue;
+                    message ??= { id: messageId, channel_id: channelId, ...stores.message(channelId, messageId) };
+                    const item = guard(`messagePopoverButton:${id}`, () => render(message));
+                    const key = `${id}\0${messageId}`;
+                    popoverItems.delete(key);
+                    const shown = item !== null && typeof item === "object";
+                    if (shown) {
+                        popoverItems.set(key, item);
+                        if (popoverItems.size > 64) popoverItems.delete(popoverItems.keys().next().value);
+                    }
+                    host.extensionOp("messagePopoverResult", JSON.stringify({
+                        channelId, messageId, request, id,
+                        node: shown ? {
+                            label: String(item.label ?? id),
+                            ...(typeof item.icon === "string" ? { icon: item.icon } : {}),
+                            ...(item.dangerous ? { color: "danger" } : item.disabled ? { color: "muted" } : {}),
+                            ...(item.disabled ? { disabled: true } : {}),
+                            ...(item.ariaLabel ? { tooltip: String(item.ariaLabel) } : {}),
+                        } : null,
+                    }));
+                }
+            }
+            const clickPopoverButton = field => payload => {
+                if (payload?.slot !== "message_popover" || payload.owner !== manifest.name || !popoverFactories.has(payload.id)) return;
+                const item = popoverItems.get(`${payload.id}\0${payload.messageId}`);
+                if (!item || item.disabled || typeof item[field] !== "function") return;
+                guard(`messagePopoverButton:${payload.id}`, () => item[field](enrichClick(payload)));
+            };
+            const messagePopover = Object.freeze({
+                ...popoverSlot,
+                addMessagePopoverButton(id, render, icon) {
+                    if (typeof render !== "function") throw new TypeError("expected a message popover button renderer");
+                    const key = String(id);
+                    popoverSlot.add(key, { messagePopoverFactory: true, ...(typeof icon === "string" ? { icon } : {}) });
+                    popoverFactories.set(key, render);
+                    if (!stopRenderingPopover) {
+                        const stops = [
+                            listen("after")("equicord:render-message-popover", renderPopover),
+                            listen("after")("equicord:extension-click", clickPopoverButton("onClick")),
+                            listen("after")("equicord:extension-context", clickPopoverButton("onContextMenu")),
+                        ];
+                        stopRenderingPopover = () => {
+                            for (const stop of stops) stop();
+                        };
+                    }
+                },
+                removeMessagePopoverButton(id) {
+                    const key = String(id);
+                    for (const itemKey of popoverItems.keys()) {
+                        if (itemKey.startsWith(`${key}\0`)) popoverItems.delete(itemKey);
+                    }
+                    if (popoverFactories.delete(key) && !popoverFactories.size) {
+                        stopRenderingPopover?.();
+                        stopRenderingPopover = undefined;
+                    }
+                    return popoverSlot.remove(key);
+                },
+            });
             const nicknameFactories = new Map();
             let stopRenderingNicknameIcons;
             function answerNicknameIcons({ userId, request, factories }) {
@@ -2014,6 +2194,45 @@
                         stopRenderingNicknameIcons = undefined;
                     }
                     return Boolean(JSON.parse(host.extensionOp("removeNicknameIcon", JSON.stringify({ id }))).ok);
+                },
+            });
+            const profileSectionFactories = new Map();
+            let stopRenderingProfileSections;
+            function answerProfileSections({ userId, isSideBar, request, factories }) {
+                for (const [owner, id] of factories) {
+                    if (owner !== manifest.name) continue;
+                    const render = profileSectionFactories.get(id);
+                    if (!render) continue;
+                    void (async () => {
+                        let node = null;
+                        try {
+                            node = JSON.stringify(toUiNode(await render({ userId, isSideBar })));
+                        } catch (error) {
+                            log.error(`Failed to render profile section: ${id}`, error);
+                        }
+                        host.extensionOp("profileSectionResult", JSON.stringify({ userId, isSideBar, request, id, node: node ? JSON.parse(node) : null }));
+                    })();
+                }
+            }
+            const profileSectionSlot = makeSlot("profile_section");
+            const profileSections = Object.freeze({
+                ...profileSectionSlot,
+                addProfileSection(id, render, priority = 0) {
+                    if (typeof render !== "function") return profileSectionSlot.add(...arguments);
+                    id = String(id);
+                    profileSectionFactories.set(id, render);
+                    stopRenderingProfileSections ??= listen("after")("equicord:render-profile-sections", answerProfileSections);
+                    const encodedPriority = Math.abs(priority) === Infinity ? String(priority) : priority;
+                    host.extensionOp("addProfileSection", JSON.stringify({ id, priority: encodedPriority }));
+                },
+                removeProfileSection(id, target) {
+                    id = String(id);
+                    if (!profileSectionFactories.delete(id)) return profileSectionSlot.remove(id, target);
+                    if (!profileSectionFactories.size) {
+                        stopRenderingProfileSections?.();
+                        stopRenderingProfileSections = undefined;
+                    }
+                    return Boolean(JSON.parse(host.extensionOp("removeProfileSection", JSON.stringify({ id }))).ok);
                 },
             });
             const bindContextMenu = (key, target, itemId, parentHandler, childHandlers) => {
@@ -2079,8 +2298,79 @@
                 }
                 return data;
             };
+            const patchContextMenu = data => {
+                const patches = new Set(data.navIds.flatMap(navId => [...navPatches.get(navId) ?? []]));
+                if (!patches.size && !globalPatches.size) return;
+                const context = enrichClick({
+                    navId: data.navId,
+                    channelId: data.channelId,
+                    guildId: data.guildId,
+                    userId: data.userId,
+                    messageId: data.messageId,
+                });
+                const children = data.children;
+                for (const patch of patches) guard(`contextMenu:${data.navId}`, () => patch(children, context));
+                for (const patch of globalPatches) guard(`contextMenu:${data.navId}`, () => patch(data.navId, children, context));
+                const rowHandlers = new Map();
+                data.children = children.filter(Boolean).map(group => [group].flat().filter(child => child && typeof child === "object").map(child => {
+                    if (child.native !== undefined || child.owner !== undefined) return child;
+                    const row = { ...child, owner: manifest.name, id: String(child.id ?? child.label ?? "") };
+                    if (typeof child.onClick === "function") rowHandlers.set(row.id, child.onClick);
+                    delete row.onClick;
+                    if (Array.isArray(child.children)) row.children = menuChildren(child.children, rowHandlers);
+                    return row;
+                }));
+                patchRowHandlers.set(data.navId, rowHandlers);
+                return data;
+            };
+            const listenForPatches = () => {
+                if (contextMenuPatching) return;
+                contextMenuPatching = true;
+                listen("before")("equicord:context-menu-patch", patchContextMenu);
+                listen("after")("equicord:context-menu-click", payload => {
+                    if (payload?.owner !== manifest.name) return;
+                    const run = patchRowHandlers.get(payload.target)?.get(payload.id);
+                    if (run) guard(`contextMenu:${payload.id}`, () => run(enrichClick(payload)));
+                });
+            };
+            const findGroupChildrenByChildId = (id, children, matchSubstring = false) => {
+                const ids = [id].flat();
+                for (const child of children) {
+                    if (child == null) continue;
+                    if (Array.isArray(child)) {
+                        const found = findGroupChildrenByChildId(id, child, matchSubstring);
+                        if (found !== null) return found;
+                        continue;
+                    }
+                    if (ids.some(want => matchSubstring ? child.id?.includes(want) : child.id === want)) return children;
+                    if (Array.isArray(child.children)) {
+                        const found = findGroupChildrenByChildId(id, child.children, matchSubstring);
+                        if (found !== null) return found;
+                    }
+                }
+                return null;
+            };
             return Object.freeze({
                 contextMenus: Object.freeze({
+                    addPatch(navId, patch) {
+                        for (const id of [navId].flat().map(String)) {
+                            if (!navPatches.has(id)) navPatches.set(id, new Set());
+                            navPatches.get(id).add(patch);
+                        }
+                        listenForPatches();
+                    },
+                    removePatch(navId, patch) {
+                        const results = [navId].flat().map(id => navPatches.get(String(id))?.delete(patch) ?? false);
+                        return Array.isArray(navId) ? results : results[0];
+                    },
+                    addGlobalPatch(patch) {
+                        globalPatches.add(patch);
+                        listenForPatches();
+                    },
+                    removeGlobalPatch(patch) {
+                        return globalPatches.delete(patch);
+                    },
+                    findGroupChildrenByChildId,
                     add(navId, item) {
                         const target = String(navId);
                         const id = String(item?.id ?? `${target}-${Math.random().toString(36).slice(2, 8)}`);
@@ -2173,19 +2463,56 @@
                         })));
                     },
                 }),
-                messageDecorations: makeSlot("message_decoration"),
+                messageDecorations,
                 messageAccessories,
-                messagePopover: makeSlot("message_popover"),
+                messagePopover,
                 chatBox: makeSlot("chat_button"),
                 expressionPicker: makeSlot("expression_picker"),
                 gifPicker: makeSlot("gif_picker"),
                 chatButtons: makeSlot("chat_button"),
                 userArea: makeSlot("user_area"),
-                headerBar: makeSlot("header_bar"),
+                headerBar: (() => {
+                    const slot = makeSlot("header_bar");
+                    const renderButtons = () => {
+                        for (const [id, factory] of headerBarFactories) {
+                            const result = guard(`headerBar:${id}`, factory.render);
+                            factory.latest = result && typeof result === "object" ? result : null;
+                            const meta = { ...factory.latest ?? { visible: false }, priority: factory.priority, location: factory.location, render: true };
+                            const json = JSON.stringify(meta, (_, value) => typeof value === "function" || value);
+                            if (json === factory.json) continue;
+                            factory.json = json;
+                            for (const key of ["onClick", "onContextMenu"]) {
+                                if (typeof meta[key] === "function") meta[key] = event => factory.latest?.[key]?.(event);
+                            }
+                            guard(`headerBar:${id}`, () => slot.add(id, meta));
+                        }
+                    };
+                    const addButton = location => (id, render, priority) => {
+                        if (typeof render !== "function") return slot.add(id, { location, ...render, ...priority === undefined ? {} : { priority } });
+                        id = String(id);
+                        headerBarFactories.set(id, { render, priority: priority ?? 0, location });
+                        if (!headerBarRendering) {
+                            headerBarRendering = true;
+                            listen("after")("equicord:render-header-bar", renderButtons);
+                        }
+                        renderButtons();
+                        return () => headerBarFactories.get(id)?.render === render && remove(id);
+                    };
+                    const remove = (id, target) => {
+                        headerBarFactories.delete(String(id));
+                        return slot.remove(id, target);
+                    };
+                    return Object.freeze({
+                        ...slot,
+                        remove,
+                        addHeaderBarButton: addButton("headerbar"),
+                        addChannelToolbarButton: addButton("channeltoolbar"),
+                    });
+                })(),
                 memberList: makeSlot("member_list"),
                 serverList: makeSlot("server_list"),
                 nicknameIcons,
-                profileSections: makeSlot("profile_section"),
+                profileSections,
                 modals: Object.freeze({
                     alert(title, body = "") {
                         const opts = typeof title === "object" && title !== null ? title : { title: String(title ?? ""), body: String(body ?? "") };
@@ -2357,7 +2684,7 @@
                     return popped;
                 },
                 dismiss(id) {
-                    const key = String(id);
+                    const key = String(id?.id ?? id);
                     const unsub = noticeCallbacks.get(key);
                     if (unsub) {
                         unsub();
@@ -2828,8 +3155,19 @@
             if (plugin.renderMessageAccessory) {
                 equicord.ui.messageAccessories.addMessageAccessory(manifest.name, plugin.renderMessageAccessory.bind(plugin));
             }
+            if (plugin.renderMessageDecoration) {
+                equicord.ui.messageDecorations.addMessageDecoration(manifest.name, plugin.renderMessageDecoration.bind(plugin));
+            }
+            if (plugin.messagePopoverButton) {
+                const { render, icon } = plugin.messagePopoverButton;
+                equicord.ui.messagePopover.addMessagePopoverButton(manifest.name, render.bind(plugin), icon);
+            }
             if (plugin.renderNicknameIcon) {
                 equicord.ui.nicknameIcons.addNicknameIcon(manifest.name, plugin.renderNicknameIcon.bind(plugin));
+            }
+            if (plugin.renderProfileSection) {
+                const { render, priority } = plugin.renderProfileSection;
+                equicord.ui.profileSections.addProfileSection(manifest.name, render.bind(plugin), priority);
             }
             if (plugin.onBeforeRestRequest) equicord.RestAPI.onBeforeRequest(plugin.onBeforeRestRequest.bind(plugin));
             if (plugin.gatewaySendBefore) {
@@ -2844,6 +3182,12 @@
             }
             if (Array.isArray(plugin.commands)) {
                 for (const cmd of plugin.commands) guard(`command ${cmd?.name}`, () => registerCommand(cmd));
+            }
+            for (const [navId, patch] of Object.entries(plugin.contextMenus ?? {})) equicord.ui.contextMenus.addPatch(navId, patch);
+            if (plugin.headerBarButton) {
+                const { render, priority, location } = plugin.headerBarButton;
+                const add = location === "channeltoolbar" ? "addChannelToolbarButton" : "addHeaderBarButton";
+                guard("headerBarButton", () => equicord.ui.headerBar[add](manifest.name, render, priority));
             }
             if (typeof plugin.audioProcessor === "function") equicord.audio.addAudioProcessor(manifest.name, plugin.audioProcessor.bind(plugin));
             for (const badge of plugin.userProfileBadges ?? []) guard("userProfileBadges", () => addProfileBadge(badge));
@@ -2871,9 +3215,20 @@
             contextMenuHandlers.clear();
             contextMenuRenders.clear();
             contextMenuOpens = null;
+            navPatches.clear();
+            globalPatches.clear();
+            patchRowHandlers.clear();
+            contextMenuPatching = false;
+            headerBarFactories.clear();
+            headerBarRendering = false;
             extensionHandlers.clear();
             accessoryFactories.clear();
             stopRenderingAccessories = undefined;
+            decorationFactories.clear();
+            stopRenderingDecorations = undefined;
+            popoverFactories.clear();
+            popoverItems.clear();
+            stopRenderingPopover = undefined;
             buttonMenus.clear();
             menusListening = false;
             modalConfirmHandlers.clear();
@@ -2980,7 +3335,7 @@
                 const [hidden, disabled] = [def.hidden, def.disabled].map(flag => typeof flag === "function"
                     ? !!guard(`hidden or disabled ${key}`, () => flag.call(plugin.settings))
                     : !!flag);
-                states[key] = { hidden, disabled, placeholder: def.placeholder };
+                states[key] = { hidden, disabled, placeholder: def.placeholder, multiline: def.multiline };
             }
             return JSON.stringify(states);
         },

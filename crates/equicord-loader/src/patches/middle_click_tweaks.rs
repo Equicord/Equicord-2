@@ -22,6 +22,8 @@ static DISPATCH_EVENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
 static OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
+static LINK_OPENER_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
 static LAST_MIDDLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_arch = "x86_64")]
@@ -174,8 +176,30 @@ fn locate_open_url(image: &Image) -> Result<OpenUrl, String> {
     Ok(OpenUrl::Platform(open_url))
 }
 
+// External links on Windows (chat links, sign-in redirects) open through this
+// link opener, not through gpui's open_target, so it needs its own hook.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn locate_link_opener(image: &Image) -> Result<Option<usize>, String> {
+    if image.read(image.base, 2) != Some(&b"MZ"[..]) {
+        return Ok(None);
+    }
+    let mut found: Vec<usize> = image
+        .find(b"the shell found no handler to open it: ")
+        .into_iter()
+        .flat_map(|at| [at, at - 1])
+        .flat_map(|at| image.lea_refs(at))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    let [link_opener] = found[..] else {
+        return Err(format!("link opener not unique ({} matches)", found.len()));
+    };
+    Ok(Some(link_opener))
+}
+
 #[cfg(target_arch = "x86_64")]
-fn entries(image: &Image) -> Result<(usize, OpenUrl), String> {
+fn entries(image: &Image) -> Result<(usize, OpenUrl, Option<usize>), String> {
     let mut dispatch_event = locate_dispatch_event(image)?;
     // The toolbox checked the entry before it hooked it, now it starts with our own jump.
     if DISPATCH_EVENT_TRAMP.load(Ordering::Acquire) == 0 {
@@ -185,7 +209,18 @@ fn entries(image: &Image) -> Result<(usize, OpenUrl), String> {
         OpenUrl::Target(target) => OpenUrl::Target(x86_entry(image, target, 1)?),
         OpenUrl::Platform(target) => OpenUrl::Platform(x86_entry(image, target, 3)?),
     };
-    Ok((dispatch_event, open_url))
+    let open_target = match open_url {
+        OpenUrl::Target(target) | OpenUrl::Platform(target) => target,
+    };
+    let link_opener = match locate_link_opener(image)? {
+        Some(target) => {
+            let entry = x86_entry(image, target, 6)?;
+            // Never hook the same entry twice.
+            (entry != open_target).then_some(entry)
+        }
+        None => None,
+    };
+    Ok((dispatch_event, open_url, link_opener))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -215,13 +250,17 @@ fn is_media_url(url: &str) -> bool {
     .any(|ext| path.ends_with(ext))
 }
 
-// The cloud's authorization waits for its redirect here.
+// The cloud's authorization waits for its redirect here. Windows opens it
+// through the link opener, so both hooks have to be in.
 pub fn catches_urls() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    let tramp = &OPEN_URL_TRAMP;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let caught = OPEN_URL_TRAMP.load(Ordering::Acquire) != 0 && LINK_OPENER_TRAMP.load(Ordering::Acquire) != 0;
+    #[cfg(all(not(windows), target_arch = "x86_64"))]
+    let caught = OPEN_URL_TRAMP.load(Ordering::Acquire) != 0;
     #[cfg(target_arch = "aarch64")]
-    let tramp = &MAC_OPEN_URL_TRAMP;
-    tramp.load(Ordering::Acquire) != 0
+    let caught =
+        MAC_OPEN_URL_TRAMP.load(Ordering::Acquire) != 0 && PLATFORM_OPEN_URL_TRAMP.load(Ordering::Acquire) != 0;
+    caught
 }
 
 fn should_block_url(url_ptr: *const u8, url_len: usize) -> bool {
@@ -473,6 +512,25 @@ extern "C-unwind" fn open_url_detour(platform: *const c_void, url_ptr: *const u8
     original(platform, url_ptr, url_len);
 }
 
+// Six arguments because the sixth carries the tracing span, and zero is success.
+#[cfg(target_arch = "x86_64")]
+extern "C-unwind" fn link_opener_detour(
+    this: *const c_void,
+    url_ptr: *const u8,
+    url_len: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> usize {
+    if should_block_url(url_ptr, url_len) {
+        return 0;
+    }
+    // SAFETY: set before the entry is patched.
+    let original: extern "C-unwind" fn(*const c_void, *const u8, usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(LINK_OPENER_TRAMP.load(Ordering::Acquire)) };
+    original(this, url_ptr, url_len, a4, a5, a6)
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn install_toolbox_input(image: &Image) -> String {
     if DISPATCH_EVENT_TRAMP.load(Ordering::Acquire) != 0 {
@@ -500,7 +558,7 @@ pub(crate) fn install_toolbox_input(image: &Image) -> String {
 
 #[cfg(target_arch = "x86_64")]
 pub fn install(image: &Image) -> String {
-    let (dispatch_event, open_url) = match entries(image) {
+    let (dispatch_event, open_url, link_opener) = match entries(image) {
         Ok(found) => found,
         Err(err) => return format!("MiddleClickTweaks: {err}"),
     };
@@ -508,35 +566,55 @@ pub fn install(image: &Image) -> String {
         OpenUrl::Target(target) => (target, open_target_detour as *const () as usize),
         OpenUrl::Platform(target) => (target, open_url_detour as *const () as usize),
     };
+    let link_hook = link_opener.map(|target| (target, link_opener_detour as *const () as usize, &LINK_OPENER_TRAMP));
     if DISPATCH_EVENT_TRAMP.load(Ordering::Acquire) != 0 {
-        // SAFETY: the dispatch hook is already shared; the validated URL wrapper still needs its own hook.
-        return match unsafe { Hook::install(open_url, open_url_detour, &OPEN_URL_TRAMP) } {
-            Ok(hook) => {
-                std::mem::forget(hook);
-                "MiddleClickTweaks: reused input dispatch and installed URL hook".into()
-            }
-            Err(error) => format!("MiddleClickTweaks: {error}"),
+        let mut hooks = vec![(open_url, open_url_detour, &OPEN_URL_TRAMP)];
+        hooks.extend(link_hook);
+        // SAFETY: the dispatch hook is already shared. The validated URL entries still need
+        // their own hooks, installed together so a failure leaves neither behind.
+        return match unsafe { Hook::install_all(&hooks) } {
+            Ok(()) => match link_opener {
+                Some(link_opener) => format!(
+                    "MiddleClickTweaks: reused input dispatch and hooked open_url at {:#x} and link opener at {:#x}",
+                    open_url - image.base,
+                    link_opener - image.base,
+                ),
+                None => format!(
+                    "MiddleClickTweaks: reused input dispatch and hooked open_url at {:#x}",
+                    open_url - image.base,
+                ),
+            },
+            Err((position, err)) => format!("MiddleClickTweaks: hook {position} failed: {err}"),
         };
     }
+    let mut hooks = vec![
+        (
+            dispatch_event,
+            dispatch_event_detour as *const () as usize,
+            &DISPATCH_EVENT_TRAMP,
+        ),
+        (open_url, open_url_detour, &OPEN_URL_TRAMP),
+    ];
+    hooks.extend(link_hook);
     // SAFETY: dispatch_event starts Window::dispatch_event(&mut Window, PlatformInput, &mut App),
     // which returns (bool, bool) in two registers like the detour. open_url starts open_target(&String)
-    // returning io::Result<()> on Windows, or LinuxPlatform::open_url(&self, &str) on Linux. None
-    // reads a stack argument.
-    match unsafe {
-        Hook::install_all(&[
-            (
-                dispatch_event,
-                dispatch_event_detour as *const () as usize,
-                &DISPATCH_EVENT_TRAMP,
+    // returning io::Result<()> on Windows, or LinuxPlatform::open_url(&self, &str) on Linux. The
+    // Windows link opener takes (&self, &str, ..) in six arguments, the sixth a tracing span, and
+    // returns zero on success or an error pointer, which the detour mirrors.
+    match unsafe { Hook::install_all(&hooks) } {
+        Ok(()) => match link_opener {
+            Some(link_opener) => format!(
+                "MiddleClickTweaks: hooked dispatch_event at {:#x}, open_url at {:#x} and link opener at {:#x}",
+                dispatch_event - image.base,
+                open_url - image.base,
+                link_opener - image.base,
             ),
-            (open_url, open_url_detour, &OPEN_URL_TRAMP),
-        ])
-    } {
-        Ok(()) => format!(
-            "MiddleClickTweaks: hooked dispatch_event at {:#x} and open_url at {:#x}",
-            dispatch_event - image.base,
-            open_url - image.base,
-        ),
+            None => format!(
+                "MiddleClickTweaks: hooked dispatch_event at {:#x} and open_url at {:#x}",
+                dispatch_event - image.base,
+                open_url - image.base,
+            ),
+        },
         Err((position, err)) => format!("MiddleClickTweaks: hook {position} failed: {err}"),
     }
 }
@@ -567,13 +645,11 @@ mod tests {
             let dispatch_event = locate_dispatch_event(&image).and_then(|target| x86_entry(&image, target, 3));
             pins.pin("dispatch_event", dispatch_event.ok().map(at));
             let open_url = locate_open_url(&image).ok();
-            pins.pin(
-                "open_target",
-                open_url.and_then(|open_url| match open_url {
-                    OpenUrl::Target(target) => x86_entry(&image, target, 1).ok().map(at),
-                    OpenUrl::Platform(_) => None,
-                }),
-            );
+            let open_target = open_url.and_then(|open_url| match open_url {
+                OpenUrl::Target(target) => x86_entry(&image, target, 1).ok(),
+                OpenUrl::Platform(_) => None,
+            });
+            pins.pin("open_target", open_target.map(at));
             pins.pin(
                 "open_url",
                 open_url.and_then(|open_url| match open_url {
@@ -581,6 +657,14 @@ mod tests {
                     OpenUrl::Platform(target) => x86_entry(&image, target, 3).ok().map(at),
                 }),
             );
+            let link_opener = locate_link_opener(&image)
+                .ok()
+                .flatten()
+                .and_then(|target| x86_entry(&image, target, 6).ok());
+            pins.pin("link_opener", link_opener.map(at));
+            if let (Some(open_target), Some(link_opener)) = (open_target, link_opener) {
+                assert_ne!(open_target, link_opener);
+            }
         }
     }
 }

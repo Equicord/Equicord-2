@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::{Mnemonic, OpKind, Register};
 
-use super::locate::{OUTSIDE_CALLS, external_callees_of, functions_referencing, read_u32, x86_code, x86_entry};
+use super::locate::{OUTSIDE_CALLS, functions_referencing, read_u32, x86_code, x86_entry};
 use crate::api::settings_model;
 use crate::utils::arguments::{self, Abi};
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::Hook;
-use crate::utils::image::{Image, Slots};
+use crate::utils::image::{Callees, Image, Slots};
 
 static NO_MOSAIC_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static NO_MOSAIC_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -37,7 +37,6 @@ struct MosaicCol {
     idx_ptr: *mut usize,
     idx_len: usize,
     width: f32,
-    _pad: u32,
 }
 
 #[repr(C)]
@@ -48,13 +47,28 @@ struct MosaicRow {
     cols_len: usize,
     height: f32,
     flag: u8,
-    _pad: [u8; 3],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostCall {
     Alloc,
     Dealloc,
+}
+
+#[derive(Clone, Copy)]
+enum Continuation {
+    Trap,
+    PointerCheck,
+    Other,
+}
+
+fn host_call(args: [Option<usize>; 3], next: Continuation) -> Option<HostCall> {
+    match (args, next) {
+        (_, Continuation::Trap) => None,
+        ([_, Some(_), Some(ALIGN)], _) => Some(HostCall::Dealloc),
+        ([Some(_), Some(ALIGN), _], Continuation::PointerCheck) => Some(HostCall::Alloc),
+        _ => None,
+    }
 }
 
 fn x86_host_calls(image: &Image, abi: Abi, start: usize, end: usize) -> Vec<(HostCall, usize)> {
@@ -65,7 +79,9 @@ fn x86_host_calls(image: &Image, abi: Abi, start: usize, end: usize) -> Vec<(Hos
     let mut known: BTreeMap<Register, u64> = BTreeMap::new();
     let mut pushed = None;
     let mut out = Vec::new();
-    for ins in x86_code(image, start, end) {
+    let body = x86_code(image, start, end);
+    for pair in body.windows(2) {
+        let (ins, next) = (&pair[0], &pair[1]);
         let written =
             (ins.op_count() > 0 && ins.op0_kind() == OpKind::Register).then(|| ins.op0_register().full_register());
         match ins.mnemonic() {
@@ -98,14 +114,18 @@ fn x86_host_calls(image: &Image, abi: Abi, start: usize, end: usize) -> Vec<(Hos
                 }
             }
             Mnemonic::Call => {
-                let target = image.branch_target(&ins, Slots::InImage);
-                let value = |reg: Register| known.get(&reg).copied();
-                if let Some(target) = target {
-                    if value(args[0]) == Some(ALIGN as u64) && value(args[1]).is_some() {
-                        out.push((HostCall::Alloc, target));
-                    } else if value(args[2]) == Some(ALIGN as u64) && value(args[1]).is_some() {
-                        out.push((HostCall::Dealloc, target));
+                let values = args.map(|reg| known.get(&reg).copied().map(|v| v as usize));
+                let continuation = match next.mnemonic() {
+                    Mnemonic::Ud2 | Mnemonic::Int3 => Continuation::Trap,
+                    Mnemonic::Test if next.op0_register() == Register::RAX && next.op1_register() == Register::RAX => {
+                        Continuation::PointerCheck
                     }
+                    _ => Continuation::Other,
+                };
+                if let Some(kind) = host_call(values, continuation)
+                    && let Some(target) = image.branch_target(ins, Slots::InImage)
+                {
+                    out.push((kind, target));
                 }
                 known.clear();
             }
@@ -120,25 +140,44 @@ fn x86_host_calls(image: &Image, abi: Abi, start: usize, end: usize) -> Vec<(Hos
     out
 }
 
-fn arm64_host_call(image: &Image, thunk: usize) -> Option<(HostCall, usize)> {
-    let mut known = BTreeMap::new();
+fn arm64_host_call(image: &Image, site: usize, thunk: usize) -> Option<(HostCall, usize)> {
+    let decode = |pc| Some(arm64::decode(read_u32(image, pc)?, pc));
+    if !matches!(decode(site)?, Ins::Bl(_)) {
+        return None;
+    }
+    let next = match decode(site + 4)? {
+        Ins::Brk | Ins::Udf => Continuation::Trap,
+        Ins::Cbz { rt: 0, .. } => Continuation::PointerCheck,
+        _ => Continuation::Other,
+    };
+    let mut direct = [None; 3];
+    for offset in [4, 8, 12] {
+        let Some(Ins::Mov { rd, imm }) = site.checked_sub(offset).and_then(decode) else {
+            break;
+        };
+        if let Some(arg) = direct.get_mut(rd as usize) {
+            arg.get_or_insert(imm as usize);
+        }
+    }
+    if let Some(kind) = host_call(direct, next) {
+        return Some((kind, thunk));
+    }
+    let mut known = [None; 3];
     let mut pc = thunk;
     for _ in 0..6 {
-        match arm64::decode(read_u32(image, pc)?, pc) {
+        match decode(pc)? {
             Ins::B(target) => {
-                let value = |reg: u8| known.get(&reg).copied();
-                if value(0) == Some(ALIGN) && value(1).is_some() {
-                    return Some((HostCall::Alloc, target));
-                }
-                if value(2) == Some(ALIGN) && value(1).is_some() {
-                    return Some((HostCall::Dealloc, target));
+                if let Some(kind) = host_call(known, next) {
+                    return Some((kind, target));
                 }
                 pc = target;
                 continue;
             }
-            Ins::Load { rt, rn, .. } if rt == rn => {}
+            Ins::Load { rt, rn, .. } if rt == rn && rt >= 3 => {}
             Ins::Mov { rd, imm } if imm <= u16::MAX as u64 => {
-                known.insert(rd, imm as usize);
+                if let Some(arg) = known.get_mut(rd as usize) {
+                    *arg = Some(imm as usize);
+                }
             }
             Ins::Nop => {}
             _ => return None,
@@ -213,9 +252,11 @@ pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
         .function_bounds(layout_mosaic)
         .ok_or("layout_mosaic has no bounds")?;
     let calls: Vec<(HostCall, usize)> = if image.arm64 {
-        external_callees_of(image, layout_mosaic)
+        image
+            .branches_of(layout_mosaic, Callees::OUTSIDE_DIRECT)
             .into_iter()
-            .filter_map(|thunk| arm64_host_call(image, thunk))
+            .filter(|&(site, _)| site + 4 < end)
+            .filter_map(|(site, thunk)| arm64_host_call(image, site, thunk))
             .collect()
     } else {
         let abi = arguments::abi(image).map_err(|refusal| refusal.describe("layout_mosaic"))?;
@@ -250,6 +291,9 @@ pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
         ));
     };
 
+    if host_alloc == host_dealloc {
+        return Err("NoMosaic host alloc and dealloc share a target".to_owned());
+    }
     Ok(NoMosaicTargets {
         layout_mosaic: x86_entry(image, layout_mosaic, 4)?,
         host_alloc,
@@ -277,13 +321,13 @@ fn single_rows(
         return false;
     }
 
-    // SAFETY: both were read from layout_mosaic's own calls to Phoenix's allocator, (align, size) and (ptr, size, align).
+    // SAFETY: layout_mosaic calls Phoenix's allocator with (size, align) and frees with (ptr, size, align).
     let host_alloc: extern "C-unwind" fn(usize, usize) -> *mut u8 = unsafe { std::mem::transmute(alloc_addr) };
     // SAFETY: as above.
     let host_dealloc: extern "C-unwind" fn(*mut u8, usize, usize) = unsafe { std::mem::transmute(dealloc_addr) };
     let row_size = core::mem::size_of::<MosaicRow>();
     let out_bytes = len * row_size;
-    let out_ptr = host_alloc(ALIGN, out_bytes) as *mut MosaicRow;
+    let out_ptr = host_alloc(out_bytes, ALIGN) as *mut MosaicRow;
     if out_ptr.is_null() {
         return false;
     }
@@ -427,6 +471,47 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win64_distinguishes_allocations_from_error_handlers_and_cleanup() {
+        // ASM: mov ecx, size; mov edx, align; call; test rax, rax.
+        let code: &[u8] = &[
+            0xb9, 32, 0, 0, 0, 0xba, 8, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0x48, 0x85, 0xc0,
+            // ASM: handle_alloc_error(8, 32); ud2.
+            0xb9, 8, 0, 0, 0, 0xba, 32, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0x0f, 0x0b,
+            // ASM: handle_alloc_error(8, 8); nop; int3.
+            0xb9, 8, 0, 0, 0, 0xba, 8, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0x90, 0xcc,
+            // ASM: mov edx, 8; mov r8d, 8; call; ret.
+            0xba, 8, 0, 0, 0, 0x41, 0xb8, 8, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        let base = code.as_ptr() as usize;
+        let image = Image::new(base, code.len());
+        assert_eq!(
+            x86_host_calls(&image, Abi::Win64, base, base + code.len()),
+            [(HostCall::Alloc, base + 15), (HostCall::Dealloc, base + 68)]
+        );
+    }
+
+    #[test]
+    fn arm64_checks_the_continuation_of_the_call_not_the_tail_branch() {
+        // ASM: bl thunk; cbz x0, ...; bl thunk; brk; thunk: mov w0, 32; mov w1, 8; b allocator.
+        let code = [
+            0x94000004u32,
+            0xb4000000,
+            0x94000002,
+            0xd4200000,
+            0x52800400,
+            0x52800101,
+            0x14000001,
+        ];
+        let base = code.as_ptr() as usize;
+        let image = Image::new(base, std::mem::size_of_val(&code));
+        assert_eq!(
+            arm64_host_call(&image, base, base + 16),
+            Some((HostCall::Alloc, base + 28))
+        );
+        assert_eq!(arm64_host_call(&image, base + 8, base + 16), None);
+    }
 
     #[test]
     fn locates_the_sites() {

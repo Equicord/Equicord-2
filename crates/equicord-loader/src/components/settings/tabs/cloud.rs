@@ -793,19 +793,81 @@ fn edit_url(_: &'static str, text: &str) {
     }
 }
 
-fn paste_url(_: &'static str) {
+fn with_clipboard(then: fn(String)) {
     if let Some(text) = Gpui.clipboard_text().filter(|s| !s.trim().is_empty()) {
-        edit_url(URL, &text);
+        then(text);
         return;
     }
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         if let Some(text) = plugins::natives::call("readClipboard", &json!([]))
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .filter(|s| !s.trim().is_empty())
         {
-            edit_url(URL, &text);
+            then(text);
         }
+    });
+}
+
+fn paste_url(_: &'static str) {
+    with_clipboard(|text| edit_url(URL, &text));
+}
+
+// The secret on the callback page a browser shows when the redirect was not
+// caught, as the whole {"secret": ...} answer or on its own.
+fn pasted_secret(text: &str) -> Option<String> {
+    let text = text.trim();
+    if let Ok(answer) = serde_json::from_str::<Value>(text) {
+        return answer["secret"]
+            .as_str()
+            .map(str::trim)
+            .filter(|secret| !secret.is_empty())
+            .map(str::to_owned);
+    }
+    let bare = (8..=512).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-+/=".contains(&byte));
+    bare.then(|| text.to_owned())
+}
+
+fn paste_secret(_: &'static str) {
+    with_clipboard(|text| {
+        let Some(secret) = pasted_secret(&text) else {
+            return report("Setup failed, the clipboard holds no cloud secret.".to_owned());
+        };
+        if !begin() {
+            return;
+        }
+        let setup = SETUP.load(Ordering::Acquire);
+        me(move |id| {
+            if SETUP.load(Ordering::Acquire) != setup {
+                return finish();
+            }
+            let base = base();
+            let auth = encode(format!("{secret}:{id}").as_bytes());
+            let probe = json!({
+                "method": "GET",
+                "path": format!("{base}/v1/settings"),
+                "headers": { "Authorization": auth, "Accept": "application/octet-stream" },
+            });
+            rest::external(&probe, move |result| match result {
+                Ok(response) if matches!(response.status, 200..300 | 304 | 404) => {
+                    if SETUP.load(Ordering::Acquire) != setup {
+                        return finish();
+                    }
+                    if !save(|state| state["secrets"][format!("{base}:{id}")] = Value::from(secret)) {
+                        return report("Setup failed, the cloud secret could not be saved.".to_owned());
+                    }
+                    connect(setup);
+                }
+                Ok(response) if response.status == 401 => {
+                    report("Setup failed, the cloud refused that secret.".to_owned())
+                }
+                Ok(response) => report(format!("Setup failed, the cloud returned status {}.", response.status)),
+                Err(err) => report(format!("Could not reach the cloud: {err}")),
+            });
+        });
     });
 }
 
@@ -1389,7 +1451,29 @@ pub fn render(g: &Gpui) -> Div {
         !authenticated || busy,
         reauthorize,
     );
+    if !authenticated {
+        row = g.button_for_with(
+            row,
+            "cloud-secret-paste",
+            "Paste Secret",
+            SECONDARY,
+            SMALL,
+            busy,
+            paste_secret,
+        );
+    }
     page = g.child(page, row);
+    if !authenticated {
+        page = g.child(
+            page,
+            g.text(
+                "If authorization opens in your browser and shows a secret, copy it and paste it here.",
+                14.0,
+                0.0,
+                MUTED,
+            ),
+        );
+    }
     if INVALID.load(Ordering::Relaxed) || current_origin.is_none() {
         page = g.child(page, g.text("Invalid URL", 14.0, 0.0, RED));
     }
@@ -1574,6 +1658,21 @@ mod tests {
         assert!(super::take_redirect(&format!("{redirect}?code=1")));
         crate::api::rest::clear_test_mock();
         assert_eq!(secret(), "made-up-secret");
+    }
+
+    #[test]
+    fn a_pasted_secret_reads_the_callback_answer_or_the_secret_alone() {
+        assert_eq!(
+            super::pasted_secret(r#"{"secret":"made-up-secret"}"#).as_deref(),
+            Some("made-up-secret")
+        );
+        assert_eq!(
+            super::pasted_secret("  made-up-secret\n").as_deref(),
+            Some("made-up-secret")
+        );
+        for other in ["", r#"{"secret":""}"#, r#"{"error":"no"}"#, "two words here"] {
+            assert_eq!(super::pasted_secret(other), None, "{other}");
+        }
     }
 
     #[test]

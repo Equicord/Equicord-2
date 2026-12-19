@@ -1,4 +1,7 @@
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use iced_x86::{Code, Mnemonic};
 
@@ -274,6 +277,16 @@ fn changed(path: &str) {
 }
 
 pub fn install(image: &Image) -> String {
+    if let Some(target) = emoji_rows(image) {
+        // SAFETY: the category builder takes the three arguments forwarded by filter_rows.
+        if let Err(error) =
+            unsafe { crate::utils::hook::Hook::install(target, filter_rows as *const () as usize, &EMOJI_ROWS) }
+        {
+            crate::log(&format!("Declutter: emoji rows {error}"));
+        }
+    } else {
+        crate::log("Declutter: emoji rows unavailable");
+    }
     fn register<T>(slot: &OnceLock<T>, site: Option<T>, name: &str) {
         if let Some(site) = site {
             let _ = slot.set(site);
@@ -291,4 +304,101 @@ pub fn install(image: &Image) -> String {
     }
     settings_model::on_change(changed);
     "Declutter: registered visibility settings".into()
+}
+
+static EMOJI_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+fn emoji_rows(image: &Image) -> Option<usize> {
+    let mut found = std::collections::BTreeSet::new();
+    for picker in functions_referencing(image, b"premium emoji") {
+        for target in image.callees(picker, Callees::CALLS) {
+            let Some((_, end)) = image.function_bounds(target) else {
+                continue;
+            };
+            let code = x86_code(image, target, end.min(target + 1024));
+            if code.windows(3).any(|w| {
+                w[0].code() == Code::Mov_r64_rm64
+                    && w[0].memory_base() == iced_x86::Register::RDX
+                    && w[0].memory_displacement64() == 8
+                    && w[1].code() == Code::Mov_r64_rm64
+                    && w[1].memory_base() == iced_x86::Register::RDX
+                    && w[1].memory_displacement64() == 16
+                    && w[2].code() == Code::Imul_r64_rm64_imm8
+                    && w[2].immediate8() == 120
+            }) && code
+                .iter()
+                .any(|i| i.code() == Code::Mov_rm64_r64 && i.memory_displacement64() == 96)
+                && code
+                    .iter()
+                    .any(|i| i.mnemonic() == Mnemonic::Lea && i.memory_displacement64() == 32)
+            {
+                if let Err(e) = crate::utils::arguments::forwards(image, target, 3) {
+                    crate::log(&e.describe("Declutter: picker"));
+                    continue;
+                }
+                found.insert(target);
+            }
+        }
+    }
+    (found.len() == 1).then(|| *found.first().unwrap())
+}
+
+type Rows = unsafe extern "C-unwind" fn(usize, *const usize, usize) -> usize;
+
+unsafe extern "C-unwind" fn filter_rows(out: usize, model: *const usize, query: usize) -> usize {
+    // SAFETY: the verified picker helper borrows its input and returns the new model through out.
+    let original: Rows = unsafe { std::mem::transmute(EMOJI_ROWS.load(Ordering::Acquire)) };
+    if !settings_model::get_or("plugins.Declutter.enabled", false)
+        || !settings_model::get_or("plugins.Declutter.removeUnavailableEmojiPicker", true)
+    {
+        return unsafe { original(out, model, query) };
+    }
+    // Keep category indices stable. The rail and grid both refer to the same table.
+    type Row = [std::mem::MaybeUninit<usize>; 4];
+    // SAFETY: the builder reads two Vec headers followed by four words. Rows
+    // are borrowed for this call only. Phoenix clones the entries it retains.
+    unsafe {
+        let categories = model.add(1).read() as *const u8;
+        let count = model.add(2).read();
+        let rows = model.add(4).read() as *const Row;
+        let len = model.add(5).read();
+        if count == 0 || len == 0 || count > 4096 || len > 100_000 {
+            return original(out, model, query);
+        }
+        let locked = |i: usize| {
+            let category = categories.add(i * 120);
+            category.add(113).read() == 3 && category.add(112).read() == 1
+        };
+        if !(0..count).any(locked) {
+            return original(out, model, query);
+        }
+        let mut visible = Vec::new();
+        for row in std::slice::from_raw_parts(rows, len) {
+            // The header stores its index in word 1, a content row after its Vec.
+            let header = (row[0].assume_init() as isize) < 0;
+            let index = row[if header { 1 } else { 3 }].assume_init();
+            if index >= count {
+                return original(out, model, query);
+            }
+            if !locked(index) {
+                visible.push(*row);
+            }
+        }
+        // Phoenix inserts a divider at the boundary of each locked group, even
+        // for empty sections. Omit those boundaries in the temporary layout only.
+        type Category = [std::mem::MaybeUninit<usize>; 15];
+        let mut layout = std::slice::from_raw_parts(categories.cast::<Category>(), count).to_vec();
+        for (index, section) in layout.iter_mut().enumerate() {
+            if locked(index) {
+                section.as_mut_ptr().cast::<u8>().add(112).write(0);
+            }
+        }
+        let mut view = model.cast::<[std::mem::MaybeUninit<usize>; 10]>().read();
+        view[0].write(layout.capacity());
+        view[1].write(layout.as_ptr() as usize);
+        view[3].write(visible.capacity());
+        view[4].write(visible.as_ptr() as usize);
+        view[5].write(visible.len());
+        original(out, view.as_ptr().cast(), query)
+    }
 }

@@ -47,6 +47,7 @@ struct Element {
     inline: Variables,
     state: State,
     prepaint_hover: Option<bool>,
+    last_child_hover: bool,
     pointer_events: Option<bool>,
     own: bool,
 }
@@ -57,7 +58,11 @@ impl Drop for ElementScope {
     fn drop(&mut self) {
         if self.0 {
             ANCESTORS.with_borrow_mut(|ancestors| {
-                ancestors.pop();
+                if let Some(child) = ancestors.pop()
+                    && let Some(parent) = ancestors.last_mut()
+                {
+                    parent.last_child_hover = child.id == "mana-tracked-hover";
+                }
             });
         }
     }
@@ -166,6 +171,7 @@ pub(super) fn enter(identity: usize, id: &str) -> ElementScope {
             inline,
             state: State::default(),
             prepaint_hover: None,
+            last_child_hover: false,
             pointer_events: None,
             own: super::surface_refs::is_own(identity),
         })
@@ -1025,6 +1031,7 @@ pub(super) unsafe fn placement(
     let mut origin = None;
     let mut timing = Timing::default();
     let mut fixed = false;
+    apply(identity, id, state, |property, value| {
     let mut insets = FixedInsets::default();
     let mut fill = None;
     apply(identity, id, state, |property, value| match value {
@@ -1075,6 +1082,7 @@ pub(super) fn layer_priority(id: &str) -> Option<usize> {
         return None;
     }
     let mut fixed = false;
+    apply(identity, id, state, |property, value| {
     let mut index = None;
     apply(0, id, State::default(), |property, value| match value {
         style::Value::Fixed => fixed = true,
@@ -1099,6 +1107,18 @@ pub(super) fn apply(identity: usize, id: &str, state: State, mut apply: impl FnM
     }
     crate::plugin_api::surface_classes::visit_style(id, |attributes, styles| {
         let inline = inline_variables(styles);
+        let mut attributes = attributes;
+        // Mana renders a hover target and its visible content as adjacent siblings.
+        if id == "el"
+            && ANCESTORS.with_borrow(|path| {
+                path.iter()
+                    .rev()
+                    .find(|node| node.identity != identity)
+                    .is_some_and(|parent| parent.last_child_hover)
+            })
+        {
+            attributes.insert("data-native-hover-content".into(), String::new());
+        }
         let attributes = if account_reopens_sidebar(&attributes) {
             let mut attributes = attributes;
             attributes.insert("data-vc-collapsible-ui-interaction-expanded".into(), String::new());
@@ -1455,6 +1475,7 @@ fn selector_ancestry_keeps_child_boundaries_and_considers_farther_matches() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        last_child_hover: false,
         pointer_events: None,
         own: false,
     };
@@ -1515,6 +1536,7 @@ fn hover_rules_require_native_hover_on_the_selected_element() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        last_child_hover: false,
         pointer_events: None,
         own: false,
     }];
@@ -1572,6 +1594,7 @@ fn surface_css_custom_properties_follow_their_declaring_surface() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        last_child_hover: false,
         pointer_events: None,
         own: false,
     }];
@@ -1619,6 +1642,7 @@ fn surface_css_focus_within_composes_with_hover_and_selector_lists() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        last_child_hover: false,
         pointer_events: None,
         own: false,
     }];
@@ -1699,6 +1723,7 @@ fn surface_css_inline_custom_properties_cascade_across_providers_and_children() 
             inline,
             state: State::default(),
             prepaint_hover: None,
+            last_child_hover: false,
             pointer_events: None,
             own: false,
         }];
@@ -1841,6 +1866,7 @@ fn surface_pointer_events_inherit_and_explicit_auto_restores_hit_testing() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        last_child_hover: false,
         pointer_events: None,
         own: false,
     };
@@ -1943,6 +1969,7 @@ fn surface_css_names_elements_by_id_without_plugin_attributes() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        last_child_hover: false,
         pointer_events: None,
         own: false,
     }];

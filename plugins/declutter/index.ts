@@ -1,4 +1,6 @@
 import { definePluginSettings } from "@api/Settings";
+import { UserStore } from "@api/Stores";
+import { registerStyle } from "@api/Styles";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { getDebugInfo } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -60,7 +62,8 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Remove clan tags.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeDisplayNameStyles: {
         type: OptionType.BOOLEAN,
@@ -72,7 +75,8 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Always show username instead of status.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     accessibilityNotice: {
         type: OptionType.COMPONENT,
@@ -93,27 +97,31 @@ const settings = definePluginSettings({
     },
     removeShopAboveDms: {
         type: OptionType.BOOLEAN,
-        description: "Remove shops above DMs list.",
+        description: "Hide Nitro and Shop above the DM list.",
         default: false,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeQuestsAboveDms: {
         type: OptionType.BOOLEAN,
         description: "Remove quests above DMs list.",
         default: false,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeLibraryAboveDms: {
         type: OptionType.BOOLEAN,
         description: "Remove library above DMs list.",
         default: false,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeFamilyCenterAboveDms: {
         type: OptionType.BOOLEAN,
         description: "Remove family center above DMs list.",
         default: false,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     miscHeader: {
         type: OptionType.COMPONENT,
@@ -130,13 +138,14 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Remove billing settings.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
     },
     removeGiftButton: {
         type: OptionType.BOOLEAN,
         description: "Remove gift button.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeUnavailableEmojiPicker: {
         type: OptionType.BOOLEAN,
@@ -148,7 +157,8 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Remove menus next to mute and deafen buttons.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeButtonTooltips: {
         type: OptionType.BOOLEAN,
@@ -160,19 +170,22 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Remove badges from the account popout.",
         default: false,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeAccountPopoutOrbs: {
         type: OptionType.BOOLEAN,
         description: "Remove orbs from the account popout.",
         default: false,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeInvisibleWarning: {
         type: OptionType.BOOLEAN,
         description: "Remove the invisible status warning from the account popout.",
         default: false,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
 });
 
@@ -197,16 +210,6 @@ function declutterUser(user: any): boolean {
         }
         if (user.collectibles?.profile_frame) {
             user.collectibles = { ...user.collectibles, profile_frame: null };
-            changed = true;
-        }
-    }
-    if (settings.store.removeClanTag) {
-        if (user.clan) {
-            user.clan = null;
-            changed = true;
-        }
-        if (user.primary_guild) {
-            user.primary_guild = null;
             changed = true;
         }
     }
@@ -333,6 +336,40 @@ function declutterPayload(data: any, event: string): boolean {
     return false;
 }
 
+let removeStyle: (() => void) | undefined;
+
+function updateStyles() {
+    const options = settings.store;
+    const hidden = [
+        options.removeClanTag && "#dm-tag, #friend-tag, #mf-tag",
+        options.removeShopAboveDms && "#dm-nitro-row, #dm-shop-row, #dm-shop-row-item",
+        options.removeQuestsAboveDms && "#dm-quests",
+        options.removeLibraryAboveDms && "#dm-library-link",
+        options.removeFamilyCenterAboveDms && "#dm-family-center-link",
+        options.removeInvisibleWarning && "#acct-status-caution",
+        options.removeAudioMenus && "#mute-chevron, #deafen-chevron",
+        options.removeAccountPopoutBadges && options.removeAccountPopoutOrbs && "#account-inventory-menu",
+        options.removeAccountPopoutBadges && "#account-badges-list-item",
+        options.removeAccountPopoutOrbs && "#account-orbs-list-item",
+    ].filter(Boolean);
+    removeStyle?.();
+    const rules = hidden.length ? [hidden.join(", ") + " { display: none; }"] : [];
+    // Keep native layout nodes mounted. Removing the gift node breaks composer prepaint.
+    const collapsed = "{ opacity: 0; width: 0px; max-width: 0px; pointer-events: none; }";
+    if (options.removeGiftButton) rules.push("#composer-scroller > * > * > * > * > #mana-node " + collapsed);
+    if (options.removeClanTag) {
+        rules.push("#member-tag, #profile-tag " + collapsed);
+        for (const parent of ["#msg", "#profile-modal #el > * >"]) {
+            rules.push(`${parent} #mana-tracked-hover, ${parent} #el[data-native-hover-content] ` + collapsed);
+        }
+    }
+    if (options.alwaysShowUsername) {
+        const username = UserStore.getCurrentUser()?.username;
+        if (username) rules.push(`#account-trigger #mana-node { content: ${JSON.stringify(username)}; }`);
+    }
+    removeStyle = rules.length ? registerStyle("declutter", rules.join("\n")) : undefined;
+}
+
 definePlugin({
     name: "Declutter",
     description: "Cleans up Discord by removing non-essential UI elements like profile effects, shop tabs, boosts, and more.",
@@ -345,10 +382,13 @@ definePlugin({
         if (decorActive && settings.store.removeAvatarDecoration) {
             settings.store.removeAvatarDecoration = false;
         }
+        updateStyles();
     },
 
     stop() {
         decorActive = false;
+        removeStyle?.();
+        removeStyle = undefined;
     },
 
     gatewayBefore: {
@@ -364,5 +404,10 @@ definePlugin({
         GUILD_MEMBER_LIST_UPDATE(data) { if (declutterPayload(data, "GUILD_MEMBER_LIST_UPDATE")) return data; },
         USER_UPDATE(data) { if (declutterPayload(data, "USER_UPDATE")) return data; },
         PRESENCE_UPDATE(data) { if (declutterPayload(data, "PRESENCE_UPDATE")) return data; },
+    },
+
+    gateway: {
+        READY: updateStyles,
+        USER_UPDATE: updateStyles,
     },
 });

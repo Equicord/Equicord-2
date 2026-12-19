@@ -73,9 +73,9 @@ const settings = definePluginSettings({
     },
     removeDisplayNameStyles: {
         type: OptionType.BOOLEAN,
-        description: "Remove animated/styled display names in the member list.",
+        description: "Hide custom display name fonts, effects and colours across Discord.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
     },
     alwaysShowUsername: {
         type: OptionType.BOOLEAN,
@@ -195,107 +195,6 @@ const settings = definePluginSettings({
     },
 });
 
-function declutterUser(user: any): boolean {
-    if (!user || typeof user !== "object") return false;
-    let changed = false;
-
-    if (settings.store.removeDisplayNameStyles && user.display_name_styles) {
-        user.display_name_styles = null;
-        changed = true;
-    }
-    return changed;
-}
-
-function declutterMember(member: any): boolean {
-    if (!member || typeof member !== "object") return false;
-    let changed = false;
-    if (member.user && declutterUser(member.user)) changed = true;
-    if (settings.store.removeDisplayNameStyles && member.display_name_styles) {
-        member.display_name_styles = null;
-        changed = true;
-    }
-    return changed;
-}
-
-function declutterGuild(guild: any): boolean {
-    if (!guild || typeof guild !== "object") return false;
-    let changed = false;
-    if (Array.isArray(guild.members)) {
-        for (const m of guild.members) {
-            if (declutterMember(m)) changed = true;
-        }
-    }
-    return changed;
-}
-
-function declutterPayload(data: any, event: string): boolean {
-    if (!data || typeof data !== "object") return false;
-    let changed = false;
-
-    if (event === "READY") {
-        if (declutterUser(data.user)) changed = true;
-        if (Array.isArray(data.users)) {
-            for (const u of data.users) if (declutterUser(u)) changed = true;
-        }
-        if (Array.isArray(data.guilds)) {
-            for (const g of data.guilds) if (declutterGuild(g)) changed = true;
-        }
-        return changed;
-    }
-
-    if (event === "GUILD_CREATE" || event === "GUILD_UPDATE") {
-        return declutterGuild(data);
-    }
-
-    if (event === "MESSAGE_CREATE" || event === "MESSAGE_UPDATE") {
-        if (declutterUser(data.author)) changed = true;
-        if (declutterMember(data.member)) changed = true;
-        if (Array.isArray(data.mentions)) {
-            for (const u of data.mentions) if (declutterUser(u)) changed = true;
-        }
-        return changed;
-    }
-
-    if (event === "GUILD_MEMBER_ADD" || event === "GUILD_MEMBER_UPDATE") {
-        return declutterMember(data);
-    }
-
-    if (event === "GUILD_MEMBERS_CHUNK" && Array.isArray(data.members)) {
-        for (const m of data.members) if (declutterMember(m)) changed = true;
-        return changed;
-    }
-
-    if (event === "READY_SUPPLEMENTAL") {
-        if (Array.isArray(data.merged_members)) {
-            for (const list of data.merged_members) {
-                if (Array.isArray(list)) {
-                    for (const m of list) if (declutterMember(m)) changed = true;
-                }
-            }
-        }
-        return changed;
-    }
-
-    if (event === "GUILD_MEMBER_LIST_UPDATE" && Array.isArray(data.ops)) {
-        for (const op of data.ops) {
-            if (op?.item?.member && declutterMember(op.item.member)) changed = true;
-            if (Array.isArray(op?.items)) {
-                for (const item of op.items) {
-                    if (item?.member && declutterMember(item.member)) changed = true;
-                }
-            }
-        }
-        return changed;
-    }
-
-    if (event === "USER_UPDATE" || event === "PRESENCE_UPDATE") {
-        if (declutterUser(data.user ?? data)) changed = true;
-        return changed;
-    }
-
-    return false;
-}
-
 let removeStyle: (() => void) | undefined;
 
 function updateStyles() {
@@ -355,21 +254,6 @@ definePlugin({
     stop() {
         removeStyle?.();
         removeStyle = undefined;
-    },
-
-    gatewayBefore: {
-        READY(data) { if (declutterPayload(data, "READY")) return data; },
-        READY_SUPPLEMENTAL(data) { if (declutterPayload(data, "READY_SUPPLEMENTAL")) return data; },
-        GUILD_CREATE(data) { if (declutterPayload(data, "GUILD_CREATE")) return data; },
-        GUILD_UPDATE(data) { if (declutterPayload(data, "GUILD_UPDATE")) return data; },
-        MESSAGE_CREATE(data) { if (declutterPayload(data, "MESSAGE_CREATE")) return data; },
-        MESSAGE_UPDATE(data) { if (declutterPayload(data, "MESSAGE_UPDATE")) return data; },
-        GUILD_MEMBER_ADD(data) { if (declutterPayload(data, "GUILD_MEMBER_ADD")) return data; },
-        GUILD_MEMBER_UPDATE(data) { if (declutterPayload(data, "GUILD_MEMBER_UPDATE")) return data; },
-        GUILD_MEMBERS_CHUNK(data) { if (declutterPayload(data, "GUILD_MEMBERS_CHUNK")) return data; },
-        GUILD_MEMBER_LIST_UPDATE(data) { if (declutterPayload(data, "GUILD_MEMBER_LIST_UPDATE")) return data; },
-        USER_UPDATE(data) { if (declutterPayload(data, "USER_UPDATE")) return data; },
-        PRESENCE_UPDATE(data) { if (declutterPayload(data, "PRESENCE_UPDATE")) return data; },
     },
 
     gateway: {

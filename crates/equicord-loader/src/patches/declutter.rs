@@ -277,6 +277,17 @@ fn changed(path: &str) {
 }
 
 pub fn install(image: &Image) -> String {
+    if let Some((target, field)) = name_preference(image) {
+        let _ = NAME_FIELD.set(field);
+        // SAFETY: the preference callback takes an output buffer and the app.
+        if let Err(e) = unsafe {
+            crate::utils::hook::Hook::install(target, name_preferences as *const () as usize, &NAME_PREFERENCE)
+        } {
+            crate::log(&format!("Declutter: preference {e}"));
+        }
+    } else {
+        crate::log("Declutter: preference not found");
+    }
     if let Some(target) = emoji_rows(image) {
         // SAFETY: the category builder takes the three arguments forwarded by filter_rows.
         if let Err(error) =
@@ -401,4 +412,68 @@ unsafe extern "C-unwind" fn filter_rows(out: usize, model: *const usize, query: 
         view[5].write(visible.len());
         original(out, view.as_ptr().cast(), query)
     }
+}
+
+// The profile's styled name builder falls back to plain text for missing
+// cosmetics, disabled name styles or reduced motion. The profile also reads
+// the same accessibility snapshot directly. Require both paths to agree.
+fn name_preference(image: &Image) -> Option<(usize, usize)> {
+    let mut matches = std::collections::BTreeSet::new();
+    for profile in functions_referencing(image, b"profile-tagprofile-tag-select") {
+        let calls = image.callees(profile, Callees::CALLS);
+        for &builder in &calls {
+            let Some((_, end)) = image.function_bounds(builder) else {
+                continue;
+            };
+            let code = x86_code(image, builder, end.min(builder + 256));
+            for w in code.windows(5) {
+                if w[0].code() != Code::Call_rel32_64
+                    || !calls.contains(&(w[0].near_branch_target() as usize))
+                    || w[1].code() != Code::Cmp_rm8_imm8
+                    || w[1].immediate8() != 1
+                    || w[2].mnemonic() != Mnemonic::Jne
+                    || w[3].code() != Code::Cmp_rm8_imm8
+                    || w[3].immediate8() != 0
+                    || w[4].mnemonic() != Mnemonic::Jne
+                    || w[2].near_branch_target() != w[4].near_branch_target()
+                {
+                    continue;
+                }
+                let offset = w[1].memory_displacement64() as usize;
+                let target = w[0].near_branch_target() as usize;
+                if offset < 16
+                    && code.windows(2).any(|p| {
+                        p[0].code() == Code::Cmp_rm64_imm8
+                            && p[0].immediate8() == 255
+                            && p[1].mnemonic() == Mnemonic::Je
+                            && p[1].near_branch_target() == w[2].near_branch_target()
+                    })
+                    && crate::utils::arguments::forwards(image, target, 2).is_ok()
+                {
+                    matches.insert((target, offset));
+                }
+            }
+        }
+    }
+    (matches.len() == 1).then(|| *matches.first().unwrap())
+}
+
+static NAME_PREFERENCE: AtomicUsize = AtomicUsize::new(0);
+static NAME_FIELD: OnceLock<usize> = OnceLock::new();
+
+unsafe extern "C-unwind" fn name_preferences(out: *mut u8, app: usize) -> *mut u8 {
+    type Preferences = unsafe extern "C-unwind" fn(*mut u8, usize) -> *mut u8;
+    // SAFETY: the builder receives a caller-owned accessibility snapshot.
+    let original: Preferences = unsafe { std::mem::transmute(NAME_PREFERENCE.load(Ordering::Acquire)) };
+    let result = unsafe { original(out, app) };
+    if result == out
+        && !out.is_null()
+        && let Some(&field) = NAME_FIELD.get()
+        && settings_model::get_or("plugins.Declutter.enabled", false)
+        && settings_model::get_or("plugins.Declutter.removeDisplayNameStyles", true)
+    {
+        // SAFETY: only the byte checked by the name renderer changes, never the stored preference.
+        unsafe { out.add(field).write(0) };
+    }
+    result
 }

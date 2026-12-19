@@ -6,6 +6,41 @@ use super::locate::{functions_referencing, x86_code};
 use crate::api::settings_model;
 use crate::utils::image::{Callees, Image};
 
+static BOOST_GOAL: OnceLock<usize> = OnceLock::new();
+
+// The channel list tests the optional boost goal before appending its row and key.
+// Require the skip branch to span that key but not the following actions divider.
+fn boost_goal(image: &Image) -> Option<usize> {
+    let mut sites = Vec::new();
+    for label in image.find(b"boost-goaldivider-actions") {
+        for key in image.lea_refs(label) {
+            let Some(start) = image.function_start(key) else {
+                continue;
+            };
+            let Some(divider) = image
+                .lea_refs(label + b"boost-goal".len())
+                .into_iter()
+                .filter(|&at| at > key && image.function_start(at) == Some(start))
+                .min()
+            else {
+                continue;
+            };
+            for pair in x86_code(image, start, key).windows(2) {
+                let [test, skip] = pair else { continue };
+                if test.code() == Code::Test_rm8_imm8
+                    && test.immediate8() == 1
+                    && skip.mnemonic() == Mnemonic::Je
+                    && (key + 1..divider).contains(&(skip.near_branch_target() as usize))
+                {
+                    sites.push(test.next_ip() as usize - 1);
+                }
+            }
+        }
+    }
+    let [site] = sites[..] else { return None };
+    Some(site)
+}
+
 static DECORATIONS: OnceLock<[usize; 2]> = OnceLock::new();
 
 // The avatar chooses between two optional images before constructing the sprite.
@@ -207,6 +242,16 @@ fn apply_decorations() {
     }
 }
 
+fn apply_boost() {
+    let Some(&site) = BOOST_GOAL.get() else { return };
+    let hide = settings_model::get_or("plugins.Declutter.enabled", false)
+        && settings_model::get_or("plugins.Declutter.removeServerBoostInfo", true);
+    // SAFETY: only the verified test's single-byte mask changes. Zero takes the normal absent-row branch.
+    if !unsafe { crate::utils::sys::write_code(site, &[u8::from(!hide)]) } {
+        crate::log("Declutter: could not update boost goal visibility");
+    }
+}
+
 fn changed(path: &str) {
     let all = path == "plugins.Declutter.enabled";
     if all || path == "plugins.Declutter.removeProfileEffect" {
@@ -223,6 +268,9 @@ fn changed(path: &str) {
     {
         apply_decorations();
     }
+    if all || path == "plugins.Declutter.removeServerBoostInfo" {
+        apply_boost();
+    }
 }
 
 pub fn install(image: &Image) -> String {
@@ -237,6 +285,7 @@ pub fn install(image: &Image) -> String {
     register(&FRAME, frame_check(image), "profile frame");
     register(&CHAT_DECORATION, chat_decoration(image), "chat decoration");
     register(&DECORATIONS, decorations(image), "avatar decoration");
+    register(&BOOST_GOAL, boost_goal(image), "boost goal");
     if settings_model::get_or("plugins.Declutter.enabled", false) {
         changed("plugins.Declutter.enabled");
     }

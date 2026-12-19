@@ -138,7 +138,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Remove server boost info above channel list.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
     },
     removeBillingSettings: {
         type: OptionType.BOOLEAN,
@@ -220,10 +220,6 @@ function declutterMember(member: any): boolean {
 function declutterGuild(guild: any): boolean {
     if (!guild || typeof guild !== "object") return false;
     let changed = false;
-    if (settings.store.removeServerBoostInfo && guild.premium_progress_bar_enabled) {
-        guild.premium_progress_bar_enabled = false;
-        changed = true;
-    }
     if (Array.isArray(guild.members)) {
         for (const m of guild.members) {
             if (declutterMember(m)) changed = true;

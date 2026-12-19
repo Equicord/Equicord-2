@@ -1031,7 +1031,6 @@ pub(super) unsafe fn placement(
     let mut origin = None;
     let mut timing = Timing::default();
     let mut fixed = false;
-    apply(identity, id, state, |property, value| {
     let mut insets = FixedInsets::default();
     let mut fill = None;
     apply(identity, id, state, |property, value| match value {
@@ -1082,7 +1081,6 @@ pub(super) fn layer_priority(id: &str) -> Option<usize> {
         return None;
     }
     let mut fixed = false;
-    apply(identity, id, state, |property, value| {
     let mut index = None;
     apply(0, id, State::default(), |property, value| match value {
         style::Value::Fixed => fixed = true,
@@ -1101,7 +1099,11 @@ pub(super) fn account_reopens_sidebar(attributes: &std::collections::BTreeMap<St
         && !super::surface_layers::account_foreground_available()
 }
 
-pub(super) fn apply(identity: usize, id: &str, state: State, mut apply: impl FnMut(&str, style::Value)) {
+pub(super) fn apply(identity: usize, id: &str, state: State, apply: impl FnMut(&str, style::Value)) {
+    apply_style(identity, id, state, false, apply);
+}
+
+fn apply_style(identity: usize, id: &str, state: State, absolute: bool, mut apply: impl FnMut(&str, style::Value)) {
     if crate::components::theme_engine::stock_overlay() {
         return;
     }
@@ -1118,6 +1120,9 @@ pub(super) fn apply(identity: usize, id: &str, state: State, mut apply: impl FnM
             })
         {
             attributes.insert("data-native-hover-content".into(), String::new());
+        }
+        if absolute {
+            attributes.insert("data-native-absolute".into(), String::new());
         }
         let attributes = if account_reopens_sidebar(&attributes) {
             let mut attributes = attributes;
@@ -1330,7 +1335,11 @@ pub(super) unsafe fn apply_native(
     let mut pointer_events = None;
     let mut grid = [None, None];
     let mut fixed = false;
-    apply(identity, id, state, |property, value| {
+    // SAFETY: the resolver initialized the position field at the verified offset.
+    let absolute = fields
+        .position
+        .is_some_and(|offset| unsafe { out.add(offset).read() == 1 });
+    apply_style(identity, id, state, absolute, |property, value| {
         if property == "position" {
             fixed = matches!(value, style::Value::Fixed);
         }

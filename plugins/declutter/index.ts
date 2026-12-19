@@ -1,4 +1,4 @@
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, PlainSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
 import { Devs, EquicordDevs } from "@utils/constants";
@@ -42,9 +42,17 @@ const settings = definePluginSettings({
     },
     removeNameplate: {
         type: OptionType.BOOLEAN,
-        description: "Remove nameplates.",
+        description: "Hide other users' nameplates.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
+    },
+    removeOwnNameplate: {
+        type: OptionType.BOOLEAN,
+        description: "Hide my nameplate in the user area.",
+        default: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeProfileEffect: {
         type: OptionType.BOOLEAN,
@@ -199,10 +207,6 @@ function declutterUser(user: any): boolean {
         user.avatar_decoration_data = null;
         changed = true;
     }
-    if (settings.store.removeNameplate && user.collectibles?.nameplate) {
-        user.collectibles = { ...user.collectibles, nameplate: null };
-        changed = true;
-    }
     if (settings.store.removeProfileFrame) {
         if (user.profile_frame) {
             user.profile_frame = null;
@@ -236,10 +240,6 @@ function declutterMember(member: any): boolean {
     if (member.user && declutterUser(member.user)) changed = true;
     if (settings.store.removeAvatarDecoration && !decorActive && member.avatar_decoration_data) {
         member.avatar_decoration_data = null;
-        changed = true;
-    }
-    if (settings.store.removeNameplate && member.collectibles?.nameplate) {
-        member.collectibles = { ...member.collectibles, nameplate: null };
         changed = true;
     }
     if (settings.store.removeProfileFrame && member.collectibles?.profile_frame) {
@@ -341,6 +341,7 @@ let removeStyle: (() => void) | undefined;
 function updateStyles() {
     const options = settings.store;
     const hidden = [
+        options.removeNameplate && "#dm-plate",
         options.removeClanTag && "#dm-tag, #friend-tag, #mf-tag",
         options.removeShopAboveDms && "#dm-nitro-row, #dm-shop-row, #dm-shop-row-item",
         options.removeQuestsAboveDms && "#dm-quests",
@@ -363,6 +364,8 @@ function updateStyles() {
             rules.push(`${parent} #mana-tracked-hover, ${parent} #el[data-native-hover-content] ` + collapsed);
         }
     }
+    if (options.removeNameplate) rules.push("#member-list #el[data-native-absolute] { opacity: 0; }");
+    if (options.removeOwnNameplate) rules.push("#account-row > #el[data-native-absolute] { opacity: 0; }");
     if (options.alwaysShowUsername) {
         const username = UserStore.getCurrentUser()?.username;
         if (username) rules.push(`#account-trigger #mana-node { content: ${JSON.stringify(username)}; }`);
@@ -381,6 +384,9 @@ definePlugin({
         decorActive = isDecorEnabled();
         if (decorActive && settings.store.removeAvatarDecoration) {
             settings.store.removeAvatarDecoration = false;
+        }
+        if (PlainSettings.plugins.Declutter?.removeOwnNameplate === undefined) {
+            settings.plain.removeOwnNameplate = settings.store.removeNameplate;
         }
         updateStyles();
     },

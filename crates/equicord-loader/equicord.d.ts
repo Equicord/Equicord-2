@@ -1,4 +1,9 @@
 declare namespace Equicord {
+    type ChannelAck = {
+        channel_id: string;
+        message_id: string;
+    };
+
     interface Manifest {
         name: string;
         description: string;
@@ -1347,6 +1352,8 @@ declare const equicord: {
         guilds(): Record<string, any>[];
         channel(id: string): Record<string, any> | undefined;
         channels(guildId?: string): Record<string, any>[];
+        /** Snapshot unread message channels, or recheck an earlier batch before sending it. */
+        unreadChannels(batch?: readonly Equicord.ChannelAck[]): Equicord.ChannelAck[];
         activeChannelId(): string | null;
         /** Whether a Phoenix window is in the foreground. Always true off Windows for now. */
         windowFocused(): boolean;

@@ -72,6 +72,23 @@ impl MaskStack {
         mask.into_iter().all(f32::is_finite).then_some((len, mask))
     }
 
+    /// The clip around the one in effect, and that one.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(super) unsafe fn innermost(self, window: usize) -> Option<[[f32; 4]; 2]> {
+        // SAFETY: the caller still borrows Window for paint.
+        let stack = unsafe { self.stack(window) };
+        if stack.len < 2 {
+            return None;
+        }
+        // SAFETY: top validates the live native vector, which has an entry before its last.
+        let masks = unsafe { stack.top()?.sub(1).cast::<[[f32; 4]; 2]>().read_unaligned() };
+        masks
+            .as_flattened()
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(masks)
+    }
+
     unsafe fn stack(self, window: usize) -> NativeStack {
         // SAFETY: locate verified this Window field and the caller borrows it.
         unsafe { self.header(window).read_unaligned() }

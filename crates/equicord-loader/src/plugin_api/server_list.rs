@@ -498,6 +498,37 @@ fn fit(state: usize, index: usize, position: Position, tiles: usize) {
     }
 }
 
+/// Whether the hooks on the rail's render and on its item renderer are in.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn draws_rail() -> bool {
+    RAIL.get().is_some()
+        && [&RAIL_RENDER_TRAMP, &ITEM_TRAMP]
+            .iter()
+            .all(|hook| hook.load(Ordering::Acquire) != 0)
+}
+
+/// The function that draws the rail's entries.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn item_renderer(image: &Image) -> Result<usize, String> {
+    only_loader(image, b"rail-home")
+}
+
+/// What each entry of the rail is, in order.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn kinds(state: usize) -> Option<Vec<u32>> {
+    let rail = RAIL.get()?;
+    // SAFETY: as in `first_of_kind`.
+    unsafe {
+        let ptr = ((state + rail.items) as *const usize).read_unaligned();
+        let len = ((state + rail.items + 8) as *const usize).read_unaligned();
+        Some(
+            (0..len)
+                .map(|i| ((ptr + i * RAIL_ITEM) as *const u32).read_unaligned())
+                .collect(),
+        )
+    }
+}
+
 fn first_of_kind(state: usize, kind: u32) -> Option<usize> {
     let rail = RAIL.get()?;
     // SAFETY: `state` is the rail state Phoenix handed the hooked renderer, and `rail` was located in its bounds check.
@@ -549,6 +580,8 @@ extern "C-unwind" fn fit_rail_after_render(out: *mut u8, rail: usize, window: us
     if gpui::is_ready() {
         Gpui::capture_rail_view(window as *mut c_void);
     }
+    #[cfg(windows)]
+    super::server_row::wrap(out, rail, window, cx);
     fit_rail(rail);
     rendered
 }
@@ -730,6 +763,10 @@ fn wrap(out: *mut [u64; 4], position: Position, app: usize) -> usize {
 
     let g = Gpui;
     let mut col = g.gap(g.flex_col(g.flex(g.div())), 8.0);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if super::server_row::drawing() {
+        col = super::server_row::beside_home(col);
+    }
     if let Some(entry) = home {
         let node = crate::components::settings::tabs::plugins::render_extension_node(
             &g,
@@ -1113,7 +1150,7 @@ type Item = extern "C-unwind" fn(*mut [u64; 4], usize, usize, usize, usize, usiz
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-extern "C-unwind" fn item_detour(
+pub(super) extern "C-unwind" fn item_detour(
     out: *mut [u64; 4],
     state: usize,
     index: usize,
@@ -1125,6 +1162,8 @@ extern "C-unwind" fn item_detour(
 ) -> *mut [u64; 4] {
     // SAFETY: set before the entry is patched.
     let original: Item = unsafe { std::mem::transmute(ITEM_TRAMP.load(Ordering::Acquire)) };
+    #[cfg(windows)]
+    super::server_row::saw(index, [a, b, c], d);
     original(out, state, index, a, b, c, d, e);
     // SAFETY: the last argument is the renderer's `&mut Context`, which starts with the App.
     let app = unsafe { (e as *const usize).read() };

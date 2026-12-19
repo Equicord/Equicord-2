@@ -26,6 +26,8 @@ pub mod relative_time;
 pub mod self_video;
 pub mod self_voice;
 pub mod server_list;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod server_row;
 pub mod settings;
 pub mod settings_sync;
 pub mod speaking;

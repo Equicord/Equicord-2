@@ -155,9 +155,10 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 #[cfg(test)]
 pub use intern::interned_count;
 pub use intern::{Places, interned, interned_asset, interned_placeholder};
+pub(crate) use locate::Style;
 #[cfg(target_arch = "x86_64")]
 pub use locate::abi;
-use locate::{BASICS, Basics, Builders, PREPARED, RasterArg, Style};
+use locate::{BASICS, Basics, Builders, PREPARED, RasterArg};
 pub use locate::{
     SectionView, SharedString, Sidebar, anchor, asset_loader, call_target, install, mana_asset_loader, readiness,
     sidebar, unzoomed, zoom,
@@ -1836,7 +1837,11 @@ pub(crate) fn overlay_metrics() -> Option<(usize, u64, [f32; 4])> {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use surface_hooks::pads_body;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use surface_hooks::surface_input::release_user_area_drag;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use surface_scene::quads::install as turn_quads;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn note_surface_focus_input(window: *mut c_void, keyboard: bool) {

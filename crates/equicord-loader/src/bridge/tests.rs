@@ -237,7 +237,8 @@ impl Drop for Rig {
         for name in std::mem::take(&mut self.loaded) {
             let key = format!("plugins.{name}.enabled");
             settings_model::set(&key, false);
-            self.engine.handle(Task::Setting(key));
+            self.engine.handle(Task::Setting(key.clone()));
+            settings_model::remove(&key);
             plugins::unregister(&name);
         }
         crate::api::rest::clear_test_mock();

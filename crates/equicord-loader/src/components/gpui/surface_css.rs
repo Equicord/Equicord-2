@@ -47,6 +47,7 @@ struct Element {
     inline: Variables,
     state: State,
     prepaint_hover: Option<bool>,
+    profile_width: Option<f32>,
     last_child_hover: bool,
     pointer_events: Option<bool>,
     own: bool,
@@ -156,6 +157,27 @@ impl From<bool> for State {
     }
 }
 
+pub(super) fn profile_overlay(width: impl FnOnce() -> Option<f32>) -> bool {
+    let (card, parent) = ANCESTORS.with_borrow(|path| {
+        let mut ancestors = path.iter().rev();
+        let parent = ancestors.nth(1).and_then(|node| node.profile_width);
+        let card = ancestors.nth(4).is_some_and(|node| node.id == "profile-modal");
+        (card, parent)
+    });
+    if let Some(parent) = parent {
+        return parent > 0.0 && width().is_some_and(|w| w > parent);
+    }
+    if card {
+        let measured = width();
+        ANCESTORS.with_borrow_mut(|path| {
+            if let Some(node) = path.last_mut() {
+                node.profile_width = measured;
+            }
+        });
+    }
+    false
+}
+
 pub(super) fn enter(identity: usize, id: &str) -> ElementScope {
     if ANCESTORS.with_borrow(|ancestors| ancestors.last().is_some_and(|last| last.identity == identity)) {
         return ElementScope(false);
@@ -171,6 +193,7 @@ pub(super) fn enter(identity: usize, id: &str) -> ElementScope {
             inline,
             state: State::default(),
             prepaint_hover: None,
+            profile_width: None,
             last_child_hover: false,
             pointer_events: None,
             own: super::surface_refs::is_own(identity),
@@ -1484,6 +1507,7 @@ fn selector_ancestry_keeps_child_boundaries_and_considers_farther_matches() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        profile_width: None,
         last_child_hover: false,
         pointer_events: None,
         own: false,
@@ -1545,6 +1569,7 @@ fn hover_rules_require_native_hover_on_the_selected_element() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        profile_width: None,
         last_child_hover: false,
         pointer_events: None,
         own: false,
@@ -1603,6 +1628,7 @@ fn surface_css_custom_properties_follow_their_declaring_surface() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        profile_width: None,
         last_child_hover: false,
         pointer_events: None,
         own: false,
@@ -1651,6 +1677,7 @@ fn surface_css_focus_within_composes_with_hover_and_selector_lists() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        profile_width: None,
         last_child_hover: false,
         pointer_events: None,
         own: false,
@@ -1732,6 +1759,7 @@ fn surface_css_inline_custom_properties_cascade_across_providers_and_children() 
             inline,
             state: State::default(),
             prepaint_hover: None,
+            profile_width: None,
             last_child_hover: false,
             pointer_events: None,
             own: false,
@@ -1875,6 +1903,7 @@ fn surface_pointer_events_inherit_and_explicit_auto_restores_hit_testing() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        profile_width: None,
         last_child_hover: false,
         pointer_events: None,
         own: false,
@@ -1978,6 +2007,7 @@ fn surface_css_names_elements_by_id_without_plugin_attributes() {
         inline: Variables::new(),
         state: State::default(),
         prepaint_hover: None,
+        profile_width: None,
         last_child_hover: false,
         pointer_events: None,
         own: false,

@@ -34,10 +34,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Remove avatar decorations. This is/will be disabled if Decor is enabled.",
         default: false,
-        restartNeeded: true,
-        onChange() {
-            decorActive = isDecorEnabled();
-        },
+        restartNeeded: false,
         disabled: () => isDecorEnabled(),
     },
     removeNameplate: {
@@ -58,13 +55,14 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Remove profile animation effects on open.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
     },
     removeProfileFrame: {
         type: OptionType.BOOLEAN,
         description: "Remove profile frames.",
         default: true,
-        restartNeeded: true,
+        restartNeeded: false,
+        onChange: updateStyles,
     },
     removeClanTag: {
         type: OptionType.BOOLEAN,
@@ -197,39 +195,13 @@ const settings = definePluginSettings({
     },
 });
 
-let decorActive = false;
-
 function declutterUser(user: any): boolean {
     if (!user || typeof user !== "object") return false;
     let changed = false;
 
-    if (settings.store.removeAvatarDecoration && !decorActive && user.avatar_decoration_data) {
-        user.avatar_decoration_data = null;
-        changed = true;
-    }
-    if (settings.store.removeProfileFrame) {
-        if (user.profile_frame) {
-            user.profile_frame = null;
-            changed = true;
-        }
-        if (user.collectibles?.profile_frame) {
-            user.collectibles = { ...user.collectibles, profile_frame: null };
-            changed = true;
-        }
-    }
     if (settings.store.removeDisplayNameStyles && user.display_name_styles) {
         user.display_name_styles = null;
         changed = true;
-    }
-    if (settings.store.removeProfileEffect) {
-        if (user.profile_effect) {
-            user.profile_effect = null;
-            changed = true;
-        }
-        if (user.collectibles?.profile_effect) {
-            user.collectibles = { ...user.collectibles, profile_effect: null };
-            changed = true;
-        }
     }
     return changed;
 }
@@ -238,14 +210,6 @@ function declutterMember(member: any): boolean {
     if (!member || typeof member !== "object") return false;
     let changed = false;
     if (member.user && declutterUser(member.user)) changed = true;
-    if (settings.store.removeAvatarDecoration && !decorActive && member.avatar_decoration_data) {
-        member.avatar_decoration_data = null;
-        changed = true;
-    }
-    if (settings.store.removeProfileFrame && member.collectibles?.profile_frame) {
-        member.collectibles = { ...member.collectibles, profile_frame: null };
-        changed = true;
-    }
     if (settings.store.removeDisplayNameStyles && member.display_name_styles) {
         member.display_name_styles = null;
         changed = true;
@@ -358,6 +322,11 @@ function updateStyles() {
     // Keep native layout nodes mounted. Removing the gift node breaks composer prepaint.
     const collapsed = "{ opacity: 0; width: 0px; max-width: 0px; pointer-events: none; }";
     if (options.removeGiftButton) rules.push("#composer-scroller > * > * > * > * > #mana-node " + collapsed);
+    if (options.removeProfileFrame) {
+        // The full profile draws a separate frame over the banner and outside the card.
+        rules.push("#profile-modal #profile-frame-overlay { transform: translateY(-200%); }");
+        rules.push("#profile-modal > * > * > #el > #el > #el { overflow: hidden; }");
+    }
     if (options.removeClanTag) {
         rules.push("#member-tag, #profile-tag " + collapsed);
         for (const parent of ["#msg", "#profile-modal #el > * >"]) {
@@ -381,10 +350,6 @@ definePlugin({
     settings,
 
     start() {
-        decorActive = isDecorEnabled();
-        if (decorActive && settings.store.removeAvatarDecoration) {
-            settings.store.removeAvatarDecoration = false;
-        }
         if (PlainSettings.plugins.Declutter?.removeOwnNameplate === undefined) {
             settings.plain.removeOwnNameplate = settings.store.removeNameplate;
         }
@@ -392,7 +357,6 @@ definePlugin({
     },
 
     stop() {
-        decorActive = false;
         removeStyle?.();
         removeStyle = undefined;
     },

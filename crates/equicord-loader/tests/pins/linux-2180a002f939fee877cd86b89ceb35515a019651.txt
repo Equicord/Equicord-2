@@ -276,6 +276,7 @@ message_row_theme.palette_offset = 0x50
 message_row_theme.with_flags = 0x1205d755
 mic_loopback_tester.set_mic_test = 0xf02067d
 middle_click_tweaks.dispatch_event = 0x15fc8e90
+middle_click_tweaks.link_opener = none
 middle_click_tweaks.open_target = none
 middle_click_tweaks.open_url = 0x13db3bd0
 modal.functions.api = 0x137d2b73

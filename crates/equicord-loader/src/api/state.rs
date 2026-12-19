@@ -1139,6 +1139,37 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
             )
         })
         .unwrap_or_else(|| "[]".to_owned()),
+        "cachedDmSummaries" => {
+            let Some(user) = with_state(|s| s.me_id.as_deref()?.parse::<u64>().ok()).flatten() else {
+                return "[]".to_owned();
+            };
+            let Some(cache) = crate::sqlite::Db::cache(user) else {
+                return "[]".to_owned();
+            };
+            let rows = cache.rows::<6>(
+                c"SELECT substr(c.k,22), substr(m.k,22),
+                json_extract(CAST(m.v AS TEXT),'$.author.id'),
+                instr(json_extract(CAST(m.v AS TEXT),'$.content'),'?')>0,
+                json_extract(CAST(m.v AS TEXT),'$.author.bot'),
+                json_extract(CAST(c.v AS TEXT),'$.type')
+                FROM channels c JOIN messages m
+                ON m.k=substr(c.k,22)||':'||printf('%020d',json_extract(CAST(c.v AS TEXT),'$.last_message_id'))
+                WHERE c.k LIKE '00000000000000000000:%'
+                AND json_extract(CAST(c.v AS TEXT),'$.type') IN (1,3)",
+            );
+            let entries: Vec<_> = rows
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| row[2] != 0)
+                .map(|[channel, message, author, question, bot, kind]| {
+                    json!({
+                        "channel_id":channel.to_string(), "id":message.to_string(), "authorId":author.to_string(),
+                        "hasQuestion":question != 0, "isBot":bot != 0, "group":kind == 3
+                    })
+                })
+                .collect();
+            serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_owned())
+        }
         "unreadChannels" => {
             // Phoenix can send only changes at READY. Read the local snapshot once per click,
             // outside the client lock, then recheck each batch against live gateway events.

@@ -1352,6 +1352,7 @@ declare const equicord: {
         guilds(): Record<string, any>[];
         channel(id: string): Record<string, any> | undefined;
         channels(guildId?: string): Record<string, any>[];
+        cachedDmSummaries(): { channel_id: string; id: string; authorId: string; hasQuestion: boolean; isBot: boolean; group: boolean; }[];
         /** Snapshot unread message channels, or recheck an earlier batch before sending it. */
         unreadChannels(batch?: readonly Equicord.ChannelAck[]): Equicord.ChannelAck[];
         activeChannelId(): string | null;

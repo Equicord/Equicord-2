@@ -137,10 +137,12 @@ pub enum RasterArg {
 
 #[derive(PartialEq)]
 pub struct Raster {
+    /// Builds the Img's image source from the path. Older builds do this inside the constructor.
+    pub source: Option<usize>,
     pub construct: usize,
     pub add: usize,
     pub style_box: usize,
-    pub fourth: RasterArg,
+    pub last: RasterArg,
     pub object_fit: Option<usize>,
 }
 
@@ -205,14 +207,32 @@ fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<u
 impl Raster {
     fn resolve(image: &Image, limit: usize) -> Result<Self, String> {
         // This use of the balance card's PNG constructs an embedded GPUI Img,
-        // sets its width and height, then adds it directly to a Div.
-        let app = argument_after_output(image, 2)?;
+        // sets its width and height, then adds it directly to a Div. Newer builds
+        // turn the path into the image source first and pass that to the constructor.
         let sites = image
             .find(b"features_ui/orbs/balance_widget_card_asset.png")
             .into_iter()
             .flat_map(|literal| image.lea_refs(literal));
         choose(sites, Survivors::One, |site| {
-            let fourth = ops::code(image, site, site + 0x20)
+            // All Img builder calls are straight-line, so stop at the first branch after the asset.
+            let mut calls = Vec::new();
+            for insn in ops::code(image, site, site + 0xa0) {
+                match insn.op {
+                    Op::Call(_) => calls.extend(callee(image, &insn).map(|target| (insn.at + insn.len, target))),
+                    Op::Jump(_) | Op::Branch(_) | Op::Return => break,
+                    _ => {}
+                }
+            }
+            let (source, start, [construct, width, height, add]) = match calls[..] {
+                [(_, construct), (_, width), (_, height), (_, add)] => (None, site, [construct, width, height, add]),
+                [(after, source), (_, construct), (_, width), (_, height), (_, add)] => {
+                    (Some(source), after, [construct, width, height, add])
+                }
+                _ => return Err(format!("{} calls after the asset, not 4 or 5", calls.len())),
+            };
+            // The app follows the path and its length, or the image source built from them.
+            let app = argument_after_output(image, if source.is_some() { 1 } else { 2 })?;
+            let last = ops::code(image, start, start + 0x20)
                 .into_iter()
                 .take_while(|insn| !matches!(insn.op, Op::Call(_)))
                 .find_map(|insn| match insn.op {
@@ -229,20 +249,8 @@ impl Raster {
                     }
                     _ => None,
                 })
-                .ok_or("fourth argument not set")?;
-            // All 4 Img builder calls are straight-line, so stop at the first branch after the asset.
-            let mut calls = Vec::new();
-            for insn in ops::code(image, site, site + 0x85) {
-                match insn.op {
-                    Op::Call(_) => calls.extend(callee(image, &insn)),
-                    Op::Jump(_) | Op::Branch(_) | Op::Return => break,
-                    _ => {}
-                }
-            }
-            let [construct, width, height, add] = calls[..] else {
-                return Err(format!("{} calls after the asset, not 4", calls.len()));
-            };
-            if fourth == RasterArg::App
+                .ok_or("last constructor argument not set")?;
+            if last == RasterArg::App
                 && !ops::code(image, construct, construct + 0x60)
                     .iter()
                     .take_while(|insn| !matches!(insn.op, Op::Call(_)))
@@ -257,10 +265,11 @@ impl Raster {
                 return Err("unsupported image layout".to_owned());
             }
             Ok(Self {
+                source,
                 construct,
                 add,
                 style_box,
-                fourth,
+                last,
                 object_fit: raster_object_fit(image, construct, extent),
             })
         })
@@ -2822,7 +2831,7 @@ pub fn builders(image: &Image, basics: &Basics, switch: usize, button: usize, sv
 mod tests {
     use super::*;
     use crate::utils::image::testing::load;
-    use crate::utils::pins::{Id, Offset, Pins, Size};
+    use crate::utils::pins::{Address, Id, Offset, Pins, Size};
 
     const SIDEBAR_ICONS: [&str; 3] = ["icons/Settings.svg", "icons/Clock.svg", "icons/QrCode.svg"];
 
@@ -3383,6 +3392,7 @@ mod tests {
         ] {
             pins.pin(name, Offset(offset));
         }
+        pins.pin("raster.source", raster.source.map(|at| Address(at - image.base)));
         pins.pin("widgets.switch_size", Size(builders.switch_size));
         pins.pin("widgets.button_size", Size(builders.button_size));
         drop(pins);
@@ -3431,7 +3441,7 @@ mod tests {
         let Some((_memory, _image, builders)) = located("EQUICORD_TEST_PE") else {
             return;
         };
-        assert_eq!(builders.raster.map(|raster| raster.fourth), Ok(RasterArg::App));
+        assert_eq!(builders.raster.map(|raster| raster.last), Ok(RasterArg::App));
     }
 
     #[test]

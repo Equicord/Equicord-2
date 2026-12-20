@@ -907,12 +907,12 @@ async function pollActiveService(notify: boolean): Promise<void> {
 
 function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
     const s = settings.store;
-    const textInput = (key: keyof typeof settings.store, label: string, placeholder: string): Equicord.UiNode => ({
+    const textInput = (key: keyof typeof settings.store, label: string, placeholder: string, sensitive = false): Equicord.UiNode => ({
         type: "stack",
         gap: 4,
         children: [
             { type: "text", text: label, size: 12, color: "muted" },
-            { type: "input", id: `rpc-in-${String(key)}`, value: String(s[key] ?? ""), placeholder, action: `set:${String(key)}` },
+            { type: "input", id: `rpc-in-${key}`, value: String(s[key] ?? ""), placeholder, sensitive, action: `set:${key}` },
         ],
     });
     const toggle = (key: keyof typeof settings.store, label: string, description?: string): Equicord.UiNode => ({
@@ -946,7 +946,7 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
                 toggle("abs_enabled", "Enable AudioBookShelf", "Display currently playing audiobooks."),
                 textInput("abs_serverUrl", "Server URL", "https://abs.example.com"),
                 textInput("abs_username", "Username", "AudioBookShelf username"),
-                textInput("abs_password", "Password", "AudioBookShelf password"),
+                textInput("abs_password", "Password", "AudioBookShelf password", true),
             ];
         case "tosu":
             return [
@@ -983,7 +983,7 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
             return [
                 toggle("jf_enabled", "Enable Jellyfin", "Show what you're playing on Jellyfin."),
                 textInput("jf_serverUrl", "Server URL", "https://jellyfin.example.com"),
-                textInput("jf_apiKey", "API Key", "Jellyfin API token"),
+                textInput("jf_apiKey", "API Key", "Jellyfin API key", true),
                 textInput("jf_userId", "User ID or Username", "Jellyfin user ID or username"),
                 { type: "button", id: "rpc-jf-check", label: "Check Playback", variant: "secondary", action: "check:jf" },
                 select("jf_nameDisplay", "Name Display", [
@@ -1022,7 +1022,7 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
                 toggle("nd_enabled", "Enable Navidrome", "Show what you're listening to via Navidrome."),
                 textInput("nd_serverUrl", "Server URL", "https://navidrome.example.com"),
                 textInput("nd_username", "Username", "Navidrome username"),
-                textInput("nd_password", "Password", "Navidrome password"),
+                textInput("nd_password", "Password", "Navidrome password", true),
                 textInput("nd_clientId", "Client ID (optional)", "1470554657506984069"),
                 select("nd_albumArtMode", "Album Art Mode", [
                     { label: "None", value: "none" },
@@ -1030,7 +1030,7 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
                     { label: "Last.fm API (Sends track metadata to Last.fm)", value: "lastfm" },
                 ]),
                 ...(s.nd_albumArtMode === "lastfm"
-                    ? [textInput("nd_lastfmApiKey", "Last.fm API Key (optional)", "feff915bf5987580c9dc354d523dc6b9")]
+                    ? [textInput("nd_lastfmApiKey", "Last.fm API Key (optional)", "Last.fm API key", true)]
                     : []),
                 select("nd_activityType", "Activity Type", [
                     { label: "Listening", value: "2" },
@@ -1055,7 +1055,7 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
             return [
                 toggle("px_enabled", "Enable Plex", "Show what you're playing on Plex."),
                 textInput("px_serverUrl", "Server URL", "https://1-2-3-4.abc123.plex.direct:32400"),
-                textInput("px_token", "Plex Token", "X-Plex-Token"),
+                textInput("px_token", "Plex Token", "X-Plex-Token", true),
                 textInput("px_username", "Plex Username", "Plex username"),
                 toggle("px_showEpisodeName", "Show Episode Name"),
                 toggle("px_showCover", "Show Cover Art"),

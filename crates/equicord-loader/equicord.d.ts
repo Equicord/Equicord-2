@@ -150,7 +150,7 @@ declare namespace Equicord {
         | { type: "info_icon"; id?: string; tooltip?: string; }
         | { type: "image"; src: string; size?: number; radius?: number; }
         | { type: "notice"; icon?: string; color?: "info" | "warn" | "danger"; text: string; }
-        | { type: "input"; id: string; value: string; placeholder?: string; action: string; }
+        | { type: "input"; id: string; value: string; placeholder?: string; sensitive?: boolean; action: string; }
         /** `onAction` gets the marker or the typed number as text. `stickToMarkers` defaults to true. */
         | { type: "slider"; id: string; value: number; markers: readonly number[]; stickToMarkers?: boolean; disabled?: boolean; action: string; }
         /** A swatch next to a text input for the `#rrggbb` value. */

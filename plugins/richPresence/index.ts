@@ -37,6 +37,7 @@ let lastActivitySummary = "";
 let absToken: string | null = null;
 type CoverCache = { key: string; expires: number; asset: Promise<string | undefined>; };
 let absCover: CoverCache | undefined;
+let jfCover: CoverCache | undefined;
 const ndLastFmCache = new Map<string, string | null>();
 let ndCurrentTrackId: string | undefined;
 let ndStartTs: number | undefined;
@@ -193,6 +194,39 @@ async function pollStatsFm(): Promise<Record<string, any> | null> {
 }
 
 // --- Service 3: Jellyfin ---
+const JELLYFIN_APP_ID = "1381368130164625469";
+const JELLYFIN_POSTER_URL = /^https:\/\/(?:image\.tmdb\.org\/t\/p\/|artworks\.thetvdb\.com\/banners\/|assets\.fanart\.tv\/fanart\/)[\w./%-]+$/i;
+
+function resolveJellyfinCover(
+    baseUrl: string,
+    headers: Record<string, string>,
+    item: { Id?: string; Type?: string; SeriesId?: string; AlbumId?: string; },
+): Promise<string | undefined> {
+    const [first, fallback] = item.Type === "Episode"
+        ? (settings.store.jf_coverType === "series" ? [item.SeriesId, item.Id] : [item.Id, item.SeriesId])
+        : [item.Type === "Audio" ? item.AlbumId : undefined, item.Id];
+    const ids = [...new Set([first, fallback])].filter((id): id is string => typeof id === "string" && id.length > 0);
+    if (!ids.length) return Promise.resolve(undefined);
+
+    const key = JSON.stringify([baseUrl, ...ids]);
+    if (jfCover?.key === key && jfCover.expires > Date.now()) return jfCover.asset;
+
+    const asset = (async () => {
+        for (const id of ids) {
+            const res = await fetch(`${baseUrl}/Items/${encodeURIComponent(id)}/RemoteImages?type=Primary&limit=10`, { headers });
+            if (!res.ok) continue;
+            const { Images } = await res.json<{ Images?: { Url?: string; }[]; }>();
+            const cover = Array.isArray(Images) && Images.find(image => image?.Url && JELLYFIN_POSTER_URL.test(image.Url))?.Url;
+            if (!cover) continue;
+            const proxy = await resolveExternalAsset(JELLYFIN_APP_ID, cover);
+            if (proxy) return proxy;
+        }
+        return undefined;
+    })().catch(() => undefined);
+    jfCover = { key, expires: Date.now() + 5 * 60_000, asset };
+    return asset;
+}
+
 async function pollJellyfin(report?: (message: string, success?: boolean) => void): Promise<Record<string, any> | null> {
     const baseUrl = normalizeUrl(settings.store.jf_serverUrl)?.replace(/\/web(?:\/index\.html)?$/i, "");
     const apiKey = settings.store.jf_apiKey.trim();
@@ -327,12 +361,16 @@ async function pollJellyfin(report?: (message: string, success?: boolean) => voi
         ? { start: now - media.position * 1000, end: now + (media.duration - media.position) * 1000 }
         : undefined;
 
+    const cover = !privacy && !report ? await resolveJellyfinCover(baseUrl, headers, item) : undefined;
     return {
-        application_id: "1381368130164625469",
+        application_id: JELLYFIN_APP_ID,
         name: appName,
         details,
         state: state || "something",
-        assets: { large_text: media.seriesName || media.album || undefined },
+        assets: {
+            large_image: settings.store.jf_privacyMode ? undefined : cover,
+            large_text: media.seriesName || media.album || undefined,
+        },
         timestamps,
         type,
         flags: 1,
@@ -1093,6 +1131,7 @@ const settings = definePluginSettings({
                     absToken = null;
                     absCover = undefined;
                 }
+                if (key === "jf_serverUrl" || key === "jf_apiKey") jfCover = undefined;
                 if (key === "tosu_serverUrl" && settings.store.tosu_enabled) startTosu();
                 return;
             }
@@ -1282,6 +1321,7 @@ definePlugin({
         stopTosu();
         absToken = null;
         absCover = undefined;
+        jfCover = undefined;
         ndLastFmCache.clear();
         ndCurrentTrackId = undefined;
         ndStartTs = undefined;

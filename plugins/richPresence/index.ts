@@ -1,5 +1,6 @@
 import { sendGatewayPayload } from "@api/Gateway";
 import { connectWs } from "@api/LocalSocket";
+import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { PresenceStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
@@ -34,6 +35,8 @@ let running = false;
 let pollTimer: number | null = null;
 let lastActivitySummary = "";
 let absToken: string | null = null;
+type CoverCache = { key: string; expires: number; asset: Promise<string | undefined>; };
+let absCover: CoverCache | undefined;
 const ndLastFmCache = new Map<string, string | null>();
 let ndCurrentTrackId: string | undefined;
 let ndStartTs: number | undefined;
@@ -90,6 +93,15 @@ function sendPresenceActivity(activity: Record<string, any> | null): void {
 
 function clearPresence(): void {
     sendPresenceActivity(null);
+}
+
+async function resolveExternalAsset(appId: string, url: string): Promise<string | undefined> {
+    const response = await RestAPI.post<Array<{ external_asset_path?: string; }>>({
+        url: `/applications/${appId}/external-assets`,
+        body: { urls: [url] },
+    });
+    const path = response.body?.[0]?.external_asset_path;
+    return path ? `mp:${path}` : undefined;
 }
 
 // --- Service 1: Gensokyo Radio ---
@@ -522,6 +534,45 @@ async function pollNavidrome(): Promise<Record<string, any> | null> {
 }
 
 // --- Service 6: AudioBookShelf ---
+const ABS_APP_ID = "1381423044907503636";
+
+type AudiobookMetadata = {
+    title?: string;
+    author?: string;
+    authorName?: string;
+    asin?: string;
+    publisher?: string;
+    series?: { name: string; }[];
+};
+
+function resolveAudiobookCover(baseUrl: string, token: string, media: AudiobookMetadata): Promise<string | undefined> {
+    const asin = media.asin?.trim().toUpperCase();
+    const title = media.title?.trim();
+    const author = (media.author ?? media.authorName)?.trim();
+    if (!asin && (!title || !author)) return Promise.resolve(undefined);
+
+    const key = JSON.stringify([baseUrl, asin, title, author]);
+    if (absCover?.key === key && absCover.expires > Date.now()) return absCover.asset;
+
+    const asset = (async () => {
+        const query = new URLSearchParams({ provider: "audible", title: asin || title || "", author: asin ? "" : author || "" });
+        const res = await fetch(`${baseUrl}/api/search/books?${query}`, {
+            headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const books = await res.json<Array<{ asin?: string; title?: string; author?: string; cover?: string; }>>();
+        if (!Array.isArray(books)) return;
+        const book = books.find(book => book?.cover && (asin
+            ? book.asin?.toUpperCase() === asin
+            : book.title?.trim().toLowerCase() === title?.toLowerCase()
+                && book.author?.trim().toLowerCase() === author?.toLowerCase()));
+        if (!book?.cover || !/^https:\/\/m\.media-amazon\.com\/images\/I\/[\w.+%-]+$/i.test(book.cover)) return;
+        return resolveExternalAsset(ABS_APP_ID, book.cover);
+    })().catch(() => undefined);
+    absCover = { key, expires: Date.now() + 5 * 60_000, asset };
+    return asset;
+}
+
 async function pollAudioBookShelf(retried = false): Promise<Record<string, any> | null> {
     const baseUrl = normalizeUrl(settings.store.abs_serverUrl);
     const username = settings.store.abs_username.trim();
@@ -540,8 +591,9 @@ async function pollAudioBookShelf(retried = false): Promise<Record<string, any> 
         if (!absToken) return null;
     }
 
+    const token = absToken;
     const res = await fetch(`${baseUrl}/api/me/listening-sessions`, {
-        headers: { Authorization: `Bearer ${absToken}` },
+        headers: { Authorization: `Bearer ${token}` },
     });
     if (res.status === 401) {
         absToken = null;
@@ -550,12 +602,11 @@ async function pollAudioBookShelf(retried = false): Promise<Record<string, any> 
     }
     if (!res.ok) return null;
     const data = await res.json<{ sessions?: any[]; }>();
-    const active = (data?.sessions ?? []).find(s => s?.updatedAt && !s?.isFinished);
-    if (!active?.updatedAt || (Date.now() - active.updatedAt) / 1000 > 30) return null;
+    const active = (data?.sessions ?? []).find(s => s?.updatedAt && !s?.isFinished && Date.now() - s.updatedAt <= 30_000);
 
-    const media = active.mediaMetadata;
+    const media: AudiobookMetadata | undefined = active?.mediaMetadata;
     if (!media) return null;
-    const author = media.author || media.publisher;
+    const author = media.author || media.authorName || media.publisher;
     const series = media.series?.[0]?.name;
     const state = series && author ? `${series} • ${author}` : (author || "AudioBook");
     const timestamps = active.currentTime != null && active.duration != null
@@ -566,11 +617,14 @@ async function pollAudioBookShelf(retried = false): Promise<Record<string, any> 
         : undefined;
 
     return {
-        application_id: "1381423044907503636",
+        application_id: ABS_APP_ID,
         name: "AudioBookShelf",
         details: media.title || "Unknown",
         state,
-        assets: { large_text: series || author || undefined },
+        assets: {
+            large_image: await resolveAudiobookCover(baseUrl, token, media),
+            large_text: series || author || undefined,
+        },
         timestamps,
         type: 2,
         flags: 1,
@@ -1035,7 +1089,10 @@ const settings = definePluginSettings({
             if (action.startsWith("set:")) {
                 const key = action.slice(4);
                 (settings.store as Record<string, unknown>)[key] = value ?? "";
-                if (key === "abs_serverUrl" || key === "abs_username" || key === "abs_password") absToken = null;
+                if (key === "abs_serverUrl" || key === "abs_username" || key === "abs_password") {
+                    absToken = null;
+                    absCover = undefined;
+                }
                 if (key === "tosu_serverUrl" && settings.store.tosu_enabled) startTosu();
                 return;
             }
@@ -1224,6 +1281,7 @@ definePlugin({
         }
         stopTosu();
         absToken = null;
+        absCover = undefined;
         ndLastFmCache.clear();
         ndCurrentTrackId = undefined;
         ndStartTs = undefined;

@@ -61,7 +61,11 @@ function normalizeUrl(raw: string): string | null {
     if (!trimmed) return null;
     const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
     try {
-        return new URL(withScheme).href.replace(/\/$/, "");
+        const url = new URL(withScheme);
+        if (url.username || url.password) return null;
+        url.search = "";
+        url.hash = "";
+        return url.href.replace(/\/+$/, "");
     } catch {
         return null;
     }
@@ -177,29 +181,54 @@ async function pollStatsFm(): Promise<Record<string, any> | null> {
 }
 
 // --- Service 3: Jellyfin ---
-async function pollJellyfin(): Promise<Record<string, any> | null> {
-    const baseUrl = normalizeUrl(settings.store.jf_serverUrl);
+async function pollJellyfin(report?: (message: string, success?: boolean) => void): Promise<Record<string, any> | null> {
+    const baseUrl = normalizeUrl(settings.store.jf_serverUrl)?.replace(/\/web(?:\/index\.html)?$/i, "");
     const apiKey = settings.store.jf_apiKey.trim();
-    const userId = settings.store.jf_userId.trim();
-    if (!baseUrl || !apiKey || !userId) return null;
+    const user = settings.store.jf_userId.trim().toLowerCase();
+    if (!baseUrl || !apiKey || !user) {
+        report?.("Enter a valid Jellyfin server URL, API key, and user ID or username.");
+        return null;
+    }
+    if (baseUrl.startsWith("http://") && !/^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(baseUrl)) {
+        report?.("Use HTTPS for Jellyfin over the network. Plain HTTP is supported on localhost.");
+        return null;
+    }
 
-    const res = await fetch(`${baseUrl}/Sessions`, {
-        method: "GET",
-        headers: {
-            Accept: "application/json",
-            Authorization: `MediaBrowser Token="${apiKey}"`,
-        },
-    });
-    if (!res.ok) return null;
-    const sessions = await res.json<any[]>();
-    if (!Array.isArray(sessions)) return null;
-    const session = sessions.find(s => s?.UserId === userId && s?.NowPlayingItem);
-    if (!session?.NowPlayingItem) return null;
+    const headers = {
+        Accept: "application/json",
+        Authorization: `MediaBrowser Client="Equicord", Device="Discord Phoenix", DeviceId="equicord-rich-presence", Version="1.0", Token="${apiKey}"`,
+    };
+    const res = await fetch(`${baseUrl}/Sessions`, { headers });
+    if (!res.ok) {
+        report?.(res.status === 401 || res.status === 403
+            ? `Jellyfin rejected the API key (HTTP ${res.status}).`
+            : `Jellyfin's sessions endpoint returned HTTP ${res.status}. Check the server URL.`);
+        return null;
+    }
+    const sessions = await res.json<any[]>().catch(() => null);
+    if (!Array.isArray(sessions)) {
+        report?.("The server did not return Jellyfin sessions. Check the server URL.");
+        return null;
+    }
+    const userId = user.replaceAll("-", "");
+    const matchesUser = (entry: { UserId?: string; UserName?: string; }) =>
+        entry.UserId?.replaceAll("-", "").toLowerCase() === userId || entry.UserName?.toLowerCase() === user;
+    const playback = sessions.filter(session => session?.NowPlayingItem
+        && (matchesUser(session) || session.AdditionalUsers?.some(matchesUser)));
+    const session = playback.find(session => !session.PlayState?.IsPaused) ?? playback[0];
+    if (!session) {
+        report?.("Jellyfin is reachable. Start playback on the configured account and check its user ID or username.");
+        return null;
+    }
 
     const item = session.NowPlayingItem;
     const playState = session.PlayState;
     const isPaused = Boolean(playState?.IsPaused);
-    if (isPaused && !settings.store.jf_showPausedState) return null;
+    if (isPaused && !settings.store.jf_showPausedState) {
+        report?.("Jellyfin detected paused playback. Enable Show When Paused to display it.");
+        return null;
+    }
+    report?.("Jellyfin detected playback for the configured account.", true);
 
     const media = {
         name: item.Name || "Unknown",
@@ -211,7 +240,7 @@ async function pollJellyfin(): Promise<Record<string, any> | null> {
         episodeNumber: item.IndexNumber as number | undefined,
         year: item.ProductionYear as number | undefined,
         duration: item.RunTimeTicks ? Math.floor(item.RunTimeTicks / 10000000) : undefined,
-        position: playState?.PositionTicks ? Math.floor(playState.PositionTicks / 10000000) : undefined,
+        position: playState?.PositionTicks != null ? Math.floor(playState.PositionTicks / 10000000) : undefined,
     };
 
     const privacy = settings.store.jf_privacyMode;
@@ -281,8 +310,9 @@ async function pollJellyfin(): Promise<Record<string, any> | null> {
         state = [state, time].filter(Boolean).join(" - ") || "Paused";
     }
 
+    const now = Date.now();
     const timestamps = !isPaused && media.position != null && media.duration != null
-        ? { start: Date.now() - media.position * 1000, end: Date.now() + (media.duration - media.position) * 1000 }
+        ? { start: now - media.position * 1000, end: now + (media.duration - media.position) * 1000 }
         : undefined;
 
     return {
@@ -862,7 +892,8 @@ function renderTabFields(tab: ServiceKey): Equicord.UiNode[] {
                 toggle("jf_enabled", "Enable Jellyfin", "Show what you're playing on Jellyfin."),
                 textInput("jf_serverUrl", "Server URL", "https://jellyfin.example.com"),
                 textInput("jf_apiKey", "API Key", "Jellyfin API token"),
-                textInput("jf_userId", "User ID", "Jellyfin user ID"),
+                textInput("jf_userId", "User ID or Username", "Jellyfin user ID or username"),
+                { type: "button", id: "rpc-jf-check", label: "Check Playback", variant: "secondary", action: "check:jf" },
                 select("jf_nameDisplay", "Name Display", [
                     { label: "Series/Movie Name", value: "default" },
                     { label: "Series - Episode/Track/Movie Name", value: "full" },
@@ -991,6 +1022,11 @@ const settings = definePluginSettings({
             };
         },
         onAction(action, value) {
+            if (action === "check:jf") {
+                void pollJellyfin((message, success) => showToast?.(message, success ? "success" : "info"))
+                    .catch(() => showToast?.("Could not connect to Jellyfin. Check the server URL and connection.", "danger"));
+                return;
+            }
             if (action.startsWith("tab:")) {
                 const k = action.slice(4) as ServiceKey;
                 if (SERVICE_TABS.some(t => t.key === k)) selectedTab = k;
@@ -1068,7 +1104,7 @@ const settings = definePluginSettings({
     tosu_privacyMode: { description: "Privacy Mode", type: OptionType.BOOLEAN, default: false, hidden: true },
     jf_serverUrl: { description: "Jellyfin server URL.", type: OptionType.STRING, default: "", hidden: true },
     jf_apiKey: { description: "Jellyfin API key.", type: OptionType.STRING, default: "", hidden: true },
-    jf_userId: { description: "Jellyfin user ID.", type: OptionType.STRING, default: "", hidden: true },
+    jf_userId: { description: "Jellyfin user ID or username.", type: OptionType.STRING, default: "", hidden: true },
     jf_nameDisplay: {
         description: "Name display format.",
         type: OptionType.SELECT,

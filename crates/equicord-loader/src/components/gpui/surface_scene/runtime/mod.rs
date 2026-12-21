@@ -9,7 +9,6 @@ use super::{
     clip::{ClipBoundary, MaskStack, ViewportScope},
     locate,
     raw_mask::OverflowMask,
-    retention::Retention,
     sprite,
 };
 use crate::components::gpui::{surface_style_layout::ComputedFields, surface_transform::Affine};
@@ -28,7 +27,6 @@ struct Sites {
     scale: usize,
     masks: Option<MaskStack>,
     overflow: Option<OverflowMask>,
-    retention: Option<Retention>,
 }
 
 static SITES: OnceLock<Sites> = OnceLock::new();
@@ -278,10 +276,6 @@ pub(in crate::components::gpui) fn install_scaling(image: &Image, style: &Comput
     if masks.is_some() && overflow.is_none() {
         crate::log("surface classes: native overflow rectangle unavailable");
     }
-    let retention = Retention::locate(image, &replay, &sprites);
-    if retention.is_none() {
-        crate::log("surface classes: culled paint retention unavailable");
-    }
     let next = replay.next_scene;
     let replay_entry = replay.entry;
     SITES
@@ -291,7 +285,6 @@ pub(in crate::components::gpui) fn install_scaling(image: &Image, style: &Comput
             scale,
             masks,
             overflow,
-            retention,
         })
         .map_err(|_| "GPUI paint scaler already initialized")?;
     // SAFETY: replay and the clipping helper verified the by-value primitive
@@ -516,25 +509,6 @@ unsafe extern "C-unwind" fn insert(scene: *mut u8, operation: *mut u8) -> usize 
     };
     let index = prepared.geometry.length;
     let window = scene as usize - sites.replay.next_scene;
-    if let Some(retention) = sites.retention.as_ref().filter(|_| cached::drawing(window)) {
-        // SAFETY: insertion owns the original operation. The native clipping
-        // helper only borrows its projected copy. On cull, move the original
-        // to the cache Vec and leave the current draw lists untouched.
-        if unsafe {
-            retention.retain(
-                scene.add(sites.replay.operations).cast(),
-                index,
-                OPERATION_SIZE,
-                operation,
-                copy.0.as_ptr().cast(),
-            )
-        } {
-            if let Some((scope, clip)) = prepared.capture {
-                cached::remember_clip(window, scope, index, clip);
-            }
-            return 0;
-        }
-    }
     // SAFETY: ownership of this native by-value sprite passes to insertion
     // through the copied slot. The loader does not drop either representation.
     unsafe {
@@ -659,10 +633,6 @@ fn surface_transform_locates_device_scale_and_keeps_cached_sprite_input() {
         };
         let replay = Replay::locate(&image).unwrap();
         let sprites = sprite::SpritePaint::locate(&image, replay.entry).unwrap();
-        assert!(
-            Retention::locate(&image, &replay, &sprites).is_some(),
-            "{fixture}: native culling and cache reservation unavailable",
-        );
         crate::utils::arguments::forwards(&image, sprites.insertion, 2)
             .unwrap_or_else(|error| panic!("{fixture}: {}", error.describe("GPUI sprite insert")));
         let scale = window_scale(&image).unwrap_or_else(|| panic!("{fixture}: native Window device scale unavailable"));

@@ -1937,12 +1937,8 @@ impl Gpui {
     ) -> Div {
         let box_size = if title_bar { 20.0 } else { 24.0 };
         let icon_size = button.icon_size.unwrap_or(16.0).clamp(1.0, box_size);
-        let color = if button.selected {
-            [0.0, 0.0, 0.83, 1.0]
-        } else {
-            [0.646, 0.04, 0.604, 1.0]
-        };
-        let hover = [0.0, 0.0, 0.83, 1.0];
+        let (muted, hover) = crate::api::styles::title_bar_icon_colors();
+        let color = if button.selected { hover } else { muted };
         let mut cell = if button.disabled {
             self.hover_icon(button.icon, icon_size, color, color)
         } else {

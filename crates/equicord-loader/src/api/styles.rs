@@ -1070,6 +1070,40 @@ pub fn active_palette_for_mode(is_light: bool) -> ThemePalette {
     palette_from_vars(vars)
 }
 
+fn title_bar_icon_colors_from_palette(palette: &ThemePalette) -> ([f32; 4], [f32; 4]) {
+    let muted = palette
+        .muted_rgb
+        .map(|[r, g, b]| rgb_to_hsla(r, g, b, 1.0))
+        .unwrap_or([0.646, 0.04, 0.604, 1.0]);
+    let hover = palette
+        .header_rgb
+        .or(palette.text_rgb)
+        .map(|[r, g, b]| rgb_to_hsla(r, g, b, 1.0))
+        .unwrap_or([0.0, 0.0, 0.83, 1.0]);
+    (muted, hover)
+}
+
+/// The muted and hover colours for native title bar icons, from the active theme.
+/// Cached by theme revision, since the title bar renders far more often than themes change.
+pub fn title_bar_icon_colors() -> ([f32; 4], [f32; 4]) {
+    type Cached = (u64, bool, [f32; 4], [f32; 4]);
+    static CACHE: RwLock<Option<Cached>> = RwLock::new(None);
+    let revision = theme_revision();
+    let is_light = host_light_mode();
+    if let Ok(cache) = CACHE.read()
+        && let Some((cached_revision, cached_light, muted, hover)) = *cache
+        && cached_revision == revision
+        && cached_light == is_light
+    {
+        return (muted, hover);
+    }
+    let (muted, hover) = title_bar_icon_colors_from_palette(&active_palette_for_mode(is_light));
+    if let Ok(mut cache) = CACHE.write() {
+        *cache = Some((revision, is_light, muted, hover));
+    }
+    (muted, hover)
+}
+
 fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
     let pick = |keys: &[&str]| -> Option<([f32; 4], [f32; 3])> {
         for &k in keys {
@@ -1572,6 +1606,20 @@ mod tests {
             read(".x { background-image: url(https://a.test/e.png) }").background_image,
             None
         );
+    }
+
+    #[test]
+    fn title_bar_icon_colors_follow_the_theme_text_colours() {
+        let palette = palette_from_vars(parse_css_variables_for_mode(
+            ":root { --text-muted: #ff0000; --text-normal: #00ff00; }",
+            false,
+        ));
+        let (muted, hover) = title_bar_icon_colors_from_palette(&palette);
+        assert_eq!(muted, [0.0, 1.0, 0.5, 1.0]);
+        assert_eq!(hover, [1.0 / 3.0, 1.0, 0.5, 1.0]);
+        let (muted, hover) = title_bar_icon_colors_from_palette(&ThemePalette::default());
+        assert_eq!(muted, [0.646, 0.04, 0.604, 1.0]);
+        assert_eq!(hover, [0.0, 0.0, 0.83, 1.0]);
     }
 
     #[test]

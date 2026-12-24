@@ -5,8 +5,10 @@ mod raw_mask;
 mod runtime;
 mod sprite;
 
+#[cfg(not(windows))]
 static REM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+#[cfg(not(windows))]
 pub(super) unsafe fn css_zoom(window: usize) -> Option<f32> {
     let entry = *REM.get()?;
     // SAFETY: the locator checked the Window rem-size getter and draw holds the Window.

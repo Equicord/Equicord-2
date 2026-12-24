@@ -245,6 +245,13 @@ pub(super) fn is_generated(drawable: usize) -> bool {
     })
 }
 
+// The Windows frame holds an HWND, not the GPUI Window that rem_size reads.
+#[cfg(windows)]
+pub(super) fn css_zoom() -> f32 {
+    if drawing() { super::locate::zoom() } else { 1.0 }
+}
+
+#[cfg(not(windows))]
 pub(super) fn css_zoom() -> f32 {
     let Some(window) = CURRENT.with_borrow(|frame| frame.as_ref().map(|f| f.window)) else {
         return 1.0;

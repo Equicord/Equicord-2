@@ -261,6 +261,7 @@ pub(in crate::components::gpui) unsafe fn viewport_size(window: usize) -> Option
 }
 
 pub(in crate::components::gpui) fn install_scaling(image: &Image, style: &ComputedFields) -> Result<(), String> {
+    #[cfg(not(windows))]
     if let Some(rem) = super::raw_mask::rem_size(image) {
         let _ = super::REM.set(rem);
     }

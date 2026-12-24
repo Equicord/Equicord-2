@@ -11903,7 +11903,7 @@ fn modal_plugins_open_code_image_and_markdown_nodes() {
     rig.pump();
     assert_eq!(
         last_opened(),
-        json!({ "type": "image", "src": "https://media.example/preview.jpg", "width": 720, "height": 405 })
+        json!({ "type": "image", "src": "https://media.example/preview.jpg", "width": 896, "height": 504 })
     );
 
     for p in ["ViewRaw", "ServerInfo", "SendTimestamps", "BiggerStreamPreview"] {

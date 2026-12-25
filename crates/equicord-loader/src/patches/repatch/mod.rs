@@ -43,6 +43,9 @@ pub fn start(lib: Result<PathBuf, &'static str>) -> String {
     else {
         return "repatch: Phoenix does not run from a phoenix-<version> folder, its updates are not watched".to_owned();
     };
+    if !installed_in(&lib, &running) {
+        return "repatch: Equicord is not installed in this build, its updates are not watched".to_owned();
+    }
     let record = root.join("install-state").join("phoenix.toml");
     let watched = format!("repatch: watching {}", record.display());
     std::thread::spawn(move || {
@@ -72,6 +75,30 @@ pub fn start(lib: Result<PathBuf, &'static str>) -> String {
         }
     });
     watched
+}
+
+fn installed_in(lib: &Path, running: &Path) -> bool {
+    let Some(name) = lib.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    let expected = name.eq_ignore_ascii_case("version.dll");
+    #[cfg(target_os = "linux")]
+    let expected = name == "libequicord.so";
+    #[cfg(target_os = "macos")]
+    let expected = name == "libequicord.dylib";
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let expected = false;
+    if !expected {
+        return false;
+    }
+    let Some(dir) = lib.parent() else {
+        return false;
+    };
+    match (std::fs::canonicalize(dir), std::fs::canonicalize(running)) {
+        (Ok(dir), Ok(running)) => dir.starts_with(&running),
+        _ => dir.starts_with(running),
+    }
 }
 
 fn read_bounded(path: &Path, max: u64) -> Result<String, String> {
@@ -249,6 +276,75 @@ mod tests {
             ),
             Ok(Some(format!("repatch: patched {}", exe.display())))
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    const INSTALLED_LIB: &str = "version.dll";
+    #[cfg(target_os = "linux")]
+    const INSTALLED_LIB: &str = "libequicord.so";
+    #[cfg(target_os = "macos")]
+    const INSTALLED_LIB: &str = "Discord.app/Contents/Frameworks/libequicord.dylib";
+
+    #[test]
+    fn a_loader_installed_in_the_running_build_watches_updates() {
+        let root = root_with("installed", "next = \"2.0.1\"\n");
+        let running = root.join("phoenix-2.0.1");
+        let lib = running.join(INSTALLED_LIB);
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, b"loader").unwrap();
+
+        assert!(installed_in(&lib, &running));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_loader_injected_from_outside_the_running_build_does_not_watch_updates() {
+        let root = root_with("injected", "next = \"2.0.1\"\n");
+        let running = root.join("phoenix-2.0.1");
+        let outside = root.join("runtime");
+        let lib = outside.join(INSTALLED_LIB);
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, b"loader").unwrap();
+
+        assert!(!installed_in(&lib, &running));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_loader_in_a_sibling_build_folder_does_not_watch_updates() {
+        let root = root_with("sibling", "next = \"2.0.1\"\n");
+        let running = root.join("phoenix-2.0.1");
+        let sibling = root.join("phoenix-2.0.10");
+        let lib = sibling.join(INSTALLED_LIB);
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, b"loader").unwrap();
+
+        assert!(!installed_in(&lib, &running));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_injected_equicord_dll_in_the_running_build_does_not_watch_updates() {
+        let root = root_with("wrong-name", "next = \"2.0.1\"\n");
+        let running = root.join("phoenix-2.0.1");
+        let lib = running.join("equicord.dll");
+        std::fs::write(&lib, b"loader").unwrap();
+
+        assert!(!installed_in(&lib, &running));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_loader_installed_with_different_casing_still_watches_updates() {
+        let root = root_with("casing", "next = \"2.0.1\"\n");
+        let running = root.join("phoenix-2.0.1");
+        let lib = running.join("VERSION.DLL");
+        std::fs::write(&lib, b"loader").unwrap();
+
+        assert!(installed_in(&lib, &running));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

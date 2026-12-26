@@ -14582,6 +14582,27 @@ fn batch8_content_warning_ghosted_drafts_and_collections_plugins() {
             text
         );
     }
+    settings_model::set("plugins.ContentWarning.onClick", false);
+    rig.engine.handle(Task::Setting("plugins.ContentWarning.onClick".into()));
+    let display = |s: &str| content_warning::display(11, || Some(s.to_owned()));
+    assert!(matches!(
+        display("huge spider ahead"),
+        Display::Cover { click: false, .. }
+    ));
+    assert_eq!(display("Spider"), Display::Original);
+    assert!(!matches!(
+        rig.before(
+            "MESSAGE_CREATE",
+            r#"{"id":"m1","channel_id":"dm1","content":"huge spider ahead"}"#
+        ),
+        Some(Verdict::Replace(_))
+    ));
+    settings_model::set("plugins.ContentWarning.onClick", true);
+    rig.engine
+        .handle(Task::Setting("plugins.ContentWarning.onClick".into()));
+    assert!(matches!(display("spider"), Display::Cover { click: true, .. }));
+    rig.disable("ContentWarning");
+    assert_eq!(display("spider"), Display::Original);
 
     // Ghosted tracks unanswered DM and clears once user replies in that DM
     rig.after(

@@ -11913,6 +11913,53 @@ fn find_reply_checks_uncached_targets_and_discards_late_jumps() {
 }
 
 #[test]
+fn add_attachments_shares_eligible_messages_with_the_edit_bar_and_unregisters() {
+    use crate::plugin_api::extensions::visible_for_slot;
+    use crate::plugin_api::message_accessories::{POPOVER, resolve_nodes};
+
+    const CHANNEL: u64 = 234567890123456789;
+    const MESSAGE: u64 = 123456789012345678;
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest(
+        "READY",
+        &json!({"user":{"id":"100"},"private_channels":[{"id":CHANNEL.to_string(),"type":1}]}).to_string(),
+    );
+    rig.builtin("AddAttachments");
+    let render = |id| resolve_nodes(POPOVER, CHANNEL, id, visible_for_slot(POPOVER));
+    for (index, (author, kind, flags, count, eligible)) in [
+        ("100", 0, 0, 0, true),
+        ("100", 19, 0, 9, true),
+        ("100", 0, 0, 10, false),
+        ("100", 0, 8192, 0, false),
+        ("200", 0, 0, 0, false),
+        ("100", 6, 0, 0, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = MESSAGE + index as u64;
+        crate::api::state::ingest(
+            "MESSAGE_CREATE",
+            &json!({
+                "id":id.to_string(), "channel_id":CHANNEL.to_string(), "author":{"id":author},
+                "type":kind, "flags":flags, "attachments":vec![json!({"id":"1"});count]
+            })
+            .to_string(),
+        );
+        render(id);
+        rig.pump();
+        let shown = render(id);
+        assert_eq!(shown.len(), usize::from(eligible), "case {index}");
+        if eligible {
+            assert_eq!(shown[0].meta["label"], "Add Attachments");
+        }
+    }
+    rig.disable("AddAttachments");
+    assert!(visible_for_slot(POPOVER).is_empty());
+}
+
+#[test]
 fn message_popover_factories_click_the_latest_item_of_their_message_and_follow_the_ui_switch() {
     use crate::plugin_api::extensions::visible_for_slot;
     use crate::plugin_api::message_accessories::{POPOVER, invalidate_slot, resolve_nodes};

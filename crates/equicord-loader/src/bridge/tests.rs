@@ -867,11 +867,15 @@ fn image_layers_clip_and_round_trip_through_png_and_animated_gif() {
                 ]);
                 const [png] = await decode(await encodePng(frame));
                 const gif = await decode(await encodeGif([{ ...png, delay: 27 }, { ...frame, delay: 50 }]));
-                result = { pixels: [...png.data], delays: gif.map(f => f.delay), blue: gif[1].data[6], alpha: gif[0].data[11] };
+                const pair = { ...red, width: 2, data: new Uint8Array([...red.data, ...blue.data]) };
+                const layer = { image: pair, x: 0, y: 0, width: 3, height: 1 };
+                const sharp = await canvas(3, 1, [layer]);
+                const soft = await canvas(3, 1, [{ ...layer, smooth: true }]);
+                result = { sharp: sharp.data[4], soft: soft.data[4], pixels: [...png.data], delays: gif.map(f => f.delay), blue: gif[1].data[6], alpha: gif[0].data[11] };
             },
         });
     "#);
-    for _ in 0..5 {
+    for _ in 0..7 {
         let task = rig.tasks.recv_timeout(Duration::from_secs(3)).unwrap();
         rig.engine.handle(task);
     }
@@ -881,7 +885,7 @@ fn image_layers_clip_and_round_trip_through_png_and_animated_gif() {
     assert_eq!(
         serde_json::from_str::<Value>(&json).unwrap(),
         json!({
-            "pixels":[255,0,0,255,0,0,255,255,0,0,0,0], "delays":[30,50], "blue":255, "alpha":0
+            "sharp":0, "soft":128, "pixels":[255,0,0,255,0,0,255,255,0,0,0,0], "delays":[30,50], "blue":255, "alpha":0
         })
     );
 }

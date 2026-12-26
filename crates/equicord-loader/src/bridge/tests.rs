@@ -9172,7 +9172,20 @@ fn gateway_enrichment_batch3_tidal_magnet_highlighter_universal_mention_image_li
         98,
         json!({ "content": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu+ISO&tr=udp://t1" }),
     );
-    assert_eq!(magnet["children"][0]["children"][1]["text"], "Ubuntu ISO");
+    assert_eq!(magnet["children"][0]["label"], "Ubuntu ISO");
+    let encoded = rig.message_accessory(
+        "RichMagnetLinks",
+        88,
+        99,
+        json!({ "content": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=C%2B%2B+ISO" }),
+    );
+    assert_eq!(encoded["children"][0]["label"], "C++ ISO");
+    assert!(
+        encoded["children"][0]["action"]
+            .as_str()
+            .unwrap()
+            .ends_with("C%2B%2B+ISO")
+    );
 
     let img_only = json!({ "content": "https://cdn.example.com/cat.png", "embeds": [{ "type": "image" }] }).to_string();
     let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &img_only) else {

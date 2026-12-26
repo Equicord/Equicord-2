@@ -7190,7 +7190,7 @@ fn friend_tags_searches_friends_and_dms_in_the_frequent_switcher() {
             native: {...equicord.native, openChannel: id => equicord.storage.set("opened",id)},
             ui: {...equicord.ui, modals:{...equicord.ui.modals, open(opts) {
                 Promise.resolve().then(() => opts.onAction("query", "&game &TEAM"));
-                return {close:opts.onClose,update({body}) {
+                return {native:true,close:opts.onClose,update({body}) {
                     const rows = body.children[1].children.map(row => row.action);
                     if (!rows.includes("dm:2")) return;
                     equicord.storage.set("results",rows);
@@ -7236,7 +7236,7 @@ fn frequent_quick_switcher_ranks_synced_visits_and_keeps_the_active_filter() {
             ui: {...equicord.ui, modals:{...equicord.ui.modals, open(opts) {
                 equicord.storage.set("initial", opts.body.children[1].children[0].action);
                 Promise.resolve().then(() => opts.onAction("query", "TeST"));
-                return {update({body}) {
+                return {native:true,update({body}) {
                     equicord.storage.set("rows",body.children[1].children.map(row => row.action));
                 }};
             }}}

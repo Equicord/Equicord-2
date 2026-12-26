@@ -771,10 +771,18 @@ fn sources() -> Vec<Source> {
     sources
 }
 
+fn has_patch_header(code: &str) -> bool {
+    code.lines()
+        .map(str::trim)
+        .take_while(|line| line.is_empty() || line.starts_with("//"))
+        .any(|line| line.trim_start_matches('/').trim().starts_with("@patch "))
+}
+
 // Built-ins patch here, before Phoenix runs. User plugins patch when they load, which is too late for code that only runs at startup.
 pub fn patch_builtins(image: &Image) -> Vec<String> {
     BUILTIN
         .iter()
+        .filter(|&&(_, code)| has_patch_header(code))
         .filter_map(|&(_, code)| parse_static(code).ok())
         .filter(|source| !source.patches.is_empty())
         .filter_map(|source| declared::load(image, &source.name, &source.patches, source.enabled()))

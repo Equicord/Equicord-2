@@ -21,12 +21,12 @@ use crate::plugin_api::audio_player;
 use crate::plugin_api::images::{Job, Output};
 use crate::plugin_api::settings as settings_api;
 use crate::plugins::{self, Plugin};
-use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 use crate::utils::image::Image;
 use plugin_settings::{leak, settings};
+use twox_hash::XxHash64;
 
 const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude.min.js"));
-static PRELUDE_HASH: LazyLock<u64> = LazyLock::new(|| fnv1a_64(FNV1A_64_OFFSET, PRELUDE.as_bytes()));
+static PRELUDE_HASH: LazyLock<u64> = LazyLock::new(|| XxHash64::oneshot(0, PRELUDE.as_bytes()));
 const TASK_LIMIT: Duration = Duration::from_secs(2);
 // How long past a time limit the jobs still queued keep being run. Each one is
 // interrupted at its next check, so this only has to outlast a long queue.
@@ -71,7 +71,7 @@ pub struct Engine {
 }
 
 fn meta_hash(code: &str) -> u64 {
-    fnv1a_64(*PRELUDE_HASH, code.as_bytes())
+    XxHash64::oneshot(*PRELUDE_HASH, code.as_bytes())
 }
 
 fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickjs::Result<Object<'js>> {

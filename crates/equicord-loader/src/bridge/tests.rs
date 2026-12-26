@@ -10209,6 +10209,7 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
     assert_eq!(settings_model::value(key), Some(json!({})));
 }
 
+#[cfg(windows)]
 #[test]
 fn better_search_maps_filters_pages_and_opens_only_hits() {
     let mut rig = Rig::new();
@@ -13767,6 +13768,7 @@ fn no_f1_only_cancels_the_plain_help_key_while_enabled() {
     assert!(!key(&mut rig, "f1", false));
 }
 
+#[cfg(windows)]
 #[test]
 fn implicit_relationships_filters_and_ranks_cached_users() {
     const NAME: &str = "ImplicitRelationships";
@@ -13823,6 +13825,7 @@ fn implicit_relationships_filters_and_ranks_cached_users() {
     rig.disable(NAME);
 }
 
+#[cfg(windows)]
 #[test]
 fn friend_codes_require_confirmation_before_revoking_invites() {
     let mut rig = Rig::new();

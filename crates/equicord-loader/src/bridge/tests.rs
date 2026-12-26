@@ -22752,6 +22752,129 @@ fn data_store_behaves_like_indexed_db() {
 }
 
 #[test]
+fn copy_file_contents_uses_the_clicked_attachment_for_copy_and_preview() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.CopyFileContents.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name CopyFileContents\n"))
+        .unwrap();
+    rig.load(
+        "CopyFileContents",
+        &[
+            "((equicord, fetch) => {\n",
+            code,
+            r#"
+            })({
+                ...equicord,
+                native: {
+                    ...equicord.native,
+                    copyToClipboard(text) {
+                        equicord.storage.set("copied", text);
+                        return true;
+                    }
+                },
+                ui: {
+                    ...equicord.ui,
+                    modals: {
+                        ...equicord.ui.modals,
+                        open(options) {
+                            equicord.storage.set("preview", options.body.children[0].text);
+                            Promise.resolve().then(() => options.onAction("copy"));
+                            return { native: true, close() {} };
+                        }
+                    }
+                }
+            }, async url => {
+                equicord.storage.set("url", url);
+                return { ok: true, bytes: () => new TextEncoder().encode(url.split("/").pop()) };
+            });
+            "#,
+        ]
+        .concat(),
+    );
+    let message = json!({ "attachments": [
+        { "id": "3", "filename": "one.txt", "url": "https://example.invalid/one" },
+        { "id": "4", "filename": "img.png", "url": "https://example.invalid/img" },
+        { "id": "5", "filename": "two.txt", "url": "https://example.invalid/two" },
+        { "id": "6", "filename": "large.txt", "url": "https://example.invalid/large", "size": 5242881 }
+    ] });
+    let node = rig.message_accessory("CopyFileContents", 1, 2, message);
+    assert_eq!(node["children"].as_array().unwrap().len(), 3);
+    assert_eq!(node["children"][1]["children"][1]["action"], "copy:1:2:5");
+    assert_eq!(node["children"][2]["type"], "text");
+    for (action, expected) in [
+        ("copy:1:2:5", "two"),
+        ("preview:1:2:3", "one"),
+        ("copy:1:2:6", "one"),
+        ("copy:1:2:4", "one"),
+        ("copy:1:2:7", "one"),
+    ] {
+        rig.after(
+            "equicord:extension-action",
+            &json!({ "owner": "CopyFileContents", "slot": "message_accessory", "id": "CopyFileContents", "action": action })
+                .to_string(),
+        );
+        rig.pump();
+        let result = rig.storage("CopyFileContents");
+        assert_eq!(result["copied"], expected, "{action}");
+        assert_eq!(result["url"], format!("https://example.invalid/{expected}"));
+    }
+    assert_eq!(rig.storage("CopyFileContents")["preview"], "one");
+}
+
+#[test]
+fn file_upload_uses_the_selected_host_and_keeps_binary_bytes() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.FileUpload.enabled", true);
+    settings_model::set("plugins.FileUpload.autoCopy", true);
+    settings_model::put("plugins.FileUpload.serviceType", json!("pixeldrain"));
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name FileUpload\n"))
+        .unwrap();
+    rig.load(
+        "FileUpload",
+        &[
+            "((equicord, fetch) => {\n",
+            code,
+            r#"
+            })({
+                ...equicord,
+                native: { ...equicord.native, copyToClipboard: text => equicord.storage.set("copied", text) },
+                files: {
+                    ...equicord.files,
+                    pickFiles: async () => [{ name: "test file.bin", bytes: new Uint8Array([0, 255, 42]) }]
+                }
+            }, async (url, options) => {
+                equicord.storage.set("request", [url, options.method, ...options.body]);
+                return { ok: true, text: async () => '{"id":"fixture"}' };
+            });
+            "#,
+        ]
+        .concat(),
+    );
+    let menu = json!({
+        "navId": "channel-attach", "navIds": ["channel-attach"], "channelId": "1",
+        "children": [[{ "id": "upload-file", "native": 0 }]],
+    });
+    let _ = rig.before("equicord:context-menu-patch", &menu.to_string());
+    rig.click(
+        "context_menu",
+        "FileUpload",
+        "file-upload-manual",
+        json!({ "target": "channel-attach", "channelId": "1" }),
+    );
+    rig.pump();
+    let result = rig.storage("FileUpload");
+    assert_eq!(
+        result["request"],
+        json!(["https://pixeldrain.com/api/file/test%20file.bin", "PUT", 0, 255, 42])
+    );
+    assert_eq!(result["copied"], "https://pixeldrain.com/u/fixture");
+}
+
+#[test]
 fn zip_preview_opens_a_deflated_text_entry() {
     let mut rig = Rig::new();
     settings_model::set("plugins.ZipPreview.enabled", true);

@@ -6739,7 +6739,7 @@ fn moyai_vc_narrator_exit_sounds_and_hop_on_drive_os_natives() {
 }
 
 #[test]
-fn whos_watching_tracks_only_the_current_users_stream() {
+fn whos_watching_ignores_other_streams_in_the_user_area() {
     use crate::api::state;
     use crate::plugin_api::extensions::all_entries;
     let mut rig = Rig::new();

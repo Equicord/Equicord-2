@@ -3841,6 +3841,131 @@ fn blur_nsfw_uses_the_destination_thread_for_forwarded_media() {
 }
 
 #[test]
+fn client_side_block_history_respects_guild_filters_and_unload() {
+    use crate::api::state;
+
+    let mut rig = Rig::new();
+    state::reset();
+    settings_model::put("plugins.ClientSideBlock.usersToBlock", json!("200"));
+    settings_model::put("plugins.ClientSideBlock.guildWhiteList", json!("11, 12"));
+    settings_model::put("plugins.ClientSideBlock.guildBlackList", json!("12"));
+    rig.builtin("ClientSideBlock");
+    for (guild, author, hidden) in [
+        (11, "200", true),
+        (12, "200", false),
+        (13, "200", false),
+        (14, "201", false),
+    ] {
+        let id = 1000 + guild;
+        let channel = guild.to_string();
+        state::ingest(
+            "MESSAGE_CREATE",
+            &json!({
+                "channel_id": channel, "guild_id": channel, "id": id.to_string(),
+                "author": { "id": author }, "content": "fixture"
+            })
+            .to_string(),
+        );
+        rig.after("equicord:messages-loaded", &json!({"channelId": channel}).to_string());
+        rig.pump();
+        assert_eq!(state::message_override(id).is_some_and(|row| row.hidden), hidden);
+    }
+    rig.disable("ClientSideBlock");
+    assert!(!state::message_override(1011).is_some_and(|row| row.hidden));
+}
+
+#[test]
+fn history_filters_keep_independent_hides_without_changing_content() {
+    use crate::api::state;
+
+    let mut rig = Rig::new();
+    state::reset();
+    settings_model::put("plugins.BlockKeywords.blockedWords", json!("spoiler"));
+    settings_model::set("plugins.BlockKeywords.useRegex", false);
+    settings_model::set("plugins.BlockKeywords.ignoreBlockedMessages", true);
+    settings_model::set("plugins.NoBlockedMessages.defaultHideUsers", true);
+    settings_model::put("plugins.NoBlockedMessages.overrideUsers", json!("300"));
+    rig.builtin("BlockKeywords");
+    rig.builtin("NoBlockedMessages");
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"100"},"relationships":[{"id":"200","type":2},{"id":"300","type":2}]}"#,
+    );
+    for (id, author, content) in [
+        ("51", "200", "spoiler"),
+        ("52", "100", "spoiler"),
+        ("53", "300", "allowed"),
+        ("54", "400", "spoiler"),
+        ("55", "200", "blocked"),
+    ] {
+        state::ingest(
+            "MESSAGE_CREATE",
+            &json!({ "channel_id": "10", "id": id, "author": { "id": author }, "content": content }).to_string(),
+        );
+    }
+    let hidden = |id| state::message_override(id).is_some_and(|row| row.hidden);
+    for _ in 0..2 {
+        rig.after("equicord:messages-loaded", r#"{"channelId":"10"}"#);
+        rig.pump();
+        assert!(hidden(51) && hidden(54) && hidden(55));
+        rig.after(
+            "MESSAGE_UPDATE",
+            r#"{"channel_id":"10","id":"51","__equicordKeywordHidden":true}"#,
+        );
+        assert!(
+            rig.tasks.try_recv().is_err(),
+            "unchanged visibility must not emit another update"
+        );
+        assert!(!hidden(52) && !hidden(53));
+    }
+    assert_eq!(state::query("message", "10", "51")["content"], "spoiler");
+    state::patch_message("10", "55", &json!({"__equicordHidden": true}));
+    rig.disable("BlockKeywords");
+    assert!(hidden(51) && !hidden(54));
+    rig.after("RELATIONSHIP_REMOVE", r#"{"id":"200"}"#);
+    rig.pump();
+    assert!(!hidden(51) && hidden(55));
+    rig.disable("NoBlockedMessages");
+    assert!(hidden(55));
+    state::patch_message("10", "55", &json!({"__equicordHidden": false}));
+    assert!(!hidden(55));
+}
+
+#[test]
+fn keyword_collapse_keeps_messages_and_reveals_only_the_requested_row() {
+    use crate::api::state;
+
+    let mut rig = Rig::new();
+    state::reset();
+    settings_model::put("plugins.BlockKeywords.blockedWords", json!("spoiler"));
+    settings_model::set("plugins.BlockKeywords.ignoreBlockedMessages", false);
+    rig.builtin("BlockKeywords");
+    for id in ["91", "92"] {
+        let message = json!({
+            "channel_id": "10", "id": id, "author": { "id": "200" }, "content": "spoiler"
+        })
+        .to_string();
+        assert!(matches!(rig.before("MESSAGE_CREATE", &message), Some(Verdict::Pass)));
+        state::ingest("MESSAGE_CREATE", &message);
+        rig.after("MESSAGE_CREATE", &message);
+        rig.pump();
+        let row = state::message_override(id.parse().unwrap()).unwrap();
+        assert!(row.keyword_collapsed && !row.keyword_expanded && !row.hidden);
+    }
+    state::reveal_keyword_message(91);
+    assert!(state::message_override(91).unwrap().keyword_expanded);
+    assert!(!state::message_override(92).unwrap().keyword_expanded);
+    let edit = r#"{"id":"92","channel_id":"10","content":"safe"}"#;
+    state::ingest("MESSAGE_UPDATE", edit);
+    rig.after("MESSAGE_UPDATE", edit);
+    rig.pump();
+    assert!(!state::message_override(92).is_some_and(|row| row.keyword_collapsed));
+    rig.disable("BlockKeywords");
+    assert!(!state::message_override(91).is_some_and(|row| row.keyword_collapsed));
+    settings_model::set("plugins.BlockKeywords.ignoreBlockedMessages", true);
+}
+
+#[test]
 fn block_keywords_drops_matching_messages_and_renders_regex_helper() {
     let mut rig = Rig::new();
     settings_model::put("plugins.BlockKeywords.blockedWords", json!("spoiler, leak"));

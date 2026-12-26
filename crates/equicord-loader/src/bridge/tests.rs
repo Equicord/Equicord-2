@@ -9921,10 +9921,15 @@ fn copy_file_contents_tracks_each_attachment_until_its_own_timer_expires() {
         {"id":"12","filename":"b.txt","url":"https://example.org/b.txt"},
         {"id":"13","filename":"big.txt","url":"https://example.org/big.txt","size":6000000}
     ]});
+    crate::api::state::ingest(
+        "MESSAGE_CREATE",
+        &json!({"id":"2","channel_id":"1","attachments":message["attachments"]}).to_string(),
+    );
     let row = rig.message_accessory(plugin, 1, 2, message.clone());
-    assert_eq!(row["children"][2]["disabled"], true);
-    for index in [0, 0, 1, 2] {
-        let action = &row["children"][index]["action"];
+    assert_eq!(row["children"][2]["type"], "text");
+    assert!(row["children"][2]["text"].as_str().unwrap().contains("too large"));
+    for index in [0, 0, 1] {
+        let action = &row["children"][index]["children"][1]["action"];
         rig.after(
             "equicord:extension-action",
             &json!({"owner":plugin,"slot":"message_accessory","id":plugin,"action":action}).to_string(),
@@ -9934,13 +9939,13 @@ fn copy_file_contents_tracks_each_attachment_until_its_own_timer_expires() {
     assert_eq!(rig.storage(plugin)["copies"], "AB");
     assert_eq!(rig.storage(plugin)["delay"], 2000);
     let row = rig.message_accessory(plugin, 1, 2, message.clone());
-    assert_eq!(row["children"][0]["icon"], "icons/CheckmarkSmall.svg");
-    assert_eq!(row["children"][1]["tooltip"], "Copied!");
+    assert_eq!(row["children"][0]["children"][1]["icon"], "icons/CheckmarkSmall.svg");
+    assert_eq!(row["children"][1]["children"][1]["tooltip"], "Copied!");
     rig.after("test:expire", "{}");
     rig.pump();
     let row = rig.message_accessory(plugin, 1, 2, message);
-    assert_eq!(row["children"][0]["icon"], "icons/Copy.svg");
-    assert_eq!(row["children"][1]["icon"], "icons/CheckmarkSmall.svg");
+    assert_eq!(row["children"][0]["children"][1]["icon"], "icons/Copy.svg");
+    assert_eq!(row["children"][1]["children"][1]["icon"], "icons/CheckmarkSmall.svg");
     rig.disable(plugin);
     crate::api::state::reset();
 }

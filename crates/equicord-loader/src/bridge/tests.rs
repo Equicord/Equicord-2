@@ -854,6 +854,359 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
 }
 
 #[test]
+fn image_zoom_pans_across_the_selected_attachment_and_masks_the_lens() {
+    const NAME: &str = "ImageZoom";
+    let mut rig = Rig::new();
+    settings_model::set("plugins.ImageZoom.enabled", true);
+    settings_model::put("plugins.ImageZoom.size", json!(100));
+    settings_model::put("plugins.ImageZoom.zoom", json!(2));
+    settings_model::set("plugins.ImageZoom.square", false);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ImageZoom\n"))
+        .unwrap();
+    rig.load(
+        NAME,
+        &[
+            r#"
+            const fixture = equicord.images.encodePng({
+                width: 2, height: 1, data: new Uint8Array([255,0,0,255,0,0,255,255]), delay: 0
+            });
+            ((equicord, fetch) => {
+            "#,
+            code,
+            r#"
+            })({
+                ...equicord,
+                stores: { ...equicord.stores, message: () => ({
+                    attachments: ["a", "b"].map(id => ({id, filename: "test.png", url:"https://example.invalid/" + id}))
+                }) },
+                ui: { ...equicord.ui, modals: { ...equicord.ui.modals, open(options) {
+                    const samples = [];
+                    return {
+                        native:true, close:options.onClose, update() {},
+                        previewPng(bytes) {
+                            equicord.images.decode(bytes).then(([frame]) => {
+                                if (!samples.length && frame.width === 440 && frame.height === 220) {
+                                    options.onAction("mode");
+                                    return;
+                                }
+                                const center = (50 * frame.width + 50) * 4;
+                                samples.push([frame.data[3], frame.data[center], frame.data[center + 2]]);
+                                if (samples.length === 1) options.onAction("x", "0");
+                                else if (samples.length === 2) options.onAction("square");
+                                else equicord.storage.set("samples", samples);
+                            });
+                            return "lens.png";
+                        }
+                    };
+                } } }
+            }, async url => {
+                equicord.storage.set("url", url);
+                return {ok:true, bytes:() => fixture};
+            });
+            "#,
+        ]
+        .concat(),
+    );
+    for attachment in [None, Some("b")] {
+        let menu = json!({
+            "navId":"image-context","navIds":["image-context"],"messageId":"22",
+            "channelId":"11","attachmentId":attachment,"children":[]
+        });
+        let verdict = rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &menu.to_string());
+        let Some(Verdict::Replace(json)) = verdict else {
+            panic!("missing zoom menu")
+        };
+        assert!(json.contains("vc-zoom"));
+        assert_eq!(json.contains("vc-zoom-b"), attachment.is_none());
+        assert_eq!(json.contains("2. test.png"), attachment.is_none());
+    }
+    rig.click(
+        "context_menu",
+        NAME,
+        "vc-zoom",
+        json!({"target":"image-context","channelId":"11","messageId":"22","attachmentId":"b"}),
+    );
+    for _ in 0..20 {
+        if !rig.storage(NAME)["samples"].is_null() {
+            break;
+        }
+        let task = rig.tasks.recv_timeout(Duration::from_secs(3)).unwrap();
+        rig.engine.handle(task);
+    }
+    let result = rig.storage(NAME);
+    assert_eq!(result["url"], "https://example.invalid/b");
+    assert_eq!(result["samples"], json!([[0, 0, 255], [0, 255, 0], [255, 255, 0]]));
+    rig.disable(NAME);
+    settings_model::set("plugins.ImageZoom.square", false);
+}
+
+#[test]
+fn quote_and_remix_preview_and_save_the_rendered_message_image() {
+    for (name, item, expected) in [
+        ("Quoter", "vc-quote", json!(["Test quote - Alice.png", 1200, 600])),
+        ("RemixRevived", "vc-remix", json!(["remix.png", 1, 2])),
+    ] {
+        let mut rig = Rig::new();
+        settings_model::set(&format!("plugins.{name}.enabled"), true);
+        settings_model::set("plugins.Quoter.saveAsGif", false);
+        let (_, code) = BUILTIN
+            .iter()
+            .find(|(_, code)| code.starts_with(&format!("// @name {name}\n")))
+            .unwrap();
+        rig.load(
+            name,
+            &[
+                r#"
+                const fixture = equicord.images.encodePng({
+                    width: 2, height: 1, data: new Uint8Array([255,0,0,255,0,0,255,255]), delay: 0
+                });
+                const guild = {id:"77",name:"",owner_id:"100"};
+                const destination = {id:"88",name:"test",guild_id:"77",type:0};
+                ((equicord, fetch) => {
+                "#,
+                code,
+                r#"
+                })({
+                    ...equicord,
+                    RestAPI: { async get() { return {body:[{id:"77",name:"The Boys"}]}; } },
+                    stores: { ...equicord.stores, me:()=>({id:"100"}), guilds:()=>[guild], guild:()=>guild,
+                        channels:()=>[{...destination,id:"89",name:"Test",type:2},destination], channel:id=>id==="88"?destination:null, message: () => ({
+                        content:"Test quote", author:{id:"100", username:"Alice"},
+                        attachments:[{filename:"test.png",url:"https://example.invalid/test.png"}]
+                    }) },
+                    files: { ...equicord.files, async saveBytes(filename, data) {
+                        const [frame] = await equicord.images.decode(data);
+                        equicord.storage.set("saved", [filename, frame.width, frame.height]);
+                        return true;
+                    } },
+                    ui: { ...equicord.ui, modals: { ...equicord.ui.modals, open(options) {
+                        let rotated = false;
+                        let checked = false;
+                        let latest;
+                        return {
+                            native:true, close:options.onClose,
+                            previewPng(bytes) { if (bytes[0] === 137) return "preview.png"; },
+                            update({body}) {
+                                latest = body;
+                                if (checked) return;
+                                const top = body.children[0];
+                                const remix = options.title === "Remix";
+                                const first = remix ? top.children[0] : top;
+                                if (first.color === "danger") equicord.storage.set("saved", first.text);
+                                if (first.src !== "preview.png" || (remix && body.children.at(-1).children[0].children[0].disabled)) return;
+                                if (remix && [body.children[1], body.children[2], body.children.at(-1)].some(row =>
+                                    row.children.some(cell => cell.flexGrow !== 1 || cell.width !== 1 || cell.children[0].type !== "button"))) {
+                                    equicord.storage.set("saved", "uneven button row");
+                                    return;
+                                }
+                                if (remix && (top.justify !== "center" || top.height !== 260 ||
+                                    first.width !== (rotated ? 130 : 480) || first.height !== (rotated ? 260 : 240))) {
+                                    equicord.storage.set("saved", "unexpected preview geometry");
+                                    return;
+                                }
+                                if (options.title !== "Remix" && !checked) {
+                                    checked = true;
+                                    const controls = body.children[1].children.flatMap(row => row.children ?? []);
+                                    const buttons = body.children.at(-1).children.map(row => row.children[0].label);
+                                    equicord.storage.set("layout", [
+                                        options.title, options.size, first.radius, controls.map(row => row.label), buttons
+                                    ]);
+                                    Promise.resolve().then(async () => {
+                                        await options.onAction("send");
+                                        await options.onAction("search", "the boys #test");
+                                        const suggestion = latest.children[1].children[0];
+                                        const disabled = latest.children.at(-1).children[1].children[0].disabled;
+                                        await options.onAction("pick:88");
+                                        const selected = latest.children.find(node => node.type === "input");
+                                        equicord.storage.set("search", [suggestion.action, suggestion.children[0].icon, suggestion.children[1].children[0].text,
+                                            suggestion.children[2].children[0].text, disabled, selected?.placeholder]);
+                                        await options.onAction("cancel");
+                                        await options.onAction("save");
+                                    });
+                                    return;
+                                }
+                                const turn = options.title === "Remix" && !rotated;
+                                rotated = true;
+                                Promise.resolve().then(() => options.onAction(turn ? "rotate" : "save"));
+                            }
+                        };
+                    } } }
+                }, async () => ({ok:true, bytes:() => fixture}));
+                "#,
+            ]
+            .concat(),
+        );
+        let menu = json!({
+            "navId":"message","navIds":["message"],"messageId":"22","channelId":"11","children":[]
+        });
+        let verdict = rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &menu.to_string());
+        assert!(
+            matches!(verdict, Some(Verdict::Replace(json)) if json.contains(item)),
+            "{name}"
+        );
+        rig.click(
+            "context_menu",
+            name,
+            item,
+            json!({"target":"message","channelId":"11","messageId":"22"}),
+        );
+        for _ in 0..30 {
+            if !rig.storage(name)["saved"].is_null() {
+                break;
+            }
+            let task = rig.tasks.recv_timeout(Duration::from_secs(5)).unwrap();
+            rig.engine.handle(task);
+        }
+        assert_eq!(rig.storage(name)["saved"], expected, "{name}");
+        if name == "Quoter" {
+            assert_eq!(
+                rig.storage(name)["search"],
+                json!([
+                    "pick:88",
+                    "icons/Text.svg",
+                    "test",
+                    "The Boys",
+                    true,
+                    "Send to The Boys  ·  #test"
+                ])
+            );
+            assert_eq!(
+                rig.storage(name)["layout"],
+                json!([
+                    "Catch Them In 4K.",
+                    "md",
+                    20,
+                    ["Grayscale", "Save as GIF", "Show Watermark"],
+                    ["Export", "Send"]
+                ])
+            );
+        }
+    }
+}
+
+#[test]
+fn petpet_chat_options_keep_mentions_native_and_clear_on_exit() {
+    use crate::plugin_api::extensions;
+    static DRAFT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    let mut rig = Rig::new();
+    extensions::record_active_channel(300000000000000001);
+    *DRAFT.lock().unwrap() = "/petpet".into();
+    plugins::natives::register("getDraft", |_| Ok(json!(DRAFT.lock().unwrap().clone())));
+    plugins::natives::register("replaceLastInDraft", |args| {
+        *DRAFT.lock().unwrap() = args[0].as_str().unwrap().to_owned();
+        Ok(Value::Null)
+    });
+    rig.builtin("PetPet");
+    rig.pump();
+    let enter = r#"{"key":"enter","textInputFocused":true}"#;
+    assert!(matches!(rig.before("equicord:keydown", enter), Some(Verdict::Drop)));
+    rig.engine.fire_all_timers();
+    rig.pump();
+    assert_eq!(*DRAFT.lock().unwrap(), " /petpet ");
+    for (action, expected) in [("user", " /petpet user: @"), ("url", " /petpet url: ")] {
+        rig.after(
+            "equicord:extension-action",
+            &json!({"slot":"chat_button","owner":"PetPet","id":"petpet-options","action":action}).to_string(),
+        );
+        rig.pump();
+        assert_eq!(*DRAFT.lock().unwrap(), expected);
+        if action == "user" {
+            assert!(!matches!(rig.before("equicord:keydown", enter), Some(Verdict::Drop)));
+        }
+    }
+    rig.after(
+        "equicord:draft-change",
+        r#"{"channelId":"300000000000000001","draft":""}"#,
+    );
+    rig.pump();
+    assert!(!matches!(rig.before("equicord:keydown", enter), Some(Verdict::Drop)));
+    rig.disable("PetPet");
+    extensions::clear_active_channel();
+}
+
+#[test]
+fn image_commands_export_animations_resized_gifs_and_avatar_clouds_locally() {
+    for (name, command, expected) in [
+        (
+            "PetPet",
+            "/petpet delay:27 resolution:16",
+            json!(["draft:1", 10, 16, 16, 30]),
+        ),
+        ("MoreCommands", "/imgtogif width:8", json!(["image.gif", 1, 8, 4, 0])),
+        (
+            "MoreCommands",
+            "/friendcloud count:1",
+            json!(["friendcloud.png", 1, 196, 196, 0]),
+        ),
+    ] {
+        let mut rig = Rig::new();
+        settings_model::set(&format!("plugins.{name}.enabled"), true);
+        let (_, code) = BUILTIN
+            .iter()
+            .find(|(_, code)| code.starts_with(&format!("// @name {name}\n")))
+            .unwrap();
+        rig.load(
+            name,
+            &[
+                r#"
+                const fixture = equicord.images.encodePng({
+                    width: 2, height: 1, data: new Uint8Array([255,0,0,255,0,0,255,255]), delay: 0
+                });
+                ((equicord, fetch) => {
+                "#,
+                code,
+                r#"
+                })({
+                    ...equicord,
+                    stores: { ...equicord.stores, user: id => ({id, username:"test"}) },
+                    RestAPI: { async get() { return {body:{user_affinities:[{user_id:"100"}]}}; } },
+                    files: {
+                        ...equicord.files,
+                        async pickFiles() { return [{name: "test.png", bytes: await fixture}]; },
+                        async attachImage(channelId, bytes) {
+                            const frames = await equicord.images.decode(bytes);
+                            const {width, height, delay} = frames[0];
+                            equicord.storage.set("result", ["draft:" + channelId, frames.length, width, height, delay]);
+                            return true;
+                        },
+                        async saveBytes(filename, bytes) {
+                            const frames = await equicord.images.decode(bytes);
+                            const {width, height, delay} = frames[0];
+                            equicord.storage.set("result", [filename, frames.length, width, height, delay]);
+                            return true;
+                        }
+                    },
+                    commands: {
+                        ...equicord.commands,
+                        sendBotMessage(_, msg) { equicord.storage.set("result", msg.content); }
+                    }
+                }, async () => ({ok: true, bytes: () => fixture}));
+                "#,
+            ]
+            .concat(),
+        );
+        let payload = json!({"channelId":"1","content":command,"nonce":"2"}).to_string();
+        assert!(
+            matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)),
+            "{command}"
+        );
+        rig.engine.fire_all_timers();
+        for _ in 0..40 {
+            if !rig.storage(name)["result"].is_null() {
+                break;
+            }
+            let task = rig.tasks.recv_timeout(Duration::from_secs(3)).unwrap();
+            rig.engine.handle(task);
+        }
+        assert_eq!(rig.storage(name)["result"], expected, "{name}");
+        rig.disable(name);
+    }
+}
+
+#[test]
 fn image_layers_clip_and_round_trip_through_png_and_animated_gif() {
     let mut rig = Rig::new();
     rig.load("ImageTest", r#"

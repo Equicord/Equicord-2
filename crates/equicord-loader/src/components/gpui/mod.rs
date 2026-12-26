@@ -354,6 +354,7 @@ struct Controls {
 }
 
 static CONTROLS: OnceLock<Controls> = OnceLock::new();
+static FALLBACK_LAYOUT: OnceLock<locate::Layout> = OnceLock::new();
 // StyleRefinement::default and the Interactivity hover_style, hitbox behaviour and
 // scroll_offset offsets. See docs/re/hover.md and docs/re/select.md.
 static HOVER: OnceLock<(usize, usize, usize, Option<usize>, usize)> = OnceLock::new();
@@ -389,6 +390,13 @@ pub fn is_ready() -> bool {
 
 pub(super) fn controls_ready() -> bool {
     BASICS.get().is_some() && CONTROLS.get().is_some()
+}
+
+fn style_layout() -> Option<&'static locate::Layout> {
+    CONTROLS
+        .get()
+        .map(|controls| &controls.builders.layout)
+        .or_else(|| FALLBACK_LAYOUT.get())
 }
 
 /// Returns the live GPUI `&mut App` pointer while inside a `button_for` / `slot_icon_button`
@@ -1541,6 +1549,10 @@ pub fn prepare(image: &Image) -> Result<(), String> {
         if let Ok(sites) = surface_native_input::Sites::resolve(image) {
             let _ = surface_native_input::INPUT.set(sites);
         }
+    } else if FALLBACK_LAYOUT.get().is_none()
+        && let Ok(layout) = locate::Layout::resolve(image)
+    {
+        let _ = FALLBACK_LAYOUT.set(layout);
     }
     let _ = PREPARED.set(result.is_ok());
     result
@@ -2355,12 +2367,15 @@ impl Gpui {
     }
 
     pub fn style(&self, mut div: Div, apply: impl FnOnce(Style)) -> Div {
+        let (Some(basics), Some(layout)) = (BASICS.get(), style_layout()) else {
+            return div;
+        };
         // SAFETY: the ActionRow style accessor returns this Div's live refinement.
         unsafe {
-            let style_mut: extern "C" fn(*mut u8) -> *mut u8 = transmute(BASICS.get().unwrap().style_mut);
+            let style_mut: extern "C" fn(*mut u8) -> *mut u8 = transmute(basics.style_mut);
             apply(Style {
                 ptr: style_mut(div.0.as_mut_ptr()),
-                layout: &CONTROLS.get().unwrap().builders.layout,
+                layout,
             });
         }
         div
@@ -2786,10 +2801,7 @@ impl Gpui {
     }
 
     pub fn style_at(ptr: *mut u8) -> Option<Style> {
-        CONTROLS.get().map(|controls| Style {
-            ptr,
-            layout: &controls.builders.layout,
-        })
+        style_layout().map(|layout| Style { ptr, layout })
     }
 
     pub fn valid_icon(&self, meta: &serde_json::Value) -> Option<&'static str> {
@@ -3647,6 +3659,14 @@ mod tests {
             pins.pin("button_scale_offset", Offset(controls.button_scale));
             pins.pin("button_wide_offset", controls.button_wide.map(Offset));
         }
+    }
+
+    #[test]
+    fn style_skips_callback_without_controls() {
+        let mut called = false;
+        let div = Gpui::new(0).style(Div([0x5a; 0x88]), |_| called = true);
+        assert!(!called);
+        assert_eq!(div.0, [0x5a; 0x88]);
     }
 
     #[test]

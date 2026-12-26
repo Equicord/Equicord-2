@@ -20897,6 +20897,7 @@ fn timezones_picker_searches_saves_and_clears_a_local_zone() {
     plugins::natives::register("resolveTimeZone", plugins::natives::resolve_time_zone);
     settings_model::set("plugins.Timezones.enabled", true);
     settings_model::set("plugins.Timezones.useDatabase", false);
+    plugins::natives::register("listTimeZones", plugins::natives::list_time_zones);
     let (_, code) = BUILTIN
         .iter()
         .find(|(_, code)| code.starts_with("// @name Timezones\n"))
@@ -20907,10 +20908,12 @@ fn timezones_picker_searches_saves_and_clears_a_local_zone() {
             dataStore:{...equicord.dataStore,get:async () => ({}),set:async (key,value) => equicord.storage.set(key,value)},
             ui:{...equicord.ui,modals:{...equicord.ui.modals,open(options) {
                 Promise.resolve().then(() => {
-                    if (options.footer?.length) options.onAction("clear");
+                    if (equicord.storage.get("picker")) options.onAction("clear");
                     else {
                         options.onAction("search","new york");
-                        options.onAction(equicord.storage.get("picker").children[1].children[0].action);
+                        const city = equicord.storage.get("picker").children.find(row => row.id === "America/New_York");
+                        options.onAction(city.action);
+                        options.onAction("save");
                     }
                 });
                 return {close:options.onClose,update:next => equicord.storage.set("picker",next.body)};
@@ -20952,12 +20955,33 @@ fn timezones_picker_searches_saves_and_clears_a_local_zone() {
 }
 
 #[test]
+fn timezone_picker_lists_resolvable_cities() {
+    let mut rig = Rig::new();
+    plugins::natives::register("listTimeZones", plugins::natives::list_time_zones);
+    plugins::natives::register("resolveTimeZone", plugins::natives::resolve_time_zone);
+    rig.load(
+        "TestTimeZones",
+        r#"equicord.definePlugin({ start() {
+            const zones = Intl.supportedValuesOf("timeZone");
+            const timeZone = zones.find(zone => zone === "America/New_York");
+            const fmt = new Intl.DateTimeFormat("en-US", { timeZone });
+            equicord.storage.set("out", [timeZone, fmt.resolvedOptions().timeZone]);
+        } })"#,
+    );
+    assert_eq!(
+        rig.storage("TestTimeZones")["out"],
+        json!(["America/New_York", "America/New_York"])
+    );
+}
+
+#[test]
 fn timezones_shows_local_or_the_remote_time_and_offset_for_known_profiles() {
     use crate::plugin_api::profile_sections::test_sections;
 
     let mut rig = Rig::new();
     plugins::natives::register("resolveTimeZone", plugins::natives::resolve_time_zone);
     settings_model::set("plugins.Timezones.enabled", true);
+    settings_model::set("plugins.Timezones.useDatabase", true);
     let (_, code) = BUILTIN
         .iter()
         .find(|(_, code)| code.starts_with("// @name Timezones\n"))
@@ -21000,6 +21024,20 @@ fn timezones_shows_local_or_the_remote_time_and_offset_for_known_profiles() {
         label.contains(':') && (label.ends_with(" GMT-3") || label.ends_with(" GMT-4")),
         "{label}"
     );
+    use crate::plugin_api::extensions::visible_for_slot;
+    use crate::plugin_api::message_accessories::{DECORATION, resolve_nodes};
+    crate::api::state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"id":"71","channel_id":"72","author":{"id":"2251799813685248"},"timestamp":"2025-02-01T02:00:00Z","content":"test"}"#,
+    );
+    let decorations = || resolve_nodes(DECORATION, 72, 71, visible_for_slot(DECORATION));
+    decorations();
+    rig.pump();
+    let rows = decorations();
+    let time = rows.iter().find(|row| row.owner == "Timezones").unwrap();
+    let tooltip = time.meta["node"]["tooltip"].as_str().unwrap();
+    assert!(tooltip.contains("January 31, 2025"), "{tooltip}");
+
     let unknown = 1 << 50;
     assert!(test_sections(unknown, false).is_empty());
     rig.pump();

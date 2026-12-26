@@ -9015,6 +9015,430 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
 }
 
 #[test]
+fn better_search_maps_filters_pages_and_opens_only_hits() {
+    let mut rig = Rig::new();
+    const NAME: &str = "BetterSearch";
+    settings_model::set("plugins.BetterSearch.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name BetterSearch\n"))
+        .unwrap();
+    rig.load(
+        NAME,
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+            })((() => {
+                const calls = [];
+                return {
+                    ...equicord,
+                    stores: {
+                        ...equicord.stores, activeChannelId: () => "11",
+                        channel: id => ({ id, guild_id: "22" })
+                    },
+                    RestAPI: { async get(req) {
+                        calls.push(req);
+                        equicord.storage.set("calls", calls);
+                        return { status: 200, body: { total_results: 27, messages: [[
+                            { id: "33", channel_id: "11", hit: false },
+                            { id: "44", channel_id: "11", hit: true, content: "fixture" }
+                        ]] } };
+                    } },
+                    native: {
+                        ...equicord.native, showToast() {},
+                        openChannel(...args) { equicord.storage.set("jump", args); return true; }
+                    },
+                    ui: { ...equicord.ui, modals: { ...equicord.ui.modals, open(options) {
+                        Promise.resolve().then(async () => {
+                            const click = options.onAction;
+                            await click("query", "fixture emb");
+                            await click("complete:embedType:");
+                            await click("complete:embedType:image");
+                            equicord.storage.set("completed", equicord.storage.get("last").children[0].value);
+                            await click("query", "slop:101");
+                            await click("search");
+                            await click("query", "fixture slop:0 mentionEveryone:false embedType:image repliedToUserId:12345678901234567");
+                            await Promise.all([click("search"), click("search")]);
+                            await click("next");
+                            await click("jump:33");
+                            await click("jump:44");
+                        }).catch(e => equicord.storage.set("error", String(e)));
+                        return {
+                            native: true, close() { options.onClose(); },
+                            update({body}) { equicord.storage.set("last", body); }
+                        };
+                    } } }
+                };
+            })());
+            "#,
+        ]
+        .concat(),
+    );
+    let plugin = plugins::all().into_iter().find(|plugin| plugin.name == NAME).unwrap();
+    toolbox_click(plugin, "Search this channel");
+    rig.pump();
+    let state = rig.storage(NAME);
+    let calls = state["calls"].as_array().unwrap_or_else(|| panic!("{state}"));
+    assert_eq!(calls.len(), 2);
+    assert_eq!(state["completed"], "fixture embedType:image ");
+    let results = state["last"]["children"].as_array().unwrap().last().unwrap();
+    assert_eq!(results["children"][0]["flexShrink"], 0);
+    assert_eq!(results["children"][0]["minHeight"], 36);
+    assert_eq!(calls[0]["url"], "/guilds/22/messages/search");
+    assert_eq!(
+        calls[0]["query"],
+        json!({
+            "content": "fixture", "slop": 0, "mention_everyone": false, "embed_type": "image",
+            "replied_to_user_id": "12345678901234567", "channel_id": "11", "limit": 25, "offset": 0
+        })
+    );
+    assert_eq!(calls[1]["query"]["offset"], 25);
+    assert_eq!(state["jump"], json!(["11", "22", "44"]));
+    assert_valid_ui_node(&state["last"], NAME);
+    rig.disable(NAME);
+}
+
+#[test]
+fn server_search_opens_from_the_rail_and_unregisters() {
+    use crate::components::plugin_modal::OPENED;
+
+    const NAME: &str = "ServerSearch";
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    OPENED.lock().unwrap().clear();
+    rig.builtin(NAME);
+    rig.click("server_list", NAME, "server-search", json!({}));
+    let body = OPENED.lock().unwrap().last().cloned().unwrap();
+    assert_valid_ui_node(&body, NAME);
+    assert_eq!(body["children"][0]["placeholder"], "Search servers or #channels");
+    assert_eq!(body["children"][1]["text"], "No matching servers or channels");
+    rig.disable(NAME);
+    assert!(
+        !crate::plugin_api::extensions::all_entries()
+            .iter()
+            .any(|entry| entry.owner == NAME && entry.slot == "server_list")
+    );
+}
+
+#[test]
+fn read_all_remounts_one_button_and_cancels_pending_batches_on_disable() {
+    use crate::api::state::{ingest, reset};
+
+    const NAME: &str = "ReadAllNotificationsButton";
+    const KEY: &str = "plugins.ReadAllNotificationsButton.compact";
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    let buttons = || {
+        crate::plugin_api::extensions::all_entries()
+            .into_iter()
+            .filter(|entry| entry.owner == NAME && entry.slot == "server_list")
+            .collect::<Vec<_>>()
+    };
+    rig.builtin(NAME);
+    for compact in [false, true, false, true] {
+        settings_model::set(KEY, compact);
+        rig.engine.handle(Task::Setting(KEY.to_owned()));
+        rig.pump();
+        let entries = buttons();
+        let [button] = entries.as_slice() else {
+            panic!("expected one Read All button, got {entries:?}");
+        };
+        assert_eq!(button.id, "read-all");
+        assert_eq!(button.meta["tooltip"], "Read All");
+        assert_eq!(button.meta["label"], "Read All");
+        assert_eq!(button.meta["showLabel"], compact);
+        if compact {
+            assert!(button.meta["icon"].is_null());
+        } else {
+            assert_eq!(button.meta["icon"], "icons/DoubleCheckmark.svg");
+        }
+    }
+
+    let channels: Vec<_> = (1..=101)
+        .map(|id| json!({ "id": id.to_string(), "type": 0, "last_message_id": "1001" }))
+        .collect();
+    ingest(
+        "READY",
+        &json!({ "guilds": [{ "id": "2000", "channels": channels }] }).to_string(),
+    );
+    rig.click("server_list", NAME, "read-all", json!({}));
+    assert_eq!(rest.lock().unwrap().len(), 1);
+    rig.disable(NAME);
+    rig.engine.fire_all_timers();
+    rig.pump();
+    assert!(buttons().is_empty());
+    assert_eq!(rest.lock().unwrap().len(), 1);
+    rig.builtin(NAME);
+    let restored = buttons();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].meta["showLabel"], true);
+    reset();
+}
+
+#[test]
+fn read_all_rechecks_joined_threads_in_the_synced_channels() {
+    use crate::api::state::{ingest, query, reset};
+
+    let _rig = Rig::new();
+    let ready = json!({"guilds": [{"id": "90", "threads": [
+        {"id":"11", "parent_id":"21", "type":11, "last_message_id":"101"},
+        {"id":"12", "parent_id":"21", "type":11, "last_message_id":"102"},
+        {"id":"13", "parent_id":"22", "type":11, "last_message_id":"103"}
+    ]}]});
+    ingest("READY", &ready.to_string());
+    let snapshot = query("unreadChannels", "", "");
+    assert_eq!(snapshot.as_array().unwrap().len(), 3);
+
+    let sync = json!({
+        "guild_id":"90", "channel_ids":["21"],
+        "threads":[{"id":"11", "parent_id":"21", "type":11, "last_message_id":"101"}],
+        "members":[]
+    });
+    ingest("THREAD_LIST_SYNC", &sync.to_string());
+    let remaining = json!([{"channel_id":"13","message_id":"103","guild_id":"90"}]);
+    assert_eq!(query("unreadChannels", &snapshot.to_string(), ""), remaining);
+    assert_eq!(query("unreadChannels", "", ""), remaining);
+
+    ingest("THREAD_LIST_SYNC", r#"{"guild_id":"90","threads":[],"members":[]}"#);
+    assert_eq!(query("unreadChannels", "", ""), json!([]));
+    reset();
+}
+
+#[test]
+fn read_all_uses_session_state_and_batches_more_than_five_hundred_channels() {
+    use crate::api::state::{ingest, reset};
+
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    let channels: Vec<_> = (1..=496)
+        .map(|id| json!({ "id": id.to_string(), "type": 0, "last_message_id": "1001" }))
+        .chain([
+            json!({ "id": "498", "type": 2, "last_message_id": "1001" }),
+            json!({ "id": "499", "type": 4, "last_message_id": "1001" }),
+            json!({ "id": "500", "type": 0, "last_message_id": "1001" }),
+            json!({ "id": "504", "type": 0, "last_message_id": "1001" }),
+        ])
+        .collect();
+    let ready = json!({
+        "guilds": [{
+            "id": "2000",
+            "channels": channels,
+            "threads": [{ "id": "503", "type": 11, "last_message_id": "1001" }],
+            "channel_updates": [{ "id": "506", "last_message_id": "1001" }],
+        }],
+        "read_state": [
+            { "id": "500", "last_message_id": "1001" },
+            { "id": "504", "last_message_id": "1001", "mention_count": 1 },
+        ],
+    });
+    ingest("READY", &ready.to_string());
+    ingest(
+        "READY_SUPPLEMENTAL",
+        r#"{"lazy_private_channels":[{"id":"501","type":1,"last_message_id":"1001"}]}"#,
+    );
+    ingest(
+        "THREAD_LIST_SYNC",
+        r#"{"guild_id":"2000","threads":[{"id":"502","type":11,"last_message_id":"1001"},{"id":"505","type":11,"last_message_id":"1001"}],"members":[{"id":"502"}]}"#,
+    );
+    ingest("MESSAGE_CREATE", r#"{"channel_id":"502","id":"1002"}"#);
+
+    rig.builtin("ReadAllNotificationsButton");
+    rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+    assert_eq!(rest.lock().unwrap().len(), 1);
+    for _ in 0..5 {
+        rig.engine.fire_all_timers();
+        rig.pump();
+    }
+    {
+        let calls = rest.lock().unwrap();
+        let counts: Vec<_> = calls
+            .iter()
+            .map(|call| call["body"]["read_states"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(counts, [100, 100, 100, 100, 100, 1]);
+        let mut ids = std::collections::HashSet::new();
+        for call in calls.iter() {
+            assert_eq!(call["path"], "/read-states/ack-bulk");
+            for ack in call["body"]["read_states"].as_array().unwrap() {
+                let id = ack["channel_id"].as_str().unwrap().parse::<u64>().unwrap();
+                assert!(ids.insert(id));
+                assert!(ack.get("guild_id").is_none());
+                assert_eq!(ack["read_state_type"], 0);
+                assert_eq!(ack["message_id"], if id == 502 { "1002" } else { "1001" });
+                ingest(
+                    "MESSAGE_ACK",
+                    &json!({ "channel_id": ack["channel_id"], "message_id": ack["message_id"], "mention_count": 0 })
+                        .to_string(),
+                );
+            }
+        }
+        assert_eq!(ids, (1..=496).chain([498, 502, 503, 504, 506]).collect());
+    }
+    rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+    assert_eq!(rest.lock().unwrap().len(), 6);
+    reset();
+}
+
+#[test]
+fn read_all_rechecks_pending_channels_after_reconnecting() {
+    use crate::api::state::{ingest, reset};
+
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    let channels: Vec<_> = (1..=103)
+        .map(|id| json!({ "id": id.to_string(), "type": 0, "last_message_id": "1001" }))
+        .collect();
+    let user = json!({ "id": "848339671629299742" });
+    let ready = json!({ "user": user, "guilds": [{ "id": "2000", "channels": channels }] });
+    ingest("READY", &ready.to_string());
+    rig.builtin("ReadAllNotificationsButton");
+    rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+
+    // The snapshot has no fixed order. Reconnect with two of the three unsent channels.
+    let pending: Vec<_> = {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let sent = calls[0]["body"]["read_states"].as_array().unwrap();
+        channels
+            .iter()
+            .filter(|ch| !sent.iter().any(|ack| ack["channel_id"] == ch["id"]))
+            .collect()
+    };
+    let [read, newer, _removed] = pending.as_slice() else {
+        panic!("expected three queued channels")
+    };
+    let reconnect = json!({
+        "user": user,
+        "guilds": [{ "id": "2000", "channels": [read, newer] }],
+        "read_state": [{ "id": read["id"], "last_message_id": "1001" }],
+        "private_channels": [{ "id": "3000", "type": 1, "last_message_id": "1003" }],
+    });
+    ingest("READY", &reconnect.to_string());
+    ingest(
+        "MESSAGE_CREATE",
+        &json!({ "channel_id": newer["id"], "id": "1002" }).to_string(),
+    );
+    rig.engine.fire_all_timers();
+    rig.pump();
+    {
+        let calls = rest.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1]["body"]["read_states"],
+            json!([{ "channel_id": newer["id"], "message_id": "1001", "read_state_type": 0 }])
+        );
+    }
+
+    rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+    let calls = rest.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[2]["body"]["read_states"],
+        json!([{ "channel_id": newer["id"], "message_id": "1002", "read_state_type": 0 }])
+    );
+    reset();
+}
+
+#[test]
+fn read_all_stops_between_batches_when_switching_accounts_in_the_same_server() {
+    use crate::api::state::{ingest, reset};
+
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    let channels: Vec<_> = (1..=101)
+        .map(|id| json!({ "id": id.to_string(), "type": 0, "last_message_id": "1001" }))
+        .collect();
+    let ready = |user: &str| {
+        let data = json!({
+            "user": { "id": user },
+            "guilds": [{ "id": "2000", "channels": channels }],
+        });
+        ingest("READY", &data.to_string());
+    };
+    ready("848339671629299742");
+    rig.builtin("ReadAllNotificationsButton");
+    rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+    assert_eq!(rest.lock().unwrap().len(), 1);
+
+    ready("1");
+    rig.engine.fire_all_timers();
+    rig.pump();
+    assert_eq!(rest.lock().unwrap().len(), 1);
+
+    rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+    rig.engine.fire_all_timers();
+    rig.pump();
+    assert_eq!(rest.lock().unwrap().len(), 3);
+    reset();
+}
+
+#[test]
+fn read_all_resumes_the_rate_limited_batch_when_phoenix_omits_the_retry_delay() {
+    use crate::api::state::{ingest, reset};
+
+    let mut rig = Rig::new();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let sent = requests.clone();
+    crate::api::rest::set_test_mock(Some(move |request: &Value| {
+        let mut sent = sent.lock().unwrap();
+        sent.push(request["body"].clone());
+        Ok(crate::api::rest::Response {
+            status: if sent.len() == 2 { 429 } else { 204 },
+            headers: Default::default(),
+            text: String::new(),
+            bytes: Vec::new(),
+        })
+    }));
+    let channels: Vec<_> = (1..=101)
+        .map(|id| json!({ "id": id.to_string(), "type": 0, "last_message_id": "1001" }))
+        .collect();
+    ingest(
+        "READY",
+        &json!({ "guilds": [{ "id": "2000", "channels": channels }] }).to_string(),
+    );
+    rig.builtin("ReadAllNotificationsButton");
+    for _ in 0..2 {
+        rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+    }
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    rig.engine.fire_all_timers();
+    rig.pump();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    rig.engine.fire_all_timers();
+    rig.pump();
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0]["read_states"].as_array().unwrap().len(), 100);
+    assert_eq!(sent[1]["read_states"].as_array().unwrap().len(), 1);
+    assert_eq!(sent[1], sent[2]);
+    reset();
+}
+
+#[test]
+fn read_all_marks_unread_channels_from_the_guild_rail() {
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    rig.builtin("ReadAllNotificationsButton");
+    crate::api::state::ingest(
+        "READY",
+        r#"{"read_state":{"entries":[{"id":"101","last_message_id":"10"}]},"guilds":[{"id":"100","channels":[{"id":"101","type":0,"last_message_id":"15"}]}]}"#,
+    );
+    rig.click("server_list", "ReadAllNotificationsButton", "read-all", json!({}));
+    let calls = rest.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["method"], "POST");
+    assert_eq!(calls[0]["path"], "/read-states/ack-bulk");
+    assert_eq!(
+        calls[0]["body"]["read_states"],
+        json!([{ "channel_id": "101", "message_id": "15", "read_state_type": 0 }])
+    );
+    crate::api::state::reset();
+}
+
+#[test]
 fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_pause_invites_and_export() {
     let mut rig = Rig::new();
     let rest = rig.record_rest();

@@ -511,6 +511,22 @@ pub(super) unsafe fn child_positions(div: *mut Div, field: usize) -> std::collec
         .collect()
 }
 
+/// The elements a live Div lays out, in order.
+///
+/// # Safety
+/// `div` is a live Div.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) unsafe fn child_elements(div: *mut Div) -> *mut [AnyElement] {
+    // SAFETY: the caller owns this live Div and CHILDREN holds its verified field.
+    CHILDREN
+        .get()
+        .and_then(|&field| unsafe { children(div, field) })
+        .map_or(
+            std::ptr::slice_from_raw_parts_mut(std::ptr::dangling_mut(), 0),
+            |children| std::ptr::slice_from_raw_parts_mut(children.elements, children.count),
+        )
+}
+
 impl Layer {
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     unsafe fn children(&self, div: *mut Div) -> Option<Children> {

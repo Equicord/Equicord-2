@@ -149,6 +149,8 @@ static OVERLAY_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_overlay
 // its own so gpui never frees it.
 static SCROLL: AtomicUsize = AtomicUsize::new(0);
 // Independent per-id Rc<RefCell<Point<Pixels>>> scroll handles for scrollable modal panes.
+#[cfg(all(windows, target_arch = "x86_64"))]
+static ROW_SCROLL: AtomicUsize = AtomicUsize::new(0);
 static SCROLL_BOXES: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
 // The EntityId of the view that rendered the last open select.
 static VIEW: AtomicU64 = AtomicU64::new(0);
@@ -1341,6 +1343,89 @@ impl Gpui {
         content
     }
 
+    /// Let `content` scroll sideways, for the one row that keeps its offset for as long as Phoenix runs.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn scroll_row(&self, mut content: Div) -> Div {
+        let (Some(&(_, _, _, Some(field), _)), Some(&(_, interactivity_off)), Some(controls)) =
+            (HOVER.get(), OVERLAY.get(), CONTROLS.get())
+        else {
+            return content;
+        };
+        content = self.style(content, |style| style.put(style.layout.overflow, [3u8, 2u8]));
+        // SAFETY: as in `scroll_box`, ROW_SCROLL keeps one reference and each rendered Div gets its own.
+        unsafe {
+            let mut rc = ROW_SCROLL.load(Ordering::Relaxed) as *mut u8;
+            if rc.is_null() {
+                let allocate: extern "C" fn(usize, usize) -> *mut u8 = transmute(controls.builders.allocate);
+                rc = allocate(size_of::<[usize; 4]>(), align_of::<usize>());
+                if rc.is_null() {
+                    return content;
+                }
+                ScrollOffset::new(rc).init();
+                ROW_SCROLL.store(rc as usize, Ordering::Relaxed);
+            }
+            ScrollOffset::new(rc).retain();
+            let interactivity = content
+                .0
+                .as_mut_ptr()
+                .add(interactivity_off)
+                .cast::<*mut u8>()
+                .read_unaligned();
+            interactivity.add(field).cast::<*mut u8>().write_unaligned(rc);
+        }
+        content
+    }
+
+    /// Change the style of a live Div.
+    ///
+    /// # Safety
+    /// `div` is a live `gpui::Div` nobody else touches during the call.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) unsafe fn restyle(&self, div: *mut u8, change: impl FnOnce(&Style)) {
+        let (Some(basics), Some(controls)) = (BASICS.get(), CONTROLS.get()) else {
+            return;
+        };
+        // SAFETY: the caller's live Div, and the builder's own accessor for its refinement.
+        let ptr = unsafe {
+            let style_mut: extern "C" fn(*mut u8) -> *mut u8 = transmute(basics.style_mut);
+            style_mut(div)
+        };
+        if !ptr.is_null() {
+            change(&Style {
+                ptr,
+                layout: &controls.builders.layout,
+            });
+        }
+    }
+
+    /// The address of a Div's Interactivity, which tells the Div from others while it lives.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn interactivity(&self, div: &Div) -> Option<usize> {
+        let &(_, offset) = OVERLAY.get()?;
+        // SAFETY: the Div boxes its Interactivity at this offset.
+        Some(unsafe { div.0.as_ptr().cast::<u8>().add(offset).cast::<usize>().read_unaligned() })
+    }
+
+    /// The elements of a live Div.
+    ///
+    /// # Safety
+    /// `div` is a live `gpui::Div` whose children nobody else touches while the slice lives.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) unsafe fn elements_of<'a>(&self, div: *mut u8) -> &'a [[u64; 4]] {
+        // SAFETY: the caller's live Div, whose children nobody writes meanwhile.
+        unsafe { &*super::surface_layers::child_elements(div.cast()) }
+    }
+
+    /// Where the elements of a live Div are, to be written too.
+    ///
+    /// # Safety
+    /// `div` is a live `gpui::Div`.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) unsafe fn elements_in(&self, div: *mut u8) -> *mut [[u64; 4]] {
+        // SAFETY: the caller's live Div.
+        unsafe { super::surface_layers::child_elements(div.cast()) }
+    }
+
     /// Reset all modal `scroll_box` vertical offsets back to the top (called when opening a new modal).
     pub fn reset_scroll_boxes() {
         let map = SCROLL_BOXES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1795,7 +1880,7 @@ impl Gpui {
     /// Resolve the live `*mut u8` (`*mut gpui::Div`) inside a boxed `Drawable<Div>` `AnyElement`
     /// without wrapping or disturbing its own layout/positioning.
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-    unsafe fn any_div_ptr(&self, target_any: [u64; 4]) -> Option<*mut u8> {
+    pub(crate) unsafe fn any_div_ptr(&self, target_any: [u64; 4]) -> Option<*mut u8> {
         const HOST_DIV_SIZE: usize = size_of::<Div>();
         let raw = target_any[1] as *mut u8;
         let vt = target_any[2] as *const usize;

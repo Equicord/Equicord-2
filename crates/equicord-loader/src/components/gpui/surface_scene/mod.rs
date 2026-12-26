@@ -1,6 +1,8 @@
 pub(super) mod clip;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) use runtime::placement_fill;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) mod quads;
 mod raw_mask;
 mod runtime;
 mod sprite;

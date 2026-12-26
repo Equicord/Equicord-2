@@ -62,6 +62,12 @@ impl Style {
         unsafe { self.ptr.add(at).cast::<T>().write_unaligned(value) }
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn get<T>(&self, at: usize) -> T {
+        // SAFETY: the offsets come from the decoded layout, and every field holds plain words.
+        unsafe { self.ptr.add(at).cast::<T>().read_unaligned() }
+    }
+
     pub fn px<const N: usize>(&self, at: usize, value: f32) {
         self.put(at, [u64::from((value * zoom()).to_bits()) << 32; N]);
     }

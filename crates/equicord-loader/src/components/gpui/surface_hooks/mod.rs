@@ -24,6 +24,12 @@ pub(super) use sidebar_width_probe::{
     account_dock_fill, account_indicator, account_reveal, account_width, sample_account_reveal,
 };
 
+/// Whether the resolver hook that makes room for the server row is in, and the workspace's widths are ours to set.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn pads_body() -> bool {
+    SURFACE_STYLE.get().is_some() && sidebar_width_probe::sets_widths()
+}
+
 pub(crate) fn sample_composer_actions(row: &Div, expanded: bool) -> Option<(f32, Option<f32>)> {
     let sites = SURFACE_STYLE.get()?;
     // SAFETY: the native builder owns this live Div and prepaint verified the same field.
@@ -443,6 +449,8 @@ unsafe extern "C-unwind" fn paint_drawable(drawable: *mut u8, window: usize, app
             Some((
                 super::surface_scene::enter_paint(window, identity),
                 placement_fill(sites, window, identity),
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                crate::plugin_api::server_row::paint(identity),
             ))
         }
     });
@@ -648,7 +656,11 @@ unsafe extern "C-unwind" fn resolve_style(
         return result;
     }
     let surfaces_active = crate::plugin_api::surface_classes::active();
-    if !surfaces_active {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let room = crate::plugin_api::server_row::room();
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let room: Option<(&str, f32)> = None;
+    if !surfaces_active && room.is_none() {
         return result;
     }
     if let Some(sites) = SURFACE_STYLE.get().filter(|_| surfaces_active) {
@@ -743,6 +755,23 @@ unsafe extern "C-unwind" fn resolve_style(
                             style::apply(out, &sites.style, "display", value);
                         }
                     }
+                }
+            });
+        }
+    }
+    if let Some((edge, height)) = room
+        && let Some(sites) = SURFACE_STYLE.get()
+        && let Some(slot) = style::field(edge, &sites.style)
+    {
+        // SAFETY: this live Interactivity supplied the ID and the resolver initialized out.
+        unsafe {
+            with_id(inter.add(sites.id_field), |name, _| {
+                if name == "app-body" {
+                    let padding = match super::surface_style::Length::read(out.add(slot)) {
+                        Some(super::surface_style::Length::Pixels(padding)) => padding,
+                        _ => 0.0,
+                    };
+                    style::apply(out, &sites.style, edge, style::Value::Scalar(0, padding + height));
                 }
             });
         }

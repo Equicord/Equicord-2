@@ -328,6 +328,8 @@ fn on_attach() {
     ));
     if let Some(image) = host.as_ref() {
         status.push(crate::plugin_api::server_list::install_rail_fit(image));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(crate::plugin_api::server_row::install(image));
     }
     // Install the sidebar before Phoenix can open settings.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

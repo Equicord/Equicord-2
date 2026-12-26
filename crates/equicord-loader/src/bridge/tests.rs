@@ -14103,7 +14103,7 @@ fn gif_collections_move_and_send_the_selected_gif_from_the_picker() {
                 set: async (_, cols) => equicord.storage.set("collections", cols)
             },
             ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
-                equicord.storage.set("cover", options.body.children[0].children[0].src);
+                equicord.storage.set("cover", options.body.children[0].children[0]);
                 Promise.resolve().then(async () => {
                     const actions = equicord.storage.get("collections") ? ["open:1","send:0"]
                         : ["open:0","move:0","open:0","back","open:1","send:0"];
@@ -14112,7 +14112,7 @@ fn gif_collections_move_and_send_the_selected_gif_from_the_picker() {
                 });
                 return { update({body}) {
                     if (body?.children[0]?.children?.[0]?.width === 96)
-                        equicord.storage.set("preview", body.children[0].children[0].src);
+                        equicord.storage.set("preview", body.children[0].children[0]);
                 }, close() {} };
             }}}
         });"#,
@@ -14134,8 +14134,12 @@ fn gif_collections_move_and_send_the_selected_gif_from_the_picker() {
     );
     rig.pump();
     let stored = rig.storage("GifCollections");
-    assert_eq!(stored["cover"], "https://example.org/poster.png");
-    assert_eq!(stored["preview"], stored["cover"]);
+    for key in ["cover", "preview"] {
+        assert_eq!(stored[key]["src"], "https://example.org/a.mp4");
+        assert_eq!(stored[key]["video"], true);
+        assert_eq!(stored[key]["animated"], true);
+    }
+    assert_eq!(stored["collections"][1]["gifs"][0]["thumbnail"], "https://example.org/poster.png");
     assert_eq!(stored["collections"][0]["gifs"], json!([]));
     assert_eq!(stored["collections"][1]["gifs"][0]["src"], "https://example.org/a.mp4");
     settings_model::set("plugins.GifPaste.enabled", true);

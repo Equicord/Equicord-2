@@ -11692,6 +11692,891 @@ fn outbound_gateway_intercept_rewrites_drops_and_observes_frames() {
 }
 
 #[test]
+fn cached_reaction_counts_follow_gateway_events() {
+    use crate::api::state;
+    let _rig = Rig::new();
+    state::reset();
+    state::ingest("READY", r#"{"user":{"id":"33","username":"qa"}}"#);
+    state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"channel_id":"11","id":"22","content":"original"}"#,
+    );
+    let mut event = json!({"channel_id":"11","message_id":"22","user_id":"33","emoji":{"name":"qa","id":"44"}});
+    let message = || state::query("message", "11", "22");
+    for _ in 0..2 {
+        state::ingest("MESSAGE_REACTION_ADD", &event.to_string());
+    }
+    assert_eq!(message()["reactions"][0]["count"], 1);
+    event["type"] = json!(1);
+    state::ingest("MESSAGE_REACTION_ADD", &event.to_string());
+    assert_eq!(
+        message()["reactions"][0]["count_details"],
+        json!({"normal":1,"burst":1})
+    );
+    state::ingest("MESSAGE_REACTION_REMOVE", &event.to_string());
+    assert_eq!(message()["reactions"][0]["count"], 1);
+    state::ingest("MESSAGE_REACTION_REMOVE_EMOJI", &event.to_string());
+    assert_eq!(message()["reactions"], json!([]));
+    state::ingest("MESSAGE_REACTION_ADD", &event.to_string());
+    state::ingest("MESSAGE_REACTION_REMOVE_ALL", &event.to_string());
+    assert_eq!(message()["reactions"], json!([]));
+    assert_eq!(message()["content"], "original");
+    state::reset();
+}
+
+#[test]
+fn reaction_times_follow_confirmed_reactions_and_clear_on_removal() {
+    let mut rig = Rig::new();
+    rig.builtin("ReactionTimestamps");
+    let menu = json!({"navId":"message", "navIds":["message"], "messageId":"22", "channelId":"11", "children":[]});
+    let visible = |rig: &mut Rig| {
+        matches!(rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &menu.to_string()),
+            Some(Verdict::Replace(rows)) if rows.contains("Reaction Times"))
+    };
+    let mut event = json!({
+        "channel_id":"11", "message_id":"22", "user_id":"33", "emoji":{"name":"test","id":"44"}, "optimistic":true
+    });
+    rig.after("MESSAGE_REACTION_ADD", &event.to_string());
+    assert!(!visible(&mut rig));
+    event["optimistic"] = json!(false);
+    rig.after("MESSAGE_REACTION_ADD", &event.to_string());
+    assert!(visible(&mut rig));
+    rig.after("MESSAGE_REACTION_REMOVE", &event.to_string());
+    assert!(!visible(&mut rig));
+    rig.after("MESSAGE_REACTION_ADD", &event.to_string());
+    rig.after("MESSAGE_REACTION_REMOVE_EMOJI", &event.to_string());
+    assert!(!visible(&mut rig));
+    rig.after("MESSAGE_REACTION_ADD", &event.to_string());
+    rig.after("READY", "{}");
+    assert!(!visible(&mut rig));
+    rig.disable("ReactionTimestamps");
+}
+
+#[test]
+fn who_reacted_stacks_avatars_and_opens_the_selected_reaction_type() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.WhoReacted.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name WhoReacted\n"))
+        .unwrap();
+    rig.load(
+        "WhoReacted",
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+            })({
+                ...equicord,
+                RestAPI: {
+                    async get(req) {
+                        equicord.storage.set("request", req);
+                        if (req.url.endsWith("/empty")) return { body: [] };
+                        if (req.query.type === 0) return { body: Array.from({length: 7}, (_, i) => ({ id: String(33 + i), username: "person" + i })) };
+                        return { body: [{id:"33", username:"tester"}] };
+                    }
+                },
+                ui: {
+                    ...equicord.ui,
+                    modals: {
+                        ...equicord.ui.modals,
+                        open() {
+                            return {
+                                native: true,
+                                update({body}) { equicord.storage.set("body", body); },
+                                close() {}
+                            };
+                        }
+                    }
+                }
+            });
+            "#,
+        ]
+        .concat(),
+    );
+    let mut message = json!({"reactions":[{"emoji":{"name":"empty"},"count":1},{"emoji":{"name":"qa","id":"44"},"count":8,"count_details":{"normal":7,"burst":1}}]});
+    use crate::plugin_api::{extensions, message_accessories as accessories};
+    message["channel_id"] = json!("11");
+    message["id"] = json!("22");
+    settings_model::set("plugins.ReactionTimestamps.enabled", true);
+    rig.after(
+        "MESSAGE_REACTION_ADD",
+        r#"{"channel_id":"11","message_id":"22","emoji":{"name":"qa","id":"44"},"user_id":"33"}"#,
+    );
+    crate::api::state::ingest("MESSAGE_CREATE", &message.to_string());
+    for _ in 0..2 {
+        let entries = extensions::visible_for_slot("message_accessory");
+        let rows = accessories::resolve(11, 22, entries, || None);
+        assert!(
+            rows.iter()
+                .all(|child| child.entry.as_ref().is_none_or(|entry| entry.owner != "WhoReacted"))
+        );
+        rig.pump();
+    }
+    assert!(accessories::reaction_stack(11, 22, "empty", false).is_none());
+    let normal = accessories::reaction_stack(11, 22, "44", false).unwrap();
+    let group = &normal.meta["node"]["children"];
+    let stack = &group[0];
+    assert!(accessories::reaction_stack(11, 22, "other", false).is_none());
+    assert_eq!(
+        accessories::reaction_stack(11, 22, "qa:44", true).unwrap().meta["node"]["children"][0]["children"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(stack["children"].as_array().unwrap().len(), 5);
+    assert_eq!(group[1]["children"][0]["text"], "+2");
+    assert_eq!(group[1]["action"], "11:22:0:qa:44");
+    assert!(
+        stack["children"][0]["tooltip"]
+            .as_str()
+            .unwrap()
+            .starts_with("person0 · ")
+    );
+    settings_model::set("plugins.ReactionTimestamps.enabled", false);
+    assert_eq!(stack["avatarOverlap"], 6);
+    assert_eq!(stack["children"][0]["action"], "user:33");
+    assert_eq!(stack["children"][0]["children"][0]["type"], "avatar");
+    rig.after(
+        "equicord:extension-action",
+        &json!({
+            "owner":"WhoReacted", "slot":"message_accessory", "id":"WhoReacted",
+            "action":"11:22:1:qa:44"
+        })
+        .to_string(),
+    );
+    rig.pump();
+    let result = rig.storage("WhoReacted");
+    assert_eq!(result["request"]["url"], "/channels/11/messages/22/reactions/qa%3A44");
+    assert_eq!(result["request"]["query"]["type"], 1);
+    let row = &result["body"]["children"][0]["children"];
+    assert_eq!(row[0]["type"], "avatar");
+    assert_eq!(row[1]["type"], "user_mention");
+    assert_eq!(row[1]["name"], "tester");
+    rig.disable("WhoReacted");
+}
+
+#[test]
+fn status_timeout_presets_are_sorted_unique_and_do_not_write_on_open() {
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    settings_model::put(
+        "plugins.CustomStatusTimeouts.extraSeconds",
+        json!("60,invalid,-1,30,30"),
+    );
+    settings_model::put("plugins.CustomStatusTimeouts.extraMinutes", json!("1,5"));
+    settings_model::set("plugins.CustomStatusTimeouts.showForeverOnTop", false);
+    rig.builtin("CustomStatusTimeouts");
+    let menu = json!({"navId":"account", "navIds":["account"], "children":[]});
+    let Some(Verdict::Replace(rows)) = rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &menu.to_string())
+    else {
+        panic!("missing status duration submenu");
+    };
+    assert_eq!(rows.matches("For 30 Seconds").count(), 1);
+    assert!(!rows.contains("For 60 Seconds") && !rows.contains("For -1"));
+    assert!(rows.find("For 30 Seconds").unwrap() < rows.find("For 1 Minute").unwrap());
+    assert!(rows.find("For 4 Months").unwrap() < rows.find("Forever").unwrap());
+    assert!(rest.lock().unwrap().is_empty());
+    rig.disable("CustomStatusTimeouts");
+    for key in ["extraSeconds", "extraMinutes", "showForeverOnTop"] {
+        settings_model::write_quiet(&format!("plugins.CustomStatusTimeouts.{key}"), None);
+    }
+}
+
+#[test]
+fn custom_timestamp_formats_reach_message_headers_and_tooltips() {
+    use crate::api::state;
+    use crate::plugin_api::extensions::visible_for_slot;
+    use crate::plugin_api::message_accessories::{DECORATION, resolve_nodes};
+
+    let mut rig = Rig::new();
+    state::reset();
+    settings_model::put(
+        "plugins.CustomTimestamps.formats",
+        json!({"cozyFormat":"[Sent] YYYY", "compactFormat":"[Sent] YYYY", "tooltipFormat":"[Full] YYYY-MM"}),
+    );
+    rig.builtin("CustomTimestamps");
+    let render = || {
+        resolve_nodes(
+            DECORATION,
+            234567890123456789,
+            123456789012345678,
+            visible_for_slot(DECORATION),
+        )
+    };
+    state::ingest(
+        "MESSAGE_CREATE",
+        &json!({
+            "id":"123456789012345678", "channel_id":"234567890123456789",
+            "author":{"id":"200","username":"qa"}, "timestamp":"2026-10-15T12:00:00Z"
+        })
+        .to_string(),
+    );
+    render();
+    rig.pump();
+    let rows = render();
+    let node = &rows[0].meta["node"];
+    assert_eq!(node["children"][1]["text"], "Sent 2026");
+    assert_eq!(node["children"][0]["tooltip"], "Full 2026-10");
+    rig.disable("CustomTimestamps");
+    settings_model::write_quiet("plugins.CustomTimestamps.formats", None);
+    state::reset();
+}
+
+#[test]
+fn reply_timestamp_compacts_only_same_day_loaded_replies() {
+    use crate::api::state;
+    use crate::plugin_api::extensions::visible_for_slot;
+    use crate::plugin_api::message_accessories::{DECORATION, resolve_nodes};
+
+    let mut rig = Rig::new();
+    state::reset();
+    rig.builtin("ReplyTimestamp");
+    let render = |id| resolve_nodes(DECORATION, 234567890123456789, id, visible_for_slot(DECORATION));
+    for (index, target) in [
+        json!({"timestamp":"2026-12-24T10:30:00Z"}),
+        json!({"timestamp":"2026-12-20T10:30:00Z"}),
+        Value::Null,
+        json!({"timestamp":"invalid"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 123456789012345678 + index as u64;
+        state::ingest(
+            "MESSAGE_CREATE",
+            &json!({
+                "id":id.to_string(), "channel_id":"234567890123456789", "author":{"id":"200","username":"qa"},
+                "timestamp":"2026-12-24T10:30:00Z", "referenced_message":target
+            })
+            .to_string(),
+        );
+        render(id);
+        rig.pump();
+        let rows = render(id);
+        if index > 1 {
+            assert!(rows.is_empty());
+            continue;
+        }
+        let node = &rows[0].meta["node"];
+        let text = node["text"].as_str().unwrap();
+        assert_eq!(text.len() == 7, index == 0, "{text}");
+        assert!(node["tooltip"].as_str().unwrap().contains("2026"));
+    }
+    rig.disable("ReplyTimestamp");
+    state::reset();
+}
+
+#[test]
+fn markdown_tables_align_cells_and_preserve_escaped_pipes() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    rig.builtin("MarkdownTables");
+    let node = rig.message_accessory(
+        "MarkdownTables",
+        11,
+        22,
+        json!({"content":"Intro\n| A | B |\n| :--- | ---: |\n| a\\|b | 2 |\nAfter"}),
+    );
+    let rows = &node["children"][0]["children"];
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[2]["children"][0]["children"][0]["text"], "a|b");
+    assert_eq!(rows[0]["children"][1]["width"], rows[2]["children"][1]["width"]);
+}
+
+#[test]
+fn mention_avatars_deduplicate_and_skip_hidden_users() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    rig.builtin("MentionAvatars");
+    let node = rig.message_accessory(
+        "MentionAvatars",
+        11,
+        22,
+        json!({
+            "content":"<@100> <@!100> ||<@200>||",
+            "mentions":[{"id":"100","username":"Alice"},{"id":"200","username":"Bob"}]
+        }),
+    );
+    assert_eq!(node["children"].as_array().unwrap().len(), 1);
+    let pair = &node["children"][0]["children"];
+    assert_eq!(pair[0]["userId"], "100");
+    assert_eq!(pair[1]["text"], "@Alice");
+}
+
+#[test]
+fn message_link_tooltip_filters_links_and_hides_spoilers() {
+    use crate::api::state;
+
+    let mut rig = Rig::new();
+    state::reset();
+    rig.builtin("MessageLinkTooltip");
+    let channel = 234567890123456789;
+    let link = "https://discord.com/channels/@me/234567890123456789/123456789012345678";
+    state::ingest(
+        "MESSAGE_CREATE",
+        &json!({
+            "id":"123456789012345678", "channel_id":channel.to_string(),
+            "author":{"id":"100","username":"Alice"}, "content":"hello ||hidden||"
+        })
+        .to_string(),
+    );
+    let node = rig.message_accessory(
+        "MessageLinkTooltip",
+        channel,
+        345678901234567890,
+        json!({
+            "content":format!("{link} {link}"),
+            "referenced_message":{"author":{"id":"200","username":"Bob"},"content":"original"}
+        }),
+    );
+    let rows = node["children"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0]["tooltip"].as_str().unwrap().contains("original"));
+    assert!(rows[1]["tooltip"].as_str().unwrap().contains("hello [spoiler]"));
+    assert!(!node.to_string().contains("hidden"));
+    let forwarded = rig.message_accessory(
+        "MessageLinkTooltip",
+        channel,
+        345678901234567891,
+        json!({
+            "content":format!("||{link}||"),
+            "message_reference":{"type":1},
+            "message_snapshots":[{"message":{"content":"snapshot"}}]
+        }),
+    );
+    assert_eq!(forwarded["children"].as_array().unwrap().len(), 1);
+    assert_eq!(forwarded["children"][0]["tooltip"], "snapshot");
+    rig.disable("MessageLinkTooltip");
+    state::reset();
+}
+
+#[test]
+fn home_typing_tracks_each_private_channel_until_send_timeout_or_disable() {
+    use crate::api::state;
+
+    let mut rig = Rig::new();
+    state::reset();
+    state::ingest(
+        "READY",
+        r#"{"user":{"id":"100"},"private_channels":[{"id":"1","type":1},{"id":"2","type":3}]}"#,
+    );
+    rig.builtin("HomeTyping");
+    let count = || {
+        crate::plugin_api::extensions::visible_for_slot("server_list")
+            .iter()
+            .filter(|entry| entry.owner == "HomeTyping")
+            .count()
+    };
+    let dm = r#"{"channel_id":"1","user_id":"200"}"#;
+    rig.after("TYPING_START", r#"{"channel_id":"1","user_id":"100"}"#);
+    rig.after("TYPING_START", r#"{"channel_id":"3","user_id":"200"}"#);
+    assert_eq!(count(), 0);
+    rig.after("TYPING_START", dm);
+    rig.after("TYPING_START", dm);
+    rig.after("TYPING_START", r#"{"channel_id":"2","user_id":"300"}"#);
+    assert_eq!(count(), 1);
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"1","author":{"id":"200"}}"#);
+    assert_eq!(count(), 1);
+    rig.after("CHANNEL_DELETE", r#"{"id":"2"}"#);
+    assert_eq!(count(), 0);
+    rig.after("TYPING_START", dm);
+    rig.engine.fire_all_timers();
+    rig.pump();
+    assert_eq!(count(), 0);
+    rig.after("TYPING_START", dm);
+    rig.disable("HomeTyping");
+    assert_eq!(count(), 0);
+    state::reset();
+}
+
+#[test]
+fn whos_watching_tracks_only_the_current_users_stream() {
+    use crate::api::state;
+    use crate::components::plugin_modal::OPENED;
+
+    let mut rig = Rig::new();
+    state::reset();
+    state::ingest("READY", r#"{"user":{"id":"100","username":"me"}}"#);
+    rig.builtin("WhosWatching");
+    let tooltip = || {
+        crate::plugin_api::extensions::visible_for_slot("user_area")
+            .into_iter()
+            .find(|entry| entry.owner == "WhosWatching")
+            .map(|entry| entry.meta["tooltip"].clone())
+    };
+    let other = r#"{"stream_key":"guild:1:2:300","viewer_ids":["100"]}"#;
+    let mine = r#"{"stream_key":"guild:1:2:100","viewer_ids":["100","200","200"]}"#;
+    rig.after("STREAM_CREATE", other);
+    assert!(tooltip().is_none());
+    rig.after("STREAM_CREATE", mine);
+    assert_eq!(tooltip(), Some(json!("Watching: 200")));
+    rig.click("user_area", "WhosWatching", "stream-viewers", json!({}));
+    let list = OPENED.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(list["children"][0]["children"][1]["userId"], "200");
+    rig.after("STREAM_DELETE", other);
+    rig.after("STREAM_UPDATE", r#"{"stream_key":"guild:1:2:100","viewer_ids":[]}"#);
+    assert_eq!(tooltip(), Some(json!("No spectators")));
+    rig.after("STREAM_DELETE", mine);
+    assert!(tooltip().is_none());
+    rig.after("STREAM_CREATE", mine);
+    rig.disable("WhosWatching");
+    assert!(tooltip().is_none());
+    state::reset();
+}
+
+#[test]
+fn call_timer_keeps_the_join_time_until_a_move_or_disconnect() {
+    use crate::api::state;
+    let mut rig = Rig::new();
+    state::reset();
+    state::ingest("READY", r#"{"user":{"id":"100","username":"me"}}"#);
+    let voice = |channel: Option<&str>, mute| {
+        let data = json!({"user_id":"100","channel_id":channel,"self_mute":mute}).to_string();
+        state::ingest("VOICE_STATE_UPDATE", &data);
+        data
+    };
+    let start = || state::query("voiceState", "100", "")["observed_since"].as_u64();
+    let button = || {
+        crate::plugin_api::extensions::visible_for_slot("user_area")
+            .into_iter()
+            .find(|entry| entry.owner == "CallTimer")
+            .map(|entry| entry.meta["tooltip"].clone())
+    };
+    voice(Some("20"), false);
+    let joined = start().unwrap();
+    rig.builtin("CallTimer");
+    rig.pump();
+    assert!(button().unwrap().as_str().unwrap().contains("In voice"));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    rig.after("VOICE_STATE_UPDATE", &voice(Some("20"), true));
+    assert_eq!(start(), Some(joined));
+    rig.after("VOICE_STATE_UPDATE", &voice(Some("21"), true));
+    assert!(start().unwrap() > joined);
+    rig.after("VOICE_STATE_UPDATE", &voice(None, false));
+    rig.pump();
+    assert!(start().is_none() && button().is_none());
+    rig.after("VOICE_STATE_UPDATE", &voice(Some("21"), false));
+    rig.pump();
+    assert!(button().is_some());
+    rig.disable("CallTimer");
+    assert!(button().is_none());
+    state::reset();
+}
+
+#[test]
+fn user_voice_tooltips_follow_other_participants_between_channels() {
+    use crate::api::state;
+    let mut rig = Rig::new();
+    state::reset();
+    state::ingest(
+        "READY",
+        &json!({
+            "user": {"id":"100","username":"me"},
+            "guilds":[{"id":"10","owner_id":"100","name":"Lab","channels":[
+                {"id":"20","guild_id":"10","name":"Lounge","type":2},
+                {"id":"21","guild_id":"10","name":"Hall","type":2}
+            ]}]
+        })
+        .to_string(),
+    );
+    rig.builtin("UserVoiceShow");
+    let tooltip = |slot: &str| {
+        crate::plugin_api::extensions::visible_for_slot(slot)
+            .into_iter()
+            .find(|entry| entry.owner == "UserVoiceShow" && entry.target == "200")
+            .and_then(|entry| entry.meta["tooltip"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    for (id, name, channel, expected) in [
+        ("200", "Alice", Some("20"), "Participants (1): Alice"),
+        ("300", "Bob", Some("20"), "Participants (2): Alice, Bob"),
+        ("300", "Bob", Some("21"), "Participants (1): Alice"),
+        ("300", "Bob", Some("20"), "Participants (2): Alice, Bob"),
+        ("300", "Bob", None, "Participants (1): Alice"),
+    ] {
+        let data =
+            json!({"user_id":id,"guild_id":"10","channel_id":channel,"member":{"user":{"id":id,"username":name}}});
+        state::ingest("VOICE_STATE_UPDATE", &data.to_string());
+        rig.after("VOICE_STATE_UPDATE", &data.to_string());
+        rig.pump();
+        for slot in ["message_decoration", "profile_section"] {
+            let text = tooltip(slot);
+            assert!(text.contains("Lounge") && text.contains(expected), "{slot} {text:?}");
+        }
+    }
+    rig.disable("UserVoiceShow");
+    assert!(tooltip("message_decoration").is_empty());
+    assert!(tooltip("profile_section").is_empty());
+    state::reset();
+}
+
+#[test]
+fn no_f1_only_cancels_the_plain_help_key_while_enabled() {
+    let mut rig = Rig::new();
+    rig.builtin("NoF1");
+    let key = |rig: &mut Rig, key: &str, shift: bool| {
+        let data = json!({ "key": key, "ctrl": false, "shift": shift, "alt": false, "meta": false });
+        matches!(rig.before("equicord:keydown", &data.to_string()), Some(Verdict::Drop))
+    };
+    assert!(key(&mut rig, "f1", false));
+    assert!(!key(&mut rig, "f1", true));
+    assert!(!key(&mut rig, "f2", false));
+    rig.disable("NoF1");
+    assert!(!key(&mut rig, "f1", false));
+}
+
+#[test]
+fn implicit_relationships_filters_and_ranks_cached_users() {
+    const NAME: &str = "ImplicitRelationships";
+    let mut rig = Rig::new();
+    settings_model::set("plugins.ImplicitRelationships.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ImplicitRelationships\n"))
+        .unwrap();
+    rig.load(
+        NAME,
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+            })({
+                ...equicord,
+                stores: {
+                    ...equicord.stores, me: () => ({ id: "99" }),
+                    relationship: id => id === "3" ? { type: 1 } : undefined,
+                    user: id => id === "4" ? undefined : { username: id === "1" ? "Alice" : "Bob" }
+                },
+                RestAPI: { async get(req) {
+                    equicord.storage.set("url", req.url);
+                    return { ok: true, body: { user_affinities: [
+                        { user_id: "1", communication_rank: 4 },
+                        { otherUserId: "2", communicationRank: 1 },
+                        { user_id: "3" }, { user_id: "4" }, { user_id: "2" }
+                    ] } };
+                } },
+                ui: { ...equicord.ui, modals: { ...equicord.ui.modals, open() {
+                    return {
+                        native: true, close() {},
+                        update({body}) { equicord.storage.set("body", body); }
+                    };
+                } } }
+            });
+            "#,
+        ]
+        .concat(),
+    );
+    let plugin = plugins::all().into_iter().find(|plugin| plugin.name == NAME).unwrap();
+    toolbox_click(plugin, "Implicit Relationships");
+    rig.pump();
+    let state = rig.storage(NAME);
+    assert_eq!(state["url"], "/users/@me/affinities/users");
+    let rows = state["body"]["children"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["children"][0]["userId"], "2");
+    assert_eq!(rows[1]["children"][0]["userId"], "1");
+    rig.disable(NAME);
+}
+
+#[test]
+fn friend_codes_require_confirmation_before_revoking_invites() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.FriendCodes.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name FriendCodes\n"))
+        .unwrap();
+    rig.load(
+        "FriendCodes",
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+            })((() => {
+                const calls = [];
+                function record(method, req) {
+                    calls.push([method, req.url]);
+                    equicord.storage.set("calls", calls);
+                }
+                return {
+                    ...equicord,
+                    RestAPI: {
+                        async get(req) { record("get", req); return { body: [] }; },
+                        async post(req) {
+                            record("post", req);
+                            return { body: { code: "synthetic", uses: 1, max_uses: 5, expires_at: "2030-01-01T00:00:00Z" } };
+                        },
+                        async del(req) { record("del", req); }
+                    },
+                    native: {
+                        ...equicord.native,
+                        copyToClipboard(text) { equicord.storage.set("copied", text); return true; },
+                        showToast() {}
+                    },
+                    ui: { ...equicord.ui, modals: { ...equicord.ui.modals, open(options) {
+                        Promise.resolve().then(async () => {
+                            await Promise.resolve();
+                            const click = options.onAction;
+                            click("create");
+                            click("create");
+                            await Promise.resolve();
+                            click("copy:0");
+                            click("revoke");
+                            click("cancel");
+                            click("confirm");
+                            equicord.storage.set("afterCancel", calls.length);
+                            click("revoke");
+                            click("confirm");
+                        });
+                        return {
+                            native: true, close() {},
+                            update({body}) { equicord.storage.set("last", body); }
+                        };
+                    } } }
+                };
+            })());
+            "#,
+        ]
+        .concat(),
+    );
+    let plugin = plugins::all()
+        .into_iter()
+        .find(|plugin| plugin.name == "FriendCodes")
+        .unwrap();
+    toolbox_click(plugin, "Your Friend Codes");
+    rig.pump();
+    let state = rig.storage("FriendCodes");
+    let path = "/users/@me/invites";
+    assert_eq!(state["calls"], json!([["get", path], ["post", path], ["del", path]]));
+    assert_eq!(state["afterCancel"], 2);
+    assert_eq!(state["copied"], "https://discord.gg/synthetic");
+    assert!(state["last"].to_string().contains("no friend codes"));
+    rig.disable("FriendCodes");
+}
+
+#[test]
+fn copy_status_urls_lists_only_available_activity_links() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    rig.builtin("CopyStatusUrls");
+    crate::api::state::ingest(
+        "PRESENCE_UPDATE",
+        &json!({
+            "user": {"id":"200"}, "status":"online",
+            "activities":[{"name":"QA", "buttons":["Listen","Missing","Unsafe","Watch"],
+                "metadata":{"button_urls":["https://example.org/one",null,"file:///ignored","https://example.org/two"]}}]
+        })
+        .to_string(),
+    );
+    for nav in ["user-context", "user-profile-actions"] {
+        let menu = json!({"navId":nav, "navIds":[nav], "userId":"200", "children":[]});
+        let Some(Verdict::Replace(rows)) = rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &menu.to_string())
+        else {
+            panic!("missing activity menu on {nav}");
+        };
+        assert!(rows.contains("Listen") && rows.contains("Watch"), "{rows}");
+        assert!(!rows.contains("Missing") && !rows.contains("Unsafe") && !rows.contains("example.org"));
+    }
+    rig.disable("CopyStatusUrls");
+}
+
+#[test]
+fn message_colors_preview_only_visible_literals() {
+    let mut rig = Rig::new();
+    settings_model::write_quiet("plugins.MessageColors.renderType", None);
+    settings_model::write_quiet("plugins.MessageColors.enableShortHexCodes", None);
+    rig.builtin("MessageColors");
+    let node = rig.message_accessory(
+        "MessageColors",
+        71,
+        72,
+        json!({ "content": "#39f #39f rgb(255,0,0) hsl(120 100% 50%) rgba(0,0,255,.5) ||#abc|| `#fff` https://example.org/#def #12345 rgb(300,1,1)" }),
+    );
+    let rows = node["children"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{node}");
+    for (row, expected) in rows.iter().zip(["#3399ff", "#ff0000", "#00ff00", "#0000ff80"]) {
+        assert_eq!(row["color"], expected);
+    }
+    rig.disable("MessageColors");
+    settings_model::write_quiet("plugins.MessageColors.renderType", None);
+    settings_model::write_quiet("plugins.MessageColors.enableShortHexCodes", None);
+}
+
+#[test]
+fn message_colors_respect_background_and_short_hex_options() {
+    let mut rig = Rig::new();
+    settings_model::put("plugins.MessageColors.renderType", json!(2));
+    settings_model::set("plugins.MessageColors.enableShortHexCodes", false);
+    rig.builtin("MessageColors");
+    let node = rig.message_accessory("MessageColors", 71, 73, json!({ "content": "#123 #ffffff #000000" }));
+    let rows = node["children"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{node}");
+    assert_eq!(rows[0]["type"], "badge");
+    assert_eq!(rows[0]["bg"], "#ffffff");
+    assert_eq!(rows[0]["color"], "#000000");
+    assert_eq!(rows[1]["color"], "#ffffff");
+    rig.disable("MessageColors");
+    settings_model::write_quiet("plugins.MessageColors.renderType", None);
+    settings_model::write_quiet("plugins.MessageColors.enableShortHexCodes", None);
+}
+
+#[test]
+fn message_colors_can_place_a_block_on_each_side() {
+    let mut rig = Rig::new();
+    settings_model::put("plugins.MessageColors.renderType", json!(0));
+    settings_model::put("plugins.MessageColors.blockView", json!(2));
+    rig.builtin("MessageColors");
+    let node = rig.message_accessory("MessageColors", 71, 74, json!({ "content": "#ff0042" }));
+    let row = &node["children"][0]["children"];
+    assert_eq!(row[0]["color"], "#ff0042");
+    assert_eq!(row[1]["text"], "#ff0042");
+    assert_eq!(row[2], row[0]);
+    rig.disable("MessageColors");
+    settings_model::write_quiet("plugins.MessageColors.renderType", None);
+    settings_model::write_quiet("plugins.MessageColors.blockView", None);
+}
+
+#[test]
+fn image_filename_hides_spoilers_and_keeps_gif_host_links() {
+    let mut rig = Rig::new();
+    rig.builtin("ImageFilename");
+    let node = rig.message_accessory(
+        "ImageFilename",
+        81,
+        82,
+        json!({
+            "attachments": [
+                {"url":"https://example.org/test.png?width=60", "filename":"test.png"},
+                {"url":"https://example.org/SPOILER_hide.jpg", "filename":"SPOILER_hide.jpg"},
+                {"url":"https://example.org/readme.txt"}
+            ],
+            "embeds": [
+                {"type":"gifv", "url":"https://tenor.com/view/example"},
+                {"type":"image", "image":{"url":"https://example.org/other%20image.webp"}}
+            ]
+        }),
+    );
+    let rows = node["children"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{node}");
+    assert_eq!(rows[0]["tooltip"], "test.png");
+    assert_eq!(rows[1]["tooltip"], "https://tenor.com/view/example");
+    assert_eq!(rows[2]["tooltip"], "other image.webp");
+    rig.disable("ImageFilename");
+}
+
+#[test]
+fn quick_theme_switcher_leaves_other_shortcuts_alone() {
+    let mut rig = Rig::new();
+    rig.builtin("QuickThemeSwitcher");
+    for key in ["p", "right", "f9"] {
+        let data = json!({ "key": key, "ctrl": true, "shift": true, "alt": true, "meta": true });
+        assert!(!matches!(
+            rig.before("equicord:keydown", &data.to_string()),
+            Some(Verdict::Drop)
+        ));
+    }
+    rig.disable("QuickThemeSwitcher");
+}
+
+#[test]
+fn friend_tags_search_combines_tags_and_limits_results_to_friends_and_dms() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest(
+        "READY",
+        &json!({
+            "user": { "id": "100", "username": "me" },
+            "relationships": [{ "id": "200", "type": 1 }],
+            "private_channels": [{ "id": "400", "type": 1, "recipients": [{ "id": "300", "username": "alice" }] }]
+        })
+        .to_string(),
+    );
+    let plugin = "FriendTags";
+    rig.builtin(plugin);
+    rig.pump();
+    for (tag, ids) in [("games", "200,300,999"), ("work", "200")] {
+        rig.ui_action(plugin, "tagConfiguration", "tag-name", Some(tag));
+        rig.ui_action(plugin, "tagConfiguration", "add", None);
+        rig.ui_action(plugin, "tagConfiguration", &format!("draft-users:{tag}"), Some(ids));
+        rig.ui_action(plugin, "tagConfiguration", &format!("add-users:{tag}"), None);
+    }
+    rig.ui_action(plugin, "findFriends", "find", Some("&WORK &games"));
+    let results = rig.render_ui(plugin, "findFriends").unwrap();
+    assert_valid_ui_node(&results, "FriendTags.findFriends");
+    let rows = results.to_string();
+    assert_eq!(rows.matches("dm:200").count(), 1, "{rows}");
+    assert!(rows.contains("dm:300") && !rows.contains("dm:999"), "{rows}");
+    rig.ui_action(plugin, "findFriends", "find", Some("&missing"));
+    assert!(
+        !rig.render_ui(plugin, "findFriends")
+            .unwrap()
+            .to_string()
+            .contains("dm:")
+    );
+    let rest = rig.record_rest();
+    rig.ui_action(plugin, "findFriends", "dm:200", None);
+    rig.pump();
+    assert!(rest.lock().unwrap().is_empty());
+}
+
+#[test]
+fn loaded_messages_apply_code_and_media_changes_once() {
+    use crate::api::state;
+
+    let mut rig = Rig::new();
+    state::reset();
+    for plugin in ["Unindent", "ImageLink", "FixImagesQuality", "BetterGifAltText"] {
+        rig.builtin(plugin);
+    }
+    let link = "https://example.org/test.png";
+    for (id, content) in [("a", "```rs\n\tfoo\n```"), ("b", link), ("c", "plain")] {
+        state::ingest(
+            "MESSAGE_CREATE",
+            &json!({
+                "channel_id": "history", "id": id, "content": content, "pinned": true,
+                "embeds": [{ "type": "image", "image": {
+                    "proxy_url": "https://media.discordapp.net/attachments/1/2/test.png?width=50",
+                    "width": 200, "height": 100
+                }}]
+            })
+            .to_string(),
+        );
+    }
+    state::ingest(
+        "MESSAGE_CREATE",
+        &json!({
+            "channel_id": "history", "id": "gif", "attachments": [
+                { "filename": "happy-cat123.gif" },
+                { "filename": "dog.gif", "description": "Original description" }
+            ],
+            "message_snapshots": [{ "message": { "embeds": [{ "type": "gifv", "video": { "url": "https://example.org/test-video.mp4" } }] } }]
+        })
+        .to_string(),
+    );
+    for _ in 0..2 {
+        rig.after("equicord:messages-loaded", r#"{"channelId":"history"}"#);
+        rig.pump();
+        let message = |id| state::query("message", "history", id);
+        assert_eq!(message("a")["content"], "```rs\nfoo\n```");
+        assert_eq!(message("b")["content"], format!("{link}\u{200b}"));
+        assert_eq!(message("c")["content"], "plain");
+        assert_eq!(message("c")["pinned"], true);
+        let gif = message("gif");
+        assert_eq!(gif["attachments"][0]["description"], "GIF - happy cat");
+        assert_eq!(gif["attachments"][1]["description"], "Original description");
+        assert_eq!(
+            gif["message_snapshots"][0]["message"]["embeds"][0]["title"],
+            "GIF - test video"
+        );
+        let image = message("b");
+        let url = image["embeds"][0]["image"]["proxy_url"].as_str().unwrap();
+        assert!(url.contains("quality=lossless") && !url.contains("width="), "{url}");
+    }
+}
+
+#[test]
 fn message_updater_keeps_unpatched_fields_and_only_publishes_a_real_patch() {
     let mut rig = Rig::new();
     crate::api::state::reset();
@@ -12588,6 +13473,33 @@ fn pronouns_use_cached_guild_profiles_for_history_and_skip_bots_and_self() {
     assert!(render(905).is_empty());
     settings_model::remove(key);
     crate::api::state::reset();
+}
+
+#[test]
+fn pin_icon_renders_for_cached_history_without_gateway_events() {
+    use crate::plugin_api::extensions::visible_for_slot;
+    use crate::plugin_api::message_accessories::{DECORATION, resolve_nodes};
+
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    rig.builtin("PinIcon");
+    for (id, pinned) in [(101, true), (102, false)] {
+        crate::api::state::ingest(
+            "MESSAGE_CREATE",
+            &json!({ "channel_id": "11", "id": id.to_string(), "pinned": pinned, "author": { "id": "22" } })
+                .to_string(),
+        );
+        let render = || resolve_nodes(DECORATION, 11, id, visible_for_slot(DECORATION));
+        render();
+        rig.pump();
+        assert_eq!(
+            render()
+                .iter()
+                .any(|entry| entry.meta["node"]["icon"] == "icons/Pin.svg"),
+            pinned
+        );
+    }
+    rig.disable("PinIcon");
 }
 
 #[test]

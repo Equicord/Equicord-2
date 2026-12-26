@@ -43,6 +43,9 @@ impl Rig {
 
     fn pump(&mut self) {
         while let Ok(task) = self.tasks.try_recv() {
+            if matches!(task, Task::After { .. }) {
+                after_taken();
+            }
             self.engine.handle(task);
         }
     }

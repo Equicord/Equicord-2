@@ -14313,6 +14313,7 @@ fn ghosted_tracks_edits_and_deletions_of_the_last_dm() {
 fn ghosted_rechecks_filtered_dms_without_waiting_for_another_message() {
     let mut rig = Rig::new();
     crate::api::state::reset();
+    crate::api::state::ingest("READY", r#"{"user":{"id":"100"}}"#);
     let key = "plugins.Ghosted.ignoreGroupDms";
     settings_model::set(key, true);
     crate::api::state::ingest("CHANNEL_CREATE", r#"{"id":"456","type":3,"name":"Group"}"#);

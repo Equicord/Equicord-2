@@ -5202,6 +5202,44 @@ fn message_burst_keeps_queued_text_when_an_earlier_edit_arrives() {
 }
 
 #[test]
+fn sticker_blocker_restores_history_in_order_and_preserves_legacy_fields() {
+    use crate::api::state::{ingest, query, reset};
+
+    let mut rig = Rig::new();
+    reset();
+    settings_model::put("plugins.StickerBlocker.blockedStickers", json!("777, 999"));
+    rig.builtin("StickerBlocker");
+    let items = json!([{"id":"777"}, {"id":"888"}, {"id":"999"}]);
+    let legacy = json!([{"id":"999","description":"old"}, {"id":"777","description":"first"}]);
+    ingest(
+        "MESSAGE_CREATE",
+        &json!({"id":"22","channel_id":"11","sticker_items":items,"stickers":legacy}).to_string(),
+    );
+    let row = || query("message", "11", "22");
+    for _ in 0..2 {
+        rig.after("equicord:messages-loaded", r#"{"channelId":"11"}"#);
+        rig.pump();
+        assert_eq!(row()["sticker_items"], json!([{"id":"888"}]));
+        assert_eq!(row()["stickers"], json!([]));
+    }
+    rig.after(
+        "equicord:extension-action",
+        &json!({
+            "owner":"StickerBlocker", "slot":"message_accessory",
+            "id":"sticker-blocker-22", "action":"unblock:777"
+        })
+        .to_string(),
+    );
+    rig.pump();
+    assert_eq!(row()["sticker_items"], json!([{"id":"777"},{"id":"888"}]));
+    assert_eq!(row()["stickers"], json!([{"id":"777","description":"first"}]));
+    rig.disable("StickerBlocker");
+    assert_eq!(row()["sticker_items"], items);
+    assert_eq!(row()["stickers"], legacy);
+    reset();
+}
+
+#[test]
 fn sticker_blocker_at_someone_sed_enhanced_and_message_burst() {
     let mut rig = Rig::new();
 

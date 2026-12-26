@@ -7335,7 +7335,7 @@ fn message_fetch_timer_in_role_save_favorite_gifs_and_song_link() {
         "{body}"
     );
     assert!(!body.contains("Bob") && !body.contains("Dave"), "{body}");
-    plugins::unregister("InRole");
+    rig.disable("InRole");
 
     // SaveFavoriteGIFs
     let fetched = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -18648,7 +18648,7 @@ fn menu_rows_use_only_the_current_role_or_expression() {
         "READY",
         &json!({
             "user": {"id":"1","username":"nobody"},
-            "guilds": [{"id":"g", "roles":[{"id":"r","color":123}],
+            "guilds": [{"id":"g", "roles":[{"id":"r","name":"Role","color":123}],
                 "emojis":[{"id":"e","name":"example","animated":true}],
                 "stickers":[{"id":"s","name":"wave","format_type":1}]}]
         })
@@ -18669,6 +18669,7 @@ fn menu_rows_use_only_the_current_role_or_expression() {
             "stickerId",
             "s",
         ),
+        ("InRole", "dev-context", "vc-view-inrole", "roleId", "r"),
         ("BetterRoleContext", "dev-context", "vc-copy-role-color", "roleId", "r"),
         ("ShowRolesInChat", "dev-context", "vc-toggle-role-chat", "roleId", "r"),
     ] {

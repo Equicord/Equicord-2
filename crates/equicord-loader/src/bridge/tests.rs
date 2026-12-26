@@ -22990,6 +22990,62 @@ fn preview_message_shows_its_button_only_while_the_draft_has_text() {
 }
 
 #[test]
+fn time_mention_replaces_only_the_selected_expression_in_an_unchanged_draft() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.BetterTimeMention.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name BetterTimeMention\n"))
+        .unwrap();
+    rig.load(
+        "BetterTimeMention",
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+            })((() => {
+                let draft = "meet @time 5m  ";
+                let count = 0;
+                let writes = 0;
+                return {
+                    ...equicord,
+                    stores: { ...equicord.stores, activeChannelId: () => "1" },
+                    composer: { ...equicord.composer, getDraft: () => draft },
+                    native: { ...equicord.native, replaceLastInDraft: undefined, setDraft: text => equicord.storage.set("draft", ++writes === 1 ? text : "overwritten") },
+                    ui: {
+                        ...equicord.ui,
+                        modals: {
+                            ...equicord.ui.modals,
+                            open(options) {
+                                Promise.resolve().then(() => {
+                                    options.onAction("format:F");
+                                    if (++count === 2) draft = "new draft";
+                                    options.onAction("insert");
+                                    equicord.storage.set("opens", count);
+                                });
+                                return { native: true, update() {}, close() {} };
+                            }
+                        }
+                    }
+                };
+            })());
+            "#,
+        ]
+        .concat(),
+    );
+    rig.pump();
+    for count in 1..=2 {
+        rig.click("chat_button", "BetterTimeMention", "better-time-format", json!({}));
+        rig.pump();
+        let state = rig.storage("BetterTimeMention");
+        assert_eq!(state["opens"], count);
+        let draft = state["draft"].as_str().unwrap();
+        assert!(draft.starts_with("meet <t:") && draft.ends_with(":F>  "), "{draft}");
+    }
+    rig.disable("BetterTimeMention");
+}
+
+#[test]
 fn composer_edits_pass_a_string_to_their_natives() {
     let mut rig = Rig::new();
     plugins::natives::register("insertText", |args| Ok(json!(["insert", args[0]])));

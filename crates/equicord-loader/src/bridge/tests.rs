@@ -14153,14 +14153,18 @@ fn greet_sticker_picker_limits_selection_and_keeps_the_reply_target() {
         })({
             ...equicord,
             ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
-                const ids = options.body.children.slice(2).map(row => row.children[1].action);
-                equicord.storage.set("count", ids.length);
+                let body = options.body;
                 Promise.resolve().then(async () => {
-                    for (const action of [ids[0],"multi",ids[1],ids[2],ids[3],ids[4],"multi",ids[5],"multi","send"])
-                        await options.onAction(action);
+                    await options.onAction("multi", true);
+                    const ids = body.children.filter(row => row.type === "switch" && row.id !== "multi").map(row => row.action);
+                    equicord.storage.set("count", ids.length);
+                    await options.onAction(ids[0], false);
+                    if (body.children.at(-1).disabled) equicord.storage.set("disabled", true);
+                    for (const id of ids.slice(1, 5)) await options.onAction(id, true);
+                    await options.onAction("send");
                 });
-                return { update({footer}) {
-                    if (footer[0].disabled) equicord.storage.set("disabled", true);
+                return { update(opts) {
+                    body = opts.body;
                 }, close() {} };
             }}}
         });"#,

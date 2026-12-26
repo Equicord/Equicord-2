@@ -23943,6 +23943,165 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
 }
 
 #[test]
+fn userpfp_prefers_local_overrides_and_removes_them_on_disable() {
+    use crate::api::state;
+    use crate::plugin_api::user_avatars::{set, source};
+
+    let mut rig = Rig::new();
+    state::reset();
+    plugins::natives::register("setUserAvatars", set);
+    settings_model::set("plugins.UserPFP.enabled", true);
+    settings_model::set("plugins.UserPFP.preferNitro", true);
+    settings_model::set("plugins.UserPFP.overrideServerAvatars", false);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name UserPFP\n"))
+        .unwrap();
+    rig.load(
+        "UserPFP",
+        &[
+            "((equicord, fetch) => {\n",
+            code,
+            r#"
+            })({
+                ...equicord,
+                dataStore: { ...equicord.dataStore, get: async () => ({"100":"https://example.invalid/local.png"}) }
+            }, async () => ({
+                ok: true, json: async () => ({avatars:{
+                    "100":"https://raw.githubusercontent.com/UserPFP/img/remote.png",
+                    "101":"https://raw.githubusercontent.com/UserPFP/img/good.png",
+                    "102":"https://example.invalid/untrusted.png"
+                }})
+            }));
+            "#,
+        ]
+        .concat(),
+    );
+    rig.pump();
+    let local = "https://example.invalid/local.png";
+    let guild = "https://cdn.discordapp.com/guilds/1/users/100/avatars/hash.png";
+    assert_eq!(source(100, None).as_deref(), Some(local));
+    assert!(source(101, None).unwrap().ends_with("/good.png"));
+    assert!(source(102, None).is_none());
+    assert!(source(100, Some(guild)).is_none());
+    settings_model::set("plugins.UserPFP.overrideServerAvatars", true);
+    assert_eq!(source(100, Some(guild)).as_deref(), Some(local));
+    state::ingest("READY", r#"{"user":{"id":"100","username":"test","avatar":"a_hash"}}"#);
+    assert!(source(100, None).is_none());
+    settings_model::set("plugins.UserPFP.preferNitro", false);
+    assert_eq!(source(100, None).as_deref(), Some(local));
+    rig.disable("UserPFP");
+    settings_model::set("plugins.UserPFP.enabled", true);
+    assert!(source(100, None).is_none());
+    settings_model::set("plugins.UserPFP.preferNitro", true);
+    state::reset();
+}
+
+#[test]
+fn usrbg_shares_the_banner_index_and_respects_nitro_priority() {
+    use crate::plugin_api::profile_sections::test_sections;
+
+    let mut rig = Rig::new();
+    crate::patches::banners_everywhere::register_usrbg();
+    settings_model::set("plugins.USRBG.enabled", true);
+    settings_model::set("plugins.USRBG.nitroFirst", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name USRBG\n"))
+        .unwrap();
+    rig.load(
+        "USRBG",
+        &[
+            "((equicord, fetch) => {\n",
+            code,
+            r#"
+            })({
+                ...equicord,
+                stores: {
+                    ...equicord.stores,
+                    user: id => ({id, username:"test"}),
+                    profile: id => ({user_profile:{banner:id.endsWith("3") ? "nitro" : null}})
+                }
+            }, async () => ({
+                ok: true, text: async () => JSON.stringify({
+                    endpoint:"https://example.invalid", bucket:"usrbg", prefix:"v2/",
+                    users:{"848339671629299742":"a","848339671629299743":"b"}
+                })
+            }));
+            "#,
+        ]
+        .concat(),
+    );
+    rig.pump();
+    let user = 848339671629299742;
+    let url = format!("https://example.invalid/usrbg/v2/{user}?a");
+    let lookup = || plugins::natives::call("usrbgBanner", &json!([user.to_string()])).unwrap();
+    assert_eq!(lookup(), url);
+    test_sections(user, false);
+    rig.pump();
+    assert_eq!(test_sections(user, false)[0].2["src"], url);
+    test_sections(user + 1, false);
+    rig.pump();
+    assert!(test_sections(user + 1, false).is_empty());
+    settings_model::set("plugins.USRBG.nitroFirst", false);
+    rig.engine.handle(Task::Setting("plugins.USRBG.nitroFirst".into()));
+    test_sections(user + 1, true);
+    rig.pump();
+    assert_eq!(test_sections(user + 1, true)[0].2["type"], "image");
+    rig.disable("USRBG");
+    assert!(lookup().is_null());
+    settings_model::set("plugins.USRBG.nitroFirst", true);
+}
+
+#[test]
+fn mutual_servers_show_only_the_target_members_roles_in_position_order() {
+    use crate::api::state;
+    use crate::components::plugin_modal::OPENED;
+    use crate::plugin_api::profile_sections::test_sections;
+
+    let mut rig = Rig::new();
+    state::reset();
+    let user = 848339671629299742;
+    state::ingest(
+        "READY",
+        &json!({
+            "user":{"id":"1","username":"me"},
+            "guilds":[
+                {"id":"10","name":"Shared","roles":[
+                    {"id":"10","name":"Everyone"},{"id":"11","name":"Low","position":1},
+                    {"id":"12","name":"High","position":3,"color":255}
+                ],"members":[{"user":{"id":user.to_string(),"username":"target"},
+                    "joined_at":"2025-02-01T10:30:00.000Z","roles":["10","11","12"]}]},
+                {"id":"20","name":"Other","members":[{"user":{"id":"1"}}]}
+            ]
+        })
+        .to_string(),
+    );
+    rig.builtin("BetterMutualServers");
+    test_sections(user, false);
+    rig.pump();
+    let rows = test_sections(user, false);
+    let collection = &rows[0].2;
+    assert_eq!(collection["count"], 1);
+    assert_eq!(collection["action"], user.to_string());
+    rig.click(
+        "profile_collection",
+        "BetterMutualServers",
+        "BetterMutualServers",
+        json!({"action":user.to_string()}),
+    );
+    let body = OPENED.lock().unwrap().last().cloned().unwrap();
+    let lines = &body["children"][0]["children"];
+    assert_eq!(lines.as_array().unwrap().len(), 3);
+    assert_eq!(lines[0]["children"][1]["text"], "Joined 2025-02-01");
+    assert_eq!(lines[1]["children"][0]["color"], "#0000ff");
+    assert_eq!(lines[1]["children"][1]["text"], "High");
+    assert_eq!(lines[2]["children"][1]["text"], "Low");
+    rig.disable("BetterMutualServers");
+    state::reset();
+}
+
+#[test]
 fn profile_collections_hide_empty_songs_and_system_only_reviews() {
     use crate::plugin_api::profile_sections::test_sections;
 

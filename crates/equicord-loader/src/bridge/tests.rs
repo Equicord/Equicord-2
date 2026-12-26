@@ -6543,6 +6543,8 @@ fn fix_images_quality_dearrow_translate_i_remember_you_and_voice_stats() {
     );
     plugins::unregister("Dearrow");
 
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let query_sink = queries.clone();
     // Translate (UI component + /translate via mocked Google Translate fetch -> RestAPI.post)
     let posted = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
     let post_sink = posted.clone();
@@ -6552,6 +6554,7 @@ fn fix_images_quality_dearrow_translate_i_remember_you_and_voice_stats() {
             if path.contains("q=selected") {
                 post_sink.lock().unwrap().push(req.clone());
             }
+            query_sink.lock().unwrap().push(path.to_owned());
             let text = json!({ "sentences": [{ "trans": "Hola mundo", "orig": "Hello world" }] }).to_string();
             return Ok(crate::api::rest::Response {
                 status: 200,
@@ -6569,6 +6572,28 @@ fn fix_images_quality_dearrow_translate_i_remember_you_and_voice_stats() {
         })
     }));
     rig.builtin("Translate");
+    crate::api::state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"id":"78","channel_id":"77","content":"unselected"}"#,
+    );
+    for (selection, expected) in [(Some("selected"), "q=selected"), (None, "q=unselected")] {
+        let menu = json!({
+            "navId": "message", "navIds": ["message"], "channelId": "77", "messageId": "78",
+            "selectedText": selection, "children": [[{ "id": "copy-text", "native": 0 }]],
+        });
+        let _ = rig.before("equicord:context-menu-patch", &menu.to_string());
+        rig.click(
+            "context_menu",
+            "Translate",
+            "vc-trans",
+            json!({ "target": "message", "channelId": "77", "messageId": "78" }),
+        );
+        rig.pump();
+        let calls = std::mem::take(&mut *queries.lock().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].split('&').any(|part| part == expected));
+    }
+    posted.lock().unwrap().clear();
     rig.ui_action("Translate", "manageTranslateSettings", "sentOutput", Some("es"));
     let tree = rig
         .render_ui("Translate", "manageTranslateSettings")

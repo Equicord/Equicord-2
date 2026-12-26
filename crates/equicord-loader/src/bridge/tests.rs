@@ -23270,6 +23270,10 @@ fn modal_plugins_open_code_image_and_markdown_nodes() {
     rig.click("chat_button", "SendTimestamps", "send-timestamp", json!({}));
     let (mut markdown, mut code) = (Vec::new(), Vec::new());
     let body = last_opened();
+    let mut calendar = Vec::new();
+    nodes(&body, "row", &mut calendar);
+    assert!(calendar.iter().any(|node| node["action"] == "day:1"));
+    assert!(calendar.iter().any(|node| node["action"] == "day:28"));
     nodes(&body, "markdown", &mut markdown);
     nodes(&body, "code", &mut code);
     let styles: String = markdown

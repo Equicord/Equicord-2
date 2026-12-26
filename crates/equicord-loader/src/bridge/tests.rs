@@ -13242,6 +13242,20 @@ fn batch6_message_mutator_and_decoder_plugins() {
     assert_eq!(sv["attachments"], json!([]));
     assert_eq!(sv["embeds"], json!([]));
 
+    crate::api::state::ingest("MESSAGE_CREATE", &media.replace("a1", "new-attachment"));
+    for _ in 0..2 {
+        rig.after("equicord:messages-loaded", r#"{"channelId":"10"}"#);
+        rig.pump();
+        assert_eq!(
+            crate::api::state::query("message", "10", "51")["attachments"],
+            json!([])
+        );
+    }
+    rig.disable("HideMedia");
+    let restored = crate::api::state::query("message", "10", "51");
+    assert_eq!(restored["attachments"][0]["id"], "new-attachment");
+    assert_eq!(restored["embeds"][0]["title"], "e");
+
     // EditUsers rewrites incoming MESSAGE_CREATE author name & member nick
     settings_model::put("plugins.EditUsers.users", json!({"200": {"username": "CustomBob"}}));
     let Some(Verdict::Replace(renamed)) = rig.before(

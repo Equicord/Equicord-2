@@ -19255,6 +19255,539 @@ fn equi_tweaks_hides_activity_tag_prompts_and_favorites_suggestions_independentl
 }
 
 #[test]
+fn account_panel_profiles_release_the_user_area_on_disable() {
+    use crate::plugin_api::surface_classes;
+
+    let mut rig = Rig::new();
+    let name = "AccountPanelServerProfile";
+    rig.builtin(name);
+    assert!(surface_classes::owners("userArea").contains(name));
+    rig.disable(name);
+    assert!(!surface_classes::owners("userArea").contains(name));
+}
+
+#[test]
+fn rich_presence_migrates_legacy_settings_without_overwriting_configured_services() {
+    let mut rig = Rig::new();
+    let inputs = [
+        ("RichPresence._migrated", json!(false)),
+        ("RichPresence.servicesEnabled", json!(false)),
+        ("RichPresence.abs_username", json!("current")),
+        ("AudioBookShelfRichPresence.username", json!("legacy")),
+        ("StatsfmPresence.showStatsFmLogo", json!(false)),
+        ("JellyfinRichPresence.overrideRichPresenceType", json!("2")),
+        ("GensokyoRadioRPC.refreshInterval", json!(2.5)),
+        ("TosuRPC.enabled", json!(true)),
+    ];
+    let expected = [
+        ("abs_username", json!("current")),
+        ("sfm_showLogo", json!(false)),
+        ("jf_overrideType", json!("2")),
+        ("gr_refreshInterval", json!(2.5)),
+        ("tosu_enabled", json!(true)),
+        ("_migrated", json!(true)),
+    ];
+    let paths = inputs
+        .iter()
+        .map(|(key, _)| format!("plugins.{key}"))
+        .chain(expected.iter().map(|(key, _)| format!("plugins.RichPresence.{key}")));
+    let saved: Vec<_> = paths.map(|path| (settings_model::value(&path), path)).collect();
+    for (key, value) in &inputs {
+        settings_model::put(&format!("plugins.{key}"), value.clone());
+    }
+    rig.builtin("RichPresence");
+    for (key, value) in expected {
+        let path = format!("plugins.RichPresence.{key}");
+        assert_eq!(settings_model::value(&path), Some(value), "{key}");
+    }
+    rig.disable("RichPresence");
+    for (value, path) in saved {
+        settings_model::write_quiet(&path, value);
+    }
+}
+
+#[test]
+fn rich_presence_tabs_mask_credentials_and_keep_typed_settings() {
+    fn control<'a>(node: &'a Value, action: &str) -> Option<&'a Value> {
+        if node["action"] == action {
+            return Some(node);
+        }
+        node["children"]
+            .as_array()?
+            .iter()
+            .find_map(|child| control(child, action))
+    }
+
+    let mut rig = Rig::new();
+    let plugin = "RichPresence";
+    let panel = "serviceSettings";
+    let master = "plugins.RichPresence.servicesEnabled";
+    let marker = "plugins.RichPresence._migrated";
+    let migrated = settings_model::value(marker);
+    settings_model::set(marker, true);
+    let previous = settings_model::value(master);
+    settings_model::set(master, false);
+    rig.builtin(plugin);
+    for (tab, secret) in [
+        ("abs", Some("abs_password")),
+        ("tosu", None),
+        ("sfm", None),
+        ("jf", Some("jf_apiKey")),
+        ("gr", None),
+        ("nd", Some("nd_password")),
+        ("px", Some("px_token")),
+    ] {
+        let select = format!("tab:{tab}");
+        rig.ui_action(plugin, panel, &select, None);
+        let tree = rig.render_ui(plugin, panel).unwrap();
+        assert_valid_ui_node(&tree, tab);
+        assert_eq!(control(&tree, &select).unwrap()["active"], true);
+        assert!(control(&tree, &format!("bool:{tab}_enabled")).is_some());
+        if let Some(field) = secret {
+            let input = control(&tree, &format!("set:{field}")).unwrap();
+            assert_eq!(input["sensitive"], true, "{field}");
+        }
+    }
+    rig.ui_action(plugin, panel, "tab:nd", None);
+    let mode = "plugins.RichPresence.nd_albumArtMode";
+    let original = settings_model::value(mode);
+    for (value, visible) in [("none", false), ("lastfm", true), ("instance", false)] {
+        rig.ui_action(plugin, panel, "sel:nd_albumArtMode", Some(value));
+        let tree = rig.render_ui(plugin, panel).unwrap();
+        let field = control(&tree, "set:nd_lastfmApiKey");
+        assert_eq!(field.is_some(), visible, "{value}");
+        if let Some(input) = field {
+            assert_eq!(input["sensitive"], true);
+        }
+    }
+    settings_model::write_quiet(mode, original);
+    for (tab, key, value, expected) in [
+        ("gr", "gr_refreshInterval", "2.5", json!(2.5)),
+        ("jf", "jf_overrideType", "2", json!("2")),
+        ("nd", "nd_activityType", "0", json!(0)),
+    ] {
+        let path = format!("plugins.RichPresence.{key}");
+        let original = settings_model::value(&path);
+        rig.ui_action(plugin, panel, &format!("tab:{tab}"), None);
+        rig.ui_action(plugin, panel, &format!("sel:{key}"), Some(value));
+        assert_eq!(settings_model::value(&path), Some(expected), "{key}");
+        settings_model::write_quiet(&path, original);
+    }
+    rig.disable(plugin);
+    settings_model::write_quiet(master, previous);
+    settings_model::write_quiet(marker, migrated);
+}
+
+#[test]
+fn declutter_unregisters_an_empty_sheet_and_recreates_it_on_demand() {
+    let mut rig = Rig::new();
+    let options = [
+        "removeNameplate",
+        "removeOwnNameplate",
+        "removeProfileFrame",
+        "removeClanTag",
+        "alwaysShowUsername",
+        "removeAudioMenus",
+    ];
+    for option in options {
+        settings_model::set(&format!("plugins.Declutter.{option}"), false);
+    }
+    rig.builtin("Declutter");
+    let key = "plugins.Declutter.removeGiftButton";
+    for enabled in [false, true, false] {
+        settings_model::set(key, enabled);
+        rig.engine.handle(Task::Setting(key.to_owned()));
+        let styles = crate::api::styles::list_styles();
+        let count = styles
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|style| style["owner"] == "Declutter")
+            .count();
+        assert_eq!(count, usize::from(enabled));
+    }
+    settings_model::remove(key);
+    for option in options {
+        settings_model::remove(&format!("plugins.Declutter.{option}"));
+    }
+}
+
+#[test]
+fn declutter_tracks_the_current_username_and_restores_native_status() {
+    const KEY: &str = "plugins.Declutter.alwaysShowUsername";
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    rig.builtin("Declutter");
+    let css = || {
+        crate::api::styles::list_styles()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|style| style["owner"] == "Declutter")
+            .and_then(|style| style["css"].as_str())
+            .unwrap()
+            .to_owned()
+    };
+    assert!(!css().contains("#account-trigger"));
+    for (event, data, name) in [
+        (
+            "READY",
+            r#"{"user":{"id":"100","username":"first","global_name":"Display"}}"#,
+            "first",
+        ),
+        ("USER_UPDATE", r#"{"id":"100","username":"second"}"#, "second"),
+    ] {
+        crate::api::state::ingest(event, data);
+        rig.after(event, data);
+        assert!(css().contains(&format!(
+            r#"#account-trigger div:not([id]) > #mana-node {{ content: "{name}"; }}"#
+        )));
+    }
+    settings_model::set(KEY, false);
+    rig.engine.handle(Task::Setting(KEY.to_owned()));
+    assert!(!css().contains("#account-trigger"));
+    settings_model::set(KEY, true);
+    rig.engine.handle(Task::Setting(KEY.to_owned()));
+    assert!(css().contains(r#"content: "second""#));
+    settings_model::remove(KEY);
+    crate::api::state::reset();
+}
+
+#[test]
+fn declutter_keeps_profile_frame_rules_independent_of_effects() {
+    const FRAME: &str = "plugins.Declutter.removeProfileFrame";
+    const EFFECT: &str = "plugins.Declutter.removeProfileEffect";
+    let mut rig = Rig::new();
+    rig.builtin("Declutter");
+    for (key, enabled, hidden) in [
+        (FRAME, true, true),
+        (EFFECT, false, true),
+        (FRAME, false, false),
+        (EFFECT, true, false),
+        (FRAME, true, true),
+    ] {
+        settings_model::set(key, enabled);
+        rig.engine.handle(Task::Setting(key.to_owned()));
+        let styles = crate::api::styles::list_styles();
+        let css = styles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|style| style["owner"] == "Declutter")
+            .and_then(|style| style["css"].as_str())
+            .unwrap();
+        assert_eq!(css.contains("#profile-modal #profile-frame-overlay"), hidden);
+        assert_eq!(css.contains("overflow: hidden"), hidden);
+    }
+    settings_model::remove(FRAME);
+    settings_model::remove(EFFECT);
+}
+
+#[test]
+fn declutter_updates_surface_rules_without_restarting() {
+    let mut rig = Rig::new();
+    rig.builtin("Declutter");
+    let plugin = plugins::all()
+        .into_iter()
+        .find(|plugin| plugin.name == "Declutter")
+        .unwrap();
+    for (option, rule) in [
+        (
+            "removeNameplate",
+            "#member-list #el[data-native-absolute] { height: 0px; }",
+        ),
+        (
+            "removeOwnNameplate",
+            "#account-row > #el[data-native-absolute] { height: 0px; }",
+        ),
+        ("removeShopAboveDms", "#dm-nitro-row, #dm-shop-row, #dm-shop-row-item"),
+        ("removeQuestsAboveDms", "#dm-quests"),
+        ("removeLibraryAboveDms", "#dm-library-link"),
+        ("removeFamilyCenterAboveDms", "#dm-family-center-link"),
+        ("removeAudioMenus", "#mute-chevron, #deafen-chevron"),
+    ] {
+        let key = format!("plugins.Declutter.{option}");
+        let setting = plugin.settings.iter().find(|setting| setting.key == key).unwrap();
+        assert!(!setting.restart_needed, "{key}");
+        for enabled in [true, false] {
+            settings_model::set(&key, enabled);
+            rig.engine.handle(Task::Setting(key.clone()));
+            let styles = crate::api::styles::list_styles();
+            let found = styles.as_array().unwrap().iter().any(|style| {
+                style["owner"] == "Declutter" && style["css"].as_str().is_some_and(|css| css.contains(rule))
+            });
+            assert_eq!(found, enabled, "{key}");
+        }
+        settings_model::remove(&key);
+    }
+}
+
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[test]
+fn declutter_dm_navigation_switches_compose() {
+    use crate::components::gpui::surface_css;
+
+    let options = [
+        (
+            "removeShopAboveDms",
+            &["dm-nitro-row", "dm-shop-row", "dm-shop-row-item"][..],
+        ),
+        ("removeQuestsAboveDms", &["dm-quests"][..]),
+        ("removeLibraryAboveDms", &["dm-library-link"][..]),
+        ("removeFamilyCenterAboveDms", &["dm-family-center-link"][..]),
+    ];
+    let mut rig = Rig::new();
+    rig.builtin("Declutter");
+    for mask in 0..1 << options.len() {
+        for (index, (option, _)) in options.iter().enumerate() {
+            let key = format!("plugins.Declutter.{option}");
+            settings_model::set(&key, mask & (1 << index) != 0);
+            rig.engine.handle(Task::Setting(key));
+        }
+        let styles = crate::api::styles::list_styles();
+        let css = styles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["owner"] == "Declutter")
+            .and_then(|s| s["css"].as_str())
+            .unwrap_or_default();
+        let hidden = surface_css::hidden_by_sheet(css);
+        for (index, (_, ids)) in options.iter().enumerate() {
+            for id in *ids {
+                assert_eq!(hidden(id), mask & (1 << index) != 0, "{id}, mask {mask:04b}");
+            }
+        }
+        assert!(!hidden("dm-friends"));
+        assert!(!hidden("dm-library-link-extra"));
+    }
+    for (option, _) in options {
+        settings_model::remove(&format!("plugins.Declutter.{option}"));
+    }
+}
+
+fn declutter_hides(css: &str, selector: &str) -> bool {
+    css.lines().any(|line| {
+        line.strip_suffix(" { display: none; }")
+            .is_some_and(|list| list.split(", ").any(|id| id == selector))
+    })
+}
+
+#[test]
+fn declutter_keeps_dm_nameplates_and_clan_tags_independent() {
+    const PLATE: &str = "plugins.Declutter.removeNameplate";
+    const TAG: &str = "plugins.Declutter.removeClanTag";
+    let mut rig = Rig::new();
+    rig.builtin("Declutter");
+    for (plate, tag) in [(true, true), (false, true), (false, false), (true, false)] {
+        for (key, enabled) in [(PLATE, plate), (TAG, tag)] {
+            settings_model::set(key, enabled);
+            rig.engine.handle(Task::Setting(key.to_owned()));
+        }
+        let styles = crate::api::styles::list_styles();
+        let css = styles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|style| style["owner"] == "Declutter")
+            .and_then(|style| style["css"].as_str())
+            .unwrap_or_default();
+        assert_eq!(declutter_hides(css, "#dm-plate"), plate);
+        assert_eq!(declutter_hides(css, "#dm-tag"), tag);
+        for selector in ["#member-tag", "#profile-tag"] {
+            assert_eq!(
+                css.contains(&format!(
+                    "{selector} {{ visibility: hidden; opacity: 0; pointer-events: none; }}"
+                )),
+                tag
+            );
+        }
+        for parent in ["#msg", "#profile-modal #el > * >"] {
+            let pair = format!("{parent} #mana-tracked-hover, {parent} #el[data-native-hover-content]");
+            assert_eq!(
+                css.contains(&format!(
+                    "{pair} {{ visibility: hidden; opacity: 0; pointer-events: none; }}"
+                )),
+                tag
+            );
+        }
+    }
+    settings_model::remove(PLATE);
+    settings_model::remove(TAG);
+}
+
+#[test]
+fn declutter_defers_avatar_removal_to_decor() {
+    const DECOR: &str = "plugins.Decor.enabled";
+    const REMOVE: &str = "plugins.Declutter.removeAvatarDecoration";
+    let mut rig = Rig::new();
+    settings_model::set(DECOR, true);
+    settings_model::set(REMOVE, true);
+    rig.builtin("Declutter");
+    assert_eq!(settings_model::value(REMOVE), Some(json!(false)));
+
+    // Starting Declutter clears a conflict. Toggling Decor later only disables the control.
+    for (step, enabled) in [true, false, true, false].into_iter().enumerate() {
+        settings_model::set(DECOR, enabled);
+        rig.engine.handle(Task::Setting(DECOR.to_owned()));
+        let (reply, answer) = sync_channel(1);
+        rig.engine.handle(Task::CheckSettings {
+            plugin: "Declutter".to_owned(),
+            check: None,
+            deadline: Instant::now() + BEFORE_LIMIT,
+            reply,
+        });
+        let states: Value = serde_json::from_str(&answer.recv().unwrap().unwrap()).unwrap();
+        assert_eq!(states["removeAvatarDecoration"]["disabled"], enabled);
+        if step == 1 {
+            settings_model::set(REMOVE, true);
+            rig.engine.handle(Task::Setting(REMOVE.to_owned()));
+        }
+        assert_eq!(settings_model::value(REMOVE), Some(json!(step > 0)));
+    }
+    settings_model::remove(REMOVE);
+    settings_model::remove(DECOR);
+}
+
+#[test]
+fn declutter_keeps_the_warning_separate_from_boost_and_status_controls() {
+    const WARNING: &str = "plugins.Declutter.removeInvisibleWarning";
+    const BOOST: &str = "plugins.Declutter.removeServerBoostInfo";
+    let mut rig = Rig::new();
+    settings_model::set(WARNING, true);
+    settings_model::set(BOOST, false);
+    rig.builtin("Declutter");
+    let plugin = plugins::all()
+        .into_iter()
+        .find(|plugin| plugin.name == "Declutter")
+        .unwrap();
+    for (key, default) in [(WARNING, false), (BOOST, true)] {
+        let setting = plugin.settings.iter().find(|setting| setting.key == key).unwrap();
+        assert!(!setting.restart_needed, "{key}");
+        assert_eq!(setting.default.value(), default, "{key}");
+    }
+    let check = |hidden| {
+        let styles = crate::api::styles::list_styles();
+        let css = styles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|style| style["owner"] == "Declutter" && style["enabled"] == true)
+            .and_then(|style| style["css"].as_str())
+            .unwrap();
+        assert_eq!(declutter_hides(css, "#acct-status-caution"), hidden);
+        for selector in ["#account-status-list-item", "#acct-status-row", "#acct-status-item"] {
+            assert!(!declutter_hides(css, selector), "{selector}");
+        }
+    };
+    check(true);
+    for (key, value, hidden) in [
+        (BOOST, true, true),
+        (WARNING, false, false),
+        (BOOST, false, false),
+        (WARNING, true, true),
+    ] {
+        settings_model::set(key, value);
+        rig.engine.handle(Task::Setting(key.to_owned()));
+        check(hidden);
+    }
+    rig.disable("Declutter");
+    assert!(settings_model::get_or(WARNING, false));
+    assert!(!settings_model::get_or(BOOST, true));
+    settings_model::remove(WARNING);
+    settings_model::remove(BOOST);
+}
+
+#[test]
+fn declutter_live_controls_do_not_prompt_for_restart() {
+    let mut rig = Rig::new();
+    rig.builtin("Declutter");
+    let plugin = plugins::all()
+        .into_iter()
+        .find(|plugin| plugin.name == "Declutter")
+        .unwrap();
+    for key in [
+        "plugins.Declutter.removeAccountPopoutBadges",
+        "plugins.Declutter.removeAccountPopoutOrbs",
+        "plugins.Declutter.removeGiftButton",
+        "plugins.Declutter.removeAvatarDecoration",
+        "plugins.Declutter.removeBillingSettings",
+        "plugins.Declutter.removeButtonTooltips",
+        "plugins.Declutter.removeDisplayNameStyles",
+        "plugins.Declutter.removeProfileEffect",
+        "plugins.Declutter.removeProfileFrame",
+        "plugins.Declutter.removeClanTag",
+        "plugins.Declutter.removeUnavailableEmojiPicker",
+        "plugins.Declutter.alwaysShowUsername",
+    ] {
+        let setting = plugin.settings.iter().find(|setting| setting.key == key).unwrap();
+        assert!(!setting.restart_needed, "{key}");
+    }
+}
+
+#[test]
+fn declutter_updates_account_and_composer_controls_without_restarting() {
+    const BADGES: &str = "plugins.Declutter.removeAccountPopoutBadges";
+    const ORBS: &str = "plugins.Declutter.removeAccountPopoutOrbs";
+    const GIFT: &str = "plugins.Declutter.removeGiftButton";
+    let mut rig = Rig::new();
+    rig.builtin("Declutter");
+    for (key, value, badges, orbs, gift) in [
+        (BADGES, true, true, false, true),
+        (ORBS, true, true, true, true),
+        (GIFT, false, true, true, false),
+        (BADGES, false, false, true, false),
+        (ORBS, false, false, false, false),
+        (GIFT, true, false, false, true),
+    ] {
+        settings_model::set(key, value);
+        rig.engine.handle(Task::Setting(key.to_owned()));
+        let styles = crate::api::styles::list_styles();
+        let mut live = styles
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|style| style["owner"] == "Declutter");
+        let style = live.next().unwrap();
+        assert!(live.next().is_none());
+        assert_eq!(style["enabled"], true);
+        let css = style["css"].as_str().unwrap();
+        assert_eq!(css.contains("#account-badges-list-item"), badges);
+        assert_eq!(css.contains("#account-orbs-list-item"), orbs);
+        assert_eq!(declutter_hides(css, "#account-inventory-menu"), badges && orbs);
+        let divider = css
+            .lines()
+            .find(|line| line.starts_with("#account-inventory-menu > div"));
+        assert_eq!(
+            divider.is_some_and(|line| line.contains("display: none")),
+            badges != orbs
+        );
+        let mount = css.lines().find(|line| line.starts_with("#composer-scroller"));
+        assert_eq!(mount.is_some(), gift);
+        if let Some(rule) = mount {
+            assert!(rule.contains("position: absolute"));
+            assert!(rule.contains("visibility: hidden"));
+            assert!(rule.contains("pointer-events: none"));
+            assert!(!rule.contains("display: none"));
+        }
+    }
+    for key in [BADGES, ORBS, GIFT] {
+        settings_model::remove(key);
+    }
+    rig.disable("Declutter");
+    assert!(
+        crate::api::styles::list_styles()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|style| style["owner"] != "Declutter")
+    );
+}
+
+#[test]
 fn batch12_questify_randomvoice_equitweaks_irc_affinity_and_declutter_plugins() {
     let mut rig = Rig::new();
     crate::api::state::reset();

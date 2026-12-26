@@ -2480,11 +2480,51 @@ fn locate_arm64(image: &Image) -> Result<Targets, String> {
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub fn locate(image: &Image) -> Result<Targets, String> {
-    if image.arm64 {
-        locate_arm64(image)
-    } else {
-        Err("Menu::from_entries locator reads only arm64 code".to_owned())
+    if !image.arm64 {
+        return Err("Menu::from_entries locator reads only arm64 code".to_owned());
     }
+    image.cached_locate(
+        "context_menu::arm64",
+        |t: &Targets, w| {
+            w.code(t.menu_from_entries);
+            match &t.menu_extend {
+                Ok((ext, sites)) => {
+                    w.usize(1);
+                    w.code(*ext);
+                    w.code_slice(sites);
+                }
+                Err(err) => {
+                    w.usize(0);
+                    w.str(err);
+                }
+            }
+            w.bool(t.extend_takes_iter);
+            w.opt_code(t.chat_message_menu);
+            w.code(t.join_menu_groups);
+            w.code(t.grow_one);
+            w.code(t.menu_item_new);
+            w.usize(t.entry_size);
+        },
+        |r| {
+            let menu_from_entries = r.code()?;
+            let menu_extend = match r.usize()? {
+                1 => Ok((r.code()?, r.code_slice()?)),
+                0 => Err(r.str()?),
+                _ => return None,
+            };
+            Some(Targets {
+                menu_from_entries,
+                menu_extend,
+                extend_takes_iter: r.bool()?,
+                chat_message_menu: r.opt_code()?,
+                join_menu_groups: r.code()?,
+                grow_one: r.code()?,
+                menu_item_new: r.code()?,
+                entry_size: r.usize()?,
+            })
+        },
+        || locate_arm64(image),
+    )
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -2528,6 +2568,28 @@ const OUTSIDE_CODE_CALLS: Callees = Callees {
 static ROLE_CALLBACKS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
 
 fn locate_role_callbacks(image: &Image, item_new: usize) -> Result<Vec<usize>, String> {
+    image.cached_locate(
+        "context_menu::role_callbacks",
+        |list: &Vec<usize>, w| {
+            w.proof_code(item_new);
+            w.usize(list.len());
+            for &vt in list {
+                w.addr(vt);
+            }
+        },
+        |r| {
+            let len = r.usize()?;
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(r.addr()?);
+            }
+            Some(out)
+        },
+        || locate_role_callbacks_uncached(image, item_new),
+    )
+}
+
+fn locate_role_callbacks_uncached(image: &Image, item_new: usize) -> Result<Vec<usize>, String> {
     let mut callbacks = Vec::new();
     for site in image
         .find(b"COPY_ID_ROLE")
@@ -2580,6 +2642,18 @@ fn locate_role_callbacks(image: &Image, item_new: usize) -> Result<Vec<usize>, S
 }
 
 fn locate_selection(image: &Image, message: usize) -> Result<usize, String> {
+    image.cached_locate(
+        "context_menu::selection",
+        |&offset, w| {
+            w.proof_code(message);
+            w.usize(offset);
+        },
+        |r| r.usize(),
+        || locate_selection_uncached(image, message),
+    )
+}
+
+fn locate_selection_uncached(image: &Image, message: usize) -> Result<usize, String> {
     const URL: &[u8] = b"https://www.google.com/search?q=";
     let search = gpui::anchor(image, b"search-google")?;
     let (_, end) = image.function_bounds(message).ok_or("no message menu bounds")?;
@@ -2882,6 +2956,19 @@ fn locate_extend_iter(image: &Image, message: usize, entry_size: usize) -> Resul
 }
 
 fn locate_textarea(image: &Image, grow_one: usize) -> Result<(usize, usize), String> {
+    image.cached_locate(
+        "context_menu::textarea",
+        |&(a, b): &(usize, usize), w| {
+            w.proof_code(grow_one);
+            w.code(a);
+            w.code(b);
+        },
+        |r| Some((r.code()?, r.code()?)),
+        || locate_textarea_uncached(image, grow_one),
+    )
+}
+
+fn locate_textarea_uncached(image: &Image, grow_one: usize) -> Result<(usize, usize), String> {
     let builder = unique_intersection(image, b"TEXTAREA_ACTIONS_SUBMIT_BUTTON", b"paste-as-plain-text")
         .ok_or("text area menu builder not unique")?;
     let (start, end) = image
@@ -3194,6 +3281,31 @@ fn header_anchors(image: &Image) -> Result<(usize, usize), String> {
 }
 
 fn locate_header(image: &Image) -> Result<Header, String> {
+    image.cached_locate(
+        "context_menu::header",
+        |h: &Header, w| {
+            w.code(h.rows);
+            w.code(h.click);
+            w.code(h.reserve);
+            w.code(h.row_new);
+            w.usize(h.size);
+            w.usize(h.icon);
+        },
+        |r| {
+            Some(Header {
+                rows: r.code()?,
+                click: r.code()?,
+                reserve: r.code()?,
+                row_new: r.code()?,
+                size: r.usize()?,
+                icon: r.usize()?,
+            })
+        },
+        || locate_header_uncached(image),
+    )
+}
+
+fn locate_header_uncached(image: &Image) -> Result<Header, String> {
     let (builder, click) = header_anchors(image)?;
     let direct = |target: Target| match target {
         Target::Direct(target) => Some(target),

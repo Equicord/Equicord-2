@@ -17,6 +17,41 @@ pub(super) struct OffsetStack {
 
 impl OffsetStack {
     pub(super) fn resolve(image: &Image, div_prepaint: usize) -> Result<Self, &'static str> {
+        image
+            .cached_locate(
+                "gpui::surface_offset_stack",
+                |o: &OffsetStack, w| {
+                    w.proof_code(div_prepaint);
+                    w.usize(o.field);
+                    w.code(o.grow);
+                    match o.bounds {
+                        Some(b) => {
+                            w.usize(1);
+                            w.code(b.entry);
+                            w.usize(b.layout_id);
+                        }
+                        None => w.usize(0),
+                    }
+                },
+                |r| {
+                    let field = r.usize()?;
+                    let grow = r.code()?;
+                    let bounds = match r.usize()? {
+                        1 => Some(BoundsQuery {
+                            entry: r.code()?,
+                            layout_id: r.usize()?,
+                        }),
+                        0 => None,
+                        _ => return None,
+                    };
+                    Some(OffsetStack { field, grow, bounds })
+                },
+                || Self::resolve_uncached(image, div_prepaint).map_err(str::to_owned),
+            )
+            .map_err(|_| "GPUI element-offset stack unavailable")
+    }
+
+    fn resolve_uncached(image: &Image, div_prepaint: usize) -> Result<Self, &'static str> {
         // Identify the offset vector through the same layout-bounds call
         // that prepaint uses to obtain the element's position and dimensions.
         let (field, bounds) = if image.arm64 {

@@ -72,6 +72,25 @@ enum HostCall {
 }
 
 pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
+    image.cached_locate(
+        "no_mosaic",
+        |t: &NoMosaicTargets, w| {
+            w.code(t.layout_mosaic);
+            w.code(t.host_alloc);
+            w.code(t.host_dealloc);
+        },
+        |r| {
+            Some(NoMosaicTargets {
+                layout_mosaic: r.code()?,
+                host_alloc: r.code()?,
+                host_dealloc: r.code()?,
+            })
+        },
+        || locate_no_mosaic_uncached(image),
+    )
+}
+
+fn locate_no_mosaic_uncached(image: &Image) -> Result<NoMosaicTargets, String> {
     let notices = functions_referencing(image, b"clip-message-notice");
     if notices.is_empty() {
         return Err("clip-message-notice not found".to_owned());

@@ -109,6 +109,23 @@ fn named(image: &Image, (start, end): (usize, usize), text: &[u8]) -> Vec<(usize
 }
 
 pub fn locate_suggestions(image: &Image) -> Result<Suggestions, String> {
+    image.cached_locate(
+        "at_someone::suggestions",
+        |s: &Suggestions, w| {
+            w.code(s.rows);
+            w.code(s.grow_one);
+        },
+        |r| {
+            Some(Suggestions {
+                rows: r.code()?,
+                grow_one: r.code()?,
+            })
+        },
+        || locate_suggestions_uncached(image),
+    )
+}
+
+fn locate_suggestions_uncached(image: &Image) -> Result<Suggestions, String> {
     choose(
         functions_referencing(image, b"everyone")
             .into_iter()
@@ -216,6 +233,35 @@ fn check_rows(image: &Image, (start, end): (usize, usize)) -> Result<(), String>
 }
 
 pub fn locate_markup(image: &Image) -> Result<Markup, String> {
+    image.cached_locate(
+        "at_someone::markup",
+        |m: &Markup, w| {
+            w.code(m.matcher);
+            w.code(m.builder);
+            w.code(m.push_text);
+            w.addr(m.here_text);
+            w.code_slice(&m.copies);
+            w.code(m.label);
+            w.code(m.plain_text);
+            w.code(m.notice_text);
+        },
+        |r| {
+            Some(Markup {
+                matcher: r.code()?,
+                builder: r.code()?,
+                push_text: r.code()?,
+                here_text: r.addr()?,
+                copies: r.code_slice()?,
+                label: r.code()?,
+                plain_text: r.code()?,
+                notice_text: r.code()?,
+            })
+        },
+        || locate_markup_uncached(image),
+    )
+}
+
+fn locate_markup_uncached(image: &Image) -> Result<Markup, String> {
     let here = functions_referencing(image, b"@here");
     let mut both = functions_referencing(image, b"@everyone");
     both.retain(|f| here.contains(f));

@@ -326,6 +326,18 @@ fn artwork(image: &Image, targets: &mut Targets, unknown_game: u16) -> Result<()
 
 // One per member row builder, in the order `force_owner_crown` hooks them.
 pub(crate) fn locate_element_builders(image: &Image) -> Result<(usize, usize), String> {
+    image.cached_locate(
+        "better_activities::element_builders",
+        |&(element, push), w| {
+            w.code(element);
+            w.code(push);
+        },
+        |r| Some((r.code()?, r.code()?)),
+        || locate_element_builders_uncached(image),
+    )
+}
+
+fn locate_element_builders_uncached(image: &Image) -> Result<(usize, usize), String> {
     let builders: Vec<_> = force_owner_crown::member_row_calls(image)?
         .into_iter()
         .filter_map(|(row, _)| status_line(image, row).ok())
@@ -347,6 +359,55 @@ pub(crate) fn locate_element_builders(image: &Image) -> Result<(usize, usize), S
 }
 
 pub fn locate(image: &Image) -> Result<Vec<Targets>, String> {
+    image.cached_locate(
+        "better_activities::targets",
+        |list: &Vec<Targets>, w| {
+            w.usize(list.len());
+            for t in list {
+                w.code(t.status);
+                w.usize(t.user_id);
+                w.code(t.element);
+                w.code(t.flex);
+                w.code(t.style);
+                w.code(t.push);
+                w.code(t.push_element);
+                w.code(t.push_icon);
+                w.code(t.push_image);
+                w.code(t.image);
+                w.code(t.radius);
+                w.code(t.image_size);
+                w.code(t.scale);
+                w.usize(t.scale_key);
+            }
+        },
+        |r| {
+            let len = r.usize()?;
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(Targets {
+                    status: r.code()?,
+                    user_id: r.usize()?,
+                    element: r.code()?,
+                    flex: r.code()?,
+                    style: r.code()?,
+                    push: r.code()?,
+                    push_element: r.code()?,
+                    push_icon: r.code()?,
+                    push_image: r.code()?,
+                    image: r.code()?,
+                    radius: r.code()?,
+                    image_size: r.code()?,
+                    scale: r.code()?,
+                    scale_key: r.usize()?,
+                });
+            }
+            Some(out)
+        },
+        || locate_uncached(image),
+    )
+}
+
+fn locate_uncached(image: &Image) -> Result<Vec<Targets>, String> {
     let rows = force_owner_crown::locate(image)?.rows;
     let mut lines = Vec::new();
     for row in &rows {

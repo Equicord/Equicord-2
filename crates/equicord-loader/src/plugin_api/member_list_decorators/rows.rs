@@ -49,6 +49,23 @@ struct Targets {
 
 // The rows of a role's popout take other props and are no member list, so their name builder is left out.
 fn locate_member(image: &Image) -> Result<Targets, String> {
+    image.cached_locate(
+        "member_list_rows::member",
+        |t: &Targets, w| {
+            w.code(t.name);
+            w.code(t.tooltip);
+        },
+        |r| {
+            Some(Targets {
+                name: r.code()?,
+                tooltip: r.code()?,
+            })
+        },
+        || locate_member_uncached(image),
+    )
+}
+
+fn locate_member_uncached(image: &Image) -> Result<Targets, String> {
     let gradient = image.find(b"member-role-name-gradient");
     let builders: Vec<usize> = gradient
         .into_iter()
@@ -119,6 +136,15 @@ fn role_tag(image: &Image, name: usize) -> Option<usize> {
 }
 
 fn locate_dm(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "member_list_rows::dm",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || locate_dm_uncached(image),
+    )
+}
+
+fn locate_dm_uncached(image: &Image) -> Result<usize, String> {
     let mut found: Vec<usize> = image
         .find(b"dm-name-tip")
         .into_iter()

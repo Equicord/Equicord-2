@@ -34,60 +34,72 @@ fn locate(image: &Image) -> Result<Sites, String> {
     let layout = super::locate::Layout::resolve(image)?;
     let fields =
         ComputedFields::locate(image, resolver.refine, &layout).ok_or("GPUI resolved Style layout unavailable")?;
-    crate::utils::arguments::forwards(image, resolver.entry, forwarded)
-        .map_err(|error| error.describe("GPUI style resolver"))?;
-    if image.arm64 {
-        let (_, end) = image
-            .function_bounds(resolver.entry)
-            .ok_or("GPUI resolver body unavailable")?;
-        let code = super::locate::decode_arm64(image, resolver.entry, end - resolver.entry)?;
-        use crate::utils::arm64::{Addressing, Ins};
-        let reload = code
-            .iter()
-            .take(18)
-            .find_map(|&(_, ins)| match ins {
-                Ins::MovReg { rd, rm: 8 } => Some(Ins::MovReg { rd: 0, rm: rd }),
-                Ins::Store {
-                    rt: 8,
-                    rn: 31,
-                    offset,
-                    size: 8,
-                    mode: Addressing::Offset,
-                    simd: false,
-                } => Some(Ins::Load {
-                    rt: 0,
-                    rn: 31,
-                    offset,
-                    size: 8,
-                    mode: Addressing::Offset,
-                    simd: false,
-                }),
-                _ => None,
-            })
-            .ok_or("GPUI indirect Style return unavailable")?;
-        if !code.windows(4).any(|ops| {
-            let [
-                (
-                    _,
-                    Ins::Add {
-                        rd: 1,
-                        rn: 31,
-                        flags: false,
-                        ..
-                    },
-                ),
-                (_, out),
-                (_, Ins::Mov { rd: 2, imm }),
-                (_, Ins::Bl(_)),
-            ] = *ops
-            else {
-                return false;
-            };
-            out == reload && usize::try_from(imm).is_ok_and(|size| size > fields.opacity + 8)
-        }) {
-            return Err("GPUI Style return copy unavailable".into());
-        }
-    }
+    let children = image.cached_locate(
+        "gpui::surface_native_entry_and_children",
+        |&children: &Option<usize>, w| {
+            w.proof_code(resolver.entry);
+            w.proof_code(basics.div_child);
+            w.opt_usize(children);
+        },
+        |r| r.opt_usize(),
+        || {
+            crate::utils::arguments::forwards(image, resolver.entry, forwarded)
+                .map_err(|error| error.describe("GPUI style resolver"))?;
+            if image.arm64 {
+                let (_, end) = image
+                    .function_bounds(resolver.entry)
+                    .ok_or("GPUI resolver body unavailable")?;
+                let code = super::locate::decode_arm64(image, resolver.entry, end - resolver.entry)?;
+                use crate::utils::arm64::{Addressing, Ins};
+                let reload = code
+                    .iter()
+                    .take(18)
+                    .find_map(|&(_, ins)| match ins {
+                        Ins::MovReg { rd, rm: 8 } => Some(Ins::MovReg { rd: 0, rm: rd }),
+                        Ins::Store {
+                            rt: 8,
+                            rn: 31,
+                            offset,
+                            size: 8,
+                            mode: Addressing::Offset,
+                            simd: false,
+                        } => Some(Ins::Load {
+                            rt: 0,
+                            rn: 31,
+                            offset,
+                            size: 8,
+                            mode: Addressing::Offset,
+                            simd: false,
+                        }),
+                        _ => None,
+                    })
+                    .ok_or("GPUI indirect Style return unavailable")?;
+                if !code.windows(4).any(|ops| {
+                    let [
+                        (
+                            _,
+                            Ins::Add {
+                                rd: 1,
+                                rn: 31,
+                                flags: false,
+                                ..
+                            },
+                        ),
+                        (_, out),
+                        (_, Ins::Mov { rd: 2, imm }),
+                        (_, Ins::Bl(_)),
+                    ] = *ops
+                    else {
+                        return false;
+                    };
+                    out == reload && usize::try_from(imm).is_ok_and(|size| size > fields.opacity + 8)
+                }) {
+                    return Err("GPUI Style return copy unavailable".into());
+                }
+            }
+            Ok(super::surface_layers::children_field(image, &basics).ok())
+        },
+    )?;
     let ancestry = super::surface_resolver::ancestry(image, basics.into_any, element_id, resolver.div_interactivity);
     let geometry = ancestry
         .as_ref()
@@ -103,7 +115,7 @@ fn locate(image: &Image) -> Result<Sites, String> {
         .map_err(|_| "GPUI Div ancestry unavailable")
         .and_then(|drawable| super::surface_offset::OffsetStack::resolve(image, drawable.prepaint));
     Ok(Sites {
-        children: super::surface_layers::children_field(image, &basics).ok(),
+        children,
         offset_stack,
         resolver: resolver.entry,
         element_id,

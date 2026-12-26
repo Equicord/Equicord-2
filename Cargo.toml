@@ -21,6 +21,16 @@ todo = "warn"
 unimplemented = "warn"
 self_named_module_files = "warn"
 
+# Keep dev launches responsive by optimizing hot scanner and QuickJS dependencies.
+[profile.dev.package.memchr]
+opt-level = 3
+
+[profile.dev.package.iced-x86]
+opt-level = 2
+
+[profile.dev.package.rquickjs-sys]
+opt-level = 2
+
 # Exercise the gateway deadline with an optimized QuickJS VM.
 [profile.test.package.rquickjs-sys]
 opt-level = 2

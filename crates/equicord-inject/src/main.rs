@@ -1,3 +1,93 @@
+// Fast check for an ad-hoc Mach-O code signature (`LC_CODE_SIGNATURE` with `CS_ADHOC` set in
+// its CodeDirectory) so warm launches avoid spawning `/usr/bin/codesign -dv`.
+#[cfg(any(target_os = "macos", test))]
+fn has_macho_adhoc_signature(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_CODE_SIGNATURE: u32 = 0x1d;
+    const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
+    const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
+    const CSSLOT_CODEDIRECTORY: u32 = 0;
+    const CS_ADHOC: u32 = 0x2;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 32];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    if u32::from_le_bytes([header[0], header[1], header[2], header[3]]) != MH_MAGIC_64 {
+        return false;
+    }
+    let ncmds = u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as usize;
+    let sizeofcmds = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as usize;
+    if sizeofcmds > 1 << 20 {
+        return false;
+    }
+    let mut cmds = vec![0u8; sizeofcmds];
+    if file.read_exact(&mut cmds).is_err() {
+        return false;
+    }
+    let mut offset = 0usize;
+    let mut sig = None;
+    for _ in 0..ncmds {
+        let Some(head) = cmds.get(offset..offset + 8) else {
+            break;
+        };
+        let cmd = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let cmdsize = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if cmdsize < 8 || offset.saturating_add(cmdsize) > cmds.len() {
+            break;
+        }
+        if cmd == LC_CODE_SIGNATURE && cmdsize >= 16 {
+            let body = &cmds[offset + 8..offset + 16];
+            let dataoff = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+            let datasize = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            sig = Some((dataoff as u64, datasize as u64));
+            break;
+        }
+        offset += cmdsize;
+    }
+    let Some((dataoff, datasize)) = sig else {
+        return false;
+    };
+    if datasize < 12 || file.seek(SeekFrom::Start(dataoff)).is_err() {
+        return false;
+    }
+    let mut sb = [0u8; 12];
+    if file.read_exact(&mut sb).is_err() {
+        return false;
+    }
+    if u32::from_be_bytes([sb[0], sb[1], sb[2], sb[3]]) != CSMAGIC_EMBEDDED_SIGNATURE {
+        return false;
+    }
+    let count = (u32::from_be_bytes([sb[8], sb[9], sb[10], sb[11]]) as usize).min(32);
+    let mut index = vec![0u8; count * 8];
+    if file.read_exact(&mut index).is_err() {
+        return false;
+    }
+    for entry in index.chunks_exact(8) {
+        let slot = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let blob_off = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]) as u64;
+        if slot != CSSLOT_CODEDIRECTORY || blob_off.saturating_add(16) > datasize {
+            continue;
+        }
+        if file.seek(SeekFrom::Start(dataoff + blob_off)).is_err() {
+            return false;
+        }
+        let mut cd = [0u8; 16];
+        if file.read_exact(&mut cd).is_err() {
+            return false;
+        }
+        let magic = u32::from_be_bytes([cd[0], cd[1], cd[2], cd[3]]);
+        let flags = u32::from_be_bytes([cd[12], cd[13], cd[14], cd[15]]);
+        return magic == CSMAGIC_CODEDIRECTORY && flags & CS_ADHOC != 0;
+    }
+    false
+}
+
 #[cfg(not(windows))]
 fn main() {
     use std::os::unix::process::CommandExt;
@@ -82,12 +172,15 @@ fn main() {
                 copy.display()
             ));
         }
-        let adhoc = Command::new("/usr/bin/codesign")
-            .arg("-dv")
-            .arg(&copy)
-            .output()
-            .is_ok_and(|out| String::from_utf8_lossy(&out.stderr).contains("Signature=adhoc"));
-        if !adhoc || std::fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str()) {
+        let stamp_matches = std::fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str());
+        let adhoc = stamp_matches
+            && (has_macho_adhoc_signature(&copy.join(&exe_rel))
+                || Command::new("/usr/bin/codesign")
+                    .arg("-dv")
+                    .arg(&copy)
+                    .output()
+                    .is_ok_and(|out| String::from_utf8_lossy(&out.stderr).contains("Signature=adhoc")));
+        if !adhoc {
             println!("equicord-inject: copying {} to {}", target.display(), copy.display());
             for old in std::fs::read_dir(&apps).into_iter().flatten().flatten() {
                 if old.path().join("Contents/Resources/equicord-source").is_file() {
@@ -107,11 +200,21 @@ fn main() {
                     ("CFBundleIconFile", "equicord-branding".as_ref()),
                 ]);
             }
-            let ready = Command::new("/usr/bin/ditto")
+            let copied = Command::new("/bin/cp")
+                .args(["-cR"])
                 .arg(&target)
                 .arg(&copy)
                 .status()
                 .is_ok_and(|s| s.success())
+                || {
+                    let _ = std::fs::remove_dir_all(&copy);
+                    Command::new("/usr/bin/ditto")
+                        .arg(&target)
+                        .arg(&copy)
+                        .status()
+                        .is_ok_and(|s| s.success())
+                };
+            let ready = copied
                 && std::fs::write(&stamp_file, &stamp).is_ok()
                 && icns.is_none_or(|icns| {
                     std::fs::write(copy.join("Contents/Resources/equicord-branding.icns"), icns).is_ok()
@@ -711,6 +814,41 @@ fn launch_and_inject(dll: Option<std::path::PathBuf>, app: &std::path::Path) {
         println!(
             "equicord-inject: version.dll is installed there, so that copy attached first and this one stays idle"
         );
+    }
+}
+
+#[cfg(test)]
+mod macho_sig_tests {
+    use super::has_macho_adhoc_signature;
+
+    #[test]
+    fn recognizes_adhoc_macho_code_signature() {
+        let mut bytes = vec![0u8; 128];
+        // Mach-O 64 header with 1 LC_CODE_SIGNATURE command (16 bytes).
+        bytes[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&16u32.to_le_bytes());
+        bytes[32..36].copy_from_slice(&0x1du32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&16u32.to_le_bytes());
+        bytes[40..44].copy_from_slice(&64u32.to_le_bytes());
+        bytes[44..48].copy_from_slice(&64u32.to_le_bytes());
+        // SuperBlob at 64 with 1 CodeDirectory entry at relative offset 20 (file offset 84).
+        bytes[64..68].copy_from_slice(&0xfade_0cc0u32.to_be_bytes());
+        bytes[68..72].copy_from_slice(&36u32.to_be_bytes());
+        bytes[72..76].copy_from_slice(&1u32.to_be_bytes());
+        bytes[76..80].copy_from_slice(&0u32.to_be_bytes());
+        bytes[80..84].copy_from_slice(&20u32.to_be_bytes());
+        // CodeDirectory at 84 with CS_ADHOC (0x2).
+        bytes[84..88].copy_from_slice(&0xfade_0c02u32.to_be_bytes());
+        bytes[96..100].copy_from_slice(&0x2u32.to_be_bytes());
+
+        let path = std::env::temp_dir().join(format!("eq-macho-sig-test-{}.bin", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(has_macho_adhoc_signature(&path));
+        bytes[96..100].copy_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!has_macho_adhoc_signature(&path));
+        let _ = std::fs::remove_file(&path);
     }
 }
 

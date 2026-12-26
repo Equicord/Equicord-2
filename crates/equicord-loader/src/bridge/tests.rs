@@ -10180,6 +10180,20 @@ fn batch4_plus_reacts_cancel_friend_and_voice_chat_utils() {
     let unknown = json!({ "channelId":"1", "content":"+:unknown_code:", "nonce":"3" }).to_string();
     assert!(!matches!(rig.before("equicord:send", &unknown), Some(Verdict::Drop)));
     assert_eq!(rest.lock().unwrap().len(), 2);
+    for extra in [
+        json!({"uploads":[{"filename":"example.png"}]}),
+        json!({"stickerIds":["123"]}),
+    ] {
+        let mut payload = extra;
+        payload["channelId"] = json!("1");
+        payload["content"] = json!("+🔥");
+        assert!(!matches!(
+            rig.before("equicord:send", &payload.to_string()),
+            Some(Verdict::Drop)
+        ));
+    }
+    rig.pump();
+    assert_eq!(rest.lock().unwrap().len(), 2);
     plugins::unregister("BetterPlusReacts");
 
     // CancelFriendRequest + VoiceChatUtilities

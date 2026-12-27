@@ -4872,6 +4872,65 @@ fn toast_notifications_read_both_guild_settings_formats() {
 }
 
 #[test]
+fn ping_and_toast_notifications_read_mutes_when_turned_on() {
+    use crate::plugin_api::notifications::{CARDS, card};
+    use std::sync::atomic::Ordering;
+
+    let ready = |end: &str| json!({
+        "user": {"id":"100"},
+        "sessions": [{"status":"online"}],
+        "private_channels": [
+            {"id":"31","type":1,"recipients":[{"id":"200","username":"alice"}]},
+            {"id":"32","type":1,"recipients":[{"id":"201","username":"bob"}]}
+        ],
+        "guilds": [
+            {"id":"10","channels":[{"id":"11","name":"loud","type":0}]},
+            {"id":"20","channels":[{"id":"21","name":"quiet","type":0}]},
+            {"id":"40","channels":[{"id":"41","name":"timed","type":0}]}
+        ],
+        "user_guild_settings": {"entries":[
+            {"guild_id":"10","message_notifications":0},
+            {"guild_id":"20","message_notifications":0,"muted":true},
+            {"guild_id":"40","message_notifications":0,"muted":true,"mute_config":{"end_time":end}},
+            {"guild_id":null,"channel_overrides":[{"channel_id":"32","muted":true}]}
+        ]}
+    })
+    .to_string();
+    let messages = [("11", Some("10")), ("21", Some("20")), ("41", Some("40")), ("31", None), ("32", None)].map(|(channel, guild)| {
+        json!({
+            "id": channel, "channel_id": channel, "guild_id": guild,
+            "author": {"id":"200","username":"alice"}, "content": channel, "mentions": [{"id":"100"}]
+        })
+        .to_string()
+    });
+
+    for (plugin, bodies) in [
+        ("PingNotifications", ["11", "41", "31"]),
+        ("ToastNotifications", ["alice: 11", "alice: 41", "31"]),
+    ] {
+        let mut rig = Rig::new();
+        CARDS.store(true, Ordering::Relaxed);
+        let end = jiff::Timestamp::now() + Duration::from_secs(2);
+        crate::api::state::ingest("READY", &ready(&end.to_string()));
+        rig.builtin(plugin);
+        // the timed mute runs out while the plugin is on
+        while jiff::Timestamp::now() <= end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for message in &messages {
+            rig.after("MESSAGE_CREATE", message);
+        }
+        CARDS.store(false, Ordering::Relaxed);
+        assert_eq!(
+            card::drain().into_iter().map(|card| card.body).collect::<Vec<_>>(),
+            bodies,
+            "{plugin}"
+        );
+        plugins::unregister(plugin);
+    }
+}
+
+#[test]
 fn ping_notifications_bypass_status_and_toast_notifications_route_toasts() {
     static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut rig = Rig::new();

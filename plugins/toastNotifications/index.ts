@@ -154,9 +154,9 @@ interface ChannelInfo {
 }
 
 interface GuildNotifSettings {
-    muted: boolean;
+    mutedUntil: number;
     messageNotifications: number;
-    channelOverrides: Map<string, { muted: boolean; messageNotifications?: number }>;
+    channelOverrides: Map<string, { mutedUntil: number; messageNotifications?: number }>;
 }
 
 let selfId: string | null = null;
@@ -165,7 +165,7 @@ let streamerModeEnabled = false;
 const friends = new Set<string>();
 const channels = new Map<string, ChannelInfo>();
 const guildSettings = new Map<string, GuildNotifSettings>();
-const dmMutedChannels = new Set<string>();
+const dmMutedChannels = new Map<string, number>();
 
 function recordChannel(ch: Record<string, any>, guildId?: string): void {
     if (!ch || typeof ch.id !== "string") return;
@@ -185,30 +185,33 @@ function recordChannel(ch: Record<string, any>, guildId?: string): void {
     });
 }
 
+function mutedUntil(entry: Record<string, any>): number {
+    return entry.muted ? Date.parse(entry.mute_config?.end_time) || Infinity : 0;
+}
+
 function recordGuildSettings(entry: Record<string, any>): void {
     if (!entry) return;
     if (entry.guild_id == null) {
         if (Array.isArray(entry.channel_overrides)) {
             for (const ov of entry.channel_overrides) {
                 if (typeof ov?.channel_id !== "string") continue;
-                if (ov.muted) dmMutedChannels.add(ov.channel_id);
-                else dmMutedChannels.delete(ov.channel_id);
+                dmMutedChannels.set(ov.channel_id, mutedUntil(ov));
             }
         }
         return;
     }
-    const overrides = new Map<string, { muted: boolean; messageNotifications?: number }>();
+    const overrides = new Map<string, { mutedUntil: number; messageNotifications?: number }>();
     if (Array.isArray(entry.channel_overrides)) {
         for (const ov of entry.channel_overrides) {
             if (typeof ov?.channel_id !== "string") continue;
             overrides.set(ov.channel_id, {
-                muted: Boolean(ov.muted),
+                mutedUntil: mutedUntil(ov),
                 messageNotifications: typeof ov.message_notifications === "number" ? ov.message_notifications : undefined,
             });
         }
     }
     guildSettings.set(String(entry.guild_id), {
-        muted: Boolean(entry.muted),
+        mutedUntil: mutedUntil(entry),
         messageNotifications: typeof entry.message_notifications === "number" ? entry.message_notifications : 2,
         channelOverrides: overrides,
     });
@@ -225,9 +228,10 @@ function shouldNotifyForGuildMessage(msg: Record<string, any>, ch: ChannelInfo, 
 
     const gs = ch.guildId ? guildSettings.get(ch.guildId) : undefined;
     if (!gs) return false;
-    if (gs.muted) return false;
-    if (gs.channelOverrides.get(ch.id)?.muted) return false;
-    if (ch.parentId && gs.channelOverrides.get(ch.parentId)?.muted) return false;
+    const now = Date.now();
+    if (gs.mutedUntil > now) return false;
+    if ((gs.channelOverrides.get(ch.id)?.mutedUntil ?? 0) > now) return false;
+    if (ch.parentId && (gs.channelOverrides.get(ch.parentId)?.mutedUntil ?? 0) > now) return false;
 
     const overrideLevel = gs.channelOverrides.get(ch.id)?.messageNotifications;
     const level = overrideLevel !== undefined ? overrideLevel : gs.messageNotifications;
@@ -260,6 +264,7 @@ definePlugin({
         for (const ch of ChannelStore.getChannels()) {
             recordChannel(ch);
         }
+        GuildStore.getGuildSettings().forEach(recordGuildSettings);
     },
 
     stop() {
@@ -382,7 +387,7 @@ definePlugin({
                 const isGroup = ch.type === 3;
                 if (!isGroup && !settings.store.directMessages) return;
                 if (isGroup && !settings.store.groupMessages) return;
-                if (dmMutedChannels.has(ch.id)) return;
+                if ((dmMutedChannels.get(ch.id) ?? 0) > Date.now()) return;
             }
 
             const author = msg.author.global_name || msg.author.username || "Unknown";

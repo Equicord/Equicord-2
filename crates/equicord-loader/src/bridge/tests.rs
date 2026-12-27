@@ -6147,6 +6147,47 @@ fn anonymise_file_names_and_fix_file_extensions_rewrite_uploads() {
 }
 
 #[test]
+fn anonymise_file_names_renames_forum_post_files() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.AnonymiseFileNames.anonymiseByDefault", true);
+    settings_model::set("plugins.AnonymiseFileNames.spoilerMessages", false);
+    settings_model::put("plugins.AnonymiseFileNames.method", json!(1));
+    settings_model::put("plugins.AnonymiseFileNames.consistent", json!("anon"));
+    // The chat composer last showed one file with its button off
+    plugins::natives::register("anonymisedUploads", |_| Ok(json!([false])));
+    rig.builtin("AnonymiseFileNames");
+
+    let post = |rig: &mut Rig, url: &str, names: &[&str]| {
+        let attachments: Vec<Value> = names.iter().map(|name| json!({ "filename": name })).collect();
+        let request = json!({
+            "method": "POST",
+            "url": url,
+            "body": { "name": "title", "message": { "content": "text", "attachments": attachments } }
+        });
+        let Some(Verdict::Replace(out)) = rig.before("equicord:rest-before", &request.to_string()) else {
+            panic!("expected AnonymiseFileNames to rewrite {url}");
+        };
+        serde_json::from_str::<Value>(&out).unwrap()["body"]["message"]["attachments"].clone()
+    };
+    assert_eq!(
+        post(&mut rig, "/channels/123/threads", &["secret.tar.gz"]),
+        json!([{ "filename": "anon.tar.gz" }])
+    );
+    assert_eq!(
+        post(
+            &mut rig,
+            "/channels/123/threads?use_nested_fields=true",
+            &["me.png", "SPOILER_home.jpg"]
+        ),
+        json!([{ "filename": "anon.png" }, { "filename": "SPOILER_anon.jpg" }])
+    );
+
+    settings_model::put("plugins.AnonymiseFileNames.method", json!(0));
+    plugins::natives::register("anonymisedUploads", |_| Ok(json!([])));
+    plugins::unregister("AnonymiseFileNames");
+}
+
+#[test]
 fn custom_commands_imports_message_tags_even_when_already_enabled() {
     let mut rig = Rig::new();
     let tags = json!({"greet": {"name":"greet", "message":"Hello"}});

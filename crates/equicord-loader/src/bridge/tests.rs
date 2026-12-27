@@ -3796,6 +3796,7 @@ fn clear_urls_cleans_with_cached_rules_then_fetched_ones() {
         "https://example.com/keep?utm_source=x",
         "https://other.com/?utm_source=x",
         "https://www.example.com/ref=a",
+        "https://www.example.com/?prefix=a&refs=b",
         "no links",
     ] {
         assert_eq!(rig.send(kept), kept);

@@ -37,6 +37,7 @@ const STACK_LIMIT: usize = 1 << 20;
 const MAX_STRIKES: u32 = 3;
 const OWN_TIME: Duration = Duration::from_millis(50);
 const MAX_EXCUSED: u32 = 10;
+const DELETE_EVENTS: [&str; 3] = ["MESSAGE_DELETE", "MESSAGE_DELETE_BULK", "equicord:local-message-delete"];
 
 #[derive(Default)]
 struct Guard {
@@ -990,6 +991,8 @@ impl Engine {
     fn before(&mut self, event: &str, data: String, deadline: Instant) -> Verdict {
         let mut data = data;
         let mut changed = false;
+        let mut dropped = false;
+        let deletion = DELETE_EVENTS.contains(&event);
         for index in self.listeners("before", event) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -1067,6 +1070,7 @@ impl Engine {
             });
             shared.message_replies.lock().unwrap_or_else(|e| e.into_inner()).take();
             match result {
+                Some(Verdict::Drop) if deletion => dropped = true,
                 Some(Verdict::Drop) => return Verdict::Drop,
                 Some(Verdict::Replace(next)) => {
                     data = next;
@@ -1075,7 +1079,13 @@ impl Engine {
                 Some(Verdict::Pass) | None => {}
             }
         }
-        if changed { Verdict::Replace(data) } else { Verdict::Pass }
+        if dropped {
+            Verdict::Drop
+        } else if changed {
+            Verdict::Replace(data)
+        } else {
+            Verdict::Pass
+        }
     }
 
     #[cfg(any(

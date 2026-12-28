@@ -1389,6 +1389,54 @@ fn returning_nothing_passes_and_false_drops() {
 }
 
 #[test]
+fn a_dropped_delete_still_reaches_the_plugins_after_it() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestKeeper",
+        r#"equicord.definePlugin({ gatewayBefore: {
+            MESSAGE_DELETE: () => false,
+            MESSAGE_DELETE_BULK: () => false,
+            "equicord:local-message-delete": () => false,
+            TEST: () => false,
+        } })"#,
+    );
+    rig.load(
+        "TestLogger",
+        r#"equicord.definePlugin({ gatewayBefore: {
+            MESSAGE_DELETE: d => { equicord.storage.set("delete", d); return { ...d, logged: true }; },
+            MESSAGE_DELETE_BULK: d => { equicord.storage.set("bulk", d.ids); },
+            "equicord:local-message-delete": d => { equicord.storage.set("local", d.id); },
+            TEST: () => { equicord.storage.set("test", true); },
+        } })"#,
+    );
+
+    assert!(matches!(
+        rig.before("MESSAGE_DELETE", r#"{"id":"1","channel_id":"10"}"#),
+        Some(Verdict::Drop)
+    ));
+    assert_eq!(
+        rig.storage("TestLogger")["delete"],
+        json!({ "id": "1", "channel_id": "10" })
+    );
+
+    assert!(matches!(
+        rig.before("MESSAGE_DELETE_BULK", r#"{"ids":["2","3"],"channel_id":"10"}"#),
+        Some(Verdict::Drop)
+    ));
+    assert_eq!(rig.storage("TestLogger")["bulk"], json!(["2", "3"]));
+
+    assert!(matches!(
+        rig.before("equicord:local-message-delete", r#"{"id":"4","channelId":"10"}"#),
+        Some(Verdict::Drop)
+    ));
+    assert_eq!(rig.storage("TestLogger")["local"], "4");
+
+    // A drop on any other event still stops the chain at once.
+    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Drop)));
+    assert!(rig.storage("TestLogger").get("test").is_none());
+}
+
+#[test]
 fn plugins_cannot_see_each_other() {
     let mut rig = Rig::new();
     rig.load(
@@ -5359,6 +5407,38 @@ fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
     assert!(!cleared.to_string().contains("Recent Matches"), "{cleared}");
 
     plugins::unregister("KeywordNotify");
+}
+
+#[test]
+fn message_logger_drop_still_reaches_a_later_delete_logger() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.MessageLogger.logDeletes", true);
+    settings_model::set("plugins.MessageLogger.ignoreBots", true);
+    rig.builtin("MessageLogger");
+    rig.load(
+        "TestDeleteLogger",
+        r#"equicord.definePlugin({ gatewayBefore: {
+            MESSAGE_DELETE: d => { equicord.storage.set("delete", d.id); },
+        } })"#,
+    );
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+
+    let id = "111111111111111111";
+    let message = json!({
+        "id": id,
+        "channel_id": "1001",
+        "author": { "id": "200", "bot": false },
+        "content": "hello"
+    })
+    .to_string();
+    let _ = rig.before("MESSAGE_CREATE", &message);
+    assert!(matches!(
+        rig.before("MESSAGE_DELETE", &json!({ "id": id, "channel_id": "1001" }).to_string()),
+        Some(Verdict::Drop)
+    ));
+    assert_eq!(rig.storage("TestDeleteLogger")["delete"], id);
+
+    plugins::unregister("MessageLogger");
 }
 
 #[test]

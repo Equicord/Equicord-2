@@ -134,10 +134,11 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 
 Not all of it works everywhere yet. The engine, the stores and toasts run on Windows and Linux. The message hooks and so slash commands, context menus, chat bar, message popover, header bar, user area and server list additions, `RestAPI`, `fetch`, desktop notifications, the typing hook, `WindowStore.isFocused` and the modifier keys of clicks are Windows only for now. Key, wheel, mouse up and aux click events work on Windows and Linux x64. `textInputFocused` reflects the last rendered frame. It is `null` when focus is unknown, including synthetic modifier events. Require `false` for shortcuts that could interrupt typing.
 
-Three things to keep in mind:
+Four things to keep in mind:
 
 - The data of a gateway event is Discord's raw payload, not the shape the web client's stores use.
 - A handler that runs before Phoenix goes on has to answer at once. A promise is ignored, and after 100 ms the data goes through unchanged.
+- When a plugin answers `false` to `MESSAGE_DELETE`, `MESSAGE_DELETE_BULK` or `equicord:local-message-delete`, the other plugins still see the event and Phoenix drops it after them.
 - Each task of a plugin has a time limit. A plugin that keeps running into it is stopped.
 
 ## Client state

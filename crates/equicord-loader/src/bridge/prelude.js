@@ -1303,6 +1303,26 @@
         });
     }
 
+    // Phoenix leaves the user settings proto out of READY, so it is fetched once over REST.
+    const userSettingsListeners = new Set();
+    const userSettingsProto = () => JSON.parse(host.userSettingsOp("getProto", "{}")).value ?? null;
+    let userSettingsLoading;
+    let userSettingsFailedAt = 0;
+    const loadUserSettings = () => {
+        if (userSettingsProto()) return Promise.resolve();
+        if (Date.now() - userSettingsFailedAt < 10000) return Promise.reject(new Error("User settings are not loaded yet"));
+        return userSettingsLoading ??= request("GET")("/users/@me/settings-proto/1")
+            .then(res => {
+                host.userSettingsOp("setProto", JSON.stringify({ proto: String(res.body?.settings ?? "") }));
+                if (!userSettingsProto()) throw new Error("User settings are not loaded yet");
+                for (const handler of userSettingsListeners) {
+                    try { handler({}, "USER_SETTINGS_PROTO_UPDATE"); } catch { }
+                }
+            })
+            .catch(error => { userSettingsFailedAt = Date.now(); throw error; })
+            .finally(() => { userSettingsLoading = undefined; });
+    };
+
     const equicord = Object.freeze({
         name: manifest.name,
         manifest: Object.freeze(manifest),
@@ -2729,9 +2749,11 @@
                 return JSON.parse(host.userSettingsOp("definitions", "{}")).value ?? [];
             },
             getSetting(group, name) {
+                if (!userSettingsProto()) void loadUserSettings().catch(() => { });
                 return JSON.parse(host.userSettingsOp("getSetting", JSON.stringify({ group: String(group), name: String(name) }))).value ?? undefined;
             },
             async updateSetting(group, name, value) {
+                if (!userSettingsProto()) await loadUserSettings();
                 const op = next => JSON.parse(host.userSettingsOp("updateSetting", JSON.stringify({ group: String(group), name: String(name), value: next ?? null })));
                 const old = equicord.userSettings.getSetting(group, name);
                 const res = op(typeof value === "function" ? value(old) : value);
@@ -2746,7 +2768,8 @@
             onChange(handler) {
                 const off1 = listen("after")("USER_SETTINGS_UPDATE", data => handler(data, "USER_SETTINGS_UPDATE"));
                 const off2 = listen("after")("USER_SETTINGS_PROTO_UPDATE", data => handler(data, "USER_SETTINGS_PROTO_UPDATE"));
-                return () => { off1(); off2(); };
+                userSettingsListeners.add(handler);
+                return () => { off1(); off2(); userSettingsListeners.delete(handler); };
             },
         }),
         audio: (() => {

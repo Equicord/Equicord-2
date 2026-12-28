@@ -69,6 +69,13 @@ pub fn ingest(event: &str, data: &Value) {
     }
 }
 
+// Phoenix leaves the settings proto out of READY, so the bridge fetches it over REST.
+pub fn set_proto(proto: &str) {
+    if !proto.is_empty() {
+        with_mut(|s| s.proto = Some(proto.to_owned()));
+    }
+}
+
 pub fn apply_local_patch(patch: &Value) {
     if let Some(obj) = patch.as_object() {
         with_mut(|s| {

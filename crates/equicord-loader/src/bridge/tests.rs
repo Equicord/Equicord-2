@@ -4665,7 +4665,14 @@ fn new_guild_settings_applies_once_per_joined_folder_member() {
         json!({"target":"guild-context","guildId":"9001"}),
     );
     rig.pump();
-    let calls = rest.lock().unwrap().clone();
+    // Reading a setting with no proto from READY also fetches it once.
+    let calls: Vec<_> = rest
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["method"] != "GET")
+        .cloned()
+        .collect();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["path"], "/users/@me/guilds/9001/settings");
     assert_eq!(calls[0]["body"]["flags"], 16416);
@@ -6636,7 +6643,14 @@ fn scheduled_messages_better_sessions_and_status_while_active_drive_rest_and_tim
     rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":null}"#);
     rig.pump();
     {
-        let calls = rest.lock().unwrap();
+        // The plugin starts before the proto arrives, so its first read fetches it.
+        let calls: Vec<_> = rest
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] != "GET")
+            .cloned()
+            .collect();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0]["method"], "PATCH");
         assert_eq!(calls[0]["path"], "/users/@me/settings-proto/1");
@@ -7858,7 +7872,14 @@ fn voice_channel_log_voice_rejoin_auto_dnd_and_streamer_mode() {
     );
     rig.pump();
     {
-        let calls = rest.lock().unwrap();
+        // The plugin starts before the proto arrives, so its first read fetches it.
+        let calls: Vec<_> = rest
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] != "GET")
+            .cloned()
+            .collect();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0]["body"]["settings"], "WgcKBQoDZG5k");
         assert_eq!(calls[1]["body"]["settings"], "WgoKCAoGb25saW5l");
@@ -21002,6 +21023,85 @@ fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
     settings_model::set("plugins.MessageLoggerEnhanced.permanentlyRemoveLogByDefault", false);
 
     crate::plugin_api::notifications::clear_log();
+    crate::api::state::reset();
+}
+
+#[test]
+fn user_settings_load_over_rest_when_ready_leaves_the_proto_out() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let b64 = crate::api::local_net::base64_encode;
+    let status = |text: &str| {
+        [
+            &[
+                0x5a,
+                text.len() as u8 + 4,
+                0x0a,
+                text.len() as u8 + 2,
+                0x0a,
+                text.len() as u8,
+            ],
+            text.as_bytes(),
+        ]
+        .concat()
+    };
+    let calls = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = calls.clone();
+    let stored = b64(&status("online"));
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        sink.lock().unwrap().push(req.clone());
+        let text = match req["method"].as_str() {
+            Some("GET") => json!({ "settings": stored }).to_string(),
+            _ => "{}".to_owned(),
+        };
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    // Phoenix's READY carries no user_settings_proto.
+    crate::api::state::ingest("READY", &json!({ "user": { "id": "100" } }).to_string());
+
+    rig.load(
+        "UserSettingsRestTester",
+        r#"
+        const { definePlugin, userSettings, storage } = equicord;
+        definePlugin({
+            name: "UserSettingsRestTester",
+            description: "Tests loading user settings over REST",
+            async start() {
+                userSettings.onChange((_, event) => storage.set("notified", event));
+                storage.set("before", userSettings.getSetting("status", "status") ?? null);
+                await userSettings.updateSetting("status", "status", old => old === "online" ? "dnd" : "idle");
+                storage.set("after", userSettings.getSetting("status", "status"));
+            }
+        });
+        "#,
+    );
+    rig.pump();
+
+    let st = rig.storage("UserSettingsRestTester");
+    assert_eq!(st["before"], Value::Null);
+    assert_eq!(st["notified"], "USER_SETTINGS_PROTO_UPDATE");
+    assert_eq!(st["after"], "dnd");
+    {
+        let calls = calls.lock().unwrap();
+        let paths: Vec<_> = calls.iter().map(|r| (r["method"].clone(), r["path"].clone())).collect();
+        assert_eq!(
+            paths,
+            [
+                (json!("GET"), json!("/users/@me/settings-proto/1")),
+                (json!("PATCH"), json!("/users/@me/settings-proto/1")),
+            ],
+            "{calls:?}"
+        );
+        assert_eq!(calls[1]["body"]["settings"], b64(&status("dnd")));
+    }
+    let proto = crate::plugin_api::user_settings::get_proto();
+    assert_eq!(crate::bridge::b64_decode(proto.as_str().unwrap()), status("dnd"));
+    crate::api::rest::clear_test_mock();
     crate::api::state::reset();
 }
 

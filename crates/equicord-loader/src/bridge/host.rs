@@ -1080,6 +1080,10 @@ pub(super) fn user_settings_op(op: &str, payload: &str) -> String {
             payload["name"].as_str().unwrap_or_default(),
             &payload["value"],
         ),
+        "setProto" => {
+            crate::plugin_api::user_settings::set_proto(payload["proto"].as_str().unwrap_or_default());
+            json!({ "ok": true })
+        }
         "applyPatch" => {
             crate::plugin_api::user_settings::apply_local_patch(&payload["patch"]);
             json!({ "ok": true })

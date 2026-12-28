@@ -1485,18 +1485,39 @@ fn submenu_rows(act: &SubmenuAction, mut push: impl FnMut(Option<SubmenuRow>)) {
     }
 }
 
-fn find_entry_index_by_labels(entries: &[MenuEntry], needles: &[&str], last: bool) -> Option<usize> {
+// Phoenix translates the labels of its message rows but not their ids.
+const MESSAGE_ROW_LABELS: &[(&str, &str)] = &[
+    ("add-reaction", "Add Reaction"),
+    ("edit", "Edit Message"),
+    ("reply", "Reply"),
+    ("forward", "Forward"),
+    ("thread", "Create Thread"),
+    ("copy-text", "Copy Text"),
+    ("pin", "Pin Message"),
+    ("bookmark", "Bookmark Message"),
+    ("reminder", "Create Reminder"),
+    ("apps", "Apps"),
+    ("mark-unread", "Mark Unread"),
+    ("copy-link", "Copy Message Link"),
+    ("share-link", "Share Link"),
+    ("delete", "Delete Message"),
+    ("report", "Report Message"),
+    ("copy-id", "Copy Message ID"),
+];
+
+fn english_label(target: &str, entry: &MenuEntry) -> Option<String> {
+    let row = MenuChild::read(*entry);
+    MESSAGE_ROW_LABELS
+        .iter()
+        .find(|&&(id, _)| target == "message" && row.id.as_deref() == Some(id))
+        .map(|&(_, label)| label.to_owned())
+        .or(row.label)
+}
+
+fn find_entry_index_by_labels(target: &str, entries: &[MenuEntry], needles: &[&str], last: bool) -> Option<usize> {
     let mut found = None;
     for (i, entry) in entries.iter().enumerate() {
-        let ptr = entry.0.as_ptr();
-        let disc = unsafe { ptr.cast::<u64>().read_unaligned() };
-        let item_offset = match disc {
-            2 => Some(ITEM_OFFSET),
-            0 | 1 | 3 => Some(SUBMENU_ITEM_OFFSET),
-            _ => None,
-        };
-        let Some(off) = item_offset else { continue };
-        let Some(label) = (unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }) else {
+        let Some(label) = english_label(target, entry) else {
             continue;
         };
         if needles.iter().any(|n| label.eq_ignore_ascii_case(n)) {
@@ -1540,7 +1561,7 @@ const DELETED_MSG_BUTTONS_TO_REMOVE: &[&str] = &[
     "Share Link",
 ];
 
-fn harvest_native_styles(entries: &[MenuEntry]) {
+fn harvest_native_styles(target: &str, entries: &[MenuEntry]) {
     let need_clock = HARVESTED_CLOCK_ICON.load(Ordering::Relaxed) == 0xffff;
     let need_danger = HARVESTED_DANGER_BYTE.load(Ordering::Relaxed) == 0;
     if !need_clock && !need_danger {
@@ -1558,7 +1579,7 @@ fn harvest_native_styles(entries: &[MenuEntry]) {
             _ => None,
         };
         let Some(off) = off else { continue };
-        let Some(label) = (unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }) else {
+        let Some(label) = english_label(target, entry) else {
             continue;
         };
         if need_clock
@@ -1619,14 +1640,8 @@ fn strip_menu_entries(entries: &mut Vec<MenuEntry>, remove_labels: &[&str], stri
         if strip_custom && disc == 5 {
             continue;
         }
-        let off = match disc {
-            2 => Some(ITEM_OFFSET),
-            0 | 1 | 3 => Some(SUBMENU_ITEM_OFFSET),
-            _ => None,
-        };
-        if let Some(off) = off
-            && let Some(label) = unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }
-            && remove_labels.iter().any(|r| label.eq_ignore_ascii_case(r))
+        if english_label("message", &entry)
+            .is_some_and(|label| remove_labels.iter().any(|r| label.eq_ignore_ascii_case(r)))
         {
             continue;
         }
@@ -1661,6 +1676,7 @@ fn strip_menu_entries(entries: &mut Vec<MenuEntry>, remove_labels: &[&str], stri
 fn transform_menu_slice(
     entries_ptr: *const u8,
     entries_len: usize,
+    menu: Option<&'static str>,
     search: Option<extensions::LiveUiContext>,
 ) -> Option<(&'static str, Vec<MenuEntry>)> {
     let item_new = MENU_ITEM_NEW.load(Ordering::Relaxed);
@@ -1693,11 +1709,7 @@ fn transform_menu_slice(
         let labels = unsafe { read_slice_labels(entries_ptr, entries_len) };
         let mut ctx = search.unwrap_or_else(extensions::live_context);
         let callbacks = ROLE_CALLBACKS.get().map_or(&[][..], Vec::as_slice);
-        let classified = if search.is_some() {
-            Some("message")
-        } else {
-            classify_menu(&labels)
-        };
+        let classified = menu.or_else(|| classify_menu(&labels));
         let mut target = match classified {
             Some(target) => target,
             None if entries_len == 1 && !already_injected && !callbacks.is_empty() && ctx.guild_id != 0 => {
@@ -1763,7 +1775,7 @@ fn transform_menu_slice(
         } else {
             None
         };
-        harvest_native_styles(&buf);
+        harvest_native_styles(target, &buf);
 
         if is_deleted_message {
             strip_menu_entries(&mut buf, DELETED_MSG_BUTTONS_TO_REMOVE, true);
@@ -1813,13 +1825,13 @@ fn transform_menu_slice(
             let after = anchor_labels(&ext.meta["after"]);
             let before = anchor_labels(&ext.meta["before"]);
             if !after.is_empty()
-                && let Some(pos) = find_entry_index_by_labels(&buf, &after, true)
+                && let Some(pos) = find_entry_index_by_labels(target, &buf, &after, true)
             {
                 buf.insert(pos + 1, entry);
                 continue;
             }
             if !before.is_empty()
-                && let Some(pos) = find_entry_index_by_labels(&buf, &before, false)
+                && let Some(pos) = find_entry_index_by_labels(target, &buf, &before, false)
             {
                 buf.insert(pos, entry);
                 continue;
@@ -1845,11 +1857,12 @@ fn transform_menu_slice(
 }
 
 fn transform_menu_vec_inner(vec: *mut RawVecMenuEntry) -> Option<&'static str> {
-    transform_menu_vec_with_context(vec, None)
+    transform_menu_vec_with_context(vec, None, None)
 }
 
 fn transform_menu_vec_with_context(
     vec: *mut RawVecMenuEntry,
+    menu: Option<&'static str>,
     search: Option<extensions::LiveUiContext>,
 ) -> Option<&'static str> {
     let grow_addr = GROW_ONE.load(Ordering::Relaxed);
@@ -1860,7 +1873,7 @@ fn transform_menu_vec_with_context(
         // SAFETY: `vec` is Phoenix's live `&mut Vec<MenuEntry>` passed to `Menu::from_entries`
         // or `Vec<MenuEntry>::extend`.
         let v = unsafe { &mut *vec };
-        let (target, transformed) = transform_menu_slice(v.ptr, v.len, search)?;
+        let (target, transformed) = transform_menu_slice(v.ptr, v.len, menu, search)?;
         let needed = transformed.len();
         if needed > v.cap {
             // SAFETY: `GROW_ONE` is Phoenix's `RawVec<MenuEntry>::grow_one(&mut self)` (reads `cap` at `[x0]`).
@@ -1938,7 +1951,7 @@ extern "C" fn eq_transform_menu_vec(vec: *mut RawVecMenuEntry) {
 }
 
 extern "C" fn eq_transform_menu_extend(dst: *mut RawVecMenuEntry, src: *mut RawVecMenuEntry) {
-    let target = transform_menu_vec_inner(src);
+    let target = transform_menu_vec_with_context(src, Some("message"), None);
     if target == Some("message") {
         let (ctx, _) = snapshotted_menu_context();
         if crate::api::state::message_override(ctx.message_id).is_some_and(|ov| ov.deleted) {
@@ -3740,7 +3753,7 @@ extern "C-unwind" fn search_menu(
                     .unwrap_or_default(),
                 guild_id: crate::api::state::channel_guild_id(channel_id).unwrap_or_default(),
             };
-            transform_menu_vec_with_context(out, Some(ctx));
+            transform_menu_vec_with_context(out, Some("message"), Some(ctx));
         }));
     }
     result
@@ -4747,6 +4760,36 @@ mod tests {
         assert!(remove_global_context_menu_patch(global));
         assert!(!remove_global_context_menu_patch(global));
         assert!(!patch_menu("test-menu", &mut entries, &ctx));
+    }
+
+    #[test]
+    fn message_rows_are_found_and_removed_by_id_in_any_language() {
+        let translated = |id: &str, label: &str| {
+            let mut entry = row(id);
+            let at = ITEM_OFFSET + ITEM_LABEL_OFFSET;
+            entry.0[at] = label.len() as u8;
+            entry.0[at + 1..at + 1 + label.len()].copy_from_slice(label.as_bytes());
+            entry
+        };
+        let mut entries = vec![
+            translated("edit", "Editar mensagem"),
+            translated("reply", "Responder"),
+            separator_entry(),
+            translated("copy-link", "Copiar link"),
+            translated("delete", "Excluir mensagem"),
+            separator_entry(),
+            translated("copy-id", "Copiar ID"),
+        ];
+        assert_eq!(
+            find_entry_index_by_labels("message", &entries, &["Copy Message ID"], true),
+            Some(6)
+        );
+        assert_eq!(
+            find_entry_index_by_labels("user-context", &entries, &["Copy Message ID"], true),
+            None
+        );
+        strip_menu_entries(&mut entries, DELETED_MSG_BUTTONS_TO_REMOVE, true);
+        assert_eq!(ids(&entries), ["copy-link", "-", "copy-id"]);
     }
 
     #[test]

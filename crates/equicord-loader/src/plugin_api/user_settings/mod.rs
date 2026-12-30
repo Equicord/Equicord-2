@@ -69,11 +69,15 @@ pub fn ingest(event: &str, data: &Value) {
     }
 }
 
-// Phoenix leaves the settings proto out of READY, so the bridge fetches it over REST.
-pub fn set_proto(proto: &str) {
-    if !proto.is_empty() {
-        with_mut(|s| s.proto = Some(proto.to_owned()));
+pub fn fill_proto(result: Result<String, String>) -> Result<bool, String> {
+    let mut guard = STATE.write().map_err(|_| "User settings are unavailable")?;
+    let state = guard.get_or_insert_with(UserSettingsState::default);
+    if state.proto.as_ref().is_some_and(|proto| !proto.is_empty()) {
+        return Ok(false);
     }
+    state.proto = Some(result?);
+    state.folder_colors.take();
+    Ok(true)
 }
 
 pub fn apply_local_patch(patch: &Value) {

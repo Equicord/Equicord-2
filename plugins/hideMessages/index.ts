@@ -7,9 +7,8 @@ import { ChannelStore, UserStore } from "@api/Stores";
 import { registerStyle, unregisterStyle } from "@api/Styles";
 import { EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
-import { getContextMessage } from "../viewRaw/messageContext";
 
-const hiddenMessages = new Map<string, { channelId: string; original: Record<string, unknown>; }>();
+const hiddenMessages = new Map<string, string>();
 const hiddenChannels = new Set<string>();
 const dmToggle = "hidden-dms";
 let removeToggle: (() => void) | undefined;
@@ -43,25 +42,10 @@ function refreshDms() {
     });
 }
 
-async function hideMessage(event: { channelId?: string; messageId?: string; }): Promise<void> {
-    const { channelId, messageId } = event;
-    if (!channelId || !messageId || hiddenMessages.has(messageId)) return;
-    const original = (await getContextMessage(event)) ?? { id: messageId, channel_id: channelId };
-    if (!active || hiddenMessages.has(messageId)) return;
-    hiddenMessages.set(messageId, { channelId, original });
-    updateMessage(channelId, messageId, {
-        __equicordHidden: true,
-        content: "",
-        attachments: [],
-        embeds: [],
-        components: [],
-        sticker_items: [],
-        message_snapshots: [],
-    });
-}
-
-function handleHideClick(event: Equicord.UiClickEvent) {
-    void hideMessage(event);
+function handleHideClick({ channelId, messageId }: Equicord.UiClickEvent) {
+    if (!active || !channelId || !messageId || hiddenMessages.has(messageId)) return;
+    hiddenMessages.set(messageId, channelId);
+    updateMessage(channelId, messageId, { __equicordHidden: true });
 }
 
 function findDm(channelId: string | undefined, userId: string | undefined): Record<string, any> | undefined {
@@ -121,15 +105,6 @@ const settings = definePluginSettings({
     },
 });
 
-function clearHiddenMessages() {
-    for (const [messageId, { channelId, original }] of hiddenMessages) {
-        updateMessage(channelId, messageId, { ...original, __equicordHidden: false });
-    }
-    hiddenMessages.clear();
-    hiddenChannels.clear();
-    refreshDms();
-}
-
 definePlugin({
     name: "HideMessages",
     description: "Temporarily hide messages and DMs until you restart.",
@@ -160,10 +135,24 @@ definePlugin({
 
     stop() {
         active = false;
-        clearHiddenMessages();
+        for (const [messageId, channelId] of hiddenMessages) {
+            updateMessage(channelId, messageId, { __equicordHidden: false });
+        }
+        hiddenMessages.clear();
+        hiddenChannels.clear();
+        refreshDms();
+    },
+
+    renderMessageAccessory({ message }) {
+        if (hiddenMessages.get(message.id) === message.channel_id && message.channel_id) return { type: "hide_message" };
     },
 
     gateway: {
+        "equicord:messages-loaded"({ channelId }: { channelId: string }) {
+            for (const [id, channel] of hiddenMessages) {
+                if (channel === channelId) updateMessage(channelId, id, { __equicordHidden: true });
+            }
+        },
         CHANNEL_DELETE({ id }: { id: string }) {
             if (hiddenChannels.delete(id)) refreshDms();
         },
@@ -173,12 +162,6 @@ definePlugin({
         MESSAGE_CREATE(data: Record<string, any>) {
             if (!data) return;
             if (typeof data.id === "string" && hiddenMessages.has(data.id)) return false;
-        },
-        MESSAGE_UPDATE(data: Record<string, any>) {
-            const hidden = typeof data?.id === "string" ? hiddenMessages.get(data.id) : undefined;
-            if (!hidden) return;
-            Object.assign(hidden.original, data);
-            return false;
         },
     },
 });

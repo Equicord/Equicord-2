@@ -55,6 +55,7 @@ function requestStream(channelId: string, join?: Record<string, any>): void {
     if (channel.type !== 1 && channel.type !== 3 && !PermissionStore.can(PermissionsBits.STREAM, channel)) return;
     if (!openGoLive) return;
     if (join) {
+        requestedStream = true;
         const voice = selfVoiceState?.();
         if (settings.store.autoDeafen && !join.self_deaf && !voice?.deaf) {
             if (!voice || !VoiceActions.toggleSelfDeaf()) return;

@@ -39,12 +39,17 @@ function upgradeImageUrl(rawUrl: unknown, width?: number, height?: number): stri
                 url.searchParams.set("width", String(Math.round(width / scale)));
                 url.searchParams.set("height", String(Math.round(height / scale)));
             }
-            return url.toString();
         }
+        return url.toString();
     } catch {
         return null;
     }
-    return null;
+}
+
+function upgradeMedia(media: Record<string, any> | undefined) {
+    if (!media?.proxy_url || (typeof media.content_type === "string" && !media.content_type.startsWith("image/"))) return;
+    const next = upgradeImageUrl(media.proxy_url, media.width, media.height);
+    if (next && next !== media.proxy_url) return { ...media, proxy_url: next };
 }
 
 function imagePatch(msg: Record<string, any>) {
@@ -57,25 +62,51 @@ function imagePatch(msg: Record<string, any>) {
                 (typeof att.content_type === "string" && att.content_type.startsWith("image/")) ||
                 (typeof att.content_type !== "string" && /\.(png|jpe?g|gif|webp|avif)(?:$|\?)/i.test(att.filename ?? att.url ?? ""));
             if (!isImage) continue;
-            const next = upgradeImageUrl(att.proxy_url, att.width, att.height);
-            if (next && next !== att.proxy_url) {
+            const next = upgradeMedia(att);
+            if (next) {
                 patch.attachments ??= [...msg.attachments];
-                patch.attachments[index] = { ...att, proxy_url: next };
+                patch.attachments[index] = next;
             }
         }
     }
     if (Array.isArray(msg.embeds)) {
         for (const [index, embed] of msg.embeds.entries()) {
             for (const key of ["image", "thumbnail"]) {
-                const media = embed?.[key];
-                if (!media?.proxy_url) continue;
-                const next = upgradeImageUrl(media.proxy_url, media.width, media.height);
-                if (next && next !== media.proxy_url) {
-                    patch.embeds ??= [...msg.embeds];
-                    patch.embeds[index] = { ...patch.embeds[index], [key]: { ...media, proxy_url: next } };
-                }
+                const next = upgradeMedia(embed?.[key]);
+                if (!next) continue;
+                patch.embeds ??= [...msg.embeds];
+                patch.embeds[index] = { ...patch.embeds[index], [key]: next };
+            }
+            if (!Array.isArray(embed?.images)) continue;
+            let images;
+            for (const [i, media] of embed.images.entries()) {
+                const next = upgradeMedia(media);
+                if (!next) continue;
+                images ??= [...embed.images];
+                images[i] = next;
+            }
+            if (images) {
+                patch.embeds ??= [...msg.embeds];
+                patch.embeds[index] = { ...patch.embeds[index], images };
             }
         }
+    }
+    if (typeof msg.media?.content_type === "string") {
+        const media = upgradeMedia(msg.media);
+        if (media) patch.media = media;
+    }
+    for (const key of ["components", "items"]) {
+        if (!Array.isArray(msg[key])) continue;
+        for (const [index, child] of msg[key].entries()) {
+            const changes = imagePatch(child);
+            if (!changes) continue;
+            patch[key] ??= [...msg[key]];
+            patch[key][index] = { ...child, ...changes };
+        }
+    }
+    if (msg.accessory?.media) {
+        const changes = imagePatch(msg.accessory);
+        if (changes) patch.accessory = { ...msg.accessory, ...changes };
     }
     if (msg.referenced_message && typeof msg.referenced_message === "object") {
         const changes = imagePatch(msg.referenced_message);

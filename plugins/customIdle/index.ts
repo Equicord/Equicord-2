@@ -5,14 +5,18 @@ import { PresenceStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
+const nativeTimeout = equicord.native.hasNativeIdleTimeout?.() === true;
+
 const settings = definePluginSettings({
     idleTimeout: {
         description: "Minutes before Discord goes idle (0 to disable auto-idle)",
         type: OptionType.SLIDER,
         markers: [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60],
         stickToMarkers: false,
+        restartNeeded: true,
         default: 10,
         onChange(minutes) {
+            if (nativeTimeout) return;
             if (!minutes) return resetIdle();
             if (!pendingIdle) return;
             clearTimeout(pendingIdle.timer);
@@ -77,6 +81,7 @@ definePlugin({
     tags: ["Activity", "Customisation"],
     authors: [Devs.newwares],
     isVencord: true,
+    requiresRestart: true,
     settings,
 
     stop: resetIdle,
@@ -89,7 +94,7 @@ definePlugin({
         PRESENCE_UPDATE(d: Record<string, any>) {
             if (!d || typeof d !== "object") return;
             const timeoutMinutes = Number(settings.store.idleTimeout ?? 10);
-            if (timeoutMinutes === 0) {
+            if (!nativeTimeout && timeoutMinutes === 0) {
                 resetIdle();
                 if (d.status !== "idle" || (d.afk !== true && d.since == null)) return;
                 d.status = "online";
@@ -108,7 +113,7 @@ definePlugin({
                 const now = Date.now();
                 const since = typeof d.since === "number" && d.since > 0 && d.since <= now ? d.since : null;
                 const remaining = since === null ? 0 : since + timeoutMinutes * 60_000 - now;
-                if (since !== null && remaining > 0) {
+                if (!nativeTimeout && since !== null && remaining > 0) {
                     const idle = { ...d };
                     const account = UserStore.getCurrentUser()?.id;
                     const expire = () => {
@@ -133,7 +138,6 @@ definePlugin({
                 return;
             }
 
-            // Remain in idle until confirmed
             if (idleSince !== null && d.status === "online") {
                 if (!settings.store.remainInIdle) {
                     idleSince = null;

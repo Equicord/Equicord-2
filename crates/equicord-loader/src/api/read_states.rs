@@ -16,6 +16,7 @@ struct ChannelReadState {
     archived: bool,
     thread_parent: Option<u64>,
     thread_only: bool,
+    vocal: bool,
     live: bool,
 }
 
@@ -71,6 +72,7 @@ impl ReadStates {
             Some(kind) => {
                 state.eligible = Some(matches!(kind, 0..=3 | 5 | 13 | 15 | 16));
                 state.thread_only = matches!(kind, 15 | 16);
+                state.vocal = matches!(kind, 2 | 13);
             }
             None => {}
         }
@@ -203,6 +205,21 @@ impl ReadStates {
         )
     }
 
+    pub(super) fn cached_unread_messages(db: &crate::sqlite::Db) -> Option<Vec<[u64; 3]>> {
+        db.rows(
+            c"WITH bounds AS MATERIALIZED (
+                SELECT k AS channel, json_extract(CAST(v AS TEXT), '$.ack_message_id') AS ack,
+                    json_extract(CAST(v AS TEXT), '$.last_message_id') AS latest
+                FROM read_states
+            )
+            SELECT b.channel, substr(m.k, 22), b.ack
+            FROM bounds b JOIN messages m
+              ON m.k > b.channel || ':' || printf('%020d', b.ack)
+             AND m.k <= b.channel || ':' || printf('%020d', b.latest)
+            WHERE CAST(b.ack AS INTEGER) > 0 AND CAST(b.latest AS INTEGER) > CAST(b.ack AS INTEGER)",
+        )
+    }
+
     pub(super) fn merge_cache(&mut self, rows: Vec<[u64; 5]>) {
         if rows.is_empty() {
             return;
@@ -228,7 +245,7 @@ impl ReadStates {
 
     pub(super) fn message_bounds(&self, channel: u64) -> Option<(u64, u64)> {
         let state = self.0.get(&channel)?;
-        (state.eligible == Some(true) && !state.archived && !state.thread_only && state.latest != 0)
+        (state.eligible == Some(true) && !state.archived && !state.thread_only && !state.vocal && state.latest != 0)
             .then_some((state.acked, state.latest))
     }
 
@@ -266,6 +283,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unread_count_badge_loads_only_messages_between_ack_and_latest() {
+        let db = crate::sqlite::Db::open(c":memory:", 2 | 4).unwrap();
+        for sql in [
+            c"CREATE TABLE read_states(k TEXT PRIMARY KEY, v TEXT)",
+            c"CREATE TABLE messages(k TEXT PRIMARY KEY, v TEXT)",
+            c"INSERT INTO read_states VALUES ('00000000000000000011','{\"ack_message_id\":\"9\",\"last_message_id\":\"12\"}'),
+               ('00000000000000000012','{\"ack_message_id\":\"5\",\"last_message_id\":\"5\",\"mention_count\":4}')",
+            c"INSERT INTO messages(k) VALUES ('00000000000000000011:00000000000000000009'),
+              ('00000000000000000011:00000000000000000010'),('00000000000000000011:00000000000000000012'),
+              ('00000000000000000011:00000000000000000013'),('00000000000000000012:00000000000000000005')",
+        ] {
+            db.texts(sql, &[]).unwrap();
+        }
+        let mut rows = ReadStates::cached_unread_messages(&db).unwrap();
+        rows.sort_unstable();
+        assert_eq!(rows, [[11, 10, 9], [11, 12, 9]]);
+    }
+
+    #[test]
     fn opening_positions_follow_acknowledgements_and_skip_forum_parents() {
         let mut states = ReadStates::default();
         states.ready(&json!({"read_state": [{"id":"11","last_message_id":"8"}]}));
@@ -277,6 +313,22 @@ mod tests {
         assert_eq!(states.message_bounds(11), Some((14, 16)));
         states.channel(&json!({"id":"12","type":15,"last_message_id":"18"}), None);
         assert_eq!(states.message_bounds(12), None);
+    }
+
+    #[test]
+    fn backreading_leaves_voice_and_stage_navigation_alone_without_hiding_unreads() {
+        for kind in [2, 13] {
+            let mut states = ReadStates::default();
+            states.channel(&json!({"id":"11","type":kind,"last_message_id":"15"}), Some("90"));
+            states.channel(&json!({"id":"11","last_message_id":"16"}), Some("90"));
+            assert_eq!(states.message_bounds(11), None);
+            assert_eq!(
+                serde_json::from_str::<Value>(&states.unread("")).unwrap(),
+                json!([{"channel_id":"11","message_id":"16","guild_id":"90"}])
+            );
+            states.channel(&json!({"id":"11","type":0}), Some("90"));
+            assert_eq!(states.message_bounds(11), Some((0, 16)));
+        }
     }
 
     #[test]

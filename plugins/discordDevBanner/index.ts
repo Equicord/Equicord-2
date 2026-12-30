@@ -19,11 +19,11 @@ function formatBanner(template: string): string {
         .replace(/\{equicordName\}/g, "Equicord")
         .replace(/\{equicordVersion\}/g, info?.equicordVersion || "dev")
         .replace(/\{equicordHash\}/g, shortHash)
-        .replace(/\{equicordPlatform\}/g, info ? `${info.os}/${info.arch}` : "Phoenix")
+        .replace(/\{equicordPlatform\}/g, info?.debugBuild ? "Dev Build" : "Standalone")
         .replace(/\{clientName\}/g, "Discord Phoenix")
-        .replace(/\{clientVersion\}/g, info?.clientVersion ? `v${info.clientVersion}` : "Unknown")
+        .replace(/\{clientVersion\}/g, `v${info?.clientVersion ?? "0.0.0"}`)
         .replace(/\{equibopHash\}/g, "Not Supported")
-        .replace(/\{equibopPlatform\}/g, "Phoenix")
+        .replace(/\{equibopPlatform\}/g, "vStandalone")
         .replace(/\{electronVersion\}/g, "N/A (GPUI)")
         .replace(/\{chromiumVersion\}/g, "N/A (GPUI)")
         .replace(/\\n|\{newline\}/g, "\n");
@@ -97,7 +97,8 @@ const settings = definePluginSettings({
                         type: "input",
                         id: "dev-banner-fmt",
                         value: current,
-                        placeholder: DEFAULT_FMT,
+                        multiline: true,
+                        placeholder: "{buildChannel} {buildNumber} ({buildHash}) | {equicordName} {equicordVersion} ({equicordHash})",
                         action: "set-format",
                     },
                     ...(formatError

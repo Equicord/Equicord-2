@@ -2,7 +2,10 @@ import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { mediaHoverBlur } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
+
+const hoverBlur = mediaHoverBlur?.() ?? false;
 
 const settings = definePluginSettings({
     blurAmount: {
@@ -39,7 +42,7 @@ function getIgnoredChannelIds(): Set<string> {
 }
 
 function spoilerAttachments(msg: Record<string, any>, forwarded = false): Record<string, any> | undefined {
-    if (!msg) return;
+    if (!msg || hoverBlur) return;
     if (!forwarded) {
         const id = msg.channel_id;
         if (!id || getBlurPx() <= 0) return;
@@ -71,7 +74,7 @@ function spoilerAttachments(msg: Record<string, any>, forwarded = false): Record
 
 definePlugin({
     name: "BlurNSFW",
-    description: "Obscure media in NSFW channels until clicked",
+    description: hoverBlur ? "Blur attachments in NSFW channels until hovered" : "Obscure media in NSFW channels until clicked",
     tags: ["Privacy", "Appearance"],
     authors: [Devs.Ven],
     isVencord: true,

@@ -13,6 +13,8 @@ const settings = definePluginSettings({
     },
 });
 
+const gifHost = /(?:^|\.)(?:tenor|giphy|imgur)\.com$/i;
+
 function imageTitle(src?: string, filename?: string) {
     if (typeof src !== "string" || !src) return;
     try {
@@ -21,12 +23,38 @@ function imageTitle(src?: string, filename?: string) {
         const path = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf("/") + 1));
         if (path.startsWith("SPOILER_") || filename?.startsWith("SPOILER_")) return;
         const name = filename || path;
-        const gifHost = /(?:^|\.)(?:tenor|giphy|imgur)\.com$/i.test(url.hostname);
-        if (!gifHost && !/\.(?:png|jpe?g|gif|webp|avif)$/i.test(name)) return;
-        return gifHost || settings.store.showFullUrl ? src : name;
+        const gif = gifHost.test(url.hostname);
+        if (!gif && !/\.(?:png|jpe?g|gif|webp|avif)$/i.test(name)) return;
+        return gif || settings.store.showFullUrl ? src : name;
     } catch {
         return;
     }
+}
+
+function imageTitles(message: Record<string, any>) {
+    const images = new Map<string, string>();
+    for (const file of message.attachments ?? []) {
+        if (file.spoiler) continue;
+        const src = file.url ?? file.proxy_url;
+        const title = imageTitle(src, file.filename);
+        if (title) images.set(src, title);
+    }
+    if (message.content?.includes("||")) return images;
+    for (const embed of message.embeds ?? []) {
+        if (embed.spoiler) continue;
+        const link = imageTitle(embed.url);
+        if (link && gifHost.test(new URL(embed.url).hostname)) {
+            images.set(embed.url, link);
+            continue;
+        }
+        for (const media of [embed.image, embed.thumbnail]) {
+            const src = media?.url ?? media?.proxy_url;
+            const title = imageTitle(src);
+            if (title) images.set(src, title);
+        }
+        if (link && !embed.image && !embed.thumbnail) images.set(embed.url, link);
+    }
+    return images;
 }
 
 definePlugin({
@@ -62,16 +90,7 @@ definePlugin({
         render(message) {
             const msg = message.attachments || message.embeds ? message : MessageStore.getMessage(message.channel_id, message.id);
             if (!msg) return null;
-            const titles = new Set<string>();
-            for (const file of msg.attachments ?? []) {
-                if (file.spoiler) continue;
-                const title = imageTitle(file.url ?? file.proxy_url, file.filename);
-                if (title) titles.add(title);
-            }
-            for (const embed of msg.content?.includes("||") ? [] : msg.embeds ?? []) {
-                const title = imageTitle(embed.type === "gifv" ? embed.url : embed.image?.url ?? embed.url ?? embed.thumbnail?.url);
-                if (title) titles.add(title);
-            }
+            const titles = new Set(imageTitles(msg).values());
             if (!titles.size) return null;
             const label = [...titles].join("\n");
             return {
@@ -85,25 +104,12 @@ definePlugin({
     },
 
     renderMessageAccessory({ message }) {
-        const images = new Map<string, string>();
-        function add(src: unknown, filename?: string) {
-            if (typeof src !== "string" || images.has(src) || images.size >= 10) return;
-            const title = imageTitle(src, filename);
-            if (title) images.set(src, title);
-        }
-        for (const file of message?.attachments ?? []) {
-            if (!file.spoiler) add(file.url ?? file.proxy_url, file.filename);
-        }
-        if (!message?.content?.includes("||")) {
-            for (const embed of message?.embeds ?? []) {
-                if (embed.type === "gifv") add(embed.url);
-                else add(embed.image?.url ?? (embed.type === "image" ? embed.url : undefined));
-            }
-        }
+        if (!message) return null;
+        const images = imageTitles(message);
         if (!images.size) return null;
         return {
             type: "row", gap: 6, wrap: true,
-            children: Array.from(images.values(), (tooltip, i): Equicord.UiNode => ({
+            children: [...images.values()].slice(0, 10).map((tooltip, i): Equicord.UiNode => ({
                 type: "text", color: "muted", text: images.size === 1 ? "Image" : "Image " + (i + 1), tooltip,
             })),
         };

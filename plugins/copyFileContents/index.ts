@@ -33,6 +33,7 @@ function textFiles(message: FileMessage & Record<string, unknown>): TextFile[] {
 }
 
 let generation = 0;
+let nativePreview = false;
 let preview: { id: string; modal: Equicord.CustomModalHandle; } | undefined;
 let previewRequest = 0;
 const copied = new Map<string, number>();
@@ -113,6 +114,7 @@ definePlugin({
     messagePopoverButton: {
         icon: "icons/Copy.svg",
         render(message) {
+            if (nativePreview) return null;
             const files = textFiles(message);
             if (message.author && files.length !== 1) return null;
             const file = files[0];
@@ -137,6 +139,8 @@ definePlugin({
     },
 
     start() {
+        nativePreview = equicord.native.setCopyFileContents?.(true) === true;
+        if (nativePreview) return;
         addMessageAccessory("CopyFileContents", ({ message, channelId, messageId }) => {
             const files = textFiles(message);
             if (!files.length) return null;
@@ -168,6 +172,11 @@ definePlugin({
     },
 
     stop() {
+        if (nativePreview) {
+            equicord.native.setCopyFileContents?.(false);
+            nativePreview = false;
+            return;
+        }
         generation++;
         removeMessageAccessory("CopyFileContents");
         preview?.modal.close();

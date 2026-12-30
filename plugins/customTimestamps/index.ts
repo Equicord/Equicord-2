@@ -8,6 +8,8 @@ import definePlugin, { OptionType } from "@utils/types";
 import { timestampFromSnowflake } from "../shared/snowflake";
 
 let previewCompact = false;
+let refreshTimer: number | undefined;
+let refreshAt = Infinity;
 
 interface TimeFormatMeta {
     key: keyof TimestampFormats;
@@ -224,8 +226,7 @@ function formatTimestamp(date: Date, formatTemplate: string, fmts = getFormats()
         .replace("relative", () => formatRelative(date));
 }
 
-function renderTimestamp(date: Date, mode: "cozy" | "compact" | "tooltip" | "ariaLabel"): string {
-    const fmts = getFormats();
+function renderTimestamp(date: Date, mode: "cozy" | "compact" | "tooltip" | "ariaLabel", fmts = getFormats()): string {
     const template = mode === "cozy"
         ? fmts.cozyFormat
         : mode === "compact"
@@ -332,16 +333,50 @@ definePlugin({
             if (!/^\d{17,20}$/.test(message.id)) return null;
             date.setTime(timestampFromSnowflake(message.id));
         }
+        const formats = getFormats();
+        const mode = compact ? "compact" : "cozy";
+        const templates = [formats[`${mode}Format`], formats.tooltipFormat, formats.ariaLabelFormat];
+        const now = Date.now();
+        let next = Infinity;
+        if (templates.some(value => value.includes("[calendar]"))) {
+            next = new Date(now).setHours(24, 0, 0, 0);
+        }
+        if (refreshAt > now + 1000 && templates.some(value => value.includes("[relative]"))) {
+            const current = formatRelative(date, new Date(now));
+            let low = 1;
+            let high = 60;
+            if (formatRelative(date, new Date(now + high * 1000)) !== current) {
+                while (low < high) {
+                    const mid = (low + high) >>> 1;
+                    if (formatRelative(date, new Date(now + mid * 1000)) === current) low = mid + 1;
+                    else high = mid;
+                }
+            }
+            next = Math.min(next, now + high * 1000);
+        }
+        if (next < refreshAt) {
+            clearTimeout(refreshTimer);
+            refreshAt = next;
+            refreshTimer = setTimeout(() => {
+                refreshTimer = undefined;
+                refreshAt = Infinity;
+                refreshMessageDecorations();
+            }, next - now);
+        }
         return {
-            type: "row", gap: 4,
-            children: [
-                { type: "icon", icon: "icons/Clock.svg", size: 12, color: "muted", tooltip: renderTimestamp(date, "tooltip") },
-                { type: "text", id: "custom-time", text: renderTimestamp(date, compact ? "compact" : "cozy"), size: 12, color: "muted" },
-            ],
+            type: "text",
+            text: renderTimestamp(date, mode, formats),
+            tooltip: renderTimestamp(date, "tooltip", formats),
+            ariaLabel: renderTimestamp(date, "ariaLabel", formats),
+            size: 12,
+            color: "muted",
         };
     },
 
     stop() {
+        clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+        refreshAt = Infinity;
         previewCompact = false;
     },
 });

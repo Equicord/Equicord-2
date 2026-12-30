@@ -18,6 +18,10 @@ function addDownload(children: Equicord.ContextMenuChildren, context: Equicord.C
         label: files.length === 1 ? "Download File" : file.filename,
         async onClick() {
             try {
+                if (equicord.native.downloadAttachment) {
+                    if (!equicord.native.downloadAttachment(file.url, file.filename)) openExternal?.(file.url);
+                    return;
+                }
                 if (equicord.native.downloadAttachments) {
                     if (Number(file.size) > 1024 ** 3) return openExternal?.(file.url);
                     if (!equicord.native.downloadAttachments(messageId, [{ name: file.filename, urls: [file.url] }]))

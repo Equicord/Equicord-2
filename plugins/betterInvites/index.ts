@@ -41,7 +41,9 @@ function parseInviteBody(d: any): InviteInfo | null {
         channel: typeof d.channel?.name === "string" ? d.channel.name : undefined,
         inviterId: typeof d.inviter?.id === "string" ? d.inviter.id : undefined,
         inviterName: d.inviter ? String(d.inviter.global_name || d.inviter.username || "") || undefined : undefined,
-        inviterAvatar: typeof d.inviter?.id === "string" ? avatarUrlFor(d.inviter.id, d.inviter).url : undefined,
+        inviterAvatar: typeof d.inviter?.id !== "string" ? undefined : d.inviter.avatar
+            ? `https://cdn.discordapp.com/avatars/${d.inviter.id}/${d.inviter.avatar}.webp?size=80`
+            : avatarUrlFor(d.inviter.id, d.inviter).url,
         expiresAt: typeof d.expires_at === "string" ? d.expires_at : undefined,
     };
 }
@@ -111,26 +113,24 @@ definePlugin({
                     nodes.push({
                         type: "row",
                         gap: 4,
+                        wrap: true,
+                        marginBottom: 5,
                         align: "center",
-                        action: openUserProfile ? info.inviterId : undefined,
                         children: [
-                            { type: "avatar", userId: info.inviterId, name: info.inviterName, src: info.inviterAvatar, size: 18 },
-                            { type: "text", text, size: 14 },
+                            {
+                                type: "row", flexShrink: 0, action: openUserProfile ? info.inviterId : undefined,
+                                children: [{ type: "avatar", userId: info.inviterId, name: info.inviterName, src: info.inviterAvatar, size: 18 }],
+                            },
+                            { type: "text", text, size: 14, color: "theme:text-subtle", flexGrow: 1 },
                         ],
                     });
                 }
                 if (info.expiresAt) {
-                    const expires = new Date(info.expiresAt);
-                    if (Number.isFinite(expires.getTime())) {
-                        const remaining = expires.getTime() - Date.now();
-                        const [unit, scale] = Math.abs(remaining) >= 86400000 ? ["day", 86400000] as const
-                            : Math.abs(remaining) >= 3600000 ? ["hour", 3600000] as const : ["minute", 60000] as const;
-                        const count = Math.ceil(Math.abs(remaining) / scale);
-                        const relative = `${count} ${unit}${count === 1 ? "" : "s"}`;
-                        const past = remaining <= 0;
+                    const expires = Math.round(Date.parse(info.expiresAt) / 1000);
+                    if (Number.isFinite(expires)) {
                         nodes.push({
-                            type: "text", text: `${past ? "Expired" : "Expires"} ${expires.toLocaleString()}`,
-                            tooltip: past ? `Expired ${relative} ago` : `Expires in ${relative}`, color: "muted", size: 12,
+                            type: "icon", icon: "icons/CircleInformation.svg", color: "theme:text-muted", size: 18,
+                            tooltip: `This invite will expire <t:${expires}:R>`,
                         });
                     }
                 }

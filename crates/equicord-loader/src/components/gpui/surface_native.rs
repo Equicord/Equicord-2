@@ -219,6 +219,9 @@ mod runtime {
         }
         match install_geometry(sites) {
             Ok(()) => {
+                if sites.offset_stack.is_ok() {
+                    super::super::surface_offset::register_cursor_buddy();
+                }
                 super::super::surface_animation::prepare(image);
                 if let Err(error) = install_pointer(sites) {
                     crate::log(&format!("surface classes: mouse callbacks unavailable, {error}"));
@@ -271,12 +274,19 @@ mod runtime {
         .map_err(|(_, error)| error)
     }
 
+    unsafe fn cursor_buddy_offset(window: usize) -> Option<super::super::surface_offset::Scope> {
+        let stack = SITES.get()?.offset_stack.as_ref().ok()?;
+        // SAFETY: both native draw hooks own the Window for the duration of the scope.
+        unsafe { stack.cursor_buddy(window, super::super::Gpui::main_window()) }
+    }
+
     unsafe extern "C-unwind" fn draw_roots(window: usize, app: usize) {
         type Draw = unsafe extern "C-unwind" fn(usize, usize);
         // SAFETY: the trampoline holds the validated GPUI Window::draw method.
         let original: Draw = unsafe { std::mem::transmute(DRAW_WINDOW.load(Ordering::Acquire)) };
         // SAFETY: forward the original live Window and App.
         surface_refs::draw(window, false, false, || unsafe {
+            let _offset = cursor_buddy_offset(window);
             super::super::surface_scene::with_native_draw(window, || {
                 super::super::surface_native_hits::transform::with_draw(window, || {
                     super::super::render_with_app(app as *mut _, || original(window, app))
@@ -330,6 +340,7 @@ mod runtime {
                 let tracks_targets = hits.is_some() && surface_refs::begin_target_frame(window);
                 // SAFETY: the original receives the same live Window and App.
                 let token = unsafe {
+                    let _offset = cursor_buddy_offset(window);
                     super::super::surface_scene::with_native_draw(window, || {
                         super::super::surface_native_hits::transform::with_draw(window, || {
                             super::super::render_with_app(app as *mut _, || original(window, app))

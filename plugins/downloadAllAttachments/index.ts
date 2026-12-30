@@ -2,7 +2,6 @@ import { definePluginSettings } from "@api/Settings";
 import { EquicordDevs } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
-import { getContextMessage } from "../viewRaw/messageContext";
 
 const settings = definePluginSettings({
     downloadAllFileTypes: {
@@ -26,14 +25,11 @@ function downloadAll(message: Record<string, any>) {
     try {
         if (!equicord.native.downloadAttachments)
             return showToast?.("Attachment downloads are unavailable.", "critical");
-        if (!equicord.native.downloadAttachments(id, files))
-            showToast?.("An attachment download is already in progress.", "critical");
+        equicord.native.downloadAttachments(id, files);
     } catch {
         showToast?.("Could not start attachment download.", "critical");
     }
 }
-
-let active = false;
 
 definePlugin({
     name: "DownloadAllAttachments",
@@ -44,25 +40,16 @@ definePlugin({
 
     messagePopoverButton: {
         icon: "icons/CloudDownload.svg",
+        requiresMessage: true,
         render(message) {
-            if (Array.isArray(message.attachments) && !message.attachments.length) return null;
+            if (!message.attachments?.length) return null;
             return {
                 label: "Download All Attachments",
                 icon: "icons/CloudDownload.svg",
-                async onClick(event) {
-                    const msg = await getContextMessage(event);
-                    if (!active || !msg?.attachments?.length) return;
-                    downloadAll(msg);
+                onClick() {
+                    downloadAll(message);
                 },
             };
         },
-    },
-
-    start() {
-        active = true;
-    },
-
-    stop() {
-        active = false;
     },
 });

@@ -102,13 +102,13 @@ function showLens(frames: Equicord.ImageFrame[]) {
     let y = 50;
     let index = 0;
     function setZoom(value: number) {
-        const zoom = Math.min(50, Math.max(1, Math.round(value * 1000) / 1000));
+        const zoom = Math.min(50, Math.max(1, value));
         if (settings.store.saveZoomValues) settings.store.zoom = zoom;
         else sessionZoom = zoom;
     }
 
     function setSize(value: number) {
-        const size = Math.max(50, Math.min(1000, Math.round(value)));
+        const size = Math.max(50, Math.min(1000, value));
         if (settings.store.saveZoomValues) settings.store.size = size;
         else sessionSize = size;
     }

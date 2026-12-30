@@ -1,6 +1,6 @@
 import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, RelationshipStore } from "@api/Stores";
+import { ChannelStore, MessageStore, RelationshipStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { historyFilter } from "@utils/historyFilter";
 import definePlugin, { OptionType } from "@utils/types";
@@ -222,6 +222,14 @@ function filterMemberListItems(items: any[], guildId?: string): { items: any[]; 
 
 const hiddenText = "↓ Replying to blocked message";
 
+function referencedMessage(message: Record<string, any>) {
+    if (message.referenced_message !== undefined) return message.referenced_message;
+    const ref = message.message_reference;
+    if (message.type !== 19 || ref?.type === 1 || typeof ref?.message_id !== "string") return;
+    const channelId = ref.channel_id ?? message.channel_id;
+    if (typeof channelId === "string") return MessageStore.getMessage(channelId, ref.message_id);
+}
+
 function hiddenReply({ id, channel_id, guild_id, author, timestamp }: Record<string, any>) {
     return { id, channel_id, guild_id, author, timestamp, type: 0, content: hiddenText, attachments: [], embeds: [] };
 }
@@ -232,13 +240,13 @@ function handleMessageEvent(msg: Record<string, any>) {
     if (shouldHideMessageFrom(msg?.author?.id, guildId)) {
         return false;
     }
-    const refAuthorId = msg?.referenced_message?.author?.id;
-    if (refAuthorId && isLocallyBlocked(refAuthorId, guildId)) {
+    const reply = referencedMessage(msg);
+    if (reply && isLocallyBlocked(reply.author?.id, guildId)) {
         if (settings.store.blockedReplyDisplay === "hideReply") {
             delete msg.referenced_message;
             delete msg.message_reference;
         } else {
-            msg.referenced_message = hiddenReply(msg.referenced_message);
+            msg.referenced_message = hiddenReply(reply);
         }
         return msg;
     }
@@ -293,7 +301,7 @@ definePlugin({
     renderMessageAccessory({ message, channelId, messageId }) {
         const guildId = resolveGuildId(message);
         if (shouldHideMessageFrom(message.author?.id, guildId)) return { type: "hide_message" };
-        const reply = message.referenced_message;
+        const reply = referencedMessage(message);
         if (!reply || !isLocallyBlocked(reply.author?.id, guildId)) return;
         if (settings.store.blockedReplyDisplay === "hideReply") {
             updateMessage(channelId, messageId, { referenced_message: null, message_reference: null });

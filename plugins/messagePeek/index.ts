@@ -1,4 +1,5 @@
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
+import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, PresenceStore, RelationshipStore, UserStore } from "@api/Stores";
@@ -111,6 +112,10 @@ definePlugin({
         const message = id && id !== recent?.id
             ? MessageStore.getMessage(channelId, id) ?? (fetched?.id === id && fetched?.author ? fetched : undefined)
             : recent;
+        if (channel.type === 1 && (user?.system || message?.author?.system)) {
+            items.push({ belowName: true, text: "Official Discord Message" });
+            return items;
+        }
         if (!message || message.deleted) {
             const recipients = channel.recipient_ids ?? channel.recipients;
             if (channel.type === 3 && recipients?.length) items.push({ belowName: true, text: (recipients.length + 1) + " Members" });
@@ -148,6 +153,7 @@ definePlugin({
         const chars = Array.from(preview);
         items.push({
             belowName: true, icon, size: 12,
+            showActivityIcons: !!user?.id && isPluginEnabled("BetterActivities"),
             text: chars.length > 32 ? chars.slice(0, 31).join("") + "…" : preview,
         });
         return items;

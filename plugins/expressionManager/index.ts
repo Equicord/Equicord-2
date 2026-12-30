@@ -16,7 +16,7 @@ const STICKER_EXT_MAP: Record<number, string> = {
     4: "gif",
 };
 
-const CUSTOM_EMOJI_RE = /<(a?):(\w+):(\d{17,20})>|https:\/\/cdn\.discordapp\.com\/emojis\/(\d{17,20})\.[\w?&=%-]*/g;
+const CUSTOM_EMOJI_RE = /<a?:(\w+)(?:~\d+)?:(\d{17,20})>|https:\/\/cdn\.discordapp\.com\/emojis\/(\d{17,20})\.[\w?&=%-]*/g;
 
 interface FoundExpression {
     kind: "emojis" | "stickers";
@@ -37,20 +37,26 @@ function formatStickerUrl(id: string, formatType: number): string {
     return `https://media.discordapp.net/stickers/${id}.${STICKER_EXT_MAP[formatType] ?? "png"}?size=512&lossless=true&animated=true`;
 }
 
-function extractMessageEmojis(msg: Record<string, any> | undefined): { id: string; name: string; }[] {
+function extractMessageEmojis(msg: Record<string, any> | undefined, selected?: string): { id: string; name: string; }[] {
+    if (selected) {
+        for (const guild of GuildStore.getGuilds()) {
+            const emoji = guild.emojis?.find((item: any) => item?.id === selected);
+            if (emoji?.name) return [{ id: selected, name: emoji.name }];
+        }
+    }
     if (!msg) return [];
     const found = new Map<string, string>();
     const content = typeof msg.content === "string" ? msg.content : "";
     for (const match of content.matchAll(CUSTOM_EMOJI_RE)) {
-        const id = match[3] || match[4];
-        if (!id || found.has(id)) continue;
-        const name = match[2] || URL.parse(match[0])?.searchParams.get("name") || `emoji_${id.slice(-4)}`;
+        const id = match[2] || match[3];
+        if (!id || (selected && selected !== id) || found.has(id)) continue;
+        const name = match[1] || URL.parse(match[0])?.searchParams.get("name") || "FakeNitroEmoji";
         found.set(id, name);
     }
     if (Array.isArray(msg.reactions)) {
         for (const r of msg.reactions) {
             const id = r?.emoji?.id ? String(r.emoji.id) : "";
-            if (id && !found.has(id)) found.set(id, String(r.emoji.name || `emoji_${id.slice(-4)}`));
+            if (id && (!selected || selected === id) && r.emoji.name) found.set(id, String(r.emoji.name));
         }
     }
     return [...found.entries()].map(([id, name]) => ({ id, name }));
@@ -253,7 +259,7 @@ function registerMenus(): void {
                 if (!context.channelId || !context.messageId) return null;
                 const raw = MessageStore.getMessage(context.channelId, context.messageId);
                 const msg = raw?.message_snapshots?.[0]?.message ?? raw;
-                const emojis = extractMessageEmojis(msg).filter(e => !context.emojiId || e.id === context.emojiId);
+                const emojis = extractMessageEmojis(msg, context.emojiId);
                 if (!emojis.length) return null;
                 if (emojis.length === 1) {
                     const [e] = emojis;

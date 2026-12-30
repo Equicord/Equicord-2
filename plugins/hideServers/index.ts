@@ -1,9 +1,9 @@
-import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { addContextMenuItem, findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addServerListElement, updateServerListElement } from "@api/ServerList";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, SelectedChannelStore } from "@api/Stores";
-import { getLegacyUserSetting } from "@api/UserSettings";
+import { getLegacyUserSetting, getUserSettingLazy } from "@api/UserSettings";
 import { EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
@@ -21,6 +21,7 @@ let active = false;
 let selectedGuild: string | null | undefined;
 let modal: Equicord.CustomModalHandle | undefined;
 let removeIndicator: (() => void) | null = null;
+let removeFolderItem: (() => void) | undefined;
 const hiddenTiles = new Map<string, () => void>();
 
 function loadHidden(): string[] {
@@ -29,17 +30,22 @@ function loadHidden(): string[] {
 }
 
 function getGuildFolders(): GuildFolder[] {
-    const raw = getLegacyUserSetting<unknown>("guild_folders", []);
+    const proto = getUserSettingLazy<unknown[]>("guildFolders", "folders").getSetting();
+    const raw = proto?.length ? proto : getLegacyUserSetting<unknown>("guild_folders", []);
     if (!Array.isArray(raw)) return [];
     const out: GuildFolder[] = [];
     for (const f of raw) {
         if (!f || typeof f !== "object") continue;
-        const id = f.id != null ? String(f.id) : "";
-        const guildIds = Array.isArray(f.guild_ids) ? f.guild_ids.map(String).filter(Boolean) : [];
-        if (id && guildIds.length) {
+        const rawId = f.id?.value ?? f.id;
+        if (!/^-?\d+$/.test(String(rawId))) continue;
+        const id = BigInt.asUintN(64, BigInt(rawId)).toString();
+        const ids = f.guildIds ?? f.guild_ids;
+        const guildIds = Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
+        const name = f.name?.value ?? f.name;
+        if (id !== "0" && guildIds.length) {
             out.push({
                 id,
-                name: typeof f.name === "string" && f.name.trim() ? f.name.trim() : `Folder ${id}`,
+                name: typeof name === "string" && name.trim() ? name.trim() : `Folder ${id}`,
                 guildIds,
             });
         }
@@ -233,17 +239,7 @@ definePlugin({
 
     contextMenus: {
         "guild-header-popout": Patch,
-        "guild-context": (children, context) => {
-            Patch(children, context);
-            const folder = context.guildId ? getFolderForGuild(context.guildId) : undefined;
-            if (!folder) return;
-            const hidden = loadHidden();
-            children.push({
-                id: "vc-hide-folder",
-                label: folder.guildIds.every(id => hidden.includes(id)) ? "Unhide Folder" : "Hide Folder",
-                onClick: () => toggleFolderHidden(folder),
-            });
-        },
+        "guild-context": Patch,
     },
 
     gateway: {
@@ -258,11 +254,30 @@ definePlugin({
         const channelId = SelectedChannelStore.getChannelId();
         selectedGuild = channelId ? ChannelStore.getChannel(channelId)?.guild_id : null;
         active = true;
+        removeFolderItem = addContextMenuItem("folder-context", {
+            id: "vc-hide-folder",
+            label: "Hide Folder",
+            render({ folderId }) {
+                const folder = getGuildFolders().find(f => f.id === folderId);
+                if (!folder) return null;
+                const hidden = new Set(loadHidden());
+                return {
+                    label: folder.guildIds.every(id => hidden.has(id)) ? "Unhide Folder" : "Hide Folder",
+                    onClick(event) {
+                        if (!active || event.folderId !== folderId) return;
+                        const current = getGuildFolders().find(f => f.id === folderId);
+                        if (current) toggleFolderHidden(current);
+                    },
+                };
+            },
+        });
         updateServerList();
     },
 
     stop() {
         active = false;
+        removeFolderItem?.();
+        removeFolderItem = undefined;
         removeIndicator?.();
         removeIndicator = null;
         for (const remove of hiddenTiles.values()) remove();

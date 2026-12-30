@@ -36,14 +36,11 @@ function recordGuild(g: Record<string, any>): void {
         }
     }
     if (Array.isArray(g.roles)) {
-        let map = guildRoles.get(g.id);
-        if (!map) {
-            map = new Map();
-            guildRoles.set(g.id, map);
-        }
+        const map = new Map<string, string>();
         for (const r of g.roles) {
             if (typeof r?.id === "string" && typeof r?.name === "string") map.set(r.id, r.name);
         }
+        guildRoles.set(g.id, map);
     }
     if (Array.isArray(g.members)) {
         for (const m of g.members) recordMember(g.id, m);
@@ -105,18 +102,7 @@ function showRoleMembers(guildId: string, roleId: string): void {
     const found = getMembersInRole(guildId, roleId);
 
     const listChildren: Equicord.UiNode[] = found.length > 0
-        ? found.map(m => ({
-            type: "row",
-            align: "center",
-            gap: 10,
-            paddingX: 10,
-            paddingY: 6,
-            radius: 6,
-            children: [
-                { type: "avatar", userId: m.id, name: m.name, size: 32 },
-                { type: "user_mention", userId: m.id, name: m.name },
-            ],
-        }))
+        ? found.map(m => ({ type: "user_mention", userId: m.id, name: m.name }))
         : [{
             type: "stack",
             align: "center",
@@ -176,6 +162,15 @@ definePlugin({
     authors: [Devs.nin0dev],
     tags: ["Commands", "Roles"],
 
+    settingsAboutComponent() {
+        return {
+            type: "stack", gap: 6, children: [
+                { type: "heading", title: "Limitations" },
+                { type: "text", text: "Only cached members appear. In large servers, offline members may be missing. Scroll through the member list to load more." },
+            ],
+        };
+    },
+
     contextMenus: {
         "message": messageContextMenuPatch,
     },
@@ -220,6 +215,9 @@ definePlugin({
             }
         },
         GUILD_CREATE(g: Record<string, any>) {
+            recordGuild(g);
+        },
+        GUILD_UPDATE(g: Record<string, any>) {
             recordGuild(g);
         },
         GUILD_DELETE({ id, unavailable }: { id: string; unavailable?: boolean; }) {
@@ -291,6 +289,15 @@ definePlugin({
         MESSAGE_CREATE(msg: Record<string, any>) {
             if (typeof msg?.guild_id === "string" && msg?.author && msg?.member) {
                 recordMember(msg.guild_id, { ...msg.member, user: msg.author });
+            }
+        },
+        MESSAGE_REACTION_ADD({ guild_id, member }) {
+            if (guild_id && member) recordMember(guild_id, member);
+        },
+        THREAD_MEMBERS_UPDATE({ guild_id, added_members }) {
+            if (!guild_id || !Array.isArray(added_members)) return;
+            for (const entry of added_members) {
+                if (entry?.member) recordMember(guild_id, entry.member);
             }
         },
     },

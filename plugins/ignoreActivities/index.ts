@@ -75,7 +75,6 @@ function isActivityTypeIgnored(type: number, appId?: string): boolean {
 function isActivityIgnored(act: Record<string, any>): boolean {
     const type = typeof act?.type === "number" ? act.type : -1;
     const appId = typeof act?.application_id === "string" ? act.application_id : undefined;
-    const name = typeof act?.name === "string" ? act.name : undefined;
 
     if (isActivityTypeIgnored(type, appId)) return true;
 
@@ -85,13 +84,19 @@ function isActivityIgnored(act: Record<string, any>): boolean {
         if (isInIgnored) {
             return !(Number(settings.store.listMode) === FilterMode.Whitelist && parseIds().has(appId));
         }
-    } else if (name) {
+    } else if (type === ActivitiesTypes.Game && act.name) {
         const id = activityId(act);
-        if (ignored.some(a => a?.id?.startsWith("game:") ? a.id === id : a?.id === name || a?.name === name)) {
-            return true;
-        }
+        return ignored.some(a => a?.id === id || (a?.type === ActivitiesTypes.Game && a.id === act.name));
     }
     return false;
+}
+
+function filterActivities(presence: Record<string, any>): boolean {
+    if (!Array.isArray(presence?.activities)) return false;
+    const kept = presence.activities.filter((activity: Record<string, any>) => !isActivityIgnored(activity));
+    if (kept.length === presence.activities.length) return false;
+    presence.activities = kept;
+    return true;
 }
 
 function recalculateActivities(): void {
@@ -297,13 +302,11 @@ definePlugin({
     },
 
     gatewaySendBefore: {
+        IDENTIFY(d: Record<string, any>) {
+            if (filterActivities(d?.presence)) return d;
+        },
         PRESENCE_UPDATE(d: Record<string, any>) {
-            if (!Array.isArray(d?.activities) || d.activities.length === 0) return;
-            const kept = d.activities.filter((act: Record<string, any>) => !isActivityIgnored(act));
-            if (kept.length !== d.activities.length) {
-                d.activities = kept;
-                return d;
-            }
+            if (filterActivities(d)) return d;
         },
     },
 });

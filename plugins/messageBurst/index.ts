@@ -1,3 +1,4 @@
+import { dispatchGatewayEvent } from "@api/Gateway";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, MessageStore, UserStore } from "@api/Stores";
@@ -28,6 +29,7 @@ interface LastMessage {
     authorId: string;
     content: string;
     pending?: string;
+    nonces?: string[];
     hasAttachments: boolean;
     timestampMs: number;
     type?: number;
@@ -194,6 +196,7 @@ definePlugin({
 
         const editing = last.pending !== undefined;
         last.pending = newContent;
+        if (message.nonce && message.nonce !== last.id) (last.nonces ??= []).push(message.nonce);
         if (editing) return { cancel: true };
 
         const started = session;
@@ -201,14 +204,25 @@ definePlugin({
         void (async () => {
             while (session === started && last.pending !== undefined) {
                 const content = last.pending;
+                const merged = last.nonces?.length ?? 0;
                 try {
                     await RestAPI.patch({
                         url: `/channels/${channelId}/messages/${last.id}`,
                         body: { content },
                     });
                     last.content = content;
+                    if (session === started && last.pending !== undefined) {
+                        for (const id of last.nonces?.splice(0, merged) ?? []) {
+                            try {
+                                dispatchGatewayEvent("MESSAGE_DELETE", { id, channel_id: channelId });
+                            } catch {}
+                        }
+                    }
                 } catch {
-                    if (session === started && last.pending === content) showToast?.("Could not merge the messages.", "danger");
+                    if (session === started && last.pending === content) {
+                        last.nonces = undefined;
+                        showToast?.("Could not merge the messages.", "danger");
+                    }
                 }
                 if (last.pending === content) last.pending = undefined;
             }

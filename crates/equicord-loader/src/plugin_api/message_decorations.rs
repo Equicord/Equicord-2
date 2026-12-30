@@ -40,18 +40,18 @@ mod native_accessories;
 mod header;
 
 pub(crate) use native_accessories::runtime::append_icon;
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) use native_accessories::runtime::{gif_folder_node, prepend_gif_collections};
 #[cfg(any(
     all(target_arch = "x86_64", any(windows, target_os = "linux")),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 pub(crate) use native_accessories::runtime::append_nickname_icons;
-#[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
-pub(crate) use native_accessories::runtime::hosts_views;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) use native_accessories::runtime::profile_tabs_box;
 pub(crate) use native_accessories::runtime::typing_bar_box;
+#[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) use native_accessories::runtime::{append_file_copy, hosts_views};
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use native_accessories::runtime::{gif_folder_node, prepend_gif_collections};
 
 static MESSAGE_ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ROW_THEME_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -122,7 +122,7 @@ pub(crate) unsafe fn append_reactors(div: *mut Div, window: usize, app: usize, p
     });
 }
 
-fn rendered_channel(message_id: u64) -> Option<u64> {
+pub(crate) fn rendered_channel(message_id: u64) -> Option<u64> {
     let (channel_id, rendered) = RENDERED_ROWS.lock().ok()?[message_id as usize % ROW_ID_SLOTS];
     (message_id != 0 && rendered == message_id && channel_id != 0).then_some(channel_id)
 }
@@ -868,7 +868,7 @@ fn slot_arg(kind: RowKind, entry: &ExtensionEntry, row: RowIds) -> String {
 }
 
 fn slot_payload(arg: &str, ctx: &crate::plugin_api::extensions::LiveUiContext) -> Option<serde_json::Value> {
-    let mut parts = arg.split('\x1f');
+    let mut parts = arg.splitn(7, '\x1f');
     let (slot, owner, id) = (parts.next()?, parts.next()?, parts.next()?);
     let mut row_id = || parts.next()?.parse::<u64>().ok();
     let row = RowIds {
@@ -886,7 +886,9 @@ fn slot_payload(arg: &str, ctx: &crate::plugin_api::extensions::LiveUiContext) -
         "owner": owner,
         "id": id,
     });
-    if !target.is_empty() {
+    if slot == RowKind::Decoration.slot() && !target.is_empty() {
+        payload["action"] = json!(target);
+    } else if !target.is_empty() {
         payload["target"] = json!(target);
     }
     if msg_id != 0 {
@@ -907,6 +909,13 @@ fn slot_payload(arg: &str, ctx: &crate::plugin_api::extensions::LiveUiContext) -
 fn dispatch_message_slot_event(event: &str, arg: &str) {
     if let Some(mut payload) = slot_payload(arg, &crate::plugin_api::extensions::live_context()) {
         crate::plugin_api::extensions::add_click_modifiers(&mut payload);
+        if event == "equicord:extension-context"
+            && let Some(([x, y], _, _)) = *crate::components::gpui::LAST_PRESS
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+        {
+            payload["pointer"] = json!({ "clientX": x, "clientY": y });
+        }
         crate::bridge::dispatch_event(event, payload);
     }
 }
@@ -1115,7 +1124,7 @@ fn render_edit_history_lines(g: &Gpui, history: &crate::api::state::MessageRowOv
 
 /// Wrap an `AnyElement` inside a collapsed 0x0 `overflow: Hidden` / `opacity: 0` `Div`
 /// so GPUI retains ownership and drops its `Rc<ArenaCell>` cleanly instead of leaking it.
-fn hidden_wrapper(g: &Gpui, orig: [u64; 4]) -> gpui::Div {
+pub(super) fn hidden_wrapper(g: &Gpui, orig: [u64; 4]) -> gpui::Div {
     let wrap = g.style(g.div(), |style| {
         style.px::<2>(style.layout.size, 0.0);
         style.px::<2>(style.layout.min_size, 0.0);
@@ -1371,6 +1380,13 @@ fn decorations_in(
                 &entry.meta["node"],
                 next_control,
             );
+            let rendered = match entry.meta["node"]["contextAction"].as_str().filter(|s| !s.is_empty()) {
+                Some(action) => {
+                    let arg = format!("{}\x1f{action}", slot_arg(RowKind::Decoration, entry, row.1));
+                    g.attach_context_menu_owned(rendered, &arg, on_message_slot_right_click)
+                }
+                None => rendered,
+            };
             parent = g.child(parent, rendered);
             continue;
         }
@@ -1484,6 +1500,8 @@ fn extract_row_ids(row_self: *const u8) -> (u64, u64) {
 }
 
 fn eq_message_row_pre(row_self: *const u8) -> bool {
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+    FILE_INDEX.set(0);
     let (row_msg_id, row_ch_id) = extract_row_ids(row_self);
     remember_rendered(row_ch_id, row_msg_id);
     RENDERING_ROW.set((row_ch_id, row_msg_id));
@@ -1576,7 +1594,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
     });
     if let Display::Cover { key, click } = warning {
         let g = Gpui;
-        let cover = content_warning::cover(&g, hidden_wrapper(&g, orig), row_msg_id, key, click);
+        let cover = content_warning::cover(&g, orig, row_msg_id, key, click);
         g.into_any(cover, out.cast());
         return;
     }
@@ -1602,7 +1620,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
         all(any(windows, target_os = "linux"), target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     ))]
-    let theme = gpui::surface_css::MessageTheme::for_row(row_ch_id, row_msg_id);
+    let theme = gpui::surface_css::ThemeAttributes::for_row(row_ch_id, row_msg_id);
     #[cfg(not(any(
         all(any(windows, target_os = "linux"), target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
@@ -2283,6 +2301,18 @@ fn on_popover_tooltip(key: u64, entered: bool, _app: *mut c_void) {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+thread_local! {
+    static FILE_INDEX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+pub(crate) fn next_file_scope() -> u64 {
+    let index = FILE_INDEX.get();
+    FILE_INDEX.set(index.wrapping_add(1));
+    RENDERING_ROW.get().1.rotate_left(8) ^ index
+}
+
 struct RowRenderGuard(bool);
 
 impl Drop for RowRenderGuard {
@@ -2545,6 +2575,11 @@ mod tests {
         assert_eq!(payload["userId"], "390884143749136386");
         assert_eq!(payload["owner"], "TestPlugin");
         assert!(payload.get("target").is_none());
+        let context = slot_payload(&format!("{first}\x1frole:9"), &live).unwrap();
+        assert_eq!(context["action"], "role:9");
+        assert_eq!(context["messageId"], "5");
+        assert_eq!(context["channelId"], "7");
+        assert!(context.get("target").is_none());
         let mut popover = slot_arg(RowKind::Popover, &entry, row(5));
         popover.push_str("\x1fnobody");
         assert_eq!(slot_payload(&popover, &live).unwrap()["target"], "nobody");

@@ -211,6 +211,7 @@ impl Engine {
             description: leak(source.manifest["description"].as_str().unwrap_or("")),
             authors: source.authors,
             tags: source.tags,
+            search_terms: source.search_terms,
             restart_needed: source.manifest["requiresRestart"] == true,
             required: source.required,
             vencord: source.vencord,
@@ -608,6 +609,11 @@ impl Engine {
                     let _ = reply.try_send(verdict);
                 }
             }
+            Task::LocalActivity { id, activity } => {
+                crate::plugin_api::local_activity::update(id, activity, |data| {
+                    self.before("equicord:local-activity", data, Instant::now() + super::BEFORE_LIMIT)
+                });
+            }
             Task::After { event, data } => {
                 for index in self.listeners("after", &event) {
                     self.call_worker(
@@ -783,6 +789,7 @@ impl Engine {
                     self.call_worker(index, "imageDone", &args, TASK_LIMIT);
                 }
             }
+            Task::UserSettingsLoaded(result) => host::finish_user_settings(&self.shared, result),
             Task::Settled { plugin, id, json } => {
                 let is_file = serde_json::from_str::<Value>(&json)
                     .ok()

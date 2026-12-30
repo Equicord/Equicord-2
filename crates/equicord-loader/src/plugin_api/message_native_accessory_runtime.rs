@@ -123,6 +123,8 @@ enum HostedContent {
     Decorations(HeaderDecorations),
     TypingBar(Vec<crate::plugin_api::typing_tweaks::TypingSegment>),
     Icon(&'static str, f32, [f32; 4]),
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+    FileCopy(crate::patches::copy_file_contents::Preview, u64),
     #[cfg(any(
         all(target_arch = "x86_64", any(windows, target_os = "linux")),
         all(target_os = "macos", target_arch = "aarch64")
@@ -233,6 +235,17 @@ unsafe extern "C-unwind" fn eq_accessory_render(
         ))]
         HostedContent::Nickname(icons) => {
             g.into_any(crate::plugin_api::nickname_icons::render_icons(&g, icons), out.cast());
+            return out;
+        }
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+        HostedContent::FileCopy(preview, scope) => {
+            let button = g.style(preview.render(&g, *scope), |style| {
+                if let Some(margin) = style.layout.margin {
+                    style.px::<1>(margin + 24, 16.0);
+                }
+                style.put(style.layout.mouse_cursor, 5u8);
+            });
+            g.into_any(button, out.cast());
             return out;
         }
         HostedContent::Icon(path, size, color) => {
@@ -360,6 +373,11 @@ pub(crate) fn append_nickname_icons(node: usize, icons: Vec<crate::plugin_api::n
 
 pub(crate) fn append_icon(node: usize, path: &'static str, size: f32, color: [f32; 4]) -> usize {
     append_view(node, HostedContent::Icon(path, size, color))
+}
+
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+pub(crate) fn append_file_copy(node: usize, file: crate::patches::copy_file_contents::Preview, scope: u64) -> usize {
+    append_view(node, HostedContent::FileCopy(file, scope))
 }
 
 fn prepare_view(content: HostedContent) -> Option<(PreparedView, &'static Targets)> {

@@ -335,9 +335,10 @@ unsafe extern "C-unwind" fn eq_mana_artwork_load(
     unsafe { crate::utils::arm64::call_sret(tramp, sret.cast(), [path as usize, len, 0, 0, 0, 0, 0, 0]) }
 }
 
-#[cfg(test)]
 pub(super) fn has_runtime(path: &str) -> bool {
-    RUNTIME.read().unwrap().iter().any(|(name, _)| name == path)
+    RUNTIME
+        .read()
+        .is_ok_and(|items| items.iter().any(|(name, _)| name == path))
 }
 
 pub fn has(path: &str) -> bool {

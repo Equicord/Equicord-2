@@ -18,7 +18,6 @@ static TOGGLE_FOLDER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static SET_FOLDER_EXP_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static COLLAPSE_ALL_FOLDERS_FN: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 mod home {
     use super::*;
     use crate::patches::locate::functions_referencing;
@@ -28,28 +27,46 @@ mod home {
 
     fn locate(image: &Image, collapse: usize) -> Option<(usize, usize)> {
         let menu = unique_caller(image, collapse, "collapse folders").ok()?;
+        let (menu, collapse) = if image.arm64 && image.callers(collapse) == [menu] {
+            (unique_caller(image, menu, "collapse folders").ok()?, menu)
+        } else {
+            (menu, collapse)
+        };
         let (start, end) = image.function_bounds(menu)?;
-        let getter = flow::walk(image, start, end, |ins, state| {
-            if ins.op == Op::Call(Target::Direct(collapse))
-                && let Value::Returned(Some(getter)) = state.argument(0)
-            {
-                return ControlFlow::Break(getter);
-            }
-            ControlFlow::Continue(())
-        })?;
+        let calls = image.branches_of(menu, Callees::DIRECT_AND_SLOT_CALLS);
+        let mut pairs = calls.windows(2).filter(|pair| pair[1].1 == collapse);
+        let pair = pairs.next()?;
+        let (get_site, getter) = pair[0];
+        let site = pair[1].0;
+        if pairs.next().is_some() {
+            return None;
+        }
         arguments::forwards_leaf(image, getter, 1).ok()?;
+        let argument = flow::argument_registers(arguments::abi(image).ok()?)[0];
         let code = ops::code(image, getter, getter + 16);
         if !matches!(code.as_slice(), [load, ret, ..]
-            if matches!(load.op, Op::Add { dst: ops::Reg(0), src: ops::Reg(1), .. }) && ret.op == Op::Return)
+            if matches!(load.op, Op::Add { dst: ops::Reg(0), src, .. } if src == argument) && ret.op == Op::Return)
         {
             return None;
+        }
+        if image.arm64 {
+            if get_site + 4 != site {
+                return None;
+            }
+        } else {
+            flow::walk(image, start, end, |ins, state| {
+                if ins.at == site && state.argument(0) == Value::Returned(Some(getter)) {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            })?;
         }
         let sounds = functions_referencing(image, b"discodo failed");
         let [sound] = sounds.into_iter().collect::<Vec<_>>()[..] else {
             return None;
         };
         let click = unique_caller(image, sound, "Home click").ok()?;
-        let calls = image.branches_of(click, Callees::CALLS);
+        let calls = image.branches_of(click, Callees::DIRECT_AND_SLOT_CALLS);
         let mut sites = calls
             .windows(2)
             .filter(|pair| pair[0].1 == getter && pair[1].1 == sound);
@@ -79,14 +96,17 @@ mod home {
 
     #[test]
     fn locates_the_home_click_client() {
-        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let folders = locate_better_folders(&image).unwrap();
-        let (site, getter) = locate(&image, folders.collapse_all_guild_folders).expect("Home click");
-        let mut pins = crate::utils::pins::Pins::open(&image, "better_folders_home");
-        pins.address("home_client_call", site);
-        pins.address("client", getter);
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let folders = locate_better_folders(&image).unwrap();
+            let (site, getter) = locate(&image, folders.collapse_all_guild_folders).expect(variable);
+            assert_eq!(locate(&image, getter), None);
+            let mut pins = crate::utils::pins::Pins::open(&image, "better_folders_home");
+            pins.address("home_client_call", site);
+            pins.address("client", getter);
+        }
     }
 
     #[test]
@@ -488,8 +508,8 @@ fn folder_action(
         f["guildIds"]
             .as_array()
             .is_some_and(|ids| ids.iter().any(|id| id == &guild))
-    })?;
-    let Some(id) = folder.get("id").filter(|id| !id.is_null()) else {
+    });
+    let Some(id) = folder.and_then(|f| f.get("id")).filter(|id| !id.is_null()) else {
         return close_all.then_some(FolderAction::CollapseAll);
     };
     let id = id["value"].as_str()?.parse::<i64>().ok()? as u64;
@@ -500,7 +520,12 @@ fn folder_action(
     if force_open && !open {
         return Some(FolderAction::Expand(id, true));
     }
-    close_server.then_some(FolderAction::Expand(id, false))
+    (close_server && open).then_some(FolderAction::Expand(id, false))
+}
+
+pub(crate) fn clear_account() {
+    LAST_GUILD.store(0, Ordering::Relaxed);
+    EXPANDED.lock().unwrap_or_else(|err| err.into_inner()).clear();
 }
 
 pub(super) fn check_client(image: &Image, show: usize, collapse: usize) -> bool {
@@ -549,8 +574,23 @@ pub(super) unsafe fn select_channel(client: *mut c_void, channel: u64) {
     if !close_all && !close_server && !force_open {
         return;
     }
-    let guild = crate::api::state::channel_guild_id(channel).unwrap_or_default();
-    if LAST_GUILD.swap(guild, Ordering::Relaxed) == guild || guild == 0 {
+    let guild = match crate::api::state::channel_guild_id(channel) {
+        Some(guild) => guild,
+        None => {
+            let target = crate::api::state::query("channel", &channel.to_string(), "");
+            if !matches!(target["type"].as_u64(), Some(1 | 3)) {
+                return;
+            }
+            0
+        }
+    };
+    if LAST_GUILD.swap(guild, Ordering::Relaxed) == guild {
+        return;
+    }
+    if guild == 0 {
+        if close_all {
+            collapse_all(client);
+        }
         return;
     }
     let folders = crate::plugin_api::user_settings::get_setting("guildFolders", "folders");
@@ -631,6 +671,9 @@ pub fn install(image: &Image) -> String {
                 (Ok(ha), Ok(hb)) => {
                     std::mem::forget(ha);
                     std::mem::forget(hb);
+                    if let Err(err) = home::install(image, targets.collapse_all_guild_folders) {
+                        crate::log(&format!("BetterFolders: {err}"));
+                    }
                     format!(
                         "BetterFolders: hooked toggle at {:#x}, set_expanded at {:#x} (collapse_all={:#x})",
                         targets.toggle_guild_folder - image.base,
@@ -670,7 +713,6 @@ pub fn install(image: &Image) -> String {
                 // SAFETY: found from the folder click logger, the detours forward all three arguments.
                 match unsafe { Hook::install_all(&hooks[usize::from(through_setter)..]) } {
                     Ok(()) => {
-                        #[cfg(windows)]
                         if let Err(err) = home::install(image, t.collapse_all_guild_folders) {
                             crate::log(&format!("BetterFolders: {err}"));
                         }
@@ -695,6 +737,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn leaving_a_guild_for_a_dm_collapses_once_and_switching_accounts_resets_tracking() {
+        use crate::api::state;
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn collapse(_: *mut c_void) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let _lock = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let enabled = "plugins.BetterFolders.enabled";
+        let close = "plugins.BetterFolders.closeAllFolders";
+        state::reset();
+        state::ingest(
+            "READY",
+            r#"{"user":{"id":"848339671629299742","username":"thororen"},"private_channels":[{"id":"41","type":1},{"id":"42","type":3}]}"#,
+        );
+        settings_model::set(enabled, true);
+        settings_model::set(close, true);
+        SHARED_CLIENT.store(true, Ordering::Release);
+        COLLAPSE_ALL_FOLDERS_FN.store(collapse as *const () as usize, Ordering::Release);
+        LAST_GUILD.store(9, Ordering::Relaxed);
+        for (channel, expected) in [(40, 0), (41, 1), (42, 1)] {
+            // SAFETY: the test collapse function never dereferences the client.
+            unsafe { select_channel(std::ptr::dangling_mut(), channel) };
+            assert_eq!(CALLS.load(Ordering::Relaxed), expected);
+        }
+        LAST_GUILD.store(9, Ordering::Relaxed);
+        EXPANDED.lock().unwrap().insert(7);
+        state::ingest("READY", r#"{"user":{"id":"1","username":"nobody"}}"#);
+        assert_eq!(LAST_GUILD.load(Ordering::Relaxed), 0);
+        assert!(EXPANDED.lock().unwrap().is_empty());
+        SHARED_CLIENT.store(false, Ordering::Release);
+        COLLAPSE_ALL_FOLDERS_FN.store(0, Ordering::Release);
+        settings_model::remove(enabled);
+        settings_model::remove(close);
+        state::reset();
+    }
+
+    #[test]
     fn folder_options_distinguish_expanded_folders_from_ungrouped_servers() {
         use FolderAction::{CollapseAll, Expand};
         let folders = serde_json::json!([
@@ -704,7 +787,14 @@ mod tests {
         let id = (-4i64) as u64;
         let closed = BTreeSet::new();
         let open = BTreeSet::from([id]);
-        assert_eq!(folder_action(&folders, 12, &open, true, false, false), None);
+        assert_eq!(
+            folder_action(&folders, 12, &open, true, false, false),
+            Some(CollapseAll)
+        );
+        assert_eq!(
+            folder_action(&serde_json::Value::Null, 12, &open, true, false, false),
+            None
+        );
         assert_eq!(folder_action(&folders, 9, &closed, true, false, false), None);
         assert_eq!(
             folder_action(&folders, 11, &open, true, false, false),
@@ -719,10 +809,7 @@ mod tests {
             Some(Expand(id, false))
         );
         assert_eq!(folder_action(&folders, 10, &open, false, false, true), None);
-        assert_eq!(
-            folder_action(&folders, 10, &closed, false, true, false),
-            Some(Expand(id, false))
-        );
+        assert_eq!(folder_action(&folders, 10, &closed, false, true, false), None);
     }
 
     #[test]

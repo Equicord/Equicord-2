@@ -64,7 +64,7 @@ function getCounts(guildId: string) {
     const total: number | undefined = live?.total ?? guild?.member_count ?? undefined;
     const channelId = activeChannelId ?? SelectedChannelStore.getChannelId();
     const thread = channelId ? threads.get(channelId) : undefined;
-    const scoped = thread?.guildId === guildId
+    const scoped = thread?.guildId === guildId && thread.members.size
         ? [...thread.members.values()].filter(Boolean).length
         : channelId ? channelCounts.get(guildId)?.get(channelId) : undefined;
     const online = scoped ?? live?.online ?? (typeof guild?.approximate_presence_count === "number" ? guild.approximate_presence_count : undefined);
@@ -87,22 +87,52 @@ function addThreadMembers(members: Map<string, boolean>, added: Record<string, a
 
 function buildGuildMemberListMeta(guildId: string): Omit<Equicord.UiSlotMeta, "onClick"> {
     const { online, total, voice } = getCounts(guildId);
-    const voiceText = voice > 0 ? ` · ${formatCount(voice)} in voice` : "";
+    const onlineText = formatCount(online);
+    const totalText = formatCount(total);
+    const voiceText = formatCount(voice);
     const children: Equicord.UiNode[] = [
-        { type: "notice", icon: ICON, text: `${formatCount(online)} online` },
-        { type: "text", text: `${formatCount(total)} total`, color: "muted" },
+        {
+            type: "row",
+            gap: 8,
+            tooltip: `${onlineText} online in this channel`,
+            children: [
+                { type: "dot", size: 12, color: "positive" },
+                { type: "text", text: onlineText, color: "positive" },
+            ],
+        },
+        {
+            type: "row",
+            gap: 8,
+            tooltip: `${totalText} total server members`,
+            children: [
+                { type: "row", width: 12, height: 12, radius: 6, border: true, borderColor: "muted", children: [] },
+                { type: "text", text: totalText, color: "muted" },
+            ],
+        },
     ];
-    if (settings.store.voiceActivity && voice > 0) {
-        children.push({ type: "notice", icon: VOICE_ICON, text: formatCount(voice) });
+    if (voice > 0) {
+        children.push({
+            type: "row",
+            gap: 8,
+            tooltip: `${voiceText} members in voice`,
+            children: [
+                { type: "icon", icon: VOICE_ICON, size: 15, color: "muted" },
+                { type: "text", text: voiceText, color: "muted" },
+            ],
+        });
     }
     return {
         icon: ICON,
         label: "Member Count",
-        tooltip: `${formatCount(online)} online · ${formatCount(total)} members${voiceText}`,
+        tooltip: `${onlineText} online · ${totalText} members${voice > 0 ? ` · ${voiceText} in voice` : ""}`,
         guildId,
         node: {
             type: "row",
-            gap: 4,
+            gap: 14,
+            paddingX: 16,
+            paddingY: 8,
+            flexShrink: 0,
+            justify: "center",
             wrap: true,
             children,
         },
@@ -130,12 +160,8 @@ function syncGuildSlot(guildId: string): void {
 }
 
 function removeGuildSlot(guildId: string): void {
-    const slotId = `member-count-${guildId}`;
-    if (guildSlotCleanups.has(guildId)) {
-        updateMemberListItem(slotId, { label: "Member Count", tooltip: "" }, guildId);
-        guildSlotCleanups.get(guildId)?.();
-        guildSlotCleanups.delete(guildId);
-    }
+    guildSlotCleanups.get(guildId)?.();
+    guildSlotCleanups.delete(guildId);
 }
 
 function clearGuildSlots(): void {

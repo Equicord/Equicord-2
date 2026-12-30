@@ -14,20 +14,9 @@ export function getApplicationId(activityName: string, tagging: string): string 
     );
     if (!validActivities.length) return null;
 
-    const title = activityName.trim().toLowerCase().replace(/\s+/g, " ");
-    if (title) {
-        const words = title.split(" ");
-        let match: string | null = null;
-        for (const activity of validActivities) {
-            if (typeof activity.name !== "string") continue;
-            const name = activity.name.trim().toLowerCase().replace(/\s+/g, " ");
-            if (name === title) return String(activity.application_id);
-            if (name.startsWith(words[0]) || name.endsWith(words[words.length - 1])) {
-                match ??= String(activity.application_id);
-            }
-        }
-        if (match) return match;
-    }
-
+    const words = activityName.split(" ");
+    const match = validActivities.find(({ name }) => typeof name === "string"
+        && (name.startsWith(words[0]) || name.endsWith(words[words.length - 1])));
+    if (match) return String(match.application_id);
     return tagging === "always" ? String(validActivities[0].application_id) : null;
 }

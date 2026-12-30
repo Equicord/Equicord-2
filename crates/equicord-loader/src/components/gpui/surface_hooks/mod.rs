@@ -13,6 +13,8 @@ mod header_cache;
 mod locate;
 mod panel_mount;
 mod sidebar_width_probe;
+pub(super) use sidebar_width_probe::schedule_motion_frame;
+pub(crate) use sidebar_width_probe::{animation_frame, current_draw_view};
 pub(super) mod surface_focus;
 pub(super) mod surface_input;
 mod surface_mouse_event;
@@ -65,7 +67,7 @@ pub(super) fn uses_native_collapse_layout(id: &str) -> bool {
     sidebar_width_probe::uses_native_width(id) || (id == "channel-header" && header_cache::available())
 }
 
-pub(super) fn uses_native_collapse_hover() -> bool {
+pub(crate) fn uses_native_collapse_hover() -> bool {
     surface_input::can_read_window_pointer()
 }
 
@@ -287,7 +289,16 @@ pub(crate) fn install_surface_styles(image: &Image) -> Result<(), String> {
             Err(error) => crate::log(&format!("surface classes: native draw scopes unavailable, {error}")),
         }
     }
+    if translation.is_ok() {
+        super::surface_offset::register_cursor_buddy();
+    }
     Ok(())
+}
+
+unsafe fn cursor_buddy_offset(window: usize) -> Option<super::surface_offset::Scope> {
+    let (_, _, stack) = SURFACE_STYLE.get()?.translation.as_ref().ok()?;
+    // SAFETY: both draw callbacks own the live Window until the offset guard drops.
+    unsafe { stack.cursor_buddy(window, Gpui::main_window()) }
 }
 
 fn install_draw_roots(image: &Image) -> Result<(), String> {
@@ -301,6 +312,7 @@ unsafe extern "C-unwind" fn draw_roots(window: usize, app: usize) {
     let tracks_focus = surface_focus::begin_live_draw(window);
     let collects_targets = surface_refs::begin_target_frame(window);
     let _sidebar = unsafe { sidebar_width_probe::begin_frame(window, app) };
+    let _offset = unsafe { cursor_buddy_offset(window) };
     unsafe { super::render_with_app(app as *mut _, || DRAW_ROOTS.original()(window, app)) };
     if tracks_focus {
         // SAFETY: the root draw owns the live Window during focus publication.

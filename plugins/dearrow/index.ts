@@ -18,7 +18,6 @@ interface SavedEmbedState {
 
 const cache = new Map<string, Branding>();
 const inFlight = new Map<string, Promise<Branding | null>>();
-const pendingMessages = new Map<string, Array<{ channelId: string; messageId: string }>>();
 const toggledState = new Map<string, SavedEmbedState>();
 let active = false;
 
@@ -108,22 +107,6 @@ function applyBrandingToEmbeds(embeds: Record<string, any>[], msgKey?: string): 
     return changed;
 }
 
-function applyPendingForVideo(videoId: string): void {
-    const waiters = pendingMessages.get(videoId);
-    if (!waiters || !active || !settings.store.dearrowByDefault) return;
-    for (const { channelId, messageId } of waiters) {
-        const msg = MessageStore.getMessage(channelId, messageId);
-        if (!msg || !Array.isArray(msg.embeds)) continue;
-        const cloned = msg.embeds.map((e: any) => ({
-            ...e,
-            thumbnail: e?.thumbnail ? { ...e.thumbnail } : e?.thumbnail,
-        }));
-        if (applyBrandingToEmbeds(cloned, `${channelId}:${messageId}`)) {
-            updateMessage(channelId, messageId, { embeds: cloned });
-        }
-    }
-}
-
 async function fetchBranding(videoId: string): Promise<Branding | null> {
     if (cache.has(videoId)) return cache.get(videoId)!;
     const existing = inFlight.get(videoId);
@@ -149,13 +132,11 @@ async function fetchBranding(videoId: string): Promise<Branding | null> {
                 if (oldest !== undefined) cache.delete(oldest);
             }
             cache.set(videoId, entry);
-            applyPendingForVideo(videoId);
             return entry;
         } catch {
             return null;
         } finally {
             inFlight.delete(videoId);
-            pendingMessages.delete(videoId);
         }
     })();
 
@@ -163,25 +144,9 @@ async function fetchBranding(videoId: string): Promise<Branding | null> {
     return promise;
 }
 
-function prefetchBranding(videoId: string, channelId?: string, messageId?: string): void {
-    if (channelId && messageId) {
-        const list = pendingMessages.get(videoId) ?? [];
-        if (!list.some(item => item.channelId === channelId && item.messageId === messageId)) {
-            list.push({ channelId, messageId });
-            pendingMessages.set(videoId, list);
-        }
-    }
-    if (cache.has(videoId) || inFlight.has(videoId)) return;
-    void fetchBranding(videoId);
-}
-
 function applyDearrow(msg: Record<string, any>): boolean {
     if (!settings.store.dearrowByDefault || !Array.isArray(msg?.embeds)) return false;
     const { channel_id: channelId, id } = msg;
-    for (const embed of msg.embeds) {
-        const videoId = extractVideoId(embed);
-        if (videoId && !cache.has(videoId)) prefetchBranding(videoId, channelId, id);
-    }
     return applyBrandingToEmbeds(msg.embeds, channelId && id ? `${channelId}:${id}` : undefined);
 }
 
@@ -195,14 +160,28 @@ definePlugin({
 
     start() {
         active = true;
-        if (settings.store.hideButton) return;
         addMessageAccessory("Dearrow", async ({ message, channelId, messageId }) => {
+            if (!Array.isArray(message.embeds) || (settings.store.hideButton && !settings.store.dearrowByDefault)) return null;
+            const videos = message.embeds.map(extractVideoId);
+            if (!videos.some(Boolean)) return null;
+            await Promise.all(videos.map(id => id && fetchBranding(id)));
+            if (!active) return null;
+            const latest = MessageStore.getMessage(channelId, messageId)?.embeds;
+            if (!Array.isArray(latest)) return null;
+            const embeds = latest.map(embed => ({
+                ...embed,
+                thumbnail: embed?.thumbnail ? { ...embed.thumbnail } : embed?.thumbnail,
+            }));
+            if (settings.store.dearrowByDefault && applyBrandingToEmbeds(embeds, `${channelId}:${messageId}`)) {
+                updateMessage(channelId, messageId, { embeds });
+            }
+            if (settings.store.hideButton) return null;
             const rows: Equicord.UiNode[] = [];
-            for (const [index, embed] of (message.embeds ?? []).entries()) {
+            for (const [index, embed] of embeds.entries()) {
                 const id = extractVideoId(embed);
                 if (!id) continue;
-                const branding = await fetchBranding(id);
-                if (!active || !branding) continue;
+                const branding = cache.get(id);
+                if (!branding) continue;
                 if (!(branding.title && settings.store.replaceElements !== 2)
                     && !(branding.thumb && embed.thumbnail && settings.store.replaceElements !== 1)) continue;
                 const key = `${channelId}:${messageId}:${index}:${id}`;
@@ -210,8 +189,8 @@ definePlugin({
                 const label = enabled ? "Restore original" : "Dearrow";
                 rows.push({
                     type: "button", id: `dearrow-${index}`, action: key, size: "small", variant: "secondary",
-                    label: message.embeds.length > 1 ? `${label} ${index + 1}` : label,
-                    tooltip: enabled ? toggledState.get(key)?.title : branding.title,
+                    label: embeds.length > 1 ? `${label} ${index + 1}` : label,
+                    tooltip: enabled ? "This embed has been dearrowed, click to restore" : "Click to dearrow",
                 });
             }
             return rows.length ? rows : null;
@@ -253,24 +232,7 @@ definePlugin({
         removeMessageAccessory("Dearrow");
         cache.clear();
         inFlight.clear();
-        pendingMessages.clear();
         toggledState.clear();
-    },
-
-    gateway: {
-        "equicord:messages-loaded"({ channelId }: { channelId: string; }) {
-            if (!settings.store.dearrowByDefault) return;
-            for (const msg of MessageStore.getMessages(channelId)) {
-                if (!Array.isArray(msg?.embeds)) continue;
-                const cloned = msg.embeds.map((e: any) => ({
-                    ...e,
-                    thumbnail: e?.thumbnail ? { ...e.thumbnail } : e?.thumbnail,
-                }));
-                if (applyDearrow({ ...msg, channel_id: channelId, embeds: cloned })) {
-                    updateMessage(channelId, msg.id, { embeds: cloned });
-                }
-            }
-        },
     },
 
     gatewayBefore: {

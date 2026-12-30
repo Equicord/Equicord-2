@@ -31,11 +31,13 @@ let search = "";
 let limit = 25;
 let generation = 0;
 let lookup: ReturnType<typeof setTimeout> | undefined;
+let lookupNonce: string | undefined;
 const missing = new Set<string>();
 
 function reset() {
     clearTimeout(lookup);
     lookup = undefined;
+    lookupNonce = undefined;
     missing.clear();
     generation++;
     ranks = undefined;
@@ -57,14 +59,54 @@ function affinityRanks(items: Affinity[]) {
     return users;
 }
 
-function results(items: Affinity[]): Equicord.UiNode {
+function implicitUsers(affinities: Map<string, number>) {
     const rows = [];
-    for (const [id, rank] of affinityRanks(items)) {
-        if (RelationshipStore.getRelationship(id)?.type) continue;
+    for (const [id, rank] of affinities) {
+        const type = RelationshipStore.getRelationship(id)?.type;
+        if (type && type !== 5) continue;
         const user = UserStore.getUser(id);
-        if (!user?.username) continue;
-        rows.push({ id, name: user.global_name || user.username, username: user.username, rank });
+        const cached = user?.username ? undefined : getCachedUser(id);
+        const username = user?.username || cached?.username;
+        const name = user?.global_name || cached?.globalName || username;
+        rows.push({ id, name, username, rank: rank === Number.MAX_SAFE_INTEGER ? 0 : rank });
     }
+    return rows;
+}
+
+function loadNames() {
+    const guilds = GuildStore.getGuilds().map(g => g.id).filter(Boolean);
+    const ids = [...missing];
+    const nonce = String(BigInt(Date.now() - 1420070400000) << 22n);
+    lookupNonce = nonce;
+    status = guilds.length ? "" : "No servers to search.";
+    let offset = 0;
+    function requestMembers() {
+        lookup = undefined;
+        while (guilds.length && missing.size) {
+            const guild_id = guilds[guilds.length - 1];
+            const user_ids = ids.slice(offset, offset + 100).filter(id => missing.has(id));
+            offset += 100;
+            if (offset >= ids.length) {
+                guilds.pop();
+                offset = 0;
+            }
+            if (!user_ids.length) continue;
+            try {
+                sendGatewayPayload(8, { guild_id, user_ids, presences: true, nonce });
+            } catch {
+                status = "Could not request members.";
+                break;
+            }
+            lookup = setTimeout(requestMembers, 1000);
+            break;
+        }
+        if (lookup === undefined) equicord.refreshSettingsTab();
+    }
+    requestMembers();
+}
+
+function results(items: Affinity[]): Equicord.UiNode {
+    const rows = implicitUsers(affinityRanks(items)).filter(row => row.username);
     rows.sort((a, b) => (settings.store.sortByAffinity ? a.rank - b.rank : 0) || a.name.localeCompare(b.name));
     if (!rows.length) return { type: "text", text: "No implicit relationships found among cached users.", color: "muted" };
     return {
@@ -122,8 +164,8 @@ definePlugin({
         },
         RELATIONSHIP_ADD: () => equicord.refreshSettingsTab(),
         RELATIONSHIP_REMOVE: () => equicord.refreshSettingsTab(),
-        GUILD_MEMBERS_CHUNK({ members }) {
-            if (!Array.isArray(members) || !missing.size) return;
+        GUILD_MEMBERS_CHUNK({ members, nonce }) {
+            if (!lookupNonce || nonce !== lookupNonce || !Array.isArray(members) || !missing.size) return;
             let changed = false;
             for (const member of members) {
                 if (member?.user?.username && missing.delete(member.user.id)) changed = true;
@@ -145,6 +187,10 @@ definePlugin({
                     if (!ok || !Array.isArray(body?.user_affinities)) throw new Error("Affinities unavailable");
                     ranks = affinityRanks(body.user_affinities);
                     status = "";
+                    for (const user of implicitUsers(ranks)) {
+                        if (!user.name) missing.add(user.id);
+                    }
+                    if (missing.size) loadNames();
                 }).catch(() => {
                     if (request === generation) status = "Could not load relationships.";
                 }).finally(() => {
@@ -161,17 +207,14 @@ definePlugin({
             ];
             if (!ranks) children.push({ type: "text", text: status, color: "muted" });
             else {
-                const self = UserStore.getCurrentUser()?.id;
                 const query = search.trim().toLowerCase();
                 const users = [];
                 missing.clear();
-                for (const [id, rank] of ranks) {
-                    if (id === self || RelationshipStore.getRelationship(id)?.type) continue;
-                    const user = UserStore.getUser(id);
-                    const cached = user?.username ? undefined : getCachedUser(id);
-                    const username = user?.username || cached?.username;
-                    const name = user?.global_name || cached?.globalName || username || id;
-                    if (!username && name === id) missing.add(id);
+                for (const { id, rank, name, username } of implicitUsers(ranks)) {
+                    if (!name) {
+                        missing.add(id);
+                        continue;
+                    }
                     if (!`${name} ${username ?? ""} ${id}`.toLowerCase().includes(query)) continue;
                     users.push({ id, name, rank });
                 }
@@ -200,33 +243,7 @@ definePlugin({
         onAction(action, value) {
             if (action === "refresh") reset();
             else if (action === "load-names" && lookup === undefined && missing.size) {
-                const guilds = GuildStore.getGuilds().map(g => g.id).filter(Boolean);
-                const ids = [...missing];
-                status = guilds.length ? "" : "No servers to search.";
-                let offset = 0;
-                function requestMembers() {
-                    lookup = undefined;
-                    while (guilds.length && missing.size) {
-                        const guild_id = guilds[guilds.length - 1];
-                        const user_ids = ids.slice(offset, offset + 100).filter(id => missing.has(id));
-                        offset += 100;
-                        if (offset >= ids.length) {
-                            guilds.pop();
-                            offset = 0;
-                        }
-                        if (!user_ids.length) continue;
-                        try {
-                            sendGatewayPayload(8, { guild_id, user_ids, presences: false });
-                        } catch {
-                            status = "Could not request members.";
-                            break;
-                        }
-                        lookup = setTimeout(requestMembers, 1000);
-                        break;
-                    }
-                    if (lookup === undefined) equicord.refreshSettingsTab();
-                }
-                requestMembers();
+                loadNames();
             } else if (action === "search") {
                 search = value ?? "";
                 limit = 25;

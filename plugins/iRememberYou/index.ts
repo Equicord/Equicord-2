@@ -46,7 +46,7 @@ function remember(user: Record<string, any> | undefined, guildId = "dm", isOwner
         id,
         username,
         tag: discriminator && discriminator !== "0" ? `${username}#${discriminator}` : username,
-        iconURL: avatar ? `https://cdn.discordapp.com/avatars/${id}/${avatar}.png` : group.users[id]?.iconURL,
+        iconURL: avatar ? `https://cdn.discordapp.com/avatars/${id}/${avatar}.png` : avatar === null ? undefined : group.users[id]?.iconURL,
         extra: { isOwner: isOwner || group.users[id]?.extra?.isOwner, updatedAt: Date.now() },
     };
     dirty = true;
@@ -119,18 +119,13 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Provides a list of users you have mentioned or replied to, or those who own the servers you belong to (owner*), or are members of your guild",
         render(): Equicord.UiNode {
-            const query = filterQuery.trim().toLowerCase();
-            const list = Object.values(groups)
-                .map(group => ({
-                    name: group.name,
-                    id: group.id,
-                    users: Object.values(group.users).filter(user => !query || user.tag.toLowerCase().includes(query)
-                        || user.username.toLowerCase().includes(query) || user.id.includes(query)),
-                }))
-                .filter(group => group.users.length)
-                .sort((a, b) => b.users.length - a.users.length);
+            const list = Object.values(groups).map(group => ({ ...group, users: Object.values(group.users) }));
+            const matches = filterQuery ? list.flatMap(group => group.users
+                .filter(user => user.tag.includes(filterQuery) || user.username.includes(filterQuery))
+                .map(user => userRow(`search-${group.id}`, user))) : [];
             const rows: Equicord.UiNode[] = [];
-            if (!list.length) rows.push({ type: "text", text: query ? "No matches" : "No remembered users", color: "muted" });
+            if (!list.length) rows.push({ type: "text", text: "It's empty right now", color: "muted" });
+            list.sort((a, b) => b.users.length - a.users.length);
             for (const { id: key, name, users } of list) {
                 const heading: Equicord.UiNode[] = [{ type: "text", text: name, weight: 600 }];
                 if (key !== "dm") heading.push({
@@ -144,7 +139,8 @@ const settings = definePluginSettings({
                 type: "stack",
                 gap: 8,
                 children: [
-                    { type: "input", id: "filter-users", value: filterQuery, placeholder: "Filter by tag, username or ID", action: "filter" },
+                    { type: "input", id: "filter-users", value: filterQuery, placeholder: "Filter by tag, username", action: "filter" },
+                    ...(filterQuery ? [{ type: "scroll" as const, id: "remembered-matches", maxHeight: 200, gap: 4, children: matches }] : []),
                     {
                         type: "card",
                         bordered: true,

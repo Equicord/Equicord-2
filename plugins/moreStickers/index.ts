@@ -1,6 +1,6 @@
 import { addChatBarButton } from "@api/ChatButtons";
 import * as DataStore from "@api/DataStore";
-import { pickFiles, saveJson } from "@api/Files";
+import { attachImage, pickFiles, saveJson } from "@api/Files";
 import { canvas, decode, encodeGif, encodePng } from "@api/Images";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
@@ -450,25 +450,25 @@ definePlugin({
                                 const sticker = stickers[Number(action.slice(8))];
                                 if (!sticker || !/^https:\/\/[^\s<>]+$/i.test(sticker.image))
                                     throw new Error("Invalid sticker link.");
-                                const draft = equicord.composer.getDraft(channelId);
-                                if (settings.store.promptToUpload || draft) {
-                                    equicord.composer.insertText((draft && !/\s$/.test(draft) ? " " : "") + sticker.image);
-                                } else {
-                                    const response = await fetch(sticker.image);
-                                    if (!response.ok) throw new Error("Could not load the sticker.");
-                                    const frames = await decode(await response.bytes());
-                                    if (!frames.length) throw new Error("Empty sticker image.");
-                                    for (const [index, image] of frames.entries()) {
-                                        if (!current()) return;
-                                        const scale = 160 / Math.max(image.width, image.height);
-                                        const width = Math.max(1, Math.round(image.width * scale));
-                                        const height = Math.max(1, Math.round(image.height * scale));
-                                        const resized = await canvas(160, 160, [{ image, x: 0, y: 0, width, height }]);
-                                        frames[index] = { ...resized, delay: image.delay };
-                                    }
-                                    const animated = frames.length > 1;
-                                    const bytes = animated ? await encodeGif(frames) : await encodePng(frames[0]);
+                                const prompt = settings.store.promptToUpload || equicord.composer.getDraft(channelId);
+                                const response = await fetch(sticker.image);
+                                if (!response.ok) throw new Error("Could not load the sticker.");
+                                const frames = await decode(await response.bytes());
+                                if (!frames.length) throw new Error("Empty sticker image.");
+                                for (const [index, image] of frames.entries()) {
                                     if (!current()) return;
+                                    const scale = 160 / Math.max(image.width, image.height);
+                                    const width = Math.max(1, Math.round(image.width * scale));
+                                    const height = Math.max(1, Math.round(image.height * scale));
+                                    const resized = await canvas(160, 160, [{ image, x: 0, y: 0, width, height, smooth: true }]);
+                                    frames[index] = { ...resized, delay: image.delay };
+                                }
+                                const animated = frames.length > 1;
+                                const bytes = animated ? await encodeGif(frames) : await encodePng(frames[0]);
+                                if (!current()) return;
+                                if (prompt || settings.store.promptToUpload || equicord.composer.getDraft(channelId)) {
+                                    if (!await attachImage?.(channelId, bytes)) throw new Error("Could not add the sticker to the draft.");
+                                } else {
                                     const filename = animated ? "sticker.gif" : "sticker.png";
                                     const url = "/channels/" + channelId;
                                     const reserve = await RestAPI.post({

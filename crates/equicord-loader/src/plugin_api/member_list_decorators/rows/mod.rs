@@ -25,6 +25,9 @@ use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
 use crate::utils::ops::{Cond, Op};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod voice;
+
 const NAME_ARGUMENTS: usize = 6;
 #[cfg(target_arch = "x86_64")]
 const DM_ARGUMENTS: usize = 14;
@@ -34,7 +37,7 @@ const FONT_WEIGHT: f32 = 500.0;
 
 static NAME_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static DM_TRAMP: AtomicUsize = AtomicUsize::new(0);
-static TOOLTIP: OnceLock<usize> = OnceLock::new();
+pub(crate) static TOOLTIP: OnceLock<usize> = OnceLock::new();
 static ROLE_TAG: OnceLock<usize> = OnceLock::new();
 
 thread_local! {
@@ -281,9 +284,13 @@ fn member_item_id(index: usize) -> Option<&'static str> {
     IDS.get(index, || format!("equicord-member-{index}"))
 }
 
-fn dm_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
+fn row_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
     let mut item = g.style(g.flex(g.div()), |style| {
-        style.flex_shrink(0.0);
+        if decoration.activity_user.is_some() {
+            style.px::<1>(style.layout.min_size, 0.0);
+        } else {
+            style.flex_shrink(0.0);
+        }
         style.put(style.layout.align_items, 4u8);
         style.px::<2>(style.layout.gap, 2.0);
         if let Some(background) = decoration.background {
@@ -308,7 +315,18 @@ fn dm_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
     }
     if let Some(text) = &decoration.text {
         let text = g.text_shared(SharedString::owned(text), FONT_SIZE, FONT_WEIGHT, decoration.color);
+        let text = if decoration.activity_user.is_some() {
+            g.style(text, |style| {
+                style.px::<1>(style.layout.min_size, 0.0);
+                style.put(style.layout.overflow, [2u8; 2]);
+            })
+        } else {
+            text
+        };
         item = g.child(item, text);
+    }
+    if let Some(user) = decoration.activity_user {
+        item = better_activities::dm_icons(g, item, user);
     }
     if (decoration.tooltip.is_some() || decoration.click.is_some())
         && let Some(id) = member_item_id(index)
@@ -348,7 +366,7 @@ extern "C" fn eq_dm_name_post(out: *mut [u64; 4], channel: u64, app: *mut c_void
         let mut line = g.push_any(line, unsafe { out.read() });
         for (index, decoration) in decorations.iter().enumerate() {
             if !decoration.below_name {
-                line = g.child(line, dm_item(&g, index, decoration));
+                line = g.child(line, row_item(&g, index, decoration));
             }
         }
         if decorations.iter().any(|item| item.below_name) {
@@ -359,7 +377,7 @@ extern "C" fn eq_dm_name_post(out: *mut [u64; 4], channel: u64, app: *mut c_void
             line = g.child(column, line);
             for (index, decoration) in decorations.iter().enumerate() {
                 if decoration.below_name {
-                    line = g.child(line, dm_item(&g, index, decoration));
+                    line = g.child(line, row_item(&g, index, decoration));
                 }
             }
         }
@@ -483,11 +501,13 @@ pub fn install(image: &Image) -> String {
         Ok(at) => format!("{what} at {:#x}", at - image.base),
         Err(err) => format!("{what} off ({err})"),
     };
-    format!(
-        "member_list_decorators: {}, {}",
+    let installed = [
         describe("member names", install_member(image)),
         describe("DM names", install_dm(image)),
-    )
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        describe("voice users", voice::install(image)),
+    ];
+    format!("member_list_decorators: {}", installed.join(", "))
 }
 
 #[cfg(test)]

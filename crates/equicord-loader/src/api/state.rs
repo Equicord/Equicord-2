@@ -7,7 +7,7 @@
 // rather than `serde_json::Value` BTreeMap trees (~8-12x lower memory footprint on large
 // signed-in accounts, and zero re-serialization overhead on JS store queries).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -136,11 +136,15 @@ struct ClientState {
     server_trace: Vec<String>,
     status: String,
     self_activities: Box<str>,
+    session_platforms: Option<Box<str>>,
     users: HashMap<String, Box<str>>,
+    mention_profiles: HashMap<String, Box<str>>,
     user_order: VecDeque<String>,
+    mention_names: HashMap<u64, String>,
     guilds: HashMap<String, Box<str>>,
     guild_settings: HashMap<String, Box<str>>,
     guild_owners: HashMap<u64, u64>,
+    member_avatars: HashMap<u64, HashSet<u64>>,
     channels: HashMap<String, (Option<String>, Box<str>)>,
     read_states: ReadStates,
     relationships: HashMap<String, (Option<u64>, Box<str>)>,
@@ -203,11 +207,15 @@ impl Default for ClientState {
             server_trace: Vec::new(),
             status: "online".to_owned(),
             self_activities: "[]".into(),
+            session_platforms: None,
             users: HashMap::new(),
+            mention_profiles: HashMap::new(),
             user_order: VecDeque::new(),
+            mention_names: HashMap::new(),
             guilds: HashMap::new(),
             guild_settings: HashMap::new(),
             guild_owners: HashMap::new(),
+            member_avatars: HashMap::new(),
             channels: HashMap::new(),
             read_states: ReadStates::default(),
             relationships: HashMap::new(),
@@ -229,6 +237,35 @@ impl Default for ClientState {
 }
 
 impl ClientState {
+    fn unread_messages(&self, cached: Vec<[u64; 3]>) -> HashMap<String, HashSet<String>> {
+        let mut unread = HashMap::<String, HashSet<String>>::new();
+        for (channel, messages) in &self.messages {
+            if !self.channels.get(channel).is_some_and(|(guild, _)| guild.is_some()) {
+                continue;
+            }
+            let Ok(id) = channel.parse() else { continue };
+            let Some((acked, _)) = self.read_states.message_bounds(id) else {
+                continue;
+            };
+            for message in messages {
+                if acked != 0 && message.id.parse::<u64>().is_ok_and(|id| id > acked) {
+                    unread.entry(channel.clone()).or_default().insert(message.id.clone());
+                }
+            }
+        }
+        for [channel, message, ack] in cached {
+            let key = channel.to_string();
+            if !self.channels.get(&key).is_some_and(|(guild, _)| guild.is_some()) {
+                continue;
+            }
+            let live = self.read_states.message_bounds(channel).map_or(0, |(acked, _)| acked);
+            if message > live.max(ack) {
+                unread.entry(key).or_default().insert(message.to_string());
+            }
+        }
+        unread
+    }
+
     fn message(&self, channel: &str, id: &str) -> Option<&CachedMessage> {
         self.messages
             .get(channel)
@@ -362,6 +399,8 @@ pub fn interested(event: &str) -> bool {
             | "GUILD_ROLE_UPDATE"
             | "GUILD_ROLE_DELETE"
             | "GUILD_MEMBERS_CHUNK"
+            | "GUILD_MEMBER_ADD"
+            | "GUILD_MEMBER_REMOVE"
             | "GUILD_MEMBER_UPDATE"
             | "CHANNEL_CREATE"
             | "CHANNEL_UPDATE"
@@ -408,6 +447,30 @@ pub fn reset() {
     crate::plugin_api::composer::clear_account();
 }
 
+pub(crate) fn cache_mention_user(args: &Value) -> Result<Value, String> {
+    let user = &args[0];
+    let id = user["id"].as_str().ok_or("missing user id")?;
+    if !crate::plugin_api::extensions::is_snowflake(id.parse().unwrap_or_default())
+        || user["username"].as_str().is_none_or(str::is_empty)
+        || !args[1].is_array()
+    {
+        return Err("invalid mention user or badges".into());
+    }
+    with_state_mut(|state| {
+        if state.me_id.as_deref() == Some(id) {
+            return;
+        }
+        record_user(state, user);
+        let profile = json!({
+            "user_profile": {"accent_color": user["accent_color"], "banner": user["banner"]},
+            "badges": args[1],
+            "premium_type": user["premium_type"]
+        });
+        state.mention_profiles.insert(id.to_owned(), compact(&profile));
+    });
+    Ok(Value::Null)
+}
+
 fn record_user(state: &mut ClientState, user: &Value) {
     let Some(id) = user.get("id").and_then(Value::as_str) else {
         return;
@@ -420,11 +483,24 @@ fn record_user(state: &mut ClientState, user: &Value) {
                     continue;
                 }
                 if state.users.remove(&oldest).is_some() {
+                    state.mention_profiles.remove(&oldest);
+                    if let Ok(id) = oldest.parse::<u64>() {
+                        state.mention_names.remove(&id);
+                    }
                     break;
                 }
             }
         }
         state.user_order.push_back(id.to_owned());
+    }
+    if let Ok(id) = id.parse::<u64>()
+        && id != 0
+        && let Some(username) = user.get("username").and_then(Value::as_str)
+    {
+        let display = user.get("global_name").and_then(Value::as_str).unwrap_or_default();
+        state
+            .mention_names
+            .insert(id, format!("{username}\n{display}").to_lowercase());
     }
     state.users.insert(id.to_owned(), encoded);
 }
@@ -435,6 +511,10 @@ fn record_channel(state: &mut ClientState, ch: &Value, guild_id: Option<&str>) {
     };
     let resolved_guild = guild_id.or_else(|| ch.get("guild_id").and_then(Value::as_str));
     state.read_states.channel(ch, resolved_guild);
+    cache_channel(state, id, ch, resolved_guild);
+}
+
+fn cache_channel(state: &mut ClientState, id: &str, ch: &Value, resolved_guild: Option<&str>) {
     let mut entry = json!({
         "id": id,
         "type": ch.get("type").and_then(Value::as_u64).unwrap_or(0),
@@ -450,6 +530,9 @@ fn record_channel(state: &mut ClientState, ch: &Value, guild_id: Option<&str>) {
     });
     if let Some(gid) = resolved_guild {
         entry["guild_id"] = Value::String(gid.to_owned());
+    }
+    if let Some(member) = ch.get("member") {
+        entry["member"] = member.clone();
     }
     let existing_ch: Option<Value> = state
         .channels
@@ -548,6 +631,9 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
         state.read_states.remove(id);
     }
     if let Some(members) = guild.get("members").and_then(Value::as_array) {
+        for member in members {
+            record_member_avatar(state, &guild["id"], member, None);
+        }
         for m in members.iter().take(MAX_GUILD_MEMBERS) {
             if let Some(u) = m.get("user") {
                 record_user(state, u);
@@ -618,6 +704,21 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
     state.guilds.insert(gid.to_owned(), compact(&summary));
 }
 
+fn record_member_avatar(state: &mut ClientState, guild: &Value, member: &Value, user: Option<&str>) {
+    let Some(avatar) = member.get("avatar") else { return };
+    let Some(guild) = guild.as_str().and_then(|id| id.parse().ok()) else {
+        return;
+    };
+    let Some(user) = user.or_else(|| member_user_id(member)).and_then(|id| id.parse().ok()) else {
+        return;
+    };
+    if avatar.as_str().is_some_and(|hash| !hash.is_empty()) {
+        state.member_avatars.entry(guild).or_default().insert(user);
+    } else if let Some(members) = state.member_avatars.get_mut(&guild) {
+        members.remove(&user);
+    }
+}
+
 fn member_user_id(member: &Value) -> Option<&str> {
     member
         .get("user")
@@ -650,7 +751,7 @@ fn ready_self_member(ready: &Value, guild_index: usize, me_id: &str) -> Option<V
 fn record_guild_settings(state: &mut ClientState, settings: &Value) {
     let id = match &settings["guild_id"] {
         Value::String(id) => id.as_str(),
-        Value::Null if settings["channel_overrides"].is_array() => "@me",
+        Value::Null if settings["channel_overrides"].is_array() || settings["channel_overrides"].is_object() => "@me",
         _ => return,
     };
     if let Some(previous) = state.guild_settings.get_mut(id)
@@ -662,6 +763,10 @@ fn record_guild_settings(state: &mut ClientState, settings: &Value) {
         return;
     }
     state.guild_settings.insert(id.to_owned(), compact(settings));
+}
+
+pub(crate) fn current_user_id() -> Option<String> {
+    with_state(|s| s.me_id.clone()).flatten()
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -728,6 +833,29 @@ fn record_voice_state(state: &mut ClientState, vs: &Value, guild_id: Option<&str
             .insert(uid.to_owned(), (cid.to_owned(), compact(&entry)));
     } else {
         state.voice_states.remove(uid);
+    }
+}
+
+fn record_sessions(state: &mut ClientState, data: &Value) {
+    let Some(sessions) = data.as_array() else {
+        state.session_platforms = None;
+        return;
+    };
+    let platforms = sessions
+        .iter()
+        .filter_map(|session| {
+            let client = session["client_info"]["client"].as_str()?;
+            let status = session["status"].as_str()?;
+            Some(json!({ "client_info": { "client": client }, "status": status }))
+        })
+        .collect();
+    state.session_platforms = Some(compact(&Value::Array(platforms)));
+    let Some(first) = sessions.first() else { return };
+    if let Some(status) = first["status"].as_str() {
+        state.status = status.to_owned();
+    }
+    if first["activities"].is_array() {
+        state.self_activities = compact(&first["activities"]);
     }
 }
 
@@ -878,6 +1006,9 @@ pub fn ingest(event: &str, data_json: &str) {
     };
     crate::plugin_api::user_settings::ingest(event, &data);
     crate::plugin_api::frecency::ingest(event, &data);
+    if matches!(event, "READY" | "MESSAGE_ACK" | "CHANNEL_DELETE" | "THREAD_DELETE") {
+        crate::patches::better_backreading::ingest(event, &data);
+    }
     if event == "READY"
         && let Some(map) = HYDRATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
@@ -898,7 +1029,9 @@ pub fn ingest(event: &str, data_json: &str) {
                 .collect();
             state.read_states.ready(&data);
             state.users.clear();
+            state.mention_profiles.clear();
             state.user_order.clear();
+            state.mention_names.clear();
             state.guilds.clear();
             state.guild_settings.clear();
             let settings = &data["user_guild_settings"];
@@ -908,6 +1041,7 @@ pub fn ingest(event: &str, data_json: &str) {
                 }
             }
             state.guild_owners.clear();
+            state.member_avatars.clear();
             state.channels.clear();
             state.relationships.clear();
             state.voice_states.clear();
@@ -918,6 +1052,7 @@ pub fn ingest(event: &str, data_json: &str) {
             if let Some(user) = data.get("user") {
                 if state.me_id.as_deref() != user.get("id").and_then(Value::as_str) {
                     crate::plugin_api::composer::clear_account();
+                    crate::patches::better_folders::clear_account();
                 }
                 state.me_id = user.get("id").and_then(Value::as_str).map(str::to_owned);
                 if let Some(id) = state.me_id.as_deref().and_then(|id| id.parse().ok())
@@ -928,16 +1063,7 @@ pub fn ingest(event: &str, data_json: &str) {
                 state.me = Some(compact(user));
                 record_user(state, user);
             }
-            if let Some(sessions) = data.get("sessions").and_then(Value::as_array)
-                && let Some(first) = sessions.first()
-            {
-                if let Some(s) = first.get("status").and_then(Value::as_str) {
-                    state.status = s.to_owned();
-                }
-                if let Some(acts) = first.get("activities").filter(|v| v.is_array()) {
-                    state.self_activities = compact(acts);
-                }
-            }
+            record_sessions(state, &data["sessions"]);
             if let Some(users) = data.get("users").and_then(Value::as_array) {
                 for u in users {
                     record_user(state, u);
@@ -966,12 +1092,20 @@ pub fn ingest(event: &str, data_json: &str) {
                         .as_deref()
                         .and_then(|me_id| ready_self_member(&data, index, me_id));
                     record_guild(state, g, me);
+                    for member in data["merged_members"][index].as_array().into_iter().flatten() {
+                        record_member_avatar(state, &g["id"], member, None);
+                    }
                 }
             }
         }
         "READY_SUPPLEMENTAL" => {
             for channel in data["lazy_private_channels"].as_array().into_iter().flatten() {
                 state.read_states.channel(channel, None);
+                if let Some(id) = channel["id"].as_str()
+                    && !state.channels.contains_key(id)
+                {
+                    cache_channel(state, id, channel, None);
+                }
             }
             if let Some(mp) = data.get("merged_presences") {
                 if let Some(friends) = mp.get("friends").and_then(Value::as_array) {
@@ -990,8 +1124,11 @@ pub fn ingest(event: &str, data_json: &str) {
                 }
             }
             if let Some(guilds) = data.get("guilds").and_then(Value::as_array) {
-                for g in guilds {
+                for (index, g) in guilds.iter().enumerate() {
                     let gid = g.get("id").and_then(Value::as_str);
+                    for member in data["merged_members"][index].as_array().into_iter().flatten() {
+                        record_member_avatar(state, &g["id"], member, None);
+                    }
                     if let Some(states) = g.get("voice_states").and_then(Value::as_array) {
                         for vs in states {
                             record_voice_state(state, vs, gid);
@@ -1040,6 +1177,7 @@ pub fn ingest(event: &str, data_json: &str) {
         "GUILD_MEMBERS_CHUNK" => {
             if let Some(members) = data.get("members").and_then(Value::as_array) {
                 for m in members {
+                    record_member_avatar(state, &data["guild_id"], m, None);
                     if let Some(u) = m.get("user") {
                         record_user(state, u);
                     }
@@ -1065,7 +1203,16 @@ pub fn ingest(event: &str, data_json: &str) {
                 }
             }
         }
-        "GUILD_MEMBER_UPDATE" => {
+        "GUILD_MEMBER_REMOVE" => {
+            if let Some(guild) = data["guild_id"].as_str().and_then(|id| id.parse::<u64>().ok())
+                && let Some(user) = member_user_id(&data).and_then(|id| id.parse::<u64>().ok())
+                && let Some(members) = state.member_avatars.get_mut(&guild)
+            {
+                members.remove(&user);
+            }
+        }
+        "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" => {
+            record_member_avatar(state, &data["guild_id"], &data, None);
             let uid = data.get("user").and_then(|u| u.get("id")).and_then(Value::as_str);
             if uid.is_some()
                 && uid == state.me_id.as_deref()
@@ -1092,16 +1239,7 @@ pub fn ingest(event: &str, data_json: &str) {
             state.me = Some(compact(&data));
             record_user(state, &data);
         }
-        "SESSIONS_REPLACE" => {
-            if let Some(first) = data.as_array().and_then(|arr| arr.first()) {
-                if let Some(s) = first.get("status").and_then(Value::as_str) {
-                    state.status = s.to_owned();
-                }
-                if let Some(acts) = first.get("activities").filter(|v| v.is_array()) {
-                    state.self_activities = compact(acts);
-                }
-            }
-        }
+        "SESSIONS_REPLACE" => record_sessions(state, &data),
         "USER_GUILD_SETTINGS_UPDATE" => record_guild_settings(state, &data),
         "GUILD_CREATE" | "GUILD_UPDATE" => record_guild(state, &data, None),
         "GUILD_DELETE" => {
@@ -1113,6 +1251,7 @@ pub fn ingest(event: &str, data_json: &str) {
                 }
                 if let Ok(id) = id.parse() {
                     state.guild_owners.remove(&id);
+                    state.member_avatars.remove(&id);
                 }
                 let removed_channels: Vec<String> = state
                     .channels
@@ -1137,12 +1276,15 @@ pub fn ingest(event: &str, data_json: &str) {
         }
         "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
             let mut data = data;
-            if event == "THREAD_UPDATE"
+            if matches!(event, "CHANNEL_UPDATE" | "THREAD_UPDATE")
                 && let Some((_, raw)) = data["id"].as_str().and_then(|id| state.channels.get(id))
                 && let Ok(cached) = serde_json::from_str::<Map<String, Value>>(raw)
                 && let Some(fields) = data.as_object_mut()
             {
                 for (key, value) in cached {
+                    if key == "recipients" && fields.contains_key("recipient_ids") {
+                        continue;
+                    }
                     if key == "thread_metadata"
                         && let Some(metadata) = fields.get_mut(&key).and_then(Value::as_object_mut)
                         && let Some(previous) = value.as_object()
@@ -1215,6 +1357,7 @@ pub fn ingest(event: &str, data_json: &str) {
             for op in data["ops"].as_array().into_iter().flatten() {
                 for item in op["items"].as_array().into_iter().flatten().chain(op.get("item")) {
                     let member = &item["member"];
+                    record_member_avatar(state, &data["guild_id"], member, None);
                     if member["user"]["bot"].as_bool() == Some(true) {
                         record_user(state, &member["user"]);
                     }
@@ -1222,8 +1365,28 @@ pub fn ingest(event: &str, data_json: &str) {
                 }
             }
         }
-        "THREAD_LIST_SYNC" => state.read_states.sync_threads(&data),
-        "THREAD_MEMBER_UPDATE" => state.read_states.joined_thread(&data["id"], true),
+        "THREAD_LIST_SYNC" => {
+            state.read_states.sync_threads(&data);
+            if let Some(guild) = data["guild_id"].as_str() {
+                for thread in data["threads"].as_array().into_iter().flatten() {
+                    if let Some(id) = thread["id"].as_str()
+                        && !state.channels.contains_key(id)
+                    {
+                        cache_channel(state, id, thread, Some(guild));
+                    }
+                }
+            }
+        }
+        "THREAD_MEMBER_UPDATE" => {
+            state.read_states.joined_thread(&data["id"], true);
+            if let Some(id) = data["id"].as_str()
+                && let Some((_, raw)) = state.channels.get_mut(id)
+                && let Ok(mut channel) = serde_json::from_str::<Value>(raw)
+            {
+                channel["member"] = data;
+                *raw = compact(&channel);
+            }
+        }
         "CHANNEL_UNREAD_UPDATE" | "PASSIVE_UPDATE_V1" | "PASSIVE_UPDATE_V2" => {
             if let Some(guild) = data["guild_id"].as_str() {
                 let field = match event {
@@ -1251,6 +1414,7 @@ pub fn ingest(event: &str, data_json: &str) {
             }
         }
         "MESSAGE_CREATE" => {
+            record_member_avatar(state, &data["guild_id"], &data["member"], data["author"]["id"].as_str());
             let own = state.me_id.is_some() && state.me_id.as_deref() == data["author"]["id"].as_str();
             state
                 .read_states
@@ -1341,6 +1505,8 @@ pub fn ingest(event: &str, data_json: &str) {
 pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
     match op {
         "me" => with_state(|s| s.me.as_deref().unwrap_or("null").to_owned()).unwrap_or_else(|| "null".to_owned()),
+        "sessionPlatforms" => with_state(|s| s.session_platforms.as_deref().unwrap_or("null").to_owned())
+            .unwrap_or_else(|| "null".to_owned()),
         "status" => with_state(|s| {
             let status_json = serde_json::to_string(&s.status).unwrap_or_else(|_| "\"online\"".to_owned());
             format!(r#"{{"status":{status_json},"activities":{}}}"#, s.self_activities)
@@ -1404,6 +1570,21 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
                 })
                 .collect();
             serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_owned())
+        }
+        "cachedUnreadMessages" => {
+            let Some(user) = current_user_id() else {
+                return "{}".to_owned();
+            };
+            let rows = user
+                .parse()
+                .ok()
+                .and_then(crate::sqlite::Db::cache)
+                .and_then(|db| ReadStates::cached_unread_messages(&db))
+                .unwrap_or_default();
+            let unread = with_state(|s| (s.me_id.as_ref() == Some(&user)).then(|| s.unread_messages(rows)))
+                .flatten()
+                .unwrap_or_default();
+            serde_json::to_string(&unread).unwrap_or_else(|_| "{}".to_owned())
         }
         "unreadChannels" => {
             // Phoenix can send only changes at READY. Read the local snapshot once per click,
@@ -1518,17 +1699,9 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
                 .into_iter()
                 .filter(|entry| entry["key"][0] == arg1 && guild.is_none_or(|guild| entry["key"][1] == guild))
                 .max_by_key(|entry| entry["fetched_at_ms"].as_u64())
-                .map_or_else(
-                    || "null".to_owned(),
-                    |mut entry| {
-                        let mut profile = entry["value"].take();
-                        if crate::api::settings_model::get_or("plugins.NoProfileThemes.enabled", false) {
-                            let me = with_state(|s| s.me_id.clone()).flatten();
-                            strip_profile_theme(&mut profile, arg1, me.as_deref());
-                        }
-                        profile.to_string()
-                    },
-                )
+                .map(|entry| entry["value"].to_string())
+                .or_else(|| with_state(|s| s.mention_profiles.get(arg1).map(|value| value.to_string())).flatten())
+                .unwrap_or_else(|| "null".to_owned())
         }
         "profilePronouns" => profile_pronouns(phoenix_cache(phoenix_profiles).unwrap_or_default()).to_string(),
         "profileBanners" => profile_banners(|id| phoenix_profiles(&crate::sqlite::Db::cache(id)?)).to_string(),
@@ -1536,15 +1709,13 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
     }
 }
 
-fn strip_profile_theme(profile: &mut Value, user: &str, me: Option<&str>) {
-    if me.is_none_or(|id| id == user) {
-        return;
-    }
-    for key in ["user_profile", "guild_member_profile", "user"] {
-        if let Some(fields) = profile.get_mut(key).and_then(Value::as_object_mut) {
-            fields.remove("theme_colors");
-        }
-    }
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub fn hide_profile_theme(user: u64) -> bool {
+    user != 0
+        && crate::api::settings_model::get_or("plugins.NoProfileThemes.enabled", false)
+        && with_state(|s| s.me_id.as_deref()?.parse::<u64>().ok())
+            .flatten()
+            .is_some_and(|me| me != 0 && me != user)
 }
 
 fn profile_pronouns(mut profiles: Vec<Value>) -> Value {
@@ -1564,7 +1735,7 @@ fn profile_pronouns(mut profiles: Vec<Value>) -> Value {
             if !profile.is_object() {
                 continue;
             }
-            if let Some(value) = profile["pronouns"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(value) = profile["pronouns"].as_str().filter(|s| !s.is_empty()) {
                 names.insert(key, Value::from(value));
             } else {
                 names.remove(&key);
@@ -1707,6 +1878,61 @@ pub(crate) fn message_author_details(channel: u64, message: u64) -> Option<(Valu
 
 pub fn channel_message_bounds(channel: u64) -> Option<(u64, u64)> {
     with_state(|s| s.read_states.message_bounds(channel)).flatten()
+}
+
+pub(crate) fn mention_users(query: &str, only_dm: bool, guild: Option<u64>) -> Option<Vec<u64>> {
+    with_state(|s| {
+        let mut matches = Vec::new();
+        let mut add = |id: u64, nick: Option<&str>| {
+            let Some(names) = s.mention_names.get(&id) else { return };
+            let Some((username, display)) = names.split_once('\n') else {
+                return;
+            };
+            let nick = nick.map(str::to_lowercase);
+            let Some(rank) = [username, display]
+                .into_iter()
+                .chain(nick.as_deref())
+                .filter_map(|name| name.find(query).map(|at| (name != query, at)))
+                .min()
+            else {
+                return;
+            };
+            matches.push((rank, id));
+        };
+        if only_dm {
+            for (guild, raw) in s.channels.values() {
+                if guild.is_some() {
+                    continue;
+                }
+                let Ok(ch) = serde_json::from_str::<Value>(raw) else {
+                    continue;
+                };
+                if ch["type"] == 1
+                    && let Some(id) = ch["recipient_ids"][0].as_str().and_then(|id| id.parse().ok())
+                {
+                    add(id, None);
+                }
+            }
+        } else if let Some(guild) = guild {
+            if let Some(raw) = s.guilds.get(&guild.to_string())
+                && let Ok(guild) = serde_json::from_str::<Value>(raw)
+                && let Some(members) = guild["members"].as_array()
+            {
+                for member in members {
+                    if let Some(id) = member_user_id(member).and_then(|id| id.parse().ok()) {
+                        add(id, member["nick"].as_str());
+                    }
+                }
+            }
+        } else {
+            for &id in s.mention_names.keys() {
+                add(id, None);
+            }
+        }
+        matches.sort_unstable();
+        matches.dedup();
+        matches.into_iter().map(|(_, id)| id).collect()
+    })
 }
 
 /// Fast guild-id lookup for a cached channel snowflake.
@@ -1989,6 +2215,7 @@ pub(crate) fn hydrate_accessory_history(channel: u64, message: u64) {
                 if !["message_accessory", "message_decoration"]
                     .into_iter()
                     .any(crate::plugin_api::extensions::has_visible_slot)
+                    && !crate::plugin_api::message_accessories::needs_popover_history()
                 {
                     active = 0;
                 }
@@ -2580,6 +2807,19 @@ pub fn activities(user_id: u64) -> Vec<Value> {
     }
 }
 
+pub fn is_blocked(user_id: &str) -> bool {
+    with_state(|s| matches!(s.relationships.get(user_id), Some((Some(2), _)))).unwrap_or(false)
+}
+
+pub fn has_member_avatar(guild_id: u64, user_id: u64) -> bool {
+    with_state(|s| {
+        s.member_avatars
+            .get(&guild_id)
+            .is_some_and(|users| users.contains(&user_id))
+    })
+    .unwrap_or(false)
+}
+
 pub fn is_guild_owner(guild_id: u64, user_id: u64) -> bool {
     with_state(|s| s.guild_owners.get(&guild_id) == Some(&user_id)).unwrap_or(false)
 }
@@ -2895,36 +3135,13 @@ mod tests {
     }
 
     #[test]
-    fn cached_profile_themes_are_hidden_only_for_other_users() {
-        let original = json!({
-            "user": { "id": "123", "theme_colors": [1, 2] },
-            "user_profile": { "theme_colors": [3, 4], "banner": "image" },
-            "guild_member_profile": { "theme_colors": [5, 6], "bio": "about" }
-        });
-        let mut profile = original.clone();
-        for me in [None, Some("123")] {
-            strip_profile_theme(&mut profile, "123", me);
-            assert_eq!(profile, original);
-        }
-        strip_profile_theme(&mut profile, "123", Some("456"));
-        assert_eq!(
-            profile,
-            json!({
-                "user": { "id": "123" },
-                "user_profile": { "banner": "image" },
-                "guild_member_profile": { "bio": "about" }
-            })
-        );
-    }
-
-    #[test]
     fn cached_pronouns_keep_guild_overrides_and_respect_cleared_profiles() {
         let profiles = vec![
             json!({"key":["1","10"],"fetched_at_ms":30,"value":{"user_profile":{"pronouns":" they "},"guild_member_profile":{"pronouns":null}}}),
             json!({"key":["1","10"],"fetched_at_ms":10,"value":{"user_profile":{"pronouns":"old"},"guild_member_profile":{"pronouns":"old"}}}),
             json!({"key":["1","11"],"fetched_at_ms":20,"value":{"guild_member_profile":{"pronouns":"she"}}}),
         ];
-        assert_eq!(profile_pronouns(profiles), json!({"1":"they", "11:1":"she"}));
+        assert_eq!(profile_pronouns(profiles), json!({"1":" they ", "11:1":"she"}));
     }
 
     #[test]
@@ -2955,6 +3172,47 @@ mod tests {
         assert_eq!(server_trace(), ["first", "second"]);
         ingest("READY", "{}");
         assert!(server_trace().is_empty());
+    }
+
+    #[test]
+    fn unread_count_badge_merges_cache_with_newer_live_acks() {
+        let mut client = ClientState::default();
+        client
+            .read_states
+            .ready(&json!({"read_state":[{"id":"11","last_message_id":"9"}]}));
+        record_channel(
+            &mut client,
+            &json!({"id":"11","type":0,"last_message_id":"12"}),
+            Some("10"),
+        );
+        record_channel(&mut client, &json!({"id":"13","type":1,"last_message_id":"12"}), None);
+        record_message(&mut client, &json!({"id":"12","channel_id":"11","author":{"id":"22"}}));
+        let cached = vec![[11, 10, 9], [11, 11, 9], [11, 12, 9], [13, 12, 9]];
+        client.read_states.ack(&json!({"channel_id":"11","message_id":"10"}));
+        let expected = HashMap::from([("11".into(), HashSet::from(["11".into(), "12".into()]))]);
+        assert_eq!(client.unread_messages(cached.clone()), expected);
+        assert_eq!(client.unread_messages(vec![]).get("11").unwrap().len(), 1);
+        client.read_states.ack(&json!({"channel_id":"11","message_id":"12"}));
+        assert!(client.unread_messages(cached).is_empty());
+    }
+
+    #[test]
+    fn universal_mention_matches_cached_names_and_only_direct_recipients() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest("READY", &json!({
+            "users": [{"id":"1","username":"Alex"},{"id":"2","username":"sam","global_name":"Alex"},{"id":"3","username":"alexa"}],
+            "guilds":[{"id":"100","members":[{"user_id":"3","nick":"snow"}]}],
+            "private_channels":[{"id":"22","type":1,"recipient_ids":["2"]},{"id":"23","type":3,"recipient_ids":["1","3"]}]
+        }).to_string());
+        assert_eq!(mention_users("alex", false, None).unwrap(), [1, 2, 3]);
+        assert_eq!(mention_users("snow", false, Some(100)).unwrap(), [3]);
+        assert_eq!(mention_users("alex", false, Some(100)).unwrap(), [3]);
+        assert_eq!(mention_users("alex", true, None).unwrap(), [2]);
+        ingest("CHANNEL_DELETE", r#"{"id":"22","type":1}"#);
+        assert!(mention_users("alex", true, None).unwrap().is_empty());
+        ingest("READY", r#"{"users":[]}"#);
+        assert!(mention_users("", false, None).unwrap().is_empty());
     }
 
     #[test]

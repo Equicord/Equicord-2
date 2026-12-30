@@ -54,7 +54,7 @@ struct Frame {
     targets: Option<TargetFrame>,
     own: HashSet<usize>,
     generated: HashMap<usize, std::rc::Rc<super::surface_css::GeneratedStyle>>,
-    messages: HashMap<usize, super::surface_css::MessageTheme>,
+    themes: HashMap<usize, super::surface_css::ThemeAttributes>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     wiggles: Option<HashMap<u64, super::surface_layers::wiggly_text::Wiggle>>,
     generated_drawables: HashSet<usize>,
@@ -185,11 +185,16 @@ pub(super) fn draw<T>(window: usize, focus_available: bool, cache_refs: bool, dr
     let wiggles = crate::api::settings_model::get_or("plugins.WigglyText.enabled", false);
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let wiggles = false;
-    if window == 0 || (!surface_classes::active() && !wiggles) {
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    let counter = focus_available && crate::patches::character_counter::enabled();
+    #[cfg(not(all(target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    let counter = false;
+    if window == 0 || (!surface_classes::active() && !wiggles && !counter) {
         return draw();
     }
     let tracks_transitions = super::surface_css::needs_transitions();
-    let tracks_focus = focus_available && (surface_classes::has_focus() || super::surface_css::needs_focus());
+    let tracks_focus =
+        counter || focus_available && (surface_classes::has_focus() || super::surface_css::needs_focus());
     #[cfg(windows)]
     let tracks_mouse = surface_classes::has_mouse() && surface_targets::available();
     #[cfg(not(windows))]
@@ -255,16 +260,16 @@ pub(super) fn take_wiggle(id: u64) -> Option<super::surface_layers::wiggly_text:
     CURRENT.with_borrow_mut(|current| current.as_mut()?.wiggles.as_mut()?.remove(&id))
 }
 
-pub(super) fn register_message(identity: usize, theme: super::surface_css::MessageTheme) {
+pub(super) fn register_theme(identity: usize, theme: super::surface_css::ThemeAttributes) {
     CURRENT.with_borrow_mut(|current| {
         if let Some(frame) = current {
-            frame.messages.insert(identity, theme);
+            frame.themes.insert(identity, theme);
         }
     });
 }
 
-pub(super) fn message_theme(identity: usize) -> Option<super::surface_css::MessageTheme> {
-    CURRENT.with_borrow(|current| current.as_ref()?.messages.get(&identity).cloned())
+pub(super) fn theme(identity: usize) -> Option<super::surface_css::ThemeAttributes> {
+    CURRENT.with_borrow(|current| current.as_ref()?.themes.get(&identity).cloned())
 }
 
 pub(super) fn register_generated(identity: usize, drawable: usize, style: super::surface_css::GeneratedStyle) {
@@ -389,6 +394,11 @@ pub(super) fn enter_target(
     CURRENT.with_borrow_mut(|current| {
         let frame = current.as_mut()?;
         let targets = frame.targets.as_mut()?;
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        let mount = mount.or_else(|| {
+            (name == "composer-field" && crate::patches::character_counter::enabled())
+                .then_some((u64::MAX - 1, "composerField"))
+        });
         let scope = targets
             .enter(
                 window,
@@ -849,6 +859,25 @@ pub(super) fn composer_focus_root() -> MountedSurface {
     (u64::MAX, "chatButtons")
 }
 
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn editor_focused(focus: Option<&FocusTarget>) -> bool {
+    focus.and_then(|focus| focus.element.as_ref()).is_some_and(|target| {
+        std::iter::once(target)
+            .chain(target.ancestors())
+            .any(|node| node.native_id == "composer-field")
+    })
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(crate) fn composer_focused() -> bool {
+    CURRENT.with_borrow(|frame| {
+        let Some(frame) = frame.as_ref().filter(|frame| frame.focus.is_some()) else {
+            return false;
+        };
+        WINDOWS.with_borrow(|windows| editor_focused(windows.get(&frame.window).and_then(|w| w.focused.as_ref())))
+    })
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn composer_controls_open(window: &Window) -> bool {
     window.composer_popup.is_some()
@@ -1006,6 +1035,71 @@ fn focused_ids(focus: Option<&FocusTarget>) -> impl Iterator<Item = ElementId> +
 }
 
 #[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn character_counter_selection_follows_editor_focus() {
+    let field = PointerTarget {
+        id: ElementId::Surface(13),
+        native_id: "composer-field".into(),
+        native_key: None,
+        suppresses_hitbox: false,
+        hover_actor: false,
+        surface: "composerField",
+        bounds: [0.0; 4],
+        parent: None,
+    };
+    let mut focus = FocusTarget {
+        key: [2, 3],
+        element: Some(PointerTarget {
+            id: ElementId::Descendant(19),
+            native_id: "editor".into(),
+            parent: Some(std::sync::Arc::new(field.clone())),
+            ..field
+        }),
+        focus_visible: false,
+    };
+    assert!(editor_focused(Some(&focus)));
+    focus.element.as_mut().unwrap().parent = None;
+    assert!(!editor_focused(Some(&focus)));
+    assert!(!editor_focused(None));
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn character_counter_tracks_focus_without_other_mounted_surfaces() {
+    let window = 91;
+    let frame = Frame {
+        window,
+        focus: Some(FocusFrame::default()),
+        targets: Some(TargetFrame::default()),
+        ..Frame::default()
+    };
+    let previous = CURRENT.replace(Some(frame));
+    assert!(begin_focus(window));
+    let field = enter_target(
+        window,
+        1,
+        "composer-field",
+        None,
+        [0.0; 4],
+        Some((u64::MAX - 1, "composerField")),
+    );
+    assert!(collecting_focus(window));
+    register_focus([2, 3]);
+    drop(field);
+    finish_focus(Some([2, 3]));
+    let next = Frame {
+        window,
+        focus: Some(FocusFrame::default()),
+        ..Frame::default()
+    };
+    publish(window, CURRENT.replace(Some(next)).unwrap());
+    assert!(composer_focused());
+    finish_focus(None);
+    publish(window, CURRENT.replace(previous).unwrap());
+    WINDOWS.with_borrow_mut(|windows| assert!(windows.remove(&window).unwrap().focused.is_none()));
+}
+
+#[test]
 fn surface_focus_styles_follow_the_registered_target_without_callback_subscriptions() {
     let root = PointerTarget {
         suppresses_hitbox: false,
@@ -1039,7 +1133,13 @@ fn surface_focus_styles_follow_the_registered_target_without_callback_subscripti
 
 fn publish(window: usize, frame: Frame) -> bool {
     WINDOWS.with_borrow_mut(|windows| {
-        if frame.elements.is_empty() && !windows.contains_key(&window) {
+        if frame.elements.is_empty()
+            && !windows.contains_key(&window)
+            && frame
+                .focus
+                .as_ref()
+                .is_none_or(|focus| focus.rendered.flatten().and_then(|key| focus.paths.get(&key)).is_none())
+        {
             return false;
         }
         let current = windows.entry(window).or_insert_with(|| Window {
@@ -1183,6 +1283,10 @@ fn publish(window: usize, frame: Frame) -> bool {
         let focus_changed = super::surface_css::needs_focus()
             && (!super::surface_css::focus_requires_attributes() || previous_style_scope || current.focus_style_scope)
             && focused_ids(previous.as_ref()).ne(focused_ids(current.focused.as_ref()));
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        let focus_changed = focus_changed
+            || crate::patches::character_counter::enabled()
+                && editor_focused(previous.as_ref()) != editor_focused(current.focused.as_ref());
         if let Some(target) = current
             .focused
             .as_ref()

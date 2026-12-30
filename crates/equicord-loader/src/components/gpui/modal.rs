@@ -4163,7 +4163,7 @@ impl Gpui {
     // Only inside our modal's render, which provides the app.
     pub fn native_avatar(&self, user: u64, name: &str, size: u8) -> Option<Div> {
         if let Some(url) = crate::plugin_api::user_avatars::source(user, None)
-            && let Some((asset, _)) = crate::plugin_api::notifications::loaded_image(&url)
+            && let Some(asset) = crate::plugin_api::user_avatars::asset(&url)
         {
             let px = [16.0, 20.0, 24.0, 32.0, 40.0][usize::from(size.min(4))];
             return Some(self.rounded_image_with_radius(asset, px, px * 0.5));

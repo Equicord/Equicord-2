@@ -35,12 +35,9 @@ export function dmRecipientId(channel: Record<string, any>): string | undefined 
 }
 
 export function queryTaggedUsers(tagsMap: Record<string, string[]>, query: string): { userId: string; label: string; tags: string[]; }[] {
-    const requested = query.split("&").map(tag => tag.trim().toLowerCase()).filter(Boolean);
-    const matchingTags = Object.entries(tagsMap).filter(([tag, ids]) => {
-        if (!ids.length) return false;
-        if (!requested.length) return true;
-        return requested.some(q => tag === q || (!Object.hasOwn(tagsMap, q) && tag.includes(q)));
-    });
+    const requested = query.split("&").slice(1).map(tag => tag.trim().toLowerCase()).filter(Boolean);
+    const matchingTags = Object.entries(tagsMap).filter(([tag, ids]) => ids.length && requested.includes(tag.toLowerCase()));
+    if (!matchingTags.length) return [];
     const eligible = new Set(RelationshipStore.getFriends().map(friend => String(friend.id ?? friend.user?.id)));
     for (const channel of ChannelStore.getChannels()) {
         const id = dmRecipientId(channel);

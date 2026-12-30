@@ -51,7 +51,7 @@ async function exportSingleMessage(message: Record<string, any>): Promise<void> 
     const content = formatMessage(message, valid ? parsed.toLocaleString() : String(raw));
 
     try {
-        const saved = await saveBytes(filename, new TextEncoder().encode(content), { openText: settings.store.openFileAfterExport });
+        const saved = await saveBytes(filename, new TextEncoder().encode(content), settings.store.openFileAfterExport);
         if (!saved) return;
         showNotification({
             title: "Export Messages",
@@ -102,7 +102,7 @@ function syncExportContactsButton(enabled: boolean): void {
 const settings = definePluginSettings({
     openFileAfterExport: {
         type: OptionType.BOOLEAN,
-        description: "Open exported text files after saving",
+        description: "Show the exported file in its folder after saving",
         default: true,
     },
     exportContacts: {

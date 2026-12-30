@@ -644,14 +644,26 @@ definePlugin({
     },
 
     toolboxActions() {
-        const actions: Record<string, () => void> = {
-            "Show Custom RPC"() {
-                settings.store.enablePresence = !settings.store.enablePresence;
-                pushPresence();
+        const actions: Equicord.ToolboxActions = {
+            "Show Custom RPC": {
+                checked: settings.store.enablePresence,
+                action() {
+                    settings.store.enablePresence = !settings.store.enablePresence;
+                    pushPresence();
+                },
             },
         };
-        for (const profile of getProfiles()) {
-            actions[profile.label || "Unnamed profile"] = () => selectProfile(profile.id);
+        const profiles = getProfiles();
+        if (profiles.length) {
+            const selected = getActiveProfile();
+            actions["RPC profile"] = {
+                choices: profiles.map(profile => ({
+                    id: profile.id,
+                    label: profile.label || "Unnamed profile",
+                    checked: profile.id === selected?.id,
+                    action: () => selectProfile(profile.id),
+                })),
+            };
         }
         return actions;
     },

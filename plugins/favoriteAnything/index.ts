@@ -20,18 +20,20 @@ const DISCORD_CDN_HOSTS = new Set([
     "images-ext-2.discordapp.net",
 ]);
 
-function isExpiringDiscordUrl(rawUrl: string): boolean {
-    const parsed = URL.parse(rawUrl);
-    if (!parsed || !DISCORD_CDN_HOSTS.has(parsed.hostname) || !/^\/(?:ephemeral-)?attachments\//.test(parsed.pathname)) return false;
-    const ex = parsed.searchParams.get("ex");
-    if (!ex) return true;
-    const expiryMs = parseInt(ex, 16) * 1000;
-    return Number.isNaN(expiryMs) || expiryMs - EXPIRY_THRESHOLD_MS < Date.now();
-}
-
-async function refreshDiscordUrls(urls: string[]): Promise<Map<string, string>> {
+async function refreshDiscordUrls(urls: string[]): Promise<void> {
+    const originals = new Map<string, string[]>();
+    for (const raw of urls) {
+        const url = URL.parse(raw);
+        if (!url || url.protocol !== "https:" || !DISCORD_CDN_HOSTS.has(url.host) || !/^\/(?:ephemeral-)?attachments\//.test(url.pathname)) continue;
+        const expiry = parseInt(url.searchParams.get("ex") ?? "", 16) * 1000;
+        if (expiry - EXPIRY_THRESHOLD_MS >= Date.now()) continue;
+        const clean = url.origin + url.pathname;
+        const group = originals.get(clean);
+        if (group) group.push(raw);
+        else originals.set(clean, [raw]);
+    }
     const map = new Map<string, string>();
-    const toRefresh = urls.filter(isExpiringDiscordUrl);
+    const toRefresh = [...originals.keys()];
     const runId = currentRunId;
     for (let i = 0; i < toRefresh.length; i += 50) {
         const batch = toRefresh.slice(i, i + 50);
@@ -39,13 +41,16 @@ async function refreshDiscordUrls(urls: string[]): Promise<Map<string, string>> 
             url: "/attachments/refresh-urls",
             body: { attachment_urls: batch },
         }).catch(() => null);
-        if (!active || runId !== currentRunId) return map;
-        if (!res?.ok || !Array.isArray(res.body?.refreshed_urls)) break;
+        if (!active || runId !== currentRunId) return;
+        if (!res?.ok || !Array.isArray(res.body?.refreshed_urls)) continue;
         for (const entry of res.body.refreshed_urls) {
-            if (entry?.refreshed && batch.includes(entry.original)) map.set(entry.original, entry.refreshed);
+            if (!entry?.refreshed || !batch.includes(entry.original)) continue;
+            const signed = URL.parse(entry.refreshed);
+            if (!signed || signed.origin + signed.pathname !== entry.original) continue;
+            for (const raw of originals.get(entry.original) ?? []) map.set(raw, entry.refreshed);
         }
     }
-    if (!map.size) return map;
+    if (!map.size) return;
     let updated = false;
     for (const fav of favorites) {
         const url = map.get(fav.url) ?? fav.url;
@@ -56,7 +61,6 @@ async function refreshDiscordUrls(urls: string[]): Promise<Map<string, string>> 
         updated = true;
     }
     if (updated) persistFavorites();
-    return map;
 }
 
 interface FavoriteEntry {
@@ -128,8 +132,17 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
     }
     if (attachmentId) return found;
     for (const e of msg.embeds ?? []) {
-        const thumbnail = e?.thumbnail?.proxy_url ?? e?.thumbnail?.url;
-        add(e?.image?.url || e?.video?.url || thumbnail, e?.title, { preview: thumbnail });
+        if (!e || e.type === "gifv") continue;
+        if (e.video) {
+            const proxy = e.video.proxy_url ?? e.video.proxyURL;
+            const preview = proxy ?? e.thumbnail?.proxy_url ?? e.thumbnail?.proxyURL ?? e.video.url;
+            add(proxy ? e.video.url : e.url ?? e.video.url, e.title, { preview });
+            continue;
+        }
+        for (const image of Array.isArray(e.images) && e.images.length ? e.images : [e.image]) {
+            if (!image?.url || image.animated || /\.gif(?:[?#]|$)/i.test(image.url)) continue;
+            add(image.url, e.title, { preview: image.proxy_url ?? image.proxyURL });
+        }
     }
     for (const sticker of msg.sticker_items ?? msg.stickers ?? []) {
         if (typeof sticker?.id !== "string" || !/^\d+$/.test(sticker.id)) continue;
@@ -214,7 +227,7 @@ function publishFavorites(): void {
             lottieId: entryKind(entry) === "sticker"
                 ? URL.parse(entry.url)?.pathname.match(/^\/stickers\/(\d+)\.json$/)?.[1]
                 : undefined,
-            video: /\.(?:mp4|webm)(?:[?#]|$)/i.test(entry.url) ? entry.url : undefined,
+            video: /\.(?:mp4|webm)(?:[?#]|$)/i.test(entry.preview ?? entry.url) ? entry.preview ?? entry.url : undefined,
         })),
     });
 }
@@ -250,10 +263,12 @@ async function sendFavorite(channelId: string, target: FavoriteEntry): Promise<v
     const kind = entryKind(target);
     const url = URL.parse(target.url);
     const stickerId = target.stickerId ?? (kind === "sticker" ? url?.pathname.match(/^\/stickers\/(\d+)/)?.[1] : undefined);
-    const refreshed = stickerId ? undefined : (await refreshDiscordUrls([target.url])).get(target.url);
+    const runId = currentRunId;
+    if (!stickerId) await refreshDiscordUrls([target.url]);
+    if (!active || runId !== currentRunId || !favorites.includes(target)) return;
     const res = await RestAPI.post({
         url: `/channels/${channelId}/messages`,
-        body: stickerId ? { sticker_ids: [stickerId] } : { content: refreshed ?? target.url },
+        body: stickerId ? { sticker_ids: [stickerId] } : { content: target.url },
     });
     if (!res.ok) throw new Error("Send failed");
 }

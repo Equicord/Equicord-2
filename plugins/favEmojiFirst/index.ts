@@ -1,7 +1,7 @@
 import { addContextMenuItem } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
-import { FrecencyStore, GuildStore, MessageStore } from "@api/Stores";
+import { FrecencyStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { confirmAction, openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
@@ -251,6 +251,7 @@ definePlugin({
 
     async start() {
         active = true;
+        if (UserStore.getCurrentUser()?.id) void FrecencyStore.load().catch(() => {});
         const runId = ++currentRunId;
         const saved = await DataStore.get<Record<string, any>>(UPSTREAM_ALIAS_KEY)
             ?? await DataStore.get<Record<string, any>>(ALIAS_KEY);
@@ -320,6 +321,12 @@ definePlugin({
             addContextMenuItem("message-actions", menuItem),
             addContextMenuItem("textarea-context", menuItem),
         );
+    },
+
+    gateway: {
+        READY() {
+            void FrecencyStore.load().catch(() => {});
+        },
     },
 
     stop() {

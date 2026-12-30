@@ -246,13 +246,19 @@ fn on_attach() {
         #[cfg(windows)]
         status.push(patches::text_gamma::install(host));
         status.push(patches::disable_call_idle::install(host));
+        status.push(patches::custom_idle::install(host));
         status.push(patches::vc_double_click::install(host));
         status.push(patches::unlimited_accounts::install(host));
         status.push(patches::bypass_pin_prompt::install(host));
         status.push(patches::limitless_screenshare::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::limitless_screenshare::presets::install(host));
         status.push(patches::loading_quotes::install(host));
+        status.push(patches::media_playback_speed::install(host));
         status.push(patches::streaming_codec_disabler::install(host));
         status.push(patches::no_rpc::install(host));
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        status.push(patches::no_system_badge::install(host));
         status.push(patches::volume_booster::install(host));
         status.push(patches::block_krisp::install(host));
         status.push(patches::unlocked_avatar_zoom::install(host));
@@ -261,6 +267,7 @@ fn on_attach() {
         status.push(patches::no_onboarding_delay::install(host));
         status.extend(patches::never_pause_previews::install(host));
         status.push(patches::better_upload_button::install(host));
+        status.push(patches::better_youtube_embeds::install(host));
         status.push(patches::no_typing_animation::install(host));
         status.push(patches::gif_paste::install(host));
         status.push(patches::better_folders::install(host));
@@ -270,7 +277,6 @@ fn on_attach() {
         status.push(patches::instant_screenshare::install(host));
         #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
         status.push(patches::middle_click_tweaks::install_keyboard(host));
-        status.push(patches::blur_nsfw::install(host));
         status.push(patches::better_gif_picker::install(host));
         status.push(patches::better_plus_reacts::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -280,18 +286,41 @@ fn on_attach() {
         status.push(patches::better_sessions::install(host));
         #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
         status.push(components::gif_picker::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::clean_channel_name::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
+        status.push(patches::client_side_block::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::channel_badges::install(host));
         #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
         status.push(patches::channel_tabs::install(host));
+        status.push(patches::drag_favorite_emotes::install(host));
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+        status.push(patches::content_warning::install(host));
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+        status.push(patches::copy_file_contents::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::crash_handler::install(host));
+        #[cfg(any(
+            all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
+        status.push(patches::clips_enhancements::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::clip_experiments::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::declutter::install(host));
+        status.push(patches::party_mode::install(host));
         status.push(patches::picture_in_picture::install(host));
+        status.push(patches::pin_dms::install(host));
         status.push(patches::plain_folder_icon::install(host));
         status.push(patches::color_sighted::install(host));
         status.push(patches::custom_user_colors::install(host));
         status.push(patches::better_activities::install(host));
         status.push(patches::banners_everywhere::install(host));
         status.push(patches::decor::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::no_reply_mention::install(host));
         status.push(patches::no_role_headers::install(host));
         status.push(patches::force_owner_crown::install(host));
         status.push(patches::clickable_roles::install(host));
@@ -311,6 +340,14 @@ fn on_attach() {
         status.push(patches::font_loader::install(host));
         status.extend(patches::native_audio::install(host));
         status.push(patches::message_alerts::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::voice_messages_in_background::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::whos_watching::install(host));
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        status.push(patches::notification_title::install(host));
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        status.push(patches::one_ping_per_dm::install(host));
         status.push(patches::open_channel::install(host));
         status.push(patches::authorize_page::install(host));
         status.push(patches::account_panel_server_profile::install(host));
@@ -382,12 +419,19 @@ fn on_attach() {
             Err(error) => format!("surface classes: native inline style resolver unavailable, {error}"),
         });
     }
+    if let Some(image) = &host {
+        status.push(patches::blur_nsfw::install(image));
+    }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if let (Some(host), Some(Ok(_))) = (&host, &settings) {
         status.push(components::artwork::install(host));
     }
     #[cfg(target_os = "linux")]
     status.push(plugins::notrack::install());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(host) = &host {
+        status.push(patches::title::linux::install(host));
+    }
     #[cfg(target_os = "linux")]
     status.push(host.as_ref().map_or_else(
         || "global shortcuts: host image not found".to_owned(),
@@ -649,6 +693,13 @@ fn is_crash_reporter() -> bool {
 }
 
 #[cfg(windows)]
+fn is_phoenix_runtime(path: &Path) -> bool {
+    let Some(build) = path.parent() else { return false };
+    patches::repatch::packaging::runtime_executable(build)
+        .is_ok_and(|exe| exe.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+}
+
+#[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: *mut std::ffi::c_void, reason: u32, _reserved: *mut std::ffi::c_void) -> i32 {
     const DLL_PROCESS_DETACH: u32 = 0;
@@ -656,6 +707,9 @@ pub extern "system" fn DllMain(_module: *mut std::ffi::c_void, reason: u32, _res
     if reason == DLL_PROCESS_DETACH {
         api::datastore::flush();
     } else if reason == DLL_PROCESS_ATTACH {
+        if !std::env::current_exe().is_ok_and(|path| is_phoenix_runtime(&path)) {
+            return 1;
+        }
         if is_crash_reporter() {
             std::thread::spawn(|| log(CRASH_REPORTER_IDLE));
         } else if first_loader_in_this_process() {
@@ -689,6 +743,42 @@ fn first_loader_in_this_process() -> bool {
 
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn only_the_packaged_windows_runtime_attaches() {
+        use super::is_phoenix_runtime;
+        use crate::patches::repatch::packaging::PACKAGING;
+
+        let build = super::default_home().join("phoenix-runtime");
+        std::fs::create_dir_all(&build).unwrap();
+        let manifest = build.join(PACKAGING);
+        assert!(!is_phoenix_runtime(&build.join("Discord.exe")));
+        std::fs::write(&manifest, "invalid").unwrap();
+        assert!(!is_phoenix_runtime(&build.join("Discord.exe")));
+        for runtime in [
+            "Discord.exe",
+            "DiscordPTB.exe",
+            "DiscordCanary.exe",
+            "DiscordDevelopment.exe",
+        ] {
+            std::fs::write(
+                &manifest,
+                serde_json::json!({ "runtime_executable": runtime }).to_string(),
+            )
+            .unwrap();
+            assert!(is_phoenix_runtime(&build.join(runtime.to_ascii_lowercase())));
+            for helper in [
+                "discord_media.exe",
+                "DiscordSystemHelper.exe",
+                "DiscordHookHelper.exe",
+                "DiscordHookHelper64.exe",
+                "video-codec-probe.exe",
+                "Discord Helper (Crash Handler).exe",
+            ] {
+                assert!(!is_phoenix_runtime(&build.join(helper)), "{helper}");
+            }
+        }
+    }
+
     #[test]
     fn only_the_first_loader_in_a_process_attaches() {
         assert!(super::first_loader_in_this_process());

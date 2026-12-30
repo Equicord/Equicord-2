@@ -1,3 +1,4 @@
+import { colorTokens } from "@api/Styles";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
@@ -5,7 +6,6 @@ import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 let search = "";
-const colors = ["default", "muted", "brand", "positive", "danger", "warning", "surface", "active", "link"];
 
 definePlugin({
     name: "IconViewer",
@@ -28,10 +28,12 @@ definePlugin({
     settingsTab: {
         render() {
             const icons = equicord.iconNames();
-            const words = search.toLowerCase().trim().split(/\s+/);
+            const query = search.toLowerCase().trim();
+            const words = query.split(/\s+/);
             const matches = icons.filter(icon => {
-                const name = icon.replace(/^icons\//, "").replace(/\.svg$/, "").toLowerCase();
-                return words.every(word => name.includes(word));
+                const name = icon.replace(/^icons\//, "").replace(/\.svg$/, "");
+                const parts = name.replace(/([A-Z][a-z]*)/g, " $1").toLowerCase().split(" ");
+                return name.toLowerCase().includes(query) || words.every(word => parts.includes(word));
             });
             return {
                 type: "stack", gap: 16, children: [
@@ -44,8 +46,13 @@ definePlugin({
             if (action === "search") search = value ?? "";
             else if (equicord.iconNames().includes(action)) {
                 const name = action.replace(/^icons\//, "").replace(/\.svg$/, "");
+                const tokens = colorTokens().map(token => "theme:" + token);
+                const colors = ["default", "muted", "brand", "positive", "danger", "warning", "surface", "active", "link", ...tokens];
                 let color = colors[0];
+                let filter = "";
                 function body(): Equicord.UiNode {
+                    const matches = colors.filter(key => key.replace(/^theme:/, "").includes(filter.toLowerCase().replace(/[ _]/g, "-")));
+                    if (!matches.includes(color)) matches.unshift(color);
                     return {
                         type: "stack", gap: 16, children: [
                             {
@@ -54,7 +61,7 @@ definePlugin({
                             },
                             {
                                 type: "select", id: "icon-palette", value: color, action: "color",
-                                options: (colors.includes(color) ? colors : [...colors, color]).map(value => ({ label: value, value })),
+                                options: matches.map(value => ({ label: value.replace(/^theme:/, "--"), value })),
                             },
                             {
                                 type: "row", gap: 8, align: "center", children: [
@@ -64,6 +71,7 @@ definePlugin({
                                     { type: "button", id: "copy-code", label: "Copy Code", action: "copy-code" },
                                 ],
                             },
+                            ...tokens.length ? [{ type: "input" as const, id: "color-search", value: filter, placeholder: "Search colors", action: "filter" }] : [],
                         ],
                     };
                 }
@@ -77,7 +85,8 @@ definePlugin({
                         { label: "Copy Color", action: "copy-color" },
                     ],
                     onAction(key, value) {
-                        if (key === "color") color = value ?? "";
+                        if (key === "filter") filter = value ?? "";
+                        else if (key === "color") color = value ?? "";
                         else if (key === "prev" || key === "next") {
                             const index = colors.indexOf(color);
                             color = key === "next" ? colors[(index + 1) % colors.length] : colors[index > 0 ? index - 1 : colors.length - 1];
@@ -85,7 +94,7 @@ definePlugin({
                             let text: string;
                             if (key === "copy-name") text = name;
                             else if (key === "copy-path") text = action;
-                            else if (key === "copy-color") text = color;
+                            else if (key === "copy-color") text = color.startsWith("theme:") ? `var(--${color.slice(6)})` : color;
                             else if (key === "copy-code") {
                                 text = `const icon: Equicord.UiNode = { type: "icon", icon: ${JSON.stringify(action)}, size: 16, color: ${JSON.stringify(color)} };`;
                             } else return;

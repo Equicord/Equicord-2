@@ -99,7 +99,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Add buttons to the box a message is edited in, or know when an edit starts | `addChatBarButton` with `chat: "edit"`, the `equicord:message-edit` event | `plugins/addAttachments` |
 | Wrap the native and plugin chat buttons | Pass `chatBarButtonWrapper: { open, priority?, hideWhenDisabled? }` to `addChatBarButton` or `updateChatBarButton`. Higher priorities wrap lower ones. The default is zero. Wrappers require a nonempty native action list. `hideWhenDisabled` hides the wrapper when Send is disabled, only its optional divider accompanies it and no plugin button is enabled. Unknown native actions keep the wrapper visible. | `plugins/hideChatButtons` |
 | Add buttons to the expression picker or the GIF picker | `addExpressionPickerButton` from `@api/ExpressionPicker`, `addGifPickerButton` from `@api/GifPicker` | `plugins/favoriteAnything`, `plugins/gifProviderSwitcher` |
-| Add buttons to the bar over a hovered message | `messagePopoverButton` in the manifest, or `addMessagePopoverButton` from `@api/MessagePopover` | `plugins/baseDecoder` |
+| Add buttons to the bar over a hovered message | `messagePopoverButton` in the manifest, or `addMessagePopoverButton` from `@api/MessagePopover`. To load missing history and render again, set `requiresMessage: true` or pass `true` as the fourth argument. | `plugins/downloadAllAttachments` |
 | Add decorations or accessories to messages | `renderMessageDecoration` in the manifest or `addMessageDecoration` from `@api/MessageDecorations` (`refreshMessageDecorations(userId)` asks again when something else changed the answer), `renderMessageAccessory` in the manifest or `addMessageAccessory` / `addMessageAccessoryButton` from `@api/MessageAccessories`. An async factory can call `show(node)` before its first await. Its result replaces that node. Buttons accept a bundled PNG asset path in `image` and use `label` as the fallback. | `plugins/pinIcon`, `plugins/songLink`, `plugins/betterYoutubeEmbeds` |
 | Draw over the main window on Windows, Linux and macOS (x64 and arm64) | `viewport()` and `draw(items)` from `@api/Overlay` | `plugins/snowfall`, `plugins/cursorBuddy` |
 | Add buttons to the title bar, or to the channel header's toolbar with `location: "channeltoolbar"` | `addHeaderBarButton` from `@api/HeaderBar` | `plugins/equiTweaks` |
@@ -111,7 +111,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Add icons after nicknames, sections to profiles or items to the member list | `addNicknameIcon` from `@api/NicknameIcons`, `renderProfileSection` in the manifest or `addProfileSection` from `@api/ProfileSections`, `addMemberListItem` from `@api/MemberList` | `plugins/ghosted`, `plugins/voiceStats`, `plugins/memberCount` |
 | Add icons and text after names in the member list and the DM list | `renderMemberListDecorator` in the manifest, or `addMemberListDecorator` from `@api/MemberListDecorators` | `plugins/platformIndicators` |
 | Add badges to the badge row of user profiles | `userProfileBadges` in the manifest, or `addProfileBadge` from `@api/Badges` | `plugins/friendshipRanks` |
-| Watch Phoenix window keys | `addKeyListener` and `removeKeyListener` from `@api/Keyboard`. Use `{ passive: true }` for portable keydown listeners. Text focus and keydown cancellation require Windows or Linux x64. | `plugins/partyMode`, `plugins/recentDMSwitcher` |
+| Watch Phoenix window keys | `addKeyListener` and `removeKeyListener` from `@api/Keyboard`. Use `{ passive: true }` for portable keydown listeners. Text focus and keydown cancellation require Windows or Linux x64. | `plugins/recentDMSwitcher` |
 | Know when the mouse wheel or a touchpad scrolls | the `equicord:wheel` event | `plugins/idleAutoRestart` |
 | Watch mouse buttons going up, and keep a release from Phoenix | the `equicord:mouseup` and `equicord:auxclick` events | `plugins/noMiddleClickPaste` |
 | Check which modifier keys were held on a click of a context menu row, chat bar button or message button | `shiftKey`, `ctrlKey`, `altKey`, `metaKey` on the click event | `plugins/repeatMessages` |
@@ -128,7 +128,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Talk to a desktop app on localhost | `connectWs` and `sendUdp` from `@api/LocalSocket` | `plugins/musicControls` |
 | Show a built-in settings tab | `settingsTab` with `render()` and optional `onAction(action, value)`. On Windows, `equicord.openSettingsTab()` opens the tab content in a modal from the toolbox. Call `equicord.refreshSettingsTab()` after async updates. Only IconViewer, ThemeLibrary and the native StartupTimings page have sidebar slots. | `plugins/iconViewer`, `plugins/themeLibrary` |
 | Ask to join a server by invite code | `openInviteModal` from `@utils/discord` | `plugins/globalBadges` |
-| Add quick actions to Equicord Toolbox | `toolboxActions` in the manifest, or a function returning them to change labels each time the toolbox opens | `plugins/globalBadges`, `plugins/idleAutoRestart` |
+| Add quick actions to Equicord Toolbox | `toolboxActions` in the manifest or a function returning actions, checkboxes or radio submenus with stable choice IDs | `plugins/globalBadges`, `plugins/customRPC` |
 | Call into Rust | `@utils/native` | `plugins/silentTyping` |
 | Patch Phoenix's code | `patches` in the manifest | `plugins/noAccountGate` |
 
@@ -274,6 +274,8 @@ A command with a `usage` string reads its own text instead: `execute(ctx)` gets 
 
 `@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Players stop with the plugin.
 
+Pass `{ analyze: true }` to `createAudioPlayer` to read signed 16-bit PCM at the playback position with `await player.samples`. Set `sampleCount` from 128 to 2048. The default is 128. The last frame can be shorter. The result is `null` if analysis is unavailable or fewer than 128 samples remain.
+
 `mixPcm(clips, duration, rate = 1)` returns a source for `playAudio` or `createAudioPlayer`. Each clip has `{ audio, offset, pitch }`. Offset and duration are in seconds. Pitch changes the speed and pitch of one clip, rate changes both for the whole mix. Later clips overwrite earlier samples where they overlap. The player uses the first channel of each integer PCM WAV. A mix can contain up to 512 clips from 32 sources of up to 1 MiB each and last up to 60 seconds before rate adjustment.
 
 A processor gets `{ audio, type, volume, speed }` and changes it in place. The processors of all plugins run in turn for each sound a plugin loads and for each sound Phoenix plays. For Phoenix's sounds they have the same 100 ms as other handlers that run before Phoenix goes on, and Phoenix's volume already includes the user's sound volume. A Discord sound name at speed 1 plays through Phoenix, anything else through the player of the operating system.
@@ -331,7 +333,9 @@ GIF Collections uses FFmpeg to convert video previews. Add the directory contain
 
 ## Voice message transcription
 
-Add FFmpeg and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases)'s `whisper-cli` to your PATH and restart Phoenix. Select **Voice Transcript** on an Ogg message. The first use of each model asks before downloading it from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp). Equicord checks the size and SHA-256 before saving it under `models/whisper` in the Equicord data folder. You can also place the requested file there yourself.
+Add FFmpeg and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases)'s `whisper-cli` to your PATH and restart Phoenix. On Windows x64, select **Transcribe Voice Message** beside the voice player. If the player button is unavailable, select **Voice Transcript** from the message popover.
+
+The first use of each model asks before downloading it from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp). Equicord checks the size and SHA-256 before saving it under `models/whisper/cache` in the Equicord data folder. **Delete all cached files** removes these downloads. Models installed directly in `models/whisper`, including downloads from older releases, take precedence and are kept.
 
 Choose a language code or leave it on `auto`. Translation produces English text. GPU mode needs a compatible CLI build. Turn GPU mode off to use a quantized CPU model. Clearing transcripts leaves downloaded models in place.
 

@@ -307,7 +307,7 @@ unsafe fn phoenix_string_bytes<'a>(text: *const [usize; 3]) -> &'a [u8] {
 // Replaces `*text` with a fresh Phoenix-allocated `String` containing `next` and drops
 // the old Phoenix `String` with Phoenix's own destructor.
 // SAFETY: `text` must point to a valid Phoenix `String`; alloc/drop must be initialized.
-unsafe fn replace_phoenix_string(text: *mut [usize; 3], next: &str) {
+pub(super) unsafe fn replace_phoenix_string(text: *mut [usize; 3], next: &str) {
     let alloc_addr = PHOENIX_ALLOC.load(Ordering::Acquire);
     let drop_addr = PHOENIX_DROP_STRING.load(Ordering::Acquire);
     if alloc_addr == 0 || drop_addr == 0 || next.is_empty() {

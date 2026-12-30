@@ -13,8 +13,8 @@ const settings = definePluginSettings({
     },
 });
 
-type Call = { channel_id: string; message_id?: string; ringing?: string[]; ongoing_rings?: string[]; };
-const rings = new Map<string, { update: Call; dismissed: boolean; }>();
+type Call = { channel_id: string; message_id?: string; region?: string; ringing?: string[]; ongoing_rings?: string[]; };
+const rings = new Map<string, { call: Call; update: Call; dismissed: boolean; }>();
 const temporary = new Set<string>();
 let self: string | undefined;
 
@@ -41,11 +41,20 @@ function isChannelIgnored(channelId: string): boolean {
     return dmRecipients(ChannelStore.getChannel(channelId)).some(id => temporary.has(id) || perm.has(id));
 }
 
-function intercept(call: Call) {
+function intercept(data: Call, create: boolean) {
     const selfId = self || (UserStore.getCurrentUser()?.id ? String(UserStore.getCurrentUser()?.id) : undefined);
-    const id = call?.channel_id ? String(call.channel_id) : "";
+    const id = data?.channel_id ? String(data.channel_id) : "";
     if (!selfId || !id) return;
 
+    const previous = create ? undefined : rings.get(id);
+    const sameCall = previous && (!data.message_id || previous.call.message_id === data.message_id);
+    const call = sameCall ? {
+        message_id: previous.call.message_id,
+        region: previous.call.region,
+        ringing: previous.call.ringing,
+        ongoing_rings: previous.call.ongoing_rings,
+        ...data,
+    } : data;
     const inRinging = Array.isArray(call.ringing) && call.ringing.includes(selfId);
     const inOngoing = Array.isArray(call.ongoing_rings) && call.ongoing_rings.includes(selfId);
     if (!inRinging && !inOngoing) {
@@ -53,16 +62,14 @@ function intercept(call: Call) {
         return;
     }
 
-    const previous = rings.get(id);
     const update = {
         ...call,
-        message_id: call.message_id ?? previous?.update.message_id,
         ...(Array.isArray(call.ringing) ? { ringing: call.ringing.filter(uid => uid !== selfId) } : {}),
         ...(Array.isArray(call.ongoing_rings) ? { ongoing_rings: call.ongoing_rings.filter(uid => uid !== selfId) } : {}),
     };
-    const dismissed = !!previous?.dismissed && previous.update.message_id === update.message_id;
-    rings.set(id, { update, dismissed });
-    if (dismissed || isChannelIgnored(id)) return update;
+    const dismissed = !!(sameCall && previous.dismissed) || isChannelIgnored(id);
+    rings.set(id, { call, update, dismissed });
+    if (dismissed) return update;
 }
 
 function dismiss(id: string, messageId: string | undefined) {
@@ -175,7 +182,7 @@ definePlugin({
     },
 
     gatewayBefore: {
-        CALL_CREATE: intercept,
-        CALL_UPDATE: intercept,
+        CALL_CREATE: (call: Call) => intercept(call, true),
+        CALL_UPDATE: (call: Call) => intercept(call, false),
     },
 });

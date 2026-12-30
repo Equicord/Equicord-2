@@ -507,6 +507,7 @@ struct CardMeta {
     name_lower: String,
     acronym_lower: String,
     desc_lower: String,
+    terms_lower: Vec<String>,
 }
 
 static CARD_META_CACHE: RwLock<Option<HashMap<usize, &'static CardMeta>>> = RwLock::new(None);
@@ -538,6 +539,7 @@ fn build_card_meta(plugin: &'static Plugin) -> &'static CardMeta {
         name_lower: plugin.name.to_lowercase(),
         acronym_lower: acronym,
         desc_lower: plugin.description.to_lowercase(),
+        terms_lower: plugin.search_terms.iter().map(|term| term.to_lowercase()).collect(),
     }))
 }
 
@@ -847,28 +849,18 @@ pub(crate) fn plugin_cards_column(g: &Gpui, plugins: &[&'static Plugin]) -> Div 
 }
 
 #[cfg(test)]
-fn shown(plugin: &Plugin, enabled: bool, search: &str, status: &str, tags: &[&str]) -> bool {
-    let state = match status {
-        SHOW_ENABLED => enabled,
-        SHOW_DISABLED => !enabled,
-        SHOW_FAVORITES => is_favorite(plugin.name),
-        SHOW_USERPLUGINS => plugin.userplugin,
-        _ => true,
-    };
-    if !state || tags.iter().any(|tag| !plugin.tags.contains(tag)) {
-        return false;
-    }
-    if search.is_empty() {
-        return true;
-    }
+fn shown(plugin: &'static Plugin, enabled: bool, search: &str, status: &str, tags: &[&str]) -> bool {
     let search = search.to_lowercase();
-    let acronym: String = plugin.name.chars().filter(char::is_ascii_uppercase).collect();
-    plugin
-        .name
-        .to_lowercase()
-        .contains(&search.split_whitespace().collect::<String>())
-        || acronym.to_lowercase().contains(&search)
-        || plugin.description.to_lowercase().contains(&search)
+    shown_fast(
+        plugin,
+        build_card_meta(plugin),
+        enabled,
+        &search,
+        &search.split_whitespace().collect::<String>(),
+        status,
+        tags,
+        &HashSet::new(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -894,6 +886,7 @@ fn shown_fast(
     }
     search_lower.is_empty()
         || meta.name_lower.contains(search_nospace)
+        || meta.terms_lower.iter().any(|term| term.contains(search_nospace))
         || meta.acronym_lower.contains(search_lower)
         || meta.desc_lower.contains(search_lower)
 }
@@ -1188,6 +1181,9 @@ pub(crate) fn dispatch_ext_action(slot: &str, owner: &str, id: &str, action: &st
         "id": id,
         "action": action,
     });
+    if matches!(slot, "message_decoration" | "nickname_icon") {
+        payload["detail"] = Value::from(crate::components::gpui::click_count());
+    }
     if let Some(val) = value {
         payload["value"] = Value::String(val.to_owned());
     }
@@ -1547,7 +1543,9 @@ fn render_extension_tree(
             let shown = previews.len().min(if count == 4 { 4 } else { 3 });
             let remaining = count.saturating_sub(shown as u64);
             let more = serde_json::json!({ "text": format!("+{remaining}") });
-            for preview in previews.iter().take(shown).chain((remaining > 0).then_some(&more)) {
+            let overflow = previews.get(shown).filter(|_| remaining > 0);
+            let last = (remaining > 0).then_some(overflow.unwrap_or(&more));
+            for (index, preview) in previews.iter().take(shown).chain(last).enumerate() {
                 let background = crate::components::plugin_modal::parse_color(
                     preview["background"].as_str(),
                     [0.0, 0.0, 0.08, 0.72],
@@ -1580,6 +1578,18 @@ fn render_extension_tree(
                     g.text(text, if text.len() > 3 { 10.0 } else { 12.0 }, 700.0, color)
                 };
                 tile = g.child(tile, content);
+                if index == shown && overflow.is_some() {
+                    let shade = g.style(row(g, 0.0, CENTER), |style| {
+                        style.put(style.layout.position, 1u8);
+                        style.px::<4>(style.layout.inset, 0.0);
+                        style.px::<4>(style.layout.corner_radii, 4.0);
+                        style.background([0.0, 0.0, 0.0, 0.65]);
+                    });
+                    tile = g.child(
+                        tile,
+                        g.child(shade, g.text(&format!("+{remaining}"), 12.0, 700.0, TEXT)),
+                    );
+                }
                 tiles = g.child(tiles, tile);
             }
             collection = g.child(collection, tiles);
@@ -1599,7 +1609,7 @@ fn render_extension_tree(
                 row(g, gap, justify)
             };
             let mut background = None;
-            if slot == "profile_tab" || full_width {
+            if matches!(slot, "profile_tab" | "member_list" | "message_accessory") {
                 (container, background) = crate::components::plugin_modal::apply_box_style(g, container, node);
                 if full_width && node["background"] == "theme:deleted" {
                     let mut color = g.theme_color("text-danger").unwrap_or(RED);
@@ -1609,7 +1619,10 @@ fn render_extension_tree(
                 if full_width && kind == "row" && node["align"] == "start" {
                     container = g.style(container, |style| style.put(style.layout.align_items, START));
                 }
-            } else if kind == "row"
+            }
+            if !matches!(slot, "profile_tab" | "member_list")
+                && !full_width
+                && kind == "row"
                 && let Some(width) = node["width"].as_f64()
             {
                 container = g.style(container, |style| {
@@ -1733,10 +1746,18 @@ fn render_extension_tree(
                     Some(color) => (color, context.foreground(None).unwrap_or(color), None),
                     None => Gpui::slot_icon_colors(node),
                 };
+                let color = crate::components::plugin_modal::node_text_color(g, node["color"].as_str(), color);
                 let icon = g.hover_icon(icon_path, size, color, hover);
                 let icon = if let Some(tooltip) = node["tooltip"].as_str().filter(|text| !text.is_empty())
                     && let Some(place) = next()
                 {
+                    let formatted;
+                    let tooltip = if tooltip.contains("<t:") {
+                        formatted = crate::components::plugin_modal::timestamp_text(tooltip);
+                        &formatted
+                    } else {
+                        tooltip
+                    };
                     g.child(icon, g.cover_button_owned(place, "", tooltip, 0, |_| {}))
                 } else {
                     icon
@@ -1811,6 +1832,18 @@ fn render_extension_tree(
             g.rounded_image_with_radius(asset, size, radius)
         }
         "avatar" => crate::components::plugin_modal::render_avatar(g, node),
+        "user_mention" => {
+            let id = node["userId"].as_str().unwrap_or_default();
+            let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+            if let Ok(user) = id.parse()
+                && crate::plugin_api::extensions::is_snowflake(user)
+                && let Some(place) = next()
+                && let Some(mention) = g.user_mention(place, name, user)
+            {
+                return mention;
+            }
+            g.text(name, 14.0, 600.0, extension_text_color(None))
+        }
         "badge" => crate::components::plugin_modal::render_badge(g, node),
         "text" => {
             let text = node["text"].as_str().unwrap_or_default();
@@ -1821,6 +1854,12 @@ fn render_extension_tree(
                 .foreground(raw)
                 .unwrap_or_else(|| crate::components::plugin_modal::node_text_color(g, raw, extension_text_color(raw)));
             let mut label = g.text(text, size, weight, color);
+            if let Some(grow) = node["flexGrow"].as_f64() {
+                label = g.style(label, |style| {
+                    style.flex_grow(grow as f32);
+                    style.px::<1>(style.layout.min_size, 0.0);
+                });
+            }
             if let Some(width) = node["width"].as_f64() {
                 label = g.style(label, |style| style.px::<1>(style.layout.size, width as f32));
             }
@@ -1937,6 +1976,26 @@ fn node_token(plugin: &str, key: &str, action: &str, node: &Value) -> Result<&'s
     }
 }
 
+fn drag_target(g: &Gpui, div: Div, plugin: &str, key: &str, node: &Value) -> Div {
+    static ACTIONS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let Some(action) = node["dragAction"].as_str() else {
+        return div;
+    };
+    let Ok(token) = node_token(plugin, key, action, node) else {
+        return div;
+    };
+    let mut actions = ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let index = actions.iter().position(|&s| s == token).unwrap_or_else(|| {
+        actions.push(token);
+        actions.len() - 1
+    });
+    drop(actions);
+    g.attach_tile_pointer(div, index, |index, kind, _, y| {
+        let token = ACTIONS.lock().unwrap_or_else(|e| e.into_inner())[index];
+        component_input(token, &format!("{kind},{}", if y < 0.5 { "before" } else { "after" }));
+    })
+}
+
 pub(in crate::components::settings) fn render_ui_node(
     g: &Gpui,
     plugin: &'static str,
@@ -1956,7 +2015,7 @@ pub(in crate::components::settings) fn render_ui_node(
             for child in node["children"].as_array().into_iter().flatten() {
                 stack = g.child(stack, render_ui_node(g, plugin, key, child, depth + 1, scroll));
             }
-            stack
+            drag_target(g, stack, plugin, key, node)
         }
         "row" => {
             let gap = node["gap"].as_f64().unwrap_or(8.0) as f32;
@@ -1990,14 +2049,23 @@ pub(in crate::components::settings) fn render_ui_node(
             for child in node["children"].as_array().into_iter().flatten() {
                 container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1, scroll));
             }
-            container
+            drag_target(g, container, plugin, key, node)
         }
         "divider" => g.divider(),
-        "avatar" | "markdown" => crate::components::plugin_modal::render_node(g, node, depth),
+        "markdown" if plugin == "WigglyText" && key.is_empty() => {
+            let raw = node["text"].as_str().unwrap_or_default();
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Some(wave) = crate::components::gpui::surface_layers::wiggly_text::Wiggle::parse(raw) {
+                return wave.example(g);
+            }
+            g.text(raw.split('~').nth(1).unwrap_or(raw), 13.0, 0.0, TEXT)
+        }
+        "avatar" | "markdown" | "code" => crate::components::plugin_modal::render_node(g, node, depth),
         "icon" => {
             if let Some(icon_path) = g.valid_icon(node) {
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
                 let (color, hover, _) = Gpui::slot_icon_colors(node);
+                let color = crate::components::plugin_modal::node_text_color(g, node["color"].as_str(), color);
                 g.hover_icon(icon_path, size, color, hover)
             } else {
                 g.div()
@@ -2225,6 +2293,14 @@ pub(in crate::components::settings) fn render_ui_node(
             } else {
                 select
             }
+        }
+        "checkbox" => {
+            let action = node["action"].as_str().unwrap_or_default();
+            let Ok(token) = node_token(plugin, key, action, node) else {
+                return g.div();
+            };
+            let row = crate::components::plugin_modal::render_checkbox(g, node);
+            g.attach_left_click(row, token, |token, _| component_button(token))
         }
         "switch" => {
             let action = node["action"].as_str().unwrap_or_default();
@@ -3130,12 +3206,21 @@ mod tests {
         name: "BetterFolders",
         description: "Shows server folders in a sidebar",
         tags: &["Servers", "Organisation"],
+        search_terms: &["FolderSidebar"],
         ..Plugin::DEFAULT
     };
 
     #[test]
-    fn search_matches_name_acronym_and_description() {
-        for search in ["", "better", "Better Folders", "bf", "SIDEBAR", "server folders"] {
+    fn search_matches_name_acronym_description_and_aliases() {
+        for search in [
+            "",
+            "better",
+            "Better Folders",
+            "bf",
+            "SIDEBAR",
+            "server folders",
+            "folder side",
+        ] {
             assert!(shown(&PLUGIN, true, search, SHOW_ALL, &[]), "{search}");
         }
         for search in ["bfx", "folders better", "Servers"] {
@@ -3145,7 +3230,7 @@ mod tests {
 
     #[test]
     fn status_and_tag_filter() {
-        let user = Plugin {
+        const USER: Plugin = Plugin {
             userplugin: true,
             ..PLUGIN
         };
@@ -3154,7 +3239,7 @@ mod tests {
         assert!(shown(&PLUGIN, false, "", SHOW_DISABLED, &[]));
         assert!(!shown(&PLUGIN, true, "", SHOW_DISABLED, &[]));
         assert!(!shown(&PLUGIN, true, "", SHOW_USERPLUGINS, &[]));
-        assert!(shown(&user, false, "", SHOW_USERPLUGINS, &[]));
+        assert!(shown(&USER, false, "", SHOW_USERPLUGINS, &[]));
         assert!(shown(&PLUGIN, true, "", SHOW_ALL, &["Servers"]));
         assert!(shown(&PLUGIN, true, "", SHOW_ALL, &["Servers", "Organisation"]));
         assert!(!shown(&PLUGIN, true, "", SHOW_ALL, &["Chat"]));

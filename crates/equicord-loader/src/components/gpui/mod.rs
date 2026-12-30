@@ -12,6 +12,8 @@ mod modal;
 mod mouse_layout;
 pub mod platform;
 mod scroll_offset;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod selectable;
 #[cfg(any(
     all(any(windows, target_os = "linux"), target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
@@ -87,7 +89,7 @@ mod surface_native_mouse;
     all(any(windows, target_os = "linux"), target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-mod surface_offset;
+pub(crate) mod surface_offset;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod surface_picture;
 #[cfg(any(
@@ -178,6 +180,13 @@ pub(crate) use scroll_offset::ScrollOffset;
 pub(crate) use widgets::MENU_SURFACE;
 pub(crate) use widgets::MenuMark;
 pub use widgets::{Choice, LAST_PRESS, slider_value};
+
+pub(crate) fn click_count() -> u32 {
+    LAST_PRESS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .map_or(1, |press| press.1)
+}
 
 #[repr(C, align(8))]
 pub struct Div([u8; 0x88]);
@@ -1538,6 +1547,10 @@ pub fn prepare(image: &Image) -> Result<(), String> {
         && let Some(controls) = CONTROLS.get()
     {
         artwork::ready(controls.builders.allocate);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(child) = selectable::locate(image) {
+            let _ = selectable::CHILD.set(child);
+        }
         #[cfg(any(
             all(windows, target_arch = "aarch64"),
             all(target_os = "macos", target_arch = "x86_64")
@@ -1873,6 +1886,12 @@ pub(super) fn observe_composer_expression(window: *mut c_void) {
         Gpui::rendered_view_id(window),
     );
 }
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(crate) use surface_refs::composer_focused;
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(crate) use surface_transition::animate_text_color;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn composer_controls_pinned() -> bool {

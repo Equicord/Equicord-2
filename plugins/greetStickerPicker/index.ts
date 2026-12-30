@@ -74,28 +74,24 @@ function pickGreeting(channelId: string, messageId: string) {
     closePicker();
     let multi = !!settings.store.unholyMultiGreetEnabled;
     let choices = readConfiguredChoices().filter(id => welcome.some(s => s.value === id)).slice(0, 3);
-    let single = choices[0] ?? DEFAULT_WELCOME_STICKER_ID;
     let sending = false;
     const body = (): Equicord.UiNode => {
         const children: Equicord.UiNode[] = [
             { type: "tabs", active: settings.store.greetMode, action: "mode", items: [
                 { id: "Greet", label: "Greet" }, { id: "Message", label: "Normal message" },
             ] },
+            ...welcome.map(({ value, label }) => ({
+                type: "button" as const, id: "greet-" + value, action: "greet-" + value, label: label.split(" ")[0], disabled: sending,
+            })),
             { type: "switch", id: "multi", label: "Unholy Multi-Greet", value: multi, action: "multi" },
         ];
         if (multi) {
             for (const { value, label } of welcome) {
                 const checked = choices.includes(value);
-                children.push({ type: "switch", id: value, label, value: checked, disabled: !checked && choices.length >= 3, action: value });
+                children.push({ type: "switch", id: value, label: label.split(" ")[0], value: checked, disabled: !checked && choices.length >= 3, action: value });
             }
-        } else {
-            children.push({ type: "select", id: "single", value: single, action: "single", options: welcome });
+            children.push({ type: "button", id: "send", action: "send", variant: "primary", label: "Send Greets", disabled: sending || !choices.length });
         }
-        const normal = settings.store.greetMode === "Message" || (multi && choices.length > 1);
-        children.push(
-            { type: "text", text: normal ? "Sends a normal reply and mentions the author." : "Sends a greeting reply." },
-            { type: "button", id: "send", action: "send", variant: "primary", label: sending ? "Sending…" : "Send sticker reply", disabled: sending || (multi && !choices.length) },
-        );
         return { type: "stack", gap: 8, children };
     };
     const modal: Equicord.CustomModalHandle = openModal({
@@ -104,17 +100,18 @@ function pickGreeting(channelId: string, messageId: string) {
             if (panel?.modal !== modal || sending) return;
             if (action === "mode" && (value === "Greet" || value === "Message")) settings.store.greetMode = value;
             else if (action === "multi" && typeof value === "boolean") settings.store.unholyMultiGreetEnabled = multi = value;
-            else if (action === "single" && typeof value === "string" && welcome.some(s => s.value === value)) single = value;
             else if (multi && welcome.some(s => s.value === action) && typeof value === "boolean") {
                 if (value && choices.length < 3 && !choices.includes(action)) choices.push(action);
                 if (!value) choices = choices.filter(id => id !== action);
                 settings.store.multiGreetChoices = choices.slice();
-            } else if (action === "send" && (!multi || choices.length)) {
+            } else {
+                const single = welcome.find(s => "greet-" + s.value === action);
+                if (!single && (action !== "send" || !multi || !choices.length)) return;
                 if (MessageStore.getMessage(channelId, messageId)?.deleted) return closePicker();
                 sending = true;
                 modal.update({ body: body() });
                 try {
-                    await sendStickers(channelId, multi ? choices : [single], messageId);
+                    await sendStickers(channelId, single ? [single.value] : choices, messageId);
                     if (panel?.modal === modal) closePicker();
                     return;
                 } catch {

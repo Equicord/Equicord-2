@@ -200,9 +200,12 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
     let owner = name.to_owned();
     host.set(
         "pickFiles",
-        Function::new(ctx.clone(), move |id: u32, accept: String, multiple: bool| {
-            host::pick_files(&owner, id, &accept, multiple);
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |id: u32, accept: String, multiple: bool, audio: bool| {
+                host::pick_files(&owner, id, &accept, multiple, audio);
+            },
+        )?,
     )?;
     let owner = name.to_owned();
     host.set(
@@ -430,10 +433,11 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
             host::style_op(&state, &owner, &op, &payload)
         })?,
     )?;
+    let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "userSettingsOp",
-        Function::new(ctx.clone(), |op: String, payload: String| {
-            host::user_settings_op(&op, &payload)
+        Function::new(ctx.clone(), move |op: String, payload: String| {
+            host::user_settings_op(&state, &owner, &op, &payload)
         })?,
     )?;
     let (owner, state) = (name.to_owned(), shared.clone());
@@ -765,6 +769,7 @@ impl Engine {
             description: leak(source.manifest["description"].as_str().unwrap_or("")),
             authors: source.authors,
             tags: source.tags,
+            search_terms: source.search_terms,
             restart_needed: source.manifest["requiresRestart"] == true,
             required: source.required,
             vencord: source.vencord,
@@ -1170,6 +1175,11 @@ impl Engine {
                     let _ = reply.try_send(verdict);
                 }
             }
+            Task::LocalActivity { id, activity } => {
+                crate::plugin_api::local_activity::update(id, activity, |data| {
+                    self.before("equicord:local-activity", data, Instant::now() + super::BEFORE_LIMIT)
+                });
+            }
             Task::After { event, data } => {
                 for index in self.listeners("after", &event) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
@@ -1352,6 +1362,7 @@ impl Engine {
                     });
                 }
             }
+            Task::UserSettingsLoaded(result) => host::finish_user_settings(&self.shared, result),
             Task::Settled { plugin, id, json } => {
                 let is_file = serde_json::from_str::<Value>(&json)
                     .ok()

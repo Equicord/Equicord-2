@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::api::SharedString;
 use crate::components::gpui;
 use crate::plugin_api::extensions;
+use crate::plugin_api::message_accessories::CustomTimestamp;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Image, Slots, Survivors, choose};
@@ -12,7 +13,7 @@ use crate::utils::ops::{Op, Target};
 use crate::utils::sys::is_plausible_ptr;
 
 use super::native_accessories::runtime::decorations_box;
-use super::{HEADER_DECORATIONS, RENDERING_ROW, RowKind, header_decorations, rendered_channel};
+use super::{HEADER_DECORATIONS, HeaderDecorations, RENDERING_ROW, RowKind, header_decorations, rendered_channel};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderTarget {
@@ -183,10 +184,62 @@ pub fn locate(image: &Image) -> Result<HeaderTarget, String> {
     })
 }
 
+fn timeout_builder(image: &Image, header: &HeaderTarget) -> Result<usize, String> {
+    let builders =
+        crate::patches::locate::functions_referencing(image, b"GUILD_COMMUNICATION_DISABLED_ICON_TOOLTIP_BODY");
+    let (_, end) = image
+        .function_bounds(header.assembler)
+        .ok_or("message header bounds missing")?;
+    let id = Value::Loaded {
+        from: Holder::Loaded {
+            from: flow::Root::Argument(1),
+            offset: header.message as i64,
+        },
+        offset: 0,
+        size: 8,
+    };
+    let mut calls = Vec::new();
+    flow::walk::<()>(image, header.assembler, end, |ins, state| {
+        if let Op::Call(target) = ins.op
+            && let Some(builder) = called(image, target)
+            && builders.contains(&builder)
+            && state.argument(0) == id
+            && let Value::Loaded {
+                from: Holder::Argument(1),
+                offset,
+                size: 8,
+            } = state.argument(1)
+        {
+            calls.push((builder, offset));
+        }
+        ControlFlow::Continue(())
+    });
+    let [first, second] = calls[..] else {
+        return Err(format!("expected two timeout icon calls, found {}", calls.len()));
+    };
+    if first != second {
+        return Err("timeout icon calls differ between message layouts".into());
+    }
+    crate::utils::arguments::forwards(image, first.0, 2).map_err(|error| error.describe("timeout icon"))?;
+    Ok(first.0)
+}
+
+static TIMEOUT_ICON: AtomicUsize = AtomicUsize::new(0);
 static TIME_BUILDER: AtomicUsize = AtomicUsize::new(0);
+static TIME_LABEL: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
+    static TIMEOUT: std::cell::Cell<Option<HeaderDecorations>> = const { std::cell::Cell::new(None) };
     static REPLACED_TIME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TIME_DETAILS: std::cell::Cell<Option<CustomTimestamp>> = const { std::cell::Cell::new(None) };
+}
+
+struct PreviousTime(Option<CustomTimestamp>);
+
+impl Drop for PreviousTime {
+    fn drop(&mut self) {
+        TIME_DETAILS.set(self.0.take());
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -258,7 +311,7 @@ unsafe fn substitute_time(
     // (or dropping it on unwind), so `replacement` transfers ownership and must not be released here.
     let label = replacement.as_ref().map_or(text, std::ptr::from_ref);
     let result = call(label);
-    if replaced {
+    if replaced && message != 0 {
         REPLACED_TIME.set(message);
     }
     result
@@ -267,22 +320,89 @@ unsafe fn substitute_time(
 extern "C-unwind" fn build_time(out: usize, id: usize, len: usize, attrs: usize, text: *const SharedString) -> usize {
     let target = TIME_BUILDER.load(Ordering::Acquire);
     let (channel, message) = RENDERING_ROW.get();
-    let replacement = std::panic::catch_unwind(|| {
-        (message != 0
+    let (replacement, details) = std::panic::catch_unwind(|| {
+        let time = (message != 0
             && gpui::is_ready()
             && crate::api::settings_model::get_or("plugins.CustomTimestamps.enabled", false))
         .then(|| crate::plugin_api::message_accessories::custom_timestamp(channel, message))
-        .flatten()
-        .and_then(|value| SharedString::try_owned(&value))
+        .flatten()?;
+        Some((SharedString::try_owned(&time.text)?, time))
     })
     .ok()
-    .flatten();
+    .flatten()
+    .unzip();
+    let _previous = PreviousTime(TIME_DETAILS.replace(details));
     // SAFETY: `text` is an owned SharedString moved from the caller, and `target` consumes `label` by value.
     unsafe {
         substitute_time(text, replacement, message, SharedString::release, |label| {
             call_time_builder(target, out, id, len, attrs, label)
         })
     }
+}
+
+extern "C-unwind" fn time_label(node: usize, label: *const SharedString) -> usize {
+    let target = TIME_LABEL.load(Ordering::Acquire);
+    // SAFETY: the checked label call consumes the element and an owned SharedString by pointer.
+    let set: extern "C-unwind" fn(usize, *const SharedString) -> usize = unsafe { std::mem::transmute(target) };
+    let Some(time) = TIME_DETAILS.take() else {
+        return set(node, label);
+    };
+    let replacement = SharedString::try_owned(&time.aria_label);
+    // SAFETY: the setter returns the same Leyline element type accepted by the tooltip builder.
+    unsafe {
+        let item = substitute_time(label, replacement, 0, SharedString::release, |text| set(node, text));
+        crate::plugin_api::member_list_decorators::rows::with_tooltip(item, &time.tooltip)
+    }
+}
+
+fn timestamp_label_call(image: &Image, builder: usize) -> Result<(usize, usize), String> {
+    let (_, end) = image
+        .function_bounds(builder)
+        .ok_or("message time builder bounds missing")?;
+    let mut copies = Vec::new();
+    flow::walk_with_output::<()>(image, builder, end, |ins, state| {
+        if let Op::Call(target) = ins.op
+            && let Some(target) = called(image, target)
+            && let Value::Returned(Some(node)) = state.argument(0)
+            && let Value::Stack(text) = state.argument(1)
+            && state.pointee(Value::Stack(text + 16))
+                == (Value::Loaded {
+                    from: Holder::Argument(3),
+                    offset: 16,
+                    size: 8,
+                })
+        {
+            copies.push((ins.at, target, node));
+        }
+        ControlFlow::Continue(())
+    });
+    let [(site, setter, _), (_, visible, input)] = copies[..] else {
+        return Err("message time label and text calls missing".into());
+    };
+    if setter != input || setter == visible {
+        return Err("message time label does not feed the text builder".into());
+    }
+    let key = b"PREVIEW_CONTROLS_LABEL";
+    let first = usize::from(!image.arm64);
+    let shared = crate::patches::locate::functions_referencing(image, key).into_iter().any(|start| {
+        let Some((_, end)) = image.function_bounds(start) else { return false };
+        let mut localized = false;
+        flow::walk(image, start, end, |ins, state| {
+            if let Op::Call(target) = ins.op {
+                if localized && called(image, target) == Some(setter) {
+                    return ControlFlow::Break(());
+                }
+                localized = matches!(state.argument(first), Value::Address(id) if image.read(id, key.len()) == Some(key))
+                    && state.argument(first + 1) == Value::Constant(key.len() as u64);
+            }
+            ControlFlow::Continue(())
+        }).is_some()
+    });
+    if !shared {
+        return Err("message time setter differs from the preview accessibility label setter".into());
+    }
+    crate::utils::arguments::forwards(image, setter, 2).map_err(|error| error.describe("message time label"))?;
+    Ok((site, setter))
 }
 
 fn timestamp_calls(image: &Image) -> Result<([usize; 2], usize), String> {
@@ -426,66 +546,126 @@ unsafe fn decorate_row(nodes: *mut usize, compact: bool) {
     }
 }
 
+struct PreviousTimeout(Option<HeaderDecorations>);
+
+impl Drop for PreviousTimeout {
+    fn drop(&mut self) {
+        TIMEOUT.set(self.0.take());
+    }
+}
+
+impl HeaderDecorations {
+    fn take_timeout(&mut self) -> Option<Self> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.owner == "ShowTimeoutDuration")?;
+        Some(Self {
+            row: self.row,
+            entries: vec![self.entries.remove(index)],
+        })
+    }
+}
+
+extern "C-unwind" fn timeout_icon(message: u64, context: usize) -> usize {
+    // SAFETY: both header layouts pass the message id and context to the checked icon builder.
+    let original: extern "C-unwind" fn(u64, usize) -> usize =
+        unsafe { std::mem::transmute(TIMEOUT_ICON.load(Ordering::Acquire)) };
+    let icon = original(message, context);
+    let Some(timeout) = TIMEOUT.take() else {
+        return icon;
+    };
+    if timeout.row.message != message || icon == 0 {
+        TIMEOUT.set(Some(timeout));
+        return icon;
+    }
+    let [entry] = timeout.entries.as_slice() else {
+        return icon;
+    };
+    let node = &entry.meta["node"];
+    let Some(text) = node["tooltip"].as_str() else {
+        return icon;
+    };
+    // SAFETY: the tooltip setter and header box each take ownership of the preceding Leyline node.
+    unsafe {
+        let icon = crate::plugin_api::member_list_decorators::rows::with_tooltip(icon, text);
+        if node["text"].as_str().is_some_and(|s| !s.is_empty())
+            && let Some(target) = TARGET.get()
+        {
+            return decorated_node(target, icon, timeout).unwrap_or(icon);
+        }
+        icon
+    }
+}
+
 extern "C-unwind" fn assemble(header: usize, parts: *mut u8) -> usize {
     // SAFETY: the trampoline is stored before the entry is patched.
     let original: Assemble = unsafe { std::mem::transmute(ASSEMBLE.load(Ordering::Acquire)) };
+    let _previous = PreviousTimeout(TIMEOUT.take());
     if let Some(target) = TARGET.get()
         && gpui::is_ready()
         && extensions::has_visible_slot(RowKind::Decoration.slot())
     {
         // SAFETY: the locator decoded these parts offsets from this build's builder and assembler.
-        unsafe { decorate(target, parts) };
+        TIMEOUT.set(unsafe { decorate(target, parts) });
     }
     original(header, parts)
 }
 
-unsafe fn decorate(target: &HeaderTarget, parts: *mut u8) {
+unsafe fn decorate(target: &HeaderTarget, parts: *mut u8) -> Option<HeaderDecorations> {
     // SAFETY: the parts struct is live for the assembler call and holds these pointer words.
     let word = |offset: usize| unsafe { parts.add(offset).cast::<usize>().read() };
     let (flag, id) = (word(target.compact), word(target.message));
     if !is_plausible_ptr(flag) || !is_plausible_ptr(id) {
-        return;
+        return None;
     }
     // SAFETY: both point into the builder's frame, a bool and the message id it formatted.
     let (compact, message) = unsafe { (*(flag as *const u8) != 0, *(id as *const u64)) };
-    let Some(channel) = rendered_channel(message) else {
-        return;
-    };
+    let channel = rendered_channel(message)?;
     // SAFETY: the locator decoded this slot of the live parts.
     unsafe {
         let slot = parts.add(if compact { target.compact_slot } else { target.tag });
-        place(target, slot.cast(), channel, message, compact);
+        place(target, slot.cast(), channel, message, compact)
     }
 }
 
-unsafe fn place(target: &HeaderTarget, slot: *mut usize, channel: u64, message: u64, compact: bool) {
+unsafe fn place(
+    target: &HeaderTarget,
+    slot: *mut usize,
+    channel: u64,
+    message: u64,
+    compact: bool,
+) -> Option<HeaderDecorations> {
     let replaced = REPLACED_TIME.take() == message;
-    let Some(mut decorations) = header_decorations(channel, message, compact) else {
-        return;
-    };
-    if replaced
-        && let Some(entry) = decorations
-            .entries
-            .iter_mut()
-            .find(|entry| entry.owner == "CustomTimestamps")
-        && let Some(children) = entry.meta["node"]["children"].as_array_mut()
-    {
-        children.retain(|child| child["id"] != "custom-time");
+    let mut decorations = header_decorations(channel, message, compact)?;
+    if replaced {
+        decorations.entries.retain(|entry| entry.owner != "CustomTimestamps");
+    }
+    let timeout = decorations.take_timeout();
+    if decorations.entries.is_empty() {
+        return timeout;
     }
     // SAFETY: the slot is an `Option<Node>` the native caller consumes. Its old node moves into the box
     // and the box takes its place, so the native side still owns exactly one node there.
     unsafe {
+        if let Some(node) = decorated_node(target, slot.read(), decorations) {
+            slot.write(node);
+        }
+    }
+    timeout
+}
+
+unsafe fn decorated_node(target: &HeaderTarget, child: usize, decorations: HeaderDecorations) -> Option<usize> {
+    // SAFETY: installation checks the style and append signatures before either header hook runs.
+    unsafe {
         let append: Append = std::mem::transmute(target.append);
-        let built = decorations_box(decorations, |node| {
+        decorations_box(decorations, |node| {
             let node = target
                 .styles
                 .iter()
                 .fold(node, |node, &style| std::mem::transmute::<usize, Style>(style)(node));
-            append(node, slot.read())
-        });
-        if let Some(node) = built {
-            slot.write(node);
-        }
+            append(node, child)
+        })
     }
 }
 
@@ -505,6 +685,7 @@ pub(super) fn install(image: &Image) -> Result<(), String> {
         forwards(image, function, count).map_err(|refusal| refusal.describe("message header"))?;
     }
     let assembler = target.assembler;
+    let timeout = timeout_builder(image, &target);
     TARGET
         .set(target)
         .map_err(|_| "message header already prepared".to_owned())?;
@@ -518,17 +699,29 @@ pub(super) fn install(image: &Image) -> Result<(), String> {
         ]
     };
     std::mem::forget(hooks);
+    match timeout.and_then(|builder| {
+        // SAFETY: timeout_builder checked both call sites and the two arguments passed through the trampoline.
+        unsafe { Hook::install(builder, timeout_icon as *const () as usize, &TIMEOUT_ICON) }
+    }) {
+        Ok(hook) => std::mem::forget(hook),
+        Err(error) => crate::log(&format!("ShowTimeoutDuration: {error}")),
+    }
     HEADER_DECORATIONS.store(true, Ordering::Release);
     #[cfg(target_arch = "x86_64")]
     let time_entry = build_time;
     if let Err(error) = timestamp_calls(image).and_then(|(sites, builder)| {
+        let label = timestamp_label_call(image, builder);
         for site in sites {
             crate::utils::hook::replace_direct_call(image, site, builder, time_entry as *const () as usize, || {
                 TIME_BUILDER.store(builder, Ordering::Release);
                 Ok(())
             })?;
         }
-        Ok(())
+        let (site, setter) = label?;
+        crate::utils::hook::replace_direct_call(image, site, setter, time_label as *const () as usize, || {
+            TIME_LABEL.store(setter, Ordering::Release);
+            Ok(())
+        })
     }) {
         crate::log(&format!("CustomTimestamps: {error}"));
     }
@@ -572,6 +765,78 @@ mod tests {
                 len,
             ])
         }
+    }
+
+    #[test]
+    fn only_the_matching_native_icon_consumes_the_timeout() {
+        extern "C-unwind" fn icon(message: u64, context: usize) -> usize {
+            message as usize + context
+        }
+
+        let mut decorations = HeaderDecorations {
+            row: super::super::RowIds {
+                channel: 1,
+                message: 2,
+                author: 3,
+            },
+            entries: ["Other", "ShowTimeoutDuration"]
+                .map(|owner| extensions::ExtensionEntry {
+                    slot: "message_decoration".into(),
+                    target: String::new(),
+                    id: "test".into(),
+                    owner: owner.into(),
+                    meta: serde_json::json!({"node":{"text":"","tooltip":"alex has 4s remaining in timeout."}}),
+                    hidden: false,
+                })
+                .into(),
+        };
+        let original = TIMEOUT_ICON.swap(icon as *const () as usize, Ordering::AcqRel);
+        let _outer = PreviousTimeout(TIMEOUT.replace(decorations.take_timeout()));
+        assert!(decorations.take_timeout().is_none());
+        assert_eq!(decorations.entries.len(), 1);
+        assert_eq!(decorations.entries[0].owner, "Other");
+        {
+            let _inner = PreviousTimeout(TIMEOUT.take());
+            assert_eq!(timeout_icon(2, 10), 12);
+        }
+        assert_eq!(timeout_icon(7, 10), 17);
+        let pending = TIMEOUT.take().unwrap();
+        assert_eq!(pending.row, decorations.row);
+        TIMEOUT.set(Some(pending));
+        assert_eq!(timeout_icon(2, 10), 12);
+        assert!(TIMEOUT.take().is_none());
+        TIMEOUT_ICON.store(original, Ordering::Release);
+    }
+
+    #[test]
+    fn time_label_uses_the_accessible_format_once_and_restores_the_outer_render() {
+        extern "C-unwind" fn read_label(node: usize, text: *const SharedString) -> usize {
+            // SAFETY: the test passes a live inline or static string for this call.
+            let bytes = unsafe { SharedString::bytes_at(text.cast(), 64) }.unwrap();
+            assert_eq!(bytes, [b"November".as_slice(), b"11:30", b"October"][node]);
+            node
+        }
+
+        let original = TIME_LABEL.swap(read_label as *const () as usize, Ordering::AcqRel);
+        let label = SharedString::new("11:30");
+        let _outer = PreviousTime(TIME_DETAILS.replace(Some(CustomTimestamp {
+            text: "11:30".into(),
+            aria_label: "October".into(),
+            tooltip: String::new(),
+        })));
+        REPLACED_TIME.set(42);
+        {
+            let _inner = PreviousTime(TIME_DETAILS.replace(Some(CustomTimestamp {
+                text: "11:30".into(),
+                aria_label: "November".into(),
+                tooltip: String::new(),
+            })));
+            assert_eq!(time_label(0, &label), 0);
+            assert_eq!(time_label(1, &label), 1);
+        }
+        assert_eq!(time_label(2, &label), 2);
+        assert_eq!(REPLACED_TIME.take(), 42);
+        TIME_LABEL.store(original, Ordering::Release);
     }
 
     #[test]
@@ -693,9 +958,18 @@ mod tests {
                     .unwrap_or_else(|refusal| panic!("{fixture}: {}", refusal.describe("message header")));
             }
             let mut pins = Pins::open(&image, "message_header");
+            let timeout = timeout_builder(&image, &found).unwrap_or_else(|error| panic!("{fixture}: {error}"));
+            pins.address("timeout_icon", timeout);
+            let mut wrong_id = found.clone();
+            wrong_id.message = wrong_id.tag;
+            assert!(timeout_builder(&image, &wrong_id).is_err());
             let (sites, builder) = timestamp_calls(&image).unwrap_or_else(|error| panic!("{fixture}: {error}"));
             pins.list("time_calls", sites.map(|site| Address(site - image.base)));
             pins.address("time_builder", builder);
+            let (label_call, label_setter) =
+                timestamp_label_call(&image, builder).unwrap_or_else(|error| panic!("{fixture}: {error}"));
+            pins.address("time_label_call", label_call);
+            pins.address("time_label_setter", label_setter);
             pins.pin("assembler", Address(found.assembler - image.base));
             pins.pin("cozy_layout", Address(cozy - image.base));
             pins.pin("compact_layout", Address(compact - image.base));

@@ -458,6 +458,13 @@ async function loadPicker(request: number): Promise<void> {
     }
 
     const limit = pickerTrending ? 50 : 100;
+    if (term) {
+        void fetchSuggestions(term, primary).then(items => {
+            if (!active || request !== pickerRequest) return;
+            pickerSuggestions = items;
+            publishPicker();
+        });
+    }
     const settled = await Promise.allSettled(chosen.map(provider => searchProvider(provider, term, limit)));
     if (!active || request !== pickerRequest) return;
     for (const [index, page] of settled.entries()) {
@@ -471,13 +478,6 @@ async function loadPicker(request: number): Promise<void> {
         pickerMode = settled.some(page => page.reason instanceof KlipyRateLimited) ? "rate-limited" : "error";
     }
     publishPicker();
-
-    if (term && pickerItems.length) {
-        const items = await fetchSuggestions(term, primary);
-        if (!active || request !== pickerRequest) return;
-        pickerSuggestions = items;
-        publishPicker();
-    }
 }
 
 async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {

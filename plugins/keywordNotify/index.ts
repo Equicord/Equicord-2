@@ -1,5 +1,4 @@
 import { updateMessage } from "@api/MessageUpdater";
-import { showNotification } from "@api/Notifications";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, MessageStore, UserStore } from "@api/Stores";
@@ -201,10 +200,6 @@ function processIncomingMessage(data: Record<string, any>, history?: { entries: 
             });
             if (history) return data;
             saveLog(logs);
-            showNotification({
-                title: `Keyword match from ${author}`,
-                body: match.slice(0, 180) || "(embed match)",
-            });
         }
     }
     return data;

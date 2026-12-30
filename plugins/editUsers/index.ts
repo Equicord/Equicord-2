@@ -395,14 +395,14 @@ function syncNativeOverrides(): void {
     const users = settings.plain.users ?? {};
     const colors: Record<string, { color: string; overrideRoleColor: boolean; }> = {};
     const banners: Record<string, string> = {};
-    const images: Record<string, { avatar?: string; decoration?: string }> = {};
+    const images: Record<string, { avatar?: string; decoration?: string; preferServer: boolean; }> = {};
     for (const [userId, ov] of Object.entries(users)) {
         if (!ov || typeof ov !== "object") continue;
         const preferServer = hasFlag(ov.flags, OverrideFlags.KeepServerAvatar)
             && !hasFlag(ov.flags, OverrideFlags.DisableServerAvatars) && !hasFlag(ov.flags, OverrideFlags.UseDefaultAvatar);
-        const avatar = preferServer ? undefined : avatarOverride(userId, ov);
+        const avatar = avatarOverride(userId, ov);
         const decoration = getDecorationPreviewUrl(ov.decoration);
-        if (avatar || decoration) images[userId] = { avatar, decoration };
+        if (avatar || decoration) images[userId] = { avatar, decoration, preferServer };
         if (typeof ov.usernameColor === "string" && /^[0-9a-f]{6}$/i.test(ov.usernameColor)) {
             colors[userId] = {
                 color: ov.usernameColor.toLowerCase(),

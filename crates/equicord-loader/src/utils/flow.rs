@@ -657,56 +657,37 @@ enum OutlinedHint {
 /// Fast raw-word pre-check for `outlined()`: classifies whether `at` starts an arm64 straight run
 /// ending in `ret` or a direct `b` within `OUTLINED_LENGTH` instructions, and whether it touches `adr`/`adrp`.
 #[inline]
-fn outlined_hint(image: &Image, mut at: usize, depth: u8) -> OutlinedHint {
-    let mut has_addr = false;
-    for _ in 0..depth {
-        let len = (at.saturating_add(4 * OUTLINED_LENGTH))
-            .min(image.base.saturating_add(image.size))
-            .saturating_sub(at);
-        let Some(bytes) = image.read(at, len) else {
-            return OutlinedHint::None;
-        };
-        let mut tail = None;
-        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            let w = u32::from_le_bytes(*chunk);
-            if w & 0x1F00_0000 == 0x1000_0000 {
-                has_addr = true;
-                continue;
-            }
-            if w & 0xFC00_0000 == 0x1400_0000 {
-                let pc = at + i * 4;
-                let imm = (((w as i32) << 6) >> 6) as isize * 4;
-                tail = Some(pc.wrapping_add(imm as usize));
-                break;
-            }
-            if w & 0xFFFF_FC1F == 0xD65F_0000 || w == 0xD65F_0BFF || w == 0xD65F_0FFF {
-                return if has_addr {
-                    OutlinedHint::MayTouchAddress
-                } else {
-                    OutlinedHint::NoAddress
-                };
-            }
-            if w & 0xFC00_0000 == 0x9400_0000
-                || w & 0xFF00_0010 == 0x5400_0000
-                || w & 0x7E00_0000 == 0x3400_0000
-                || w & 0x7E00_0000 == 0x3600_0000
-                || w & 0xFE00_0000 == 0xD600_0000
-                || w & 0xFFE0_001F == 0xD420_0000
-                || w & 0xFFFF_0000 == 0x0000_0000
-            {
-                return OutlinedHint::None;
-            }
+fn outlined_hint(image: &Image, at: usize) -> OutlinedHint {
+    let len = (at.saturating_add(4 * OUTLINED_LENGTH))
+        .min(image.base.saturating_add(image.size))
+        .saturating_sub(at);
+    let Some(bytes) = image.read(at, len) else {
+        return OutlinedHint::None;
+    };
+    let mut hint = OutlinedHint::NoAddress;
+    for chunk in bytes.as_chunks::<4>().0 {
+        let w = u32::from_le_bytes(*chunk);
+        if w & 0x1F00_0000 == 0x1000_0000 {
+            hint = OutlinedHint::MayTouchAddress;
         }
-        let Some(next) = tail else {
+        if w & 0xFC00_0000 == 0x1400_0000 {
+            return OutlinedHint::MayTouchAddress;
+        }
+        if w & 0xFFFF_FC1F == 0xD65F_0000 || w == 0xD65F_0BFF || w == 0xD65F_0FFF {
+            return hint;
+        }
+        if w & 0xFC00_0000 == 0x9400_0000
+            || w & 0xFF00_0010 == 0x5400_0000
+            || w & 0x7E00_0000 == 0x3400_0000
+            || w & 0x7E00_0000 == 0x3600_0000
+            || w & 0xFE00_0000 == 0xD600_0000
+            || w & 0xFFE0_001F == 0xD420_0000
+            || w & 0xFFFF_0000 == 0x0000_0000
+        {
             return OutlinedHint::None;
-        };
-        at = next;
+        }
     }
-    if has_addr {
-        OutlinedHint::MayTouchAddress
-    } else {
-        OutlinedHint::NoAddress
-    }
+    OutlinedHint::None
 }
 
 /// The instructions an arm64 `bl` runs when its callee is a short straight run that ends in `ret` or a tail `b`,
@@ -716,7 +697,7 @@ fn outlined(image: &Image, insn: &Insn, depth: u8) -> Option<Vec<Insn>> {
     let Op::Call(Target::Direct(at)) = insn.op else {
         return None;
     };
-    if depth == 0 || !image.arm64 || outlined_hint(image, at, depth) == OutlinedHint::None {
+    if depth == 0 || !image.arm64 || outlined_hint(image, at) == OutlinedHint::None {
         return None;
     }
     let mut run = ops::code(image, at, (at + 4 * OUTLINED_LENGTH).min(image.base + image.size));
@@ -1095,7 +1076,7 @@ fn collect_arm64_fast(image: &Image, start: usize, end: usize, accessed: bool) -
         if !probes {
             match insn.op {
                 Op::Call(Target::Direct(target)) => {
-                    match outlined_hint(image, target, OUTLINED_DEPTH) {
+                    match outlined_hint(image, target) {
                         OutlinedHint::MayTouchAddress => return None,
                         OutlinedHint::NoAddress if mask != 0 => return None,
                         OutlinedHint::NoAddress | OutlinedHint::None => {}
@@ -1821,6 +1802,16 @@ mod tests {
         let (_memory, x86) = image(&code, PE, false);
         let seen = states(&x86);
         assert_eq!(seen[1].1.value(Reg(0)), Value::Returned(Some(x86.base + CODE + 7)));
+    }
+
+    #[test]
+    fn an_outlined_tail_call_keeps_the_final_callee() {
+        let code = words(&[0x9400_0002, 0xd65f_03c0, 0x1400_0001, 0x9400_0001, 0xd65f_03c0]);
+        let (_memory, arm) = image(&code, &[], true);
+        assert_eq!(
+            states(&arm)[1].1.value(Reg(0)),
+            Value::Returned(Some(arm.base + CODE + 12))
+        );
     }
 
     #[test]

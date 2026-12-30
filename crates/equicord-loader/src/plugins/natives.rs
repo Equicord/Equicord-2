@@ -873,8 +873,13 @@ mod tests {
     #[test]
     fn magnet_links_require_a_valid_info_hash() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
-        assert!(super::is_magnet_link(&format!("magnet:?xt=urn:btih:{hash}&tr=udp://example.org")));
-        assert!(super::is_magnet_link(&format!("magnet:?xt=urn:btmh:1220{}", "ab".repeat(32))));
+        assert!(super::is_magnet_link(&format!(
+            "magnet:?xt=urn:btih:{hash}&tr=udp://example.org"
+        )));
+        assert!(super::is_magnet_link(&format!(
+            "magnet:?xt=urn:btmh:1220{}",
+            "ab".repeat(32)
+        )));
         assert!(!super::is_magnet_link("magnet:?xt=urn:btih:short"));
         assert!(!super::is_magnet_link(&format!("file:?xt=urn:btih:{hash}")));
         assert!(!super::is_magnet_link(&format!("magnet:?xt=urn:btih:{hash}&dn=<bad>")));

@@ -5,7 +5,7 @@ use super::engine::Engine;
 use super::*;
 
 use crate::api::settings_model::tests::LOCK;
-use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
+use twox_hash::XxHash64;
 
 struct Rig {
     engine: Engine,
@@ -2774,7 +2774,7 @@ fn bundled_plugins_cache_unused_migrations_and_execute_real_ones() {
 fn a_meta_entry_keyed_by_the_plugin_code_alone_is_not_used() {
     let mut rig = Rig::new();
     rig.loaded.push("TestMeta".to_owned());
-    let code_only = fnv1a_64(FNV1A_64_OFFSET, meta_code(4).as_bytes());
+    let code_only = XxHash64::oneshot(0, meta_code(4).as_bytes());
     let mut cache = BTreeMap::from([(
         "TestMeta".to_owned(),
         MetaEntry {
@@ -20921,7 +20921,10 @@ fn gif_collections_move_and_send_the_selected_gif_from_the_picker() {
         assert_eq!(stored[key]["video"], true);
         assert_eq!(stored[key]["animated"], true);
     }
-    assert_eq!(stored["collections"][1]["gifs"][0]["thumbnail"], "https://example.org/poster.png");
+    assert_eq!(
+        stored["collections"][1]["gifs"][0]["thumbnail"],
+        "https://example.org/poster.png"
+    );
     assert_eq!(stored["collections"][0]["gifs"], json!([]));
     assert_eq!(stored["collections"][1]["gifs"][0]["src"], "https://example.org/a.mp4");
     settings_model::set("plugins.GifPaste.enabled", true);
@@ -21689,7 +21692,8 @@ fn batch8_content_warning_ghosted_drafts_and_collections_plugins() {
         );
     }
     settings_model::set("plugins.ContentWarning.onClick", false);
-    rig.engine.handle(Task::Setting("plugins.ContentWarning.onClick".into()));
+    rig.engine
+        .handle(Task::Setting("plugins.ContentWarning.onClick".into()));
     let display = |s: &str| content_warning::display(11, || Some(s.to_owned()));
     assert!(matches!(
         display("huge spider ahead"),

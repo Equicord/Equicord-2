@@ -360,7 +360,6 @@ fn with_state<R>(f: impl FnOnce(&ClientState) -> R) -> Option<R> {
     guard.as_ref().map(f)
 }
 
-
 fn compact(value: &Value) -> Box<str> {
     serde_json::to_string(value)
         .unwrap_or_else(|_| "null".to_owned())
@@ -784,7 +783,9 @@ fn record_voice_state(state: &mut ClientState, vs: &Value, guild_id: Option<&str
     let channel_id = vs.get("channel_id").and_then(Value::as_str);
     if let Some(cid) = channel_id {
         // A READY snapshot only establishes when we first observed the connection.
-        let observed = state.voice_states.get(uid)
+        let observed = state
+            .voice_states
+            .get(uid)
             .filter(|(channel, _)| channel == cid)
             .and_then(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
             .and_then(|old| old["observed_since"].as_u64())
@@ -951,7 +952,9 @@ fn apply_reaction(event: &str, data: &Value, message: &mut Value, own: bool) -> 
     if add && message["reactions"].is_null() {
         message["reactions"] = json!([]);
     }
-    let Some(rows) = message["reactions"].as_array_mut() else { return false };
+    let Some(rows) = message["reactions"].as_array_mut() else {
+        return false;
+    };
     let index = rows.iter().position(|row| {
         let other = &row["emoji"];
         other["id"] == emoji["id"] && (!emoji["id"].is_null() || other["name"] == emoji["name"])
@@ -977,7 +980,9 @@ fn apply_reaction(event: &str, data: &Value, message: &mut Value, own: bool) -> 
     }
     let count = row["count"].as_u64().unwrap_or_default();
     let mut special = row["count_details"]["burst"].as_u64().unwrap_or_default();
-    let mut normal = row["count_details"]["normal"].as_u64().unwrap_or_else(|| count.saturating_sub(special));
+    let mut normal = row["count_details"]["normal"]
+        .as_u64()
+        .unwrap_or_else(|| count.saturating_sub(special));
     let selected = if burst { &mut special } else { &mut normal };
     if !add && *selected == 0 {
         return false;
@@ -1421,7 +1426,10 @@ pub fn ingest(event: &str, data_json: &str) {
                 .message(&data, own && data["type"].as_u64() != Some(46));
             record_message(state, &data);
         }
-        "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => {
+        "MESSAGE_REACTION_ADD"
+        | "MESSAGE_REACTION_REMOVE"
+        | "MESSAGE_REACTION_REMOVE_ALL"
+        | "MESSAGE_REACTION_REMOVE_EMOJI" => {
             let (Some(ch), Some(id)) = (data["channel_id"].as_str(), data["message_id"].as_str()) else {
                 return;
             };

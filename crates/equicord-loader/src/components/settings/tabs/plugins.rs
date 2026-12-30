@@ -1641,7 +1641,9 @@ fn render_extension_tree(
                 let mut rendered = render_extension_tree(g, next, placement, owner, id, child, child_context);
                 if overlap > 0. && index + 1 < children.len() && child["children"][0]["type"] == "avatar" {
                     let size = child["children"][0]["size"].as_f64().unwrap_or(20.) as f32;
-                    let holder = g.style(g.div(), |style| style.px::<1>(style.layout.size, (size - overlap).max(1.)));
+                    let holder = g.style(g.div(), |style| {
+                        style.px::<1>(style.layout.size, (size - overlap).max(1.))
+                    });
                     rendered = g.child(holder, rendered);
                 }
                 container = g.child(container, rendered);
@@ -1652,7 +1654,10 @@ fn render_extension_tree(
                     && let Some(tooltip) = node["tooltip"].as_str().filter(|s| !s.is_empty())
                     && let Some(place) = next()
                 {
-                    return g.child(container, g.cover_button_owned(place, token, tooltip, 0, ext_node_button));
+                    return g.child(
+                        container,
+                        g.cover_button_owned(place, token, tooltip, 0, ext_node_button),
+                    );
                 }
                 container = g.attach_left_click_owned(container, token, |token, _| ext_node_button(token));
             }

@@ -2078,7 +2078,8 @@ fn popover_bar(g: &Gpui, entries: &[ExtensionEntry], row: RowIds) -> Div {
         style.flex_shrink(0.0);
     });
     let mut width = 0.0;
-    let is_quick_reaction = |entry: &ExtensionEntry| entry.owner == "MoreQuickReactions" && entry.meta["reactionEmoji"] == true;
+    let is_quick_reaction =
+        |entry: &ExtensionEntry| entry.owner == "MoreQuickReactions" && entry.meta["reactionEmoji"] == true;
     let (reactions, actions): (Vec<_>, Vec<_>) = entries.iter().partition(|entry| is_quick_reaction(entry));
     for entry in reactions.iter().chain(actions.iter()).copied() {
         if actions.first().is_some_and(|first| std::ptr::eq(*first, entry)) && !reactions.is_empty()
@@ -2117,9 +2118,11 @@ fn popover_bar(g: &Gpui, entries: &[ExtensionEntry], row: RowIds) -> Div {
             .and_then(|url| url.strip_prefix("https://cdn.discordapp.com/emojis/"))
             .and_then(|path| path.strip_suffix(".png"))
             .and_then(|id| id.parse::<u64>().ok())
-            .and_then(|id| super::notifications::loaded_image(&format!(
-                "https://cdn.discordapp.com/emojis/{id}.png?size=96&quality=lossless"
-            )));
+            .and_then(|id| {
+                super::notifications::loaded_image(&format!(
+                    "https://cdn.discordapp.com/emojis/{id}.png?size=96&quality=lossless"
+                ))
+            });
         let mut button = match g.valid_icon(&entry.meta) {
             None if emoji.is_some() || entry.meta["reactionEmoji"] == true => {
                 let glyph = match emoji {

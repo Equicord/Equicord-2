@@ -100,7 +100,7 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
         },
         |r| {
             let props_first = r.bool()?;
-            let len = r.usize()?;
+            let len = r.count()?;
             let mut rows = Vec::with_capacity(len);
             for _ in 0..len {
                 rows.push(Row {

@@ -1813,10 +1813,7 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
                 w.code(tr.start);
                 w.code_slice(&tr.ends);
             }
-            w.usize(s.native_starts.len());
-            for &ns in &s.native_starts {
-                w.usize(ns);
-            }
+            w.code_slice(&s.native_starts);
             w.usize(s.bounds.len());
             for b in &s.bounds {
                 w.code(b.at);
@@ -1852,7 +1849,7 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
             let table_span = r.usize()?;
             let table_end = table.checked_add(table_span)?;
             let entry = r.usize()?;
-            let tr_len = r.usize()?;
+            let tr_len = r.count()?;
             let mut table_reads = Vec::with_capacity(tr_len);
             for _ in 0..tr_len {
                 table_reads.push(TableRead {
@@ -1860,12 +1857,8 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
                     ends: r.code_slice()?,
                 });
             }
-            let ns_len = r.usize()?;
-            let mut native_starts = Vec::with_capacity(ns_len);
-            for _ in 0..ns_len {
-                native_starts.push(r.usize()?);
-            }
-            let b_len = r.usize()?;
+            let native_starts = r.code_slice()?;
+            let b_len = r.count()?;
             let mut bounds = Vec::with_capacity(b_len);
             for _ in 0..b_len {
                 bounds.push(Bound {
@@ -1879,7 +1872,7 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
             let icon_table = r.addr()?;
             let icon_sites = r.code_slice()?;
             let icon_offset_sites = r.code_slice()?;
-            let ic_len = r.usize()?;
+            let ic_len = r.count()?;
             let mut out_icons = Vec::with_capacity(ic_len);
             for _ in 0..ic_len {
                 out_icons.push(u16::try_from(r.usize()?).ok()?);

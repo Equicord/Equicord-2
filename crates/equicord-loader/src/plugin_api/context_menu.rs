@@ -2740,7 +2740,7 @@ fn locate_role_callbacks(image: &Image, item_new: usize) -> Result<Vec<usize>, S
             }
         },
         |r| {
-            let len = r.usize()?;
+            let len = r.count()?;
             let mut out = Vec::with_capacity(len);
             for _ in 0..len {
                 out.push(r.addr()?);

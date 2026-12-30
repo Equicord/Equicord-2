@@ -456,6 +456,7 @@ impl<'a> ResolvedWriter<'a> {
 /// Decodes a verified locator entry from the cache.
 pub struct ResolvedReader<'a> {
     image: &'a Image,
+    proofs: &'a [ResolvedProof],
     words: &'a [u64],
     bytes: &'a [u8],
 }
@@ -467,9 +468,17 @@ impl<'a> ResolvedReader<'a> {
         Some(first)
     }
 
+    fn address(&mut self, code: bool) -> Option<usize> {
+        let rva = u32::try_from(self.next_word()?).ok()?;
+        self.proofs.iter().find(|proof| match **proof {
+            ResolvedProof::Bytes { in_code, rva: at, .. } => in_code == code && at == rva,
+            ResolvedProof::Pointer { rva: at, .. } => !code && at == rva,
+        })?;
+        self.image.base.checked_add(rva as usize)
+    }
+
     pub fn code(&mut self) -> Option<usize> {
-        let rva = usize::try_from(self.next_word()?).ok()?;
-        self.image.base.checked_add(rva)
+        self.address(true)
     }
 
     pub fn opt_code(&mut self) -> Option<Option<usize>> {
@@ -480,11 +489,13 @@ impl<'a> ResolvedReader<'a> {
         }
     }
 
+    pub fn count(&mut self) -> Option<usize> {
+        let len = self.usize()?;
+        (len <= self.words.len()).then_some(len)
+    }
+
     pub fn code_slice(&mut self) -> Option<Vec<usize>> {
-        let len = usize::try_from(self.next_word()?).ok()?;
-        if len > self.words.len() {
-            return None;
-        }
+        let len = self.count()?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.code()?);
@@ -493,12 +504,16 @@ impl<'a> ResolvedReader<'a> {
     }
 
     pub fn addr(&mut self) -> Option<usize> {
-        self.code()
+        self.address(false)
     }
 
     #[allow(dead_code)]
     pub fn opt_addr(&mut self) -> Option<Option<usize>> {
-        self.opt_code()
+        match self.next_word()? {
+            0 => Some(None),
+            1 => Some(Some(self.addr()?)),
+            _ => None,
+        }
     }
 
     pub fn usize(&mut self) -> Option<usize> {
@@ -1685,12 +1700,12 @@ impl Image {
         while !rest.is_empty() {
             let tag = take(&mut rest, 1)?[0];
             if tag == 16 {
+                let record = rest;
                 let raw_key = bytes(&mut rest)?;
                 let key = String::from_utf8(raw_key).map_err(|_| MalformedAnswers)?;
                 if key.is_empty() || known.len() + resolved.len() >= ANSWERS_MAX {
                     return Err(MalformedAnswers);
                 }
-                let fingerprint = int64(&mut rest)?;
                 let proof_count = int(&mut rest)? as usize;
                 if proof_count == 0 || proof_count > RESOLVED_PROOFS_MAX {
                     return Err(MalformedAnswers);
@@ -1744,7 +1759,8 @@ impl Image {
                     }
                     _ => return Err(MalformedAnswers),
                 };
-                if fingerprint == expected_fp
+                let checksum = XxHash64::oneshot(expected_fp, &record[..record.len() - rest.len()]);
+                if int64(&mut rest)? == checksum
                     && resolved
                         .insert(
                             key,
@@ -1908,8 +1924,8 @@ impl Image {
         resolved_used.sort_unstable_by_key(|&(k, _)| k);
         for (key, entry) in resolved_used {
             saved.push(16);
+            let start = saved.len();
             put(&mut saved, key.as_bytes());
-            saved.extend(fingerprint.to_le_bytes());
             saved.extend((entry.proofs.len() as u32).to_le_bytes());
             for proof in &entry.proofs {
                 match proof {
@@ -1943,6 +1959,7 @@ impl Image {
                     put(&mut saved, msg.as_bytes());
                 }
             }
+            saved.extend(XxHash64::oneshot(fingerprint, &saved[start..]).to_le_bytes());
         }
         for answer in answers.known.values_mut() {
             answer.saved = answer.used;
@@ -2178,7 +2195,7 @@ impl Image {
                     let Some(target) = self.base.checked_add(target_rva as usize) else {
                         return false;
                     };
-                    self.read_uint(addr, 8) == Some(target)
+                    (target_rva as usize) < self.size && self.read_uint(addr, 8) == Some(target)
                 }
             })
     }
@@ -2232,6 +2249,7 @@ impl Image {
                     ResolvedPayload::Ok { words, bytes } => {
                         let mut reader = ResolvedReader {
                             image: self,
+                            proofs: &entry.proofs,
                             words: &words,
                             bytes: &bytes,
                         };
@@ -5560,13 +5578,49 @@ mod tests {
         assert_eq!(stale_runs, 1);
         assert!(stale.snapshot().is_some());
 
-        // A mismatched loader fingerprint ignores resolved entries without failing restore.
         let mut other_loader = saved.clone();
-        // Header is 5 bytes magic + 1 byte tag(16) + 4 bytes key_len + 13 bytes key ("demo::missing") = offset 23.
-        other_loader[23] ^= 0x01;
+        *other_loader.last_mut().unwrap() ^= 1;
         let mut third = memory.clone();
         let rebuilt = loaded(&mut third);
         assert_eq!(rebuilt.restore(&other_loader), Ok(1));
+        let mut damaged = saved;
+        let offset = damaged.len() - 8 - 4 - 2 * 8;
+        damaged[offset] ^= 1;
+        assert_eq!(rebuilt.restore(&damaged), Ok(1));
+    }
+
+    #[test]
+    fn cached_code_sites_rebase_and_require_matching_proofs() {
+        let mut memory = amd64_image(0x2100);
+        let image = loaded(&mut memory);
+        image
+            .cached_locate(
+                "sites",
+                |sites: &Vec<usize>, w| w.code_slice(sites),
+                |r| r.code_slice(),
+                || Ok(vec![image.base + 0x1080, image.base + 0x1090]),
+            )
+            .unwrap();
+        let mut second = memory.clone();
+        let warm = loaded(&mut second);
+        assert_eq!(warm.restore(&image.snapshot().unwrap()), Ok(1));
+        let sites = warm
+            .cached_locate(
+                "sites",
+                |sites: &Vec<usize>, w| w.code_slice(sites),
+                |r| r.code_slice(),
+                || Err("cache miss".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(sites, [warm.base + 0x1080, warm.base + 0x1090]);
+        let mut reader = super::ResolvedReader {
+            image: &warm,
+            proofs: &[],
+            words: &[0x1080, u64::MAX],
+            bytes: &[],
+        };
+        assert_eq!(reader.code(), None);
+        assert_eq!(reader.count(), None);
     }
 
     #[test]

@@ -381,7 +381,7 @@ pub fn locate(image: &Image) -> Result<Vec<Targets>, String> {
             }
         },
         |r| {
-            let len = r.usize()?;
+            let len = r.count()?;
             let mut out = Vec::with_capacity(len);
             for _ in 0..len {
                 out.push(Targets {

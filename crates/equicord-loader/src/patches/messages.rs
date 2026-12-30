@@ -884,31 +884,14 @@ enum FlagKey {
 fn outbox(image: &Image) -> Result<(usize, usize, FlagKey, usize, usize), String> {
     image.cached_locate(
         "messages::outbox",
-        |(post_at, flag_at, key, channel, nonce), w| {
-            w.code(*post_at);
-            w.code(*flag_at);
-            match *key {
-                FlagKey::Index(index) => {
-                    w.usize(0);
-                    w.usize(usize::from(index));
-                }
-                FlagKey::Name(name) => {
-                    w.usize(1);
-                    w.addr(name);
-                }
-            }
-            w.usize(*channel);
-            w.usize(*nonce);
+        |&(post, flag, _, _, _), w| {
+            w.code(post);
+            w.proof_code(flag);
         },
         |r| {
-            let post_at = r.code()?;
-            let flag_at = r.code()?;
-            let key = match r.usize()? {
-                0 => FlagKey::Index(u8::try_from(r.usize()?).ok()?),
-                1 => FlagKey::Name(r.addr()?),
-                _ => return None,
-            };
-            Some((post_at, flag_at, key, r.usize()?, r.usize()?))
+            let post = r.code()?;
+            let bounds = image.function_bounds(post)?;
+            post_poll(image, bounds, &image.find(b"send_fail_100")).ok()
         },
         || outbox_uncached(image),
     )

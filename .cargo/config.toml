@@ -1,5 +1,5 @@
-[target.'cfg(target_os = "macos")']
-# Avoid post-link `strip` on macOS: Apple `strip` (and Homebrew binutils `strip`) drops
-# 8-byte alignment before LC_SYMTAB.stroff when nindirectsyms is odd, causing dyld to reject
-# the dylib on newer macOS releases (`mis-aligned LINKEDIT string pool`).
-rustflags = ["-C", "strip=none"]
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld"

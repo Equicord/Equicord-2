@@ -63,15 +63,19 @@ fn has_macho_adhoc_signature(path: &std::path::Path) -> bool {
     if u32::from_be_bytes([sb[0], sb[1], sb[2], sb[3]]) != CSMAGIC_EMBEDDED_SIGNATURE {
         return false;
     }
-    let count = (u32::from_be_bytes([sb[8], sb[9], sb[10], sb[11]]) as usize).min(32);
+    let length = u32::from_be_bytes([sb[4], sb[5], sb[6], sb[7]]) as u64;
+    let count = u32::from_be_bytes([sb[8], sb[9], sb[10], sb[11]]) as usize;
+    if count > 32 || length > datasize || length < 12 + count as u64 * 8 {
+        return false;
+    }
     let mut index = vec![0u8; count * 8];
     if file.read_exact(&mut index).is_err() {
         return false;
     }
-    for entry in index.chunks_exact(8) {
+    for entry in index.as_chunks::<8>().0 {
         let slot = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
         let blob_off = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]) as u64;
-        if slot != CSSLOT_CODEDIRECTORY || blob_off.saturating_add(16) > datasize {
+        if slot != CSSLOT_CODEDIRECTORY || blob_off < 12 + index.len() as u64 || blob_off + 16 > length {
             continue;
         }
         if file.seek(SeekFrom::Start(dataoff + blob_off)).is_err() {
@@ -82,8 +86,9 @@ fn has_macho_adhoc_signature(path: &std::path::Path) -> bool {
             return false;
         }
         let magic = u32::from_be_bytes([cd[0], cd[1], cd[2], cd[3]]);
+        let size = u32::from_be_bytes([cd[4], cd[5], cd[6], cd[7]]) as u64;
         let flags = u32::from_be_bytes([cd[12], cd[13], cd[14], cd[15]]);
-        return magic == CSMAGIC_CODEDIRECTORY && flags & CS_ADHOC != 0;
+        return magic == CSMAGIC_CODEDIRECTORY && (16..=length - blob_off).contains(&size) && flags & CS_ADHOC != 0;
     }
     false
 }
@@ -844,11 +849,16 @@ mod macho_sig_tests {
         bytes[80..84].copy_from_slice(&20u32.to_be_bytes());
         // CodeDirectory at 84 with CS_ADHOC (0x2).
         bytes[84..88].copy_from_slice(&0xfade_0c02u32.to_be_bytes());
+        bytes[88..92].copy_from_slice(&16u32.to_be_bytes());
         bytes[96..100].copy_from_slice(&0x2u32.to_be_bytes());
 
         let path = std::env::temp_dir().join(format!("eq-macho-sig-test-{}.bin", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         assert!(has_macho_adhoc_signature(&path));
+        bytes[68..72].copy_from_slice(&35u32.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!has_macho_adhoc_signature(&path));
+        bytes[68..72].copy_from_slice(&36u32.to_be_bytes());
         bytes[96..100].copy_from_slice(&0u32.to_be_bytes());
         std::fs::write(&path, &bytes).unwrap();
         assert!(!has_macho_adhoc_signature(&path));

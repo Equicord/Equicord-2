@@ -36143,6 +36143,83 @@ fn friend_codes_retries_on_refresh_and_marks_only_the_copied_link() {
 }
 
 #[test]
+fn folder_notifications_check_members_and_skip_unchanged_servers() {
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    let plugin = "FolderNotificationSettings";
+    let settings = "vc-folderNotifications-notificationSettings";
+    let folder = u64::MAX.to_string();
+    crate::api::state::reset();
+    crate::plugin_api::user_settings::ingest(
+        "READY",
+        &json!({"user_settings":{"guild_folders":[
+            {"id":-1,"name":"Dev","guild_ids":["9001","9002","9002"]},
+            {"id":42,"guild_ids":["9003"]}
+        ]}}),
+    );
+    rig.builtin(plugin);
+    rig.after(
+        "READY",
+        r#"{"user_guild_settings":{"entries":[
+        {"guild_id":"9001","message_notifications":2,"suppress_everyone":true},
+        {"guild_id":"9002","message_notifications":1,"suppress_roles":true}
+    ]}}"#,
+    );
+    let open = |rig: &mut Rig| {
+        let payload = json!({"navId":"folder-context","folderId":folder,
+            "rows":[{"owner":plugin,"target":"folder-context","id":settings}],"answers":{}});
+        let Some(Verdict::Replace(out)) = rig.before(crate::plugin_api::context_menu::OPEN_EVENT, &payload.to_string())
+        else {
+            panic!("missing folder settings")
+        };
+        serde_json::from_str::<Value>(&out).unwrap()["answers"][plugin][settings].clone()
+    };
+    let click = |rig: &mut Rig, id: &str, target: &str| {
+        rig.click(
+            "context_menu",
+            plugin,
+            &format!("vc-folderNotifications-{id}"),
+            json!({"target":"folder-context","folderId":target}),
+        );
+        rig.pump();
+    };
+    let mixed = open(&mut rig);
+    assert_eq!(mixed["label"], "Notification Settings (Mixed)");
+    let rows = mixed["children"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(rows[..3].iter().all(|r| r["radio"] == true && r["checked"] == false));
+    assert_eq!(rows[3]["type"], "separator");
+    assert_eq!(rows[4]["checked"], false);
+    assert_eq!(rows[5]["checked"], false);
+    rest.lock().unwrap().clear();
+    click(&mut rig, "nothing", "42");
+    click(&mut rig, "nothing", &folder);
+    click(&mut rig, "suppressEveryone", &folder);
+    click(&mut rig, "suppressRoleMentions", &folder);
+    let updated = open(&mut rig);
+    assert_eq!(updated["label"], "Notification Settings (Nothing)");
+    for i in [2, 4, 5] {
+        assert_eq!(updated["children"][i]["checked"], true);
+    }
+    click(&mut rig, "nothing", &folder);
+    rig.after("READY", r#"{"user_guild_settings":[]}"#);
+    click(&mut rig, "allMessages", &folder);
+    let calls = rest.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    for (call, (guild, patch)) in calls.iter().zip([
+        ("9002", json!({"message_notifications":2})),
+        ("9002", json!({"suppress_everyone":true})),
+        ("9001", json!({"suppress_roles":true})),
+    ]) {
+        assert_eq!(call["path"], format!("/users/@me/guilds/{guild}/settings"));
+        assert_eq!(call["body"], patch);
+    }
+    drop(calls);
+    crate::plugin_api::user_settings::reset();
+    crate::api::state::reset();
+}
+
+#[test]
 fn parity_e_and_f_plugins_run_their_core_paths() {
     let mut rig = Rig::new();
     let rest = rig.record_rest();

@@ -1092,6 +1092,41 @@ pub(super) fn render_checkbox(g: &Gpui, node: &Value) -> Div {
     g.child(g.child(row, box_div), label)
 }
 
+pub(crate) fn render_scroll(g: &Gpui, id: &'static str, node: &Value, mut render: impl FnMut(&Value) -> Div) -> Div {
+    let gap = node["gap"].as_f64().unwrap_or(4.0) as f32;
+    let mut inner = g.stack(gap);
+    inner = g.style(inner, |style| {
+        if let Some(p) = node["padding"].as_f64() {
+            style.px::<4>(style.layout.padding, p as f32);
+        }
+        if let Some(px) = node["paddingX"].as_f64() {
+            style.px::<1>(style.layout.padding + 8, px as f32);
+            style.px::<1>(style.layout.padding + 24, px as f32);
+        }
+        if let Some(py) = node["paddingY"].as_f64() {
+            style.px::<1>(style.layout.padding, py as f32);
+            style.px::<1>(style.layout.padding + 16, py as f32);
+        }
+    });
+    for child in node["children"].as_array().into_iter().flatten() {
+        inner = g.child(inner, render(child));
+    }
+    let mut height = node["height"].as_f64().map(|v| v as f32);
+    let mut max_height = node["maxHeight"].as_f64().map(|v| v as f32);
+    if let Some(reserved) = node["reservedHeight"].as_f64().filter(|&v| v > 0.0) {
+        let available = Gpui::render_viewport().map_or(340.0, |[_, h]| (h - reserved as f32).max(80.0));
+        // A capped scroll area should still shrink to fit short content.
+        if height.is_none() && max_height.is_some() {
+            max_height = max_height.map(|h| h.min(available));
+        } else {
+            height = Some(height.map_or(available, |h| h.min(available)));
+        }
+    }
+    let width = node["width"].as_f64().map(|v| v as f32);
+    let grow = node["flexGrow"].as_f64().is_some_and(|v| v > 0.0);
+    g.scroll_box(id, height, max_height, width, grow, inner)
+}
+
 pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
     if depth >= MAX_NODE_DEPTH {
         return g.div();
@@ -1169,38 +1204,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let Some(id) = place(PlaceKind::Scroll, node["id"].as_str().unwrap_or("main")) else {
                 return g.div();
             };
-            let gap = node["gap"].as_f64().unwrap_or(4.0) as f32;
-            let mut inner = g.stack(gap);
-            inner = g.style(inner, |style| {
-                if let Some(p) = node["padding"].as_f64() {
-                    style.px::<4>(style.layout.padding, p as f32);
-                }
-                if let Some(px) = node["paddingX"].as_f64() {
-                    style.px::<1>(style.layout.padding + 8, px as f32);
-                    style.px::<1>(style.layout.padding + 24, px as f32);
-                }
-                if let Some(py) = node["paddingY"].as_f64() {
-                    style.px::<1>(style.layout.padding, py as f32);
-                    style.px::<1>(style.layout.padding + 16, py as f32);
-                }
-            });
-            for child in node["children"].as_array().into_iter().flatten() {
-                inner = g.child(inner, render_node(g, child, depth + 1));
-            }
-            let mut height = node["height"].as_f64().map(|v| v as f32);
-            let mut max_height = node["maxHeight"].as_f64().map(|v| v as f32);
-            if let Some(reserved) = node["reservedHeight"].as_f64().filter(|&v| v > 0.0) {
-                let available = Gpui::render_viewport().map_or(340.0, |[_, h]| (h - reserved as f32).max(80.0));
-                // A capped scroll area should still shrink to fit short content.
-                if height.is_none() && max_height.is_some() {
-                    max_height = max_height.map(|h| h.min(available));
-                } else {
-                    height = Some(height.map_or(available, |h| h.min(available)));
-                }
-            }
-            let width = node["width"].as_f64().map(|v| v as f32);
-            let grow = node["flexGrow"].as_f64().is_some_and(|v| v > 0.0);
-            g.scroll_box(id, height, max_height, width, grow, inner)
+            render_scroll(g, id, node, |child| render_node(g, child, depth + 1))
         }
         "select" => {
             let id = node["id"].as_str().unwrap_or("select");

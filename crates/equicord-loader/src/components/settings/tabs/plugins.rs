@@ -1596,6 +1596,12 @@ fn render_extension_tree(
             collection = g.child(collection, tiles);
             g.attach_left_click_owned(collection, &token, |token, _| ext_node_button(token))
         }
+        "scroll" => {
+            let Some(place) = next() else { return g.div() };
+            crate::components::plugin_modal::render_scroll(g, place, node, |child| {
+                render_extension_tree(g, next, (slot, true), owner, id, child, context.child(None))
+            })
+        }
         "stack" | "row" => {
             let gap = node["gap"].as_f64().unwrap_or(6.0) as f32;
             let mut container = if kind == "stack" {
@@ -2022,6 +2028,14 @@ pub(in crate::components::settings) fn render_ui_node(
     }
     let kind = node["type"].as_str().unwrap_or_default();
     match kind {
+        "scroll" => {
+            let Ok(place) = node_token(plugin, key, "scroll", node) else {
+                return g.div();
+            };
+            crate::components::plugin_modal::render_scroll(g, place, node, |child| {
+                render_ui_node(g, plugin, key, child, depth + 1, None)
+            })
+        }
         "stack" => {
             let gap = node["gap"].as_f64().unwrap_or(8.0) as f32;
             let mut stack = g.stack(gap);

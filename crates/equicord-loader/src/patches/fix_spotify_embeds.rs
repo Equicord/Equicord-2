@@ -11,6 +11,9 @@ use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 use crate::utils::ops::{Op, Target};
 
+const NAVIGATION_COMPLETED_EVENT_ARGS2: [u8; 16] = [
+    0x38, 0xb7, 0xf8, 0xfd, 0x1e, 0xee, 0xb2, 0x4d, 0xa3, 0x29, 0x8d, 0x7d, 0x7b, 0x74, 0xd7, 0x92,
+];
 const ADD_SCRIPT_SLOT_BYTES: usize = 27 * 8;
 const EXEC_SCRIPT_SLOT_BYTES: usize = 29 * 8;
 
@@ -91,6 +94,23 @@ pub fn locate_fix_spotify_embeds(image: &Image) -> Result<FixSpotifyEmbedsTarget
             nav_fns.len()
         ));
     };
+
+    let (start, end) = image
+        .function_bounds(navigation_completed)
+        .ok_or("missing navigation callback bounds")?;
+    let args = flow::walk(image, start, end, |insn, state| {
+        if matches!(insn.op, Op::Call(_))
+            && let Value::Address(iid) = state.argument(1)
+            && image.read(iid, 16) == Some(&NAVIGATION_COMPLETED_EVENT_ARGS2)
+            && matches!(state.argument(2), Value::Stack(_))
+        {
+            return ControlFlow::Break(state.argument(0));
+        }
+        ControlFlow::Continue(())
+    });
+    if args != Some(Value::Argument(2)) {
+        return Err("webview navigation event arguments not found".into());
+    }
 
     let add_script_slot = com_vtable_slot_in_callee(image, add_document_script, ADD_SCRIPT_SLOT_BYTES)
         .ok_or("ICoreWebView2::AddScriptToExecuteOnDocumentCreated vtable slot not verified")?;
@@ -176,7 +196,7 @@ extern "C-unwind" fn add_document_script_detour(utf16_ptr: usize, utf16_cap: usi
     unsafe { invoke_webview_script_method(com_ptr, slot, &script) };
 }
 
-extern "C" fn on_navigation_completed(sender: *mut c_void) {
+extern "C" fn on_navigation_completed(_handler: usize, sender: *mut c_void) {
     if sender.is_null() {
         return;
     }
@@ -190,14 +210,12 @@ extern "C" fn on_navigation_completed(sender: *mut c_void) {
 
 #[unsafe(naked)]
 unsafe extern "C" fn navigation_completed_entry() {
-    // ASM: save all 3 Win64 arguments, run our helper on `r8` (ICoreWebView2*), restore, and tail-jump
-    // to preserve `navigation_completed`'s exact return convention.
+    // ASM: Invoke takes (handler, sender, args). Preserve all three and the original return convention.
     core::arch::naked_asm!(
         "sub rsp, 0x48",
         "mov [rsp + 0x20], rcx",
         "mov [rsp + 0x28], rdx",
         "mov [rsp + 0x30], r8",
-        "mov rcx, r8",
         "call {hook}",
         "mov rcx, [rsp + 0x20]",
         "mov rdx, [rsp + 0x28]",

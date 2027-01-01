@@ -24854,6 +24854,101 @@ fn edit_users_updates_merged_members_and_incremental_sidebar_rows() {
 }
 
 #[test]
+fn edit_users_saves_local_images_only_on_save_and_reset_clears_them() {
+    let mut rig = Rig::new();
+    let plugin = "EditUsers";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name EditUsers\n"))
+        .unwrap();
+    settings_model::set("plugins.EditUsers.enabled", true);
+    settings_model::put("plugins.EditUsers.users", json!({}));
+    rig.load(plugin, &[
+        r#"
+        let modal, file = 1;
+        equicord.gateway.on("test:action", ({action, value, pick}) => {
+            file = pick ?? 1;
+            return modal.onAction(action, value);
+        });
+        ((equicord) => {
+        "#,
+        code,
+        r#"
+        })({...equicord,
+            dataStore:{...equicord.dataStore,
+                get:async () => ({"43":{avatar:"data:image/webp;base64,Aw=="}}),
+                set:async (_, data) => equicord.storage.set("saved", data)
+            },
+            files:{...equicord.files, pickFiles:async () => file ? [{name:"face.png",bytes:new Uint8Array([file])}] : []},
+            images:{...equicord.images, thumbnail:async bytes => {
+                if (bytes[0] === 9) throw Error("invalid");
+                return bytes;
+            }},
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,open(options) {
+                modal = options;
+                return {update:({body})=>equicord.storage.set("body",body),close:()=>{modal=undefined;}};
+            }}},
+            native:{...equicord.native,setEditUserImages: images => equicord.storage.set("images",images),
+                setEditUserColors(){},setEditUserBanners(){},showToast(){}}
+        });
+        "#,
+    ].concat());
+    rig.pump();
+    let open = |rig: &mut Rig| {
+        rig.before(
+            "equicord:context-menu-patch",
+            r#"{"navId":"user-context","navIds":["user-context"],"userId":"42","children":[]}"#,
+        );
+        rig.click(
+            "context_menu",
+            plugin,
+            "vc-edit-user",
+            json!({"target":"user-context","userId":"42"}),
+        );
+    };
+    let action = |rig: &mut Rig, data: Value| {
+        rig.after("test:action", &data.to_string());
+        rig.pump();
+    };
+    open(&mut rig);
+    action(&mut rig, json!({"action":"tab","value":"avatar"}));
+    action(&mut rig, json!({"action":"uploadImage"}));
+    assert!(
+        rig.storage(plugin)["body"]
+            .to_string()
+            .contains("data:image/webp;base64,AQ==")
+    );
+    assert!(rig.storage(plugin)["saved"].is_null());
+    assert!(rig.storage(plugin)["images"]["42"].is_null());
+    action(&mut rig, json!({"action":"uploadImage","pick":9}));
+    assert!(rig.storage(plugin)["body"].to_string().contains("danger"));
+    action(&mut rig, json!({"action":"tab","value":"banner"}));
+    action(&mut rig, json!({"action":"uploadImage","pick":2}));
+    action(&mut rig, json!({"action":"uploadImage","pick":0}));
+    action(&mut rig, json!({"action":"save"}));
+    let data = rig.storage(plugin);
+    assert_eq!(data["saved"]["42"]["avatar"], "data:image/webp;base64,AQ==");
+    assert_eq!(data["images"]["42"]["banner"], "data:image/webp;base64,Ag==");
+    assert_eq!(data["images"]["43"]["avatar"], "data:image/webp;base64,Aw==");
+    open(&mut rig);
+    action(&mut rig, json!({"action":"tab","value":"avatar"}));
+    action(&mut rig, json!({"action":"resetImage"}));
+    action(&mut rig, json!({"action":"save"}));
+    assert!(rig.storage(plugin)["images"]["42"]["avatar"].is_null());
+    assert_eq!(
+        rig.storage(plugin)["images"]["42"]["banner"],
+        "data:image/webp;base64,Ag=="
+    );
+    open(&mut rig);
+    action(&mut rig, json!({"action":"reset"}));
+    action(&mut rig, json!({"action":"save"}));
+    assert!(rig.storage(plugin)["saved"]["42"].is_null());
+    assert!(rig.storage(plugin)["images"]["42"].is_null());
+    rig.disable(plugin);
+    settings_model::set("plugins.EditUsers.enabled", false);
+}
+
+#[test]
 fn edit_users_passes_avatar_preferences_and_both_decoration_formats_to_member_rows() {
     let mut rig = Rig::new();
     let plugin = "EditUsers";

@@ -1,4 +1,7 @@
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
+import * as DataStore from "@api/DataStore";
+import { pickFiles } from "@api/Files";
+import { thumbnail } from "@api/Images";
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { refreshMessageDecorations } from "@api/MessageDecorations";
 import { RestAPI } from "@api/RestAPI";
@@ -38,6 +41,10 @@ interface CosmeticOverride {
     label?: string;
     palette?: string;
 }
+
+type LocalImages = Partial<Record<"avatar" | "banner", string>>;
+const IMAGE_KEY = "edit-users-images";
+let localImages: Record<string, LocalImages> = {};
 
 interface UserOverride {
     username: string;
@@ -125,9 +132,10 @@ function getShopSku(input: string): string | undefined {
     return undefined;
 }
 
-function avatarOverride(userId: string, override: Partial<UserOverride>): string | undefined {
+function avatarOverride(userId: string, override: Partial<UserOverride>, local?: string): string | undefined {
     if (hasFlag(override.flags, OverrideFlags.UseDefaultAvatar))
         return `https://cdn.discordapp.com/embed/avatars/${defaultAvatarIndex(userId)}.png`;
+    if (local) return local;
     const url = typeof override.avatarUrl === "string" ? override.avatarUrl.trim() : "";
     return url.startsWith("https://") ? url : undefined;
 }
@@ -395,14 +403,17 @@ function syncNativeOverrides(): void {
     const users = settings.plain.users ?? {};
     const colors: Record<string, { color: string; overrideRoleColor: boolean; }> = {};
     const banners: Record<string, string> = {};
-    const images: Record<string, { avatar?: string; decoration?: string; preferServer: boolean; }> = {};
-    for (const [userId, ov] of Object.entries(users)) {
+    const images: Record<string, LocalImages & { decoration?: string; preferServer: boolean; }> = {};
+    for (const userId of new Set([...Object.keys(users), ...Object.keys(localImages)])) {
+        const ov = users[userId] ?? {};
         if (!ov || typeof ov !== "object") continue;
         const preferServer = hasFlag(ov.flags, OverrideFlags.KeepServerAvatar)
             && !hasFlag(ov.flags, OverrideFlags.DisableServerAvatars) && !hasFlag(ov.flags, OverrideFlags.UseDefaultAvatar);
-        const avatar = avatarOverride(userId, ov);
+        const local = localImages[userId];
+        const avatar = avatarOverride(userId, ov, local?.avatar);
+        const banner = local?.banner;
         const decoration = getDecorationPreviewUrl(ov.decoration);
-        if (avatar || decoration) images[userId] = { avatar, decoration, preferServer };
+        if (avatar || banner || decoration) images[userId] = { avatar, banner, decoration, preferServer };
         if (typeof ov.usernameColor === "string" && /^[0-9a-f]{6}$/i.test(ov.usernameColor)) {
             colors[userId] = {
                 color: ov.usernameColor.toLowerCase(),
@@ -464,6 +475,7 @@ function openUserEditModal(userId: string): void {
     const user = UserStore.getUser(userId);
     const original: UserOverride = { ...emptyOverride, ...settings.plain.users?.[userId] };
     let override: UserOverride = { ...original };
+    let local = { ...localImages[userId] };
     let tab: Tab = "name";
     let shopLink = "";
     let copyUserId = "";
@@ -493,16 +505,19 @@ function openUserEditModal(userId: string): void {
             if (tab === "avatar") {
                 children.push({
                     type: "avatar", size: 80,
-                    src: avatarOverride(userId, override) ?? avatarUrlFor(userId, user).url,
+                    src: avatarOverride(userId, override, local.avatar) ?? avatarUrlFor(userId, user).url,
                     decorationSrc: getDecorationPreviewUrl(override.decoration),
                 });
+            } else if (local.banner || override.bannerUrl.startsWith("https://")) {
+                children.push({ type: "image", src: local.banner || override.bannerUrl, width: 300, height: 106 });
             }
             if (useDefault) {
                 children.push({ type: "text", text: "Using Discord's default avatar.", color: "muted" });
             } else {
                 children.push(
                     { type: "input", id: urlKey, value: override[urlKey], placeholder: `Optional ${tab} URL`, action: urlKey },
-                    { type: "button", id: "resetImage", label: "Reset Image", variant: "secondary", disabled: !override[urlKey], action: "resetImage" },
+                    { type: "button", id: "uploadImage", label: "Upload Image", variant: "secondary", disabled: busy, action: "uploadImage" },
+                    { type: "button", id: "resetImage", label: "Reset Image", variant: "secondary", disabled: !override[urlKey] && !local[tab], action: "resetImage" },
                 );
             }
             if (tab === "avatar") {
@@ -598,6 +613,7 @@ function openUserEditModal(userId: string): void {
             { id: "save", label: "Save", variant: "primary", action: "save" },
         ],
         async onAction(action, value) {
+            if (busy || !active) return;
             const text = value ?? "";
             if (action === "tab") {
                 tab = text as Tab;
@@ -612,6 +628,24 @@ function openUserEditModal(userId: string): void {
                     error = { tab: badKind, message: "Image URLs must start with http:// or https://." };
                     tab = badKind;
                 } else {
+                    const previous = localImages[userId];
+                    if (previous?.avatar !== local.avatar || previous?.banner !== local.banner) {
+                        const updated = { ...localImages };
+                        if (local.avatar || local.banner) updated[userId] = local;
+                        else delete updated[userId];
+                        busy = true;
+                        try {
+                            await DataStore.set(IMAGE_KEY, updated);
+                            if (!active) return;
+                            localImages = updated;
+                        } catch {
+                            error = { message: "Could not save images." };
+                            modal.update({ body: buildBody() });
+                            return;
+                        } finally {
+                            busy = false;
+                        }
+                    }
                     const users = settings.store.users ??= {};
                     if (Object.values(next).some(Boolean)) users[userId] = next;
                     else delete users[userId];
@@ -622,9 +656,36 @@ function openUserEditModal(userId: string): void {
                 }
             } else if (action === "reset") {
                 override = { ...emptyOverride };
+                local = {};
                 error = undefined;
+            } else if (action === "uploadImage" && (tab === "avatar" || tab === "banner")) {
+                const kind = tab;
+                busy = true;
+                try {
+                    const file = (await pickFiles({ accept: ".png,.jpg,.jpeg,.webp,.gif" }))?.[0];
+                    if (!file || !active) return;
+                    if (file.bytes.length > 8 * 1024 * 1024) {
+                        error = { tab: kind, message: "Choose an image up to 8 MiB." };
+                    } else {
+                        const bytes = await thumbnail(file.bytes, kind === "avatar" ? 256 : 512);
+                        if (!active) return;
+                        let binary = "";
+                        for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+                        local[kind] = `data:image/webp;base64,${btoa(binary)}`;
+                        override[kind === "avatar" ? "avatarUrl" : "bannerUrl"] = "";
+                        error = undefined;
+                    }
+                } catch {
+                    error = { tab: kind, message: "Could not read this image." };
+                } finally {
+                    busy = false;
+                }
             } else if (action === "username" || action === "pronouns" || action === "avatarUrl" || action === "bannerUrl") {
                 override[action] = text;
+                if (action === "avatarUrl" || action === "bannerUrl") {
+                    if (text.trim()) delete local[action === "avatarUrl" ? "avatar" : "banner"];
+                    error = undefined;
+                }
             } else if (action === "shopLink") {
                 shopLink = text;
             } else if (action === "copyUserId") {
@@ -699,7 +760,8 @@ function openUserEditModal(userId: string): void {
                 if (!hex || /^[0-9a-f]{6}$/.test(hex)) override[action] = hex;
             } else if (action === "tag") {
                 override.tag = text as UserTag;
-            } else if (action === "resetImage") {
+            } else if (action === "resetImage" && (tab === "avatar" || tab === "banner")) {
+                delete local[tab];
                 override[tab === "avatar" ? "avatarUrl" : "bannerUrl"] = "";
                 error = undefined;
             } else if (action === "overrideRoleColor") {
@@ -796,13 +858,17 @@ definePlugin({
         return { text: "●", color: `#${hex}`, tooltip: `#${hex}`, onClick: () => openUserEditModal(user.id) };
     },
 
-    start() {
+    async start() {
         active = true;
+        const saved = await DataStore.get<Record<string, LocalImages>>(IMAGE_KEY);
+        if (!active) return;
+        localImages = saved ?? {};
         syncNativeOverrides();
     },
 
     stop() {
         active = false;
+        localImages = {};
         setEditUserColors?.(null);
         setEditUserBanners?.(null);
         equicord.native.setEditUserImages?.(null);

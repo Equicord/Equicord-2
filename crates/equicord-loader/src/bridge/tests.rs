@@ -457,12 +457,18 @@ fn more_stickers_pages_packs_and_preserves_drafts() {
                 update: async (key,fn) => equicord.storage.set("recent",fn(equicord.storage.get("recent")))
             },
             images: {
-                decode: async () => [{width:20,height:10,delay:40},{width:20,height:10,delay:70}],
+                decode: async () => equicord.storage.get("upload")
+                    ? [{width:20,height:10,delay:0}]
+                    : [{width:20,height:10,delay:40},{width:20,height:10,delay:70}],
                 canvas: async (width,height,layers) => {
                     equicord.storage.set("size",[width,height,layers[0].width,layers[0].height]);
                     return {width,height};
                 },
-                encodeGif: async frames => new Uint8Array(frames.map(f => f.delay))
+                encodeGif: async frames => {
+                    equicord.storage.set("dimensions",frames.map(f => [f.width,f.height]));
+                    return new Uint8Array(frames.map(f => f.delay));
+                },
+                encodePng: async frame => new Uint8Array([frame.width,frame.height])
             },
             RestAPI: {post: async ({url,body}) => {
                 if (url.endsWith("/attachments")) return {ok:true,body:{attachments:[{upload_url:"https://example.com/local",upload_filename:"file"}]}};
@@ -502,9 +508,16 @@ fn more_stickers_pages_packs_and_preserves_drafts() {
     rig.click("chat_button", plugin, "more-stickers", json!({"channelId":"41"}));
     rig.pump();
     let data = rig.storage(plugin);
-    assert_eq!(data["size"], json!([160, 160, 160, 80]));
+    assert_eq!(data["dimensions"], json!([[20, 10], [20, 10]]));
+    assert!(data["size"].is_null());
     assert_eq!(data["bytes"], json!([40, 70]));
     assert_eq!(data["upload"], json!(["/channels/41/messages", "sticker.gif"]));
+    rig.click("chat_button", plugin, "more-stickers", json!({"channelId":"41"}));
+    rig.pump();
+    let data = rig.storage(plugin);
+    assert_eq!(data["size"], json!([160, 160, 160, 80]));
+    assert_eq!(data["bytes"], json!([160, 160]));
+    assert_eq!(data["upload"], json!(["/channels/41/messages", "20.png"]));
     assert_eq!(data["recent"].as_array().unwrap().len(), 1);
     rig.disable(plugin);
     settings_model::remove("plugins.MoreStickers.promptToUpload");

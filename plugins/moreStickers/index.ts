@@ -160,7 +160,7 @@ function migrateSticker(oldSticker: Sticker): Sticker {
 const settings = definePluginSettings({
     promptToUpload: {
         type: OptionType.BOOLEAN,
-        description: "Insert a sticker link into the draft instead of uploading the image",
+        description: "Add the sticker to the draft instead of sending it immediately",
         default: false,
     },
     packs: {
@@ -455,21 +455,24 @@ definePlugin({
                                 if (!response.ok) throw new Error("Could not load the sticker.");
                                 const frames = await decode(await response.bytes());
                                 if (!frames.length) throw new Error("Empty sticker image.");
-                                for (const [index, image] of frames.entries()) {
-                                    if (!current()) return;
+                                if (!current()) return;
+                                const animated = sticker.isAnimated || frames.length > 1;
+                                let bytes: Uint8Array;
+                                if (animated) {
+                                    bytes = await encodeGif(frames);
+                                } else {
+                                    const [image] = frames;
                                     const scale = 160 / Math.max(image.width, image.height);
                                     const width = Math.max(1, Math.round(image.width * scale));
                                     const height = Math.max(1, Math.round(image.height * scale));
-                                    const resized = await canvas(160, 160, [{ image, x: 0, y: 0, width, height, smooth: true }]);
-                                    frames[index] = { ...resized, delay: image.delay };
+                                    bytes = await encodePng(await canvas(160, 160, [{ image, x: 0, y: 0, width, height, smooth: true }]));
                                 }
-                                const animated = frames.length > 1;
-                                const bytes = animated ? await encodeGif(frames) : await encodePng(frames[0]);
                                 if (!current()) return;
                                 if (prompt || settings.store.promptToUpload || equicord.composer.getDraft(channelId)) {
                                     if (!await attachImage?.(channelId, bytes)) throw new Error("Could not add the sticker to the draft.");
                                 } else {
-                                    const filename = animated ? "sticker.gif" : "sticker.png";
+                                    const name = (sticker.filename || new URL(sticker.image).pathname).split(/[/\\]/).pop();
+                                    const filename = animated ? "sticker.gif" : name && /^[^\x00-\x1f<>:"|?*]{1,240}\.png$/i.test(name) ? name : "sticker.png";
                                     const url = "/channels/" + channelId;
                                     const reserve = await RestAPI.post({
                                         url: url + "/attachments", body: { files: [{ id: "0", filename, file_size: bytes.length }] },

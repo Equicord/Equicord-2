@@ -37125,20 +37125,35 @@ fn server_info_opens_profiles_and_lists_shared_guild_icons() {
             native:{...equicord.native,openUserProfile:id=>equicord.storage.set("user",id)},
             RestAPI:{...equicord.RestAPI,get:async()=>({body:{id:"1",name:"Guild",icon:"a_one",banner:"two",owner_id:"42"}})},
             ui:{...equicord.ui,modals:{...equicord.ui.modals,open(opts) {
-                if(opts.body.type==="image") {
-                    equicord.storage.set(opts.title==="Alice"?"owner":"large"+opts.body.height,opts.body.src);
-                    return {};
-                }
                 Promise.resolve().then(()=>{
-                    opts.onAction("icon");
-                    opts.onAction("banner");
-                    opts.onAction(opts.body.children.at(-1).children[1].children[0].action);
+                    for(const action of ["icon","banner",opts.body.children.at(-1).children[1].children[0].action]) {
+                        opts.onAction(action);
+                        opts.onAction("zoom-in");
+                        opts.onAction("grid-pointer","down,0.5,0.5");
+                        opts.onAction("grid-pointer","drag,0.75,0.25");
+                        opts.onAction("grid-pointer","up,0.75,0.25");
+                        opts.onAction("zoom-out");
+                        opts.onAction("back");
+                    }
                     opts.onAction("tab:mutual");
                     opts.onAction("tab:friends");
                     opts.onAction("tab:mutual");
                     opts.onAction("tab:friends");
                 });
-                return {update({body}) {
+                return {update({body,title}) {
+                    if(body.dragGrid) {
+                        const layer=body.children[0];
+                        const image=layer.children[0];
+                        const key=title==="Alice"?"owner":"large"+body.height;
+                        equicord.storage.set(key,image.src);
+                        equicord.storage.set(key+"View",[image.width,image.height,layer.marginLeft,layer.marginTop]);
+                        if(image.width>body.width) equicord.storage.set(key+"Zoom",[image.width,image.height,layer.marginLeft,layer.marginTop]);
+                        return;
+                    }
+                    if(body.children[1].active==="info") {
+                        equicord.storage.set("back",true);
+                        return;
+                    }
                     if(body.children[1].active==="friends") {
                         equicord.storage.set("friends",body.children.at(-1).children.map(row=>row.action));
                         return;
@@ -37169,9 +37184,14 @@ fn server_info_opens_profiles_and_lists_shared_guild_icons() {
         "https://cdn.discordapp.com/icons/1/a_one.gif?size=2048"
     );
     assert_eq!(
-        data["large384"],
+        data["large306"],
         "https://cdn.discordapp.com/banners/1/two.webp?size=2048"
     );
+    assert_eq!(data["back"], true);
+    assert_eq!(data["large512Zoom"], json!([1024, 1024, -128, -384]));
+    assert_eq!(data["large306Zoom"], json!([1088, 612, -136, -229.5]));
+    assert_eq!(data["ownerZoom"], data["large512Zoom"]);
+    assert_eq!(data["large512View"], json!([512, 512, 0, 0]));
     assert_eq!(data["user"], "42");
     assert_eq!(data["row"]["children"][2]["name"], "Guild 0");
     assert_eq!(data["other"]["children"][5]["text"], "+1");

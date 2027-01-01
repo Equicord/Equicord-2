@@ -31715,6 +31715,21 @@ fn message_peek_shows_the_latest_dm_below_the_name_and_honors_mutes() {
     crate::api::state::ingest("MESSAGE_CREATE", reply);
     rig.after("MESSAGE_CREATE", reply);
     assert_eq!(render(&mut rig)[1].text.as_deref(), Some("alice: hi @me :wave:"));
+    let enabled = "plugins.ShowMeYourName.enabled";
+    let names = "plugins.ShowMeYourName.includedNames";
+    let previous = [enabled, names].map(settings_model::value);
+    crate::api::datastore::set(None, "SMYNCustomNicknames".into(), json!({"200":"Ace"})).unwrap();
+    settings_model::set(enabled, true);
+    settings_model::put(names, json!("{custom} {user}"));
+    rig.engine.handle(Task::Setting(enabled.to_string()));
+    rig.pump();
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Ace: hi @me :wave:"));
+    settings_model::put(names, json!("{user} {custom}"));
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("alice: hi @me :wave:"));
+    crate::api::datastore::del(None, "SMYNCustomNicknames").unwrap();
+    for (key, old) in [enabled, names].into_iter().zip(previous) {
+        settings_model::write_quiet(key, old);
+    }
     let official =
         r#"{"id":"311111111111111111","channel_id":"77","author":{"id":"200","system":true},"content":"private"}"#;
     crate::api::state::ingest("MESSAGE_CREATE", official);

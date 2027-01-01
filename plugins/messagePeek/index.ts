@@ -1,10 +1,12 @@
+import * as DataStore from "@api/DataStore";
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, Settings, SettingsStore } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, PermissionStore, PresenceStore, RelationshipStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { inlineReply } from "@utils/inlineMarkdown";
+import { CUSTOM_NICKNAMES_KEY, resolveAuthorNameParts } from "@utils/nameFormat";
 import definePlugin, { OptionType } from "@utils/types";
 import { timestampFromSnowflake } from "../shared/snowflake";
 
@@ -22,6 +24,15 @@ const previews = new Map<string, Record<string, any>>();
 let timer: number | undefined;
 let batchTimer: number | undefined;
 let session = 0;
+const nameSettings = ["plugins.ShowMeYourName.enabled", "plugins.ShowMeYourName.triggerNameRerender"];
+let customNicknames: Record<string, string> = {};
+
+async function refreshNicknames() {
+    const names = isPluginEnabled("ShowMeYourName") ? await DataStore.get<Record<string, string>>(CUSTOM_NICKNAMES_KEY) : undefined;
+    if (timer === undefined) return;
+    customNicknames = names ?? {};
+    refreshMemberListDecorators();
+}
 
 function loadPreviews() {
     const started = ++session;
@@ -93,6 +104,8 @@ definePlugin({
         GuildStore.getGuildSettings().forEach(ingestGuildSettings);
         loadPreviews();
         timer = setInterval(() => refreshMemberListDecorators(), 60000);
+        for (const key of nameSettings) SettingsStore.addChangeListener(key, refreshNicknames);
+        void refreshNicknames();
     },
 
     renderMemberListDecorator({ channel, type, user }) {
@@ -145,8 +158,12 @@ definePlugin({
         }
 
         const author = message.author;
-        const name = author?.id && author.id === UserStore.getCurrentUser()?.id ? "You"
-            : (author?.id && RelationshipStore.getRelationship(author.id)?.nickname) || author?.global_name || author?.username;
+        const own = author?.id && author.id === UserStore.getCurrentUser()?.id;
+        const names = Settings.plugins.ShowMeYourName;
+        const preferred = !own && author?.id && names?.enabled && names.memberList !== false && names.styleDirectMessagesList !== false
+            ? resolveAuthorNameParts(names, customNicknames, user?.username ? user : author, null, false)?.[0].name
+            : undefined;
+        const name = own ? "You" : preferred || (author?.id && RelationshipStore.getRelationship(author.id)?.nickname) || author?.global_name || author?.username;
         let text = inlineReply(message).replace(/\s+/g, " ");
         let icon: string | undefined;
         if (/https?:\/\/(?:\S+\.gif|(?:www\.)?(?:tenor|giphy|klipy)\.com\/)/i.test(text)) {
@@ -186,6 +203,8 @@ definePlugin({
         previews.clear();
         if (timer !== undefined) clearInterval(timer);
         timer = undefined;
+        for (const key of nameSettings) SettingsStore.removeChangeListener(key, refreshNicknames);
+        customNicknames = {};
         mutedChannels.clear();
     },
 

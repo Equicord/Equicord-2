@@ -18271,6 +18271,96 @@ fn custom_idle_retimes_pending_idle_and_cancels_it_when_disabled() {
 }
 
 #[test]
+fn custom_idle_turns_invisible_after_inactivity_and_cancels_on_return() {
+    let mut rig = Rig::new();
+    let plugin = "CustomIdle";
+    let key = "plugins.CustomIdle.offlineTimeout";
+    settings_model::set("plugins.CustomIdle.enabled", true);
+    settings_model::put(key, json!(30));
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name CustomIdle\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            r#"
+        let account = "1", next = 0;
+        const timers = new Map();
+        equicord.gateway.on("test:expire", () => {
+            for (const [id, fn] of [...timers]) {
+                timers.delete(id);
+                fn();
+            }
+        });
+        equicord.gateway.on("test:switch", () => { account = "2"; });
+        ((equicord,Date,setTimeout,clearTimeout)=>{
+    "#,
+            code,
+            r#"
+        })({...equicord,
+            native:{...equicord.native,hasNativeIdleTimeout:()=>true},
+            stores:{...equicord.stores,me:()=>({id:account}),status:()=>({status:"idle",activities:[{name:"Game"}]})},
+            gateway:{...equicord.gateway,send:(_,data)=>equicord.storage.set("sent",data)}
+        },{now:()=>601000},(fn,ms)=>{
+            timers.set(++next,fn);
+            equicord.storage.set("delay",ms);
+            return next;
+        }, id=>timers.delete(id));
+    "#,
+        ]
+        .concat(),
+    );
+    let event = "equicord:out:PRESENCE_UPDATE";
+    let idle = json!({"op":3,"name":"PRESENCE_UPDATE","d":{"status":"idle","since":1000,"afk":true}}).to_string();
+    let online = json!({"op":3,"name":"PRESENCE_UPDATE","d":{"status":"online","since":null,"afk":false}}).to_string();
+    rig.before(event, &idle);
+    assert_eq!(rig.storage(plugin)["delay"], 1_200_000);
+    settings_model::put(key, json!(15));
+    rig.engine.handle(Task::Setting(key.into()));
+    assert_eq!(rig.storage(plugin)["delay"], 300_000);
+    rig.before(event, &online);
+    rig.after("test:expire", "{}");
+    rig.pump();
+    assert!(rig.storage(plugin)["sent"].is_null());
+
+    rig.before(event, &idle);
+    let dnd = json!({"op":3,"name":"PRESENCE_UPDATE","d":{"status":"dnd"}}).to_string();
+    rig.before(event, &dnd);
+    rig.after("test:expire", "{}");
+    rig.pump();
+    assert!(rig.storage(plugin)["sent"].is_null());
+
+    rig.before(event, &idle);
+    rig.after("test:expire", "{}");
+    rig.pump();
+    assert_eq!(
+        rig.storage(plugin)["sent"],
+        json!({"status":"invisible","since":1000,"afk":true,"activities":[{"name":"Game"}]})
+    );
+    let Some(Verdict::Replace(repeated)) = rig.before(event, &idle) else {
+        panic!("missing repeated idle frame");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&repeated).unwrap()["d"]["status"],
+        "invisible"
+    );
+    settings_model::put(key, json!(0));
+    rig.engine.handle(Task::Setting(key.into()));
+    assert_eq!(rig.storage(plugin)["sent"]["status"], "idle");
+    settings_model::put(key, json!(30));
+    rig.engine.handle(Task::Setting(key.into()));
+    assert_eq!(rig.storage(plugin)["delay"], 1_200_000);
+    rig.before(event, &idle);
+    rig.after("test:switch", "{}");
+    rig.after("test:expire", "{}");
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["sent"]["status"], "idle");
+    settings_model::remove(key);
+    rig.disable(plugin);
+}
+
+#[test]
 fn custom_idle_leaves_native_timing_and_afk_flags_alone() {
     let mut rig = Rig::new();
     let plugin = "CustomIdle";

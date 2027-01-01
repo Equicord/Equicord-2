@@ -272,7 +272,7 @@ A command with a `usage` string reads its own text instead: `execute(ctx)` gets 
 
 ## Audio
 
-`@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Players stop with the plugin.
+`@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Players stop with the plugin. Audio processors can check `explicitSpeed` to distinguish a requested speed of 1 from the default.
 
 Pass `{ analyze: true }` to `createAudioPlayer` to read signed 16-bit PCM at the playback position with `await player.samples`. Set `sampleCount` from 128 to 2048. The default is 128. The last frame can be shorter. The result is `null` if analysis is unavailable or fewer than 128 samples remain.
 
@@ -330,6 +330,12 @@ Copy your bundle from `dist/plugins` into that folder. A file there replaces the
 ## Testing GIF video previews
 
 GIF Collections uses FFmpeg to convert video previews. Add the directory containing the FFmpeg executable to your PATH, verify it with `ffmpeg -version`, then restart Phoenix so it inherits the updated PATH.
+
+## Voice messages
+
+For recording, install FFmpeg with libopus on your PATH and restart Phoenix. In the attachment menu, open **Send Voice Message** or **Send Audio File as Voice Message**, select **Record**, then choose a microphone to start. Linux uses the default PulseAudio input. Noise Suppression uses FFmpeg's `afftdn` filter.
+
+Select **Stop** to preview the recording or **Cancel** to discard it. Recording stops after ten minutes. Only **Send** uploads a clip.
 
 ## Voice message transcription
 

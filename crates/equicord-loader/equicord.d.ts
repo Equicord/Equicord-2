@@ -862,7 +862,13 @@ declare namespace Equicord {
         avatars: { id: string; name: string; url: string; }[];
     }
 
-    /** Rust functions registered with plugins::natives. Missing when the patch behind one failed. */
+    interface PickedFile {
+        name: string;
+        bytes: Uint8Array;
+        audio?: { duration: number; waveform: string };
+        preview?(callbacks?: Pick<AudioPlayerOptions, "onEnded" | "onError">): AudioPlayer;
+    }
+
     interface VoiceMessageReply {
         messageId: string;
         authorId: string;
@@ -870,7 +876,16 @@ declare namespace Equicord {
         showMentionToggle: boolean;
     }
 
+    /** Rust functions registered with plugins::natives. Missing when the patch behind one failed. */
     interface Natives {
+        voiceRecording?(id: number): {
+            loading?: boolean;
+            devices?: string[];
+            seconds?: number;
+            finishing?: boolean;
+            file?: PickedFile;
+            error?: string;
+        } | undefined;
         replaceLastInDraft?(replacement: string, channelId: string, draft: string, match: string, position?: { start: number; caret: number; }): void;
         setDraft?(text: string): void;
         setSilentTyping?(enabled: boolean, checkChannel?: boolean): void;
@@ -1956,12 +1971,7 @@ declare const equicord: {
     readonly files: {
         pickJson(): Promise<string | null>;
         /** accept is a comma list like ".mp3,.wav", anything else allows every file. Null when cancelled, rejects past 32 MiB in total. */
-        pickFiles(options?: { accept?: string; multiple?: boolean; audio?: boolean; dropId?: number }): Promise<{
-            name: string;
-            bytes: Uint8Array;
-            audio?: { duration: number; waveform: string };
-            preview?(callbacks?: Pick<Equicord.AudioPlayerOptions, "onEnded" | "onError">): Equicord.AudioPlayer;
-        }[] | null>;
+        pickFiles(options?: { accept?: string; multiple?: boolean; audio?: boolean; dropId?: number }): Promise<Equicord.PickedFile[] | null>;
         saveJson(defaultName: string, content: string): Promise<boolean>;
         /** False when cancelled. */
         /** Stage an encoded image in this channel’s composer without sending it. */

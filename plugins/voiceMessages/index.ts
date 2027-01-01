@@ -6,7 +6,7 @@ import { definePluginSettings, Settings } from "@api/Settings";
 import { ChannelStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { showToast, voiceMessageReply } from "@utils/native";
+import { showToast, voiceMessageReply, voiceRecording } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { DISCORD_EPOCH } from "../shared/snowflake";
 
@@ -14,11 +14,6 @@ const settings = definePluginSettings({
     noiseSuppression: {
         type: OptionType.BOOLEAN,
         description: "Noise Suppression",
-        default: true,
-    },
-    echoCancellation: {
-        type: OptionType.BOOLEAN,
-        description: "Echo Cancellation",
         default: true,
     },
 });
@@ -36,7 +31,7 @@ let closePreview: (() => void) | undefined;
 
 definePlugin({
     name: "VoiceMessages",
-    description: "Send audio files as voice messages from the attachment menu.",
+    description: "Record or upload voice messages from the attachment menu.",
     tags: ["Voice"],
     authors: [Devs.Ven, Devs.Vap, Devs.Nickyux],
     isVencord: true,
@@ -63,6 +58,7 @@ definePlugin({
                 let picked: { bytes: Uint8Array; duration: number; waveform: string; progress(position: number): void; } | undefined;
                 let preview: Equicord.AudioPlayer | undefined;
                 let timer: number | undefined;
+                let finishRecording: ((file?: Equicord.PickedFile) => void) | undefined;
                 let revision = 0;
                 function stopTimer() {
                     clearInterval(timer);
@@ -71,6 +67,7 @@ definePlugin({
                 }
                 function dispose() {
                     stopTimer();
+                    finishRecording?.();
                     preview?.delete();
                     preview = undefined;
                     if (token !== generation) return;
@@ -78,21 +75,22 @@ definePlugin({
                     closePreview = undefined;
                 }
                 let busy = false;
+                function controls(): Equicord.CustomModalFooterButton[] {
+                    return [
+                        ...(voiceRecording ? [{ label: "Record", action: "record-open" }] : []),
+                        { label: "Upload File", action: "choose" },
+                        ...(preview ? [{ label: timer != null ? "Pause" : "Play", action: "preview" }] : []),
+                        { label: "Send", variant: "primary", action: "send", disabled: !picked },
+                    ];
+                }
                 function refresh() {
-                    if (!current()) return;
-                    modal.update({
-                        footer: [
-                            { label: "Upload File", action: "choose" },
-                            ...(preview ? [{ label: timer != null ? "Pause" : "Play", action: "preview" }] : []),
-                            { label: "Send", variant: "primary", action: "send", disabled: !picked },
-                        ],
-                    });
+                    if (current()) modal.update({ footer: controls() });
                 }
                 const modal = openModal({
                     title: "Voice Message",
-                    size: "sm",
+                    size: "md",
                     body: { type: "text", text: "Preview" },
-                    footer: [{ label: "Upload File", action: "choose" }, { label: "Send", variant: "primary", action: "send", disabled: true }],
+                    footer: controls(),
                     async onAction(action, value) {
                         if (!current() || busy) return;
                         if (action === "preview" && preview) {
@@ -129,14 +127,69 @@ definePlugin({
                             }
                             return;
                         }
-                        if (action === "choose" || action === "drop") {
+                        if (action === "choose" || action === "drop" || action === "record-open") {
                             const dropId = action === "drop" ? Number(value) : undefined;
                             if (dropId != null && (!Number.isSafeInteger(dropId) || dropId <= 0)) return;
                             busy = true;
                             stopTimer();
                             preview?.pause();
                             try {
-                                const file = (await pickFiles({ accept: ".ogg,.opus,.wav,.mp3,.flac,.m4a,.aac,.webm", audio: true, dropId }))?.[0];
+                                let file: Equicord.PickedFile | undefined;
+                                if (action === "record-open") {
+                                    preview?.stop();
+                                    file = await new Promise<Equicord.PickedFile | undefined>(resolve => {
+                                        finishRecording = resolve;
+                                        let last = "";
+                                        function poll() {
+                                            if (!current()) {
+                                                if (generation === token) closePreview?.();
+                                                return resolve(undefined);
+                                            }
+                                            try {
+                                                const state = voiceRecording?.(modal.id);
+                                                if (!state || state.file || state.error) {
+                                                    if (state?.error) showToast?.(state.error, "danger");
+                                                    return resolve(state?.file);
+                                                }
+                                                const key = JSON.stringify(state);
+                                                if (last === key) return;
+                                                last = key;
+                                                const { devices, seconds } = state;
+                                                const footer: Equicord.CustomModalFooterButton[] = [{ label: "Cancel", action: "record-cancel" }];
+                                                let body: Equicord.UiNode;
+                                                if (devices) {
+                                                    body = {
+                                                        type: "stack", gap: 8, children: [
+                                                            { type: "text", text: "Start recording with" },
+                                                            ...devices.map((label, i) => ({
+                                                                type: "button" as const, id: "mic-" + i, label, action: "record-mic:" + i,
+                                                            })),
+                                                        ],
+                                                    };
+                                                } else if (seconds != null) {
+                                                    body = { type: "text", text: "Recording " + Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0") };
+                                                    footer.push({ label: "Stop", action: "record-stop", variant: "danger" });
+                                                } else {
+                                                    body = { type: "text", text: state.finishing ? "Finishing recording" : "Looking for microphones" };
+                                                }
+                                                modal.update({ body, footer });
+                                            } catch {
+                                                showToast?.("Could not read the recording.", "danger");
+                                                resolve(undefined);
+                                            }
+                                        }
+                                        timer = setInterval(poll, 200);
+                                        poll();
+                                    });
+                                    stopTimer();
+                                    finishRecording = undefined;
+                                    if (!file && current()) {
+                                        if (picked) picked.progress(0);
+                                        else modal.update({ body: { type: "text", text: "Preview" } });
+                                    }
+                                } else {
+                                    file = (await pickFiles({ accept: ".ogg,.opus,.wav,.mp3,.flac,.m4a,.aac,.webm", audio: true, dropId }))?.[0];
+                                }
                                 if (!current()) return;
                                 if (!file) {
                                     if (dropId) showToast?.("Drop an audio file.", "danger");
@@ -177,13 +230,13 @@ definePlugin({
                                 preview?.delete();
                                 const player = file.preview?.({
                                     onEnded() {
-                                        if (preview !== player || !current()) return;
+                                        if (preview !== player || finishRecording || !current()) return;
                                         stopTimer();
                                         picked?.progress(0);
                                         refresh();
                                     },
                                     onError() {
-                                        if (preview !== player || !current()) return;
+                                        if (preview !== player || finishRecording || !current()) return;
                                         stopTimer();
                                         refresh();
                                         showToast?.("Could not play this file.", "danger");

@@ -643,11 +643,17 @@
         host.defineSettings(JSON.stringify(settings));
     };
 
+    function pickedFile({ bytesBase64, ...picked }, audio) {
+        if (audio) picked.preview = callbacks => equicord.audio.createAudioPlayer("blob:preview", callbacks, bytesBase64);
+        return { ...picked, bytes: Uint8Array.fromBase64(bytesBase64) };
+    }
+
     const native = {};
     for (const name of host.natives()) {
         native[name] = (...args) => {
             const result = JSON.parse(host.callNative(name, JSON.stringify(args)));
             if ("error" in result) throw new Error(result.error);
+            if (name === "voiceRecording" && result.value?.file) result.value.file = pickedFile(result.value.file, true);
             return result.value ?? undefined;
         };
     }
@@ -3414,10 +3420,7 @@
                 if (error !== undefined) return reject(new Error(error));
                 if (file === "pick") return resolve(parsed.cancelled ? null : (text ?? null));
                 if (file === "pickFiles" || file === "pickAudio") {
-                    return resolve(parsed.cancelled ? null : parsed.files.map(({ bytesBase64, ...picked }) => {
-                        if (file === "pickAudio") picked.preview = callbacks => equicord.audio.createAudioPlayer("blob:preview", callbacks, bytesBase64);
-                        return { ...picked, bytes: Uint8Array.fromBase64(bytesBase64) };
-                    }));
+                    return resolve(parsed.cancelled ? null : parsed.files.map(item => pickedFile(item, file === "pickAudio")));
                 }
                 if (file === "upload") return resolve({ size: parsed.size, chunk: host.takeUploadChunk(id) });
                 return resolve(Boolean(parsed.saved));

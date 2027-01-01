@@ -11468,6 +11468,91 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
 }
 
 #[test]
+fn voice_recording_dialog_previews_before_send_and_can_be_cancelled() {
+    let mut rig = Rig::new();
+    let plugin = "VoiceMessages";
+    settings_model::set("plugins.VoiceMessages.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name VoiceMessages\n"))
+        .unwrap();
+    rig.load(plugin, &["let tick; ((equicord,setInterval,clearInterval)=>{\n",code,r#"
+    })((()=>{
+        const store = equicord.storage;
+        let state;
+        return {...equicord,
+            native:{...equicord.native,voiceRecording:id=>id===19?state:undefined,showToast:msg=>store.set("toast",msg)},
+            stores:{...equicord.stores,activeChannelId:()=>"44",me:()=>({id:"10"}),channel:()=>({type:1})},
+            RestAPI:{post:async()=>{ store.set("sent",true); return {ok:false}; }},
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,open(options){
+                let view=options.body, footer=options.footer;
+                store.set("initial",footer.map(b=>b.action));
+                Promise.resolve().then(async()=>{
+                    state={loading:true};
+                    const done=options.onAction("record-open");
+                    state={devices:["Headset","Mic"]};
+                    await tick?.();
+                    store.set("devices",view);
+                    state={seconds:65};
+                    await options.onAction("record-mic:1");
+                    await tick?.();
+                    store.set("recording",{view,footer});
+                    await options.onAction("send");
+                    state={finishing:true};
+                    await options.onAction("record-stop");
+                    await tick?.();
+                    store.set("finishing",view);
+                    state={file:{name:"sample.wav",bytes:new Uint8Array(4),audio:{waveform:"AH7/AA==",duration:2.75},preview:()=>({
+                        play(){},pause(){},stop(){},delete(){store.set("deleted",true);}
+                    })}};
+                    await tick?.();
+                    await done;
+                    store.set("preview",{view,footer,idle:!tick});
+                    state={devices:["Mic"]};
+                    const cancel=options.onAction("record-open");
+                    state=undefined;
+                    await options.onAction("record-cancel");
+                    await tick?.();
+                    await cancel;
+                    store.set("cancelled",{view,footer,idle:!tick});
+                    state={error:"No microphone found."};
+                    const failed=options.onAction("record-open");
+                    await tick?.();
+                    await failed;
+                    store.set("failed",!tick);
+                    options.onClose();
+                });
+                return {id:19,native:true,update(next){view=next.body??view;footer=next.footer??footer;},close(){}};
+            }}}
+        };
+    })(),fn=>{tick=fn;return 1;},()=>{tick=undefined;});
+    "#].concat());
+    rig.click(
+        "context_menu",
+        plugin,
+        "vc-send-vmsg",
+        json!({"target":"channel-attach","channelId":"44"}),
+    );
+    let data = rig.storage(plugin);
+    assert!(
+        data["initial"].as_array().unwrap().contains(&json!("record-open")),
+        "{data}"
+    );
+    assert!(data["devices"].to_string().contains("record-mic:1"), "{data}");
+    assert!(data["recording"]["view"].to_string().contains("1:05"));
+    assert!(data["recording"]["footer"].to_string().contains("record-stop"));
+    assert!(!data["recording"]["footer"].to_string().contains("send"));
+    assert!(data["finishing"].to_string().contains("Finishing"));
+    assert!(data["preview"]["view"].to_string().contains("sample.wav"));
+    assert_eq!(data["preview"]["idle"], true);
+    assert_eq!(data["cancelled"], data["preview"]);
+    assert_eq!(data["toast"], "No microphone found.");
+    assert_eq!(data["failed"], true);
+    assert_eq!(data["deleted"], true);
+    assert!(data["sent"].is_null());
+}
+
+#[test]
 fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     use crate::plugin_api::audio_player::{Op, take_ops};
 

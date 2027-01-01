@@ -436,7 +436,7 @@ definePlugin({
                             picker = undefined;
                         }
                     },
-                    async onAction(action, value) {
+                    async onAction(action, value, pointer) {
                         if (!current() || busy) return;
                         busy = true;
                         try {
@@ -450,46 +450,60 @@ definePlugin({
                                 const sticker = stickers[Number(action.slice(8))];
                                 if (!sticker || !/^https:\/\/[^\s<>]+$/i.test(sticker.image))
                                     throw new Error("Invalid sticker link.");
-                                const prompt = settings.store.promptToUpload || equicord.composer.getDraft(channelId);
-                                const response = await fetch(sticker.image);
-                                if (!response.ok) throw new Error("Could not load the sticker.");
-                                const frames = await decode(await response.bytes());
-                                if (!frames.length) throw new Error("Empty sticker image.");
-                                if (!current()) return;
-                                const animated = sticker.isAnimated || frames.length > 1;
-                                let bytes: Uint8Array;
-                                if (animated) {
-                                    bytes = await encodeGif(frames);
+                                if (pointer?.shiftKey) {
+                                    if (pointer.ctrlKey) {
+                                        const draft = equicord.composer.getDraft(channelId);
+                                        const space = draft && !/\s$/.test(draft) ? " " : "";
+                                        equicord.composer.insertText(space + sticker.image, channelId);
+                                    } else {
+                                        const sent = await RestAPI.post({
+                                            url: "/channels/" + channelId + "/messages",
+                                            body: { content: sticker.image, allowed_mentions: { parse: [] } },
+                                        });
+                                        if (!sent.ok) throw new Error("Could not send the sticker link.");
+                                    }
                                 } else {
-                                    const [image] = frames;
-                                    const scale = 160 / Math.max(image.width, image.height);
-                                    const width = Math.max(1, Math.round(image.width * scale));
-                                    const height = Math.max(1, Math.round(image.height * scale));
-                                    bytes = await encodePng(await canvas(160, 160, [{ image, x: 0, y: 0, width, height, smooth: true }]));
-                                }
-                                if (!current()) return;
-                                if (prompt || settings.store.promptToUpload || equicord.composer.getDraft(channelId)) {
-                                    if (!await attachImage?.(channelId, bytes)) throw new Error("Could not add the sticker to the draft.");
-                                } else {
-                                    const name = (sticker.filename || new URL(sticker.image).pathname).split(/[/\\]/).pop();
-                                    const filename = animated ? "sticker.gif" : name && /^[^\x00-\x1f<>:"|?*]{1,240}\.png$/i.test(name) ? name : "sticker.png";
-                                    const url = "/channels/" + channelId;
-                                    const reserve = await RestAPI.post({
-                                        url: url + "/attachments", body: { files: [{ id: "0", filename, file_size: bytes.length }] },
-                                    });
-                                    const slot = reserve.body?.attachments?.[0];
+                                    const prompt = settings.store.promptToUpload || equicord.composer.getDraft(channelId);
+                                    const response = await fetch(sticker.image);
+                                    if (!response.ok) throw new Error("Could not load the sticker.");
+                                    const frames = await decode(await response.bytes());
+                                    if (!frames.length) throw new Error("Empty sticker image.");
                                     if (!current()) return;
-                                    if (!reserve.ok || !slot?.upload_url || !slot.upload_filename) throw new Error("Cannot attach stickers here.");
-                                    const put = await fetch(slot.upload_url, { method: "PUT", body: bytes });
+                                    const animated = sticker.isAnimated || frames.length > 1;
+                                    let bytes: Uint8Array;
+                                    if (animated) {
+                                        bytes = await encodeGif(frames);
+                                    } else {
+                                        const [image] = frames;
+                                        const scale = 160 / Math.max(image.width, image.height);
+                                        const width = Math.max(1, Math.round(image.width * scale));
+                                        const height = Math.max(1, Math.round(image.height * scale));
+                                        bytes = await encodePng(await canvas(160, 160, [{ image, x: 0, y: 0, width, height, smooth: true }]));
+                                    }
                                     if (!current()) return;
-                                    if (!put.ok) throw new Error("Sticker upload failed.");
-                                    const sent = await RestAPI.post({
-                                        url: url + "/messages",
-                                        body: { attachments: [{ id: "0", filename, uploaded_filename: slot.upload_filename }] },
-                                    });
-                                    if (!sent.ok) throw new Error("Could not send the sticker.");
+                                    if (prompt || settings.store.promptToUpload || equicord.composer.getDraft(channelId)) {
+                                        if (!await attachImage?.(channelId, bytes)) throw new Error("Could not add the sticker to the draft.");
+                                    } else {
+                                        const name = (sticker.filename || new URL(sticker.image).pathname).split(/[/\\]/).pop();
+                                        const filename = animated ? "sticker.gif" : name && /^[^\x00-\x1f<>:"|?*]{1,240}\.png$/i.test(name) ? name : "sticker.png";
+                                        const url = "/channels/" + channelId;
+                                        const reserve = await RestAPI.post({
+                                            url: url + "/attachments", body: { files: [{ id: "0", filename, file_size: bytes.length }] },
+                                        });
+                                        const slot = reserve.body?.attachments?.[0];
+                                        if (!current()) return;
+                                        if (!reserve.ok || !slot?.upload_url || !slot.upload_filename) throw new Error("Cannot attach stickers here.");
+                                        const put = await fetch(slot.upload_url, { method: "PUT", body: bytes });
+                                        if (!current()) return;
+                                        if (!put.ok) throw new Error("Sticker upload failed.");
+                                        const sent = await RestAPI.post({
+                                            url: url + "/messages",
+                                            body: { attachments: [{ id: "0", filename, uploaded_filename: slot.upload_filename }] },
+                                        });
+                                        if (!sent.ok) throw new Error("Could not send the sticker.");
+                                    }
                                 }
-                                modal.close();
+                                if (!pointer?.ctrlKey && current()) modal.close();
                                 await DataStore.update<Sticker[]>(RECENT_STICKERS_KEY, previous =>
                                     [sticker, ...(previous ?? []).filter(s => s.id !== sticker.id)].slice(0, 16));
                                 return;

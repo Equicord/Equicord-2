@@ -426,6 +426,61 @@ fn more_stickers_migrates_pack_references_and_preserves_unchanged_keys() {
 }
 
 #[test]
+fn more_stickers_shift_sends_only_the_link_and_control_keeps_the_picker_open() {
+    let mut rig = Rig::new();
+    let plugin = "MoreStickers";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name MoreStickers\n"))
+        .unwrap();
+    settings_model::set("plugins.MoreStickers.enabled", true);
+    rig.load(plugin, &[
+        "((equicord,fetch) => {\n", code, r#"
+        })({
+            ...equicord,
+            stores: {...equicord.stores,activeChannelId: () => "41"},
+            composer: {
+                getDraft: () => "typed",
+                insertText: (text,channel) => equicord.storage.set("inserted",[text,channel])
+            },
+            dataStore: {...equicord.dataStore,
+                get: async key => key === "MoreStickers:Packs" ? [{id:"p",title:"Test"}]
+                    : key === "p" ? {stickers:[{id:"s",title:"Cat",image:"https://example.org/cat.png",stickerPackId:"p"}]} : [],
+                update: async (key,fn) => equicord.storage.set("recent",fn([]))
+            },
+            RestAPI: {post: async ({url,body}) => {
+                equicord.storage.set("sent",[url,body.content]);
+                return {ok:true};
+            }},
+            ui: {...equicord.ui,modals:{...equicord.ui.modals,open(options) {
+                equicord.gateway.on("test:sticker", pointer => options.onAction("sticker-0",undefined,pointer));
+                return {close() {equicord.storage.set("closed",true); options.onClose();}};
+            }}}
+        },async () => {equicord.storage.set("fetched",true); throw Error("unexpected fetch");});
+        "#,
+    ].concat());
+    rig.pump();
+    rig.click("chat_button", plugin, "more-stickers", json!({"channelId":"41"}));
+    rig.pump();
+    rig.after("test:sticker", r#"{"ctrlKey":true,"shiftKey":true}"#);
+    rig.pump();
+    let data = rig.storage(plugin);
+    assert_eq!(data["inserted"], json!([" https://example.org/cat.png", "41"]));
+    assert!(data["sent"].is_null() && data["closed"].is_null());
+    rig.after("test:sticker", r#"{"shiftKey":true}"#);
+    rig.pump();
+    let data = rig.storage(plugin);
+    assert_eq!(
+        data["sent"],
+        json!(["/channels/41/messages", "https://example.org/cat.png"])
+    );
+    assert_eq!(data["closed"], true);
+    assert!(data["fetched"].is_null());
+    assert_eq!(data["recent"][0]["id"], "s");
+    rig.disable(plugin);
+}
+
+#[test]
 fn more_stickers_pages_packs_and_preserves_drafts() {
     let mut rig = Rig::new();
     let plugin = "MoreStickers";

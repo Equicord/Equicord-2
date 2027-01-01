@@ -13494,6 +13494,47 @@ fn image_zoom_scales_wheel_input_over_the_preview_and_respects_session_settings(
 }
 
 #[test]
+fn image_link_restores_rendered_history_without_changing_the_cached_url() {
+    use crate::api::{gateway, state};
+    use crate::plugin_api::{extensions, message_accessories};
+
+    let mut rig = Rig::new();
+    state::reset();
+    rig.builtin("ImageLink");
+    let channel = 100000000000000010u64;
+    let id = 111111111111111123u64;
+    let url = "https://example.org/view/one";
+    let message = json!({"id":id.to_string(),"channel_id":channel.to_string(),"content":url,
+        "embeds":[{"type":"image","url":url}]});
+    state::ingest("MESSAGE_CREATE", &message.to_string());
+    let render = |rig: &mut Rig| {
+        let entries = extensions::visible_for_slot("message_accessory");
+        message_accessories::resolve(channel, id, entries, || None);
+        rig.pump();
+    };
+    gateway::enable_local();
+    render(&mut rig);
+    let first = gateway::next_local_frame();
+    message_accessories::invalidate(&channel.to_string(), &id.to_string());
+    render(&mut rig);
+    let duplicate = gateway::next_local_frame();
+    rig.disable("ImageLink");
+    let restore = gateway::next_local_frame();
+    gateway::disable_local();
+    assert!(duplicate.is_none());
+    for (frame, expected) in [(first, format!("{url}\u{200b}")), (restore, url.to_owned())] {
+        let event: Value = serde_json::from_slice(&frame.unwrap().bytes).unwrap();
+        assert_eq!(event["t"], "MESSAGE_UPDATE");
+        assert_eq!(event["d"]["content"], expected);
+    }
+    assert_eq!(
+        state::query("message", &channel.to_string(), &id.to_string())["content"],
+        url
+    );
+    state::reset();
+}
+
+#[test]
 fn image_link_applies_once_to_cached_media_links() {
     use crate::api::state;
 

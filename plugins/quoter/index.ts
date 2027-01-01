@@ -1,3 +1,4 @@
+import { attachImage } from "@api/Files";
 import { canvas, decode, text } from "@api/Images";
 import { definePluginSettings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
@@ -199,7 +200,7 @@ function quote(content: string, author: Author, channelId: string) {
     editor.open({
         title: "Catch Them In 4K.",
         size: "md",
-        filename,
+        filename, channelId,
         destinationAction(action, value, redraw) {
             if (action === "send") picker = destinations(channelId, redraw);
             else if (action === "cancel") picker?.close();
@@ -239,6 +240,7 @@ function quote(content: string, author: Author, channelId: string) {
                     { type: "stack", height: 30, children: [] },
                     { type: "row", gap: 8, children: [
                         button("save", "Export"),
+                        ...(attachImage ? [button("attach", "Add to draft")] : []),
                         button("send", "Send"),
                     ] },
                 ],

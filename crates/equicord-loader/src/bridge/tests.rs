@@ -1689,6 +1689,7 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
             "Test quote".to_owned(),
             json!(["Test quote - Alice.png", 1200, 600]),
         ),
+        ("Quoter", "vc-quote", "Stage this".to_owned(), json!(["11", 1200, 600])),
         (
             "Quoter",
             "vc-quote",
@@ -1750,7 +1751,11 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
                         content:sample, author:{id:"100", username:"Alice"},
                         attachments:[{filename:"test.png",url:"https://example.invalid/test.png"}]
                     }) },
-                    files: { ...equicord.files, async saveBytes(filename, data) {
+                    files: { ...equicord.files, async attachImage(channel, data) {
+                        const [frame] = await equicord.images.decode(data);
+                        equicord.storage.set("saved", [channel, frame.width, frame.height]);
+                        return true;
+                    }, async saveBytes(filename, data) {
                         const [frame] = await equicord.images.decode(data);
                         equicord.storage.set("saved", [filename, frame.width, frame.height]);
                         return true;
@@ -1797,7 +1802,7 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
                                         equicord.storage.set("search", [suggestion.action, suggestion.children[0].icon, suggestion.children[1].children[0].text,
                                             suggestion.children[2].children[0].text, disabled, selected?.placeholder]);
                                         await options.onAction("cancel");
-                                        await options.onAction("save");
+                                        await options.onAction(sample === "Stage this" ? "attach" : "save");
                                     });
                                     return;
                                 }
@@ -1851,7 +1856,7 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
             } else if content.contains('🍊') {
                 assert_eq!(rig.storage(name)["emoji"], 130);
             } else {
-                assert_eq!(rig.storage(name)["fonts"]["Test quote"], 1);
+                assert_eq!(rig.storage(name)["fonts"][&content], 1);
             }
             assert_eq!(rig.storage(name)["fonts"]["- Alice"], 2);
             assert_eq!(rig.storage(name)["fonts"]["@Alice"], 2);
@@ -1873,7 +1878,7 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
                     "md",
                     20,
                     ["Grayscale", "Save as GIF", "Show Watermark"],
-                    ["Export", "Send"]
+                    ["Export", "Add to draft", "Send"]
                 ])
             );
         }

@@ -33355,7 +33355,7 @@ fn fake_profile_themes_copy_the_colors_shown_on_each_card() {
             r#"
             let finish;
             equicord.gateway.on("test:theme", () => finish({body: {user_profile: {
-                bio: Array.from("[#aabbcc,#ddeeff]", c => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("")
+                bio: "Stargazing " + Array.from("[#aabbcc,#ddeeff]", c => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("")
             }}}));
             ((equicord) => {
             "#,
@@ -33367,7 +33367,7 @@ fn fake_profile_themes_copy_the_colors_shown_on_each_card() {
                     finish = resolve;
                 })},
                 stores: {...equicord.stores,
-                    me: () => ({id:"848339671629299742"}),
+                    me: () => ({id:"848339671629299742",global_name:"Moon",username:"moony",avatar:"abc"}),
                     activeChannelId: () => "11",
                     profile() {
                         if (!finish) return null;
@@ -33397,6 +33397,19 @@ fn fake_profile_themes_copy_the_colors_shown_on_each_card() {
     let picker = rig.render_ui(plugin, "").unwrap();
     assert_eq!(picker["children"][4]["children"][0]["value"], "#aabbcc");
     assert_eq!(picker["children"][4]["children"][1]["value"], "#ddeeff");
+    let preview = &picker["children"][8];
+    assert_eq!(preview["background"], "#aabbcc");
+    let top = &preview["children"][0]["children"];
+    assert_eq!(top[0]["userId"], user.to_string());
+    assert_eq!(
+        top[0]["src"],
+        format!("https://cdn.discordapp.com/avatars/{user}/abc.png?size=128")
+    );
+    assert_eq!(top[1]["children"][0]["text"], "Moon");
+    assert_eq!(top[1]["children"][1]["text"], "moony");
+    let about = &preview["children"][1];
+    assert_eq!(about["background"], "#ddeeff");
+    assert_eq!(about["children"][0]["text"], "Stargazing");
     test_sections(user, false);
     rig.pump();
     let global = test_sections(user, false)[0].2.clone();
@@ -33418,6 +33431,12 @@ fn fake_profile_themes_copy_the_colors_shown_on_each_card() {
     rig.pump();
     rig.ui_action(plugin, "", "copy", None);
     assert_eq!(rig.storage(plugin)["copied"], "[#ffffff,#000000]");
+    let preview = &rig.render_ui(plugin, "").unwrap()["children"][8];
+    assert_eq!(preview["background"], "#ffffff");
+    assert_eq!(preview["children"][0]["children"][1]["children"][0]["color"], "#000000");
+    let about = &preview["children"][1];
+    assert_eq!(about["background"], "#000000");
+    assert_eq!(about["children"][0]["color"], "#ffffff");
     rig.ui_action(plugin, "", "load", None);
     rig.after("test:theme", "{}");
     rig.pump();

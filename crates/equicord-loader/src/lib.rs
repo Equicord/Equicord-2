@@ -263,6 +263,7 @@ fn on_attach() {
         status.push(patches::limitless_screenshare::presets::install(host));
         status.push(patches::loading_quotes::install(host));
         status.push(patches::media_playback_speed::install(host));
+        status.push(patches::more_user_tags::install(host));
         status.push(patches::streaming_codec_disabler::install(host));
         status.push(patches::no_rpc::install(host));
         #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]

@@ -24903,6 +24903,18 @@ fn more_user_tags_combines_bot_and_role_badges_and_clears_the_header_rule() {
     settings_model::set(hide, true);
     rig.engine.handle(Task::Setting(hide.to_owned()));
     assert_eq!(badges(&mut rig), [json!("Helper")]);
+    let styles = styles::list_styles();
+    let css = styles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "more-user-tags-app")
+        .unwrap()["css"]
+        .as_str()
+        .unwrap();
+    for selector in ["#reply-app-tag-*", "#system-app-tag-*", "#app-tag"] {
+        assert!(css.contains(selector));
+    }
     rig.ui_action("MoreUserTags", "tagSettings", "text:MODERATOR", Some("Guide"));
     assert_eq!(badges(&mut rig), [json!("Guide")]);
     for key in [bot, hide] {

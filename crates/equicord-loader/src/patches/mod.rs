@@ -96,6 +96,7 @@ pub mod message_alerts;
 pub mod messages;
 pub mod mic_loopback_tester;
 pub mod middle_click_tweaks;
+pub mod more_user_tags;
 pub mod native_audio;
 pub mod never_pause_previews;
 pub mod no_mosaic;

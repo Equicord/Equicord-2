@@ -17397,6 +17397,42 @@ fn mention_avatars_show_guild_profiles_and_skip_escaped_mentions() {
 }
 
 #[test]
+fn markdown_tables_resolve_visible_mentions_in_the_messages_guild() {
+    use crate::api::state;
+    let mut rig = Rig::new();
+    state::reset();
+    state::ingest("READY",&json!({
+        "user":{"id":"100","username":"me"},
+        "guilds":[
+            {"id":"777","roles":[{"id":"777","permissions":"1024"},{"id":"101","name":"Team"}],
+             "members":[{"user":{"id":"100"},"roles":[]}],
+             "channels":[
+                {"id":"1001","type":0,"name":"general"},
+                {"id":"1002","type":0,"name":"staff","permission_overwrites":[{"type":1,"id":"100","deny":"1024","allow":"0"}]}
+             ]},
+            {"id":"888","owner_id":"100","channels":[{"id":"1003","type":0,"name":"other"}]}
+        ]
+    }).to_string());
+    rig.builtin("MarkdownTables");
+    let table = rig.message_accessory(
+        "MarkdownTables",
+        1001,
+        26,
+        json!({
+            "content":"Who | Where\n--- | ---\n<@&101> | <#1001>\n<@&102> | <#1002>\n`<@&101>` | <#1003>"
+        }),
+    );
+    let rows = &table["children"][0]["children"];
+    let text = |row: usize, col: usize| &rows[row]["children"][col]["children"][0]["text"];
+    assert_eq!(text(2, 0), "@Team");
+    assert_eq!(text(2, 1), "#general");
+    assert_eq!(text(4, 0), "<@&102>");
+    assert_eq!(text(4, 1), "<#1002>");
+    assert_eq!(text(6, 0), "<@&101>");
+    assert_eq!(text(6, 1), "<#1003>");
+}
+
+#[test]
 fn markdown_tables_mix_code_with_formatted_cells() {
     let mut rig = Rig::new();
     rig.builtin("MarkdownTables");

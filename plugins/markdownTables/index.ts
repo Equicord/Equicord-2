@@ -1,6 +1,7 @@
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { definePluginSettings } from "@api/Settings";
-import { EquicordDevs } from "@utils/constants";
+import { ChannelStore, GuildStore, PermissionStore } from "@api/Stores";
+import { EquicordDevs, PermissionsBits } from "@utils/constants";
 import { avatarUrlFor } from "@utils/mentionAccessory";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -27,12 +28,16 @@ definePlugin({
     authors: [EquicordDevs.yafyx],
     settings,
     start() {
-        addMessageAccessory("MarkdownTables", ({ message, messageId }) => {
+        addMessageAccessory("MarkdownTables", ({ message, messageId, channel, channelId }) => {
             if (typeof message.content !== "string") return null;
+            const tables = parseTables(message.content);
+            if (!tables.length) return null;
+            const guildId = channel?.guild_id ?? ChannelStore.getChannel(channelId)?.guild_id ?? message.guild_id;
+            const roles = guildId && message.content.includes("<@&") ? GuildStore.getGuild(guildId)?.roles : undefined;
             const mentions = Array.isArray(message.mentions) ? message.mentions : [];
             const nodes: Equicord.UiNode[] = [];
             let remaining = 256;
-            for (const { start, header, align, rows } of parseTables(message.content)) {
+            for (const { start, header, align, rows } of tables) {
                 remaining -= align.length * rows.length;
                 if (remaining < 0) break;
                 if (!settings.store.hideToggle) {
@@ -56,12 +61,12 @@ definePlugin({
                         nodes.push({ type: "markdown", text: cell, size: 13, weight: header && !index ? 600 : 400 });
                         width = Math.max(...cell.split("\n").map(line => line.length * 8));
                     } else {
-                        const tokens = [...cell.matchAll(/\\.|``([^\n]*?)``|`([^`\n]*)`|\*\*|<@!?(\d{1,20})>|<(a?):(\w+):(\d{1,20})>|$/g)];
+                        const tokens = [...cell.matchAll(/\\.|``([^\n]*?)``|`([^`\n]*)`|\*\*|<@!?(\d{1,20})>|<(a?):(\w+):(\d{1,20})>|<(#|@&)(\d{1,20})>|$/g)];
                         const lastBold = tokens.findLastIndex(token => token[0] === "**");
                         let bold = false;
                         let cursor = 0;
                         for (const [i, token] of tokens.entries()) {
-                            const [match, double, single, userId, animated, name, emojiId] = token;
+                            const [match, double, single, userId, animated, name, emojiId, kind, id] = token;
                             if (match.startsWith("\\") || (i === lastBold && !bold)) continue;
                             const plain = cell.slice(cursor, token.index);
                             if (plain || !cell) {
@@ -78,6 +83,19 @@ definePlugin({
                                 const display = avatarUrlFor(userId, user).name;
                                 nodes.push({ type: "user_mention", userId, name: display });
                                 width += (display.length + 2) * 8;
+                            } else if (kind) {
+                                let text = match;
+                                if (kind === "@&") {
+                                    const role = Array.isArray(roles) && roles.find(r => r?.id === id);
+                                    if (role?.name) text = `@${role.name}`;
+                                } else {
+                                    const target = ChannelStore.getChannel(id);
+                                    if (target?.name && guildId && target.guild_id === guildId && PermissionStore.can(PermissionsBits.VIEW_CHANNEL, target)) {
+                                        text = `#${target.name}`;
+                                    }
+                                }
+                                nodes.push({ type: "text", text, size: 13, color: text === match ? "text" : "link" });
+                                width += text.length * 8;
                             } else if (emojiId) {
                                 nodes.push({
                                     type: "image", size: 18, tooltip: `:${name}:`, animated: !!animated,

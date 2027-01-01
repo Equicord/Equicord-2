@@ -11027,6 +11027,70 @@ fn vc_narrator_speaks_the_viewed_servers_nickname_and_only_local_toggles() {
 }
 
 #[test]
+
+fn voice_stats_ends_the_old_session_on_ready_and_resumes_from_its_voice_states() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let plugin = "VoiceStats";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name VoiceStats\n"))
+        .unwrap();
+    settings_model::set("plugins.VoiceStats.enabled", true);
+    rig.load(
+        plugin,
+        &[
+            r#"
+            let now = 1000;
+            equicord.gateway.on("test:advance", ({seconds}) => now += seconds * 1000);
+            ((Date) => {
+            "#,
+            code,
+            "})({now: () => now});",
+        ]
+        .concat(),
+    );
+    rig.after("READY", r#"{"user":{"id":"848339671629299742"}}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"1","channel_id":"vc1"}"#);
+    rig.after(
+        "VOICE_STATE_UPDATE",
+        r#"{"user_id":"848339671629299742","channel_id":"vc1"}"#,
+    );
+    rig.after("test:advance", r#"{"seconds":5}"#);
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"848339671629299742"},"guilds":[{"id":"g1"}]}"#,
+    );
+    assert_eq!(rig.storage(plugin)["totals"], json!({"1":5}));
+    rig.after("test:advance", r#"{"seconds":60}"#);
+    rig.after(
+        "READY_SUPPLEMENTAL",
+        r#"{"guilds":[{"id":"g1","voice_states":[
+            {"user_id":"1","channel_id":"vc2"},
+            {"user_id":"848339671629299742","channel_id":"vc2"}
+        ]}]}"#,
+    );
+    rig.after("test:advance", r#"{"seconds":7}"#);
+    rig.after("READY", r#"{"user":{"id":"848339671629299742"},"guilds":[]}"#);
+    rig.after("test:advance", r#"{"seconds":60}"#);
+    rig.after(
+        "GUILD_CREATE",
+        r#"{"id":"g1","voice_states":[
+            {"user_id":"1","channel_id":"vc2"},
+            {"user_id":"848339671629299742","channel_id":"vc2"}
+        ]}"#,
+    );
+    rig.after("test:advance", r#"{"seconds":4}"#);
+    rig.after(
+        "GUILD_CREATE",
+        r#"{"id":"g1","voice_states":[{"user_id":"2","channel_id":"vc2"}]}"#,
+    );
+    rig.after("test:advance", r#"{"seconds":3}"#);
+    rig.disable(plugin);
+    assert_eq!(rig.storage(plugin)["totals"], json!({"1":19,"2":3}));
+}
+
+#[test]
 fn exit_sounds_waits_for_playback_and_cancels_stale_disconnects() {
     let mut rig = Rig::new();
     let plugin = "ExitSounds";

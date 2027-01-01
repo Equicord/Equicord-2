@@ -1504,7 +1504,8 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
         "code" => {
             let size = node["size"].as_f64().unwrap_or(13.0) as f32;
             let mut block = g.style(g.stack(0.0), |style| {
-                style.px::<4>(style.layout.padding, 8.0);
+                let padding = if node["inline"] == true { 2.0 } else { 8.0 };
+                style.px::<4>(style.layout.padding, padding);
                 style.px::<4>(style.layout.corner_radii, 4.0);
                 style.border_with_color(DIVIDER);
                 style.background(CODE_BACKGROUND);

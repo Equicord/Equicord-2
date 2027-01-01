@@ -16380,7 +16380,10 @@ fn markdown_tables_align_cells_and_preserve_escaped_pipes() {
         json!({"content":"ID | Icon\n--- | ---\n1 | <:hi:123456789012345678>"}),
     );
     assert_eq!(compact["children"][0]["children"][2]["children"][1]["width"], 48);
-    assert_eq!(rows[4]["children"][0]["children"][0]["text"], "`<@100>`");
+    assert_eq!(
+        rows[4]["children"][0]["children"][0],
+        json!({"type":"code","inline":true,"text":"<@100>","size":13})
+    );
     assert_eq!(rows[4]["children"][1]["children"][0]["text"], r"\<:wave:123>");
 }
 
@@ -17391,6 +17394,33 @@ fn mention_avatars_show_guild_profiles_and_skip_escaped_mentions() {
         view["children"][0]["children"][0]["src"],
         "https://cdn.discordapp.com/guilds/300/users/101/avatars/guild_avatar.png?size=256"
     );
+}
+
+#[test]
+fn markdown_tables_mix_code_with_formatted_cells() {
+    let mut rig = Rig::new();
+    rig.builtin("MarkdownTables");
+    let table = rig.message_accessory(
+        "MarkdownTables",
+        11,
+        25,
+        json!({
+            "content":"A | B\n--- | ---\n**hi** ``x`<@1>`` <@2> | \\<@3> then <@4>\n`**raw**` | **unclosed"
+        }),
+    );
+    assert_valid_ui_node(&table, "MarkdownTables");
+    let rows = &table["children"][0]["children"];
+    let left = &rows[2]["children"][0]["children"];
+    assert_eq!(left[0]["weight"], 600);
+    assert_eq!(left[0]["text"], "hi");
+    assert_eq!(left[2]["type"], "code");
+    assert_eq!(left[2]["text"], "x`<@1>");
+    assert_eq!(left[4]["userId"], "2");
+    let right = &rows[2]["children"][1]["children"];
+    assert_eq!(right[0]["text"], r"\<@3> then ");
+    assert_eq!(right[1]["userId"], "4");
+    assert_eq!(rows[4]["children"][0]["children"][0]["text"], "**raw**");
+    assert_eq!(rows[4]["children"][1]["children"][0]["text"], "**unclosed");
 }
 
 #[test]

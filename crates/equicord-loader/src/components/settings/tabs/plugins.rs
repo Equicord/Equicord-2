@@ -1694,7 +1694,7 @@ fn render_extension_tree(
             }
             extension_tooltip(g, next, node, container)
         }
-        "dot" | "markdown" => crate::components::plugin_modal::render_node(g, node, depth),
+        "dot" | "markdown" | "code" => crate::components::plugin_modal::render_node(g, node, depth),
         "image" if slot == "message_accessory" && node["size"].is_null() && node["height"].is_null() => {
             let src = node["src"].as_str().unwrap_or_default();
             if !src.starts_with("https://cdn.discordapp.com/attachments/")

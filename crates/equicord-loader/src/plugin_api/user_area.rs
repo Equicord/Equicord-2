@@ -1238,7 +1238,7 @@ fn render_music_control_btn(
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-fn render_lyrics_strip(g: &Gpui, line: &str) -> Div {
+fn render_lyrics_strip(g: &Gpui, track: &str, line: &str) -> Div {
     let strip = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
         style.px::<1>(style.layout.padding, 6.0);
@@ -1258,7 +1258,16 @@ fn render_lyrics_strip(g: &Gpui, line: &str) -> Div {
         style.px::<1>(style.layout.min_size, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
     });
-    g.child(g.child(strip, note), txt)
+    let strip = g.child(g.child(strip, note), txt);
+    g.attach_right_click_owned(strip, track, |id, _| {
+        let press = *gpui::LAST_PRESS.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(([x, y], ..)) = press {
+            crate::bridge::dispatch_event(
+                "equicord:music-lyrics",
+                json!({"trackId": id, "pointer":{"clientX":x,"clientY":y}}),
+            );
+        }
+    })
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -1412,7 +1421,7 @@ fn build_music_player_content(
     });
 
     if lyrics_above && let Some(line) = &lyric_line {
-        wrapper = g.child(wrapper, render_lyrics_strip(g, line));
+        wrapper = g.child(wrapper, render_lyrics_strip(g, &track.track_id, line));
     }
 
     if show_player {
@@ -1648,7 +1657,7 @@ fn build_music_player_content(
     }
 
     if !lyrics_above && let Some(line) = &lyric_line {
-        wrapper = g.child(wrapper, render_lyrics_strip(g, line));
+        wrapper = g.child(wrapper, render_lyrics_strip(g, &track.track_id, line));
     }
 
     wrapper

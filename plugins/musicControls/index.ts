@@ -1,3 +1,4 @@
+import { openContextMenu } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { connectWs } from "@api/LocalSocket";
 import { definePluginSettings } from "@api/Settings";
@@ -208,7 +209,7 @@ let tidalVolume: number | undefined;
 let trackInfo: Equicord.CustomModalHandle | undefined;
 let volumeTimer: number | undefined;
 let removeHoverStyle: (() => void) | null = null;
-let overrideProvider: ProviderKey | null = null;
+let overrideProvider: { id: string; provider: ProviderKey; } | null = null;
 let lyricsSyncTimer: number | undefined;
 let loadedLyricsTrackId: string | null = null;
 let loadedLyricsLines: SyncedLyric[] | null = null;
@@ -388,6 +389,7 @@ const settings = definePluginSettings({
             { value: "Romanized", label: "Romanize" },
         ],
         onChange() {
+            overrideProvider = null;
             invalidateLoadedLyrics();
         },
     },
@@ -601,7 +603,12 @@ async function convertLyrics(lyrics: SyncedLyric[], targetLang: string, romanize
     return lyrics.map(l => ({ ...l, text: l.text ? (mapped.get(l.text) ?? l.text) : null }));
 }
 
-async function getTrackLyrics(track: ActiveTrack, forcedProvider?: ProviderKey | null): Promise<SyncedLyric[] | null> {
+function selectedProvider(id: string): ProviderKey {
+    if (overrideProvider?.id === id) return overrideProvider.provider;
+    return settings.store.lyricsConversion === "None" ? "Lyrica" : settings.store.lyricsConversion;
+}
+
+async function getTrackLyrics(track: ActiveTrack): Promise<SyncedLyric[] | null> {
     const cache = (await DataStore.get<Record<string, LyricsData | null>>(DATASTORE_LYRICS_KEY)) ?? {};
     if (tidalDestroyed) return null;
     let entry = cache[track.id] ?? null;
@@ -621,7 +628,7 @@ async function getTrackLyrics(track: ActiveTrack, forcedProvider?: ProviderKey |
         await DataStore.set(DATASTORE_LYRICS_KEY, { ...cache, [track.id]: entry });
     }
 
-    const conversion = forcedProvider ?? overrideProvider ?? settings.store.lyricsConversion;
+    const conversion = selectedProvider(track.id);
     const baseLines = entry.lyricsVersions.Lyrica;
     if (conversion === "Translated" && baseLines) {
         if (!entry.lyricsVersions.Translated) {
@@ -657,6 +664,11 @@ function currentTrackPositionSec(track: ActiveTrack): number {
 
 function currentLyricPositionSec(track: ActiveTrack): number {
     return currentTrackPositionSec(track) + (Number(settings.store.lyricDelay) || 0) / 1000;
+}
+
+function currentLyric(track: ActiveTrack) {
+    const position = currentLyricPositionSec(track);
+    return loadedLyricsLines?.findLast(line => line.time <= position);
 }
 
 function syncExternalPlayerState(): void {
@@ -715,13 +727,7 @@ function tickLyricsSync(): void {
         setMusicLyrics?.(null);
         return;
     }
-    const posSec = currentLyricPositionSec(track);
-    let activeIdx = -1;
-    for (let i = 0; i < loadedLyricsLines.length; i++) {
-        if (loadedLyricsLines[i].time <= posSec) activeIdx = i;
-        else break;
-    }
-    const line = activeIdx >= 0 ? (loadedLyricsLines[activeIdx]?.text ?? "") : "";
+    const line = currentLyric(track)?.text;
     setMusicLyrics?.(line ? { trackId: track.id, line } : null);
 }
 
@@ -783,6 +789,38 @@ definePlugin({
         READY() { syncExternalPlayerState(); },
         SESSIONS_REPLACE() { syncExternalPlayerState(); },
         PRESENCE_UPDATE() { syncExternalPlayerState(); },
+        async "equicord:music-lyrics"({ trackId, pointer }: { trackId: string; pointer: { clientX: number; clientY: number; }; }) {
+            const track = getActiveTrack();
+            if (tidalDestroyed || !track || track.id !== trackId || loadedLyricsTrackId !== trackId) return;
+            const line = currentLyric(track)?.text;
+            const items: Equicord.UiMenuItem[] = [];
+            if (line) items.push({
+                id: "copy-lyric", label: "Copy current lyric",
+                action() {
+                    if (equicord.native.copyToClipboard?.(line)) showToast?.("Lyric copied", "success");
+                },
+            });
+            if (track.service === "Spotify") {
+                const cache = await DataStore.get<Record<string, LyricsData | null>>(DATASTORE_LYRICS_KEY);
+                if (tidalDestroyed || getActiveTrack()?.id !== trackId) return;
+                const versions = cache?.[trackId]?.lyricsVersions;
+                const providers = ["Lyrica", "Translated", "Romanized"] as const;
+                items.push({
+                    id: "lyrics-provider", label: "Lyrics Provider",
+                    children: providers.map(provider => ({
+                        id: "provider-" + provider, label: provider + (versions?.[provider] ? " (saved)" : ""),
+                        checked: provider === selectedProvider(trackId),
+                        disabled: provider !== "Lyrica" && !versions?.Lyrica?.length,
+                        action() {
+                            if (tidalDestroyed || getActiveTrack()?.id !== trackId) return;
+                            overrideProvider = { id: trackId, provider };
+                            invalidateLoadedLyrics();
+                        },
+                    })),
+                });
+            }
+            if (items.length) openContextMenu(pointer, "music-lyrics", items);
+        },
         "equicord:music-info"(data: { service: string; title: string; artist?: string; album?: string; link?: string; cover?: string; }) {
             if (tidalDestroyed || !data.title) return;
             const children: Equicord.UiNode[] = [];

@@ -24746,6 +24746,67 @@ fn mutual_group_collection_lists_and_opens_each_shared_channel() {
 }
 
 #[test]
+fn music_controls_uses_the_current_track_and_cached_lyric_versions() {
+    let mut rig = Rig::new();
+    let plugin = "MusicControls";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name MusicControls\n"))
+        .unwrap();
+    settings_model::set("plugins.MusicControls.enabled", true);
+    settings_model::set("plugins.MusicControls.showSpotifyLyrics", true);
+    rig.load(plugin,&[
+        r#"
+        let track = "abc", tick, rows;
+        const cache = {abc:{useLyric:"Lyrica",lyricsVersions:{
+            Lyrica:[{time:0,text:"first fixture"},{time:2,text:"second fixture"}],
+            Romanized:[{time:0,text:"alternate fixture"}]
+        }}};
+        equicord.gateway.on("test:tick", () => tick());
+        equicord.gateway.on("test:track", id => track=id);
+        equicord.gateway.on("test:choose", id => rows.flatMap(row => row.children || row).find(row => row.id === id)?.action({}));
+        ((equicord,setInterval,clearInterval,fetch) => {
+        "#,code,r#"
+        })({...equicord,
+            native:{...equicord.native,showToast(){},setExternalMusicState(){},
+                getSpotifyState:()=>({id:track,name:"Example",artist:"Artist",durationMs:90000,positionMs:2550}),
+                setMusicLyrics: data => equicord.storage.set("current",data?.line ?? null),
+                copyToClipboard: text => {equicord.storage.set("copy",text);return true;}
+            },
+            dataStore:{...equicord.dataStore,get:async key => key==="MusicControlsLyricsCache" ? cache : null,delMany:async()=>{}},
+            ui:{...equicord.ui,contextMenus:{...equicord.ui.contextMenus,open(pointer,id,items) {
+                rows = typeof items === "function" ? items() : items;
+                equicord.storage.set("menu",{pointer,rows});
+                return true;
+            }}}
+        }, fn => {tick=fn;return 1;},()=>{},async()=>{equicord.storage.set("remote",true);throw Error("unexpected fetch");});
+        "#,
+    ].concat());
+    rig.pump();
+    rig.after("test:tick", "{}");
+    assert_eq!(rig.storage(plugin)["current"], "second fixture");
+    let menu = r#"{"trackId":"abc","pointer":{"clientX":2,"clientY":5}}"#;
+    rig.after("equicord:music-lyrics", menu);
+    rig.pump();
+    let data = rig.storage(plugin);
+    assert_eq!(data["menu"]["pointer"]["clientY"], 5);
+    assert_eq!(data["menu"]["rows"][1]["children"][0]["checked"], true);
+    rig.after("test:choose", r#""copy-lyric""#);
+    assert_eq!(rig.storage(plugin)["copy"], "second fixture");
+    rig.after("test:choose", r#""provider-Romanized""#);
+    rig.pump();
+    rig.after("test:tick", "{}");
+    assert_eq!(rig.storage(plugin)["current"], "alternate fixture");
+    rig.after("equicord:music-lyrics", menu);
+    rig.pump();
+    rig.after("test:track", r#""new""#);
+    rig.after("test:choose", r#""provider-Translated""#);
+    rig.pump();
+    assert!(rig.storage(plugin)["remote"].is_null());
+    rig.disable(plugin);
+}
+
+#[test]
 fn music_controls_copy_full_track_details_and_adjust_tidal_volume() {
     let mut rig = Rig::new();
     let plugin = "MusicControls";

@@ -13837,6 +13837,8 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
     };
     let lunch = &serde_json::from_str::<Value>(&rows).unwrap()["children"][0][1]["children"][2];
     assert_eq!(lunch["disabled"], true);
+    assert_eq!(lunch["label"], ":wave: Lunch");
+    assert_eq!(lunch["emojiId"], "123456789012345678");
     assert_eq!(lunch["children"][0]["id"], "status-presets-delete-1");
     rig.click(
         "context_menu",

@@ -181,6 +181,7 @@ definePlugin({
                 items.push({
                     id: "status-presets-apply-" + index,
                     label: statusLabel(status),
+                    emojiId: status.emojiInfo?.id ?? undefined,
                     disabled: status.emojiInfo?.id != null && !nitro,
                     onClick: () => setStatus(status),
                     children: [{

@@ -204,7 +204,9 @@ definePlugin({
             for (const group of groups) {
                 const index = group.findIndex(row => /^(add|set|edit) custom status$/i.test(row.label ?? ""));
                 if (index < 0) continue;
-                group.splice(index + 1, 0, presets);
+                const row = group[index];
+                if (row.canAddSubmenu && !row.children?.length) row.children = items;
+                else group.splice(index + 1, 0, presets);
                 return;
             }
             (groups.at(-1) ?? children).push(presets);

@@ -13803,6 +13803,20 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
         assert_eq!(children[index]["id"], "status-presets", "{rows}");
         assert_eq!(children.as_array().unwrap().len(), labels.len() + 1);
     }
+    for label in ["Add Custom Status", "Edit Custom Status", "Set Custom Status"] {
+        let menu = json!({"navId":"account","navIds":["account"],"children":[[{"label":label,"native":0,"canAddSubmenu":true}]]});
+        let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu.to_string()) else {
+            panic!("missing status submenu")
+        };
+        let group = &serde_json::from_str::<Value>(&rows).unwrap()["children"][0];
+        assert_eq!(group.as_array().unwrap().len(), 1, "{rows}");
+        assert_eq!(group[0]["native"], 0);
+        assert_eq!(group[0]["owner"], plugin);
+        let preset = &group[0]["children"][1];
+        assert_eq!(preset["id"], "status-presets-apply-0");
+        assert_eq!(preset["submenuClick"], true);
+        assert_eq!(preset["children"][0]["id"], "status-presets-delete-0");
+    }
     rig.click(
         "context_menu",
         plugin,

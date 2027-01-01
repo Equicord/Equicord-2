@@ -1683,7 +1683,10 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             (node["multiline"] == true)
                 .then(|| g.text_area(holder, place, value, placeholder, on_modal_input))
                 .flatten()
-                .or_else(|| g.text_input(holder, place, value, placeholder, on_modal_input))
+                .or_else(|| {
+                    let label = interned_placeholder(node["label"].as_str().unwrap_or_default()).unwrap_or_default();
+                    g.labeled_text_input(holder, place, value, placeholder, label, on_modal_input)
+                })
                 .inspect(|_| {
                     if focus {
                         g.focus_text_input(place);

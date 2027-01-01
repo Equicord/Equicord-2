@@ -182,6 +182,7 @@ struct Inputs {
 }
 static INPUTS: OnceLock<Inputs> = OnceLock::new();
 static FIELD_FOCUS: OnceLock<usize> = OnceLock::new();
+static INPUT_LABEL: OnceLock<usize> = OnceLock::new();
 struct PasswordInput {
     editor_at: usize,
     set_masked: usize,
@@ -189,7 +190,7 @@ struct PasswordInput {
 static PASSWORD_INPUT: OnceLock<PasswordInput> = OnceLock::new();
 
 enum InputKind {
-    Text,
+    Text { label: &'static str },
     Area,
     Password { masked: bool },
 }
@@ -2305,7 +2306,6 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
     }
 }
 
-#[cfg(test)]
 fn text_input_label(image: &Image, new: usize, child: usize) -> Result<usize, String> {
     let site = anchor(image, b"ti-helper")?;
     let (start, end) = image.function_bounds(site).ok_or("text input story missing")?;
@@ -4061,6 +4061,12 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
         return Ok(());
     }
     let inputs = prepare_inputs(image, lookup)?;
+    match text_input_label(image, inputs.input_new, inputs.input_child) {
+        Ok(label) => {
+            let _ = INPUT_LABEL.set(label);
+        }
+        Err(err) => crate::log(&format!("settings: input labels unavailable: {err}")),
+    }
     match prepare_placeholder(image, &inputs) {
         Ok(placeholder) => {
             let _ = PLACEHOLDER.set(placeholder);
@@ -4512,7 +4518,19 @@ impl Gpui {
         placeholder: &'static str,
         edited: fn(&'static str, &str),
     ) -> Option<Div> {
-        self.field_input(parent, id, value, placeholder, edited, InputKind::Text)
+        self.labeled_text_input(parent, id, value, placeholder, "", edited)
+    }
+
+    pub(crate) fn labeled_text_input(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        label: &'static str,
+        edited: fn(&'static str, &str),
+    ) -> Option<Div> {
+        self.field_input(parent, id, value, placeholder, edited, InputKind::Text { label })
     }
 
     pub fn password_input(
@@ -4550,11 +4568,11 @@ impl Gpui {
         let inputs = INPUTS.get()?;
         let password = match kind {
             InputKind::Password { masked } => Some((PASSWORD_INPUT.get()?, masked)),
-            InputKind::Text | InputKind::Area => None,
+            InputKind::Text { .. } | InputKind::Area => None,
         };
         let [element_new, element_add] = match kind {
             InputKind::Area => *AREAS.get()?,
-            InputKind::Text | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
+            InputKind::Text { .. } | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
         };
         let (app, window) = (
             RENDER_APP.load(Ordering::Relaxed),
@@ -4639,6 +4657,47 @@ impl Gpui {
             {
                 let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(element_new);
                 new(input.0.as_mut_ptr(), &fields[id].handle);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                element_new,
+                input.0.as_mut_ptr(),
+                [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
+            if let InputKind::Text { label } = kind
+                && !label.is_empty()
+                && let Some(&setter) = INPUT_LABEL.get()
+            {
+                let mut labeled = InputBuffer([0; 0x400]);
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let set: extern "C-unwind" fn(*mut u8, *mut u8, *const u8, usize) = transmute(setter);
+                    set(
+                        labeled.0.as_mut_ptr(),
+                        input.0.as_mut_ptr(),
+                        label.as_ptr(),
+                        label.len(),
+                    );
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    setter,
+                    labeled.0.as_mut_ptr(),
+                    [
+                        input.0.as_mut_ptr() as usize,
+                        label.as_ptr() as usize,
+                        label.len(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+                input = labeled;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
                 if let InputKind::Area = kind {
                     let mut element = [0u64; 4];
                     let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(element_add);
@@ -4651,11 +4710,6 @@ impl Gpui {
             }
             #[cfg(target_arch = "aarch64")]
             {
-                arm64::call_sret(
-                    element_new,
-                    input.0.as_mut_ptr(),
-                    [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
-                );
                 if let InputKind::Area = kind {
                     let mut element = [0u64; 4];
                     arm64::call_sret(

@@ -359,6 +359,7 @@ function registerShare(item: GifItem, term: string) {
 async function favoriteItems(): Promise<GifItem[]> {
     const gifs = (await FrecencyStore.load()).favoriteGifs?.gifs ?? {};
     return Object.entries(gifs)
+        .filter(([, gif]) => gif.format !== 0)
         .sort(([, a], [, b]) => (b.order ?? 0) - (a.order ?? 0))
         .flatMap(([url, gif]): GifItem[] => {
             if (!/^https:\/\/[^\s<>]+$/.test(url)) return [];

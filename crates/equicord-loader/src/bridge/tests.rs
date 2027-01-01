@@ -20937,7 +20937,12 @@ fn gif_provider_removes_a_favorite_without_a_preview() {
     rig.load(
         "GifProviderSwitcher",
         &[
-            "const saved = {favoriteGifs:{gifs:{\"https://example.org/a.gif\":{src:\"\"}}}};\n((equicord) => {\n",
+            r#"const saved = {favoriteGifs:{gifs:{
+                "https://example.org/a.gif":{src:"",format:1},
+                "https://example.org/file.txt":{src:"https://example.org/thumbnail.png",format:0}
+            }}};
+            ((equicord) => {
+            "#,
             code,
             r#"
         })({...equicord, stores: {...equicord.stores,
@@ -20953,6 +20958,10 @@ fn gif_provider_removes_a_favorite_without_a_preview() {
     rig.after("equicord:extension-action", &event.to_string());
     rig.pump();
     event["action"] = json!("star");
+    event["value"] = json!("favorite:https://example.org/file.txt");
+    rig.after("equicord:extension-action", &event.to_string());
+    rig.pump();
+    assert!(rig.storage("GifProviderSwitcher")["change"].is_null());
     event["value"] = json!("favorite:https://example.org/a.gif");
     rig.after("equicord:extension-action", &event.to_string());
     rig.pump();

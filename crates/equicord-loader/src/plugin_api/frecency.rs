@@ -139,7 +139,7 @@ pub fn gif_patch(input: &Value) -> Option<String> {
         let mut value = Vec::new();
         put_len(&mut value, 2, src);
         for (key, n) in [
-            (1, input["format"].as_u64()?.clamp(1, 2)),
+            (1, input["format"].as_u64()?.min(2)),
             (3, input["width"].as_u64()?.clamp(1, 65535)),
             (4, input["height"].as_u64()?.clamp(1, 65535)),
             (5, order + 1),
@@ -392,8 +392,16 @@ mod tests {
         let first = gif_patch(&input).unwrap();
         set(&first);
         assert_eq!(gif_patch(&input).unwrap(), "");
-        input["url"] = json!("https://example.org/b.gif");
+        let url = "https://cdn.discordapp.com/attachments/1/2/file.txt";
+        input["url"] = json!(url);
+        input["src"] = json!("https://example.org/preview.png#encoded");
+        input["format"] = json!(0);
         set(&gif_patch(&input).unwrap());
+        let decoded: Value = serde_json::from_str(&current()).unwrap();
+        let gifs = &decoded["favoriteGifs"]["gifs"];
+        assert_eq!(gifs[url]["format"], 0);
+        assert_eq!(gifs[url]["src"], input["src"]);
+        assert_eq!(gifs["https://example.org/a.gif"]["format"], 1);
         input["favorite"] = json!(false);
         assert_eq!(gif_patch(&input).unwrap(), first);
         set(&crate::api::local_net::base64_encode(&[18, 4, 1]));

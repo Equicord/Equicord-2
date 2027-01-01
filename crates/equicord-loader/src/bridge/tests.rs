@@ -1384,6 +1384,22 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
     assert_eq!(video["previewDelays"], video["delays"]);
     for (item, expected) in [
         (
+            json!({"id":"tenor:12","video":"https://media.tenor.com/abcPo/cat.mp4?sig=ok"}),
+            "https://media.tenor.com/abcd/cat.gif?sig=ok",
+        ),
+        (
+            json!({"id":"tenor:13","src":"https://media.tenor.com/abcP1/cat.mp4"}),
+            "https://media.tenor.com/abcAM/cat.gif",
+        ),
+        (
+            json!({"id":"giphy:13","url":"https://giphy.com/gifs/waving-cat-abcd12345678"}),
+            "https://i.giphy.com/abcd12345678.gif",
+        ),
+        (
+            json!({"id":"other:5","video":"https://nottenor.com/abcPo/cat.mp4"}),
+            "https://nottenor.com/abcPo/cat.mp4",
+        ),
+        (
             json!({"id":"giphy:12","url":"https://example.org/share","preview":"https://example.org/p.gif"}),
             "https://example.org/p.gif",
         ),
@@ -1398,7 +1414,7 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
     ] {
         let payload = json!({"navId":"gif-picker","navIds":["gif-picker"],"children":[],"gif":item});
         assert!(
-            matches!(rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &payload.to_string()), Some(Verdict::Replace(data)) if data.contains("vc-gifmaker"))
+            matches!(rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &payload.to_string()), Some(Verdict::Replace(data)) if data.contains("vc-gifmaker") && data.contains("Edit GIF"))
         );
         rig.click(
             "context_menu",

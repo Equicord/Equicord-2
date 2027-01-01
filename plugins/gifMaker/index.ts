@@ -100,8 +100,21 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
     );
     let url = attachment?.proxy_url ?? attachment?.url;
     if (gif) {
-        url = [gif.url, gif.video, gif.src, gif.preview].find(link => link && /^https:\/\//i.test(link) && /\.gif(?:[?#]|$)/i.test(link))
-            ?? gif.video ?? gif.src ?? gif.preview;
+        const links = [gif.url, gif.video, gif.src, gif.preview].filter((link): link is string => !!link && /^https:\/\//i.test(link));
+        url = links.find(link => /\.gif(?:[?#]|$)/i.test(link))
+            ?? links.find(link => /\.(mp4|webm|mov|m4v|webp)(?:[?#]|$)/i.test(link))
+            ?? gif.video ?? gif.src ?? gif.preview ?? gif.url;
+        if (url && URL.canParse(url)) {
+            const media = new URL(url);
+            if (/(^|\.)tenor\.com$/i.test(media.hostname)) {
+                media.pathname = media.pathname.replace(/(Po|P1)\/([^/]+)\.mp4$/, (_, key, file) =>
+                    (key === "Po" ? "d" : "AM") + "/" + file + ".gif");
+                url = media.href;
+            } else if (/(^|\.)giphy\.com$/i.test(media.hostname)) {
+                const id = media.pathname.match(/[-/]([a-z0-9]{10,})\/?$/i)?.[1];
+                if (id) url = `https://i.giphy.com/${id}.gif`;
+            }
+        }
     }
     let video = /^video\//i.test(attachment?.content_type) || /\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(attachment?.filename || url);
     if (!url && !attachmentId) {
@@ -121,7 +134,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
     if (/\.gif(?:[?#]|$)/i.test(url)) video = false;
     children.push({
         id: "vc-gifmaker",
-        label: "Make GIF",
+        label: gif ? "Edit GIF" : "Make GIF",
         async onClick() {
             try {
                 const channel = SelectedChannelStore.getChannelId();

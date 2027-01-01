@@ -1283,6 +1283,7 @@ extern "C-unwind" fn compose(
     COMPOSER_CHANNEL.store(channel, Ordering::Relaxed);
     let previous_cx = COMPOSER_CX.swap(cx, Ordering::Relaxed);
     #[cfg(target_os = "macos")]
+    // SAFETY: the arm64 composer lends its pane in x0 and Context in x4 until compose returns.
     let _counter = unsafe { crate::patches::character_counter::begin(pane, cx) };
     let args = [pane, channel as usize, a, b, cx, d, e, f];
     // SAFETY: arm64_fields verifies register-only arguments and the output pointer in x8.

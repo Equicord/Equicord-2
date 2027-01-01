@@ -194,8 +194,11 @@ unsafe extern "C-unwind" fn measure(out: *mut usize, text: usize, bytes: usize, 
         unsafe { out.write(2) };
         return out;
     }
-    let original: Build = unsafe { std::mem::transmute(sret_target!(MEASURE)) };
-    unsafe { original(out, text, bytes, limit) }
+    // SAFETY: locate checks the limit argument and result tag. The arm64 adapter returns the output pointer to x8.
+    unsafe {
+        let original: Build = std::mem::transmute(sret_target!(MEASURE));
+        original(out, text, bytes, limit)
+    }
 }
 
 fn color(length: usize, limit: usize, effects: bool) -> &'static str {
@@ -213,8 +216,11 @@ fn color(length: usize, limit: usize, effects: bool) -> &'static str {
 }
 
 unsafe extern "C-unwind" fn render(out: *mut usize, pane: usize, data: usize, cx: usize) -> *mut usize {
-    let original: Build = unsafe { std::mem::transmute(sret_target!(RENDER)) };
-    let result = unsafe { original(out, pane, data, cx) };
+    // SAFETY: locate verifies the three inputs and indirect result. The adapter forwards them in the native order.
+    let result = unsafe {
+        let original: Build = std::mem::transmute(sret_target!(RENDER));
+        original(out, pane, data, cx)
+    };
     let Some(Count {
         length,
         selected,

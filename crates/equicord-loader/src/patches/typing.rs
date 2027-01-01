@@ -1,7 +1,5 @@
 use std::ops::ControlFlow;
-#[cfg(all(windows, target_arch = "x86_64"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use serde_json::Value as Json;
 
@@ -15,7 +13,6 @@ use crate::utils::ops::{Cond, Op};
 const BLOCK_ALL: u8 = 1;
 const CHECK_CHANNEL: u8 = 2;
 static POLICY: AtomicU8 = AtomicU8::new(0);
-#[cfg(all(windows, target_arch = "x86_64"))]
 static SCOPED_BLOCK_LOGGED: AtomicBool = AtomicBool::new(false);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 
@@ -26,12 +23,9 @@ extern "C-unwind" fn detour(handle: usize, arg1: usize, channel: usize, arg3: us
     if policy == BLOCK_ALL {
         return;
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
     if policy == CHECK_CHANNEL {
         use crate::api::gateway::{self, Verdict};
 
-        // The Win64 typing entry takes the channel snowflake as its third argument.
-        // Check the policy here before Phoenix can send through any transport.
         let data = serde_json::json!({ "channel_id": channel.to_string() });
         let allowed = matches!(
             gateway::local("equicord:typing-before", data.to_string()),
@@ -158,6 +152,46 @@ mod tests {
     use crate::utils::arguments;
     use crate::utils::image::testing::load;
     use crate::utils::pins::Pins;
+
+    #[test]
+    fn only_forwards_allowed_channels_while_scoped() {
+        use super::*;
+        use crate::api::gateway::{self, Owner, Verdict};
+        use crate::api::settings_model::tests::LOCK;
+        use std::sync::Mutex;
+
+        static SENT: Mutex<Vec<[usize; 6]>> = Mutex::new(Vec::new());
+        extern "C-unwind" fn send(a: usize, b: usize, channel: usize, d: usize, e: usize, f: usize) {
+            SENT.lock().unwrap().push([a, b, channel, d, e, f]);
+        }
+
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let original = TRAMPOLINE.swap(send as *const () as usize, Ordering::AcqRel);
+        let logged = SCOPED_BLOCK_LOGGED.swap(true, Ordering::Relaxed);
+        let policy = POLICY.swap(BLOCK_ALL, Ordering::Relaxed);
+        let handler = gateway::before(Owner::new(), "equicord:typing-before", |_, data| {
+            if data == r#"{"channel_id":"123456789012345678"}"# {
+                Verdict::Replace(r#"{"allow":true}"#.into())
+            } else {
+                Verdict::Drop
+            }
+        });
+        detour(0, 1, 123456789012345678, 3, 4, 5);
+        POLICY.store(CHECK_CHANNEL, Ordering::Relaxed);
+        detour(1, 2, 77, 4, 5, 6);
+        detour(2, 3, 123456789012345678, 5, 6, 7);
+        gateway::remove(handler);
+        detour(3, 4, 123456789012345678, 6, 7, 8);
+        POLICY.store(0, Ordering::Relaxed);
+        detour(4, 5, 77, 7, 8, 9);
+        POLICY.store(policy, Ordering::Relaxed);
+        SCOPED_BLOCK_LOGGED.store(logged, Ordering::Relaxed);
+        TRAMPOLINE.store(original, Ordering::Release);
+        assert_eq!(
+            *SENT.lock().unwrap(),
+            [[2, 3, 123456789012345678, 5, 6, 7], [4, 5, 77, 7, 8, 9]]
+        );
+    }
 
     #[test]
     fn locates_the_entry() {

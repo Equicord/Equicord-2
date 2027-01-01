@@ -600,7 +600,7 @@ pub(crate) unsafe fn paste_link(state: *mut u8, item: *const [usize; 3], cx: *co
 
 pub(crate) fn attach_image(channel: u64, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    if !cfg!(all(windows, target_arch = "x86_64")) || channel == 0 || channel != extensions::live_context().channel_id {
+    if channel == 0 || channel != extensions::live_context().channel_id {
         return Err("Open the original chat or save the image instead.".into());
     }
     let extension = match image::guess_format(bytes) {

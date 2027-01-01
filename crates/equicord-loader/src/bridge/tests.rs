@@ -17804,6 +17804,31 @@ fn find_reply_checks_loaded_messages_without_fetching_extra_history() {
     rig.pump();
     assert!(rig.storage(plugin)["fetched"].is_null());
     assert_eq!(rig.storage(plugin)["jump"], json!(["50", "9", "20"]));
+    let panel = || {
+        visible_for_slot("chat_panel")
+            .into_iter()
+            .find(|entry| entry.owner == plugin)
+    };
+    let navigate = |rig: &mut Rig, action| {
+        rig.after(
+            "equicord:extension-action",
+            &json!({"slot":"chat_panel","owner":plugin,"id":"replies","action":action}).to_string(),
+        );
+        rig.pump();
+    };
+    let meta = panel().unwrap().meta;
+    assert_eq!(meta["channelId"], "50");
+    let buttons = meta["node"]["children"].as_array().unwrap();
+    assert_eq!(buttons.len(), 5);
+    assert_eq!(buttons[0]["disabled"], true);
+    assert_eq!(buttons[1]["active"], true);
+    navigate(&mut rig, "2");
+    assert_eq!(rig.storage(plugin)["jump"], json!(["50", "9", "18"]));
+    assert_eq!(panel().unwrap().meta["node"]["children"][3]["disabled"], true);
+    navigate(&mut rig, "3");
+    assert_eq!(rig.storage(plugin)["jump"], json!(["50", "9", "18"]));
+    navigate(&mut rig, "dismiss");
+    assert!(panel().is_none());
     settings_model::remove(include_author);
     rig.engine.handle(Task::Setting(include_author.to_owned()));
     let pings = "plugins.FindReply.includePings";
@@ -17828,6 +17853,27 @@ fn find_reply_checks_loaded_messages_without_fetching_extra_history() {
         json!({"channelId":"50","messageId":"21","guildId":"9"}),
     );
     assert_eq!(rig.storage(plugin)["jump"], json!(["50", "9", "23"]));
+    assert!(panel().is_none());
+    for id in 24..=30 {
+        crate::api::state::ingest(
+            "MESSAGE_CREATE",
+            &json!({"id":id.to_string(),"channel_id":"50","message_reference":{"message_id":"22"}}).to_string(),
+        );
+    }
+    render(22);
+    rig.pump();
+    rig.click(POPOVER, plugin, plugin, json!({"channelId":"50","messageId":"22"}));
+    navigate(&mut rig, "7");
+    let meta = panel().unwrap().meta;
+    let buttons = meta["node"]["children"].as_array().unwrap();
+    assert_eq!(buttons.len(), 8);
+    assert_eq!(buttons[1]["label"], "4");
+    assert_eq!(buttons[5]["label"], "8");
+    assert_eq!(buttons[4]["active"], true);
+    navigate(&mut rig, "8");
+    assert_eq!(rig.storage(plugin)["jump"], json!(["50", null, "30"]));
+    rig.after("equicord:channel-select", r#"{"channelId":"51"}"#);
+    assert!(panel().is_none());
     settings_model::remove(pings);
     settings_model::remove(key);
     crate::api::state::reset();

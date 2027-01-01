@@ -1213,6 +1213,7 @@ declare namespace Equicord {
         chat?: "main" | "any" | "edit";
         /** chatBox: with chat "edit", only while one of these messages is edited. */
         messageIds?: string[];
+        channelId?: string;
         chatBarButtonWrapper?: { open: boolean; priority?: number; hideWhenDisabled?: boolean; };
         /** userArea: colors the icon like a muted button (redGlow) or in Discord's warning orange (orangeGlow). */
         redGlow?: boolean;
@@ -1646,6 +1647,7 @@ declare const equicord: {
         readonly messagePopover: Equicord.MessagePopoverRegistry;
         /** Buttons in the native composer action row. */
         readonly chatBox: Equicord.UiSlotRegistry;
+        readonly chatPanel: Equicord.UiSlotRegistry;
         readonly expressionPicker: Equicord.UiSlotRegistry;
         readonly gifPicker: Equicord.UiSlotRegistry;
         /** @deprecated Use chatBox. */

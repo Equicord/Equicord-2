@@ -131,6 +131,7 @@ pub const VALID_SLOTS: &[&str] = &[
     "message_accessory",
     "message_popover",
     "chat_button",
+    "chat_panel",
     "user_area",
     "header_bar",
     "member_list",
@@ -172,6 +173,7 @@ fn slot_bit(slot: &str) -> u32 {
         "expression_picker" => 1 << 11,
         "gif_picker" => 1 << 12,
         "window_menu" => 1 << 13,
+        "chat_panel" => 1 << 14,
         _ => 0,
     }
 }
@@ -198,7 +200,8 @@ pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) ->
         return Err("extension id is required".to_owned());
     }
     let hidden = is_hidden(slot, owner, id);
-    let redraw = matches!(slot, "header_bar" | "server_list") || slot == "chat_button" && meta["chat"] == "edit";
+    let redraw =
+        matches!(slot, "header_bar" | "server_list" | "chat_panel") || slot == "chat_button" && meta["chat"] == "edit";
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     if slot == "message_accessory" {
         let scoped = reg
@@ -300,7 +303,7 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
     if changed && slot == "chat_button" {
         crate::plugin_api::chat_buttons::sync_menu();
     }
-    if changed && slot == "server_list" {
+    if changed && matches!(slot, "server_list" | "chat_panel") {
         crate::components::gpui::redraw_workspace();
     }
     if changed && (slot == "message_accessory" || factory_removed) {
@@ -313,7 +316,7 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
 /// Enables dynamic inline text, labels, badge counters, and `UiNode` updates without
 /// unregistering or losing click handlers.
 pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> bool {
-    let redraw = slot == "server_list"
+    let redraw = matches!(slot, "server_list" | "chat_panel")
         || patch.get("menu").is_some()
         || slot == "chat_button" && (patch.get("chatBarButtonWrapper").is_some() || patch.get("messageIds").is_some());
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());

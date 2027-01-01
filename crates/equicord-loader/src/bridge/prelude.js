@@ -2444,6 +2444,7 @@
                 messageAccessories,
                 messagePopover,
                 chatBox: makeSlot("chat_button"),
+                chatPanel: makeSlot("chat_panel"),
                 expressionPicker: makeSlot("expression_picker"),
                 gifPicker: makeSlot("gif_picker"),
                 chatButtons: makeSlot("chat_button"),

@@ -5,6 +5,7 @@ import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, MessageStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { EmojiPicker } from "@utils/emojiPicker";
 import { messageMarkdown } from "@utils/inlineMarkdown";
 import { confirmAction, openModal, showAlert } from "@utils/modal";
 import { openExternal, openUserProfile, showToast } from "@utils/native";
@@ -400,6 +401,8 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
     const viewer = currentUserId();
     let draft = "";
     let pickingEmoji = false;
+    const picker = new EmojiPicker();
+    const visibleEmoji = new Set<string>();
     const emojis = ["😀", "😂", "🥹", "😍", "😭", "🤔", "👍", "❤️", "🔥", "🎉"];
     let busy = false;
     let closed = false;
@@ -497,13 +500,20 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
         if (!data.reviews.length) rows.push({ type: "text", text: "No reviews yet.", color: "muted" });
         const editing = footer.length > 0;
         const target = type === ReviewType.User ? "@" + displayName : displayName;
-        if (pickingEmoji) footer.push({
-            type: "row", gap: 6, wrap: true,
-            children: emojis.map(emoji => ({
-                type: "row", action: "emoji:" + emoji, padding: 4, radius: 4,
-                children: [{ type: "text", text: emoji, size: 18 }],
-            })),
-        });
+        visibleEmoji.clear();
+        if (pickingEmoji) {
+            const { items, controls } = picker.render("review-emoji", emojis);
+            footer.push(...controls, {
+                type: "row", gap: 6, wrap: true,
+                children: items.map(([, { text, label }]) => {
+                    visibleEmoji.add(text);
+                    return {
+                        type: "row", action: "emoji:" + text, padding: 4, radius: 4, tooltip: label,
+                        children: [messageMarkdown(text, undefined, [], 18)],
+                    };
+                }),
+            });
+        }
         footer.push({
             type: "row", gap: 8, align: "center",
             children: [
@@ -519,7 +529,7 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
         const body: Equicord.UiNode = {
             type: "stack", width: 552, gap: 10, flexShrink: 1,
             children: [
-                { type: "scroll", id: "rdb-reviews-scroll", height: 720, reservedHeight: (editing ? 310 : 210) + (pickingEmoji ? 48 : 0), gap: 2, children: rows },
+                { type: "scroll", id: "rdb-reviews-scroll", height: 720, reservedHeight: (editing ? 310 : 210) + (pickingEmoji ? 168 : 0), gap: 2, children: rows },
                 { type: "stack", borderTop: true, paddingY: 10, gap: 8, children: footer },
             ],
         };
@@ -562,9 +572,12 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 pending = undefined;
             } else if (action === "emojis") {
                 pickingEmoji = !pickingEmoji;
+                if (pickingEmoji) picker.navigate("category");
+            } else if (pickingEmoji && ["search", "category", "next", "previous"].includes(action)) {
+                picker.navigate(action, value);
             } else if (action.startsWith("emoji:")) {
                 const emoji = action.slice(6);
-                if (!emojis.includes(emoji)) return;
+                if (!pickingEmoji || !visibleEmoji.has(emoji)) return;
                 draft += emoji;
                 pickingEmoji = false;
             } else if (action === "more") {

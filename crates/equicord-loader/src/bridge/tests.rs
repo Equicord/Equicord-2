@@ -34267,8 +34267,15 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
             r#"
             })({
                 ...equicord,
-                stores: { ...equicord.stores, me: () => ({ id: "848339671629299742", username: "thororen" }) },
-                native: { ...equicord.native, openExternal: url => equicord.storage.set("opened", url) },
+                stores: {
+                    ...equicord.stores, me: () => ({ id: "848339671629299742", username: "thororen" }),
+                    guilds: () => [{ name: "Test", emojis: [{ name: "wave", id: "42", animated: true }] }]
+                },
+                native: {
+                    ...equicord.native, openExternal: url => equicord.storage.set("opened", url),
+                    emojiCategory: index => index === 1 ? Array.from({length:25}, (_, i) => i === 24 ? "🐇" : "animal" + i) : [],
+                    searchEmoji: query => query === "star" ? ["⭐"] : [],
+                },
                 ui: {
                     ...equicord.ui,
                     modals: {
@@ -34286,6 +34293,17 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
                                 await options.onAction("draft", "hello");
                                 await options.onAction("emojis");
                                 await options.onAction("emoji:🔥");
+                                await options.onAction("emojis");
+                                await options.onAction("category", "Animals & Nature");
+                                await options.onAction("emoji:🐇");
+                                await options.onAction("next");
+                                await options.onAction("emoji:🐇");
+                                await options.onAction("emojis");
+                                await options.onAction("search", ":star:");
+                                await options.onAction("emoji:⭐");
+                                await options.onAction("emojis");
+                                await options.onAction("category", "Server emoji");
+                                await options.onAction("emoji:<a:wave:42>");
                             });
                             return { update: ({ body }) => equicord.storage.set("updated", body) };
                         }
@@ -34343,7 +34361,7 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
     assert_eq!(body[1]["children"][1]["children"][1]["action"], "emojis");
     assert_eq!(body[1]["children"][1]["children"][2]["label"], "Update");
     let editor = &result["updated"]["children"][1]["children"][1]["children"][0];
-    assert_eq!(editor["children"][0]["value"], "hello🔥");
+    assert_eq!(editor["children"][0]["value"], "hello🔥🐇⭐<a:wave:42>");
 }
 
 #[test]

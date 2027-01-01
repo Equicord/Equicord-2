@@ -1,10 +1,13 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::Call;
+use crate::api::settings_model;
 use crate::patches::locate::{caller_functions, functions_referencing};
 use crate::utils::arguments::{self, Abi};
 use crate::utils::flow::{self, Holder, Value};
+use crate::utils::hook::replace_direct_call;
 use crate::utils::image::{Callees, Image, Slots};
 use crate::utils::ops::{self, Op, Target};
 
@@ -162,6 +165,83 @@ fn locate(image: &Image) -> Result<(Call, usize), String> {
     arguments::forwards(image, destination(image, ctor.target), first + 2)
         .map_err(|e| e.describe("video player constructor"))?;
     Ok((ctor, setter))
+}
+
+#[repr(C)]
+struct Player([std::mem::MaybeUninit<usize>; 10]);
+
+type Create = extern "C-unwind" fn(usize, usize) -> Player;
+type SetSpeed = extern "C-unwind" fn(&mut Player, f64, usize);
+
+static CREATE: AtomicUsize = AtomicUsize::new(0);
+static SET_SPEED: AtomicUsize = AtomicUsize::new(0);
+
+extern "C-unwind" fn create(source: usize, app: usize) -> Player {
+    // SAFETY: The original takes a source and app and returns an 80-byte player through the hidden output pointer.
+    let original: Create = unsafe { std::mem::transmute(CREATE.load(Ordering::Acquire)) };
+    let mut player = original(source, app);
+    if super::enabled()
+        && let Some(rate) =
+            settings_model::value("plugins.MediaPlaybackSpeed.defaultVideoSpeed").and_then(|v| v.as_f64())
+        && rate != 1.0
+        && super::SPEEDS.iter().any(|&v| f64::from(v) == rate)
+    {
+        // SAFETY: The rate setter borrows the newly initialized player and its app for this call only.
+        let set_speed: SetSpeed = unsafe { std::mem::transmute(SET_SPEED.load(Ordering::Acquire)) };
+        set_speed(&mut player, rate, app);
+    }
+    player
+}
+
+pub(super) fn install(image: &Image) -> Result<(), String> {
+    let (call, setter) = locate(image)?;
+    replace_direct_call(image, call.site, call.target, create as *const () as usize, || {
+        CREATE.store(call.target, Ordering::Release);
+        SET_SPEED.store(setter, Ordering::Release);
+        Ok(())
+    })
+}
+
+#[test]
+fn applies_only_a_configured_video_rate_to_new_players() {
+    use crate::api::settings_model::tests::{LOCK, swap_store};
+
+    static RATE: AtomicUsize = AtomicUsize::new(0);
+    extern "C-unwind" fn original(source: usize, app: usize) -> Player {
+        assert_eq!((source, app), (19, 73));
+        RATE.store(0, Ordering::Relaxed);
+        Player([std::mem::MaybeUninit::new(0); 10])
+    }
+    extern "C-unwind" fn change(_: &mut Player, rate: f64, app: usize) {
+        assert_eq!(app, 73);
+        assert_eq!(RATE.swap(rate.to_bits() as usize, Ordering::Relaxed), 0);
+    }
+
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut previous = std::collections::BTreeMap::new();
+    swap_store(&mut previous);
+    CREATE.store(original as *const () as usize, Ordering::Release);
+    SET_SPEED.store(change as *const () as usize, Ordering::Release);
+    super::READY.store(true, Ordering::Release);
+    for (enabled, rate, expected) in [
+        (false, 2.0, 0.0_f64),
+        (true, 1.0, 0.0),
+        (true, 0.0, 0.0),
+        (true, 1.33, 0.0),
+        (true, 4.0, 0.0),
+        (true, 0.25, 0.25),
+        (true, 1.75, 1.75),
+        (true, 3.5, 3.5),
+    ] {
+        swap_store(&mut std::collections::BTreeMap::from([
+            ("plugins.MediaPlaybackSpeed.enabled".into(), enabled.into()),
+            ("plugins.MediaPlaybackSpeed.defaultVideoSpeed".into(), rate.into()),
+        ]));
+        create(19, 73);
+        assert_eq!(RATE.load(Ordering::Relaxed), expected.to_bits() as usize);
+    }
+    super::READY.store(false, Ordering::Release);
+    swap_store(&mut previous);
 }
 
 #[test]

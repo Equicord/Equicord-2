@@ -308,7 +308,14 @@ pub(super) fn dispatch_modal_action(action: &str, value: Option<&str>, pointer: 
             if let Some(v) = value {
                 payload["value"] = json!(v);
             }
-            if let Some([x, y]) = pointer {
+            if let Some(release) = crate::patches::middle_click_tweaks::MOUSE_RELEASE.get() {
+                let [x, y] = pointer.unwrap_or(release.position);
+                let [ctrl, alt, shift, meta] = release.modifiers;
+                payload["pointer"] = json!({
+                    "clientX": x, "clientY": y,
+                    "ctrlKey": ctrl != 0, "altKey": alt != 0, "shiftKey": shift != 0, "metaKey": meta != 0,
+                });
+            } else if let Some([x, y]) = pointer {
                 payload["pointer"] = json!({ "clientX": x, "clientY": y });
             }
             crate::bridge::dispatch_event("equicord:modal-action", payload);

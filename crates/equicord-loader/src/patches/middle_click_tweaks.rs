@@ -199,7 +199,14 @@ fn entries(image: &Image) -> Result<(usize, OpenUrl), String> {
     Ok((dispatch_event, open_url))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MouseRelease {
+    pub position: [f32; 2],
+    pub modifiers: [u8; 4],
+}
+
 thread_local! {
+    pub(crate) static MOUSE_RELEASE: Cell<Option<MouseRelease>> = const { Cell::new(None) };
     static MIDDLE_DISPATCH: Cell<bool> = const { Cell::new(false) };
     static LAST_MIDDLE_UP: Cell<Option<Instant>> = const { Cell::new(None) };
 }
@@ -453,6 +460,20 @@ extern "Rust" fn dispatch_event_detour<const PASSIVE: bool>(
     let original: DispatchEvent = unsafe { std::mem::transmute(DISPATCH_EVENT_TRAMP.load(Ordering::Acquire)) };
     // SAFETY: the validated dispatch entry receives a PlatformInput with its discriminant at zero.
     let kind = unsafe { event.cast::<u32>().read() };
+    struct Restore(Option<MouseRelease>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MOUSE_RELEASE.set(self.0);
+        }
+    }
+    // SAFETY: mouse_up carries the position at 0x08 and the four modifiers just after the button.
+    let release = (kind == MOUSE_UP).then(|| unsafe {
+        MouseRelease {
+            position: event.add(0x08).cast::<[f32; 2]>().read_unaligned(),
+            modifiers: event.add(BUTTON + 1).cast::<[u8; 4]>().read_unaligned(),
+        }
+    });
+    let _restore = Restore(MOUSE_RELEASE.replace(release));
     if matches!(kind, MOUSE_DOWN | MOUSE_UP | MOUSE_MOVE) {
         let at = if kind == MOUSE_MOVE { 0x04 } else { 0x08 };
         // SAFETY: a mouse_move keeps its window position in logical pixels at 0x04, a mouse_down or mouse_up at 0x08 and
@@ -658,12 +679,14 @@ extern "Rust" fn dispatch_event_detour<const PASSIVE: bool>(
             let held = HELD_BUTTONS.fetch_and(!bit, Ordering::AcqRel) & !bit;
             let aux = button != 2;
             let listens = |event: &str| gateway::has_after(event) || !PASSIVE && gateway::has_before(event);
-            if listens("equicord:mouseup") || aux && listens("equicord:auxclick") {
-                // SAFETY: a mouse_up keeps its window position in logical pixels at 0x08, its click count at 0x10
-                // and its modifiers right after the button.
+            if let Some(MouseRelease {
+                position,
+                modifiers: flags,
+            }) = release
+                && (listens("equicord:mouseup") || aux && listens("equicord:auxclick"))
+            {
+                // SAFETY: a mouse_up keeps its click count at 0x10.
                 let data = unsafe {
-                    let position = event.add(0x08).cast::<[f32; 2]>().read_unaligned();
-                    let flags = event.add(BUTTON + 1).cast::<[u8; 4]>().read_unaligned();
                     serde_json::json!({
                         "button": ([3, 4, 0, 2, 1][button]),
                         "buttons": held,
@@ -962,7 +985,15 @@ mod tests {
         use crate::api::gateway::{self, Owner, Verdict};
         use std::ptr::null_mut;
 
-        extern "Rust" fn original(_: *mut c_void, _: *const u8, _: *mut c_void) -> (bool, bool) {
+        extern "Rust" fn original(_: *mut c_void, event: *const u8, _: *mut c_void) -> (bool, bool) {
+            let up = unsafe { event.cast::<u32>().read() } == MOUSE_UP;
+            assert_eq!(
+                MOUSE_RELEASE.get(),
+                up.then_some(MouseRelease {
+                    position: [37.5, 82.0],
+                    modifiers: [0, 0, 1, 0]
+                })
+            );
             (true, false)
         }
 
@@ -995,6 +1026,7 @@ mod tests {
             .map(|data| serde_json::from_str(&data).unwrap())
             .collect();
         assert_eq!(results, [(true, false); 4]);
+        assert_eq!(MOUSE_RELEASE.get(), None);
         assert_eq!(releases.len(), 2);
         assert_eq!(
             releases[0],

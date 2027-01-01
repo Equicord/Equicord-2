@@ -1695,7 +1695,8 @@ declare const equicord: {
                 size?: "sm" | "md" | "lg" | "xl";
                 body: Equicord.UiNode;
                 footer?: readonly Equicord.CustomModalFooterButton[];
-                onAction?: (action: string, value?: string, pointer?: Pick<Equicord.SurfacePointerEvent, "clientX" | "clientY">) => void;
+                onAction?: (action: string, value?: string, pointer?: Pick<Equicord.SurfacePointerEvent, "clientX" | "clientY"> &
+                    Partial<Pick<Equicord.SurfacePointerEvent, "ctrlKey" | "altKey" | "shiftKey" | "metaKey">>) => void;
                 onClose?: () => void;
             }): Equicord.CustomModalHandle;
             open(options: string | { title?: string; body?: string; message?: string; confirmText?: string; onConfirm?: (event: { id: number; owner: string; }) => void; }): boolean | { id: number; native: boolean; };

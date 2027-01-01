@@ -29408,6 +29408,68 @@ fn rich_presence_migrates_legacy_settings_without_overwriting_configured_service
 }
 
 #[test]
+fn music_rich_presence_keeps_the_song_in_new_sessions_and_phoenix_presence_updates() {
+    use crate::api::gateway::{OutboundVerdict, drain_queued_sends, outbound};
+
+    let mut rig = Rig::new();
+    let _rest = rig.record_rest();
+    let plugin = "MusicRichPresence";
+    let username = "plugins.MusicRichPresence.username";
+    plugins::natives::register("setLocalActivity", crate::plugin_api::local_activity::set);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name MusicRichPresence\n"))
+        .unwrap();
+    settings_model::set("plugins.MusicRichPresence.enabled", true);
+    settings_model::put(username, json!("nobody"));
+    drain_queued_sends();
+    rig.load(
+        plugin,
+        &[
+            "((fetch) => {\n",
+            code,
+            r#"
+            })(async () => ({ok: true, text: async () => `chartlist-row--now-scrobbling
+                <td class="chartlist-name"><a href="/music/a/_/b" title="Song"></a></td>
+                <td class="chartlist-artist"><a href="/music/a" title="Artist"></a></td>`}));
+            "#,
+        ]
+        .concat(),
+    );
+    rig.pump();
+    assert_eq!(drain_queued_sends().len(), 1);
+    let songs = |op: u8| {
+        let presence = json!({"status":"online","activities":[{"name":"Game","type":0}]});
+        let data = if op == 2 {
+            json!({ "presence": presence })
+        } else {
+            presence
+        };
+        let frame = json!({ "op": op, "d": data }).to_string();
+        let sent = match outbound(frame.as_bytes()).map(|dispatch| dispatch.verdict) {
+            Some(OutboundVerdict::Replace(sent)) => sent,
+            Some(OutboundVerdict::Drop) => panic!("the presence update was dropped"),
+            _ => frame,
+        };
+        let sent: Value = serde_json::from_str(&sent).unwrap();
+        let presence = if op == 2 { &sent["d"]["presence"] } else { &sent["d"] };
+        presence["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|activity| activity["details"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(songs(2), ["", "Song"]);
+    assert_eq!(songs(3), ["", "Song"]);
+    rig.disable(plugin);
+    rig.pump();
+    assert_eq!(songs(3), [""]);
+    drain_queued_sends();
+    settings_model::remove(username);
+}
+
+#[test]
 fn rich_presence_tabs_mask_credentials_and_keep_typed_settings() {
     fn control<'a>(node: &'a Value, action: &str) -> Option<&'a Value> {
         if node["action"] == action {

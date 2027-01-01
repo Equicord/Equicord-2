@@ -3,12 +3,13 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::utils::process::{run, temporary_file};
+use crate::utils::process::{run_until, temporary_file};
 
 const MAX_AUDIO: u64 = 24 << 20;
 
@@ -18,7 +19,30 @@ struct Model {
     sha256: &'static str,
 }
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+struct Job {
+    id: String,
+    cancelled: AtomicBool,
+}
+
+static ACTIVE: Mutex<Option<Arc<Job>>> = Mutex::new(None);
+
+struct Download<'a, R> {
+    reader: R,
+    cancelled: &'a AtomicBool,
+}
+
+impl<R: Read> Read for Download<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("Transcription cancelled"));
+        }
+        let count = self.reader.read(buffer)?;
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("Transcription cancelled"));
+        }
+        Ok(count)
+    }
+}
 
 const MODELS: &[(&str, bool, Model)] = &[
     (
@@ -156,7 +180,12 @@ impl Model {
     }
 }
 
-fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<File, String>) -> Result<String, String> {
+fn transcribe(
+    request: &Value,
+    models: &Path,
+    cancelled: &AtomicBool,
+    audio: impl FnOnce() -> Result<File, String>,
+) -> Result<String, String> {
     let model = model(request)?;
     let path = model.path(models);
     let language = request["language"].as_str().unwrap_or("auto");
@@ -181,6 +210,9 @@ fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<Fil
         }
     };
     if !path.is_file() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Transcription cancelled".into());
+        }
         if request["download"] != model.file {
             return Err(format!("Select {} to download the model", model.file));
         }
@@ -199,7 +231,16 @@ fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<Fil
             .get(&url)
             .call()
             .map_err(|_| format!("Could not download {}", model.file))?;
-        model.save(&models.join("cache"), response.into_body().into_reader())?;
+        model.save(
+            &models.join("cache"),
+            Download {
+                reader: response.into_body().into_reader(),
+                cancelled,
+            },
+        )?;
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Transcription cancelled".into());
     }
     report("Downloading Audio...");
     let input = audio()?;
@@ -229,7 +270,8 @@ fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<Fil
         "wav",
         "pipe:1",
     ]);
-    let wav = run(&mut decoder, input, 30).map_err(|_| "FFmpeg could not decode this Ogg voice message")?;
+    let wav = run_until(&mut decoder, input, 30, || cancelled.load(Ordering::Acquire))
+        .map_err(|_| "FFmpeg could not decode this Ogg voice message")?;
     if wav.metadata().map_err(|e| e.to_string())?.len() > 600 * 32000 + 1024 {
         return Err("Choose a voice message under ten minutes".into());
     }
@@ -256,7 +298,7 @@ fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<Fil
     }
     let mut text = String::new();
     report("Transcribing...");
-    let result = run(&mut whisper, wav, 600);
+    let result = run_until(&mut whisper, wav, 600, || cancelled.load(Ordering::Acquire));
     let _ = std::fs::remove_file(work.join("-.txt"));
     let _ = std::fs::remove_dir(work);
     result
@@ -300,14 +342,22 @@ fn cached_models(folder: &Path, clear: bool) -> std::io::Result<u64> {
 
 pub(super) fn model_cache(args: &Value) -> Result<Value, String> {
     let clear = args[0] == "clear";
-    if clear && ACTIVE.swap(true, Ordering::AcqRel) {
+    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if clear && active.is_some() {
         return Err("Wait for transcription to finish before clearing the cache".into());
     }
-    let result = cached_models(&crate::home().join("models/whisper"), clear);
-    if clear {
-        ACTIVE.store(false, Ordering::Release);
-    }
-    result.map(Value::from).map_err(|e| e.to_string())
+    cached_models(&crate::home().join("models/whisper"), clear)
+        .map(Value::from)
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn cancel(args: &Value) -> Result<Value, String> {
+    let id = args[0].as_str().ok_or("Missing transcription id")?;
+    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(job) = active.as_ref().filter(|job| job.id == id) else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(!job.cancelled.swap(true, Ordering::AcqRel)))
 }
 
 pub(super) fn start(args: &Value) -> Result<Value, String> {
@@ -323,13 +373,19 @@ pub(super) fn start(args: &Value) -> Result<Value, String> {
     if let Some(prompt) = model(request)?.download_prompt(&models, request) {
         return Ok(prompt);
     }
-    if ACTIVE.swap(true, Ordering::AcqRel) {
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if active.is_some() {
         return Ok(Value::Bool(false));
     }
+    let job = Arc::new(Job {
+        id: request["id"].as_str().ok_or("Missing transcription id")?.to_owned(),
+        cancelled: AtomicBool::new(false),
+    });
+    *active = Some(job.clone());
     let request = request.clone();
     if std::thread::Builder::new()
         .spawn(move || {
-            let result = transcribe(&request, &models, || {
+            let result = transcribe(&request, &models, &job.cancelled, || {
                 let agent: ureq::Agent = ureq::Agent::config_builder()
                     .https_only(true)
                     .max_redirects(0)
@@ -342,15 +398,19 @@ pub(super) fn start(args: &Value) -> Result<Value, String> {
                     .call()
                     .map_err(|_| "Could not download the voice attachment")?;
                 let mut input = temporary_file().map_err(|e| e.to_string())?;
-                let mut reader = response.into_body().into_reader().take(MAX_AUDIO + 1);
+                let mut reader = Download {
+                    reader: response.into_body().into_reader().take(MAX_AUDIO + 1),
+                    cancelled: &job.cancelled,
+                };
                 let size = std::io::copy(&mut reader, &mut input).map_err(|_| "Could not read the voice attachment")?;
                 if size > MAX_AUDIO {
                     return Err("Voice attachment exceeds 24 MB".into());
                 }
                 Ok(input)
             });
-            ACTIVE.store(false, Ordering::Release);
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
             let data = match result {
+                _ if job.cancelled.load(Ordering::Acquire) => json!({"id":job.id, "cancelled":true}),
                 Ok(text) => json!({"id":request["id"], "text":text}),
                 Err(error) => json!({"id":request["id"], "error":error}),
             };
@@ -358,7 +418,7 @@ pub(super) fn start(args: &Value) -> Result<Value, String> {
         })
         .is_err()
     {
-        ACTIVE.store(false, Ordering::Release);
+        active.take();
         return Err("Could not start transcription".into());
     }
     Ok(Value::Bool(true))
@@ -381,6 +441,25 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_matches_only_the_active_transcription() {
+        let job = Arc::new(Job {
+            id: "current".into(),
+            cancelled: AtomicBool::new(false),
+        });
+        *ACTIVE.lock().unwrap() = Some(job.clone());
+        let stale = cancel(&json!(["previous"])).unwrap();
+        let stopped = cancel(&json!(["current"])).unwrap();
+        let duplicate = cancel(&json!(["current"])).unwrap();
+        ACTIVE.lock().unwrap().take();
+        assert_eq!([stale, stopped, duplicate], [false, true, false]);
+        let mut stream = Download {
+            reader: &b"audio"[..],
+            cancelled: &job.cancelled,
+        };
+        assert!(stream.read(&mut [0; 5]).is_err());
+    }
+
+    #[test]
     fn incomplete_or_modified_models_leave_no_files() {
         let dir = std::env::temp_dir().join(format!("eq-model-{}", std::process::id()));
         let model = Model {
@@ -388,6 +467,13 @@ mod tests {
             bytes: 3,
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         };
+        let stopped = AtomicBool::new(true);
+        let stream = Download {
+            reader: &b"abc"[..],
+            cancelled: &stopped,
+        };
+        assert!(model.save(&dir, stream).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         for invalid in ["ab", "abd", "abcd"] {
             assert!(model.save(&dir, invalid.as_bytes()).is_err());
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
@@ -461,7 +547,7 @@ mod tests {
         };
         let folder = Path::new(&dir);
         let request = json!({"model":"onnx-community/whisper-tiny","quantized":true,"language":"auto","gpu":false});
-        let text = transcribe(&request, folder, || {
+        let text = transcribe(&request, folder, &AtomicBool::new(false), || {
             File::open(folder.join("input.ogg")).map_err(|e| e.to_string())
         })
         .unwrap();

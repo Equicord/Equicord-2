@@ -17,6 +17,7 @@ export const showToast = equicord.native.showToast?.bind(equicord.native);
 export const speak = equicord.native.speak?.bind(equicord.native);
 export const requestSpeechVoices = equicord.native.requestSpeechVoices?.bind(equicord.native);
 export const transcribeVoiceMessage = equicord.native.transcribeVoiceMessage?.bind(equicord.native);
+export const cancelVoiceTranscription = equicord.native.cancelVoiceTranscription?.bind(equicord.native);
 export const voiceModelCache = equicord.native.voiceModelCache?.bind(equicord.native);
 export const hasVoicePlayerButton = equicord.native.hasVoicePlayerButton?.bind(equicord.native);
 export const openExternal = equicord.native.openExternal?.bind(equicord.native);

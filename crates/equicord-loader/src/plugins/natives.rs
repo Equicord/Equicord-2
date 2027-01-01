@@ -752,6 +752,7 @@ try {
     );
     register("downloadAttachments", super::download_all_attachments::download);
     register("transcribeVoiceMessage", super::voice_message_transcriber::start);
+    register("cancelVoiceTranscription", super::voice_message_transcriber::cancel);
     register("voiceModelCache", super::voice_message_transcriber::model_cache);
     register("showItemInFolder", show_item_in_folder);
     register("copyToClipboard", copy_to_clipboard);

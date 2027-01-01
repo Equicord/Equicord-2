@@ -892,6 +892,7 @@ declare namespace Equicord {
         requestSpeechVoices?(): void;
         voiceModelCache?(action: "size" | "clear"): number;
         hasVoicePlayerButton?(): boolean;
+        cancelVoiceTranscription?(id: string): boolean;
         transcribeVoiceMessage?(request: {
             id: string;
             url: string;

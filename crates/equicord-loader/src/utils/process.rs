@@ -44,6 +44,10 @@ pub(crate) fn run_until(
 
 pub(crate) fn spawn(command: &mut Command, mut input: File, stdout: Stdio) -> io::Result<Child> {
     input.rewind()?;
+    spawn_with(command, input.into(), stdout, Stdio::null())
+}
+
+pub(crate) fn spawn_with(command: &mut Command, input: Stdio, stdout: Stdio, stderr: Stdio) -> io::Result<Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -54,7 +58,7 @@ pub(crate) fn spawn(command: &mut Command, mut input: File, stdout: Stdio) -> io
         .env_remove("DYLD_INSERT_LIBRARIES")
         .stdin(input)
         .stdout(stdout)
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
 }
 

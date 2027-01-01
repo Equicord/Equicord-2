@@ -11475,6 +11475,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     take_ops();
     let plugin = "VoiceMessages";
     assert!(host::call_native("Other", "voiceMessageReply", "[]").contains("Only VoiceMessages"));
+    assert!(host::call_native("Other", "voiceRecording", "[1]").contains("Only VoiceMessages"));
     settings_model::set("plugins.VoiceMessages.enabled", true);
     let (_, code) = BUILTIN
         .iter()

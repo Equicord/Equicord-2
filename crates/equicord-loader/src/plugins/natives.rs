@@ -754,6 +754,10 @@ try {
     register("transcribeVoiceMessage", super::voice_message_transcriber::start);
     register("cancelVoiceTranscription", super::voice_message_transcriber::cancel);
     register("voiceModelCache", super::voice_message_transcriber::model_cache);
+    register("voiceRecording", |args| {
+        let id = args[0].as_u64().ok_or("Missing dialog")?;
+        Ok(crate::components::plugin_modal::voice_recording(id).unwrap_or(Value::Null))
+    });
     register("showItemInFolder", show_item_in_folder);
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);

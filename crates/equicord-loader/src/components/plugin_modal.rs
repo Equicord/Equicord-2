@@ -17,6 +17,7 @@ use super::gpui::{
     Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, Places, SharedString, close_view_modal,
     forget_text_inputs, interned_placeholder, open_custom_view_modal, redraw_view, set_view_modal_meta, slider_value,
 };
+use crate::plugins::voice_messages::record::Recorder;
 
 const MODAL_PLACE_PREFIX: &str = "modal\x1f";
 const MOST_PLACES: usize = 1024;
@@ -181,6 +182,7 @@ fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: u
 struct ActivePluginModal {
     preview: Option<Arc<Preview>>,
     voice_drop: Option<(u32, std::path::PathBuf)>,
+    recorder: Option<Recorder>,
     mode: ModalMode,
     previews: Vec<Arc<Preview>>,
     title: String,
@@ -344,6 +346,22 @@ pub(super) fn dispatch_modal_action(action: &str, value: Option<&str>, pointer: 
 }
 
 fn on_modal_button(action: &str) {
+    if action.starts_with("record-") {
+        let mut active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(modal) = active.as_mut()
+            && matches!(&modal.mode, ModalMode::Custom { owner, .. } if owner == "VoiceMessages")
+        {
+            match action {
+                "record-open" => modal.recorder = Some(Recorder::open()),
+                "record-cancel" => modal.recorder = None,
+                _ => {
+                    if let Some(recorder) = &modal.recorder {
+                        recorder.click(action);
+                    }
+                }
+            }
+        }
+    }
     dispatch_modal_action(action, None, None);
 }
 
@@ -483,6 +501,7 @@ pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, bo
         .replace(ActivePluginModal {
             preview: None,
             voice_drop: None,
+            recorder: None,
             mode: ModalMode::Custom { id, owner },
             previews,
             title,
@@ -679,6 +698,15 @@ pub fn update_custom(
     true
 }
 
+pub(crate) fn voice_recording(id: u64) -> Option<Value> {
+    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    let modal = active.as_ref()?;
+    if !matches!(&modal.mode, ModalMode::Custom { id: current, owner } if *current == id && owner == "VoiceMessages") {
+        return None;
+    }
+    Some(modal.recorder.as_ref()?.status())
+}
+
 pub(crate) fn voice_modal() -> Option<u64> {
     let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
     match &active.as_ref()?.mode {
@@ -788,6 +816,7 @@ pub fn open_scrollable_alert(title: String, message: String) -> bool {
         .replace(ActivePluginModal {
             preview: None,
             voice_drop: None,
+            recorder: None,
             mode: ModalMode::ScrollableAlert,
             previews: Vec::new(),
             title,
@@ -846,6 +875,7 @@ pub fn open_scrollable_confirm(id: u64, owner: String, title: String, message: S
         .replace(ActivePluginModal {
             preview: None,
             voice_drop: None,
+            recorder: None,
             mode: ModalMode::ScrollableConfirm { id, owner },
             previews: Vec::new(),
             title,
@@ -2074,6 +2104,7 @@ mod tests {
             previews: Vec::new(),
             preview: None,
             voice_drop: None,
+            recorder: None,
             mode: ModalMode::Custom {
                 id: 9,
                 owner: "VoiceMessages".into(),
@@ -2109,6 +2140,7 @@ mod tests {
             previews: Vec::new(),
             preview: None,
             voice_drop: None,
+            recorder: None,
             mode: ModalMode::Custom {
                 id: 9,
                 owner: "Test".into(),

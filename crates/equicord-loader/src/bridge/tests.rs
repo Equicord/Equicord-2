@@ -13830,6 +13830,7 @@ fn linked_previews_share_requests_and_respect_source_edits() {
         let text = json!([{
             "id":"100000000000000099","channel_id":"100000000000000010",
             "author":{"id":"200","username":"Alice"},"content":"hello ||hidden||",
+            "timestamp":"2026-01-02T03:04:05.678000+00:00",
             "attachments":[
                 {"filename":"SPOILER_hidden.png","content_type":"image/png","proxy_url":"https://media.discordapp.net/hidden.png"},
                 {"filename":"first.png","content_type":"image/png","proxy_url":"https://media.discordapp.net/first.png"},
@@ -13852,6 +13853,11 @@ fn linked_previews_share_requests_and_respect_source_edits() {
     let plugin = "MessageLinkEmbeds";
     settings_model::set("plugins.MessageLinkEmbeds.messageBackgroundColor", true);
     rig.builtin(plugin);
+    rig.load(
+        "LocalTime",
+        "equicord.storage.set('sent', new Date(Date.UTC(2026, 0, 2, 3, 4, 5)).toLocaleString()); equicord.definePlugin({});",
+    );
+    let sent = rig.storage("LocalTime")["sent"].clone();
     let link = "https://discord.com/channels/@me/100000000000000010/100000000000000099";
     let render = |id| {
         let entries = extensions::visible_for_slot("message_accessory");
@@ -13883,6 +13889,7 @@ fn linked_previews_share_requests_and_respect_source_edits() {
         assert_valid_ui_node(&preview, plugin);
         assert_eq!(preview["children"].as_array().unwrap().len(), 1);
         assert_eq!(preview["children"][0]["type"], "card");
+        assert_eq!(preview["children"][0]["children"][0]["children"][2]["text"], sent);
         assert_eq!(preview["children"][0]["children"][1]["text"], "hello [spoiler]");
         let children = preview["children"][0]["children"].as_array().unwrap();
         let images: Vec<_> = children.iter().filter(|child| child["type"] == "image").collect();

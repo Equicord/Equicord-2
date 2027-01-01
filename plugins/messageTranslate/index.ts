@@ -95,7 +95,6 @@ interface CachedTranslation {
 }
 
 const MAX_CACHE = 200;
-const MAX_REPLACEMENTS = 32;
 
 const messageCache = new Map<string, CachedTranslation>();
 const inProgress = new Map<string, { text: string; }>();
@@ -104,7 +103,6 @@ let running = false;
 
 function display(messageId: string, entry: CachedTranslation, replace: boolean) {
     if (entry.replaced === replace) return;
-    if (replace && [...messageCache.values()].filter(item => item.replaced).length >= MAX_REPLACEMENTS) return;
     const text = replace ? entry.translated : entry.original;
     if (updateMessage(entry.channelId, messageId, { __equicordDisplayContent: { original: entry.original, text } })) {
         entry.replaced = replace;

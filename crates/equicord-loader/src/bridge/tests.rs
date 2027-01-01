@@ -11622,6 +11622,58 @@ fn show_me_your_name_formats_history_once_and_respects_changed_nicknames() {
 }
 
 #[test]
+fn message_translate_restores_a_full_page_on_disable() {
+    use crate::api::{gateway, rest, state};
+    use crate::plugin_api::{extensions, message_accessories};
+    let mut rig = Rig::new();
+    let plugin = "MessageTranslate";
+    let mode = "plugins.MessageTranslate.showOriginal";
+    let channel = 100000000000000010u64;
+    settings_model::put(mode, json!("no-orig"));
+    state::reset();
+    gateway::enable_local();
+    rest::set_test_mock(Some(|_: &Value| {
+        let text = json!({"src":"fr","sentences":[{"trans":"hello"}]}).to_string();
+        Ok(rest::Response {
+            status: 200,
+            headers: Default::default(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    rig.builtin(plugin);
+    for i in 0..80 {
+        let id = 111111111111111123u64 + i;
+        state::ingest(
+            "MESSAGE_CREATE",
+            &json!({"id":id.to_string(),"channel_id":channel.to_string(),"author":{"id":"200"},"content":"bonjour"})
+                .to_string(),
+        );
+        for _ in 0..3 {
+            let entries = extensions::visible_for_slot("message_accessory");
+            message_accessories::resolve(channel, id, entries, || None);
+            rig.pump();
+        }
+    }
+    let drain = || {
+        std::iter::from_fn(gateway::next_local_frame)
+            .map(|frame| serde_json::from_slice::<Value>(&frame.bytes).unwrap()["d"]["content"].clone())
+            .collect::<Vec<_>>()
+    };
+    let translated = drain();
+    rig.disable(plugin);
+    let restored = drain();
+    gateway::disable_local();
+    settings_model::remove(mode);
+    rest::clear_test_mock();
+    state::reset();
+    assert_eq!(translated.len(), 80);
+    assert_eq!(restored.len(), 80);
+    assert!(translated.iter().all(|text| text == "hello"));
+    assert!(restored.iter().all(|text| text == "bonjour"));
+}
+
+#[test]
 fn message_translate_switches_display_modes_without_rewriting_history() {
     use crate::api::{gateway, rest, state};
     use crate::plugin_api::{extensions, message_accessories};

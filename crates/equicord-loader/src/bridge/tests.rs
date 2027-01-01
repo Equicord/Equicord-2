@@ -1682,9 +1682,31 @@ fn image_zoom_pans_across_the_selected_attachment_and_masks_the_lens() {
 
 #[test]
 fn quote_and_remix_preview_and_save_the_rendered_message_image() {
-    for (name, item, expected) in [
-        ("Quoter", "vc-quote", json!(["Test quote - Alice.png", 1200, 600])),
-        ("RemixRevived", "vc-remix", json!(["remix.png", 1, 2])),
+    for (name, item, content, expected) in [
+        (
+            "Quoter",
+            "vc-quote",
+            "Test quote".to_owned(),
+            json!(["Test quote - Alice.png", 1200, 600]),
+        ),
+        (
+            "Quoter",
+            "vc-quote",
+            "Test quote ".to_owned() + &"é".repeat(1200),
+            json!(["Test quote - Alice.png", 1200, 600]),
+        ),
+        (
+            "Quoter",
+            "vc-quote",
+            "Test quote ".to_owned() + &"🍊".repeat(130),
+            json!(["Test quote - Alice.png", 1200, 600]),
+        ),
+        (
+            "RemixRevived",
+            "vc-remix",
+            "Test quote".to_owned(),
+            json!(["remix.png", 1, 2]),
+        ),
     ] {
         let mut rig = Rig::new();
         settings_model::set(&format!("plugins.{name}.enabled"), true);
@@ -1697,6 +1719,7 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
         rig.load(
             name,
             &[
+                &format!("const sample = {};\n", json!(content)),
                 r#"
                 const fixture = equicord.images.encodePng({
                     width: 2, height: 1, data: new Uint8Array([255,0,0,255,0,0,255,255]), delay: 0
@@ -1709,15 +1732,22 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
                 r#"
                 })({
                     ...equicord,
-                    images: { ...equicord.images, text(width, content, options) {
+                    images: { ...equicord.images, canvas(width, height, layers) {
+                        if (width === 520) {
+                            const count = layers.filter(layer => layer.image.width === 2).length;
+                            equicord.storage.set("emoji", (equicord.storage.get("emoji") ?? 0) + count);
+                        }
+                        return equicord.images.canvas(width, height, layers);
+                    }, text(width, content, options) {
                         const {fontData, ...local} = options;
+                        if (sample.includes("é") && fontData?.[0] === 1) equicord.storage.set("parts", (equicord.storage.get("parts") ?? "") + content);
                         equicord.storage.set("fonts", {...equicord.storage.get("fonts"), [content]:fontData?.[0] ?? null});
                         return equicord.images.text(width, content, local);
                     } },
                     RestAPI: { async get() { return {body:[{id:"77",name:"The Boys"}]}; } },
                     stores: { ...equicord.stores, me:()=>({id:"100"}), guilds:()=>[guild], guild:()=>guild,
                         channels:()=>[{...destination,id:"89",name:"Test",type:2},destination], channel:id=>id==="88"?destination:null, message: () => ({
-                        content:"Test quote", author:{id:"100", username:"Alice"},
+                        content:sample, author:{id:"100", username:"Alice"},
                         attachments:[{filename:"test.png",url:"https://example.invalid/test.png"}]
                     }) },
                     files: { ...equicord.files, async saveBytes(filename, data) {
@@ -1737,7 +1767,7 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
                                 if (checked) return;
                                 const top = body.children[0];
                                 const remix = options.title === "Remix";
-                                const first = remix ? top.children[0] : top;
+                                const first = remix || top.type === "stack" ? top.children[0] : top;
                                 if (first.color === "danger") equicord.storage.set("saved", first.text);
                                 if (first.src !== "preview.png" || (remix && body.children.at(-1).children[0].children[0].disabled)) return;
                                 if (remix && [body.children[1], body.children[2], body.children.at(-1)].some(row =>
@@ -1810,13 +1840,19 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
             let task = rig.tasks.recv_timeout(Duration::from_secs(5)).unwrap();
             rig.engine.handle(task);
         }
-        assert_eq!(rig.storage(name)["saved"], expected, "{name}");
+        assert_eq!(rig.storage(name)["saved"], expected, "{name} ({} bytes)", content.len());
         if name == "Quoter" {
             assert_eq!(
                 rig.storage(name)["families"],
                 json!(["Lora", "M+PLUS+Rounded+1c:wght@300"])
             );
-            assert_eq!(rig.storage(name)["fonts"]["Test quote"], 1);
+            if content.contains('é') {
+                assert_eq!(rig.storage(name)["parts"], content);
+            } else if content.contains('🍊') {
+                assert_eq!(rig.storage(name)["emoji"], 130);
+            } else {
+                assert_eq!(rig.storage(name)["fonts"]["Test quote"], 1);
+            }
             assert_eq!(rig.storage(name)["fonts"]["- Alice"], 2);
             assert_eq!(rig.storage(name)["fonts"]["@Alice"], 2);
             assert_eq!(

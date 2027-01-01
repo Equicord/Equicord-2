@@ -99,9 +99,8 @@ function emojiUrl(token: string) {
     return emojiArt + codepoints.map(char => char.codePointAt(0)!.toString(16)).join("-") + ".png";
 }
 
-async function quoteWords(content: string, face: { font: "serif" | "sans-serif"; fontData?: Uint8Array; }, size: number, emojiFrames: Map<string, Promise<Equicord.ImageFrame | undefined>>) {
-    const tokens = content.split(emojiToken).flatMap((part, i) => i % 2 ? [part] : part.split(/(\n|[^\S\n]+)/)).filter(Boolean);
-    if (!emojiFrames.size) return text(520, content, { ...face, size, padding: 0, color: 0xffffffff });
+async function quoteWords(tokens: string[], face: { font: "serif" | "sans-serif"; fontData?: Uint8Array; }, size: number, emojiFrames: Map<string, Promise<Equicord.ImageFrame | undefined>>) {
+    if (!tokens.some(token => emojiFrames.has(token))) return text(520, tokens.join(""), { ...face, size, padding: 0, color: 0xffffffff });
     const rows: { width: number; layers: { image: Equicord.ImageFrame; x: number; y: number; width: number; height: number; }[]; }[] = [];
     let row: typeof rows[number] = { width: 0, layers: [] };
     const lineHeight = Math.ceil(size * 1.35);
@@ -178,6 +177,20 @@ function quote(content: string, author: Author, channelId: string) {
         return user?.username ? "@" + user.username : token;
     });
     const emojiFrames = new Map<string, Promise<Equicord.ImageFrame | undefined>>();
+    const sections: string[][] = [[]];
+    let length = 0;
+    let breaks = 0;
+    for (const [i, part] of quoteText.split(emojiToken).entries()) {
+        for (const token of i % 2 ? [part] : part.match(/\n|[^\S\n]{1,320}|\S{1,320}/gu) ?? []) {
+            if (length + token.length > 640 || sections.at(-1)!.length >= 100 || breaks >= 36) {
+                sections.push([]);
+                length = breaks = 0;
+            }
+            sections.at(-1)!.push(token);
+            length += token.length;
+            if (token === "\n") breaks++;
+        }
+    }
     let picker: ReturnType<typeof destinations> | undefined;
     let avatar: Equicord.ImageFrame | undefined;
     let gray: Equicord.ImageFrame | undefined;
@@ -268,11 +281,15 @@ function quote(content: string, author: Author, channelId: string) {
                         .catch(() => undefined));
                 }
             }
-            let size = 42;
-            let words = await quoteWords(quoteText, { font, fontData }, size, emojiFrames);
-            while (size > 18 && words.height > 390) {
-                size -= 2;
-                words = await quoteWords(quoteText, { font, fontData }, size, emojiFrames);
+            let size = sections.length === 1 ? 42 : 18;
+            const parts = [];
+            for (const tokens of sections) {
+                let frame = await quoteWords(tokens, { font, fontData }, size, emojiFrames);
+                while (size > 18 && frame.height > 390) {
+                    size -= 2;
+                    frame = await quoteWords(tokens, { font, fontData }, size, emojiFrames);
+                }
+                parts.push(frame);
             }
             const credit = await text(520, "- " + (author.global_name || author.username), {
                 fontData: creditFont, italic: true, size: Math.max(22, Math.round(size * 0.6)), padding: 0, color: 0xffffffff,
@@ -280,17 +297,25 @@ function quote(content: string, author: Author, channelId: string) {
             const username = await text(520, "@" + author.username, {
                 fontData: creditFont, size: Math.max(18, Math.round(size * 0.45)), padding: 0, color: 0x888888ff,
             });
-            const scale = Math.min(1, 390 / words.height);
-            const height = Math.round(words.height * scale);
-            const width = Math.round(words.width * scale);
+            const total = parts.reduce((sum, part) => sum + part.height, 0);
+            const scale = Math.min(1, 390 / total);
+            const height = Math.round(total * scale);
+            const width = Math.max(1, Math.round(520 * scale));
             const y = Math.round((600 - height - credit.height - username.height - 38) / 2);
             const layers = [
                 { image: background, x: 0, y: 0, width: 1200, height: 600 },
                 { image: face, x: 0, y: 0, width: 600, height: 600 },
-                { image: words, x: 900 - Math.round(width / 2), y, width, height },
                 { image: credit, x: 640, y: y + height + 32, width: 520, height: credit.height },
                 { image: username, x: 640, y: y + height + 38 + credit.height, width: 520, height: username.height },
             ];
+            let offset = 0;
+            for (const image of parts) {
+                const top = Math.round(offset * scale);
+                offset += image.height;
+                const h = Math.max(1, Math.round(offset * scale) - top);
+                const strip = parts.length === 1 ? image : await canvas(width, h, [{ image, x: 0, y: 0, width, height: h, smooth: true }]);
+                layers.push({ image: strip, x: 900 - Math.round(width / 2), y: y + top, width, height: h });
+            }
             if (settings.store.showWatermark && watermark) {
                 const mark = await text(620, watermark, { fontData: creditFont, size: 18, color: 0x888888ff });
                 // Text frames are centered. Align the last visible pixel to the right inset.

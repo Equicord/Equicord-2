@@ -12248,6 +12248,11 @@ fn better_time_mention_client_side_block_hide_servers_whitelisted_emojis_and_url
         &json!({"user_settings":{"guild_folders":[{"id":-1,"guild_ids":["234","235"]}]}}),
     );
     let folder = u64::MAX.to_string();
+    let folder_hidden = || {
+        extensions::visible_for_slot("server_list").iter().any(|entry| {
+            entry.target == folder && entry.meta["position"] == "folder" && entry.meta["hideFolder"] == true
+        })
+    };
     let item = "vc-hide-folder";
     for (label, hidden) in [("Hide Folder", true), ("Unhide Folder", false)] {
         let menu = json!({"navId":"folder-context","folderId":folder,"rows":[
@@ -12274,7 +12279,32 @@ fn better_time_mention_client_side_block_hide_servers_whitelisted_emojis_and_url
         );
         assert_eq!(guild_entry(234).is_some(), hidden);
         assert_eq!(guild_entry(235).is_some(), hidden);
+        assert_eq!(folder_hidden(), hidden);
+        if hidden {
+            rig.after("equicord:channel-select", r#"{"channelId":"11","guildId":"234"}"#);
+            assert!(!folder_hidden());
+            assert!(guild_entry(234).is_none());
+            assert!(guild_entry(235).is_some());
+            rig.after("equicord:channel-select", r#"{"channelId":"12","guildId":null}"#);
+            assert!(folder_hidden());
+        }
     }
+    for guild in ["234", "235"] {
+        let menu = json!({"navId":"guild-context","navIds":["guild-context"],"guildId":guild,
+            "children":[[{"id":"privacy","native":true}]]});
+        rig.before("equicord:context-menu-patch", &menu.to_string());
+        rig.click(
+            "context_menu",
+            "HideServers",
+            "vc-hide-server",
+            json!({"target":"guild-context","guildId":guild}),
+        );
+        assert_eq!(folder_hidden(), guild == "235");
+    }
+    rig.ui_action("HideServers", "guildsList", "unhide:234", None);
+    assert!(!folder_hidden());
+    assert!(guild_entry(235).is_some());
+    rig.ui_action("HideServers", "resetHidden", "reset", None);
     plugins::unregister("HideServers");
     rig.builtin("WhitelistedEmojis");
     rig.ui_action("WhitelistedEmojis", "whiteListedEmojis", "draft", Some("111"));

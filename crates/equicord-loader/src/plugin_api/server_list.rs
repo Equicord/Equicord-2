@@ -1271,6 +1271,13 @@ extern "C-unwind" fn add_detour(
 #[repr(C)]
 struct GuildTile([u64; 4]);
 
+pub(crate) fn hide_tile(tile: &mut [u64; 4]) {
+    let g = Gpui;
+    let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
+    let row = g.push_any(hidden, *tile);
+    g.into_any(row, tile.as_mut_ptr().cast());
+}
+
 pub(crate) fn guild_entry(id: u64) -> Option<super::extensions::ExtensionEntry> {
     let [entries] = super::extensions::visible_matching([SLOT], |entry| {
         entry.meta["position"] == "guild" && entry.target.parse::<u64>() == Ok(id)
@@ -1338,9 +1345,7 @@ extern "C-unwind" fn guild_detour(
     }
     let g = Gpui;
     if entry.meta["hideGuild"] == true {
-        let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
-        let row = g.push_any(hidden, tile.0);
-        g.into_any(row, tile.0.as_mut_ptr().cast());
+        hide_tile(&mut tile.0);
         return tile;
     }
     let Some(icon) = g.valid_icon(&entry.meta) else {

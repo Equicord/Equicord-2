@@ -1235,8 +1235,9 @@ declare namespace Equicord {
         contextMenu?: boolean;
         auxClick?: boolean;
         /** serverList: under Home ("above", the default), at the top of the servers ("in") or over Add a Server ("below"). */
-        position?: "above" | "in" | "below" | "home" | "guild";
+        position?: "above" | "in" | "below" | "home" | "guild" | "folder";
         hideGuild?: boolean;
+        hideFolder?: boolean;
         /** serverList: higher comes first. */
         priority?: number;
         /** serverList: defaults to 20. */

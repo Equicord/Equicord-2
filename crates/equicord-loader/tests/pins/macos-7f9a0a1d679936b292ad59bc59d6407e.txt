@@ -423,6 +423,7 @@ gpui.platform.vtable = 0x1a0ae710
 gpui.platform.write = 0xa9e77dc
 guild_badge.guild_id_offset = 0xf8
 guild_badge.tile = 0x1b8a728
+guild_tooltip.render = 0x1bd124c
 header_bar.clickable_into_any = 0x9d5f088
 header_bar.clickable_size = 0x6f8
 header_bar.friends_append = 0x554c6a8

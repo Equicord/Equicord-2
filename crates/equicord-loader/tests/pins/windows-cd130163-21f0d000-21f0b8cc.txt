@@ -529,6 +529,7 @@ gpui.platform.write = 0xb927a80
 gpui.selectable.child = 0x37b5b56
 guild_badge.guild_id_offset = 0xf8
 guild_badge.tile = 0x26b0a9e
+guild_tooltip.render = 0x263c4a0
 header_bar.clickable_into_any = 0xb060660
 header_bar.clickable_size = 0x6f8
 header_bar.friends_append = 0x6c27ce5

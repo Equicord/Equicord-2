@@ -9,7 +9,7 @@ use crate::plugin_api::extensions;
 use crate::utils::arguments;
 use crate::utils::flow::{self, Value};
 use crate::utils::image::{Image, Slots};
-use crate::utils::ops::{self, Op, Target};
+use crate::utils::ops::{Op, Target};
 
 fn locate(image: &Image) -> Result<(usize, usize), String> {
     let into_any = gpui::locate::basics(image)?.into_any;
@@ -38,16 +38,10 @@ fn locate(image: &Image) -> Result<(usize, usize), String> {
                 Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
                 _ => None,
             };
-            if let Some(target) = target {
-                let chain =
-                    std::iter::successors(Some(target), |&at| match ops::code(image, at, at + 16).first()?.op {
-                        Op::Jump(Target::Direct(next)) => Some(next),
-                        Op::Jump(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
-                        _ => None,
-                    });
-                if chain.take(3).any(|at| at == into_any) {
-                    sites.insert((ins.at, target));
-                }
+            if let Some(target) = target
+                && crate::patches::locate::forwards_to(image, target, into_any)
+            {
+                sites.insert((ins.at, target));
             }
             ControlFlow::Continue(())
         });

@@ -412,6 +412,7 @@ pub fn interested(event: &str) -> bool {
             | "GUILD_UPDATE"
             | "GUILD_DELETE"
             | "GUILD_EMOJIS_UPDATE"
+            | "GUILD_STICKERS_UPDATE"
             | "GUILD_ROLE_CREATE"
             | "GUILD_ROLE_UPDATE"
             | "GUILD_ROLE_DELETE"
@@ -700,6 +701,7 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
         "owner_id": field("owner_id").cloned().unwrap_or(Value::Null),
         "rules_channel_id": field("rules_channel_id"),
         "features": field("features").cloned().unwrap_or_else(|| json!([])),
+        "premium_tier": field("premium_tier"),
         "roles": array_field("roles"),
         "emojis": array_field("emojis"),
         "stickers": array_field("stickers"),
@@ -1124,13 +1126,18 @@ pub fn ingest(event: &str, data_json: &str) {
                 }
             }
         }
-        "GUILD_EMOJIS_UPDATE" => {
+        "GUILD_EMOJIS_UPDATE" | "GUILD_STICKERS_UPDATE" => {
+            let field = if event == "GUILD_EMOJIS_UPDATE" {
+                "emojis"
+            } else {
+                "stickers"
+            };
             if let Some(gid) = data["guild_id"].as_str()
-                && data["emojis"].is_array()
+                && data[field].is_array()
                 && let Some(raw) = state.guilds.get_mut(gid)
                 && let Ok(mut guild) = serde_json::from_str::<Value>(raw)
             {
-                guild["emojis"] = data["emojis"].clone();
+                guild[field] = data[field].clone();
                 *raw = compact(&guild);
             }
         }
@@ -3214,6 +3221,25 @@ mod tests {
         assert!(mention_users("alex", true, None).unwrap().is_empty());
         ingest("READY", r#"{"users":[]}"#);
         assert!(mention_users("", false, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn guild_stickers_and_boost_tier_follow_gateway_updates() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest("GUILD_CREATE", r#"{"id":"50","premium_tier":2,"emojis":[{"id":"1"}]}"#);
+        ingest("GUILD_UPDATE", r#"{"id":"50","name":"Renamed"}"#);
+        assert_eq!(query("guild", "50", "")["premium_tier"], 2);
+        assert!(super::interested("GUILD_STICKERS_UPDATE"));
+        ingest("GUILD_STICKERS_UPDATE", r#"{"guild_id":"50","stickers":[{"id":"2"}]}"#);
+        ingest("GUILD_UPDATE", r#"{"id":"50","premium_tier":0}"#);
+        let guild = query("guild", "50", "");
+        assert_eq!(guild["premium_tier"], 0);
+        assert_eq!(guild["stickers"][0]["id"], "2");
+        assert_eq!(guild["emojis"][0]["id"], "1");
+        ingest("GUILD_STICKERS_UPDATE", r#"{"guild_id":"50","stickers":[]}"#);
+        assert_eq!(query("guild", "50", "")["stickers"], json!([]));
+        reset();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, PermissionStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, NitroStore, PermissionStore, UserStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -32,7 +32,6 @@ interface CachedEmojiInfo {
 
 let realPremiumType = 0;
 let originalPremiumType: number | null = null;
-let didSpoofPremium = false;
 let capturedRealPremium = false;
 const guildEmojis = new Map<string, Map<string, CachedEmojiInfo>>();
 const emojiById = new Map<string, CachedEmojiInfo>();
@@ -41,6 +40,11 @@ const stickerInfo = new Map<string, CachedStickerInfo>();
 const transformed = new Map<string, Set<string>>();
 
 const settings = definePluginSettings({
+    keepOwnNitro: {
+        description: "Leave alone emojis your own Nitro already covers",
+        type: OptionType.BOOLEAN,
+        default: true,
+    },
     enableEmojiBypass: {
         description: "Allows sending fake emojis (also bypasses missing permission to use custom emojis)",
         type: OptionType.BOOLEAN,
@@ -124,8 +128,14 @@ const settings = definePluginSettings({
     },
 });
 
+// Used for emojis only until Phoenix says what the account in use has. Several accounts
+// can be signed in, so take the lowest tier: a needless link beats a broken emoji.
+const premiumById = new Map<string, number>();
+
 function canUseEmotes(): boolean {
-    return realPremiumType > 0;
+    if (!settings.store.keepOwnNitro) return false;
+    const lowest = premiumById.size ? Math.min(...premiumById.values()) : realPremiumType;
+    return NitroStore.getPerks()?.emojis ?? lowest > 0;
 }
 
 function canUseStickers(): boolean {
@@ -401,7 +411,7 @@ definePlugin({
         if (originalPremiumType !== null) {
             realPremiumType = originalPremiumType;
             capturedRealPremium = true;
-        } else if (!capturedRealPremium && !didSpoofPremium) {
+        } else if (!capturedRealPremium) {
             const me = UserStore.getCurrentUser();
             if (me && typeof me.premium_type === "number") {
                 originalPremiumType = me.premium_type;
@@ -418,8 +428,6 @@ definePlugin({
     },
 
     stop() {
-        // Keep `originalPremiumType` and `didSpoofPremium` so toggling FakeNitro off/on
-        // does not treat our previously spoofed `stores.me().premium_type = 2` as real Nitro.
         realPremiumType = originalPremiumType ?? 0;
         capturedRealPremium = originalPremiumType !== null;
         guildEmojis.clear();
@@ -480,27 +488,17 @@ definePlugin({
             originalPremiumType = incoming;
             realPremiumType = incoming;
             capturedRealPremium = true;
-            if (settings.store.enableStreamQualityBypass && data?.user && !incoming) {
-                data.user.premium_type = 2;
-                didSpoofPremium = true;
-                return data;
-            }
-            didSpoofPremium = false;
+            if (typeof data?.user?.id === "string") premiumById.set(data.user.id, incoming);
         },
         USER_UPDATE(data: Record<string, any>) {
             if (!data || typeof data !== "object") return;
             const me = UserStore.getCurrentUser();
             if (me?.id && data.id && data.id !== me.id) return;
             if (typeof data.premium_type === "number") {
+                if (data.id) premiumById.set(data.id, data.premium_type);
                 originalPremiumType = data.premium_type;
                 realPremiumType = data.premium_type;
                 capturedRealPremium = true;
-                if (settings.store.enableStreamQualityBypass && !data.premium_type) {
-                    data.premium_type = 2;
-                    didSpoofPremium = true;
-                    return data;
-                }
-                didSpoofPremium = false;
             }
         },
         MESSAGE_CREATE(data: Record<string, any>) {

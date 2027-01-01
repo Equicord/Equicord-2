@@ -623,6 +623,13 @@ pub(super) fn store_query(op: &str, arg1: &str, arg2: &str) -> String {
     if op == "windowFocused" {
         return Value::Bool(crate::plugin_api::notifications::card::focused()).to_string();
     }
+    if op == "nitroPerks" {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(nitro) = crate::patches::fake_nitro_account::has_nitro() {
+            return serde_json::json!({ "emojis": nitro }).to_string();
+        }
+        return Value::Null.to_string();
+    }
     crate::api::state::query_json(op, arg1, arg2)
 }
 

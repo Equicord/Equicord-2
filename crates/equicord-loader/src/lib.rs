@@ -252,6 +252,10 @@ fn on_attach() {
         status.push(patches::bypass_pin_prompt::install(host));
         status.push(patches::limitless_screenshare::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::fake_nitro_emoji::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::fake_nitro_account::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::limitless_screenshare::presets::install(host));
         status.push(patches::loading_quotes::install(host));
         status.push(patches::media_playback_speed::install(host));

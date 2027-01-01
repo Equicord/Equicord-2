@@ -29421,6 +29421,71 @@ fn expression_manager_only_offers_the_selected_image_or_emoji() {
 }
 
 #[test]
+fn full_search_context_adds_mention_after_profile_in_voice_menus() {
+    let mut rig = Rig::new();
+    let plugin = "FullSearchContext";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name FullSearchContext\n"))
+        .unwrap();
+    settings_model::set("plugins.FullSearchContext.enabled", true);
+    rig.load(
+        plugin,
+        &[
+            "let channel = '11'; ((equicord) => {\n",
+            code,
+            r#"
+        })({...equicord, stores:{...equicord.stores, voiceState: id => id === "37" ? {channel_id:"90"} : undefined}, composer: {
+            getChannelId: () => channel,
+            insertText(...args) {
+                equicord.storage.set("inserted", args);
+                channel = undefined;
+            }
+        }});"#,
+        ]
+        .concat(),
+    );
+    let menu = |rig: &mut Rig, rows: Value| {
+        let data = json!({"navId":"user-context", "navIds":["user-context"], "userId":"37",
+            "channelId":"88","children":[rows]});
+        match rig.before("equicord:context-menu-patch", &data.to_string()) {
+            Some(Verdict::Replace(out)) => serde_json::from_str::<Value>(&out).unwrap()["children"][0].clone(),
+            _ => data["children"][0].clone(),
+        }
+    };
+    let profile = json!({"native":0,"id":"user-profile","label":"Profile"});
+    let volume = json!({"native":1,"id":"user-volume","label":"User Volume"});
+    let voice = json!([profile, volume]);
+    for rows in [
+        json!([profile]),
+        json!([volume]),
+        json!([profile,volume,{"native":2,"id":"row-mention"}]),
+        json!([profile,volume,{"native":2,"label":"Mention"}]),
+    ] {
+        assert_eq!(menu(&mut rig, rows.clone()), rows);
+    }
+    let in_voice = json!({"navId":"user-context","navIds":["user-context"],"userId":"37",
+        "channelId":"90","children":[[profile]]});
+    let Some(Verdict::Replace(out)) = rig.before("equicord:context-menu-patch", &in_voice.to_string()) else {
+        panic!("missing voice menu");
+    };
+    assert!(out.contains("\"mention\""));
+    let items = menu(&mut rig, voice.clone());
+    assert_eq!(items[0], profile);
+    assert_eq!(items[1]["id"], "mention");
+    assert_eq!(items[2], volume);
+    rig.click(
+        "context_menu",
+        plugin,
+        "mention",
+        json!({"target":"user-context","userId":"999"}),
+    );
+    assert_eq!(rig.storage(plugin)["inserted"], json!(["<@37> ", "11"]));
+    assert_eq!(menu(&mut rig, voice.clone()), voice);
+    rig.disable(plugin);
+}
+
+#[test]
 fn full_search_context_uses_the_result_ids_and_preserves_native_rows() {
     let mut rig = Rig::new();
     let plugin = "FullSearchContext";

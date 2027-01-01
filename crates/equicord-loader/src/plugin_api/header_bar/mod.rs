@@ -336,12 +336,23 @@ pub(crate) fn placement_of(entry: &ExtensionEntry) -> Placement {
     match entry.meta["location"].as_str() {
         Some("channeltoolbar") => Placement::ChannelToolbar,
         Some("friendstoolbar") => Placement::FriendsToolbar,
+        Some("dmheader") => Placement::DmHeader,
         _ => Placement::HeaderBar,
     }
 }
 
+pub(crate) unsafe fn append_dm_header(div: *mut Div, app: usize) {
+    gpui::render_with_app(app as *mut _, || {
+        let g = Gpui;
+        if let Some(buttons) = render(&g, Placement::DmHeader, || g.flex(g.div())) {
+            // SAFETY: layout lends the DM header Div until the caller resumes its native layout.
+            unsafe { div.write(g.child(div.read(), buttons)) };
+        }
+    });
+}
+
 pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) -> Option<Div> {
-    let channel_toolbar = placement != Placement::HeaderBar;
+    let channel_toolbar = matches!(placement, Placement::ChannelToolbar | Placement::FriendsToolbar);
     let entries = crate::plugin_api::extensions::visible_for_slot("header_bar");
     if entries.iter().any(|entry| entry.meta["render"] == true) {
         let mut asked = FACTORIES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -401,7 +412,25 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
             } else {
                 (20.0, 16.0, 0.0)
             };
-            if disabled {
+            if placement == Placement::DmHeader {
+                let tooltip = short_label(&entry, 32);
+                let mut tint = color;
+                if disabled {
+                    tint[3] *= 0.5;
+                }
+                g.slot_icon_button(
+                    arg,
+                    &tooltip,
+                    icon_path,
+                    box_size,
+                    14.0,
+                    radius,
+                    tint,
+                    if disabled { tint } else { hover },
+                    bg,
+                    if disabled { |_| {} } else { on_header_button_click },
+                )
+            } else if disabled {
                 fallback(&entry, "it is disabled");
                 let [h, s, l, a] = color;
                 let area = g.style(g.flex(g.div()), |style| {
@@ -761,6 +790,26 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Address, Offset, Pins, Size};
+
+    #[test]
+    fn dm_header_contains_the_direct_messages_label_and_create_button() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let headers = super::functions_referencing(&image, b"dm-header");
+            let labels = super::functions_referencing(&image, b"DIRECT_MESSAGES");
+            let create = super::functions_referencing(&image, b"CREATE_MESSAGE");
+            assert_eq!(
+                headers
+                    .iter()
+                    .filter(|start| labels.contains(start) && create.contains(start))
+                    .count(),
+                1,
+                "{variable}"
+            );
+        }
+    }
 
     #[test]
     fn locates_header_bar_hook() {

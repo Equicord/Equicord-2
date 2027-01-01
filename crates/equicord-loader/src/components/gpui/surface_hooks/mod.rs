@@ -464,6 +464,9 @@ unsafe extern "C-unwind" fn div_layout(window: usize, id: *const u8, captures: *
                             super::surface_layers::wiggly_text::render(div.cast(), window, app, id);
                         }
                         super::widgets::attach_welcome_menu(inter.cast_mut(), name);
+                        if name == "dm-header" && super::is_ready() {
+                            crate::plugin_api::header_bar::append_dm_header(div.cast(), app);
+                        }
                         if matches!(name, "badge-directory-content" | "badge-detail-scroller") && super::is_ready() {
                             crate::plugin_api::badges::row::append_directory(div.cast(), app, name, key);
                         }

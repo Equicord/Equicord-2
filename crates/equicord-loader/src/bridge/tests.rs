@@ -20041,6 +20041,16 @@ fn hide_messages_skips_dms_pinned_by_the_current_user() {
     rig.builtin("PinDMs");
     rig.builtin("HideMessages");
     rig.pump();
+    let toggle = || {
+        crate::plugin_api::extensions::visible_for_slot("header_bar")
+            .into_iter()
+            .find(|entry| entry.owner == "HideMessages" && entry.id == "hidden-dms")
+    };
+    let initial = toggle().unwrap().meta;
+    assert_eq!(initial["location"], "dmheader");
+    assert_eq!(initial["disabled"], true);
+    assert_eq!(initial["tooltip"], "No Hidden DMs");
+    rig.click("header_bar", "HideMessages", "hidden-dms", json!({}));
     let menu = json!({
         "navId":"user-context", "navIds":["user-context"], "channelId":"20", "userId":"200",
         "children":[[{"id":"close-dm","native":0}]]
@@ -20068,6 +20078,10 @@ fn hide_messages_skips_dms_pinned_by_the_current_user() {
             .find(|s| s["owner"] == plugin)
             .map(|s| s["css"].as_str().unwrap().to_owned())
     };
+    let button = toggle().unwrap().meta;
+    assert_eq!(button["tooltip"], "Show Hidden DMs");
+    assert_eq!(button["disabled"], false);
+    assert_eq!(button["location"], "dmheader");
     let css = style().unwrap();
     assert!(css.contains(r#"#dm-row-frame[data-native-key="20"]"#));
     assert!(crate::components::gpui::surface_css::diagnostics(&css).is_empty());
@@ -20078,20 +20092,18 @@ fn hide_messages_skips_dms_pinned_by_the_current_user() {
         ));
     }
     rig.click("header_bar", plugin, "hidden-dms", json!({}));
+    assert_eq!(toggle().unwrap().meta["tooltip"], "Hide Hidden DMs");
     assert!(style().is_none());
     rig.click("header_bar", plugin, "hidden-dms", json!({}));
     assert_eq!(style(), Some(css));
     rig.click("context_menu", plugin, "vc-hidemessages-dm", click.clone());
     assert!(style().is_none());
-    assert!(
-        !crate::plugin_api::extensions::visible_for_slot("header_bar")
-            .iter()
-            .any(|e| e.owner == plugin)
-    );
+    assert_eq!(toggle().unwrap().meta["disabled"], true);
     rig.click("context_menu", plugin, "vc-hidemessages-dm", click);
     assert!(style().is_some());
     rig.after("CHANNEL_DELETE", r#"{"id":"20"}"#);
     assert!(style().is_none());
+    assert_eq!(toggle().unwrap().meta["disabled"], true);
     state::ingest("CHANNEL_CREATE", r#"{"id":"21","type":1,"recipients":["201"]}"#);
     let mut other: Value = serde_json::from_str(&menu).unwrap();
     other["userId"] = json!("201");
@@ -20106,6 +20118,7 @@ fn hide_messages_skips_dms_pinned_by_the_current_user() {
     assert!(style().unwrap().contains(r#"#dm-row-frame[data-native-key="21"]"#));
     rig.disable(plugin);
     assert!(style().is_none());
+    assert!(toggle().is_none());
     state::reset();
 }
 

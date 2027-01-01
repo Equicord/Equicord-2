@@ -39,6 +39,9 @@ let removeSlot: (() => void) | undefined;
 let removeSettingsListener: (() => void) | undefined;
 let spotifyAccounts: Connection[] | undefined;
 let spotifyRequest = 0;
+let spotifyOwner: string | undefined;
+let checkingConnections = false;
+const changingSpotify = new Set<string>();
 
 const durations = [
     ["For 15 Minutes", 15],
@@ -84,18 +87,39 @@ function resumeActivities() {
         if (ShowCurrentGame.getSetting() !== false) setResume(owner, 0);
         else if (time <= Date.now()) void toggleActivity(0, true);
     }
+    const prefix = `${owner}:spotify:`;
+    for (const [key, end] of Object.entries(settings.store.resumeTimes)) {
+        if (!key.startsWith(prefix) || changingSpotify.has(key)) continue;
+        if (!spotifyAccounts || spotifyOwner !== owner) {
+            if (end <= Date.now() && !checkingConnections) {
+                checkingConnections = true;
+                void loadConnections().then(current => {
+                    checkingConnections = false;
+                    if (current && spotifyAccounts && spotifyOwner === owner) resumeActivities();
+                });
+            }
+            continue;
+        }
+        const account = spotifyAccounts.find(c => c.id === key.slice(prefix.length));
+        if (!account || account.show_activity === true) setResume(key, 0);
+        else if (end <= Date.now()) void changeSpotify(account, 0, true);
+    }
+}
+
+function pauseChoices(prefix: string, pause: (minutes: number) => void) {
+    return durations.map(([label, minutes]) => ({
+        id: `${prefix}-${minutes}`,
+        label,
+        action: () => pause(minutes),
+    }));
 }
 
 function gameChoices() {
     const owner = UserStore.getCurrentUser()?.id;
     if (!owner || ShowCurrentGame.getSetting() === false) return [];
-    return durations.map(([label, minutes]) => ({
-        id: `game-${minutes}`,
-        label,
-        action() {
-            if (owner === UserStore.getCurrentUser()?.id && ShowCurrentGame.getSetting() !== false) void toggleActivity(minutes);
-        },
-    }));
+    return pauseChoices("game", minutes => {
+        if (owner === UserStore.getCurrentUser()?.id && ShowCurrentGame.getSetting() !== false) void toggleActivity(minutes);
+    });
 }
 
 function buttonState() {
@@ -117,39 +141,46 @@ function refreshButton() {
 
 function updateConnections(connections?: Connection[]) {
     spotifyRequest++;
+    spotifyOwner = UserStore.getCurrentUser()?.id;
     spotifyAccounts = connections?.filter(c => c.type === "spotify" && !c.revoked);
     refreshButton();
 }
 
-function spotifyMenu(): Equicord.UiMenuItem[] {
-    const accounts = spotifyAccounts ?? [];
-    return accounts.map(account => {
-        const checked = Boolean(account.show_activity);
-        return {
-            id: `vc-toggle-spotify-${account.id}`,
-            label: accounts.length === 1 ? "Share Spotify Activity" : `Share Spotify Activity (${account.name})`,
-            checked,
-            action() {
-                if (!started || !removeSlot || spotifyAccounts !== accounts || Boolean(account.show_activity) !== checked) return;
-                account.show_activity = !checked;
-                RestAPI.patch({ url: `/users/@me/connections/${account.type}/${account.id}`, body: { show_activity: !checked } })
-                    .catch(() => { account.show_activity = checked; });
-            },
-        };
-    });
+async function loadConnections() {
+    const owner = UserStore.getCurrentUser()?.id;
+    const request = ++spotifyRequest;
+    const response = await RestAPI.get<Connection[]>("/users/@me/connections").catch(() => null);
+    if (!started || request !== spotifyRequest || owner !== UserStore.getCurrentUser()?.id) return false;
+    if (Array.isArray(response?.body)) updateConnections(response.body);
+    return true;
+}
+
+async function changeSpotify(account: Connection, minutes = 0, resume = false) {
+    const owner = UserStore.getCurrentUser()?.id;
+    const key = `${owner}:spotify:${account.id}`;
+    if (!started || spotifyOwner !== owner || !spotifyAccounts?.includes(account) || changingSpotify.has(key)) return;
+    const enabled = Boolean(account.show_activity);
+    if ((minutes && (!owner || !enabled)) || (resume && account.show_activity !== false)) return;
+    changingSpotify.add(key);
+    account.show_activity = !enabled;
+    try {
+        await RestAPI.patch({ url: `/users/@me/connections/spotify/${account.id}`, body: { show_activity: !enabled } });
+        if (owner && started) setResume(key, minutes);
+    } catch {
+        account.show_activity = enabled;
+        if (!resume) showToast?.("Could not change Spotify activity.", "warning");
+    } finally {
+        changingSpotify.delete(key);
+    }
 }
 
 async function openActivityMenu(): Promise<void> {
-    if (!spotifyAccounts) {
-        const request = ++spotifyRequest;
-        const response = await RestAPI.get<Connection[]>("/users/@me/connections").catch(() => null);
-        if (!started || !removeSlot || request !== spotifyRequest) return;
-        if (Array.isArray(response?.body)) updateConnections(response.body);
-    }
     const owner = UserStore.getCurrentUser()?.id;
+    if ((!spotifyAccounts || spotifyOwner !== owner) && !await loadConnections()) return;
+    if (!started || !removeSlot) return;
     const enabled = ShowCurrentGame.getSetting() !== false;
     const request = spotifyRequest;
-    openUserAreaButtonMenu(BUTTON_ID, [{
+    const items: Equicord.UiMenuItem[] = [{
         id: "vc-toggle-game-activity",
         label: enabled ? "Disable Game Activity" : "Enable Game Activity",
         children: gameChoices(),
@@ -157,7 +188,23 @@ async function openActivityMenu(): Promise<void> {
             if (request !== spotifyRequest || owner !== UserStore.getCurrentUser()?.id) return;
             if (enabled === (ShowCurrentGame.getSetting() !== false)) void toggleActivity();
         },
-    }, ...spotifyMenu()]);
+    }];
+    const accounts = spotifyOwner === owner ? spotifyAccounts ?? [] : [];
+    for (const account of accounts) {
+        const sharing = Boolean(account.show_activity);
+        const suffix = accounts.length > 1 ? ` (${account.name || account.id})` : "";
+        const toggle = (minutes = 0) => {
+            if (request !== spotifyRequest || !removeSlot || Boolean(account.show_activity) !== sharing) return;
+            void changeSpotify(account, minutes);
+        };
+        items.push({
+            id: `vc-toggle-spotify-${account.id}`,
+            label: `${sharing ? "Disable" : "Enable"} Spotify Activity${suffix}`,
+            action: () => toggle(),
+            children: sharing && owner ? pauseChoices("spotify", toggle) : undefined,
+        });
+    }
+    openUserAreaButtonMenu(BUTTON_ID, items);
 }
 
 function registerButton() {
@@ -184,7 +231,7 @@ interface Connection {
 
 definePlugin({
     name: "GameActivityToggle",
-    description: "Toggle game and Spotify activity or pause game activity for a set time.",
+    description: "Toggle game and Spotify activity or pause either for a set time.",
     tags: ["Activity", "Shortcuts"],
     authors: [Devs.Nuckyz, Devs.RuukuLada],
     isVencord: true,

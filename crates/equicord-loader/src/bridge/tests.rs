@@ -18643,8 +18643,7 @@ fn custom_idle_disabled_preserves_manual_status_and_phone_notifications() {
     settings_model::remove("plugins.CustomIdle.idleTimeout");
 }
 
-#[test]
-fn game_activity_durations_resume_only_the_matching_account() {
+fn activity_toggle_rig() -> Rig {
     let mut rig = Rig::new();
     let plugin = "GameActivityToggle";
     let (_, code) = BUILTIN
@@ -18658,7 +18657,8 @@ fn game_activity_durations_resume_only_the_matching_account() {
         plugin,
         &[
             r#"
-        let now = 1000, tick, game = true, owner = "11", fail = false;
+        let now = 1000, tick, game = true, owner = "11", fail = false, gets = 0;
+        const patches = [];
         Date.now = () => now;
         equicord.gateway.on("test:tick", data => {
             now = data.now;
@@ -18672,6 +18672,17 @@ fn game_activity_durations_resume_only_the_matching_account() {
             code,
             r#"
         })({...equicord, stores: {...equicord.stores, me: () => ({id:owner})},
+            RestAPI: {
+                async get() {
+                    equicord.storage.set("gets", ++gets);
+                    return {body:[{type:"spotify",id:"one",show_activity:false}]};
+                },
+                async patch(req) {
+                    patches.push([req.url,req.body.show_activity]);
+                    equicord.storage.set("patches",patches);
+                    if (fail) throw new Error("offline");
+                }
+            },
             userSettings: {...equicord.userSettings,
                 getSetting: () => game,
                 getProto: () => ({}),
@@ -18686,30 +18697,39 @@ fn game_activity_durations_resume_only_the_matching_account() {
         ]
         .concat(),
     );
+    rig
+}
+
+fn activity_menu(rig: &mut Rig) -> Value {
+    rig.after(
+        "equicord:extension-context",
+        r#"{"slot":"user_area","owner":"GameActivityToggle","id":"game-activity-toggle"}"#,
+    );
+    rig.pump();
+    crate::plugin_api::extensions::visible_for_slot("user_area")
+        .into_iter()
+        .find(|entry| entry.owner == "GameActivityToggle")
+        .unwrap()
+        .meta["menu"]
+        .clone()
+}
+
+fn pick_activity(rig: &mut Rig, parent: &Value, id: &Value) {
+    rig.after(
+        "equicord:extension-menu",
+        &json!({"slot":"user_area","owner":"GameActivityToggle","id":"game-activity-toggle",
+            "parent":parent,"item":id})
+        .to_string(),
+    );
+    rig.pump();
+}
+
+#[test]
+fn game_activity_durations_resume_only_the_matching_account() {
+    let mut rig = activity_toggle_rig();
+    let plugin = "GameActivityToggle";
     rig.after("READY", r#"{"connected_accounts":[]}"#);
-    let open = |rig: &mut Rig| {
-        rig.after(
-            "equicord:extension-context",
-            r#"{"slot":"user_area","owner":"GameActivityToggle","id":"game-activity-toggle"}"#,
-        );
-        rig.pump();
-        crate::plugin_api::extensions::visible_for_slot("user_area")
-            .into_iter()
-            .find(|entry| entry.owner == plugin)
-            .unwrap()
-            .meta["menu"]
-            .clone()
-    };
-    let pick = |rig: &mut Rig, id: &Value| {
-        rig.after(
-            "equicord:extension-menu",
-            &json!({"slot":"user_area","owner":plugin,"id":"game-activity-toggle",
-            "parent":"vc-toggle-game-activity","item":id})
-            .to_string(),
-        );
-        rig.pump();
-    };
-    let menu = open(&mut rig);
+    let menu = activity_menu(&mut rig);
     let choices = &menu[0]["children"];
     assert_eq!(menu[0]["label"], "Disable Game Activity");
     assert_eq!(
@@ -18728,11 +18748,11 @@ fn game_activity_durations_resume_only_the_matching_account() {
             "Forever"
         ]
     );
-    pick(&mut rig, &choices[0]["id"]);
+    pick_activity(&mut rig, &menu[0]["id"], &choices[0]["id"]);
     assert_eq!(rig.storage(plugin)["game"], false);
     let key = "plugins.GameActivityToggle.resumeTimes";
     assert_eq!(settings_model::value(key), Some(json!({"11":901000})));
-    assert_eq!(open(&mut rig)[0]["label"], "Enable Game Activity");
+    assert_eq!(activity_menu(&mut rig)[0]["label"], "Enable Game Activity");
     rig.after("test:tick", r#"{"now":900999}"#);
     rig.after("test:tick", r#"{"now":901000,"owner":"22"}"#);
     rig.pump();
@@ -18744,8 +18764,8 @@ fn game_activity_durations_resume_only_the_matching_account() {
     rig.pump();
     assert_eq!(rig.storage(plugin)["game"], true);
     assert_eq!(settings_model::value(key), Some(json!({})));
-    open(&mut rig);
-    pick(&mut rig, &choices[4]["id"]);
+    activity_menu(&mut rig);
+    pick_activity(&mut rig, &menu[0]["id"], &choices[4]["id"]);
     assert_eq!(settings_model::value(key), Some(json!({"11":260131001})));
     rig.after("test:tick", r#"{"now":931002,"game":true}"#);
     rig.pump();
@@ -18768,11 +18788,73 @@ fn game_activity_durations_resume_only_the_matching_account() {
         settings_model::put(location, json!("PANEL"));
         rig.engine.handle(Task::Setting(location.to_owned()));
     }
-    open(&mut rig);
-    pick(&mut rig, &choices[5]["id"]);
+    activity_menu(&mut rig);
+    pick_activity(&mut rig, &menu[0]["id"], &choices[5]["id"]);
     rig.after("test:tick", r#"{"now":999999999}"#);
     rig.pump();
     assert_eq!(rig.storage(plugin)["game"], false);
+    rig.disable(plugin);
+}
+
+#[test]
+fn game_activity_spotify_pauses_follow_the_linked_account() {
+    let mut rig = activity_toggle_rig();
+    let plugin = "GameActivityToggle";
+    let key = "plugins.GameActivityToggle.resumeTimes";
+    let accounts = json!({"connected_accounts":[
+        {"type":"spotify","id":"one","name":"Home","show_activity":true},
+        {"type":"spotify","id":"two","name":"Work","show_activity":false},
+        {"type":"spotify","id":"gone","revoked":true,"show_activity":true}
+    ]});
+    rig.after("READY", &accounts.to_string());
+    let menu = activity_menu(&mut rig);
+    assert_eq!(menu.as_array().unwrap().len(), 3);
+    assert_eq!(menu[1]["label"], "Disable Spotify Activity (Home)");
+    assert_eq!(menu[2]["label"], "Enable Spotify Activity (Work)");
+    assert!(menu[2].get("children").is_none());
+    let pause = &menu[1]["children"][2];
+    assert_eq!(pause["label"], "For 8 Hours");
+    pick_activity(&mut rig, &menu[1]["id"], &pause["id"]);
+    let path = "/users/@me/connections/spotify/one";
+    assert_eq!(rig.storage(plugin)["patches"], json!([[path, false]]));
+    assert_eq!(settings_model::value(key), Some(json!({"11:spotify:one":28801000})));
+    pick_activity(&mut rig, &menu[1]["id"], &pause["id"]);
+    assert_eq!(rig.storage(plugin)["patches"], json!([[path, false]]));
+    rig.after("USER_CONNECTIONS_UPDATE", "{}");
+    rig.after("test:tick", r#"{"now":28801000,"owner":"22"}"#);
+    rig.pump();
+    assert!(rig.storage(plugin)["gets"].is_null());
+    rig.after("test:tick", r#"{"now":28801001,"owner":"11","fail":true}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["gets"], 1);
+    assert_eq!(settings_model::value(key), Some(json!({"11:spotify:one":28801000})));
+    rig.after("test:tick", r#"{"now":28831001}"#);
+    rig.pump();
+    assert_eq!(
+        rig.storage(plugin)["patches"],
+        json!([[path, false], [path, true], [path, true]])
+    );
+    assert_eq!(settings_model::value(key), Some(json!({})));
+    rig.after("READY", &accounts.to_string());
+    let menu = activity_menu(&mut rig);
+    pick_activity(&mut rig, &menu[1]["id"], &pause["id"]);
+    rig.after(
+        "READY",
+        r#"{"connected_accounts":[{"type":"spotify","id":"one","revoked":true,"show_activity":false}]}"#,
+    );
+    rig.after("test:tick", r#"{"now":80000000}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["patches"].as_array().unwrap().len(), 4);
+    assert_eq!(settings_model::value(key), Some(json!({})));
+    rig.after("READY", &accounts.to_string());
+    let menu = activity_menu(&mut rig);
+    pick_activity(&mut rig, &menu[1]["id"], &menu[1]["children"][0]["id"]);
+    assert_eq!(settings_model::value(key), Some(json!({"11:spotify:one":80900000})));
+    rig.after("READY", &accounts.to_string());
+    assert_eq!(settings_model::value(key), Some(json!({})));
+    rig.after("test:tick", r#"{"now":81000000}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["patches"].as_array().unwrap().len(), 5);
     rig.disable(plugin);
 }
 
@@ -18806,7 +18888,7 @@ fn game_activity_toggle_discards_stale_spotify_accounts() {
                 openMenu(id, build) {
                     const rows = (typeof build === "function" ? build() : build).filter(row => row.id.startsWith("vc-toggle-spotify-"));
                     equicord.storage.set("rows", rows.map(row => row.id));
-                    equicord.storage.set("checked", rows.map(row => row.checked));
+                    equicord.storage.set("labels", rows.map(row => row.label));
                     select = rows[0]?.action;
                 }
             }}
@@ -18849,7 +18931,7 @@ fn game_activity_toggle_discards_stale_spotify_accounts() {
     assert_eq!(rig.storage(plugin)["context"], true);
     rig.after("test:open", "{}");
     assert_eq!(rig.storage(plugin)["rows"], json!(["vc-toggle-spotify-new"]));
-    assert_eq!(rig.storage(plugin)["checked"], json!([true]));
+    assert_eq!(rig.storage(plugin)["labels"], json!(["Disable Spotify Activity"]));
     rig.after("test:select", "{}");
     rig.pump();
     assert_eq!(
@@ -18858,7 +18940,7 @@ fn game_activity_toggle_discards_stale_spotify_accounts() {
     );
     assert_eq!(rig.storage(plugin)["patch"]["body"], json!({"show_activity":false}));
     rig.after("test:open", "{}");
-    assert_eq!(rig.storage(plugin)["checked"], json!([false]));
+    assert_eq!(rig.storage(plugin)["labels"], json!(["Enable Spotify Activity"]));
     assert_eq!(rig.storage(plugin)["gets"], 2);
 }
 

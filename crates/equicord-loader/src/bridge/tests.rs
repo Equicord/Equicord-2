@@ -31559,6 +31559,79 @@ fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
 }
 
 #[test]
+fn xs_overlay_reads_current_mutes_on_start_and_lets_timed_mutes_end() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let plugin = "XSOverlay";
+    let udp = "plugins.XSOverlay.preferUDP";
+    crate::api::state::ingest(
+        "READY",
+        &json!({
+            "user": { "id": "848339671629299742" },
+            "guilds": [{ "id": "g1", "channels": [{ "id": "c1" }, { "id": "c2" }] }],
+            "user_guild_settings": [{
+                "guild_id": "g1", "muted": true, "mute_config": null, "message_notifications": 0, "channel_overrides": []
+            }]
+        })
+        .to_string(),
+    );
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name XSOverlay\n"))
+        .unwrap();
+    settings_model::set("plugins.XSOverlay.enabled", true);
+    settings_model::set(udp, true);
+    rig.load(
+        plugin,
+        &[
+            r#"
+            const sent = [];
+            let now = Date.parse("2029-12-31T23:59:59Z");
+            equicord.gateway.on("test:expire", () => now += 2000);
+            ((equicord, fetch, Date) => {
+            "#,
+            code,
+            r#"
+            })({...equicord, localSocket: {...equicord.localSocket, sendUdp(_, data) {
+                sent.push(data.content);
+                equicord.storage.set("sent", sent);
+            }}}, () => Promise.reject(new Error("offline")), {now: () => now, parse: Date.parse});
+            "#,
+        ]
+        .concat(),
+    );
+    let message = |rig: &mut Rig, channel: &str, content: &str| {
+        let message = json!({
+            "channel_id": channel, "guild_id": "g1", "content": content,
+            "author": { "id": "1", "username": "nobody" },
+            "mentions": [{ "id": "848339671629299742" }]
+        });
+        rig.after("MESSAGE_CREATE", &message.to_string());
+        rig.pump();
+    };
+    message(&mut rig, "c1", "muted server");
+    rig.after(
+        "USER_GUILD_SETTINGS_UPDATE",
+        r#"{"guild_id":"g1","muted":false,"channel_overrides":{
+            "c1":{"muted":true,"mute_config":{"end_time":"2030-01-01T00:00:00Z"}},
+            "c2":{"muted":true,"mute_config":null}
+        }}"#,
+    );
+    rig.after(
+        "USER_GUILD_SETTINGS_UPDATE",
+        r#"{"guild_id":"g1","suppress_everyone":true}"#,
+    );
+    message(&mut rig, "c1", "timed mute");
+    rig.after("test:expire", "{}");
+    message(&mut rig, "c1", "mute ended");
+    message(&mut rig, "c2", "muted channel");
+    assert_eq!(rig.storage(plugin)["sent"], json!(["mute ended"]));
+    rig.disable(plugin);
+    settings_model::remove(udp);
+    crate::api::state::reset();
+}
+
+#[test]
 fn plugins_share_the_settings_request_and_keep_newer_gateway_settings() {
     let mut rig = Rig::new();
     crate::api::state::reset();

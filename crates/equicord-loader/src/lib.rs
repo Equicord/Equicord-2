@@ -196,6 +196,7 @@ fn on_attach() {
     ));
     if let Some(image) = host.as_ref() {
         status.push(crate::plugin_api::incoming_call::install(image));
+        status.push(crate::plugin_api::media_tooltips::install(image));
     }
     status.push(host.as_ref().map_or_else(
         || "header_bar: host image not found".to_owned(),

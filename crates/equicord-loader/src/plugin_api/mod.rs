@@ -14,6 +14,7 @@ pub mod images;
 pub(crate) mod incoming_call;
 pub mod local_activity;
 pub(crate) mod localization;
+pub(crate) mod media_tooltips;
 pub mod member_list_decorators;
 pub(crate) mod message_accessories;
 pub(crate) mod message_content_layout;

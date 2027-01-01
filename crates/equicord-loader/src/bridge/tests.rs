@@ -16688,6 +16688,55 @@ fn message_colors_can_place_a_block_on_each_side() {
 }
 
 #[test]
+fn image_filename_matches_native_tiles_without_guessing_their_order() {
+    use crate::plugin_api::message_accessories::media_tooltip;
+
+    let mut rig = Rig::new();
+    rig.builtin("ImageFilename");
+    rig.message_accessory(
+        "ImageFilename",
+        81,
+        82,
+        json!({
+            "attachments": [
+                {"id":"96","url":"https://example.org/a.png"},
+                {"id":"97","url":"https://example.org/secret.gif","spoiler":true},
+                {"id":"98","url":"https://example.org/b.webp"},
+                {"id":"99","url":"https://example.org/a.png"}
+            ],
+            "embeds":[{"image":{"url":"https://example.org/other.jpg"}}]
+        }),
+    );
+    for (id, title) in [
+        (96, Some("a.png")),
+        (97, None),
+        (98, Some("b.webp")),
+        (99, Some("a.png")),
+        (0, None),
+    ] {
+        assert_eq!(media_tooltip(81, 82, id).as_deref(), title);
+    }
+    assert_eq!(media_tooltip(80, 82, 96), None);
+    rig.message_accessory("ImageFilename", 81, 83, json!({
+        "embeds":[{"type":"gifv","url":"https://tenor.com/view/example","thumbnail":{"url":"https://example.org/frame.jpg"}}]
+    }));
+    assert_eq!(
+        media_tooltip(81, 83, 0).as_deref(),
+        Some("https://tenor.com/view/example")
+    );
+    rig.message_accessory(
+        "ImageFilename",
+        81,
+        84,
+        json!({
+            "embeds":[{"image":{"url":"https://example.org/a.jpg"}},{"image":{"url":"https://example.org/b.jpg"}}]
+        }),
+    );
+    assert_eq!(media_tooltip(81, 84, 0), None);
+    rig.disable("ImageFilename");
+}
+
+#[test]
 fn image_filename_hides_spoilers_and_keeps_gif_host_links() {
     let mut rig = Rig::new();
     rig.builtin("ImageFilename");

@@ -31,7 +31,7 @@ const settings = definePluginSettings({
     grayscale: {
         type: OptionType.BOOLEAN,
         description: "Enable grayscale by default",
-        default: false,
+        default: true,
         hidden: true,
     },
     showWatermark: {

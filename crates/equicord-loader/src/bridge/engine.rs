@@ -1477,7 +1477,9 @@ impl Engine {
     fn run_audio(&mut self) {
         let waiting = self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).len();
         for _ in 0..waiting {
-            let Some((owner, id, op)) = self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+            let Some((owner, id, op, explicit_speed)) =
+                self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+            else {
                 break;
             };
             if !self
@@ -1492,7 +1494,11 @@ impl Engine {
                     return sound;
                 }
                 let deadline = Instant::now() + super::before_limit(audio_player::PROCESS);
-                let verdict = self.before(audio_player::PROCESS, sound.describe().to_string(), deadline);
+                let mut data = sound.describe();
+                if explicit_speed {
+                    data["explicitSpeed"] = true.into();
+                }
+                let verdict = self.before(audio_player::PROCESS, data.to_string(), deadline);
                 let after = sound.clone().after(Some(verdict));
                 if after != sound {
                     super::audio_event(&owner, id, "processed", after.describe());

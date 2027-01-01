@@ -2816,7 +2816,10 @@
             let nextRequest = 1;
             let processing = null;
             const createAudioPlayer = (audio, options = {}, preview) => {
-                const original = { audio: String(audio), volume: number(options?.volume, 100, 0, 100), speed: number(options?.speed, 1, 0.0625, 16) };
+                const original = {
+                    audio: String(audio), volume: number(options?.volume, 100, 0, 100),
+                    speed: number(options?.speed, 1, 0.0625, 16), explicitSpeed: Number.isFinite(options?.speed),
+                };
                 const p = {
                     id: 0,
                     original,
@@ -2911,7 +2914,11 @@
                     get volume() { return p.current.volume; },
                     set volume(value) { original.volume = number(value, 100, 0, 100); changed(); },
                     get speed() { return p.current.speed; },
-                    set speed(value) { original.speed = number(value, 1, 0.0625, 16); changed(); },
+                    set speed(value) {
+                        original.speed = number(value, 1, 0.0625, 16);
+                        original.explicitSpeed = Number.isFinite(value);
+                        changed();
+                    },
                     get preload() { return p.preload; },
                     set preload(value) { p.preload = Boolean(value); if (p.preload) ensure(); },
                     get persistent() { return p.persistent; },

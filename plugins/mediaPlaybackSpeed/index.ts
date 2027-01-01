@@ -64,7 +64,7 @@ definePlugin({
     settings,
 
     audioProcessor(data) {
-        if (data.type !== AudioType.URL || data.speed !== 1 || current?.player.audio === data.audio) return;
+        if (data.type !== AudioType.URL || data.speed !== 1 || data.explicitSpeed) return;
         if (!attachmentUrl.test(data.audio)) return;
         const target = isVoiceMessageUrl(data.audio)
             ? settings.store.defaultVoiceMessageSpeed

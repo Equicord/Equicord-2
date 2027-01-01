@@ -37,7 +37,7 @@ pub(super) struct Shared {
     pub subscriptions: Mutex<HashMap<(String, String), (u64, Vec<String>)>>,
     pub settings: Mutex<HashMap<String, Value>>,
     user_settings_waiters: Mutex<Vec<(String, u32)>>,
-    pub audio: Mutex<VecDeque<(String, u32, audio_player::Op)>>,
+    pub audio: Mutex<VecDeque<(String, u32, audio_player::Op, bool)>>,
     pub running: Mutex<HashSet<String>>,
     pub scripted: Mutex<HashSet<String>>,
 }
@@ -1190,15 +1190,18 @@ pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: 
 }
 
 pub(super) fn audio_op(shared: &Shared, owner: &str, op: &str, id: u32, value: &str) {
+    let mut explicit_speed = false;
     let op = if op == "preview" {
         (!value.is_empty() && value.len() <= (32usize << 20).div_ceil(3) * 4)
             .then(|| audio_player::Op::Preview(value.to_owned()))
     } else {
-        audio_player::Op::read(op, &serde_json::from_str(value).unwrap_or_default())
+        let data: Value = serde_json::from_str(value).unwrap_or_default();
+        explicit_speed = data["explicitSpeed"] == true;
+        audio_player::Op::read(op, &data)
     };
     let mut queue = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(op) = op.filter(|_| queue.len() < MOST_AUDIO_OPS) {
-        queue.push_back((owner.to_owned(), id, op));
+        queue.push_back((owner.to_owned(), id, op, explicit_speed));
     }
 }
 

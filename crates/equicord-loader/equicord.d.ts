@@ -754,6 +754,7 @@ declare namespace Equicord {
 
     interface PreprocessAudioData {
         audio: string;
+        readonly explicitSpeed?: boolean;
         readonly type: AudioType;
         /** 0 to 100. */
         volume: number;

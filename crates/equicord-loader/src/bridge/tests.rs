@@ -31625,6 +31625,10 @@ fn media_playback_speed_only_changes_discord_media() {
                 equicord.audio.playAudio("https://cdn.discordapp.com/attachments/42/101/song.ogg");
                 equicord.audio.playAudio("https://media.discordapp.net/attachments/42/102/movie.mp4?ex=123");
                 equicord.audio.playAudio("https://cdn.discordapp.com/attachments/42/103/test.wav", {speed: 0.75});
+                const player = equicord.audio.playAudio("https://cdn.discordapp.com/attachments/42/104/test.wav", {speed: 1});
+                player.volume = 75;
+                const second = equicord.audio.playAudio("https://cdn.discordapp.com/attachments/42/105/song.ogg");
+                second.speed = 1;
             }
         });
     "#,
@@ -31632,11 +31636,11 @@ fn media_playback_speed_only_changes_discord_media() {
     let rates: Vec<_> = take_ops()
         .into_iter()
         .filter_map(|(_, _, op)| match op {
-            Op::Load(sound) => Some(sound.speed),
+            Op::Load(sound) | Op::Set(sound) => Some(sound.speed),
             _ => None,
         })
         .collect();
-    assert_eq!(rates, [1.0, 1.5, 2.0, 0.75]);
+    assert_eq!(rates, [1.0, 1.5, 2.0, 0.75, 1.0, 1.0, 1.5, 1.0]);
 }
 
 #[test]

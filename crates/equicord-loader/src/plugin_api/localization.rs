@@ -154,6 +154,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_typing_labels_from_locale_assets() {
+        let request = serde_json::json!({"chat": [
+            "**{a}** is typing...", "**{a}** and **{b}** are typing...",
+            "**{a}**, **{b}** and **{c}** are typing...", "**Several people** are typing..."
+        ]});
+        for fixture in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(fixture) else {
+                continue;
+            };
+            let dir = directory(&image).unwrap_or_else(|| panic!("{fixture}"));
+            assert!(dir.contains_key("chat/en-GB"));
+            for language in dir.keys().filter_map(|path| path.strip_prefix("chat/")) {
+                let labels = lookup(&image, &dir, language, &request);
+                assert_eq!(labels.as_object().unwrap().len(), 4, "{fixture} {language} {labels}");
+            }
+        }
+    }
+
+    #[test]
     fn reads_timeout_labels_from_locale_assets() {
         let tooltip = "{username} has $[](countdown) remaining in time-out.";
         let request = serde_json::json!({

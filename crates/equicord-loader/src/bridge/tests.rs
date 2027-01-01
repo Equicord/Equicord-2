@@ -3897,7 +3897,7 @@ fn typing_indicator_filters_channels_and_expires_each_user() {
         );
     }
     assert!(node().is_none(), "{:?}", node());
-    for (id, nick) in [("204", "A"), ("205", "B"), ("205", "B")] {
+    for (id, nick) in [("204", "**{b}** $&"), ("205", "B"), ("205", "B")] {
         rig.after(
             "TYPING_START",
             &json!({"channel_id":"13","user_id":id,"member":{"nick":nick}}).to_string(),
@@ -3906,7 +3906,7 @@ fn typing_indicator_filters_channels_and_expires_each_user() {
     let row = node().unwrap();
     assert_valid_ui_node(&row, plugin);
     assert_eq!(row["children"][0]["text"], "#chat");
-    assert_eq!(row["children"][0]["tooltip"], "A and B are typing...");
+    assert_eq!(row["children"][0]["tooltip"], "**{b}** $& and B are typing...");
     assert_eq!(row["children"][1]["userId"], "204");
     rig.after("MESSAGE_CREATE", r#"{"channel_id":"13","author":{"id":"204"}}"#);
     assert_eq!(node().unwrap()["children"][0]["tooltip"], "B is typing...");
@@ -3949,6 +3949,12 @@ fn typing_indicator_targets_sidebar_rows_and_clears_threads() {
             code,
             r#"
         })({...equicord,PluginManager:{...equicord.PluginManager,isPluginEnabled:()=>false},
+        userSettings: {getSetting: () => "de", nativeLabels: ({chat}) => Object.fromEntries(chat.map(key => [key, {
+            "**{a}** is typing...": "**{a}** schreibt...",
+            "**{a}** and **{b}** are typing...": "**{a}** und **{b}** schreiben...",
+            "**{a}**, **{b}** and **{c}** are typing...": "**{a}**, **{b}** und **{c}** schreiben...",
+            "**Several people** are typing...": "**Mehrere Personen schreiben...**"
+        }[key]]))},
         native:{...equicord.native,setChannelTyping(rows) {
             equicord.storage.set("rows", rows);
         }}});
@@ -3975,12 +3981,17 @@ fn typing_indicator_targets_sidebar_rows_and_clears_threads() {
         rig.after("TYPING_START", &typing(channel, user));
     }
     assert_eq!(rig.storage(plugin)["rows"], json!({}));
-    for id in ["204", "205", "206", "207"] {
+    for (id, tooltip) in [
+        ("204", "204 schreibt..."),
+        ("205", "204 und 205 schreiben..."),
+        ("206", "204, 205 und 206 schreiben..."),
+        ("207", "Mehrere Personen schreiben..."),
+    ] {
         rig.after("TYPING_START", &typing("13", id));
+        assert_eq!(rig.storage(plugin)["rows"]["13"]["tooltip"], tooltip);
     }
     assert!(!extensions::all_entries().iter().any(|entry| entry.owner == plugin));
     let rows = &rig.storage(plugin)["rows"];
-    assert_eq!(rows["13"]["tooltip"], "Several people are typing...");
     assert_eq!(rows["13"]["avatars"].as_array().unwrap().len(), 3);
     assert!(
         rows["13"]["avatars"][0]["url"]
@@ -3999,7 +4010,7 @@ fn typing_indicator_targets_sidebar_rows_and_clears_threads() {
     assert_eq!(rig.storage(plugin)["rows"], json!({}));
     settings_model::set(current, true);
     rig.engine.handle(Task::Setting(current.into()));
-    assert_eq!(rig.storage(plugin)["rows"]["11"]["tooltip"], "203 is typing...");
+    assert_eq!(rig.storage(plugin)["rows"]["11"]["tooltip"], "203 schreibt...");
     rig.disable(plugin);
     assert!(rig.storage(plugin)["rows"].is_null());
     settings_model::remove(current);

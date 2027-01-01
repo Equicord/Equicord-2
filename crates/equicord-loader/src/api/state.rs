@@ -1650,7 +1650,7 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
             join_json_array(merged.iter().skip(skip).map(AsRef::as_ref))
         }
         "message" => {
-            let mut cached = with_state(|s| s.message(arg1, arg2).map(|m| m.json.clone())).flatten();
+            let mut cached = cached_message_json(arg1, arg2);
             if cached.is_none() {
                 cached = phoenix_messages(arg1, Some(arg2), 1)
                     .pop()
@@ -1850,6 +1850,10 @@ pub(crate) fn reply_author(channel: &str, message: &str) -> Option<String> {
         Some(author.to_string())
     })
     .flatten()
+}
+
+pub(crate) fn cached_message_json(channel: &str, message: &str) -> Option<Box<str>> {
+    with_state(|s| s.message(channel, message).map(|m| m.json.clone())).flatten()
 }
 
 pub(crate) fn message_author_details(channel: u64, message: u64) -> Option<(Value, bool)> {

@@ -221,7 +221,37 @@ impl Drop for MouseDispatch {
     }
 }
 
-fn is_media_url(url: &str) -> bool {
+fn is_media_url(url: &str, message: u64) -> bool {
+    use serde_json::Value;
+
+    if let Some(channel) = crate::plugin_api::message_decorations::rendered_channel(message)
+        && let Some(json) = crate::api::state::cached_message_json(&channel.to_string(), &message.to_string())
+        && let Ok(row) = serde_json::from_str::<Value>(&json)
+    {
+        let matches = |item: &Value| item["url"] == url || item["proxy_url"] == url;
+        if let Some(mime) = row["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| matches(item))
+            .and_then(|item| item["content_type"].as_str())
+        {
+            return mime.starts_with("image/") || mime.starts_with("video/");
+        }
+        for embed in row["embeds"].as_array().into_iter().flatten() {
+            if ["image", "video", "thumbnail"]
+                .iter()
+                .any(|&field| matches(&embed[field]))
+            {
+                return true;
+            }
+            if matches(embed)
+                && let Some(kind) = embed["type"].as_str()
+            {
+                return matches!(kind, "image" | "video" | "gifv");
+            }
+        }
+    }
     let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
     [
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".mp4", ".webm", ".mov", ".m4v",
@@ -275,8 +305,10 @@ fn should_block_url(url_ptr: *const u8, url_len: usize) -> bool {
         .unwrap_or_else(|| "none".to_owned());
     match scope.as_str() {
         "both" => true,
-        "media" => is_media_url(url),
-        "links" => !is_media_url(url),
+        "media" | "links" => {
+            let message = crate::plugin_api::message_decorations::hovered_message_id();
+            is_media_url(url, message) == (scope == "media")
+        }
         _ => false,
     }
 }
@@ -1019,6 +1051,45 @@ mod tests {
         assert_eq!(numpad_code("7", |key| matches!(key, 0x37 | 0x67)), None);
         assert_eq!(numpad_code("7", |_| false), None);
         assert_eq!(numpad_code("*", |key| key == 0x6a).as_deref(), Some("NumpadMultiply"));
+    }
+
+    #[test]
+    fn middle_click_uses_the_hovered_messages_media_type_before_the_extension() {
+        use crate::api::state;
+        use crate::plugin_api::message_decorations::remember_rendered;
+
+        let _lock = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let channel = 123456789012345678;
+        let message = 234567890123456789;
+        state::reset();
+        state::ingest("MESSAGE_CREATE", &serde_json::json!({
+            "channel_id": channel.to_string(), "id": message.to_string(),
+            "attachments": [
+                {"url":"https://cdn.example/photo", "proxy_url":"https://media.example/photo", "content_type":"image/png"},
+                {"url":"https://cdn.example/file.png", "content_type":"text/plain"}
+            ],
+            "embeds":[
+                {"type":"video","url":"https://example/video", "video":{"proxy_url":"https://media.example/movie"}},
+                {"type":"link","url":"https://example/page", "thumbnail":{"url":"https://example/thumb"}}
+            ]
+        }).to_string());
+        remember_rendered(channel, message);
+        for url in [
+            "https://cdn.example/photo",
+            "https://media.example/photo",
+            "https://example/video",
+            "https://media.example/movie",
+            "https://example/thumb",
+        ] {
+            assert!(is_media_url(url, message), "{url}");
+            assert!(!is_media_url(url, message + 1));
+        }
+        assert!(!is_media_url("https://example/page", message));
+        assert!(!is_media_url("https://cdn.example/file.png", message));
+        assert!(is_media_url("https://example/other.GIF?size=32", message));
+        state::reset();
     }
 
     #[test]

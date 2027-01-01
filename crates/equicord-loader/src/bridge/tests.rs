@@ -21847,8 +21847,23 @@ fn new_plugins_manager_tracks_disabled_plugins_and_setting_keys() {
     rig.pump();
     let opened = OPENED.lock().unwrap();
     assert_eq!(opened.len(), 1);
+    let grid = &opened[0]["children"][1];
+    assert_eq!(grid["gap"], 16);
+    let rows = grid["children"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["type"], "row");
+        assert_eq!(row["wrap"], true);
+        assert_eq!(row["children"].as_array().unwrap().len(), 2);
+        assert_eq!(row["children"][0]["width"], 250);
+    }
+    let cards: Vec<_> = rows
+        .iter()
+        .flat_map(|r| r["children"].as_array().unwrap())
+        .filter_map(|cell| cell["children"].get(0))
+        .collect();
     assert_eq!(
-        opened[0]["children"][1]["children"],
+        json!(cards),
         json!([
             { "type": "plugin_card", "name": "TestNew", "isNew": true },
             { "type": "plugin_card", "name": "TestExisting", "isNew": false },

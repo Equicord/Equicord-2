@@ -230,6 +230,7 @@ declare namespace Equicord {
     interface ContextMenuChildItem {
         type?: "separator";
         icon?: string;
+        emojiId?: string;
         separator?: boolean;
         id?: string;
         label?: string;

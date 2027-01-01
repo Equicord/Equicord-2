@@ -8125,6 +8125,32 @@ fn no_reply_mention_sets_pending_defaults() {
 }
 
 #[test]
+fn invite_defaults_keeps_an_explicit_seven_day_choice_in_a_native_dialog() {
+    let mut rig = Rig::new();
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name InviteDefaults\n"))
+        .unwrap();
+    settings_model::set("plugins.InviteDefaults.enabled", true);
+    settings_model::put("plugins.InviteDefaults.inviteDuration", json!(3600));
+    rig.load(
+        "InviteDefaults",
+        &[
+            "((equicord) => {\n",
+            code,
+            "\n})({...equicord,native:{...equicord.native,inviteDefaults:()=>true}});",
+        ]
+        .concat(),
+    );
+    let request = json!({"method":"POST","url":"/channels/10/invites",
+        "body":{"max_age":604800,"max_uses":0,"temporary":false}});
+    let result = rig.before("equicord:rest-before", &request.to_string());
+    rig.disable("InviteDefaults");
+    settings_model::remove("plugins.InviteDefaults.inviteDuration");
+    assert!(matches!(result, None | Some(Verdict::Pass)));
+}
+
+#[test]
 fn invite_defaults_edits_requests() {
     let mut rig = Rig::new();
     settings_model::put("plugins.InviteDefaults.inviteDuration", json!(3600));

@@ -278,6 +278,7 @@ fn on_attach() {
         status.push(patches::custom_folder_icons::install(host));
         status.push(patches::middle_click_tweaks::install(host));
         status.push(patches::instant_screenshare::install(host));
+        status.push(patches::invite_defaults::install(host));
         #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
         status.push(patches::middle_click_tweaks::install_keyboard(host));
         status.push(patches::better_gif_picker::install(host));

@@ -81,6 +81,7 @@ pub mod gif_paste;
 #[cfg(any(test, target_os = "linux"))]
 pub mod global_shortcuts;
 pub mod instant_screenshare;
+pub mod invite_defaults;
 #[cfg(windows)]
 pub mod krisp;
 pub(crate) mod leyline;

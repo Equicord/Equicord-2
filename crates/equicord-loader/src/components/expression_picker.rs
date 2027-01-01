@@ -964,6 +964,11 @@ pub(super) fn collection_action(action: &str) {
 }
 
 fn dispatch_picker(entry: &ExtensionEntry, action: &str) {
+    if let Some(id) = action.strip_prefix("manage:")
+        && crate::plugin_api::button_menu::open_gif_menu(entry, id)
+    {
+        return;
+    }
     let context = extensions::live_context();
     let mut payload = json!({
         "slot": SLOT, "owner": entry.owner, "id": entry.id, "action": action, "channelId": context.channel_id.to_string(),
@@ -1131,7 +1136,7 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
         s.flex_shrink(0.0);
     });
     let row = g.attach_hover_id(row, key, &HOVERED, on_hover);
-    let row = if entry["manageable"] == true {
+    let row = if entry["manageable"] == true || kind == "gif" {
         g.attach_right_click_owned(row, &format!("manage:{id}"), |action, app| {
             on_click(action);
             redraw_on_app(app);
@@ -1647,7 +1652,7 @@ fn gif_cell(g: &Gpui, item: &Value, index: usize, slot: super::gif_picker::TileS
         cell = g.child(cell, favorite_star(g, id, favorite, on_click));
     }
     let cell = g.attach_hover_id(cell, key, &HOVERED, on_hover);
-    let cell = if item["manageable"] == true {
+    let cell = if item["manageable"] == true || item["kind"] == "gif" {
         g.attach_right_click_owned(cell, &format!("manage:{id}"), |action, app| {
             on_click(action);
             redraw_on_app(app);

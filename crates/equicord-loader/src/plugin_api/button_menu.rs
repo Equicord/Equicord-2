@@ -232,6 +232,62 @@ fn window_position([left, top]: [f32; 2], [width, height]: [f32; 2], menu: f32) 
     [left.min(width - WIDTH - GAP).max(GAP), top.max(GAP)]
 }
 
+const GIF_MENU: &str = "gif-picker";
+
+pub(crate) fn open_gif_menu(entry: &ExtensionEntry, id: &str) -> bool {
+    use crate::api::gateway::{self, Verdict};
+    use crate::plugin_api::context_menu::PATCH_EVENT;
+
+    let Some(([x, y], ..)) = *gpui::LAST_PRESS.lock().unwrap_or_else(|err| err.into_inner()) else {
+        return false;
+    };
+    let Some(item) = entry.meta["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == id))
+    else {
+        return false;
+    };
+    if item["folder"] == true || (entry.slot != "gif_picker" && item["kind"] != "gif") {
+        return false;
+    }
+    let channel = extensions::live_context().channel_id.to_string();
+    let payload = json!({
+        "navId": GIF_MENU, "navIds": [GIF_MENU], "children": [],
+        "channelId": channel, "gif": item, "pickerOwner": entry.owner,
+    });
+    let Some(Verdict::Replace(layout)) = gateway::local(PATCH_EVENT, payload.to_string()) else {
+        return false;
+    };
+    let Ok(layout) = serde_json::from_str::<Value>(&layout) else {
+        return false;
+    };
+    let mut menu = Vec::new();
+    for group in layout["children"].as_array().into_iter().flatten() {
+        for patch in group.as_array().into_iter().flatten() {
+            if !patch["owner"].is_string() || !patch["id"].is_string() {
+                continue;
+            }
+            let mut row = patch.clone();
+            if let Some(children) = row["children"].as_array_mut() {
+                children.retain(|child| child["id"].is_string());
+                for child in children {
+                    child["owner"] = patch["owner"].clone();
+                }
+            }
+            menu.push(row);
+        }
+    }
+    if menu.is_empty() {
+        return false;
+    }
+    let meta = json!({"x":x, "y":y, "channelId":channel, "menu":menu});
+    if extensions::register("", "window_menu", "", GIF_MENU, meta).is_err() {
+        return false;
+    }
+    card::redraw();
+    true
+}
+
 pub fn window_menu(parent: Div) -> Div {
     let Some(entry) = extensions::visible_for_slot("window_menu")
         .into_iter()
@@ -318,6 +374,14 @@ fn on_item(row: &'static str) {
     {
         extensions::update(owner, slot, target, id, json!({ "submenu": item_id, "popout": null }));
         return;
+    }
+    if slot == "window_menu" && owner.is_empty() && id == GIF_MENU {
+        let mut event = json!({
+            "target": GIF_MENU, "owner": item["owner"], "id": item_id, "channelId": entry.meta["channelId"],
+        });
+        extensions::add_click_modifiers(&mut event);
+        extensions::update(owner, slot, target, id, json!({"menu":null,"submenu":null}));
+        return crate::bridge::dispatch_event("equicord:context-menu-click", event);
     }
     let open = match item["checked"].as_bool() {
         Some(checked) => {
@@ -450,6 +514,51 @@ mod tests {
         on_item(id);
         assert!(menu_of(owner).is_null());
         extensions::clear_owner(owner);
+    }
+
+    #[test]
+    fn gif_menu_uses_the_selected_tile_and_routes_submenus_to_the_parent_plugin() {
+        use crate::api::gateway::{self, Verdict};
+        use crate::plugin_api::context_menu::PATCH_EVENT;
+
+        let _serial = DRAWN_TESTS.lock().unwrap_or_else(|err| err.into_inner());
+        let handler = gateway::before(gateway::Owner::new(), PATCH_EVENT, |_, data| {
+            let data: serde_json::Value = serde_json::from_str(data).unwrap();
+            if data["navId"] != "gif-picker"
+                || data["pickerOwner"] != "TestProvider"
+                || data["gif"]["video"] != "https://example.org/b.mp4"
+            {
+                return Verdict::Pass;
+            }
+            Verdict::Replace(
+                json!({"children":[[
+                    {"owner":"TestCollections","id":"add","children":[{"type":"separator"},{"id":"album"}]},
+                    {"owner":"TestEditor","id":"make-gif"}
+                ]]})
+                .to_string(),
+            )
+        });
+        let entry = extensions::ExtensionEntry {
+            slot: "gif_picker".into(),
+            target: String::new(),
+            id: "results".into(),
+            owner: "TestProvider".into(),
+            hidden: false,
+            meta: json!({"items":[{"id":"a","src":"https://example.org/a.gif"},{"id":"b","video":"https://example.org/b.mp4"}]}),
+        };
+        let previous = super::gpui::LAST_PRESS.lock().unwrap().replace(([40.0, 80.0], 1, 2));
+        assert!(!super::open_gif_menu(&entry, "missing"));
+        assert!(!super::open_gif_menu(&entry, "a"));
+        assert!(super::open_gif_menu(&entry, "b"));
+        *super::gpui::LAST_PRESS.lock().unwrap() = previous;
+        gateway::remove(handler);
+        let rows = menu_of("");
+        assert_eq!(rows[0]["children"], json!([{"id":"album","owner":"TestCollections"}]));
+        assert_eq!(rows[1]["owner"], "TestEditor");
+        draw("");
+        on_item(row_id(1).unwrap());
+        assert!(menu_of("").is_null());
+        extensions::unregister("", "window_menu", "", super::GIF_MENU);
     }
 
     #[test]

@@ -628,6 +628,11 @@ fn results(g: &Gpui, data: &Value, viewport_height: f32) -> (Div, f32, f32) {
             }
             None => tile(g, badge, preview, slot.height, &action, true),
         };
+        let preview = g.attach_right_click_owned(preview, id, |id, _| {
+            if let Some(entry) = current() {
+                crate::plugin_api::button_menu::open_gif_menu(&entry, id);
+            }
+        });
         canvas = g.child(
             canvas,
             g.style(preview, |s| {

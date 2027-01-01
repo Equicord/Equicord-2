@@ -446,6 +446,7 @@ header_bar.on_click_offset = 0x6c0
 header_bar.other_click_offset = 0x6b0
 header_bar.renderer = 0x11d6f80e
 header_bar.toolbar_button = 0x12b982b1
+icon_viewer.bundle = 0x1b173e30
 image.typing_location.function = 0x17e8bad0
 image.typing_location.lea = 0x17e8be2f
 image.typing_location.location = 0x1b28bf90

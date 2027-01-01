@@ -2535,10 +2535,13 @@ fn icon_viewer_previews_and_copies_the_selected_icon() {
             ...equicord,
             iconNames: () => ["icons/Clock.svg", "icons/ClockPlus.svg"],
             styles: {...equicord.styles, colorTokens: () => ["background-base-lowest", "text-muted"]},
-            native: {...equicord.native, copyToClipboard(text) {
-                equicord.storage.set("copies", [...equicord.storage.get("copies", []), text]);
-                return true;
-            }},
+            native: {...equicord.native,
+                searchIconSource: query => query === "M9 12" ? ["icons/Clock.svg", "icons/Other.svg"] : [],
+                copyToClipboard(text) {
+                    equicord.storage.set("copies", [...equicord.storage.get("copies", []), text]);
+                    return true;
+                },
+            },
             ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
                 Promise.resolve().then(() => {
                     const palette = options.body.children.find(row => row.id === "icon-palette");
@@ -2573,12 +2576,22 @@ fn icon_viewer_previews_and_copies_the_selected_icon() {
     );
     rig.ui_action("IconViewer", "$tab", "search", Some("pl clo"));
     assert_eq!(
-        rig.render_ui("IconViewer", "$tab").unwrap()["children"][1]["icons"],
+        rig.render_ui("IconViewer", "$tab").unwrap()["children"][2]["icons"],
         json!([])
     );
     rig.ui_action("IconViewer", "$tab", "search", Some("plus clock"));
     let grid = rig.render_ui("IconViewer", "$tab").unwrap();
-    assert_eq!(grid["children"][1]["icons"], json!(["icons/ClockPlus.svg"]));
+    assert_eq!(grid["children"][2]["icons"], json!(["icons/ClockPlus.svg"]));
+    rig.ui_action("IconViewer", "$tab", "source", Some("true"));
+    for (query, expected) in [
+        ("M9 12", json!(["icons/Clock.svg"])),
+        ("m9 12", json!([])),
+        ("", json!(["icons/Clock.svg", "icons/ClockPlus.svg"])),
+    ] {
+        rig.ui_action("IconViewer", "$tab", "search", Some(query));
+        let grid = rig.render_ui("IconViewer", "$tab").unwrap();
+        assert_eq!(grid["children"][2]["icons"], expected);
+    }
     rig.ui_action("IconViewer", "$tab", "icons/ClockPlus.svg", None);
     rig.pump();
     let state = rig.storage("IconViewer");

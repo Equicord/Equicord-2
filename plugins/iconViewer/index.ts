@@ -2,10 +2,11 @@ import { colorTokens } from "@api/Styles";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { showToast } from "@utils/native";
+import { searchIconSource, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 let search = "";
+let bySource = false;
 
 definePlugin({
     name: "IconViewer",
@@ -30,7 +31,10 @@ definePlugin({
             const icons = equicord.iconNames();
             const query = search.toLowerCase().trim();
             const words = query.split(/\s+/);
+            const source = bySource && search ? searchIconSource?.(search) : undefined;
+            const paths = new Set(source);
             const matches = icons.filter(icon => {
+                if (bySource) return !search || paths.has(icon);
                 const name = icon.replace(/^icons\//, "").replace(/\.svg$/, "");
                 const parts = name.replace(/([A-Z][a-z]*)/g, " $1").toLowerCase().split(" ");
                 return name.toLowerCase().includes(query) || words.every(word => parts.includes(word));
@@ -38,12 +42,16 @@ definePlugin({
             return {
                 type: "stack", gap: 16, children: [
                     { type: "input", id: "icon-search", placeholder: "Search " + icons.length + " icons...", value: search, action: "search" },
-                    { type: "icon_grid", icons: matches },
+                    { type: "switch", id: "icon-source", label: "Search SVG source", value: bySource, action: "source" },
+                    bySource && search && !source
+                        ? { type: "text", text: "Icon sources are unavailable." }
+                        : { type: "icon_grid", icons: matches },
                 ],
             };
         },
         onAction(action, value) {
             if (action === "search") search = value ?? "";
+            else if (action === "source") bySource = value === "true";
             else if (equicord.iconNames().includes(action)) {
                 const name = action.replace(/^icons\//, "").replace(/\.svg$/, "");
                 const tokens = colorTokens().map(token => "theme:" + token);

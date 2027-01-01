@@ -932,6 +932,7 @@ declare namespace Equicord {
             download?: string;
         }): boolean | { file: string; bytes: number };
         openExternal?(url: string): void;
+        searchIconSource?(query: string): string[] | undefined;
         spawnMpv?(url: string): boolean;
         messageLoggerFiles?(account: string, operation: "buffer" | "forget-buffer" | "preview" | "save" | "clear" | "open" | "logs" | "choose-media" | "choose-logs" | "reveal" | "usage", url?: string, limit?: number): boolean;
         downloadToDownloads?(url: string, filename?: string): boolean;

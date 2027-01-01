@@ -1640,6 +1640,7 @@ fn prepare_controls(image: &Image) -> Result<(), String> {
             let set: std::collections::HashSet<String> = icons.iter().map(|(name, _)| name.clone()).collect();
             let _ = ICON_SET.set(set);
             let _ = ICONS.set(icons);
+            crate::plugins::icon_viewer::prepare(image);
         }
         Err(err) => crate::log(&format!("settings: native icon names unavailable: {err}")),
     }

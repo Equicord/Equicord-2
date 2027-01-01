@@ -743,6 +743,7 @@ try {
         Ok(Value::Null)
     });
     register("openExternal", open_external);
+    register("searchIconSource", super::icon_viewer::search);
     register("spawnMpv", spawn_mpv);
     register("downloadToDownloads", download_to_downloads);
     register("messageLoggerFiles", super::message_logger::request);

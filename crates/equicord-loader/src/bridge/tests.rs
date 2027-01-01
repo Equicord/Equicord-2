@@ -375,6 +375,77 @@ fn gif_maker_offers_supported_images_and_respects_the_selected_attachment() {
 }
 
 #[test]
+fn more_stickers_refreshes_only_the_selected_pack_and_discards_late_results() {
+    let mut rig = Rig::new();
+    let plugin = "MoreStickers";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name MoreStickers\n"))
+        .unwrap();
+    settings_model::set("plugins.MoreStickers.enabled", true);
+    rig.load(plugin, &[
+        r#"
+        const dynamic = {refreshUrl:"https://example.org/cats",version:"1",authHeaders:{"X-Pack":"cats"}};
+        const old = {id:"a",title:"Cats",logo:{image:"https://example.org/a.png"},dynamic};
+        const store = {"MoreStickers:Packs":[old,{id:"b",title:"Dogs"}],a:old,
+            "MoreStickers:RecentStickers":[{id:"1",stickerPackId:"a"},{id:"2",stickerPackId:"a"},{id:"3",stickerPackId:"b"}]};
+        let reply;
+        let calls = 0;
+        equicord.gateway.on("test:read", () => equicord.storage.set("packs",store));
+        equicord.gateway.on("test:finish", ({id}) => reply({ok:true,json:async () => ({
+            id,title:"New",logo:old.logo,stickers:[{id:"1",stickerPackId:"a",title:"Cat",image:"https://example.org/new.png"}],
+            dynamic:{version:"2",refreshUrl:"https://example.net/other"}
+        })}));
+        ((equicord, fetch) => {
+        "#,code,r#"
+        })({...equicord,dataStore:{...equicord.dataStore,
+            get:async key => store[key],set:async (key,value)=>{store[key]=value;},
+            del:async key=>{delete store[key];},update:async (key,fn)=>{store[key]=fn(store[key]);}
+        }}, (url,init) => new Promise(resolve => {
+            equicord.storage.set("request",[String(url),init.headers["X-Pack"],++calls]);
+            reply=resolve;
+        }));
+        "#,
+    ].concat());
+    rig.pump();
+    let ui = rig.render_ui(plugin, "packs").unwrap().to_string();
+    assert!(ui.contains("refresh:a") && !ui.contains("refresh:b"));
+    for _ in 0..2 {
+        rig.ui_action(plugin, "packs", "refresh:a", None);
+        rig.pump();
+    }
+    assert_eq!(
+        rig.storage(plugin)["request"],
+        json!(["https://example.org/cats", "cats", 1])
+    );
+    rig.after("test:finish", r#"{"id":"b"}"#);
+    rig.pump();
+    rig.after("test:read", "{}");
+    assert_eq!(rig.storage(plugin)["packs"]["a"]["title"], "Cats");
+    rig.ui_action(plugin, "packs", "refresh:a", None);
+    rig.after("test:finish", r#"{"id":"a"}"#);
+    rig.pump();
+    rig.after("test:read", "{}");
+    let packs = &rig.storage(plugin)["packs"];
+    assert_eq!(packs["a"]["title"], "New");
+    assert_eq!(packs["a"]["dynamic"]["version"], "2");
+    assert_eq!(packs["a"]["dynamic"]["refreshUrl"], "https://example.org/cats");
+    assert_eq!(packs["MoreStickers:Packs"][0]["title"], "New");
+    let recent = &packs["MoreStickers:RecentStickers"];
+    assert_eq!(recent[0]["image"], "https://example.org/new.png");
+    assert_eq!(recent[1]["id"], "3");
+    assert_eq!(recent.as_array().unwrap().len(), 2);
+    rig.ui_action(plugin, "packs", "refresh:a", None);
+    rig.ui_action(plugin, "packs", "delete:a", None);
+    rig.pump();
+    rig.after("test:finish", r#"{"id":"a"}"#);
+    rig.pump();
+    rig.after("test:read", "{}");
+    assert!(rig.storage(plugin)["packs"]["a"].is_null());
+    rig.disable(plugin);
+}
+
+#[test]
 fn more_stickers_migrates_pack_references_and_preserves_unchanged_keys() {
     let mut rig = Rig::new();
     let plugin = "MoreStickers";

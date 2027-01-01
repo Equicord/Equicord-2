@@ -1,56 +1,25 @@
 import { addKeyListener, type KeyboardEvent, removeKeyListener } from "@api/Keyboard";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migrateSettingFromStorage } from "@api/Settings";
-import { GuildStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { addSurfacePropsProvider } from "@api/SurfaceClasses";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { insertTextIntoChatInputBox } from "@utils/discord";
+import { EmojiPicker } from "@utils/emojiPicker";
 import { openChannel, openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const MAX_ADDITIONAL_REACT_EMOJIS = 8;
 const QUICK_REACTIONS = ["👍", "👎", "❤️", "😂", "💀", "🔥", "🎉", "👀"];
-const PAGE_SIZE = 24;
-const CATEGORIES = ["Smileys & People", "Animals & Nature", "Food & Drink", "Activities", "Travel & Places", "Objects", "Symbols", "Flags"];
-const options = ["Quick reactions", ...CATEGORIES, "Server emoji"].map(label => ({ label, value: label }));
-const primary = { search: "", category: options[0].value, page: 0 };
-const additional = { ...primary };
-
-function navigate(picker: typeof primary, action: string, value?: string) {
-    if (action === "previous") picker.page = Math.max(0, picker.page - 1);
-    else if (action === "next") picker.page++;
-    else if (action === "search" || action === "category") {
-        picker.page = 0;
-        picker.search = action === "search" ? value ?? "" : "";
-        if (action === "category") picker.category = value || options[0].value;
-    }
-}
+const primary = new EmojiPicker();
+const additional = new EmojiPicker();
 
 function reactionPicker(value: string, extra: boolean): Equicord.UiNode {
     const selected = value.split(/[,\n]/).map(emoji => emoji.trim()).filter(Boolean);
     const id = extra ? "mca-extra" : "mca-emoji";
     const picker = extra ? additional : primary;
-    const { search, category } = picker;
-    const query = search.trim().replace(/^:|:$/g, "").toLowerCase();
-    const choices = new Map<string, string>();
-    const index = CATEGORIES.indexOf(category);
-    const server = category === "Server emoji";
-    const unicode = query ? equicord.native.searchEmoji?.(query)
-        : index >= 0 ? equicord.native.emojiCategory?.(index)
-        : server ? [] : QUICK_REACTIONS;
-    for (const emoji of unicode ?? []) choices.set(emoji, emoji);
-    if (query || server) {
-        for (const guild of GuildStore.getGuilds()) {
-            for (const emoji of guild.emojis ?? []) {
-                if (!emoji.id || !emoji.name?.toLowerCase().includes(query) || emoji.available === false) continue;
-                choices.set(`${emoji.name}:${emoji.id}`, `:${emoji.name}: (${guild.name})`);
-            }
-        }
-    }
-    const pages = Math.max(1, Math.ceil(choices.size / PAGE_SIZE));
-    picker.page = Math.min(picker.page, pages - 1);
-    const start = picker.page * PAGE_SIZE;
+    const { items, controls } = picker.render(id, QUICK_REACTIONS);
     return {
         type: "stack",
         gap: 6,
@@ -59,7 +28,7 @@ function reactionPicker(value: string, extra: boolean): Equicord.UiNode {
                 type: "row",
                 gap: 4,
                 wrap: true,
-                children: [...choices].slice(start, start + PAGE_SIZE).map(([emoji, label], index) => ({
+                children: items.map(([emoji, { label }], index) => ({
                     type: "button",
                     id: id + index,
                     label,
@@ -70,17 +39,7 @@ function reactionPicker(value: string, extra: boolean): Equicord.UiNode {
                 })),
             },
             { type: "input", id, value, multiline: extra, placeholder: "💀 or name:id", action: extra ? "set-extra" : "set-emoji" },
-            { type: "input", id: id + "-search", value: search, placeholder: "Search emoji", action: "search" },
-            {
-                type: "row",
-                gap: 6,
-                children: [
-                    { type: "select", id: id + "-group", action: "category", options, value: category },
-                    { type: "button", id: id + "-prev", label: "Previous", size: "small", disabled: !picker.page, action: "previous" },
-                    { type: "text", text: `${picker.page + 1} / ${pages}` },
-                    { type: "button", id: id + "-next", label: "Next", size: "small", disabled: picker.page + 1 >= pages, action: "next" },
-                ],
-            },
+            ...controls,
         ],
     };
 }
@@ -206,7 +165,7 @@ const settings = definePluginSettings({
                 settings.store.reactEmoji = action.slice(5);
             } else if (action === "set-emoji" && typeof value === "string") {
                 settings.store.reactEmoji = value.trim() || "💀";
-            } else navigate(primary, action, value);
+            } else primary.navigate(action, value);
         },
     },
     addAdditionalReacts: {
@@ -230,7 +189,7 @@ const settings = definePluginSettings({
                 settings.store.additionalReactEmojis = [...selected].join(", ");
             } else if (action === "set-extra" && typeof value === "string") {
                 settings.store.additionalReactEmojis = value;
-            } else navigate(additional, action, value);
+            } else additional.navigate(action, value);
         },
         hidden: (): boolean => !settings.store.addAdditionalReacts,
     },
@@ -317,7 +276,7 @@ definePlugin({
         removeKeyListener("keydown", trackKey);
         removeKeyListener("keyup", trackKey);
         removeMouse?.();
-        for (const picker of [primary, additional]) navigate(picker, "category");
+        for (const picker of [primary, additional]) picker.navigate("category");
         held.clear();
         down = 0;
         if (pendingSingle !== undefined) clearTimeout(pendingSingle);

@@ -10890,6 +10890,90 @@ fn exit_sounds_uses_the_selected_sounds_guild_across_servers() {
 }
 
 #[test]
+fn vc_narrator_speaks_the_viewed_servers_nickname_and_only_local_toggles() {
+    use crate::{api::state, plugin_api::extensions};
+    static SPOKEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static VOICE: Mutex<Value> = Mutex::new(Value::Null);
+    let mut rig = Rig::new();
+    let plugin = "VcNarrator";
+    plugins::natives::register("speak", |args| {
+        SPOKEN.lock().unwrap().push(args[0].as_str().unwrap().to_owned());
+        Ok(Value::Null)
+    });
+    plugins::natives::register("selfVoiceState", |_| Ok(VOICE.lock().unwrap().clone()));
+    let spoken = || std::mem::take(&mut *SPOKEN.lock().unwrap());
+    let key = "plugins.VcNarrator.joinMessage";
+    settings_model::put(key, json!("{{NICKNAME}}"));
+    state::reset();
+    let ready = json!({
+        "user":{"id":"848339671629299742","username":"thororen"},
+        "guilds":[
+            {"id":"500000000000000001","channels":[{"id":"600000000000000001","type":2,"name":"First"}]},
+            {"id":"500000000000000002","channels":[{"id":"600000000000000002","type":2,"name":"Second"}]}
+        ],
+        "merged_members":[
+            [{"user_id":"848339671629299742","nick":"Own"},{"user_id":"1","nick":"One"}],
+            [{"user_id":"1","nick":"Two"}]
+        ]
+    })
+    .to_string();
+    state::ingest("READY", &ready);
+    rig.builtin(plugin);
+    rig.after("READY", &ready);
+    extensions::record_active_channel(600000000000000001);
+    rig.ui_action(plugin, "voice", "sample:join", None);
+    assert_eq!(spoken(), ["Own"]);
+    let own = |mute: bool, self_mute: bool| {
+        json!({"user_id":"848339671629299742","guild_id":"500000000000000001","channel_id":"600000000000000001",
+            "mute":mute,"self_mute":self_mute})
+        .to_string()
+    };
+    rig.after("VOICE_STATE_UPDATE", &own(false, false));
+    spoken();
+    let join = |rig: &mut Rig, member: Value| {
+        for channel in [Value::Null, json!("600000000000000001")] {
+            let mut state = json!({"user_id":"1","guild_id":"500000000000000001","channel_id":channel});
+            if member.is_object() {
+                state["member"] = member.clone();
+            }
+            rig.after("VOICE_STATE_UPDATE", &state.to_string());
+        }
+        std::mem::take(&mut *SPOKEN.lock().unwrap()).pop().unwrap()
+    };
+    assert_eq!(join(&mut rig, Value::Null), "One");
+    extensions::record_active_channel(600000000000000002);
+    assert_eq!(join(&mut rig, Value::Null), "Two");
+    extensions::record_active_channel(600000000000000001);
+    let member = json!({"user":{"id":"1","username":"nobody","global_name":"Nobody"},"nick":null});
+    assert_eq!(join(&mut rig, member), "Nobody");
+
+    spoken();
+    rig.after("VOICE_STATE_UPDATE", &own(true, false));
+    assert!(spoken().is_empty());
+    rig.after("VOICE_STATE_UPDATE", &own(true, true));
+    assert_eq!(spoken(), ["muted"]);
+
+    *VOICE.lock().unwrap() = json!({"mute":true,"deaf":false});
+    rig.after("VOICE_STATE_UPDATE", &own(true, false));
+    assert!(spoken().is_empty());
+    rig.after("equicord:self-voice-state", r#"{"mute":true,"deaf":true}"#);
+    rig.after("equicord:self-voice-state", r#"{"mute":false,"deaf":true}"#);
+    assert_eq!(spoken(), ["deafened", "unmuted"]);
+    rig.after(
+        "VOICE_STATE_UPDATE",
+        r#"{"user_id":"848339671629299742","channel_id":null}"#,
+    );
+    spoken();
+    rig.after("equicord:self-voice-state", r#"{"mute":true,"deaf":false}"#);
+    assert!(spoken().is_empty());
+    *VOICE.lock().unwrap() = Value::Null;
+    rig.disable(plugin);
+    settings_model::remove(key);
+    extensions::clear_active_channel();
+    state::reset();
+}
+
+#[test]
 fn exit_sounds_waits_for_playback_and_cancels_stale_disconnects() {
     let mut rig = Rig::new();
     let plugin = "ExitSounds";
@@ -11028,6 +11112,7 @@ fn moyai_vc_narrator_exit_sounds_and_hop_on_drive_os_natives() {
     plugins::unregister("Moyai");
 
     // VcNarrator: join/leave/move/mute + UI test button
+    plugins::natives::register("selfVoiceState", |_| Ok(Value::Null));
     rig.builtin("VcNarrator");
     rig.after(
         "READY",

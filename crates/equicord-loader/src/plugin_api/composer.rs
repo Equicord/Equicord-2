@@ -52,6 +52,7 @@ struct Draft {
     timestamp: u64,
 }
 
+#[derive(Clone, Copy)]
 struct Pane {
     view: [u64; 4],
     channel: u64,
@@ -61,7 +62,7 @@ struct Pane {
 }
 
 enum Edit {
-    Insert(String),
+    Insert(String, Option<u64>),
     Set(String),
     Replace {
         channel: u64,
@@ -660,17 +661,22 @@ pub(crate) fn attach_image(channel: u64, bytes: &[u8]) -> Result<(), String> {
     result
 }
 
-// Runs `run` on the open chat's ChatPaneView and its Context. Call it at the top of the app thread, as from run_on_app.
-pub(crate) fn update_pane(app: *mut c_void, channel: u64, run: impl FnMut(*mut c_void, *mut c_void)) {
-    let Some(fields) = FIELDS.get() else { return };
-    let view = PANES
+fn latest_pane(channel: u64, fallback: bool) -> Option<Pane> {
+    PANES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .filter(|pane| pane.channel == channel)
-        .max_by_key(|pane| pane.seen)
-        .map(|pane| pane.view);
-    let Some(view) = view else { return };
+        .filter(|pane| fallback || pane.channel == channel)
+        .max_by_key(|pane| (pane.channel == channel, pane.seen))
+        .copied()
+}
+
+// Runs `run` on the open chat's ChatPaneView and its Context. Call it at the top of the app thread, as from run_on_app.
+pub(crate) fn update_pane(app: *mut c_void, channel: u64, run: impl FnMut(*mut c_void, *mut c_void)) {
+    let Some(fields) = FIELDS.get() else { return };
+    let Some(Pane { view, .. }) = latest_pane(channel, false) else {
+        return;
+    };
     if channel != extensions::live_context().channel_id || open_channel::update_entity().is_none() {
         return;
     }
@@ -681,23 +687,28 @@ pub(crate) fn update_pane(app: *mut c_void, channel: u64, run: impl FnMut(*mut c
     open_channel::update(app, view, "discord_desktop_chat::chat::pane::ChatPaneView", run);
 }
 
+fn main_input() -> Option<(u64, [u64; 4])> {
+    let channel = super::chat_buttons::MAIN_CHANNEL.load(Ordering::Relaxed);
+    if channel == 0 {
+        return None;
+    }
+    latest_pane(channel, false).map(|pane| (channel, pane.handle))
+}
+
 fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String> {
     let text = args[0]
         .as_str()
         .filter(|text| text.len() <= TEXT_LIMIT)
         .ok_or("the text is not a string of at most 32 KiB")?;
     let edit = edit(text.to_owned());
-    let channel = extensions::live_context().channel_id;
-    let handle = {
-        let panes = PANES.lock().unwrap_or_else(|error| error.into_inner());
-        panes
-            .values()
-            .filter(|pane| pane.channel == channel)
-            .max_by_key(|pane| pane.seen)
-            .or_else(|| match edit {
-                Edit::Replace { .. } => None,
-                _ => panes.values().max_by_key(|pane| pane.seen),
-            })
+    let handle = if let Edit::Insert(_, Some(expected)) = &edit {
+        let Some((_, handle)) = main_input().filter(|(channel, _)| channel == expected) else {
+            return Ok(Value::Null);
+        };
+        handle
+    } else {
+        let channel = extensions::live_context().channel_id;
+        latest_pane(channel, !matches!(edit, Edit::Replace { .. }))
             .map(|pane| pane.handle)
             .ok_or("no chat input was drawn yet")?
     };
@@ -739,7 +750,10 @@ fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String
                         }
                         (text, *start, *end)
                     }
-                    Edit::Insert(text) => {
+                    Edit::Insert(text, channel) => {
+                        if channel.is_some_and(|id| main_input() != Some((id, handle))) {
+                            return;
+                        }
                         let range = match state.add(edits.marked_tag).read() {
                             0 => edits.selection,
                             _ => edits.marked,
@@ -823,7 +837,16 @@ pub fn install(image: &Image) -> String {
             if image.arm64 && !editor_update(image, fields.editor, update) {
                 return "composer: live and saved drafts, editor update not found".to_owned();
             }
-            natives::register("insertText", |args| edit(args, Edit::Insert));
+            natives::register("getComposerChannelId", |_| {
+                Ok(json!(main_input().map(|(id, _)| id.to_string())))
+            });
+            natives::register("insertText", |args| {
+                let channel = args
+                    .get(1)
+                    .map(|id| id.as_str().and_then(|s| s.parse().ok()).ok_or("invalid channel id"))
+                    .transpose()?;
+                edit(args, |text| Edit::Insert(text, channel))
+            });
             natives::register("setDraft", |args| edit(args, Edit::Set));
             natives::register("replaceLastInDraft", |args| {
                 let channel = args[1]
@@ -925,6 +948,38 @@ mod tests {
         ] {
             assert!(!super::is_link(text), "{text}");
         }
+    }
+
+    #[test]
+    fn a_targeted_insert_never_falls_back_to_a_different_pane() {
+        use super::{Edit, PANES, Pane, edit, main_input};
+        use crate::plugin_api::chat_buttons::MAIN_CHANNEL;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let old = MAIN_CHANNEL.swap(12, Ordering::Relaxed);
+        let pane = Pane {
+            view: [1; 4],
+            channel: 12,
+            handle: [2; 4],
+            selection: [0; 2],
+            seen: Instant::now(),
+        };
+        let previous = PANES.lock().unwrap().insert(2, pane);
+        assert_eq!(main_input(), Some((12, [2; 4])));
+        MAIN_CHANNEL.store(13, Ordering::Relaxed);
+        assert!(main_input().is_none());
+        assert_eq!(
+            edit(&json!(["test"]), |text| Edit::Insert(text, Some(12))),
+            Ok(serde_json::Value::Null)
+        );
+        let mut panes = PANES.lock().unwrap();
+        panes.remove(&2);
+        if let Some(previous) = previous {
+            panes.insert(2, previous);
+        }
+        MAIN_CHANNEL.store(old, Ordering::Relaxed);
     }
 
     #[test]

@@ -1356,7 +1356,10 @@
         composer: Object.freeze({
             getDraft: channelId => native.getDraft?.(String(channelId)) ?? "",
             getDrafts: () => native.getDrafts?.() ?? [],
-            insertText: text => native.insertText?.(String(text)),
+            getChannelId: () => native.getComposerChannelId?.(),
+            insertText: (text, channelId) => channelId === undefined
+                ? native.insertText?.(String(text))
+                : native.insertText?.(String(text), String(channelId)),
             setDraft: text => native.setDraft?.(String(text)),
         }),
         messages: Object.freeze({

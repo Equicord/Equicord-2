@@ -1851,7 +1851,8 @@ declare const equicord: {
         /** Drafts that are not empty, timestamp in ms of the last change. */
         getDrafts(): { channelId: string; draft: string; timestamp: number }[];
         /** Insert text at the cursor of the current channel's chat input, through Phoenix's own edit path. */
-        insertText(text: string): void;
+        insertText(text: string, channelId?: string): void;
+        getChannelId(): string | undefined;
         /** Replace the whole draft of the current channel's chat input. */
         setDraft(text: string): void;
     };

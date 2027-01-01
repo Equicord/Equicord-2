@@ -39,6 +39,9 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
     let slot = Slot::acquire()?;
     let job = match (op, items) {
         ("decode", [data]) => Job::Decode(bytes(data)?),
+        ("icon", [Value::String(path), color, Value::String(format)]) => {
+            Job::Icon(path.clone(), number(color)?, format.clone())
+        }
         ("video", [data]) => Job::Video(bytes(data)?, width, height),
         ("thumbnail", [data]) => Job::Thumbnail(bytes(data)?, width),
         ("text", [options]) => {
@@ -195,6 +198,7 @@ fn image_worker_rejects_malformed_inputs() {
     for request in [
         json!(["png", [{"width":1,"height":1,"data":"AA=="}],0,0]),
         json!(["canvas", [], 4096, 4096]),
+        json!(["icon", ["not-an-icon", 0xff003380_u32, "svg"], 0, 0]),
         json!(["gif", [pixel], 2, 1]),
         json!(["gif", vec![&pixel; FRAMES + 1], 1, 1]),
         json!(["canvas", [{"image":pixel,"width":1,"height":1,"x":0,"y":0,"rotate":45}],1,1]),

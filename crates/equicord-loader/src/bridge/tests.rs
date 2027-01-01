@@ -2209,6 +2209,7 @@ fn image_jobs_reject_bad_input_before_allocating_a_canvas() {
                 const { canvas, encodeGif, decode } = equicord.images;
                 const frame = { width: 1, height: 1, data: new Uint8Array(4), delay: 0 };
                 for (const job of [
+                    () => equicord.images.exportIcon("not-an-icon", 0xff003380, "svg"),
                     () => canvas(4097, 1),
                     () => canvas(1, 0),
                     () => canvas(1, 1, [{ image: frame, width: 1, height: 1, x: 0, y: 0, rotate: 45 }]),
@@ -2234,11 +2235,11 @@ fn image_jobs_reject_bad_input_before_allocating_a_canvas() {
         });
     "#,
     );
-    for _ in 0..2 {
+    for _ in 0..3 {
         let task = rig.tasks.recv_timeout(Duration::from_secs(3)).unwrap();
         rig.engine.handle(task);
     }
-    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Replace(json)) if json == r#"{"failures":18}"#));
+    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Replace(json)) if json == r#"{"failures":19}"#));
 }
 
 #[test]

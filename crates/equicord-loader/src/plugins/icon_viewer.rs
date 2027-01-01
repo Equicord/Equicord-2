@@ -69,12 +69,14 @@ fn sources(image: &Image, at: usize) -> Option<Sources> {
     Some(result)
 }
 
-pub(super) fn search(args: &Value) -> Result<Value, String> {
+fn catalog() -> Option<&'static Sources> {
     static SOURCES: OnceLock<Option<Sources>> = OnceLock::new();
-    let Some(&at) = BUNDLE.get() else {
-        return Ok(Value::Null);
-    };
-    let Some(icons) = SOURCES.get_or_init(|| sources(&Image::host()?, at)) else {
+    let at = *BUNDLE.get()?;
+    SOURCES.get_or_init(|| sources(&Image::host()?, at)).as_ref()
+}
+
+pub(super) fn search(args: &Value) -> Result<Value, String> {
+    let Some(icons) = catalog() else {
         return Ok(Value::Null);
     };
     let query = args[0].as_str().ok_or("Missing search text")?;
@@ -86,10 +88,89 @@ pub(super) fn search(args: &Value) -> Result<Value, String> {
     ))
 }
 
+pub(crate) fn encode(path: &str, color: u32, format: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let svg = catalog()
+        .and_then(|icons| icons.get(path))
+        .ok_or("Icon source unavailable.")?;
+    render(svg, color, format)
+}
+
+fn render(source: &str, color: u32, format: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+    use resvg::{tiny_skia, usvg};
+
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24"><mask id="icon" mask-type="alpha">{source}</mask><rect width="24" height="24" fill="#{color:08x}" mask="url(#icon)"/></svg>"##
+    );
+    let kind = match format {
+        "svg" => return Ok(svg.into_bytes()),
+        "png" => ImageFormat::Png,
+        "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::WebP,
+        "gif" => ImageFormat::Gif,
+        _ => return Err("Unsupported icon format.".into()),
+    };
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _, _| None),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+    };
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &resolvers)?;
+    let mut pixels = tiny_skia::Pixmap::new(32, 32).ok_or("Cannot allocate icon pixels.")?;
+    resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixels.as_mut());
+    let image = if kind == ImageFormat::Jpeg {
+        let black = RgbaImage::from_raw(32, 32, pixels.take()).ok_or("Invalid icon size.")?;
+        DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(black).into_rgb8())
+    } else {
+        DynamicImage::ImageRgba8(RgbaImage::from_fn(32, 32, |x, y| {
+            let pixel = pixels.pixels()[(y * 32 + x) as usize].demultiply();
+            image::Rgba([pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()])
+        }))
+    };
+    let mut bytes = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut bytes), kind)?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::pins::Pins;
+
+    #[test]
+    fn exported_icons_keep_the_preview_color_and_mask() {
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="black" d="M3 3h18v18H3z"/></svg>"#;
+        let svg = String::from_utf8(render(source, 0xff003380, "svg").unwrap()).unwrap();
+        assert!(svg.contains("#ff003380"));
+        assert!(svg.contains(source));
+        for (format, expected) in [
+            ("png", image::ImageFormat::Png),
+            ("jpeg", image::ImageFormat::Jpeg),
+            ("webp", image::ImageFormat::WebP),
+            ("gif", image::ImageFormat::Gif),
+        ] {
+            let bytes = render(source, 0xff0033ff, format).unwrap();
+            assert_eq!(image::guess_format(&bytes).unwrap(), expected);
+            let image = image::load_from_memory(&bytes).unwrap().into_rgba8();
+            assert_eq!(image.dimensions(), (32, 32));
+            let [r, g, b, a] = image.get_pixel(16, 16).0;
+            assert!(
+                r > 240 && g < 15 && (40..65).contains(&b) && a == 255,
+                "{format}: {r} {g} {b} {a}"
+            );
+            if format != "jpeg" {
+                assert_eq!(image.get_pixel(0, 0)[3], 0);
+            }
+        }
+        let bytes = render(source, 0xff003380, "png").unwrap();
+        assert_eq!(
+            image::load_from_memory(&bytes).unwrap().into_rgba8().get_pixel(16, 16)[3],
+            128
+        );
+        assert!(render(source, 0, "zip").is_err());
+        assert!(encode("not-an-icon", 0, "png").is_err());
+    }
 
     #[test]
     fn reads_the_bundled_icon_sources() {
@@ -104,6 +185,9 @@ mod tests {
             assert!(icons.values().all(|svg| svg.trim_end().ends_with("</svg>")));
             for (name, _) in names {
                 assert!(icons.contains_key(&name), "{variable} missing {name}");
+                let png = render(&icons[&name], 0xff0033ff, "png").unwrap();
+                let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
+                assert!(decoded.pixels().any(|pixel| pixel[3] != 0), "{variable} blank {name}");
             }
             let mut pins = Pins::open(&image, "icon_viewer");
             pins.address("bundle", at);

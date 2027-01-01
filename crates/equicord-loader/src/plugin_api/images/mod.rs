@@ -55,6 +55,7 @@ pub struct Layer {
 
 pub enum Job {
     Decode(Vec<u8>),
+    Icon(String, u32, String),
     Video(Vec<u8>, u32, u32),
     Thumbnail(Vec<u8>, u32),
     Canvas(u32, u32, Vec<Layer>),
@@ -109,6 +110,9 @@ impl Job {
     ) -> rquickjs::Result<(Slot, Self)> {
         let invalid = |message: &str| Exception::throw_range(ctx, message);
         let slot = Slot::acquire().map_err(invalid)?;
+        if op == "icon" {
+            return Ok((slot, Self::Icon(args.get(0)?, args.get(1)?, args.get(2)?)));
+        }
         if op == "decode" {
             return Ok((slot, Self::Decode(copy(ctx, args.get(0)?, 8 << 20)?)));
         }
@@ -240,6 +244,9 @@ impl Job {
     pub fn run(self) -> Result<Output, Box<dyn std::error::Error>> {
         let mut bytes = Vec::new();
         match self {
+            Self::Icon(path, color, format) => {
+                bytes = crate::plugins::icon_viewer::encode(&path, color, &format)?;
+            }
             Self::Thumbnail(data, side) => {
                 if !(1..=512).contains(&side) {
                     return Err("Thumbnail size must be between 1 and 512 pixels.".into());

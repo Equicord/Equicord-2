@@ -1418,6 +1418,7 @@
             async canvas(width, height, layers = []) {
                 return (await imageJob("canvas", layers, width, height))[0];
             },
+            exportIcon: (path, color, format) => imageJob("icon", [path, color >>> 0, format]),
             encodePng: image => imageJob("png", [image]),
             encodeGif: frames => imageJob("gif", frames, frames[0]?.width, frames[0]?.height),
         }),

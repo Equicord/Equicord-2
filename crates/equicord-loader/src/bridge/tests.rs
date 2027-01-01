@@ -24854,6 +24854,69 @@ fn edit_users_updates_merged_members_and_incremental_sidebar_rows() {
 }
 
 #[test]
+fn edit_users_image_backups_validate_before_merging_and_restore_legacy_banners() {
+    let mut rig = Rig::new();
+    let plugin = "EditUsers";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name EditUsers\n"))
+        .unwrap();
+    rig.load(plugin, &[
+        r#"
+        const id = "12345678901234567", next = "12345678901234568";
+        const image = "data:image/png;base64,AQ==";
+        const files = [
+            ["invalid.json", {[id]:{avatar:image},[next]:{banner:"https://example.org"}}],
+            ["edit-users-images.json", {[id]:{avatar:image}}],
+            ["edit-users-banners-1.json", {[next]:image}]
+        ];
+        let saved = {[id]:{banner:"data:image/webp;base64,Ag=="}};
+        ((equicord) => {
+        "#,
+        code,
+        r#"
+        })({...equicord,
+            dataStore:{...equicord.dataStore,get:async () => saved,set:async (_,data) => {
+                saved = data;
+                equicord.storage.set("saved",data);
+            }},
+            files:{...equicord.files,pickFiles:async () => {
+                const [name,data] = files.shift();
+                return [{name,bytes:new TextEncoder().encode(JSON.stringify(data))}];
+            },saveJson:async (name,data) => {
+                equicord.storage.set("backup",{name,data:JSON.parse(data)});
+                return true;
+            }},
+            images:{...equicord.images,thumbnail:async bytes => bytes},
+            native:{...equicord.native,setEditUserImages: images => equicord.storage.set("images",images),
+                setEditUserColors(){},setEditUserBanners(){},showToast(message,kind){equicord.storage.set("toast",kind);}}
+        });
+        "#,
+    ].concat());
+    rig.pump();
+    rig.ui_action(plugin, "", "import-images", None);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["toast"], "danger");
+    assert!(rig.storage(plugin)["saved"].is_null());
+    for action in ["import-images", "import-images", "export-images"] {
+        rig.ui_action(plugin, "", action, None);
+        rig.pump();
+    }
+    let data = rig.storage(plugin);
+    let expected = json!({
+        "12345678901234567":{"avatar":"data:image/webp;base64,AQ==","banner":"data:image/webp;base64,Ag=="},
+        "12345678901234568":{"banner":"data:image/webp;base64,AQ=="}
+    });
+    assert_eq!(data["saved"], expected);
+    assert_eq!(data["backup"]["name"], "edit-users-images.json");
+    assert_eq!(data["backup"]["data"], expected);
+    assert_eq!(
+        data["images"]["12345678901234568"]["banner"],
+        "data:image/webp;base64,AQ=="
+    );
+}
+
+#[test]
 fn edit_users_saves_local_images_only_on_save_and_reset_clears_them() {
     let mut rig = Rig::new();
     let plugin = "EditUsers";

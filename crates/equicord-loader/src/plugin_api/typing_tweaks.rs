@@ -117,6 +117,13 @@ pub(crate) fn build_segments(native_runs: &[(String, bool)], state: &TypingState
     if state.users.is_empty() {
         return Vec::new();
     }
+    let name_color = |user: &TypingUser| {
+        if !state.show_role_colors {
+            return None;
+        }
+        crate::patches::custom_user_colors::custom_color(&user.id.to_string())
+            .or_else(|| user.role_color.as_deref().and_then(hex_to_hsla))
+    };
     let has_matched_name = native_runs
         .iter()
         .any(|(text, bold)| *bold && state.users.iter().any(|user| user.name == *text));
@@ -138,10 +145,7 @@ pub(crate) fn build_segments(native_runs: &[(String, bool)], state: &TypingState
                     src: user.avatar_url.clone(),
                 });
             }
-            let color = state
-                .show_role_colors
-                .then(|| user.role_color.as_deref().and_then(hex_to_hsla))
-                .flatten();
+            let color = name_color(user);
             out.push(TypingSegment::Text {
                 text: user.name.clone(),
                 user_id: Some(user.id),
@@ -206,10 +210,7 @@ pub(crate) fn build_segments(native_runs: &[(String, bool)], state: &TypingState
                 src: user.avatar_url.clone(),
             });
         }
-        let color = state
-            .show_role_colors
-            .then(|| user.role_color.as_deref().and_then(hex_to_hsla))
-            .flatten();
+        let color = name_color(user);
         out.push(TypingSegment::Text {
             text: text.clone(),
             user_id: (user.name == *text).then_some(user.id),

@@ -127,10 +127,10 @@ pub fn locate_fix_spotify_embeds(image: &Image) -> Result<FixSpotifyEmbedsTarget
 }
 
 fn spotify_volume_script(volume_percent: f64) -> Vec<u16> {
-    let player = include_str!("../../../../plugins/fixSpotifyEmbeds/player.js");
-    let volume = volume_percent.clamp(0.0, 100.0) / 100.0;
-    let js = format!(";{player}({volume:.4});");
-    js.encode_utf16().chain(std::iter::once(0)).collect()
+    super::better_youtube_embeds::spotify_script(volume_percent)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn configured_volume_script() -> Option<Vec<u16>> {

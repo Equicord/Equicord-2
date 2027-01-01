@@ -11498,6 +11498,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
             },
             stores:{...equicord.stores,activeChannelId:()=>channel,me:()=>({id:"10"}),channel:()=>available ? {type:1} : null},
             files:{...equicord.files,pickFiles:async options=>{
+                if (step===3) store.set("dropId",options.dropId);
                 const bytes = new Uint8Array(76);
                 const view = new DataView(bytes.buffer);
                 bytes.set(new TextEncoder().encode("OggS"));
@@ -11532,7 +11533,8 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
                 step++;
                 reply = step>=4 ? {messageId:String(100+step),authorId:"20",shouldMention:step===4,showMentionToggle:true} : undefined;
                 Promise.resolve().then(async()=>{
-                    await options.onAction("choose");
+                    if(step===3) await options.onAction("drop","91");
+                    else await options.onAction("choose");
                     if(step===2) channel="45";
                     if(step===4) {
                         await options.onAction("preview");
@@ -11589,6 +11591,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
         json!({"target":"channel-attach","channelId":"44"}),
     );
     let data = rig.storage(plugin);
+    assert_eq!(data["dropId"], 91);
     assert_eq!(data["reserved"], 3, "{data}");
     assert_eq!(data["put"], json!(["PUT", 76]));
     assert_eq!(data["result"]["url"], "/channels/44/messages");

@@ -1423,11 +1423,11 @@
                     host.pickFile(id);
                 });
             },
-            pickFiles({ accept = "", multiple = false, audio = false } = {}) {
+            pickFiles({ accept = "", multiple = false, audio = false, dropId = 0 } = {}) {
                 return new Promise((resolve, reject) => {
                     const id = host.requestId();
                     requests.set(id, { resolve, reject, file: audio && !multiple ? "pickAudio" : "pickFiles" });
-                    host.pickFiles(id, String(accept), Boolean(multiple), Boolean(audio));
+                    host.pickFiles(id, String(accept), Boolean(multiple), Boolean(audio), dropId);
                 });
             },
             saveJson(defaultName, content) {

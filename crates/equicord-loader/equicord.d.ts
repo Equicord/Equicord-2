@@ -1956,7 +1956,7 @@ declare const equicord: {
     readonly files: {
         pickJson(): Promise<string | null>;
         /** accept is a comma list like ".mp3,.wav", anything else allows every file. Null when cancelled, rejects past 32 MiB in total. */
-        pickFiles(options?: { accept?: string; multiple?: boolean; audio?: boolean }): Promise<{
+        pickFiles(options?: { accept?: string; multiple?: boolean; audio?: boolean; dropId?: number }): Promise<{
             name: string;
             bytes: Uint8Array;
             audio?: { duration: number; waveform: string };

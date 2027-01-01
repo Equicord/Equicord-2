@@ -460,7 +460,7 @@ pub(super) fn pick_file(owner: &str, id: u32) {
     });
 }
 
-pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool, audio: bool) {
+pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool, audio: bool, drop_id: u32) {
     let plugin = owner.to_owned();
     let extensions: Vec<String> = accept
         .split(',')
@@ -469,7 +469,20 @@ pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool, aud
         .map(str::to_ascii_lowercase)
         .collect();
     std::thread::spawn(move || {
-        let paths = crate::components::settings::tabs::backup_restore::pick_paths(&extensions, multiple);
+        let paths = if drop_id == 0 {
+            crate::components::settings::tabs::backup_restore::pick_paths(&extensions, multiple)
+        } else {
+            crate::components::plugin_modal::take_voice_drop(&plugin, drop_id)
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| extensions.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
+                })
+                .into_iter()
+                .collect()
+        };
         let mut remaining = 32 << 20;
         let payload = if paths.is_empty() {
             json!({ "file": true, "cancelled": true })
@@ -1560,7 +1573,7 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
             Value::Null
         }
         "host.pickFiles" => {
-            pick_files(owner, u32_arg(0), str_arg(1), bool_arg(2), bool_arg(3));
+            pick_files(owner, u32_arg(0), str_arg(1), bool_arg(2), bool_arg(3), u32_arg(4));
             Value::Null
         }
         "host.readUpload" => {

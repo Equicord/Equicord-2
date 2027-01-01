@@ -86,7 +86,7 @@ definePlugin({
                     size: "sm",
                     body: { type: "text", text: "Preview" },
                     footer: [{ label: "Upload File", action: "choose" }, { label: "Send", variant: "primary", action: "send", disabled: true }],
-                    async onAction(action) {
+                    async onAction(action, value) {
                         if (!current() || busy) return;
                         if (action === "preview" && preview) {
                             if (timer != null) {
@@ -122,13 +122,19 @@ definePlugin({
                             }
                             return;
                         }
-                        if (action === "choose") {
+                        if (action === "choose" || action === "drop") {
+                            const dropId = action === "drop" ? Number(value) : undefined;
+                            if (dropId != null && (!Number.isSafeInteger(dropId) || dropId <= 0)) return;
                             busy = true;
                             stopTimer();
                             preview?.pause();
                             try {
-                                const file = (await pickFiles({ accept: ".ogg,.opus,.wav,.mp3,.flac,.m4a,.aac,.webm", audio: true }))?.[0];
-                                if (!file || !current()) return;
+                                const file = (await pickFiles({ accept: ".ogg,.opus,.wav,.mp3,.flac,.m4a,.aac,.webm", audio: true, dropId }))?.[0];
+                                if (!current()) return;
+                                if (!file) {
+                                    if (dropId) showToast?.("Drop an audio file.", "danger");
+                                    return;
+                                }
                                 const { bytes, name, audio } = file;
                                 const decoder = new TextDecoder();
                                 const opus = decoder.decode(bytes.subarray(0, 4)) === "OggS"

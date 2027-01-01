@@ -202,8 +202,8 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         "pickFiles",
         Function::new(
             ctx.clone(),
-            move |id: u32, accept: String, multiple: bool, audio: bool| {
-                host::pick_files(&owner, id, &accept, multiple, audio);
+            move |id: u32, accept: String, multiple: bool, audio: bool, drop_id: u32| {
+                host::pick_files(&owner, id, &accept, multiple, audio, drop_id);
             },
         )?,
     )?;

@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -180,6 +180,7 @@ fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: u
 #[derive(Clone)]
 struct ActivePluginModal {
     preview: Option<Arc<Preview>>,
+    voice_drop: Option<(u32, std::path::PathBuf)>,
     mode: ModalMode,
     previews: Vec<Arc<Preview>>,
     title: String,
@@ -481,6 +482,7 @@ pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, bo
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
             preview: None,
+            voice_drop: None,
             mode: ModalMode::Custom { id, owner },
             previews,
             title,
@@ -677,6 +679,46 @@ pub fn update_custom(
     true
 }
 
+pub(crate) fn voice_modal() -> Option<u64> {
+    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    match &active.as_ref()?.mode {
+        ModalMode::Custom { id, owner } if owner == "VoiceMessages" => Some(*id),
+        _ => None,
+    }
+}
+
+pub(crate) fn drop_voice_file(id: u64, path: &str) -> Option<u32> {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let mut active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    let modal = active.as_mut()?;
+    let ModalMode::Custom { id: current, owner } = &modal.mode else {
+        return None;
+    };
+    if *current != id || owner != "VoiceMessages" || !modal.footer.iter().any(|item| item["action"] == "choose") {
+        return None;
+    }
+    let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+    modal.voice_drop = Some((ticket, path.into()));
+    drop(active);
+    crate::bridge::dispatch_event(
+        "equicord:modal-action",
+        json!({
+            "owner": "VoiceMessages", "id": id, "action": "drop", "value": ticket.to_string()
+        }),
+    );
+    Some(ticket)
+}
+
+pub(crate) fn take_voice_drop(owner: &str, ticket: u32) -> Option<std::path::PathBuf> {
+    let mut active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    let modal = active.as_mut()?;
+    if owner != "VoiceMessages" || !matches!(&modal.mode, ModalMode::Custom { owner: current, .. } if current == owner)
+    {
+        return None;
+    }
+    modal.voice_drop.take_if(|(id, _)| *id == ticket).map(|(_, path)| path)
+}
+
 fn current_custom(id: u64, owner: &str) -> bool {
     let guard = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
     matches!(
@@ -745,6 +787,7 @@ pub fn open_scrollable_alert(title: String, message: String) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
             preview: None,
+            voice_drop: None,
             mode: ModalMode::ScrollableAlert,
             previews: Vec::new(),
             title,
@@ -802,6 +845,7 @@ pub fn open_scrollable_confirm(id: u64, owner: String, title: String, message: S
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
             preview: None,
+            voice_drop: None,
             mode: ModalMode::ScrollableConfirm { id, owner },
             previews: Vec::new(),
             title,
@@ -2024,6 +2068,36 @@ mod tests {
     }
 
     #[test]
+    fn voice_drops_belong_to_one_open_dialog_and_can_only_be_read_once() {
+        let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
+        *ACTIVE_MODAL.lock().unwrap() = Some(ActivePluginModal {
+            previews: Vec::new(),
+            preview: None,
+            voice_drop: None,
+            mode: ModalMode::Custom {
+                id: 9,
+                owner: "VoiceMessages".into(),
+            },
+            title: String::new(),
+            size: MODAL_SIZE_SM,
+            body: json!({}),
+            footer: vec![json!({"action":"choose"})],
+        });
+        assert_eq!(voice_modal(), Some(9));
+        assert_eq!(drop_voice_file(8, "wrong.wav"), None);
+        let old = drop_voice_file(9, "old.wav").unwrap();
+        let ticket = drop_voice_file(9, "sample.ogg").unwrap();
+        assert_eq!(take_voice_drop("VoiceMessages", old), None);
+        assert_eq!(take_voice_drop("Other", ticket), None);
+        assert_eq!(take_voice_drop("VoiceMessages", ticket), Some("sample.ogg".into()));
+        assert_eq!(take_voice_drop("VoiceMessages", ticket), None);
+        let ticket = drop_voice_file(9, "closed.wav").unwrap();
+        forget_owner("VoiceMessages");
+        assert_eq!(voice_modal(), None);
+        assert_eq!(take_voice_drop("VoiceMessages", ticket), None);
+    }
+
+    #[test]
     fn preview_is_scoped_to_its_modal_and_released_after_the_last_render() {
         let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut bytes = std::io::Cursor::new(Vec::new());
@@ -2034,6 +2108,7 @@ mod tests {
         *ACTIVE_MODAL.lock().unwrap() = Some(ActivePluginModal {
             previews: Vec::new(),
             preview: None,
+            voice_drop: None,
             mode: ModalMode::Custom {
                 id: 9,
                 owner: "Test".into(),

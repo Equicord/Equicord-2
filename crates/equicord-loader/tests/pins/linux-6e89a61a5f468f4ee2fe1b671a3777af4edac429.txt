@@ -71,6 +71,7 @@ authorize_page.open_url = 0x134a612b
 authorize_page.preview_download = 0x1125cb6e
 auto_zipper.add = 0xea44db2
 auto_zipper.drop = 0xea433cd
+auto_zipper.empty_drop = 0xea42d62
 auto_zipper.stage = 0x1165828f
 badge_directory.animate = 0x14096f90
 badge_directory.badge_size = 0x1a8

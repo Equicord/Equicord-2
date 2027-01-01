@@ -27187,18 +27187,26 @@ fn decor_refreshes_on_profile_open_and_keeps_the_newest_frame() {
             code,
             r#"
             })({...equicord,
-                native: {...equicord.native, setMemberDecorations: images => equicord.storage.set("frame", images?.["42"] ?? null)},
+                native: {...equicord.native, setMemberDecorations(images) {
+                    if (images && "42" in images) equicord.storage.set("frame", images["42"]);
+                }},
                 stores: {...equicord.stores, me: () => null},
                 dataStore: {...equicord.dataStore, get: async () => null}
             }, async url => ({ok:true, json:async () => {
                 if (url.endsWith("/config")) return {CDN_URL:"https://example.org"};
-                if (decodeURIComponent(url).endsWith('ids=["42"]')) return new Promise(resolve => pending.push(resolve));
+                if (url.includes("/api/users?ids=")) {
+                    const ids = JSON.parse(decodeURIComponent(url.split("ids=")[1]));
+                    if (ids.includes("42")) return new Promise(resolve => pending.push(resolve));
+                    return {};
+                }
                 throw Error(url);
             }}), callback => { tick = callback; return 1; });
             "#,
-        ].concat(),
+        ]
+        .concat(),
     );
     rig.pump();
+    rig.after("MESSAGE_CREATE", r#"{"author":{"id":"43"}}"#);
     rig.after("MESSAGE_CREATE", r#"{"author":{"id":"42"}}"#);
     rig.after("test:tick", "{}");
     rig.pump();

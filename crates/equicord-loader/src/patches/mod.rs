@@ -29,7 +29,10 @@ pub mod better_youtube_embeds;
 pub mod block_krisp;
 pub mod blur_nsfw;
 pub mod bypass_pin_prompt;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub mod channel_badges;
 #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
 pub mod channel_tabs;
@@ -131,7 +134,10 @@ pub mod text_gamma;
 pub mod title;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod typing;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 mod typing_indicator;
 mod universal_mention;
 pub mod unlimited_accounts;

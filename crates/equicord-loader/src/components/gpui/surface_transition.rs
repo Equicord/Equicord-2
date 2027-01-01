@@ -397,7 +397,7 @@ pub(crate) fn animate_text_color(value: [f32; 4], duration: f32) -> [f32; 4] {
     #[cfg(not(windows))]
     let window = super::surface_scene::DRAW_WINDOW.get();
     #[cfg(not(windows))]
-    let view = super::Gpui::rendered_view_id(window as *mut _);
+    let view = super::current_draw_view();
     thread_local! {
         static COLORS: RefCell<HashMap<ElementId, Animated<[f32; 4]>>> = RefCell::new(HashMap::new());
     }

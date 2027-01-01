@@ -298,7 +298,10 @@ fn on_attach() {
         status.push(patches::clean_channel_name::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
         status.push(patches::client_side_block::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(
+            all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
         status.push(patches::channel_badges::install(host));
         #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
         status.push(patches::channel_tabs::install(host));

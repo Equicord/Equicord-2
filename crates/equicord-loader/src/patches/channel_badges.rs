@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use super::locate::functions_referencing;
 use super::typing_indicator;
 use crate::api::{SharedString, state, styles};
-use crate::components::gpui::{self, Gpui, surface_hooks};
+use crate::components::gpui::{self, Gpui};
 use crate::plugin_api::notifications;
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
@@ -317,7 +317,7 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
     let sites = SITES.get().unwrap();
     let config = CONFIG.read().ok().and_then(|v| v.clone());
     let id = if gpui::is_ready() {
-        let view = surface_hooks::current_draw_view();
+        let view = gpui::current_draw_view();
         if view != 0 {
             VIEW.store(view, Ordering::Relaxed);
         }
@@ -327,9 +327,21 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
         None
     };
     // SAFETY: each call moves the tooltip into a GPUI AnyElement using the original location and output.
-    let original: unsafe extern "C-unwind" fn(*mut [u64; 4], *mut u8, usize) -> *mut [u64; 4] =
-        unsafe { std::mem::transmute(sites.convert) };
-    let result = unsafe { original(out, tooltip, location) };
+    #[cfg(target_arch = "x86_64")]
+    let result = unsafe {
+        let original: unsafe extern "C-unwind" fn(*mut [u64; 4], *mut u8, usize) -> *mut [u64; 4] =
+            std::mem::transmute(sites.convert);
+        original(out, tooltip, location)
+    };
+    #[cfg(target_arch = "aarch64")]
+    let result = unsafe {
+        crate::utils::arm64::call_sret(
+            sites.convert,
+            out.cast(),
+            [tooltip as usize, location, 0, 0, 0, 0, 0, 0],
+        );
+        out
+    };
     let Some(id) = id else {
         return result;
     };
@@ -424,7 +436,7 @@ pub fn install(image: &Image) -> String {
             image,
             site,
             sites.convert,
-            convert_name as *const () as usize,
+            crate::plugin_api::sret_entry!(convert_name),
             || Ok(()),
         ) {
             return format!("ChannelBadges: {e}");

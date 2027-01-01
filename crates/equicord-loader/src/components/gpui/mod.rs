@@ -1898,6 +1898,32 @@ pub(super) fn observe_composer_expression(window: *mut c_void) {
 pub(crate) use {surface_refs::composer_focused, surface_transition::animate_text_color};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use surface_hooks::{animation_frame, current_draw_view};
+
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn current_draw_view() -> u64 {
+    Gpui::rendered_view_id(surface_scene::DRAW_WINDOW.get() as *mut _)
+}
+
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn animation_frame() -> Option<std::time::Instant> {
+    let window = surface_scene::DRAW_WINDOW.get();
+    // SAFETY: with_native_draw and render_with_app scope both borrows to the draw callback.
+    if window == 0
+        || unsafe { surface_animation::reduce_motion(IMAGE_APP.get()) || !surface_animation::request_frame(window) }
+    {
+        return None;
+    }
+    Some(std::time::Instant::now())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn composer_controls_pinned() -> bool {
     surface_refs::composer_controls_pinned()
 }

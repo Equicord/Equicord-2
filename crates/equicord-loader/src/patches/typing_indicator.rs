@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::components::gpui::{Div, Gpui, surface_hooks};
+use crate::components::gpui::{Div, Gpui, animation_frame};
 use crate::plugin_api::notifications;
 
 static CHANNELS: RwLock<Option<BTreeMap<u64, Arc<Indicator>>>> = RwLock::new(None);
@@ -96,8 +96,7 @@ impl Indicator {
         }
         if self.dots {
             static START: OnceLock<Instant> = OnceLock::new();
-            let elapsed =
-                surface_hooks::animation_frame().map(|now| now.duration_since(*START.get_or_init(|| now)).as_millis());
+            let elapsed = animation_frame().map(|now| now.duration_since(*START.get_or_init(|| now)).as_millis());
             let mut dots = g.style(g.flex(g.div()), |style| {
                 style.put(style.layout.align_items, 4u8);
                 style.px::<2>(style.layout.gap, 2.0);

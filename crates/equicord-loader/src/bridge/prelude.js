@@ -208,39 +208,6 @@
         host.request(id, JSON.stringify({ method, path, body, headers }));
     });
 
-    const _b64Table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const bytesToBase64 = bytes => {
-        let out = "";
-        for (let i = 0; i < bytes.length; i += 3) {
-            const b0 = bytes[i];
-            const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
-            const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
-            const n = (b0 << 16) | (b1 << 8) | b2;
-            out += _b64Table[(n >> 18) & 63] + _b64Table[(n >> 12) & 63]
-                + (i + 1 < bytes.length ? _b64Table[(n >> 6) & 63] : "=")
-                + (i + 2 < bytes.length ? _b64Table[n & 63] : "=");
-        }
-        return out;
-    };
-    const base64ToBytes = str => {
-        const clean = String(str).replace(/[^A-Za-z0-9+/=_-]/g, "");
-        const out = [];
-        let buf = 0, bits = 0;
-        for (let i = 0; i < clean.length; i++) {
-            const c = clean[i];
-            if (c === "=") break;
-            const idx = c === "-" ? 62 : c === "_" ? 63 : _b64Table.indexOf(c);
-            if (idx < 0) continue;
-            buf = (buf << 6) | idx;
-            bits += 6;
-            if (bits >= 8) {
-                bits -= 8;
-                out.push((buf >> bits) & 255);
-            }
-        }
-        return new Uint8Array(out);
-    };
-
     const loopbackHttpHost = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?(?:[/?#]|$)/i;
     const isAllowedFetchUrl = url => {
         if (/^https:\/\/[^/?#\\]/.test(url)) return true;
@@ -261,9 +228,9 @@
                 payloadBody = body;
                 if (!hasContentType) reqHeaders["Content-Type"] = "text/plain;charset=UTF-8";
             } else if (body instanceof ArrayBuffer) {
-                bodyBase64 = bytesToBase64(new Uint8Array(body));
+                bodyBase64 = new Uint8Array(body).toBase64();
             } else if (ArrayBuffer.isView(body)) {
-                bodyBase64 = bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+                bodyBase64 = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).toBase64();
             } else if (typeof body.append === "function" && typeof body.entries === "function" && typeof body.toString === "function") {
                 payloadBody = body.toString();
                 if (!hasContentType) reqHeaders["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
@@ -3419,7 +3386,7 @@
                 if (file === "pickFiles" || file === "pickAudio") {
                     return resolve(parsed.cancelled ? null : parsed.files.map(({ bytesBase64, ...picked }) => {
                         if (file === "pickAudio") picked.preview = callbacks => equicord.audio.createAudioPlayer("blob:preview", callbacks, bytesBase64);
-                        return { ...picked, bytes: base64ToBytes(bytesBase64) };
+                        return { ...picked, bytes: Uint8Array.fromBase64(bytesBase64) };
                     }));
                 }
                 if (file === "upload") return resolve({ size: parsed.size, chunk: host.takeUploadChunk(id) });
@@ -3431,7 +3398,7 @@
                 const finalUrl = typeof parsed.url === "string" && parsed.url.length > 0 ? parsed.url : url;
                 const b64 = typeof parsed.bytesBase64 === "string" ? parsed.bytesBase64 : null;
                 const toBytes = () => {
-                    if (b64 !== null) return base64ToBytes(b64);
+                    if (b64 !== null) return Uint8Array.fromBase64(b64);
                     const enc = [];
                     for (let i = 0; i < text.length; i++) enc.push(text.charCodeAt(i) & 0xff);
                     return new Uint8Array(enc);

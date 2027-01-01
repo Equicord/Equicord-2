@@ -136,9 +136,7 @@ function getShopSku(input: string): string | undefined {
 async function prepareImage(input: Uint8Array, kind: keyof LocalImages): Promise<string> {
     if (!input.length || input.length > MAX_IMAGE_BYTES) throw new Error("Invalid image size.");
     const bytes = await thumbnail(input, kind === "avatar" ? 256 : 512);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-    return `data:image/webp;base64,${btoa(binary)}`;
+    return `data:image/webp;base64,${bytes.toBase64()}`;
 }
 
 function avatarOverride(userId: string, override: Partial<UserOverride>, local?: string): string | undefined {
@@ -854,13 +852,11 @@ definePlugin({
                     for (const kind of ["avatar", "banner"] as const) {
                         if (!(kind in entry)) continue;
                         const data = (entry as LocalImages)[kind];
-                        if (typeof data !== "string" || data.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 23
-                            || !/^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(data))
+                        if (typeof data !== "string" || !/^data:image\/(png|jpeg|gif|webp);base64,/.test(data))
                             throw new Error("Invalid image data.");
-                        const raw = atob(data.slice(data.indexOf(",") + 1));
-                        const bytes = new Uint8Array(raw.length);
-                        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-                        images[kind] = await prepareImage(bytes, kind);
+                        const encoded = data.slice(data.indexOf(",") + 1);
+                        if (encoded.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) throw new Error("Image is too large.");
+                        images[kind] = await prepareImage(Uint8Array.fromBase64(encoded), kind);
                     }
                     changes[id] = images;
                 }

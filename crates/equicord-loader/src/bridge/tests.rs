@@ -4457,6 +4457,38 @@ fn fetch_takes_only_https_and_settles_like_the_web() {
 }
 
 #[test]
+fn fetch_decodes_binary_responses_with_exact_buffer_lengths() {
+    let mut rig = Rig::new();
+    let plugin = "TestBinary";
+    rig.load(
+        plugin,
+        r#"equicord.definePlugin({
+        async start() {
+            const response = await fetch("https://example.test/fixture");
+            const bytes = await response.bytes();
+            equicord.storage.set("bytes", [bytes.length, bytes[0], bytes[1], bytes[2], bytes[bytes.length - 1]]);
+            const short = await fetch("https://example.test/short");
+            equicord.storage.set("short", [...new Uint8Array(await short.arrayBuffer())]);
+        }
+    })"#,
+    );
+    let count = 4 * 1024 * 1024;
+    let data = "AAH/".repeat(count) + "fg==";
+    rig.engine.handle(Task::Settled {
+        plugin: plugin.to_owned(),
+        id: 1,
+        json: json!({"status":200,"headers":{},"bytesBase64":data}).to_string(),
+    });
+    assert_eq!(rig.storage(plugin)["bytes"], json!([3 * count + 1, 0, 1, 255, 126]));
+    rig.engine.handle(Task::Settled {
+        plugin: plugin.to_owned(),
+        id: 2,
+        json: json!({"status":200,"headers":{},"bytesBase64":"AP8="}).to_string(),
+    });
+    assert_eq!(rig.storage(plugin)["short"], json!([0, 255]));
+}
+
+#[test]
 fn fetch_takes_plain_http_only_for_loopback_hosts() {
     let cases = crate::api::local_net::LOOPBACK_HTTP_CASES;
     let urls: Vec<&str> = cases.iter().map(|&(url, _)| url).collect();

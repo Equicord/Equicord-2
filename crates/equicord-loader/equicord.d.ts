@@ -2029,5 +2029,13 @@ declare class TextDecoder {
     decode(input?: ArrayBuffer | ArrayBufferView): string;
 }
 
+interface Uint8Array {
+    toBase64(): string;
+}
+
+interface Uint8ArrayConstructor {
+    fromBase64(data: string): Uint8Array;
+}
+
 declare function atob(data: string): string;
 declare function btoa(data: string): string;

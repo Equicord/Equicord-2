@@ -194,7 +194,7 @@
     };
 
     const request = method => options => new Promise((resolve, reject) => {
-        const { url, query, body, headers } = typeof options === "string" ? { url: options } : options;
+        const { url, query, body, headers, file } = typeof options === "string" ? { url: options } : options;
         if (typeof url !== "string" || !url.startsWith("/") || url.startsWith("//")) {
             throw new TypeError("url must be an API path like /users/@me");
         }
@@ -203,9 +203,10 @@
             .filter(([, value]) => value != null)
             .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
         if (pairs.length) path += (path.includes("?") ? "&" : "?") + pairs.join("&");
+        const upload = file && { filename: file.filename, contentType: file.contentType, data: file.bytes.toBase64() };
         const id = host.requestId();
         requests.set(id, { resolve, reject });
-        host.request(id, JSON.stringify({ method, path, body, headers }));
+        host.request(id, JSON.stringify({ method, path, body, headers, file: upload }));
     });
 
     const loopbackHttpHost = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?(?:[/?#]|$)/i;

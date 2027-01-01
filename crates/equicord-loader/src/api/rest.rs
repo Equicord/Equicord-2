@@ -2187,6 +2187,55 @@ mod native {
         join_drop(&handle);
     }
 
+    pub(super) fn request_body(request: &Value) -> Result<(&'static str, Option<Vec<u8>>), &'static str> {
+        const BOUNDARY: &str = "----EquicordFormBoundary72A4A5BD";
+        let body = &request["body"];
+        let file = &request["file"];
+        if file.is_null() {
+            return Ok(if body.is_null() {
+                ("", None)
+            } else {
+                ("application/json", Some(body.to_string().into_bytes()))
+            });
+        }
+
+        let valid = |s: &str| !s.is_empty() && !s.contains(['"', '\\']) && !s.chars().any(char::is_control);
+        let filename = file["filename"]
+            .as_str()
+            .filter(|s| valid(s))
+            .ok_or("invalid filename")?;
+        let mime = file["contentType"]
+            .as_str()
+            .filter(|s| valid(s) && s.is_ascii())
+            .ok_or("invalid file content type")?;
+        let data = crate::bridge::b64_decode(file["data"].as_str().ok_or("missing file data")?);
+        let mut bytes = Vec::new();
+        if !body.is_null() {
+            for (key, value) in body.as_object().ok_or("expected form fields")? {
+                let value = value.as_str().ok_or("expected a string form field")?;
+                if !valid(key) || key == "file" || value.contains(BOUNDARY) {
+                    return Err("invalid form field");
+                }
+                bytes.extend(
+                    format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n")
+                        .bytes(),
+                );
+            }
+        }
+        if memchr::memmem::find(&data, BOUNDARY.as_bytes()).is_some() {
+            return Err("file contains the form boundary");
+        }
+        bytes.extend(format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+        ).bytes());
+        bytes.extend(data);
+        bytes.extend(format!("\r\n--{BOUNDARY}--\r\n").bytes());
+        Ok((
+            "multipart/form-data; boundary=----EquicordFormBoundary72A4A5BD",
+            Some(bytes),
+        ))
+    }
+
     pub fn send(request: &Value, anonymous: bool, done: Done) {
         let Some(native) = loaded() else {
             return done(Err("RestAPI is not available on this Discord build".to_owned()));
@@ -2208,13 +2257,11 @@ mod native {
             return done(Err("unsupported method".to_owned()));
         };
 
-        let mut content_type = "";
-        let mut body = None;
-        if !request["body"].is_null() {
-            content_type = "application/json";
-            let bytes = request["body"].to_string().into_bytes();
-            body = Some(SharedBody::new(bytes, native.static_bytes.body_vtable()));
-        }
+        let (content_type, bytes) = match request_body(request) {
+            Ok(body) => body,
+            Err(err) => return done(Err(err.to_owned())),
+        };
+        let body = bytes.map(|bytes| SharedBody::new(bytes, native.static_bytes.body_vtable()));
         let header_text: Vec<String> = request["headers"]
             .as_object()
             .into_iter()
@@ -2534,6 +2581,38 @@ mod external_url_tests {
 
 #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 mod tests {
+    #[test]
+    fn multipart_preserves_binary_files_and_rejects_ambiguous_parts() {
+        let mut request = serde_json::json!({
+            "body":{"name":"Moon 🌙"},
+            "file":{"filename":"moon.gif","contentType":"image/gif","data":"AP8B"}
+        });
+        let (content_type, bytes) = super::native::request_body(&request).unwrap();
+        let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let mut expected = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nMoon 🌙\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"moon.gif\"\r\nContent-Type: image/gif\r\n\r\n"
+        ).into_bytes();
+        expected.extend([0, 255, 1]);
+        expected.extend(format!("\r\n--{boundary}--\r\n").bytes());
+        assert_eq!(bytes.unwrap(), expected);
+        for (key, bad) in [("filename", "x\"\r\n"), ("contentType", "image/png\r\nFoo: bar")] {
+            let mut invalid = request.clone();
+            invalid["file"][key] = bad.into();
+            assert!(super::native::request_body(&invalid).is_err());
+        }
+        request["body"]["name"] = format!("\r\n--{boundary}\r\n").into();
+        assert!(super::native::request_body(&request).is_err());
+        request["file"] = serde_json::Value::Null;
+        let (content_type, bytes) = super::native::request_body(&request).unwrap();
+        assert_eq!(content_type, "application/json");
+        assert_eq!(bytes.unwrap(), request["body"].to_string().as_bytes());
+        assert_eq!(
+            super::native::request_body(&serde_json::Value::Null).unwrap(),
+            ("", None)
+        );
+    }
+
     #[test]
     fn a_reply_handler_that_panics_does_not_unwind_into_its_caller() {
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

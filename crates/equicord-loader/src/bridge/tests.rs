@@ -21376,6 +21376,8 @@ fn favorite_anything_reads_synced_files_without_importing_them_locally() {
     settings_model::set("plugins.FavoriteAnything.enabled", true);
     rig.load(plugin,&[
         r#"
+        let channel = "11";
+        equicord.gateway.on("test:switch", ({id}) => channel = id);
         const key = "https://cdn.discordapp.com/attachments/111/777/Snow.txt?ex=ffffffff&hm=test";
         const src = "https://example.invalid/preview.png#izbQiVYyNzdX0lEKzssv1yupKFHSMTHQUdJPLClJTM7ITc0rKdY3NDTUByrSRyhRKkmtKNEvyEnMzANyXs5eBSTz8ktSi5ViYwE";
         const gifs = {
@@ -21389,6 +21391,7 @@ fn favorite_anything_reads_synced_files_without_importing_them_locally() {
         })({...equicord,
             dataStore:{...equicord.dataStore,get:async()=>["https://example.invalid/old.png"],set:async(_,items)=>equicord.storage.set("local",items)},
             stores:{...equicord.stores, frecency:()=>({favoriteGifs:{gifs}}),
+                channel:id=>({id,type:id==="11"?1:0}),activeChannelId:()=>channel,
                 loadFrecency:async()=>({favoriteGifs:{gifs}}),
                 async setFavoriteGif(item) {
                     equicord.storage.set("change",[item.url,item.favorite]);
@@ -21415,6 +21418,43 @@ fn favorite_anything_reads_synced_files_without_importing_them_locally() {
     assert_eq!(items[0]["label"], "雪");
     assert_eq!(items[0]["src"], "https://example.invalid/preview.png");
     assert_eq!(items[1]["label"], "old.png");
+    event["action"] = json!(format!("pick:{}", items[0]["id"].as_str().unwrap()));
+    event["channelId"] = json!("12");
+    rig.after("equicord:extension-action", &event.to_string());
+    rig.pump();
+    assert!(calls.lock().unwrap().is_empty());
+    event["channelId"] = json!("11");
+    rig.after("equicord:extension-action", &event.to_string());
+    rig.pump();
+    {
+        let mut calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls[0]["path"],
+            "https://cdn.discordapp.com/attachments/111/777/Snow.txt?ex=ffffffff&hm=test"
+        );
+        let upload = &calls[1];
+        assert_eq!(upload["path"], "/channels/11/messages");
+        assert_eq!(
+            upload["file"],
+            json!({"field":"files[0]","filename":"雪.txt","contentType":"text/plain","data":"e30="})
+        );
+        let payload: Value = serde_json::from_str(upload["body"]["payload_json"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            json!({"attachments":[{"id":0,"filename":"雪.txt","description":"notes"}]})
+        );
+        calls.clear();
+    }
+    rig.after("equicord:extension-action", &event.to_string());
+    rig.after("test:switch", r#"{"id":"12"}"#);
+    rig.pump();
+    {
+        let mut calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["method"], "GET");
+        calls.clear();
+    }
     event["action"] = json!(format!("remove:{}", items[0]["id"].as_str().unwrap()));
     rig.after("equicord:extension-action", &event.to_string());
     rig.pump();

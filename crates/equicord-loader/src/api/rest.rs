@@ -2200,6 +2200,10 @@ mod native {
         }
 
         let valid = |s: &str| !s.is_empty() && !s.contains(['"', '\\']) && !s.chars().any(char::is_control);
+        let field = file["field"].as_str().unwrap_or("file");
+        if !valid(field) {
+            return Err("invalid file field");
+        }
         let filename = file["filename"]
             .as_str()
             .filter(|s| valid(s))
@@ -2213,7 +2217,7 @@ mod native {
         if !body.is_null() {
             for (key, value) in body.as_object().ok_or("expected form fields")? {
                 let value = value.as_str().ok_or("expected a string form field")?;
-                if !valid(key) || key == "file" || value.contains(BOUNDARY) {
+                if !valid(key) || key == field || value.contains(BOUNDARY) {
                     return Err("invalid form field");
                 }
                 bytes.extend(
@@ -2226,7 +2230,7 @@ mod native {
             return Err("file contains the form boundary");
         }
         bytes.extend(format!(
-            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
         ).bytes());
         bytes.extend(data);
         bytes.extend(format!("\r\n--{BOUNDARY}--\r\n").bytes());
@@ -2596,7 +2600,17 @@ mod tests {
         expected.extend([0, 255, 1]);
         expected.extend(format!("\r\n--{boundary}--\r\n").bytes());
         assert_eq!(bytes.unwrap(), expected);
-        for (key, bad) in [("filename", "x\"\r\n"), ("contentType", "image/png\r\nFoo: bar")] {
+        request["file"]["field"] = "files[0]".into();
+        let (_, bytes) = super::native::request_body(&request).unwrap();
+        assert!(String::from_utf8_lossy(&bytes.unwrap()).contains(r#"name="files[0]"; filename="moon.gif""#));
+        request["body"]["files[0]"] = "duplicate".into();
+        assert!(super::native::request_body(&request).is_err());
+        request["body"].as_object_mut().unwrap().remove("files[0]");
+        for (key, bad) in [
+            ("field", "bad\n"),
+            ("filename", "x\"\r\n"),
+            ("contentType", "image/png\r\nFoo: bar"),
+        ] {
             let mut invalid = request.clone();
             invalid["file"][key] = bad.into();
             assert!(super::native::request_body(&invalid).is_err());

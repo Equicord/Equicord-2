@@ -607,7 +607,7 @@ declare namespace Equicord {
         url: string;
         query?: Record<string, string | number | boolean | null | undefined>;
         body?: Json;
-        file?: { filename: string; contentType: string; bytes: Uint8Array };
+        file?: { field?: string; filename: string; contentType: string; bytes: Uint8Array };
         headers?: Record<string, string>;
     }
 

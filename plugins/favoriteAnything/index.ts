@@ -4,7 +4,7 @@ import { addExpressionPickerButton, updateExpressionPickerButton } from "@api/Ex
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
-import { ChannelStore, FrecencyStore, PermissionStore } from "@api/Stores";
+import { ChannelStore, FrecencyStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -121,6 +121,11 @@ let currentRunId = 0;
 const cleanups: (() => void)[] = [];
 
 const settings = definePluginSettings({
+    uploadMedia: {
+        type: OptionType.BOOLEAN,
+        default: false,
+        description: "Upload Discord images and videos from the picker as files instead of sending links.",
+    },
     localThumbnails: {
         type: OptionType.BOOLEAN,
         default: false,
@@ -356,22 +361,43 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
         await toggleFavorites([target]);
     } else if (action.startsWith("pick:") && event.channelId && event.channelId !== "0") {
         const channel = ChannelStore.getChannel(event.channelId);
-        if (!channel || !(channel.type === 1 || channel.type === 3 || PermissionStore.can(PermissionsBits.ATTACH_FILES, channel) || PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel))) return;
+        if (!channel) return;
+        const dm = channel.type === 1 || channel.type === 3;
+        const canUpload = dm || PermissionStore.can(PermissionsBits.ATTACH_FILES, channel);
+        if (target.syncedUrl ? !canUpload : !dm && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return;
         try {
-            await sendFavorite(event.channelId, target);
+            await sendFavorite(event.channelId, target, canUpload);
         } catch {
             showToast?.(`Couldn't upload ${target.filename}`, "critical");
         }
     }
 }
 
-async function sendFavorite(channelId: string, target: FavoriteEntry): Promise<void> {
+async function sendFavorite(channelId: string, target: FavoriteEntry, canUpload: boolean): Promise<void> {
     const kind = entryKind(target);
     const url = URL.parse(target.url);
     const stickerId = target.stickerId ?? (kind === "sticker" ? url?.pathname.match(/^\/stickers\/(\d+)/)?.[1] : undefined);
     const runId = currentRunId;
     if (!stickerId) await refreshDiscordUrls([target.url]);
     if (!active || runId !== currentRunId || !favorites.includes(target)) return;
+    if (target.syncedUrl || (settings.store.uploadMedia && kind === "gif" && canUpload && url && DISCORD_CDN_HOSTS.has(url.host))) {
+        if (!url || url.protocol !== "https:" || !DISCORD_CDN_HOSTS.has(url.host)) return;
+        const response = await fetch(target.url);
+        if (!response.ok) throw new Error("Could not download favorite.");
+        const bytes = await response.bytes();
+        if (!active || runId !== currentRunId || !favorites.includes(target) || SelectedChannelStore.getChannelId() !== channelId) return;
+        const ext = target.filename.lastIndexOf(".");
+        const name = target.title == null ? target.filename : target.title + (ext > 0 ? target.filename.slice(ext) : "");
+        const filename = name.replace(/[\\/"\r\n]/g, "_") || "file";
+        const contentType = response.headers.get("content-type")?.split(";")[0] || target.contentType || "application/octet-stream";
+        const attachments = [{ id: 0, filename, description: target.description }];
+        await RestAPI.post({
+            url: `/channels/${channelId}/messages`,
+            body: { payload_json: JSON.stringify({ attachments }) },
+            file: { field: "files[0]", filename, contentType, bytes },
+        });
+        return;
+    }
     const res = await RestAPI.post({
         url: `/channels/${channelId}/messages`,
         body: stickerId ? { sticker_ids: [stickerId] } : { content: target.url },

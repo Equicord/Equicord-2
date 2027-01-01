@@ -203,7 +203,7 @@
             .filter(([, value]) => value != null)
             .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
         if (pairs.length) path += (path.includes("?") ? "&" : "?") + pairs.join("&");
-        const upload = file && { filename: file.filename, contentType: file.contentType, data: file.bytes.toBase64() };
+        const upload = file && { field: file.field, filename: file.filename, contentType: file.contentType, data: file.bytes.toBase64() };
         const id = host.requestId();
         requests.set(id, { resolve, reject });
         host.request(id, JSON.stringify({ method, path, body, headers, file: upload }));

@@ -141,7 +141,6 @@ pub mod vc_panel_settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod voice_messages_in_background;
 pub mod volume_booster;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod whitelisted_emojis;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod whos_watching;

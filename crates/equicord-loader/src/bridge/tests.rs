@@ -37467,6 +37467,66 @@ fn a_late_member_popout_cannot_replace_a_new_role_menu() {
 }
 
 #[test]
+fn permission_rows_refresh_only_requested_members_in_the_open_guild() {
+    let mut rig = Rig::new();
+    let plugin = "PermissionsViewer";
+    settings_model::set("plugins.PermissionsViewer.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name PermissionsViewer\n"))
+        .unwrap();
+    rig.load(plugin, &[r#"
+        let close;
+        equicord.gateway.on("test:close", () => close?.());
+        ((equicord) => {
+    "#,code,r#"
+        })({...equicord,
+            gateway:{...equicord.gateway,send(op,data){
+                equicord.storage.set("requests",[...(equicord.storage.get("requests")??[]),[op,data]]);
+            }},
+            stores:{...equicord.stores,
+                guild:()=>({id:"10",roles:[{id:"10",position:0}],members:[{user:{id:"12",username:"Cached"}}]}),
+                channel:()=>({guild_id:"10",permission_overwrites:["12","13","14"].map(id=>({id,type:1,allow:"4",deny:"0"}))}),
+                user:()=>null,
+            },
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,open(opts){
+                close=opts.onClose;
+                return {native:true,update({body}) {
+                    equicord.storage.set("names",body.children[0].children.map(row=>row.children[1].text));
+                }};
+            }}}
+        });
+    "#].concat());
+    let menu = json!({"navId":"channel-context","navIds":["channel-context"],"guildId":"10","channelId":"20","children":[[{"id":"mute-channel","native":0}]]});
+    rig.before("equicord:context-menu-patch", &menu.to_string());
+    rig.click(
+        "context_menu",
+        plugin,
+        "perm-viewer-permissions",
+        json!({"target":"channel-context","guildId":"10","channelId":"20"}),
+    );
+    rig.pump();
+    assert_eq!(
+        rig.storage(plugin)["requests"],
+        json!([[8,{"guild_id":"10","user_ids":["13","14"]}]])
+    );
+    rig.after(
+        "GUILD_MEMBERS_CHUNK",
+        r#"{"guild_id":"20","members":[{"user":{"id":"13","username":"Wrong"}}]}"#,
+    );
+    assert!(rig.storage(plugin)["names"].is_null());
+    rig.after("GUILD_MEMBERS_CHUNK",r#"{"guild_id":"10","members":[{"user":{"id":"12","username":"Unexpected"}},{"user":{"id":"13","username":"Alice"}}]}"#);
+    let expected = json!(["Cached", "Alice", "Unknown User"]);
+    assert_eq!(rig.storage(plugin)["names"], expected);
+    rig.after("test:close", "{}");
+    rig.after(
+        "GUILD_MEMBERS_CHUNK",
+        r#"{"guild_id":"10","members":[{"user":{"id":"14","username":"Late"}}]}"#,
+    );
+    assert_eq!(rig.storage(plugin)["names"], expected);
+}
+
+#[test]
 fn permission_rows_copy_the_clicked_role_or_member_id() {
     use crate::api::{rest, state};
     use crate::plugin_api::extensions::visible_for_slot;

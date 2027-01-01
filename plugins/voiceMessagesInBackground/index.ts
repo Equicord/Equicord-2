@@ -1,13 +1,15 @@
 import { createAudioPlayer } from "@api/AudioPlayer";
 import { addChannelToolbarButton, updateHeaderBarButton } from "@api/HeaderBar";
+import { isPluginEnabled } from "@api/PluginManager";
 import { migratePluginSettings } from "@api/Settings";
 import { ChannelStore, MessageStore, SelectedChannelStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
 import { openChannel, restoreVoicePlayback } from "@utils/native";
+import { SPEEDS } from "@utils/playbackSpeeds";
 import definePlugin from "@utils/types";
 
 const id = "VoiceMessagesInBackground";
-const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const toolbarSpeeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
 migratePluginSettings(id, "Voice Messages In-Background");
 
@@ -64,7 +66,7 @@ function refresh() {
 }
 
 function syncSpeed(rate: number) {
-    if (speed === rate || !speeds.includes(rate)) return;
+    if (speed === rate || !SPEEDS.includes(rate)) return;
     speed = rate;
     if (active) active.player.speed = speed;
     refresh();
@@ -127,6 +129,7 @@ definePlugin({
                     if (active.paused) active.player.pause();
                     else active.player.play();
                 } else if (action === "speed") {
+                    const speeds = isPluginEnabled("MediaPlaybackSpeed") ? SPEEDS : toolbarSpeeds;
                     speed = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
                     active.changedRate = speed;
                     active.player.speed = speed;

@@ -11450,6 +11450,16 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
     assert_eq!(rig.storage(plugin)["paused"], false);
     rig.after("equicord:channel-select", &back);
     assert!(rig.storage(plugin)["restore"].get("rate").is_none());
+    settings_model::set("plugins.MediaPlaybackSpeed.enabled", true);
+    playback["rate"] = json!(3.5);
+    rig.after("equicord:voice-playback", &playback.to_string());
+    assert_eq!(rig.storage(plugin)["speed"], 3.5);
+    rig.after("equicord:channel-select", r#"{"channelId":"1"}"#);
+    click(&mut rig, "speed", "");
+    assert_eq!(rig.storage(plugin)["speed"], 0.25);
+    rig.after("equicord:channel-select", &back);
+    assert_eq!(rig.storage(plugin)["restore"]["rate"], 0.25);
+    settings_model::remove("plugins.MediaPlaybackSpeed.enabled");
     click(&mut rig, "stop", "");
     assert!(rig.storage(plugin)["restore"].is_null());
     assert!(panel().is_none());

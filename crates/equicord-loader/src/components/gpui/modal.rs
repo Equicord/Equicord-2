@@ -2304,6 +2304,73 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
     }
 }
 
+#[cfg(test)]
+fn field_focus(image: &Image, lookup: EntityLookup, editor: usize) -> Result<usize, String> {
+    let release = image
+        .function_start(anchor(image, b"focus handle missing")?)
+        .ok_or("focus handle release missing")?;
+    let entities = Value::Offset {
+        from: Holder::Loaded {
+            from: flow::Root::Argument(2),
+            offset: 0,
+        },
+        offset: lookup.entities as i64,
+    };
+    let key = |offset| Value::Loaded {
+        from: Holder::Argument(0),
+        offset: offset as i64,
+        size: 4,
+    };
+    let app = Value::Loaded {
+        from: Holder::Argument(2),
+        offset: 0,
+        size: 8,
+    };
+    let mut matches =
+        crate::patches::locate::functions_referencing(image, b"mana_gpui::components::rich_text::state::RichTextState")
+            .into_iter()
+            .filter(|&start| {
+                let Some((_, end)) = image.function_bounds(start) else {
+                    return false;
+                };
+                if end - start > 0x400 {
+                    return false;
+                }
+                let mut read = false;
+                let mut handle = None;
+                flow::walk(image, start, end, |ins, state| {
+                    let target = match ins.op {
+                        Op::Call(ops::Target::Direct(at)) => Some(at),
+                        Op::Call(ops::Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+                        _ => None,
+                    };
+                    let Some(target) = target else {
+                        return ControlFlow::Continue(());
+                    };
+                    if target == lookup.function {
+                        read = state.argument(0) == entities
+                            && state.argument(1) == key(editor)
+                            && state.argument(2) == key(editor + 4);
+                    } else if read
+                        && state.argument(0) == Value::Argument(1)
+                        && matches!(state.argument(1), Value::Stack(_))
+                        && state.argument(2) == app
+                    {
+                        handle = Some(state.argument(1));
+                    } else if target == release && handle == Some(state.argument(0)) {
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_some()
+            });
+    let (Some(focus), None) = (matches.next(), matches.next()) else {
+        return Err("field focus is not unique".into());
+    };
+    arguments::forwards(image, focus, 3).map_err(|err| err.describe("field focus"))?;
+    Ok(focus)
+}
+
 fn prepare_password_input(image: &Image, inputs: &Inputs) -> Result<PasswordInput, String> {
     // The visibility action's callback table carries the same editor toggle in two forms.
     let tables = image
@@ -4844,6 +4911,9 @@ mod tests {
         pins.address("status.save", editor.save);
         pins.pin("status.field_offset", Offset(editor.field));
         pins.pin("status.timer_offset", Offset(editor.timer));
+        let editor_at = i.value_at + size_of::<SharedString>();
+        pins.address("inputs.focus", field_focus(&image, i.lookup, editor_at).unwrap());
+        assert!(field_focus(&image, i.lookup, editor_at + 8).is_err());
         pins.address("inputs.lookup", i.lookup.function);
         pins.address("inputs.field_new", i.field_new);
         pins.address("inputs.field_value", i.field_value);

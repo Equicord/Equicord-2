@@ -534,6 +534,7 @@ modal.functions.entity.workspace_offset = 0x158
 modal.functions.inputs.field_new = 0x7bae3bc
 modal.functions.inputs.field_size = 0xe8
 modal.functions.inputs.field_value = 0x7f8df04
+modal.functions.inputs.focus = 0xa18098c
 modal.functions.inputs.input_child = 0x7c6a598
 modal.functions.inputs.input_new = 0x980b8d4
 modal.functions.inputs.input_size = 0x310

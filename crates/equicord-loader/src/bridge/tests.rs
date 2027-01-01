@@ -34271,6 +34271,83 @@ fn reviewdb_checks_moderation_actions_and_unblocks_from_settings() {
 }
 
 #[test]
+fn reviewdb_unblocks_visible_reviewers_and_only_votes_on_other_reviews() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.ReviewDB.enabled", true);
+    settings_model::set("plugins.ReviewDB.hideBlockedUsers", false);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ReviewDB\n"))
+        .unwrap();
+    rig.load(
+        "ReviewDB",
+        &[
+            r#"
+        const writes = [];
+        equicord.storage.set("reviewdbTokensByUser", {"10":"mock"});
+        ((equicord,fetch) => {
+        "#,
+            code,
+            r#"
+        })({
+            ...equicord,
+            stores: {...equicord.stores, me: () => ({id:"10"})},
+            native: {...equicord.native, showToast: text => equicord.storage.set("toast",text)},
+            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
+                equicord.storage.set("initial",options.body);
+                Promise.resolve().then(async () => {
+                    for (const action of ["up:1","down:1","up:0","Unblock:2","Unblock:2","up:2","down:2","down:2"]) {
+                        await options.onAction(action);
+                    }
+                });
+                return {update: ({body}) => equicord.storage.set("updated",body)};
+            }}}
+        }, async (url,options = {}) => {
+            const path = String(url).split("/reviewdb")[1].split("?")[0];
+            let body = {};
+            if (options.method && options.method !== "GET") {
+                writes.push([options.method,path,options.body ? JSON.parse(options.body) : null]);
+                equicord.storage.set("writes",writes);
+            } else if (path.endsWith("/reviews")) {
+                body = {reviewCount:2,reviews:[
+                    {id:0,comment:"no id",sender:{discordID:"30"}},
+                    {id:1,comment:"mine",sender:{discordID:"10"}},
+                    {id:2,comment:"other",score:5,sender:{discordID:"20",username:"Blocked"}}
+                ]};
+            }
+            return {ok:true,json:async () => body};
+        });
+        "#,
+        ]
+        .concat(),
+    );
+    crate::api::datastore::set(None, "ReviewDB_blockedUsers_10".into(), json!(["20"])).unwrap();
+    rig.after(
+        "equicord:extension-click",
+        r#"{"slot":"profile_collection","owner":"ReviewDB","action":"10"}"#,
+    );
+    rig.pump();
+    let saved = rig.storage("ReviewDB");
+    assert_eq!(
+        saved["writes"],
+        json!([
+            ["PATCH","/blocks",{"action":"unblock","discordId":"20"}],
+            ["POST","/reviews/2/vote",{"isUpvote":true}],
+            ["POST","/reviews/2/vote",{"isUpvote":false}],
+            ["DELETE","/reviews/2/vote",null]
+        ])
+    );
+    assert!(saved["toast"].as_str().unwrap().contains("own review"));
+    let before = saved["initial"].to_string();
+    assert!(before.contains("Unblock:2") && !before.contains("up:0") && !before.contains("Delete:0"));
+    assert!(saved["updated"].to_string().contains("Block:2"));
+    assert_eq!(
+        saved["updated"]["children"][0]["children"][1]["children"][2]["text"],
+        "5"
+    );
+}
+
+#[test]
 fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
     let mut rig = Rig::new();
     settings_model::set("plugins.ReviewDB.enabled", true);

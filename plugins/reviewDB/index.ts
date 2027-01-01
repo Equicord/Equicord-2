@@ -415,7 +415,7 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
     function actions(review: Review) {
         const author = review.sender?.discordID;
         const options: string[] = [];
-        if (!viewer || !author || review.type === ReviewType.System) return options;
+        if (!viewer || !author || !review.id || review.type === ReviewType.System) return options;
         if (author !== viewer) {
             options.push("Report");
             if (viewer === targetId) options.push(data.blocked.has(author) ? "Unblock" : "Block");
@@ -471,7 +471,7 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                     ],
                 },
             ];
-            if (!system) {
+            if (!system && review.id) {
                 children.push(
                     { type: "text", text: String(score), weight: 600, size: 14, color: score > 0 ? "positive" : score < 0 ? "danger" : "muted" },
                     {
@@ -554,11 +554,9 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                     data.reviewCount = Math.max(0, data.reviewCount - 1);
                     if (data.hasNextPage) nextOffset--;
                 } else {
-                    const block = operation === "Block";
-                    await setBlocked(viewer, author, block);
-                    if (block) data.blocked.add(author);
-                    else data.blocked.delete(author);
-                    if (block && settings.store.hideBlockedUsers) data.reviews = data.reviews.filter(item => item.sender?.discordID !== author);
+                    await setBlocked(viewer, author, true);
+                    data.blocked.add(author);
+                    if (settings.store.hideBlockedUsers) data.reviews = data.reviews.filter(item => item.sender?.discordID !== author);
                 }
                 pending = undefined;
             } else if (action === "cancel") {
@@ -614,6 +612,12 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 }
                 if (author && actions(review).includes(direction)) {
                     if (!getToken()) throw new Error("Authorize ReviewDB in the plugin settings first.");
+                    if (direction === "Unblock") {
+                        await setBlocked(viewer, author, false);
+                        data.blocked.delete(author);
+                        if (running && !closed && viewer === currentUserId()) render();
+                        return;
+                    }
                     pending = { review, action: direction };
                     const name = review.sender?.username || author;
                     const text = direction === "Block"
@@ -629,7 +633,11 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                     });
                     return;
                 }
-                if (!["up", "down"].includes(direction)) return;
+                if (!review.id || !["up", "down"].includes(direction)) return;
+                if (author === viewer) {
+                    showToast?.("You cannot vote on your own review.", "danger");
+                    return;
+                }
                 const isUpvote = direction === "up";
                 const remove = review.userVote === isUpvote;
                 await reviewRequest("/reviews/" + review.id + "/vote", remove ? "DELETE" : "POST", remove ? undefined : { isUpvote });

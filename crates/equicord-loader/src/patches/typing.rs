@@ -1,16 +1,16 @@
-// Every typing indicator Phoenix sends starts in one function, which returns
-// nothing. Returning early is the same exit its throttle takes. See docs/re/typing.md.
-
+use std::ops::ControlFlow;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use serde_json::Value;
+use serde_json::Value as Json;
 
 use crate::plugins::natives;
 use crate::utils::arguments;
+use crate::utils::flow::{self, Holder, Root, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
+use crate::utils::ops::{Cond, Op};
 
 const BLOCK_ALL: u8 = 1;
 const CHECK_CHANNEL: u8 = 2;
@@ -36,7 +36,7 @@ extern "C-unwind" fn detour(handle: usize, arg1: usize, channel: usize, arg3: us
         let allowed = matches!(
             gateway::local("equicord:typing-before", data.to_string()),
             Some(Verdict::Replace(decision))
-                if serde_json::from_str::<Value>(&decision).is_ok_and(|value| value["allow"] == true)
+                if serde_json::from_str::<Json>(&decision).is_ok_and(|value| value["allow"] == true)
         );
         if !allowed {
             if !SCOPED_BLOCK_LOGGED.swap(true, Ordering::Relaxed) {
@@ -56,6 +56,7 @@ const ARGUMENTS: usize = 6;
 enum Refusal {
     NotUnique(usize),
     NoFunction(usize),
+    Channel,
     Arguments(arguments::Refusal),
 }
 
@@ -64,6 +65,7 @@ impl Refusal {
         match self {
             Refusal::NotUnique(found) => format!("typing: entry not unique ({found} matches)"),
             Refusal::NoFunction(site) => format!("typing: no function around {site:#x}"),
+            Refusal::Channel => "typing: channel argument not verified".into(),
             Refusal::Arguments(refusal) => refusal.describe("typing: entry"),
         }
     }
@@ -83,8 +85,43 @@ fn locate(image: &Image) -> Result<(usize, usize), Refusal> {
     Ok(bounds)
 }
 
+fn throttles_by(image: &Image, start: usize, end: usize, argument: u8) -> bool {
+    let channel = Value::Argument(argument);
+    let client = Holder::Loaded {
+        from: Root::Argument(0),
+        offset: 0,
+    };
+    let mut compared = None;
+    flow::walk(image, start, end, |ins, state| {
+        if let Some(test) = state.test(ins)
+            && matches!(test.cond, Cond::Equal | Cond::NotEqual)
+            && !test.and
+            && test.size == 8
+            && let (Value::Argument(index), field) | (field, Value::Argument(index)) = (test.lhs, test.rhs)
+            && index == argument
+            && let Value::Loaded { from, offset, size: 8 } = field
+            && from == client
+        {
+            compared = Some(offset);
+        }
+        if let Op::Store { mem, src, size: 8, .. } = ins.op
+            && state.operand(src) == channel
+            && let Value::Offset { from, offset } = state.address(mem, 0)
+            && from == client
+            && compared == Some(offset)
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .is_some()
+}
+
 fn entry(image: &Image) -> Result<usize, Refusal> {
-    let (start, _) = locate(image)?;
+    let (start, end) = locate(image)?;
+    if !throttles_by(image, start, end, 2) {
+        return Err(Refusal::Channel);
+    }
     arguments::forwards(image, start, ARGUMENTS).map_err(Refusal::Arguments)?;
     Ok(start)
 }
@@ -108,7 +145,7 @@ pub fn install(image: &Image) -> String {
                     0
                 };
                 POLICY.store(policy, Ordering::Relaxed);
-                Ok(Value::Null)
+                Ok(Json::Null)
             });
             format!("typing: hooked at {target:#x}")
         }
@@ -128,14 +165,25 @@ mod tests {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
-            let (start, _) = super::locate(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal:?}"));
+            let start = super::entry(&image).unwrap_or_else(|refusal| panic!("{variable}: {refusal:?}"));
+            let (_, end) = image.function_bounds(start).unwrap();
+            for other in [0, 1, 3, 4, 5] {
+                assert!(
+                    !super::throttles_by(&image, start, end, other),
+                    "{variable} argument {other}"
+                );
+            }
             Pins::open(&image, "typing").address("entry", start);
         }
     }
 
     #[test]
     fn the_entry_reads_six_arguments() {
-        for (variable, expected) in [("EQUICORD_TEST_PE", 6), ("EQUICORD_TEST_MACHO", 8)] {
+        for (variable, expected) in [
+            ("EQUICORD_TEST_PE", 6),
+            ("EQUICORD_TEST_ELF", 6),
+            ("EQUICORD_TEST_MACHO", 8),
+        ] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };

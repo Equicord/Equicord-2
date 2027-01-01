@@ -7,7 +7,6 @@
 #[path = "settings_menu.rs"]
 mod better_settings;
 
-#[cfg(target_arch = "x86_64")]
 #[path = "folder_menu.rs"]
 mod folder;
 
@@ -104,7 +103,6 @@ static MENU_EXTEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static TEXTAREA_MENU: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
 static GUILD_CLICK_TRAMP: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
 static LEYLINE: std::sync::OnceLock<Leyline> = std::sync::OnceLock::new();
 static EXTEND_RETURNS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
 static EXTEND_TAKES_ITER: AtomicBool = AtomicBool::new(false);
@@ -3323,6 +3321,104 @@ fn byte_store(ins: &Instruction, value: Option<u8>) -> Option<usize> {
         .then(|| ins.memory_displacement64() as usize)
 }
 
+#[cfg(any(test, target_arch = "aarch64"))]
+fn locate_leyline_arm64(image: &Image, guild: usize, header: &Header) -> Result<Leyline, String> {
+    let (_, end) = image.function_bounds(guild).ok_or("server menu bounds missing")?;
+    let size = header.size;
+    let mut row = None;
+    let mut danger = None;
+    let mut copied = false;
+    let mut check_new = None;
+    let mut submenu_new = None;
+    let grow = flow::walk(image, guild, end, |ins, state| {
+        if let Op::Store { src, mem, size: 1, .. } = ins.op
+            && let Some((_, start)) = row
+            && !copied
+            && state.operand(src) == Value::Constant(2)
+            && let Value::Stack(at) = state.address(mem, 0)
+            && (start..start + size as i64).contains(&at)
+        {
+            danger = Some((at - start) as usize);
+        }
+        let Op::Call(Target::Direct(target)) = ins.op else {
+            return ControlFlow::Continue(());
+        };
+        if let (Value::Address(id), Value::Constant(len), Value::Stack(out)) =
+            (state.argument(0), state.argument(1), state.value(ops::Reg(8)))
+            && len <= 32
+        {
+            match image.read(id, len as usize) {
+                Some(b"hide-muted-channels") => check_new = Some(target),
+                Some(b"mute-guild") => submenu_new = Some(target),
+                Some(b"staff-test-guild-report") => {
+                    if let Value::Address(label) = state.argument(2)
+                        && state.argument(3) == Value::Constant(25)
+                        && image.read(label, 25) == Some(b"[STAFF] Test Guild Report")
+                    {
+                        row = Some((target, out));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if copied {
+            return ControlFlow::Break(target);
+        }
+        copied = row.is_some_and(|(_, start)| {
+            state.argument(1) == Value::Stack(start) && state.argument(2) == Value::Constant(size as u64)
+        });
+        ControlFlow::Continue(())
+    })
+    .ok_or("no server menu row push")?;
+    let (_, end) = image.function_bounds(grow).ok_or("no row grow function")?;
+    flow::walk(image, grow, end, |ins, state| {
+        if matches!(ins.op, Op::Call(_))
+            && state.argument(0) == Value::Argument(0)
+            && state.argument(2) == Value::Constant(1)
+            && state.argument(3) == Value::Constant(8)
+            && state.argument(4) == Value::Constant(size as u64)
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .ok_or("server menu row size differs from header")?;
+    let flag = |constructor, checked: bool| {
+        let (from, to) = image.function_bounds(constructor)?;
+        let mut flags = Vec::new();
+        flow::walk_with_output::<()>(image, from, to, |ins, state| {
+            if let Op::Store { src, mem, size: 1, .. } = ins.op
+                && let Value::Offset {
+                    from: Holder::Output,
+                    offset,
+                } = state.address(mem, 0)
+                && (0..size as i64).contains(&offset)
+            {
+                flags.push((offset as usize, state.operand(src)));
+            }
+            ControlFlow::Continue(())
+        });
+        let [(offset, Value::Constant(1))] = flags
+            .iter()
+            .copied()
+            .filter(|(_, value)| *value == Value::Constant(1))
+            .collect::<Vec<_>>()[..]
+        else {
+            return None;
+        };
+        (!checked || flags.contains(&(offset + 1, Value::Argument(3)))).then_some(offset)
+    };
+    Ok(Leyline {
+        row_new: row.ok_or("server row constructor missing")?.0,
+        grow,
+        size,
+        danger: danger.ok_or("server row color missing")?,
+        check: check_new.and_then(|at| flag(at, true)),
+        submenu_flag: submenu_new.and_then(|at| flag(at, false)),
+        submenu_rows: None,
+    })
+}
+
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn locate_leyline_x86(image: &Image, guild: usize, entry_size: usize) -> Result<Leyline, String> {
     let site = gpui::anchor(image, b"[STAFF] Test Guild Report")?;
@@ -3926,6 +4022,17 @@ pub fn install(image: &Image) -> String {
 
     // Install passive right-click entity capture hooks (Guild, Channel, Group DM, Universal User/Member).
     let [_, user, channel, gdm, guild] = locate_builders(image).map(|(_, found)| found.ok());
+    let header = locate_header(image);
+    if let (Some(guild), Ok(header)) = (guild, &header) {
+        let installed = locate_leyline_arm64(image, guild, header).and_then(|rows| {
+            let _ = LEYLINE.set(rows);
+            folder::install(image, &rows)
+        });
+        match installed {
+            Ok(at) => msg.push_str(&format!("; folder={:#x}", at - image.base)),
+            Err(err) => msg.push_str(&format!("; folder off: {err}")),
+        }
+    }
     let mut captured = Vec::new();
     for (label, target, entry, tramp) in [
         (
@@ -3954,7 +4061,6 @@ pub fn install(image: &Image) -> String {
         msg.push_str(&format!("; entity capture [{}]", captured.join(", ")));
     }
 
-    let header = locate_header(image);
     let mut hooked = Vec::new();
     match locate_role_callbacks(image, MENU_ITEM_NEW.load(Ordering::Relaxed)) {
         Ok(callbacks) => {
@@ -4249,7 +4355,6 @@ fn leyline_id(action: LeylineAction) -> String {
 
 enum LeylineSubject {
     Guild(u64),
-    #[cfg(target_arch = "x86_64")]
     Folder(u64),
 }
 
@@ -4260,7 +4365,6 @@ impl LeylineSubject {
                 record_guild_menu_id(guild);
                 (extensions::live_context(), MenuDetails::default())
             }
-            #[cfg(target_arch = "x86_64")]
             LeylineSubject::Folder(id) => (extensions::LiveUiContext::default(), folder::details(id)),
         };
         *LAST_MENU_CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(context);
@@ -4296,7 +4400,6 @@ fn click_leyline_row(id: &str, subject: LeylineSubject) -> bool {
     true
 }
 
-#[cfg(target_arch = "x86_64")]
 fn push_leyline_row(leyline: &Leyline, out: usize, row: Option<(LeylineAction, &str, &serde_json::Value)>) {
     let push = |row: *const u8| {
         // SAFETY: out is the server menu's Vec of rows and grow is the grow_one its staff report row push calls.
@@ -4318,6 +4421,18 @@ fn push_leyline_row(leyline: &Leyline, out: usize, row: Option<(LeylineAction, &
         push(separator.0.as_ptr());
         return;
     };
+    #[cfg(target_arch = "aarch64")]
+    let row_new = |out, id: *const u8, id_len, label: *const u8, label_len| {
+        // SAFETY: the staff report call passes two slices in x0 through x3 and the row in x8.
+        unsafe {
+            arm64::call_sret(
+                leyline.row_new,
+                out,
+                [id as usize, id_len, label as usize, label_len, 0, 0, 0, 0],
+            );
+        }
+    };
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: row_new is the leyline row constructor called right after the staff report label.
     let row_new: extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) =
         unsafe { core::mem::transmute(leyline.row_new) };
@@ -4374,7 +4489,6 @@ extern "C-unwind" fn eq_guild_menu_x86(out: usize, a1: usize, guild_id: u64, a3:
     ret
 }
 
-#[cfg(target_arch = "x86_64")]
 fn append_leyline_items(out: usize, target: &str, details: MenuDetails) {
     let Some(leyline) = LEYLINE.get() else {
         return;
@@ -4426,9 +4540,8 @@ fn append_leyline_items(out: usize, target: &str, details: MenuDetails) {
     }));
 }
 
-#[cfg(target_arch = "x86_64")]
-fn leyline_submenu(out: usize, subject: LeylineSubject, id: *const u8, len: usize) -> bool {
-    let ours = catch_unwind(AssertUnwindSafe(|| {
+fn leyline_submenu(subject: LeylineSubject, id: *const u8, len: usize) -> Option<RawVecMenuEntry> {
+    catch_unwind(AssertUnwindSafe(|| {
         let leyline = LEYLINE.get()?;
         if id.is_null() || len > 64 {
             return None;
@@ -4440,13 +4553,10 @@ fn leyline_submenu(out: usize, subject: LeylineSubject, id: *const u8, len: usiz
         else {
             return None;
         };
-        // SAFETY: `out` is the sret `Vec` of rows, which an empty `Vec` starts the same way Phoenix starts it.
-        unsafe {
-            (out as *mut RawVecMenuEntry).write(RawVecMenuEntry {
-                cap: 0,
-                ptr: core::ptr::NonNull::<LeylineRow>::dangling().as_ptr().cast(),
-                len: 0,
-            })
+        let mut out = RawVecMenuEntry {
+            cap: 0,
+            ptr: core::ptr::NonNull::<LeylineRow>::dangling().as_ptr().cast(),
+            len: 0,
         };
         subject.record();
         // SAFETY: action is a leaked RcSubmenuCallback from submenu_callback_for.
@@ -4471,28 +4581,23 @@ fn leyline_submenu(out: usize, subject: LeylineSubject, id: *const u8, len: usiz
                 };
                 (action, row.label, row.meta)
             });
-            push_leyline_row(leyline, out, row);
+            push_leyline_row(leyline, (&raw mut out) as usize, row);
         });
-        Some(())
-    }));
-    matches!(ours, Ok(Some(())))
+        Some(out)
+    }))
+    .ok()
+    .flatten()
 }
 
 #[cfg(target_arch = "x86_64")]
-extern "C-unwind" fn eq_guild_submenu_x86(
-    out: usize,
-    closure: usize,
-    guild_id: u64,
-    id: *const u8,
-    len: usize,
-) -> usize {
-    if leyline_submenu(out, LeylineSubject::Guild(guild_id), id, len) {
+extern "C-unwind" fn eq_guild_submenu_x86(closure: usize, guild_id: u64, id: *const u8, len: usize) -> RawVecMenuEntry {
+    if let Some(out) = leyline_submenu(LeylineSubject::Guild(guild_id), id, len) {
         return out;
     }
     // SAFETY: set before the entry is patched.
-    let original: extern "C-unwind" fn(usize, usize, u64, *const u8, usize) -> usize =
+    let original: extern "C-unwind" fn(usize, u64, *const u8, usize) -> RawVecMenuEntry =
         unsafe { core::mem::transmute(GUILD_SUBMENU_TRAMP.load(Ordering::Acquire)) };
-    original(out, closure, guild_id, id, len)
+    original(closure, guild_id, id, len)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -5559,5 +5664,17 @@ mod tests {
         pins.address("header.row_new", header.row_new);
         pins.pin("header.row_size", Size(header.size));
         pins.pin("header.icon_offset", Offset(header.icon));
+        let leyline = locate_leyline_arm64(&image, guild.unwrap(), &header).unwrap();
+        pins.address("leyline.row_new", leyline.row_new);
+        pins.address("leyline.grow", leyline.grow);
+        pins.pin("leyline.row_size", Size(leyline.size));
+        pins.pin("leyline.danger_offset", Offset(leyline.danger));
+        pins.pin("leyline.check_offset", Offset(leyline.check.unwrap()));
+        pins.pin("leyline.submenu_flag_offset", Offset(leyline.submenu_flag.unwrap()));
+        let (rows, click, offset, submenu) = folder::locate(&image, &leyline).unwrap();
+        pins.address("folder.rows", rows);
+        pins.address("folder.click", click);
+        pins.pin("folder.id_offset", Offset(offset));
+        pins.address("folder.submenu", submenu.unwrap());
     }
 }

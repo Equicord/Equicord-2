@@ -49,10 +49,13 @@ pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, 
         .only_caller(rows)
         .and_then(|at| image.function_bounds(at))
         .ok_or("no unique folder menu caller")?;
+    let abi = arguments::abi(image).map_err(|err| err.describe("folder menu"))?;
+    let output = flow::output_register(abi);
+    let first_arg = u8::from(!image.arm64);
     flow::walk(image, start, end, |ins, state| {
         if callee(ins.op) == Some(rows)
-            && matches!(state.argument(0), Value::Stack(_))
-            && state.argument(2) == Value::Argument(1)
+            && matches!(state.value(output), Value::Stack(_))
+            && state.argument(first_arg as usize + 1) == Value::Argument(first_arg)
         {
             return ControlFlow::Break(());
         }
@@ -73,9 +76,10 @@ pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, 
             let captures = flow::walk(image, from, to, |ins, state| {
                 if let Op::Call(_) = ins.op
                     && let Value::Stack(base) = state.argument(0)
-                    && state.pointee(Value::Stack(base)) == field(2, 0, 16)
-                    && state.pointee(Value::Stack(base + 16)) == field(2, 16, 8)
-                    && state.pointee(Value::Stack(base + size as i64 - 8)) == field(1, capture_size as i64 - 8, 8)
+                    && state.pointee(Value::Stack(base)) == field(first_arg + 1, 0, 16)
+                    && state.pointee(Value::Stack(base + 16)) == field(first_arg + 1, 16, 8)
+                    && state.pointee(Value::Stack(base + size as i64 - 8))
+                        == field(first_arg, capture_size as i64 - 8, 8)
                 {
                     return ControlFlow::Break(());
                 }
@@ -103,7 +107,7 @@ pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, 
     let [(click, offset)] = clicks.into_iter().collect::<Vec<_>>()[..] else {
         return Err("no unique folder menu click".into());
     };
-    arguments::forwards(image, rows, 6).map_err(|err| err.describe("folder menu"))?;
+    arguments::forwards(image, rows, 5 + first_arg as usize).map_err(|err| err.describe("folder menu"))?;
     arguments::forwards(image, click, 4).map_err(|err| err.describe("folder click"))?;
     let first = functions_referencing(image, b"MOVE_TO_LIST_FIRST");
     let last = functions_referencing(image, b"MOVE_TO_LIST_LAST");
@@ -119,12 +123,13 @@ pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, 
             else {
                 continue;
             };
-            flow::walk::<()>(image, from, to, |ins, state| {
+            let id = first_arg as usize + 1;
+            flow::walk_with_output::<()>(image, from, to, |ins, state| {
                 if let Some(target) = callee(ins.op)
-                    && state.argument(0) == Value::Argument(0)
-                    && state.argument(2) == field(1, 8, 8)
-                    && let Value::Returned(Some(text)) = state.argument(3)
-                    && state.argument(4) == Value::SecondReturned(Some(text))
+                    && state.value(output) == Value::Output
+                    && state.argument(id) == field(0, 8, 8)
+                    && let Value::Returned(Some(text)) = state.argument(id + 1)
+                    && state.argument(id + 2) == Value::SecondReturned(Some(text))
                     && first.contains(&target)
                     && last.contains(&target)
                 {
@@ -135,7 +140,7 @@ pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, 
         }
     }
     let submenu = match submenus.into_iter().collect::<Vec<_>>()[..] {
-        [at] if arguments::forwards(image, at, 5).is_ok() => Some(at),
+        [at] if arguments::forwards(image, at, 4 + first_arg as usize).is_ok() => Some(at),
         _ => None,
     };
     Ok((rows, click, offset, submenu))
@@ -148,23 +153,23 @@ pub(super) fn details(id: u64) -> MenuDetails {
     }
 }
 
-extern "C-unwind" fn rows(out: usize, cx: usize, id: u64, a3: usize, a4: usize, collapsed: u8) -> usize {
+extern "C-unwind" fn rows(cx: usize, id: u64, a3: usize, a4: usize, collapsed: u8) -> RawVecMenuEntry {
     // SAFETY: the sole caller passes the output vector, context, folder id, two words and a flag.
-    let original: extern "C-unwind" fn(usize, usize, u64, usize, usize, u8) -> usize =
+    let original: extern "C-unwind" fn(usize, u64, usize, usize, u8) -> RawVecMenuEntry =
         unsafe { core::mem::transmute(ROWS.load(Ordering::Acquire)) };
-    let result = original(out, cx, id, a3, a4, collapsed);
-    append_leyline_items(out, "folder-context", details(id));
-    result
+    let mut out = original(cx, id, a3, a4, collapsed);
+    append_leyline_items((&raw mut out) as usize, "folder-context", details(id));
+    out
 }
 
-extern "C-unwind" fn submenu(out: usize, closure: usize, folder: u64, id: *const u8, len: usize) -> usize {
-    if leyline_submenu(out, LeylineSubject::Folder(folder), id, len) {
+extern "C-unwind" fn submenu(closure: usize, folder: u64, id: *const u8, len: usize) -> RawVecMenuEntry {
+    if let Some(out) = leyline_submenu(LeylineSubject::Folder(folder), id, len) {
         return out;
     }
     // SAFETY: locate verifies the folder id and string slice passed to the original builder.
-    let original: extern "C-unwind" fn(usize, usize, u64, *const u8, usize) -> usize =
+    let original: extern "C-unwind" fn(usize, u64, *const u8, usize) -> RawVecMenuEntry =
         unsafe { core::mem::transmute(SUBMENU.load(Ordering::Acquire)) };
-    original(out, closure, folder, id, len)
+    original(closure, folder, id, len)
 }
 
 extern "C-unwind" fn click(closure: *const u8, a1: usize, a2: usize, a3: usize) {

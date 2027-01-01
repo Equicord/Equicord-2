@@ -21418,6 +21418,54 @@ fn auto_jump_opens_the_channel_of_a_notification_unless_focused_or_muted() {
 }
 
 #[test]
+fn greet_sticker_picker_keeps_the_reply_when_using_the_greet_route() {
+    const NAME: &str = "GreetStickerPicker";
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name GreetStickerPicker\n"))
+        .unwrap();
+    rig.load(
+        NAME,
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+        })({
+            ...equicord,
+            stores: {...equicord.stores, channel: id => ({ id, guild_id: "789" })},
+            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
+                Promise.resolve().then(() => options.onAction("greet-749054660769218631"));
+                return { update() {}, close() {} };
+            }}}
+        });"#,
+        ]
+        .concat(),
+    );
+    for mode in ["Greet", "Message"] {
+        settings_model::put("plugins.GreetStickerPicker.greetMode", json!(mode));
+        crate::api::gateway::emit("equicord:welcome-context", r#"{"channelId":"123","messageId":"456"}"#);
+        rig.pump();
+    }
+    let calls = rest.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for (call, path) in calls.iter().zip(["/channels/123/greet", "/channels/123/messages"]) {
+        assert_eq!(call["path"], path);
+        assert_eq!(
+            call["body"]["message_reference"],
+            json!({"type":0,"channel_id":"123","message_id":"456","guild_id":"789"})
+        );
+        assert_eq!(call["body"]["sticker_ids"], json!(["749054660769218631"]));
+        assert_eq!(call["body"]["allowed_mentions"]["replied_user"], true);
+    }
+    assert!(calls[0]["body"].get("content").is_none());
+    assert_eq!(calls[1]["body"]["content"], "");
+    rig.disable(NAME);
+    settings_model::remove("plugins.GreetStickerPicker.greetMode");
+}
+
+#[test]
 fn greet_sticker_picker_limits_selection_and_keeps_the_reply_target() {
     let mut rig = Rig::new();
     let rest = rig.record_rest();

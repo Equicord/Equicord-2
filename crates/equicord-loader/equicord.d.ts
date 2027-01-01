@@ -220,6 +220,7 @@ declare namespace Equicord {
     interface CustomModalHandle {
         /** Replaces this modal’s in-memory preview and returns an image source valid until replacement or close. */
         previewPng(bytes: Uint8Array): string | null;
+        previewGif(bytes: Uint8Array): string | null;
         readonly id: number;
         readonly native: boolean;
         update(next: { title?: string; size?: "sm" | "md" | "lg" | "xl"; body?: UiNode; footer?: CustomModalFooterButton[]; }): boolean;

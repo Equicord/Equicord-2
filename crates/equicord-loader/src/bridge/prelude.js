@@ -2596,6 +2596,7 @@
                                 id,
                                 native: Boolean(res?.native),
                                 previewPng: bytes => host.modalPreview?.(id, bytes) ?? null,
+                                previewGif: bytes => host.modalPreview?.(id, bytes) ?? null,
                                 update(next = {}) {
                                     const upd = JSON.parse(host.modalOp("updateCustom", JSON.stringify({
                                         id,

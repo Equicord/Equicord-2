@@ -561,26 +561,48 @@ fn format_timestamp_tags(text: &str, now: u64, local: fn(u64) -> [u16; 5]) -> St
 }
 
 /// Keep the preview alive while a render holds a snapshot of its modal.
-pub(crate) fn set_preview(id: u64, owner: &str, png: &[u8]) -> Option<String> {
+pub(crate) fn set_preview(id: u64, owner: &str, bytes: &[u8]) -> Option<String> {
+    use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader};
+    use std::io::Cursor;
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if png.len() > 4 * 1024 * 1024 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if bytes.len() > 4 * 1024 * 1024 || !current_custom(id, owner) {
         return None;
     }
-    let (width, height) = image::ImageReader::new(std::io::Cursor::new(png))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
-    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
-        return None;
-    }
+    let extension = match image::guess_format(bytes).ok()? {
+        ImageFormat::Png => {
+            let reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+            let (1..=2048, 1..=2048) = reader.into_dimensions().ok()? else {
+                return None;
+            };
+            "png"
+        }
+        ImageFormat::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+            let (w @ 1..=512, h @ 1..=512) = decoder.dimensions() else {
+                return None;
+            };
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(8 << 20);
+            decoder.set_limits(limits).ok()?;
+            let mut frames = decoder.into_frames();
+            frames.next()?.ok()?;
+            let limit = 120.min((8 << 20) / (w * h));
+            for (index, frame) in frames.enumerate() {
+                if index + 1 >= limit as usize || frame.is_err() {
+                    return None;
+                }
+            }
+            "gif"
+        }
+        _ => return None,
+    };
     let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
     let active = guard.as_mut()?;
     if !matches!(&active.mode, ModalMode::Custom { id: key, owner: name } if *key == id && name == owner) {
         return None;
     }
-    let path = format!("equicord/preview/{}.png", NEXT.fetch_add(1, Ordering::Relaxed));
-    crate::components::artwork::add(path.clone(), png.to_vec());
+    let path = format!("equicord/preview/{}.{extension}", NEXT.fetch_add(1, Ordering::Relaxed));
+    crate::components::artwork::add(path.clone(), bytes.to_vec());
     active.preview = Some(Arc::new(Preview(path.clone())));
     Some(path)
 }
@@ -1433,6 +1455,11 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             }
             let image = match (src.is_empty(), width, height) {
                 (true, ..) => g.div(),
+                (false, Some(width), Some(height)) if src.starts_with("equicord/preview/") && src.ends_with(".gif") => {
+                    let mut hasher = DefaultHasher::new();
+                    src.hash(&mut hasher);
+                    g.animated_cover(src, width, height, radius, hasher.finish())
+                }
                 (false, Some(width), Some(height)) => g.wide_image(src, width, height),
                 (false, None, Some(height)) => g.animated_cover_fill_width(src, height, radius, 0),
                 (false, ..) => g.rounded_image_with_radius(src, size, radius),
@@ -1947,7 +1974,23 @@ mod tests {
         assert!(set_preview(8, "Test", &png).is_none());
         assert!(set_preview(9, "Other", &png).is_none());
         assert!(set_preview(9, "Test", b"invalid").is_none());
+        let mut gif = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for color in [255, 0] {
+            let rgba = image::RgbaImage::from_pixel(12, 12, image::Rgba([color, 0, 0, 255]));
+            encoder.encode_frame(image::Frame::new(rgba)).unwrap();
+        }
+        drop(encoder);
+        assert!(set_preview(9, "Other", &gif).is_none());
+        assert!(set_preview(9, "Test", &gif[..14]).is_none());
+        let animated = set_preview(9, "Test", &gif).unwrap();
+        assert!(animated.ends_with(".gif"));
+        assert!(crate::components::artwork::has_runtime(&animated));
+        let mut oversized = gif.clone();
+        oversized[6..8].copy_from_slice(&513u16.to_le_bytes());
+        assert!(set_preview(9, "Test", &oversized).is_none());
         let first = set_preview(9, "Test", &png).unwrap();
+        assert!(!crate::components::artwork::has_runtime(&animated));
         let snapshot = ACTIVE_MODAL.lock().unwrap().clone().unwrap();
         let second = set_preview(9, "Test", &png).unwrap();
         assert_ne!(first, second);

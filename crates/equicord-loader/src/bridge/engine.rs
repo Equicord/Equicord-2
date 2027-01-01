@@ -482,9 +482,9 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         let owner = name.to_owned();
         host.set(
             "modalPreview",
-            Function::new(ctx.clone(), move |id: u64, png: TypedArray<'js, u8>| {
+            Function::new(ctx.clone(), move |id: u64, data: TypedArray<'js, u8>| {
                 // SAFETY: set_preview copies the buffer without re-entering QuickJS.
-                let bytes = unsafe { png.as_bytes() }?;
+                let bytes = unsafe { data.as_bytes() }?;
                 crate::components::plugin_modal::set_preview(id, &owner, bytes)
             })?,
         )?;

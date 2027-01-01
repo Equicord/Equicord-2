@@ -63,13 +63,13 @@ const settings = definePluginSettings({
     },
 });
 
-async function previewImage(frame: Equicord.ImageFrame, maxWidth: number, maxHeight: number): Promise<Equicord.UiNode> {
-    const scale = Math.min(1, maxWidth / frame.width, maxHeight / frame.height);
+async function previewImage(frame: Equicord.ImageFrame) {
+    const scale = Math.min(1, 320 / frame.width, 180 / frame.height);
     const width = Math.max(1, Math.round(frame.width * scale)), height = Math.max(1, Math.round(frame.height * scale));
     const png = await encodePng(await canvas(width, height, [{ image: frame, x: 0, y: 0, width, height }]));
     let binary = "";
     for (let i = 0; i < png.length; i += 8192) binary += String.fromCharCode(...png.subarray(i, i + 8192));
-    return { type: "image", src: `data:image/png;base64,${btoa(binary)}`, width, height };
+    return { type: "image" as const, src: `data:image/png;base64,${btoa(binary)}`, width, height };
 }
 
 const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId, emojiId, gif }) => {
@@ -119,8 +119,8 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                 const bytes = await response.bytes();
                 const frames = video ? await decodeVideo(bytes, settings.store.maxWidth, settings.store.maxHeight) : await decode(bytes);
                 const source = frames[0];
-                const preview: Equicord.UiNode = video ? await previewImage(source, 320, 180)
-                    : { type: "image", src: url, width: Math.min(320, 180 * source.width / source.height), height: Math.min(180, 320 * source.height / source.width) };
+                let preview = video ? await previewImage(source)
+                    : { type: "image" as const, src: url, width: Math.min(320, 180 * source.width / source.height), height: Math.min(180, 320 * source.height / source.width) };
                 const scale = Math.min(1, settings.store.maxWidth / source.width, settings.store.maxHeight / source.height);
                 let width = Math.max(1, Math.round(source.width * scale));
                 let height = Math.max(1, Math.round(source.height * scale));
@@ -168,7 +168,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                         maxHeight: 500,
                         gap: 8,
                         children: [
-                            preview,
+                            { ...preview, pointer: mode === "speechbubble" ? "drag" : undefined },
                             { type: "text", text: "Width" },
                             { type: "input", id: "width", value: String(width), action: "width" },
                             { type: "text", text: "Height" },
@@ -207,6 +207,13 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                         if (action === "mode") {
                             mode = value ?? "none";
                             modal.update({ body: controls() });
+                        }
+                        if (action === "image-pointer" && mode === "speechbubble") {
+                            const [kind, x, y] = String(value).split(",");
+                            if (kind !== "up" || !(Number(x) >= 0 && Number(x) <= 1 && Number(y) >= 0 && Number(y) <= 1)) return;
+                            tipX = Math.round(Number(x) * 100);
+                            tipY = Math.max(16, Math.round(Number(y) * 100));
+                            action = "preview";
                         }
                         if (action === "base") base = Number(value);
                         if (action === "tip-x") tipX = Number(value);
@@ -299,7 +306,8 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                             }
                             if (closed) return;
                             if (action === "preview") {
-                                openModal({ title: "First Frame", body: await previewImage(output[0], 400, 360) });
+                                preview = await previewImage(output[0]);
+                                if (!closed) modal.update({ body: controls() });
                             } else if (action === "attach") {
                                 const gif = await encodeGif(output);
                                 if (closed) return;

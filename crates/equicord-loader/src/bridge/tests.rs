@@ -1233,14 +1233,25 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
             },
             files: {...equicord.files, saveBytes: (_, bytes) => equicord.storage.set("delays",[...bytes])},
             ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
-                if (options.title === "First Frame") equicord.storage.set("preview",options.body.src);
-                else Promise.resolve().then(async () => {
+                if (options.title !== "Make GIF") {
+                    equicord.storage.set("replaced",true);
+                    return {close() {}};
+                }
+                Promise.resolve().then(async () => {
                     equicord.storage.set("source",options.body.children[0].src);
                     await options.onAction("mode","speechbubble");
                     await options.onAction("preview");
+                    equicord.storage.set("before",equicord.storage.get("alpha"));
+                    await options.onAction("image-pointer","up,0.60,0.40");
+                    await options.onAction("image-pointer","up,1.50,0.55");
                     await options.onAction("export");
                 });
-                return { update() {}, close() {} };
+                return { update({body}) {
+                    const image = body.children[0];
+                    equicord.storage.set("preview", image.src);
+                    equicord.storage.set("pointer",image.pointer);
+                    equicord.storage.set("tip",body.children.find(n=>n.id==="tip-x")?.value);
+                }, close() {} };
             }}}
         }, async url => {
             equicord.storage.set("media", url);
@@ -1268,7 +1279,11 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
     );
     let saved = rig.storage("GifMaker");
     assert_eq!(saved["media"], "https://media.discordapp.net/a.gif?ex=123&hm=abc");
-    assert_eq!(saved["alpha"], json!([255, 255, 0]));
+    assert!(saved["replaced"].is_null());
+    assert_eq!(saved["pointer"], "drag");
+    assert_eq!(saved["tip"], 60);
+    assert_eq!(saved["before"], json!([255, 255, 0]));
+    assert_eq!(saved["alpha"], json!([255, 0, 0]));
     assert_eq!(saved["preview"], "data:image/png;base64,AQ==");
     assert_eq!(saved["delays"], json!([40, 70]));
     crate::api::state::ingest(

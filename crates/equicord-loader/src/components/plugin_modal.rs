@@ -1006,7 +1006,7 @@ fn json_spans<'a>(mut line: &'a str, remaining: &mut usize) -> impl Iterator<Ite
     })
 }
 
-pub(crate) fn render_avatar(g: &Gpui, node: &Value) -> Div {
+pub(crate) fn render_avatar(g: &Gpui, node: &Value, animation: Option<u64>) -> Div {
     let uid: u64 = node["userId"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let name = node["name"].as_str().unwrap_or("?");
     let px = node["size"].as_f64().unwrap_or(36.0) as f32;
@@ -1017,9 +1017,11 @@ pub(crate) fn render_avatar(g: &Gpui, node: &Value) -> Div {
         .or(original)
         .and_then(crate::plugin_api::user_avatars::asset)
     {
-        let avatar = g.style(g.rounded_image_with_radius(asset, px, px * 0.5), |style| {
-            style.flex_shrink(0.0)
-        });
+        let avatar = match animation {
+            Some(key) if asset.ends_with(".gif") => g.animated_cover_image(asset, px, px * 0.5, key),
+            _ => g.rounded_image_with_radius(asset, px, px * 0.5),
+        };
+        let avatar = g.style(avatar, |style| style.flex_shrink(0.0));
         let Some(src) = node["decorationSrc"].as_str() else {
             return avatar;
         };
@@ -1400,7 +1402,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
         }
         "badge" => render_badge(g, node),
         "user_mention" => render_mention(g, node, TEXT, |id| place(PlaceKind::Button, id)),
-        "avatar" => render_avatar(g, node),
+        "avatar" => render_avatar(g, node, None),
         "perm_icon" => {
             let allowed = node["state"].as_str() != Some("denied");
             let (icon_path, color) = if allowed {

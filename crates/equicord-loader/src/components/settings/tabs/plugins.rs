@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, c_void};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
@@ -1647,8 +1648,23 @@ fn render_extension_tree(
             let child_context = context.child(background);
             let overlap = node["avatarOverlap"].as_f64().unwrap_or(0.).clamp(0., 10.) as f32;
             let children = node["children"].as_array().map(Vec::as_slice).unwrap_or_default();
+            static HOVERED_AVATAR: AtomicU64 = AtomicU64::new(0);
+            let mut animation = None;
+            if node["animateAvatarOnHover"] == true && node["children"][0]["type"] == "avatar" {
+                let mut hasher = DefaultHasher::new();
+                (slot, owner, id, node["children"][0]["userId"].as_str()).hash(&mut hasher);
+                let key = hasher.finish().max(1);
+                container = g.attach_hover_id(container, key, &HOVERED_AVATAR, |_, _, app| {
+                    Gpui::notify_current_view(app)
+                });
+                animation = (HOVERED_AVATAR.load(Ordering::Acquire) == key).then_some(key);
+            }
             for (index, child) in children.iter().enumerate() {
-                let mut rendered = render_extension_tree(g, next, placement, owner, id, child, child_context);
+                let mut rendered = if index == 0 && animation.is_some() {
+                    crate::components::plugin_modal::render_avatar(g, child, animation)
+                } else {
+                    render_extension_tree(g, next, placement, owner, id, child, child_context)
+                };
                 if overlap > 0. && index + 1 < children.len() && child["children"][0]["type"] == "avatar" {
                     let size = child["children"][0]["size"].as_f64().unwrap_or(20.) as f32;
                     let holder = g.style(g.div(), |style| {
@@ -1853,7 +1869,7 @@ fn render_extension_tree(
             }
             g.rounded_image_with_radius(asset, size, radius)
         }
-        "avatar" => crate::components::plugin_modal::render_avatar(g, node),
+        "avatar" => crate::components::plugin_modal::render_avatar(g, node, None),
         "user_mention" => {
             crate::components::plugin_modal::render_mention(g, node, extension_text_color(None), |_| next())
         }

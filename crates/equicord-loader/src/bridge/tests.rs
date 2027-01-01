@@ -16404,6 +16404,7 @@ fn mention_avatars_deduplicate_and_skip_hidden_users() {
     );
     assert_eq!(node["children"].as_array().unwrap().len(), 1);
     let pair = &node["children"][0]["children"];
+    assert_ne!(node["children"][0]["animateAvatarOnHover"], true);
     assert_eq!(pair[0]["userId"], "100");
     assert_eq!(pair[1]["text"], "@Alice");
     let view = rig.message_accessory(
@@ -17365,6 +17366,8 @@ fn mention_avatars_show_guild_profiles_and_skip_escaped_mentions() {
     assert_valid_ui_node(&view, plugin);
     let rows = view["children"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["animateAvatarOnHover"], true);
+    assert_ne!(rows[1]["animateAvatarOnHover"], true);
     assert_eq!(rows[0]["children"][1]["text"], "@Alice");
     assert_eq!(
         rows[0]["children"][0]["src"],

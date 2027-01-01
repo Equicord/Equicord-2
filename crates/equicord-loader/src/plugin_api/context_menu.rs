@@ -103,7 +103,9 @@ const LEYLINE_ID_PREFIX: &str = "equicord-menu-";
 
 static MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static MENU_EXTEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
-static TEXTAREA_MENU: AtomicUsize = AtomicUsize::new(0);
+static MENU_ROWS: AtomicUsize = AtomicUsize::new(0);
+static MESSAGE_RETURN: AtomicUsize = AtomicUsize::new(0);
+static POPUP_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
 static GUILD_CLICK_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static LEYLINE: std::sync::OnceLock<Leyline> = std::sync::OnceLock::new();
@@ -117,6 +119,7 @@ static HEADER_ROWS_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static HEADER_CLICK_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static SELECTION_OFFSET: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
+    static POPUP_TARGET: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static MESSAGE_SELECTION: std::cell::Cell<Option<(u64, u64, String)>> = const { std::cell::Cell::new(None) };
 }
 static CHAT_MSG_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -1223,19 +1226,6 @@ core::arch::global_asm!(
     "{eq_menu_extend_entry}:",
     "    mov x2, x30",
     "    b {eq_menu_extend}",
-    ".globl {eq_textarea_menu_entry}",
-    ".p2align 2",
-    "{eq_textarea_menu_entry}:",
-    "    stp x29, x30, [sp, #-48]!",
-    "    mov x29, sp",
-    "    stp x0, x1, [sp, #16]",
-    "    str x8, [sp, #32]",
-    "    bl {eq_transform_menu_vec}",
-    "    ldr x8, [sp, #32]",
-    "    ldp x0, x1, [sp, #16]",
-    "    ldp x29, x30, [sp], #48",
-    crate::utils::arm64::load_trampoline!("{textarea_menu}"),
-    "    br x16",
     ".globl {eq_call_menu_item_new}",
     ".p2align 2",
     "{eq_call_menu_item_new}:",
@@ -1295,7 +1285,6 @@ core::arch::global_asm!(
     crate::utils::arm64::load_trampoline!("{chat_msg_tramp}"),
     "    br x16",
     menu_tramp = sym MENU_TRAMP,
-    textarea_menu = sym TEXTAREA_MENU,
     rec_chat_msg = sym record_chat_message_menu_ids,
     chat_msg_tramp = sym CHAT_MSG_MENU_TRAMP,
     rows_tramp = sym HEADER_ROWS_TRAMP,
@@ -1304,7 +1293,6 @@ core::arch::global_asm!(
     eq_transform_menu_vec = sym eq_transform_menu_vec,
     eq_menu_extend_entry = sym eq_menu_extend_entry,
     eq_menu_extend = sym eq_menu_extend,
-    eq_textarea_menu_entry = sym eq_textarea_menu_entry,
     eq_call_menu_item_new = sym eq_call_menu_item_new,
     eq_call_header_row_new = sym eq_call_header_row_new,
     eq_guild_header_rows_entry = sym eq_guild_header_rows_entry,
@@ -1317,7 +1305,6 @@ core::arch::global_asm!(
 unsafe extern "C" {
     fn eq_menu_from_entries_entry();
     fn eq_menu_extend_entry();
-    fn eq_textarea_menu_entry();
     fn eq_call_menu_item_new(fn_ptr: usize, label: *const SharedString, kind: u8, checked: u8, out: *mut u8);
     fn eq_call_header_row_new(fn_ptr: usize, row: *mut u8, id: *const u8, len: usize, label: *const SharedString);
     fn eq_guild_header_rows_entry();
@@ -1814,6 +1801,7 @@ fn strip_menu_entries(entries: &mut Vec<MenuEntry>, remove_ids: &[&str], strip_c
 fn transform_menu_slice(
     entries_ptr: *const u8,
     entries_len: usize,
+    native: Option<&'static str>,
     search: Option<extensions::LiveUiContext>,
 ) -> Option<(&'static str, Vec<MenuEntry>)> {
     let item_new = MENU_ITEM_NEW.load(Ordering::Relaxed);
@@ -1855,8 +1843,8 @@ fn transform_menu_slice(
         let callbacks = ROLE_CALLBACKS.get().map_or(&[][..], Vec::as_slice);
         let voice_recorder = ids.iter().any(|id| id == "record-voice-message");
         let mut account_labels = HashMap::new();
-        let classified = if search.is_some() {
-            Some("message")
+        let classified = if native.is_some() {
+            native
         } else if edit_row.is_some() {
             Some("guild-settings-role-context")
         } else {
@@ -2053,11 +2041,12 @@ fn transform_menu_slice(
 }
 
 fn transform_menu_vec_inner(vec: *mut RawVecMenuEntry) -> Option<&'static str> {
-    transform_menu_vec_with_context(vec, None)
+    transform_menu_vec_with_context(vec, POPUP_TARGET.take(), None)
 }
 
 fn transform_menu_vec_with_context(
     vec: *mut RawVecMenuEntry,
+    native: Option<&'static str>,
     search: Option<extensions::LiveUiContext>,
 ) -> Option<&'static str> {
     let grow_addr = GROW_ONE.load(Ordering::Relaxed);
@@ -2068,7 +2057,7 @@ fn transform_menu_vec_with_context(
         // SAFETY: `vec` is Phoenix's live `&mut Vec<MenuEntry>` passed to `Menu::from_entries`
         // or `Vec<MenuEntry>::extend`.
         let v = unsafe { &mut *vec };
-        let (target, transformed) = transform_menu_slice(v.ptr, v.len, search)?;
+        let (target, transformed) = transform_menu_slice(v.ptr, v.len, native, search)?;
         let needed = transformed.len();
         if needed > v.cap {
             // SAFETY: `GROW_ONE` is Phoenix's `RawVec<MenuEntry>::grow_one(&mut self)` (reads `cap` at `[x0]`).
@@ -2145,8 +2134,9 @@ extern "C" fn eq_transform_menu_vec(vec: *mut RawVecMenuEntry) {
     let _ = transform_menu_vec_inner(vec);
 }
 
-extern "C" fn eq_transform_menu_extend(dst: *mut RawVecMenuEntry, src: *mut RawVecMenuEntry) {
-    let target = transform_menu_vec_inner(src);
+fn eq_transform_menu_extend(dst: Rows, src: Rows, from: usize) {
+    let native = (from == MESSAGE_RETURN.load(Ordering::Acquire)).then_some("message");
+    let target = transform_menu_vec_with_context(src, native, None);
     if target == Some("message") {
         let (ctx, _) = snapshotted_menu_context();
         if crate::api::state::message_override(ctx.message_id).is_some_and(|ov| ov.deleted) {
@@ -3350,6 +3340,87 @@ fn locate_extend_iter(image: &Image, message: usize, entry_size: usize) -> Resul
     }
 }
 
+const ROW_MENUS: [&str; 4] = ["chat-menu", "channel-attach", "activity-popout-menu", "message-menu"];
+
+fn locate_named_rows(image: &Image, textarea: usize, menu: usize) -> Result<[Option<usize>; 4], String> {
+    image.cached_locate(
+        "context_menu::named_rows",
+        |sites: &[Option<usize>; 4], w| {
+            w.proof_code(textarea);
+            w.proof_code(menu);
+            for site in sites {
+                w.opt_code(*site);
+            }
+        },
+        |r| Some([r.opt_code()?, r.opt_code()?, r.opt_code()?, r.opt_code()?]),
+        || {
+            let mut matches = [const { Vec::new() }; 4];
+            for site in image.callers(menu) {
+                let Some((_, end)) = image.function_bounds(site) else {
+                    continue;
+                };
+                flow::walk::<()>(image, site, end.min(site + 160), |insn, state| {
+                    if insn.at == site || !matches!(insn.op, Op::Call(_)) {
+                        return ControlFlow::Continue(());
+                    }
+                    for (index, id) in ROW_MENUS.iter().enumerate() {
+                        let arg = usize::from(!image.arm64) + usize::from(*id != "activity-popout-menu");
+                        if let Value::Address(ptr) = state.argument(arg)
+                            && state.argument(arg + 1) == Value::Constant(id.len() as u64)
+                            && image.read(ptr, id.len()) == Some(id.as_bytes())
+                            && (*id != "chat-menu" || site == textarea)
+                        {
+                            matches[index].push(site);
+                        }
+                    }
+                    ControlFlow::Break(())
+                });
+            }
+            Ok(matches.map(|sites| match sites[..] {
+                [site] => Some(site),
+                _ => None,
+            }))
+        },
+    )
+}
+
+fn locate_popup(image: &Image, menu: usize) -> Result<usize, String> {
+    const ID: &[u8] = b"sound-menu";
+    let mut targets = HashSet::new();
+    for start in funcs_ref(image, ID) {
+        let Some((_, end)) = image.function_bounds(start) else {
+            continue;
+        };
+        flow::walk::<()>(image, start, end, |insn, state| {
+            let target = match insn.op {
+                Op::Call(Target::Direct(at)) => Some(at),
+                Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InImage),
+                _ => None,
+            };
+            if let Some(target) = target
+                && let Value::Address(id) = state.argument(1)
+                && state.argument(2) == Value::Constant(ID.len() as u64)
+                && image.read(id, ID.len()) == Some(ID)
+                && image.callees(target, OUTSIDE_CODE_CALLS).contains(&menu)
+            {
+                targets.insert(target);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    let [target] = targets.into_iter().collect::<Vec<_>>()[..] else {
+        return Err("sound-menu popup not unique".into());
+    };
+    let abi = crate::utils::arguments::abi(image).map_err(|err| err.describe("menu popup"))?;
+    let count = if abi == crate::utils::arguments::Abi::Win64 {
+        8
+    } else {
+        6
+    };
+    crate::utils::arguments::forwards(image, target, count).map_err(|err| err.describe("menu popup"))?;
+    Ok(target)
+}
+
 fn locate_textarea(image: &Image, grow_one: usize) -> Result<(usize, usize), String> {
     image.cached_locate(
         "context_menu::textarea",
@@ -4322,18 +4393,8 @@ pub fn install(image: &Image) -> String {
     }
     msg.push_str(&format!("; server header [{}]", hooked.join(", ")));
 
-    let textarea = locate_textarea(image, targets.grow_one).and_then(|(site, target)| {
-        let detour = eq_textarea_menu_entry as *const () as usize;
-        crate::utils::hook::replace_direct_call(image, site, target, detour, || {
-            TEXTAREA_MENU.store(target, Ordering::Release);
-            Ok(())
-        })?;
-        Ok(site)
-    });
-    match textarea {
-        Ok(at) => msg.push_str(&format!("; textarea={:#x}", at - image.base)),
-        Err(err) => msg.push_str(&format!("; textarea off: {err}")),
-    }
+    msg.push_str("; ");
+    msg.push_str(&install_named_menus(image, targets.grow_one));
     msg
 }
 
@@ -4391,7 +4452,7 @@ extern "C-unwind" fn search_menu(
                 user_id,
                 guild_id: crate::api::state::channel_guild_id(channel_id).unwrap_or_default(),
             };
-            transform_menu_vec_with_context(&mut result, Some(ctx));
+            transform_menu_vec_with_context(&mut result, Some("message"), Some(ctx));
         }));
     }
     result
@@ -5004,12 +5065,12 @@ extern "C-unwind" fn eq_menu_extend(dst: Rows, src: Rows, from: usize) {
                     ptr: buffer as *mut u8,
                     len: (end - buffer) / stride,
                 };
-                eq_transform_menu_extend(dst, &mut rows);
+                eq_transform_menu_extend(dst, &mut rows, from);
                 let buffer = rows.ptr as usize;
                 *iter = [buffer, buffer, rows.cap, buffer + rows.len * stride];
             }
         } else {
-            eq_transform_menu_extend(dst, src);
+            eq_transform_menu_extend(dst, src, from);
         }
     }
     // SAFETY: set before the entry is patched.
@@ -5018,13 +5079,112 @@ extern "C-unwind" fn eq_menu_extend(dst: Rows, src: Rows, from: usize) {
     original(dst, src)
 }
 
-#[cfg(target_arch = "x86_64")]
-extern "C-unwind" fn eq_textarea_menu_x86(entries: Rows) -> usize {
-    transform_menu_vec_inner(entries);
-    // SAFETY: set before the call site is patched.
+fn native_menu_target(id: &str) -> Option<&'static str> {
+    match id {
+        "message-menu" => Some("message"),
+        "chat-menu" => Some("textarea-context"),
+        "channel-attach" => Some("channel-attach"),
+        "activity-popout-menu" => Some("activity-context"),
+        "sound-menu" => Some("sound-button-context"),
+        "channel-summaries-context-menu" => Some("channel-summaries-context-menu"),
+        "user-profile-friend-request-buttons" => Some("user-profile-friend-request-buttons"),
+        "video-background-context" => Some("video-background-context"),
+        _ => None,
+    }
+}
+
+extern "C-unwind" fn named_rows<const N: usize>(entries: Rows) -> usize {
+    transform_menu_vec_with_context(entries, native_menu_target(ROW_MENUS[N]), None);
+    // SAFETY: Each site calls the same verified Rc::new(Vec<MenuEntry>) constructor.
     let original: extern "C-unwind" fn(Rows) -> usize =
-        unsafe { core::mem::transmute(TEXTAREA_MENU.load(Ordering::Acquire)) };
+        unsafe { core::mem::transmute(MENU_ROWS.load(Ordering::Acquire)) };
     original(entries)
+}
+
+extern "C-unwind" fn open_popup(
+    window: usize,
+    id: *const u8,
+    len: usize,
+    x: f32,
+    y: f32,
+    entries: Rows,
+    options: usize,
+    cx: usize,
+) {
+    struct Restore(Option<&'static str>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            POPUP_TARGET.set(self.0);
+        }
+    }
+
+    let target = if !id.is_null() && (1..=128).contains(&len) {
+        // SAFETY: The popup takes a borrowed menu ID and copies it into a SharedString before building its rows.
+        let bytes = unsafe { std::slice::from_raw_parts(id, len) };
+        std::str::from_utf8(bytes).ok().and_then(native_menu_target)
+    } else {
+        None
+    };
+    let _restore = Restore(POPUP_TARGET.replace(target));
+    // SAFETY: The popup trampoline forwards the ID, position, owned rows, options and context unchanged.
+    let original: extern "C-unwind" fn(usize, *const u8, usize, f32, f32, Rows, usize, usize) =
+        unsafe { core::mem::transmute(POPUP_TRAMP.load(Ordering::Acquire)) };
+    original(window, id, len, x, y, entries, options, cx);
+}
+
+fn install_named_menus(image: &Image, grow_one: usize) -> String {
+    let (textarea, menu) = match locate_textarea(image, grow_one) {
+        Ok(found) => found,
+        Err(err) => return format!("menu rows off: {err}"),
+    };
+    let mut status = Vec::new();
+    let sites = match locate_named_rows(image, textarea, menu) {
+        Ok(sites) => sites,
+        Err(err) => {
+            status.push(format!("menu ids off: {err}"));
+            [None; 4]
+        }
+    };
+    let detours = [named_rows::<0>, named_rows::<1>, named_rows::<2>, named_rows::<3>];
+    for ((id, site), detour) in ROW_MENUS.into_iter().zip(sites).zip(detours) {
+        let Some(site) = site.or((id == "chat-menu").then_some(textarea)) else {
+            status.push(format!("{id} not found"));
+            continue;
+        };
+        if id == "message-menu"
+            && let Some(returns) = EXTEND_RETURNS.get()
+            && MENU_EXTEND_TRAMP.load(Ordering::Acquire) != 0
+            && let Some((start, _)) = image.function_bounds(site)
+            && let [from] = returns
+                .iter()
+                .copied()
+                .filter(|at| (start..site).contains(at))
+                .collect::<Vec<_>>()[..]
+        {
+            MESSAGE_RETURN.store(from, Ordering::Release);
+            status.push(format!("{id}={:#x}", from - image.base));
+            continue;
+        }
+        let result = crate::utils::hook::replace_direct_call(image, site, menu, detour as usize, || {
+            MENU_ROWS.store(menu, Ordering::Release);
+            Ok(())
+        });
+        status.push(match result {
+            Ok(()) => format!("{id}={:#x}", site - image.base),
+            Err(err) => format!("{id} off: {err}"),
+        });
+    }
+    let popup = locate_popup(image, menu).and_then(|target| {
+        // SAFETY: The locator checks the popup's ID arguments, row constructor and forwarded argument count.
+        let hook = unsafe { Hook::install(target, open_popup as *const () as usize, &POPUP_TRAMP) }?;
+        std::mem::forget(hook);
+        Ok(target)
+    });
+    status.push(match popup {
+        Ok(at) => format!("popup={:#x}", at - image.base),
+        Err(err) => format!("popup off: {err}"),
+    });
+    status.join(", ")
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -5199,18 +5359,7 @@ pub fn install(image: &Image) -> String {
     if let (Ok(found), true) = (header, HEADER_CLICK_TRAMP.load(Ordering::Acquire) != 0) {
         let _ = HEADER.set(found);
     }
-    let textarea = locate_textarea(image, grow_one).and_then(|(site, target)| {
-        let detour = eq_textarea_menu_x86 as *const () as usize;
-        crate::utils::hook::replace_direct_call(image, site, target, detour, || {
-            TEXTAREA_MENU.store(target, Ordering::Release);
-            Ok(())
-        })?;
-        Ok(site)
-    });
-    hooked.push(match textarea {
-        Ok(at) => format!("textarea={:#x}", at - image.base),
-        Err(err) => format!("textarea off: {err}"),
-    });
+    hooked.push(install_named_menus(image, grow_one));
     format!(
         "context_menu: hooked [{}] (grow={:#x}, item_new={:#x})",
         hooked.join(", "),
@@ -5509,6 +5658,45 @@ mod tests {
         assert!(remove_global_context_menu_patch(global));
         assert!(!remove_global_context_menu_patch(global));
         assert!(!patch_menu("test-menu", &mut entries, &ctx));
+    }
+
+    #[test]
+    fn popup_id_applies_only_to_its_own_rows() {
+        extern "C-unwind" fn popup(_: usize, _: *const u8, len: usize, x: f32, y: f32, _: Rows, _: usize, _: usize) {
+            assert_eq!((len, x, y), (10, 2.0, 3.0));
+            assert_eq!(POPUP_TARGET.take(), Some("sound-button-context"));
+            assert_eq!(POPUP_TARGET.take(), None);
+        }
+
+        let mut bytes = [0u8; 11];
+        let start = usize::from(bytes.as_ptr().addr().is_multiple_of(8));
+        let id = &mut bytes[start..start + 10];
+        id.copy_from_slice(b"sound-menu");
+        let previous = POPUP_TRAMP.swap(popup as *const () as usize, Ordering::AcqRel);
+        POPUP_TARGET.set(Some("message"));
+        open_popup(0, id.as_ptr(), id.len(), 2.0, 3.0, std::ptr::null_mut(), 0, 0);
+        POPUP_TRAMP.store(previous, Ordering::Release);
+        assert_eq!(POPUP_TARGET.take(), Some("message"));
+    }
+
+    #[test]
+    fn phoenix_menu_ids_map_to_plugin_targets() {
+        for (id, target) in [
+            ("chat-menu", "textarea-context"),
+            ("channel-attach", "channel-attach"),
+            ("activity-popout-menu", "activity-context"),
+            ("message-menu", "message"),
+            ("sound-menu", "sound-button-context"),
+            ("channel-summaries-context-menu", "channel-summaries-context-menu"),
+            (
+                "user-profile-friend-request-buttons",
+                "user-profile-friend-request-buttons",
+            ),
+            ("video-background-context", "video-background-context"),
+        ] {
+            assert_eq!(native_menu_target(id), Some(target));
+        }
+        assert_eq!(native_menu_target("other-menu"), None);
     }
 
     #[test]
@@ -5932,7 +6120,7 @@ mod tests {
     }
 
     #[test]
-    fn locates_the_text_area_menu() {
+    fn locates_native_menu_ids_and_text_area_rows() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
@@ -5948,6 +6136,14 @@ mod tests {
                     .0
             };
             let (site, menu) = locate_textarea(&image, grow_one).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            let found = locate_named_rows(&image, site, menu).unwrap();
+            let popup = locate_popup(&image, menu).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            assert_eq!(found[0], Some(site), "{variable}: chat-menu");
+            let mut native = Pins::open(&image, "native_menus");
+            for (key, address) in ["attach", "activity", "message"].into_iter().zip(&found[1..]) {
+                native.address(key, address.unwrap_or_else(|| panic!("{variable}: missing {key} menu")));
+            }
+            native.address("popup", popup);
             let mut pins = Pins::open(&image, "text_area_menu");
             pins.address("site", site);
             pins.address("menu", menu);
